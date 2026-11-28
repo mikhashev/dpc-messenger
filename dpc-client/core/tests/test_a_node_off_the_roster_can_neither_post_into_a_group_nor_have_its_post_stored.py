@@ -129,6 +129,12 @@ class _CreatorService:
             def get_message_history(self):
                 return [{"id": m} for m, _ in service.stored]
 
+            def held_copy_conflicts(self, message_id, content, content_hash):
+                # What the real ConversationMonitor answers with nothing held
+                # (its message_ids is empty): no conflict, the frame goes on
+                # to the dedup.
+                return False
+
         return _Monitor()
 
 

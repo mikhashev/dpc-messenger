@@ -302,10 +302,11 @@
 
             // The rejected-record rows ride along with the newest page: a refused
             // record is in no history, so its rows are asked for separately, once
-            // the page answered — with messages or without — and only for groups.
-            // The load-older path above never asks: the rows it would place are
-            // already held.
-            if (reqChatId.startsWith('group-')) loadRejectedRecords(reqChatId);
+            // the page answered — with messages or without — and for every chat:
+            // a 1:1 conversation refuses records too (its import route keeps
+            // them), not only a group. The load-older path above never asks:
+            // the rows it would place are already held.
+            loadRejectedRecords(reqChatId);
           } catch (e) {
             console.error(`[ChatHistory] Error loading history:`, e);
             // On error, remove from loading to allow retry

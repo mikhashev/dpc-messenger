@@ -255,6 +255,68 @@ def test_last_merge_recorded_holds_exactly_this_merges_rows_and_is_reset(
     assert monitor.last_merge_rejected == []
 
 
+def test_a_batch_of_three_refusals_writes_the_live_file_once(
+        tmp_path, monkeypatch, signing_identity, store):
+    """Each refusal used to rewrite the live file, fsync included, on the
+    event loop; a batch of N cost N rewrites. The whole batch now goes through
+    one `record_many`, and the rows come back in loop order."""
+    _cache_the_certificate(tmp_path, monkeypatch, signing_identity)
+    monitor = _monitor(tmp_path)
+    writes = []
+    original = rejected_records._write_live_file
+    monkeypatch.setattr(
+        rejected_records, "_write_live_file",
+        lambda path, records: (writes.append(path), original(path, records))[1],
+    )
+
+    added = monitor.merge_history(
+        [_forged(signing_identity, mid="bad-1"),
+         _forged(signing_identity, mid="bad-2"),
+         _forged(signing_identity, mid="bad-3")],
+        transport_node_id=BOB,
+    )
+
+    assert added == 0
+    assert len(writes) == 1, f"one write for the whole batch, not {len(writes)}"
+    assert writes == [store.file_path]
+    assert [row["record_id"] for row in monitor.last_merge_recorded] == [
+        "bad-1", "bad-2", "bad-3"]
+    assert [row["record_id"] for row in store.for_conversation(GROUP)] == [
+        "bad-1", "bad-2", "bad-3"]
+
+
+def test_a_refused_copy_of_a_record_this_node_already_holds_is_not_rowed(
+        tmp_path, signing_identity, store, caplog):
+    """Not news twice: with `reject_unsigned` on, every legacy record of the
+    room comes back in each history batch and is refused before the known-id
+    skip — a red row would stand beside the record's own shown twin on every
+    sync. The refusal itself stands as before (log line, `last_merge_rejected`),
+    but no row and no event are made for a copy this node already holds."""
+    import logging
+
+    monitor = _monitor(tmp_path, settings=_Settings(True))
+    held = {"id": "m-1", "role": "peer", "content": "the plan stands",
+            "sender_node_id": BOB, "sender_name": "Mike",
+            "timestamp": "2026-11-28T00:00:00+00:00"}
+    assert monitor.add_message_with_id(dict(held)) == "added"
+    before = [dict(m) for m in monitor.message_history]
+
+    with caplog.at_level(logging.WARNING, logger="dpc_client_core.conversation_monitor"):
+        added = monitor.merge_history([dict(held)], transport_node_id=BOB)
+
+    assert added == 0
+    assert monitor.message_history == before, "the held copy stands"
+    assert store.for_conversation(GROUP) == [], "no row for a copy already held"
+    assert monitor.last_merge_recorded == [], "and so nothing to tell the UI"
+    # The refusal's own accounting is untouched by the not-news-twice rule.
+    assert len(monitor.last_merge_rejected) == 1
+    assert monitor.last_merge_rejected[0]["id"] == "m-1"
+    assert monitor.last_merge_rejected[0]["verdict"] == "unsigned, and reject_unsigned is on"
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("Rejected message m-1" in line for line in lines)
+    assert any("Merge refused 1 of 1 records" in line for line in lines)
+
+
 @pytest.mark.asyncio
 async def test_through_the_history_response_handler_one_event_per_kept_row(
         tmp_path, monkeypatch, signing_identity, store):

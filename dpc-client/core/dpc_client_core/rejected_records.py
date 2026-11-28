@@ -31,14 +31,25 @@ One reason is not an accusation. `conflict` names an arriving record whose
 `content_hash` when both copies carry one, for a re-signed record is a new
 record and not an edit (ADR-042, open question 1). The held copy is kept
 exactly as it is; the row's text is the arriving copy's, the one nobody
-stored, so the two can be told apart on the screen. This node can see that
-the copies differ and cannot know which side moved, so the word blames
+stored, so the two can be told apart on the screen. This node can see that the
+copies differ and cannot know which side moved, so the word blames
 nobody — it says the id now names two things.
 
+`unnamed` is the reason of last resort: the record was refused, and this
+build did not name why. The keepers read the reason as
+`refused.get("reason") or "unnamed"`, so a refusal whose dict carries no
+reason (a check answered by a bare refusal, a hand-edited row, a path added
+without its word) is still kept — a refusal is never lost for want of a name.
+
 `arrived` says which of the three paths kept the row: `"live"` (a GROUP_TEXT
-this node checked itself), `"sync"` (a record a history merge refused) or
-`"repair"` (the repair that folds a split conversation folder found it on
-this disk; no node handed it over, and the row names none).
+this node checked itself), `"sync"` (a record a history merge or import
+refused) or `"repair"` (the repair that folds a split conversation folder
+found it on this disk; no node handed it over, and the row names none).
+
+`key` is unique within the live file only. The archive can hold earlier rows
+of the same `key` — a row that moved there and arrives again starts a fresh
+live row — so a refusal's history is identified by `(key, first_seen)`,
+never by `key` alone.
 
 This module imports nothing from `dpc_client_core` itself: both
 `conversation_monitor` and the group handler import it, and a cycle would
@@ -53,14 +64,15 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from dpc_protocol.paths import dpc_home, resolve_module_home
 
 logger = logging.getLogger(__name__)
 
 REASONS = ("signer_mismatch", "content_hash_mismatch", "signature_check_failed",
-           "invalid_signature", "unsigned", "unknown_preimage", "conflict")
+           "invalid_signature", "unsigned", "unknown_preimage", "conflict",
+           "unnamed")
 PER_NODE_CAP = 100
 TOTAL_CAP = 1000
 TEXT_LIMIT = 2000        # characters of the refused record's text that are kept
@@ -190,6 +202,19 @@ def _key_of(identity: list) -> str:
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:32]
 
 
+#: The four counts a row carries; `_load` gives every loaded row all of them.
+_COUNTERS = ("repeat_count", "live_count", "sync_count", "repair_count")
+
+
+def _as_count(value: Any) -> int:
+    """A row's counter as an int: a hand-edited file can hold anything, and one
+    bad row must never cost a refusal — `int(value)` or 0."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
 class RejectedRecordStore:
     """One node's refused records: a live file of bounded rows and an archive
     beside it that only grows. Nothing is created on disk until the first
@@ -213,6 +238,11 @@ class RejectedRecordStore:
         A file that cannot be read or parsed is moved aside rather than
         overwritten: it holds refusals this node made, and losing them to a
         torn write is exactly the silence the store exists to end.
+
+        Every loaded row leaves with its four counters: a hand-edited file can
+        hold a row without them (or with something that is not a number), and
+        a repeat of that row used to raise KeyError inside the caller's
+        `except Exception` — one bad row cost a refusal.
         """
         if self._records is not None:
             return self._records
@@ -230,6 +260,9 @@ class RejectedRecordStore:
         except (OSError, ValueError) as exc:
             self._move_unreadable_aside(exc)
             records = []
+        for row in records:
+            for name in _COUNTERS:
+                row[name] = _as_count(row.get(name))
         records.sort(key=lambda row: str(row.get("last_seen", "")))
         self._records = records
         return records
@@ -257,10 +290,14 @@ class RejectedRecordStore:
     def _archive_path(self) -> Path:
         return self.file_path.with_name(ARCHIVE_NAME)
 
-    def _append_archive(self, row: Dict[str, Any]) -> None:
-        """One JSON line, appended; the file is created 0600 like the live file,
-        because it holds the same refused texts (a plain `open` would take the
-        umask's mode)."""
+    def _append_archive(self, rows: List[Dict[str, Any]]) -> None:
+        """The victims as JSON lines, appended in ONE open of the archive; the
+        file is created 0600 like the live file, because it holds the same
+        refused texts (a plain `open` would take the umask's mode). Flushed and
+        fsynced before the handle closes: the live file is fsynced too, and
+        after a power loss an archived line still in the OS cache while the
+        live file no longer holds the row is a refusal lost by the move that
+        was meant to keep it."""
         path = self._archive_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         # O_BINARY where it exists: without it the Windows CRT turns the
@@ -269,13 +306,19 @@ class RejectedRecordStore:
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
         fd = os.open(path, flags, _LIVE_FILE_MODE)
         with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            for row in rows:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
 
-    def _row_past_the_caps(self, records: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        """The row the caps move next, or None. The per-node cap first: while
-        one delivering node holds more than its share, that node's oldest row
-        goes. Then the total cap: the oldest row overall, across nodes. `None`
-        as a transport id is a bucket of its own."""
+    def _row_past_the_caps(self, records: List[Dict[str, Any]]) -> Optional[int]:
+        """The INDEX of the row the caps move next, or None. The per-node cap
+        first: while one delivering node holds more than its share, that
+        node's oldest row goes. Then the total cap: the oldest row overall,
+        across nodes. `None` as a transport id is a bucket of its own. An
+        index, not the row: `list.remove` compares dicts by value, and the
+        position is the only honest handle on a list that may hold a
+        hand-edited look-alike."""
         counts: Dict[Any, int] = {}
         for row in records:
             bucket = row.get("transport_node_id")
@@ -284,10 +327,23 @@ class RejectedRecordStore:
             if held > self.per_node_cap:
                 # The list is kept sorted by `last_seen`, so the first row of
                 # the bucket is that node's oldest.
-                return next(row for row in records if row.get("transport_node_id") == bucket)
+                for index, row in enumerate(records):
+                    if row.get("transport_node_id") == bucket:
+                        return index
         if len(records) > self.total_cap:
-            return records[0]
+            return 0
         return None
+
+    #: The keyword arguments `record` takes — and the only keys a row of
+    #: `record_many` may carry. Anything else is a caller's typo, and it is
+    #: refused before anything is written, as `record`'s own binding always did.
+    _ROW_KEYS = frozenset({
+        "conversation_id", "reason", "arrived", "transport_node_id", "record_id",
+        "claimed_content_hash", "computed_content_hash", "record_timestamp",
+        "claimed_sender_node_id", "claimed_sender_name", "claimed_sender_type",
+        "claimed_agent_owner", "signer_node_id", "signature", "preimage_version",
+        "text", "now",
+    })
 
     def record(
         self,
@@ -313,80 +369,161 @@ class RejectedRecordStore:
         """Keep one refusal, or count it on the row it already made.
 
         Returns `(entry, is_new)`. `arrived` is `"live"` (a GROUP_TEXT this
-        node checked itself), `"sync"` (a record a history merge refused) or
-        `"repair"` (the repair that folds a split conversation folder found
-        the record on this disk). The reason `conflict` is not an accusation:
-        the record's `id` was already held with a different content, the held
-        copy is kept exactly as it is, and the row's `text` is the arriving
-        copy's — the one nobody stored. `now` is an injectable clock returning
-        an aware UTC datetime. A `reason` outside `REASONS` or an `arrived`
-        outside the three words raises `ValueError` before anything is
-        written.
+        node checked itself), `"sync"` (a record a history merge or import
+        refused) or `"repair"` (the repair that folds a split conversation
+        folder found the record on this disk). The reason `conflict` is not an
+        accusation: the record's `id` was already held with a different
+        content, the held copy is kept exactly as it is, and the row's `text`
+        is the arriving copy's — the one nobody stored. The reason `unnamed`
+        is the keeper's last resort: the record was refused, and this build
+        did not name why. `now` is an injectable clock returning an aware UTC
+        datetime. A `reason` outside `REASONS` or an `arrived` outside the
+        three words raises `ValueError` before anything is written.
         """
-        if reason not in REASONS:
-            raise ValueError(f"reason={reason!r} is not one of {REASONS}")
-        if arrived not in ("live", "sync", "repair"):
-            raise ValueError(f"arrived={arrived!r} is neither 'live', 'sync' nor 'repair'")
-        moment = now() if now is not None else datetime.now(timezone.utc)
-        seen = moment.astimezone(timezone.utc).isoformat()
-        raw_text = "" if text is None else _clean(
-            text if isinstance(text, str) else str(text))
-        kept_text = raw_text[:self.text_limit]
+        return self.record_many([dict(
+            conversation_id=conversation_id,
+            reason=reason,
+            arrived=arrived,
+            transport_node_id=transport_node_id,
+            record_id=record_id,
+            claimed_content_hash=claimed_content_hash,
+            computed_content_hash=computed_content_hash,
+            record_timestamp=record_timestamp,
+            claimed_sender_node_id=claimed_sender_node_id,
+            claimed_sender_name=claimed_sender_name,
+            claimed_sender_type=claimed_sender_type,
+            claimed_agent_owner=claimed_agent_owner,
+            signer_node_id=signer_node_id,
+            signature=signature,
+            preimage_version=preimage_version,
+            text=text,
+            now=now,
+        )])[0]
 
-        room = _cut(conversation_id, FIELD_LIMIT)
-        entry_id = _cut(record_id, FIELD_LIMIT)
-        identity = _identity_of(room, entry_id, reason, _cut(transport_node_id, FIELD_LIMIT),
-                                _cut(claimed_content_hash, FIELD_LIMIT),
-                                _cut(computed_content_hash, FIELD_LIMIT))
-        key = _key_of(identity)
+    def record_many(self, rows: Iterable[Dict[str, Any]]) -> List[Tuple[Dict[str, Any], bool]]:
+        """Keep a batch of refusals in ONE write of the live file.
 
+        Every row is validated first — a `reason` outside `REASONS`, an
+        `arrived` outside the three words or an unknown key raises (ValueError
+        for the first two, TypeError for the third) before anything is
+        written, so a bad batch costs nothing. Then, under the lock: one load,
+        one upsert per row (a repeat inside the batch counts on the row the
+        row before it made, exactly as N single records would), one sort, the
+        caps run once with every victim appended to the archive in ONE open,
+        and the live file written once. An empty batch writes nothing and
+        creates nothing. Returns `[(entry, is_new), ...]` in the rows' order.
+        """
+        checked: List[Dict[str, Any]] = []
+        for index, row in enumerate(rows):
+            reason = row.get("reason")
+            if reason not in REASONS:
+                raise ValueError(f"row {index}: reason={reason!r} is not one of {REASONS}")
+            arrived = row.get("arrived")
+            if arrived not in ("live", "sync", "repair"):
+                raise ValueError(
+                    f"row {index}: arrived={arrived!r} is neither 'live', 'sync' nor 'repair'")
+            unknown = set(row) - self._ROW_KEYS
+            if unknown:
+                raise TypeError(f"row {index}: unknown field(s) {sorted(unknown)}")
+            checked.append(dict(row))
+        if not checked:
+            return []
+
+        prepared = [self._prepared(row) for row in checked]
+        results: List[Tuple[Dict[str, Any], bool]] = []
         with self._lock:
             records = self._load()
-            entry = next((row for row in records if row.get("key") == key), None)
-            if entry is None:
-                entry = {
-                    "key": key,
-                    "conversation_id": room,
-                    "record_id": entry_id,
-                    "reason": reason,
-                    "transport_node_id": _cut(transport_node_id, FIELD_LIMIT),
-                    "claimed_sender_node_id": _cut(claimed_sender_node_id, FIELD_LIMIT),
-                    "claimed_sender_name": _cut(claimed_sender_name, FIELD_LIMIT),
-                    "claimed_sender_type": _cut(claimed_sender_type, FIELD_LIMIT),
-                    "claimed_agent_owner": _cut(claimed_agent_owner, FIELD_LIMIT),
-                    "signer_node_id": _cut(signer_node_id, FIELD_LIMIT),
-                    "claimed_content_hash": _cut(claimed_content_hash, FIELD_LIMIT),
-                    "computed_content_hash": _cut(computed_content_hash, FIELD_LIMIT),
-                    "signature": _cut(signature, SIGNATURE_LIMIT),
-                    "preimage_version": _cut(preimage_version, FIELD_LIMIT),
-                    "record_timestamp": _cut(record_timestamp, FIELD_LIMIT),
-                    "first_seen": seen,
-                    "last_seen": seen,
-                    "repeat_count": 1,
-                    "live_count": 1 if arrived == "live" else 0,
-                    "sync_count": 1 if arrived == "sync" else 0,
-                    "repair_count": 1 if arrived == "repair" else 0,
-                    "text": kept_text,
-                    "text_truncated": len(raw_text) > len(kept_text),
-                }
-                records.append(entry)
-                is_new = True
-            else:
-                # A repeat: counted, never a second row, and the text and the
-                # first sighting are the ones the row was born with.
-                entry["repeat_count"] += 1
-                entry[f"{arrived}_count"] += 1
-                entry["last_seen"] = seen
-                is_new = False
+            for p in prepared:
+                entry = next((row for row in records if row.get("key") == p["key"]), None)
+                if entry is None:
+                    entry = {
+                        "key": p["key"],
+                        "conversation_id": p["room"],
+                        "record_id": p["entry_id"],
+                        "reason": p["reason"],
+                        "transport_node_id": p["transport_node_id"],
+                        "claimed_sender_node_id": p["claimed_sender_node_id"],
+                        "claimed_sender_name": p["claimed_sender_name"],
+                        "claimed_sender_type": p["claimed_sender_type"],
+                        "claimed_agent_owner": p["claimed_agent_owner"],
+                        "signer_node_id": p["signer_node_id"],
+                        "claimed_content_hash": p["claimed_content_hash"],
+                        "computed_content_hash": p["computed_content_hash"],
+                        "signature": p["signature"],
+                        "preimage_version": p["preimage_version"],
+                        "record_timestamp": p["record_timestamp"],
+                        "first_seen": p["seen"],
+                        "last_seen": p["seen"],
+                        "repeat_count": 1,
+                        "live_count": 1 if p["arrived"] == "live" else 0,
+                        "sync_count": 1 if p["arrived"] == "sync" else 0,
+                        "repair_count": 1 if p["arrived"] == "repair" else 0,
+                        "text": p["kept_text"],
+                        "text_truncated": len(p["raw_text"]) > len(p["kept_text"]),
+                    }
+                    records.append(entry)
+                    is_new = True
+                else:
+                    # A repeat: counted, never a second row, and the text and the
+                    # first sighting are the ones the row was born with. The
+                    # counters are read through `int(... or 0)`: a row loaded from
+                    # a hand-edited file carries its four counters, but a store
+                    # built before that normalization (or another process's older
+                    # build) must not lose the refusal to a KeyError either.
+                    entry["repeat_count"] = int(entry.get("repeat_count", 0) or 0) + 1
+                    entry[f"{p['arrived']}_count"] = (
+                        int(entry.get(f"{p['arrived']}_count", 0) or 0) + 1)
+                    entry["last_seen"] = p["seen"]
+                    is_new = False
+                results.append((dict(entry), is_new))
             records.sort(key=lambda row: str(row.get("last_seen", "")))
+            victims: List[Dict[str, Any]] = []
             while True:
-                victim = self._row_past_the_caps(records)
-                if victim is None:
+                index = self._row_past_the_caps(records)
+                if index is None:
                     break
-                records.remove(victim)
-                self._append_archive(victim)
+                victims.append(records.pop(index))
+            if victims:
+                self._append_archive(victims)
             _write_live_file(self.file_path, records)
-            return dict(entry), is_new
+            return results
+
+    def _prepared(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        """One validated row's derived values: its moment, its cut fields, its
+        key, its kept text. Nothing here touches the file, so it runs before
+        the lock."""
+        moment = row["now"]() if row.get("now") is not None else datetime.now(timezone.utc)
+        seen = moment.astimezone(timezone.utc).isoformat()
+        text = row.get("text")
+        raw_text = "" if text is None else _clean(text if isinstance(text, str) else str(text))
+        return {
+            "seen": seen,
+            "reason": row["reason"],
+            "arrived": row["arrived"],
+            "room": _cut(row.get("conversation_id"), FIELD_LIMIT),
+            "entry_id": _cut(row.get("record_id"), FIELD_LIMIT),
+            "transport_node_id": _cut(row.get("transport_node_id"), FIELD_LIMIT),
+            "claimed_sender_node_id": _cut(row.get("claimed_sender_node_id"), FIELD_LIMIT),
+            "claimed_sender_name": _cut(row.get("claimed_sender_name"), FIELD_LIMIT),
+            "claimed_sender_type": _cut(row.get("claimed_sender_type"), FIELD_LIMIT),
+            "claimed_agent_owner": _cut(row.get("claimed_agent_owner"), FIELD_LIMIT),
+            "signer_node_id": _cut(row.get("signer_node_id"), FIELD_LIMIT),
+            "claimed_content_hash": _cut(row.get("claimed_content_hash"), FIELD_LIMIT),
+            "computed_content_hash": _cut(row.get("computed_content_hash"), FIELD_LIMIT),
+            "signature": _cut(row.get("signature"), SIGNATURE_LIMIT),
+            "preimage_version": _cut(row.get("preimage_version"), FIELD_LIMIT),
+            "record_timestamp": _cut(row.get("record_timestamp"), FIELD_LIMIT),
+            "key": _key_of(_identity_of(
+                _cut(row.get("conversation_id"), FIELD_LIMIT),
+                _cut(row.get("record_id"), FIELD_LIMIT),
+                row["reason"],
+                _cut(row.get("transport_node_id"), FIELD_LIMIT),
+                _cut(row.get("claimed_content_hash"), FIELD_LIMIT),
+                _cut(row.get("computed_content_hash"), FIELD_LIMIT),
+            )),
+            "raw_text": raw_text,
+            "kept_text": raw_text[:self.text_limit],
+        }
 
 
 _store: Optional[RejectedRecordStore] = None

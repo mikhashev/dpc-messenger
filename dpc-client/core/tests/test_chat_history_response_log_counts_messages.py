@@ -39,9 +39,11 @@ class _Monitor:
 
     def __init__(self):
         self.imported = None
+        self.imported_from = None
 
-    def import_history(self, messages):
+    def import_history(self, messages, *, transport_node_id=None):
         self.imported = messages
+        self.imported_from = transport_node_id
 
 
 class _LocalApi:

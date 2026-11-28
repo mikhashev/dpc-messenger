@@ -223,7 +223,15 @@ class ChatHistoryResponseHandler(MessageHandler):
             for entry in getattr(conversation_monitor, "last_merge_recorded", None) or []:
                 await self.service.local_api.broadcast_event(rejected_records.UI_EVENT, entry)
         else:
-            conversation_monitor.import_history(messages)
+            # The sender is the other end of the 1:1 by construction, and it is
+            # the node that handed the batch over: a refusal kept on this route
+            # names it, as the group routes do. The event name stays
+            # `group_record_rejected`: it is the wire name the UI listens for.
+            conversation_monitor.import_history(messages, transport_node_id=sender_node_id)
+            # The chat's red rows, one event per record this import refused and
+            # kept, exactly as the group branch sends them.
+            for entry in getattr(conversation_monitor, "last_import_recorded", None) or []:
+                await self.service.local_api.broadcast_event(rejected_records.UI_EVENT, entry)
 
         # Broadcast to UI for display
         await self.service.local_api.broadcast_event("history_restored", {

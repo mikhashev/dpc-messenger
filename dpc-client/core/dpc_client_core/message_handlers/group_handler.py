@@ -392,22 +392,41 @@ class GroupTextHandler(MessageHandler):
 
         return claimed, "verified", fields
 
+    def _delivered_by_member(self, group_id, transport_node_id) -> bool:
+        """Whether the node that handed this frame over is on the group's roster.
+
+        The same membership the author check reads a few lines below. A red
+        row is a member's handover only: a connected node outside the group
+        must not put its own text into the chat as a refused record, so both
+        refusal sites (the signature's and the conflict's) ask this first.
+        """
+        return transport_node_id in self.service.group_manager.get_group(group_id).members
+
     async def _keep_rejected_record(self, transport_node_id, group_id, payload, text, refused) -> None:
         """Keep a refused record in the rejected-records store and tell the UI.
 
         The row names the node that handed the record over (`transport_node_id`,
         which for a relayed message is not the claimed author) beside what the
-        record claims about itself. Nothing is answered to the sender and no
-        other node is told; the open chat gets one `group_record_rejected` event
-        so it can show the red row. A store that fails must not break the
-        handler — the refusal stands either way — so every failure is logged
-        and swallowed.
+        record claims about itself. The reason is read as
+        `refused.get("reason") or "unnamed"`: a refusal whose dict carries no
+        word is still kept, named `unnamed` — refused, and this build did not
+        say why. Nothing is answered to the sender and no other node is told;
+        the open chat gets one `group_record_rejected` event so it can show
+        the red row. Not news twice: when this node already holds a record of
+        that id with that very content, the record stands in the history, so
+        the refusal makes no row and no event. A store that fails must not
+        break the handler — the refusal stands either way — so every failure
+        is logged and swallowed.
         """
+        monitor = self.service.conversation_monitors.get(group_id)
+        holds_identical = getattr(monitor, "holds_identical", None)
+        if holds_identical is not None and holds_identical(payload.get("message_id"), payload):
+            return
         try:
             entry, _is_new = await asyncio.to_thread(
                 rejected_records.get_store().record,
                 conversation_id=group_id,
-                reason=refused["reason"],
+                reason=refused.get("reason") or "unnamed",
                 arrived="live",
                 transport_node_id=transport_node_id,
                 record_id=payload.get("message_id"),
@@ -473,6 +492,20 @@ class GroupTextHandler(MessageHandler):
             sender_node_id, payload, refused
         )
         if verification == "rejected":
+            # A red row is a member's handover only: the node that handed the
+            # refused record over is judged by the roster first, exactly as a
+            # post's author is below, or a connected node outside the group
+            # could put its own text into the chat as a red row and push
+            # members' rows into the archive. What is not a member's is what
+            # it was before the store existed: dropped with its log line, no
+            # row, no event, and none of the record's text in this one.
+            if not self._delivered_by_member(group_id, transport_node_id):
+                self.logger.warning(
+                    "Dropped the refused group record %s handed over by %s: "
+                    "that node is not a member of %s",
+                    str(payload.get("message_id"))[:8], str(transport_node_id)[:20], group_id,
+                )
+                return None
             await self._keep_rejected_record(transport_node_id, group_id, payload, text, refused)
             return None
         # A post is a member's: an author off our roster is refused before
@@ -508,6 +541,14 @@ class GroupTextHandler(MessageHandler):
                 f"{group_id}:{sender_node_id}:{text}:{int(time.time() * 1000)}".encode()
             ).hexdigest()[:16]
 
+        # The group's monitor, loaded here rather than read out of the map:
+        # the conflict check and the on-disk dedup below both read what this
+        # node already holds, and a `.get` left both blind until some other
+        # path happened to load the group — two records of one id entered the
+        # history, the rewrite was relayed, and no row named it. The same call
+        # the store step below makes, so at most one monitor is built.
+        monitor = self.service._get_or_create_conversation_monitor(group_id)
+
         # A record this node already holds under that id, with a different
         # content, is not a duplicate: a node can rewrite an old record of its
         # own, sign the new content with its own key, and every check passes —
@@ -516,13 +557,20 @@ class GroupTextHandler(MessageHandler):
         # arriving one is kept as a rejected record (reason `conflict`) and
         # shown as the red row, stored nowhere, relayed never, answered nothing.
         # The same id with the same content stays the duplicate it always was.
-        monitor = self.service.conversation_monitors.get(group_id)
-        held_copy_conflicts = getattr(monitor, "held_copy_conflicts", None)
-        if held_copy_conflicts is not None and held_copy_conflicts(
+        # A member's handover only, like every red row: an outsider's rewrite
+        # falls to the dedup below, as it did before there was a conflict.
+        if monitor.held_copy_conflicts(
                 message_id, payload.get("text"), payload.get("content_hash")):
-            await self._keep_rejected_record(
-                transport_node_id, group_id, payload, text, {"reason": "conflict"})
-            return None
+            if not self._delivered_by_member(group_id, transport_node_id):
+                self.logger.warning(
+                    "Dropped the conflicting group record %s handed over by %s: "
+                    "that node is not a member of %s",
+                    str(message_id)[:8], str(transport_node_id)[:20], group_id,
+                )
+            else:
+                await self._keep_rejected_record(
+                    transport_node_id, group_id, payload, text, {"reason": "conflict"})
+                return None
 
         # Deduplication: runtime set (survives within session)
         dedup_key = f"{group_id}:{message_id}"
@@ -531,7 +579,7 @@ class GroupTextHandler(MessageHandler):
             return None
 
         # Deduplication: check history on disk (survives across restarts)
-        if monitor and hasattr(monitor, "message_ids") and message_id in monitor.message_ids:
+        if message_id in monitor.message_ids:
             self.logger.debug("Duplicate group message %s (already in history), skipping", message_id[:8])
             self.service._processed_message_ids.add(dedup_key)
             return None

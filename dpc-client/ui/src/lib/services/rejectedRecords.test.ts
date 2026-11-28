@@ -108,6 +108,14 @@ describe('upsertRejectedRecordInMap', () => {
     expect(merged.get('group-a')?.[0].reason).toBe('conflict');
     expect(merged.get('group-a')?.[0].repair_count).toBe(1);
   });
+
+  it('upserts an unnamed row like any other: a refusal is never lost for want of a name', () => {
+    // The backend's reason of last resort reaches the store the same way and
+    // must survive the round trip through the map.
+    const out = upsertRejectedRecordInMap(new Map(), { ...row('k-unnamed'), reason: 'unnamed' });
+    expect(out.get('group-a')?.[0].reason).toBe('unnamed');
+    expect(out.get('group-a')?.[0].key).toBe('k-unnamed');
+  });
 });
 
 describe('replaceRejectedRecordsInMap', () => {

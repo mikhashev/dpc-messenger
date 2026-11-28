@@ -122,7 +122,7 @@ export type RejectedRecord = {
   conversation_id: string;
   record_id: string | null;        // the refused record's own id
   reason: 'signer_mismatch' | 'content_hash_mismatch' | 'signature_check_failed'
-        | 'invalid_signature' | 'unsigned' | 'unknown_preimage' | 'conflict';
+        | 'invalid_signature' | 'unsigned' | 'unknown_preimage' | 'conflict' | 'unnamed';
   transport_node_id: string | null;       // the node that handed the record over
   claimed_sender_node_id: string | null;  // who the record says wrote it
   claimed_sender_name: string | null;

@@ -33,7 +33,10 @@ from dpc_client_core.message_handlers.group_handler import GroupTextHandler
 
 GROUP = "group-1234"
 RELAY = "dpc-node-86cdcd262c7f81bb58f48adbccdc86e3"
+SELF = "dpc-node-" + "5" * 32
+OUTSIDER = "dpc-node-" + "7" * 32
 TIMESTAMP = "2026-11-28T00:00:00+00:00"
+HANDLER_LOGGER = "dpc_client_core.message_handlers.GroupTextHandler"
 
 
 @pytest.fixture
@@ -376,3 +379,220 @@ def test_the_two_modules_import_without_a_cycle():
 
     assert "dpc_client_core.rejected_records" in sys.modules
     assert conversation_monitor.rejected_records is group_handler.rejected_records
+
+
+# ---------------------------------------------------------------------------
+# A row only from a member: the node that handed the refused record over is
+# judged by the roster before any row or event is made of its text.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_refused_record_from_a_node_outside_the_group_makes_no_row(
+        tmp_path, monkeypatch, store, caplog):
+    """The keeper used to run before the member check, so any connected node
+    could put a red row — with its own text inside — into a group it is not
+    in, and push members' rows into the archive. What is not a member's is
+    what it was before the store existed: dropped with its log line, no row,
+    no event, and none of the record's text in the warning."""
+    import logging
+
+    author_node_id, key = _author_key()
+    payload = _signed_payload(author_node_id, CommitSigner(author_node_id, key))
+    payload["sender_node_id"] = OUTSIDER  # claims the outsider wrote it: refused
+    caplog.set_level(logging.WARNING, logger=HANDLER_LOGGER)
+
+    receiver = _Receiver(SELF, author_node_id, monkeypatch)  # members: SELF, author
+    receiver._get_or_create_conversation_monitor(GROUP)  # held, as a kept group always is
+    await GroupTextHandler(service=receiver).handle(OUTSIDER, payload)
+
+    assert store.for_conversation(GROUP) == [], "no row for a stranger's handover"
+    assert receiver.local_api.events == [], "and nothing to the chat about it"
+    drops = [r.getMessage() for r in caplog.records
+             if "not a member" in r.getMessage()]
+    assert len(drops) == 1, "one warning, naming the node and the id"
+    assert OUTSIDER[:20] in drops[0] and "m-live-1" in drops[0]
+    assert all(payload["text"] not in (r.getMessage() or "") for r in caplog.records), (
+        "the record's text is nowhere in the log"
+    )
+    assert receiver.conversation_monitors[GROUP].message_history == []
+
+    # The same record relayed by a member: one row, naming the member.
+    monkeypatch.setattr(commit_integrity, "DPC_HOME_DIR", tmp_path)
+    member_receiver = _Receiver(RELAY, author_node_id, monkeypatch)  # members: RELAY, author
+    await GroupTextHandler(service=member_receiver).handle(RELAY, payload)
+
+    rows = store.for_conversation(GROUP)
+    assert len(rows) == 1
+    assert rows[0]["transport_node_id"] == RELAY, "the row names the member that relayed it"
+    assert rows[0]["reason"] == "signer_mismatch"
+    events = _rejected_events(member_receiver)
+    assert len(events) == 1 and events[0] == rows[0]
+
+
+# ---------------------------------------------------------------------------
+# The monitor is loaded before the conflict check and the on-disk dedup, so a
+# held id is seen even when the group's monitor was never opened this session.
+# ---------------------------------------------------------------------------
+
+class _ReceiverOnDisk:
+    """The receiver whose group monitor lives on disk, as between restarts:
+    `_get_or_create_conversation_monitor` loads the history file when it
+    builds one (as the real service does for a group), save_history is the
+    real one, and the in-memory dedup set is this receiver's own."""
+
+    def __init__(self, node_id, members, monkeypatch, tmp_path):
+        self.node_id = node_id
+        self.p2p_manager = _P2P(node_id)
+        self.group_manager = self
+        self.members = list(members)
+        self.local_api = _Api()
+        self.conversation_monitors = {}
+        self._processed_message_ids = set()
+        self._max_processed_ids = 1000
+        self._history_path = tmp_path / "on-disk" / "history.json"
+        # The repair that folds split stores reads the real home's folder
+        # names; nothing of this test lives there, and nothing of the real
+        # home may be touched from here.
+        monkeypatch.setattr(ConversationMonitor, "consolidate_split_stores",
+                            lambda self: {"merged": 0})
+        monkeypatch.setattr(ConversationMonitor, "_get_signer", lambda self: None)
+
+    def get_group(self, group_id):
+        if group_id != GROUP:
+            return None
+        return type("Group", (), {"group_id": GROUP, "members": self.members,
+                                  "agents": {}})()
+
+    def _get_or_create_conversation_monitor(self, conversation_id):
+        if conversation_id not in self.conversation_monitors:
+            monitor = ConversationMonitor(
+                conversation_id=conversation_id,
+                participants=[{"node_id": self.node_id, "name": "self", "context": "local"}],
+                llm_manager=None,
+            )
+            monitor._get_history_path = lambda: self._history_path
+            self.conversation_monitors[conversation_id] = monitor
+            monitor.load_history()
+        return self.conversation_monitors[conversation_id]
+
+
+@pytest.mark.asyncio
+async def test_the_conflict_check_sees_a_held_id_before_the_monitor_is_loaded(
+        tmp_path, monkeypatch, store):
+    """The conflict check and the on-disk dedup read `conversation_monitors`
+    with a plain `.get`, so with no monitor loaded they saw nothing: two
+    records of one id entered the history, the rewrite was relayed, and no
+    row named it — the promise «not stored, not relayed» did not hold. The
+    monitor is taken with the service's get-or-create before both, so the
+    held id is seen even on a group whose monitor was never opened this
+    session."""
+    author_node_id, key = _author_key()
+    held = {"group_id": GROUP, "text": "transfer approved", "sender_name": "Mike (linux)",
+            "sender_node_id": author_node_id, "message_id": "m-live-1",
+            "timestamp": TIMESTAMP, "mentions": []}
+    rewrite = _signed_payload(author_node_id, CommitSigner(author_node_id, key),
+                              "transfer denied")
+    receiver = _ReceiverOnDisk(SELF, [SELF, author_node_id], monkeypatch, tmp_path)
+
+    await GroupTextHandler(service=receiver).handle(author_node_id, held)
+    assert receiver.conversation_monitors, "the first frame loaded the group's monitor"
+    # As between restarts: the monitor is gone from the map, and the session's
+    # dedup set with it. What the node holds lives on disk.
+    receiver.conversation_monitors.clear()
+    receiver._processed_message_ids.clear()
+    assert receiver._history_path.exists(), "the held record is on disk"
+
+    await GroupTextHandler(service=receiver).handle(author_node_id, rewrite)
+
+    rows = store.for_conversation(GROUP)
+    assert len(rows) == 1, "the rewrite is named although no monitor was loaded"
+    assert rows[0]["reason"] == "conflict"
+    assert rows[0]["transport_node_id"] == author_node_id
+    assert rows[0]["text"] == "transfer denied"
+    events = _rejected_events(receiver)
+    assert len(events) == 1 and events[0] == rows[0]
+    monitor = receiver.conversation_monitors[GROUP]
+    assert [m["id"] for m in monitor.message_history] == ["m-live-1"], (
+        "one record of that id in the history, and it is the held copy"
+    )
+    assert monitor.message_history[0]["content"] == "transfer approved"
+    assert receiver.p2p_manager.sent == [], "nothing was answered or relayed"
+
+
+@pytest.mark.asyncio
+async def test_a_plain_duplicate_is_still_skipped_before_the_monitor_is_loaded(
+        tmp_path, monkeypatch, store):
+    """The get-or-create opens no second door: a frame whose id is held with
+    the same content falls to the dedup, as it always did, and one record
+    stays in the history."""
+    author_node_id, key = _author_key()
+    held = {"group_id": GROUP, "text": "transfer approved", "sender_name": "Mike (linux)",
+            "sender_node_id": author_node_id, "message_id": "m-live-1",
+            "timestamp": TIMESTAMP, "mentions": []}
+    receiver = _ReceiverOnDisk(SELF, [SELF, author_node_id], monkeypatch, tmp_path)
+
+    await GroupTextHandler(service=receiver).handle(author_node_id, dict(held))
+    receiver.conversation_monitors.clear()
+    receiver._processed_message_ids.clear()
+
+    await GroupTextHandler(service=receiver).handle(author_node_id, dict(held))
+
+    assert store.for_conversation(GROUP) == [], "a plain duplicate is not an accusation"
+    assert _rejected_events(receiver) == []
+    monitor = receiver.conversation_monitors[GROUP]
+    assert [m["id"] for m in monitor.message_history] == ["m-live-1"]
+    assert receiver.p2p_manager.sent == []
+
+
+@pytest.mark.asyncio
+async def test_an_outsiders_rewrite_of_a_held_record_gets_no_row_a_members_does(
+        tmp_path, monkeypatch, store, caplog):
+    """The member gate holds for the conflict row too. An outsider's frame can
+    pass the signature step unverified and name a member as its author, so the
+    author check says yes — and without this gate the outsider's text stood in
+    the chat as a red `conflict` row. Relayed by a member, the same rewrite is
+    named; relayed by the outsider, it falls to the dedup, as before there was
+    a conflict, with one warning that carries none of the text."""
+    import logging
+
+    author_node_id, key = _author_key()
+    stranger_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    stranger = CommitSigner("dpc-node-" + "c" * 32, stranger_key)
+    # Signed by a stranger over the correct hash and claiming the member as
+    # its signer: with no certificate cached this passes as `unverified`.
+    rewrite = _signed_payload(author_node_id, stranger, "transfer denied")
+    assert rewrite["signer_node_id"] == author_node_id
+    held = {"group_id": GROUP, "text": "transfer approved", "sender_name": "Mike (linux)",
+            "sender_node_id": author_node_id, "message_id": "m-live-1",
+            "timestamp": TIMESTAMP, "mentions": []}
+    caplog.set_level(logging.WARNING, logger=HANDLER_LOGGER)
+
+    # Relayed by a node outside the roster: no row, no event, one warning.
+    outsider_receiver = _Receiver(SELF, author_node_id, monkeypatch)  # members: SELF, author
+    await GroupTextHandler(service=outsider_receiver).handle(author_node_id, dict(held))
+    await GroupTextHandler(service=outsider_receiver).handle(OUTSIDER, rewrite)
+
+    assert store.for_conversation(GROUP) == [], "no row for an outsider's rewrite"
+    assert _rejected_events(outsider_receiver) == []
+    drops = [r.getMessage() for r in caplog.records if "not a member" in r.getMessage()]
+    assert len(drops) == 1 and "m-live-1" in drops[0]
+    assert all("transfer denied" not in (r.getMessage() or "") for r in caplog.records)
+    # And the frame fell to the dedup: the held record is the only one stored.
+    monitor = outsider_receiver.conversation_monitors[GROUP]
+    assert [m["id"] for m in monitor.message_history] == ["m-live-1"]
+    assert monitor.message_history[0]["content"] == "transfer approved"
+    relayed = [msg for _peer, msg in outsider_receiver.p2p_manager.sent
+               if msg.get("command") == "GROUP_TEXT"]
+    assert relayed == [], "the outsider's rewrite was relayed to nobody"
+
+    # The same rewrite relayed by a member: one row naming the member.
+    member_relay = _Receiver(RELAY, author_node_id, monkeypatch)  # members: RELAY, author
+    await GroupTextHandler(service=member_relay).handle(author_node_id, dict(held))
+    await GroupTextHandler(service=member_relay).handle(RELAY, rewrite)
+
+    rows = store.for_conversation(GROUP)
+    assert len(rows) == 1
+    assert rows[0]["reason"] == "conflict"
+    assert rows[0]["transport_node_id"] == RELAY
+    assert rows[0]["text"] == "transfer denied"
+    assert len(_rejected_events(member_relay)) == 1

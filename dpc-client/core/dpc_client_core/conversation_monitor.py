@@ -873,6 +873,9 @@ class ConversationMonitor:
         # The rows the last merge_history kept in the rejected-records store
         # (rejected_records), one per refused record; the UI event's payload.
         self.last_merge_recorded: List[Dict[str, Any]] = []
+        # The rows the last import_history kept the same way (the 1:1 route's
+        # copy of last_merge_recorded, read by ChatHistoryResponseHandler).
+        self.last_import_recorded: List[Dict[str, Any]] = []
         # How many records the last merge_history kept as conflicts (a known id
         # with a different content); the rows themselves sit in
         # last_merge_recorded, never in last_merge_rejected (retry_votes).
@@ -3552,7 +3555,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             return False
         return self._file_description_verdict(description) != FILE_REJECTED
 
-    def import_history(self, messages: List[Dict[str, Any]]):
+    def import_history(self, messages: List[Dict[str, Any]],
+                       *, transport_node_id: Optional[str] = None):
         """Import conversation history received from peer
 
         Replaces current history with received messages.
@@ -3560,7 +3564,18 @@ PARTICIPANTS' CULTURAL CONTEXTS:
 
         Args:
             messages: List of message dicts from export_history()
+            transport_node_id: The node that handed the batch over, named by
+                the refused records this import keeps (the sender of the
+                answer, as the merge route names it)
+
+        Each record the checks refuse is also kept in the rejected-records
+        store (arrived `sync`) in ONE write, and the rows are left in
+        `last_import_recorded` for the caller to tell the UI — except a
+        refusal of a copy this node already holds (`holds_identical`), which
+        is not news twice: the record stands in the history, so the refusal
+        makes no row. A wholly refused import leaves its rows too.
         """
+        self.last_import_recorded: List[Dict[str, Any]] = []
         if not messages:
             logger.info("No messages to import")
             return
@@ -3572,13 +3587,22 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         # peer cannot empty a conversation by answering with records that fail.
         accepted = []
         refused = 0
+        refused_rows: List[Dict[str, Any]] = []
         for msg in messages:
-            checked, verdict = self._verify_incoming(msg)
+            refusal: Dict[str, Any] = {}
+            checked, verdict = self._verify_incoming(msg, refusal)
             if checked is None:
                 logger.warning("Rejected imported message %s: %s", msg.get("id", "?"), verdict)
                 refused += 1
+                if not self.holds_identical(msg.get("id"), msg):
+                    refused_rows.append(self._rejected_row(msg, refusal, transport_node_id))
                 continue
             accepted.append(checked)
+
+        # Kept before the all-refused return, so an import where nothing
+        # passed still leaves its rows; one record_many, so a batch of N
+        # refusals costs one write of the live file.
+        self.last_import_recorded = self._keep_rejected_many(refused_rows)
 
         if not accepted:
             logger.error(
@@ -4642,6 +4666,29 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             return False
         return copies_differ(held, {"content": content, "content_hash": content_hash})
 
+    def holds_identical(self, message_id, record: Dict[str, Any]) -> bool:
+        """Whether this node already holds a record of that id with that content.
+
+        `copies_differ` decides, so "identical" is its word: the texts match,
+        and where both copies carry a `content_hash` the two match. The
+        arriving side is whatever the route hands over — a history record
+        (`content`) or a live payload (`text`) — and the held copy is never
+        changed by the asking. A refusal of a copy this node already holds is
+        not news twice: the record stands in the history beside where the row
+        would sit, so the refusal makes no row and no event, while the
+        refusal itself (log line, counts) stands as before.
+        """
+        if not message_id or message_id not in self.message_ids:
+            return False
+        held = next((m for m in self.message_history if m.get("id") == message_id), None)
+        if held is None:
+            return False
+        content = record.get("content")
+        if content is None:
+            content = record.get("text")
+        return not copies_differ(held, {"content": content,
+                                        "content_hash": record.get("content_hash")})
+
     def merge_history(self, remote_messages: List[Dict[str, Any]],
                       *, transport_node_id: Optional[str] = None) -> int:
         """Merge remote messages with local history
@@ -4662,8 +4709,11 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             verdict), so a caller waiting for a specific record can learn it
             will never come. Each refused record is also kept in the
             rejected-records store (`rejected_records`, arrived `sync`) and its
-            row is left in `last_merge_recorded` for the caller to tell the UI.
-            A record of a known id whose content differs from the held copy is
+            row is left in `last_merge_recorded` for the caller to tell the UI —
+            except a refusal of a copy this node already holds
+            (`holds_identical`), which is not news twice and makes no row. All
+            the batch's rows are kept in ONE write after the loop. A record of
+            a known id whose content differs from the held copy is
             a conflict, not a refusal: it is kept the same way (reason
             `conflict`) but never listed in `last_merge_rejected`, which
             `retry_votes` would ask the peer for again on every sync; its count
@@ -4681,6 +4731,10 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         self.last_merge_archived = 0
         boundary = self.live_history_boundary
         older: List[Dict[str, Any]] = []
+        # The batch's kept-refusal rows as keyword dicts, in loop order; ONE
+        # record_many after the loop, so a batch of N refusals costs one write
+        # of the live file instead of N rewrites on the event loop.
+        refused_rows: List[Dict[str, Any]] = []
         for msg in remote_messages:
             refused: Dict[str, Any] = {}
             checked, verdict = self._verify_incoming(msg, refused)
@@ -4694,9 +4748,12 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                     "sender_name": msg.get("sender_name"),
                     "verdict": verdict,
                 })
-                kept = self._keep_rejected(msg, refused, transport_node_id)
-                if kept is not None:
-                    self.last_merge_recorded.append(kept)
+                # Not news twice: the id is already held with this very
+                # content, so the refusal adds nothing the history does not
+                # show. The refusal itself stands — log line and count above
+                # are untouched — but no row and no event name it.
+                if not self.holds_identical(msg.get("id"), msg):
+                    refused_rows.append(self._rejected_row(msg, refused, transport_node_id))
                 continue
             # The strip is the storing node's own and unsigned: a peer's is not kept.
             checked.pop("speed_summary", None)
@@ -4735,9 +4792,13 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 # every sync. The row still reaches the UI through
                 # last_merge_recorded, like every refused record's.
                 conflicts += 1
-                kept = self._keep_rejected(checked, {"reason": "conflict"}, transport_node_id)
-                if kept is not None:
-                    self.last_merge_recorded.append(kept)
+                refused_rows.append(
+                    self._rejected_row(checked, {"reason": "conflict"}, transport_node_id))
+
+        # The whole batch's rows in one write; the kept entries, in loop order,
+        # are what the caller broadcasts. (`conflict` can never be a
+        # not-news-twice case: it fired precisely because the copies differ.)
+        self.last_merge_recorded = self._keep_rejected_many(refused_rows)
 
         if rejected:
             logger.warning("Merge refused %d of %d records", rejected, len(remote_messages))
@@ -4767,40 +4828,53 @@ PARTICIPANTS' CULTURAL CONTEXTS:
 
         return added
 
-    def _keep_rejected(self, message: Dict[str, Any], refused: Dict[str, Any],
-                       transport_node_id: Optional[str]) -> Optional[Dict[str, Any]]:
-        """Keep one refused merge record in the rejected-records store.
+    def _rejected_row(self, message: Dict[str, Any], refused: Dict[str, Any],
+                      transport_node_id: Optional[str]) -> Dict[str, Any]:
+        """One refused record's keyword arguments for the store.
 
         The same mapping the live path keeps (`GroupTextHandler.
         _keep_rejected_record`), arrived `sync`, the text being the record's
-        `content`. Synchronous: `merge_history` has no loop to keep free. A
-        store that fails is logged and swallowed — the refusal stands either
-        way — and None comes back so the caller keeps no row for it.
+        `content`. The reason is read as `refused.get("reason") or "unnamed"`:
+        a refusal whose dict carries no word is still kept, named `unnamed` —
+        refused, and this build did not say why.
         """
+        return dict(
+            conversation_id=self.conversation_id,
+            reason=refused.get("reason") or "unnamed",
+            arrived="sync",
+            transport_node_id=transport_node_id,
+            record_id=message.get("id"),
+            claimed_content_hash=message.get("content_hash"),
+            computed_content_hash=refused.get("computed_content_hash"),
+            record_timestamp=message.get("timestamp"),
+            claimed_sender_node_id=message.get("sender_node_id"),
+            claimed_sender_name=message.get("sender_name"),
+            claimed_sender_type=message.get("sender_type"),
+            claimed_agent_owner=message.get("agent_owner"),
+            signer_node_id=message.get("signer_node_id"),
+            signature=message.get("signature"),
+            preimage_version=message.get("preimage_version"),
+            text=message.get("content"),
+        )
+
+    def _keep_rejected_many(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Keep a batch of refused records in the store, ONE write for all.
+
+        `rows` are `_rejected_row` keyword dicts; the answer is the kept
+        entries in the rows' order, for the caller to hand the UI. An empty
+        batch writes nothing. A store that fails is logged and swallowed — the
+        refusals stand either way — and an empty list comes back so the caller
+        broadcasts no rows for them.
+        """
+        if not rows:
+            return []
         try:
-            entry, _is_new = rejected_records.get_store().record(
-                conversation_id=self.conversation_id,
-                reason=refused["reason"],
-                arrived="sync",
-                transport_node_id=transport_node_id,
-                record_id=message.get("id"),
-                claimed_content_hash=message.get("content_hash"),
-                computed_content_hash=refused.get("computed_content_hash"),
-                record_timestamp=message.get("timestamp"),
-                claimed_sender_node_id=message.get("sender_node_id"),
-                claimed_sender_name=message.get("sender_name"),
-                claimed_sender_type=message.get("sender_type"),
-                claimed_agent_owner=message.get("agent_owner"),
-                signer_node_id=message.get("signer_node_id"),
-                signature=message.get("signature"),
-                preimage_version=message.get("preimage_version"),
-                text=message.get("content"),
-            )
+            kept = rejected_records.get_store().record_many(rows)
         except Exception:
-            logger.warning("The refused record %s could not be kept in the "
-                           "rejected-records store", message.get("id", "?"), exc_info=True)
-            return None
-        return entry
+            logger.warning("%d refused record(s) could not be kept in the "
+                           "rejected-records store", len(rows), exc_info=True)
+            return []
+        return [entry for entry, _is_new in kept]
 
     def restore_chronological_order(self) -> bool:
         """Put the history back in time order, re-chaining if anything moved.

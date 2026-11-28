@@ -60,6 +60,11 @@ describe('rejectedReasonText', () => {
     expect(rejectedReasonText('conflict')).toBe(
       'the same id arrived with different content; the copy held here is kept');
   });
+
+  it('says what unnamed means: refused, and this build did not name the reason', () => {
+    expect(rejectedReasonText('unnamed')).toBe(
+      'refused; this build did not name the reason');
+  });
 });
 
 describe('rejectedRecordTime', () => {

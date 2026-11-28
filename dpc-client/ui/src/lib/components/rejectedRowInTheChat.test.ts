@@ -153,8 +153,11 @@ describe('the group_record_rejected event in coreService', () => {
 });
 
 describe('the history panel loads the rejected rows with the newest page', () => {
-  it('calls loadRejectedRecords once, for the opened group chat', () => {
-    expect(historyPanel).toMatch(/reqChatId\.startsWith\('group-'\)\) loadRejectedRecords\(reqChatId\);/);
+  it('calls loadRejectedRecords once, for every opened chat', () => {
+    // Every chat, not only a group's: a 1:1 conversation refuses records too
+    // (its import route keeps them), so the old group-only gate is gone.
+    expect(historyPanel).toMatch(/loadRejectedRecords\(reqChatId\);/);
+    expect(historyPanel).not.toMatch(/startsWith\('group-'\)[^\n]*loadRejectedRecords/);
     // Once means the import aside there is no second call site — in
     // particular none in the load-older path, which speaks of chatId.
     expect([...historyPanel.matchAll(/loadRejectedRecords\(/g)]).toHaveLength(1);
