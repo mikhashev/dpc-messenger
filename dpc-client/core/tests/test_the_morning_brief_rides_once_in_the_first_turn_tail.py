@@ -69,7 +69,7 @@ def _everything(messages):
 
 
 REC1 = {"id": "u1", "msg_index": 1, "timestamp": "2026-11-10T10:00:00+00:00",
-        "sender_name": "Mike", "content": "good morning"}
+        "sender_name": "Mike", "content": "good morning", "sender_type": "human"}
 HISTORY = [
     {"id": "u1", "role": "user", "content": "good morning", "sender_type": "human",
      "sender_name": "Mike", "msg_index": 1, "timestamp": REC1["timestamp"]},

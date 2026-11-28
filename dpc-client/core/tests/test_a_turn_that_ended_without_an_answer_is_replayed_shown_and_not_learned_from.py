@@ -88,7 +88,8 @@ def test_a_marked_record_is_the_assistants_turn_and_no_two_user_turns_stand_toge
 def test_a_failed_turn_goes_back_as_its_first_line_capped(tmp_path):
     failed = _turns(tmp_path / CID, HISTORY)[1]["content"]
 
-    assert failed == "[#2 | 10:00:02 | Ark] " + ERROR_BODY.splitlines()[0][:FAILED_TURN_REPLAY_CHARS]
+    assert failed == "[#2 | 10:00:02 | Ark | node | unsigned, older format] " \
+        + ERROR_BODY.splitlines()[0][:FAILED_TURN_REPLAY_CHARS]
     assert "<html>" not in failed and "Traceback" not in failed
     assert history_body(HISTORY[1]) == ERROR_BODY.splitlines()[0][:200]
     assert history_body(HISTORY[3]) == HISTORY[3]["content"]

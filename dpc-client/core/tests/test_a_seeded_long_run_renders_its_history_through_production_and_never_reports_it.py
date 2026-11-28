@@ -571,6 +571,7 @@ def test_a_deep_seeds_earlier_records_reach_the_prompt_through_production_before
     assert [h["role"] for h in history] == ["assistant", "user", "user", "user", "assistant"]
     for rec, h in zip(seed["messages"][:5], history):
         assert h["content"] == context_module.history_prefix(rec) + rec["content"]
-    assert history[0]["content"].startswith("[10:02:00 | Johnny] "), "no index on an earlier record"
+    assert history[0]["content"].startswith(
+        "[10:02:00 | Johnny | agent | unsigned, older format] "), "no index on an earlier record"
     assert history[3]["content"].startswith("[#1 | ")
     assert m["engine_method"] == S.METHOD_CALIBRATED

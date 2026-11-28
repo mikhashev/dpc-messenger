@@ -847,6 +847,14 @@ class DpcAgent:
                         "sender_name": _rec.get("sender_name"),
                         "content": _rec.get("content"),
                         "attachments": _rec.get("attachments"),
+                        # The three parts of the marker the stored record
+                        # carries, or the current message renders a different
+                        # kind and verdict than the same record replayed as
+                        # history next turn — a prefix broken on this very
+                        # message.
+                        "sender_type": _rec.get("sender_type"),
+                        "verification": _rec.get("verification"),
+                        "author_kind": _rec.get("author_kind"),
                     }
                     break
         annotation_store = SentAnnotationStore(self.agent_root)

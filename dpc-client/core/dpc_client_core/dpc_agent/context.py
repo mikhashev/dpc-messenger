@@ -862,10 +862,50 @@ def derive_history_role(
     return "user"
 
 
+# The kind half of the marker: who wrote the line. "external agent" comes only
+# from the record's stored `author_kind` — decided once at arrival against the
+# group's `ext:` registrations (GroupTextHandler), never re-derived at render
+# time, so a tag removed later does not relabel old lines. Everything else is
+# the record's own `sender_type`, and a record that carries none says only
+# which node wrote it.
+_KIND_WORDS_BY_SENDER_TYPE = {"human": "human", "agent": "agent"}
+
+# The verdict half: whether the record was checked, in the words the chat row
+# and the glossary already use (ui messageVerdict.ts; `local_wake_sender` for
+# this node's own). A word this build does not know is shown as itself: hiding
+# it would turn an unknown verdict into a clean one.
+_VERDICT_WORDS = {
+    "verified": "signature verified",
+    "unverified": "awaiting certificate",
+    "legacy": "unsigned, older format",
+    "own": "written on this node",
+}
+
+
+def _author_kind_word(record: Dict[str, Any]) -> str:
+    kind = _KIND_WORDS_BY_SENDER_TYPE.get(record.get("sender_type"), "node")
+    if record.get("author_kind") == "external agent":
+        return "external agent"
+    return kind
+
+
+def _verdict_word(record: Dict[str, Any]) -> str:
+    verdict = record.get("verification") or "legacy"
+    return _VERDICT_WORDS.get(verdict, verdict)
+
+
 def history_prefix(record: Dict[str, Any]) -> str:
-    """`[#idx | HH:MM:SS | sender] ` — the marker every history line carries, and
-    since (F) the marker the current message carries too. One function so the two
-    renderings cannot drift apart: a byte of difference here is a cold prefill."""
+    """`[#idx | HH:MM:SS | sender | kind | verdict] ` — the marker every history
+    line carries, and since (F) the marker the current message carries too. One
+    function so the two renderings cannot drift apart: a byte of difference
+    here is a cold prefill.
+
+    The last two parts are the two facts a name alone never carried
+    (A-HISTORY-LINE-DOES-NOT-SAY-WHETHER-ITS-AUTHOR-CAN-DECIDE): who wrote the
+    line — human, agent, external agent, node — and whether it was checked, the
+    signature verdict's own words. Two separate parts, never one. Empty leading
+    parts are skipped as they always were; the kind and the verdict never are,
+    because a line without them is a line that hides its author's nature."""
     msg_index = record.get("msg_index", "")
     timestamp = record.get("timestamp", "") or ""
     sender = record.get("sender_name", "") or ""
@@ -875,6 +915,8 @@ def history_prefix(record: Dict[str, Any]) -> str:
         prefix_parts.append(ts_display)
     if sender:
         prefix_parts.append(sender)
+    prefix_parts.append(_author_kind_word(record))
+    prefix_parts.append(_verdict_word(record))
     return f"[{' | '.join(p for p in prefix_parts if p)}] "
 
 

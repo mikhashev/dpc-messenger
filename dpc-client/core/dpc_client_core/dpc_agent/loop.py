@@ -860,8 +860,9 @@ _ROLE_BOUNDARY_PATTERNS = ["\n[USER]\n", "\n[ASSISTANT]\n", "\n[SYSTEM]\n", "[US
 # it loses what follows, by name in the log.
 _TOOL_RESPONSE_OPENER = re.compile(r"<tool_response\s*>", re.IGNORECASE)
 
-# `[#74 | 06:42:57 | Johnny]` — the marker `context.history_prefix` puts on every
-# history line, the reader's own past turns included, which is why a model emits it
+# `[#74 | 06:42:57 | Johnny | human | signature verified]` — the marker
+# `context.history_prefix` puts on every history line, the reader's own past
+# turns included, which is why a model emits it
 # as if it were its own: it has only ever seen its words wearing it.
 #
 # It has to be stripped rather than tolerated, because it compounds. The marker the

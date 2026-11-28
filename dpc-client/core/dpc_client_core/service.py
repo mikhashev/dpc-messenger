@@ -38,6 +38,7 @@ from .firewall import KNOWLEDGE_EXTRACTION_KEY, NODE_ID_RE, VENDOR_PROVIDER_TYPE
 from .dpc_agent.pricing import vendor_ceiling_currency
 from . import node_ledger
 from . import rejected_records
+from .author_kind import arrival_author_kind
 from .hub_client import HubClient
 from .p2p_manager import P2PManager, peer_proof
 from .processed_message_ids import ProcessedMessageIds
@@ -8708,6 +8709,11 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             mention_depth=mention_depth or None,
             speed_summary=speed_summary or None,
             stop_notes=stop_notes or None,
+            # The writer's kind, as every peer will store it for this post
+            # (GroupTextHandler asks the same of our registrations): a bridge
+            # registered as an `ext:` agent is an external agent here too,
+            # not only on the nodes that receive the post.
+            author_kind=arrival_author_kind(group, node_id, agent_name, "agent"),
         ))
         monitor.save_history()
 

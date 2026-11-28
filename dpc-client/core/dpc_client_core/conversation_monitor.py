@@ -793,6 +793,12 @@ class Message:
     # Outside every hash and never from the wire, like `speed_summary`: the Stop lines of
     # this node's own agent turn (add_message `stop_notes`).
     stop_notes: Optional[List[Dict[str, Any]]] = None
+    # Outside every hash and never from the wire, like `verification`: the
+    # writer's kind as this node decided it at arrival — "external agent" for a
+    # sender registered as an `ext:` agent of the group. Absent for everything
+    # else; the kind is then read off `sender_type` at render time
+    # (add_message `author_kind`).
+    author_kind: Optional[str] = None
 
 
 class ConversationMonitor:
@@ -1007,7 +1013,8 @@ class ConversationMonitor:
                         verification=getattr(message, "verification", None),
                         mention_depth=getattr(message, "mention_depth", None),
                         speed_summary=getattr(message, "speed_summary", None),
-                        stop_notes=getattr(message, "stop_notes", None))
+                        stop_notes=getattr(message, "stop_notes", None),
+                        author_kind=getattr(message, "author_kind", None))
         logger.debug(f"Added message to history: role={role}, text_len={len(message.text)}")
 
         # Only run automatic detection if enabled
@@ -2465,7 +2472,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                     telegram_chat_id: Optional[str] = None,
                     speed_summary: Optional[Dict[str, Any]] = None,
                     stop_notes: Optional[List[Dict[str, Any]]] = None,
-                    verification: Optional[str] = None):
+                    verification: Optional[str] = None,
+                    author_kind: Optional[str] = None):
         """Add a message to the conversation history
 
         Args:
@@ -2502,6 +2510,16 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 verdict the caller checked (verified / unverified / legacy) and
                 is never stamped "own" here; without one passed, it gets no key
                 at all rather than a guess. An explicit value wins either way.
+            author_kind: The writer's kind as this node decided it at arrival:
+                "external agent" for a post whose sender is registered as an
+                `ext:` agent of the group (the stamp the group paths put on the
+                ConvMessage, and the merge callback's answer). Absent for
+                everything else — the kind is then read off `sender_type` at
+                render time — and never re-derived later, so a tag removed
+                after arrival does not relabel old lines. Outside both hashes
+                like `verification`, and never exported: it is this node's own
+                label, unsigned, and a peer must not be able to plant one in
+                this node's prompt.
 
         Note: This also adds to message_buffer and full_conversation for knowledge extraction.
         thinking and streaming_raw are stored in history.json but excluded from knowledge extraction.
@@ -2625,6 +2643,15 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             message_dict["verification"] = verification
         elif signature_fields is None:
             message_dict["verification"] = "own"
+
+        # The writer's kind, set after both hashes on purpose, like the verdict
+        # above: `chain_hash_for` reads six named fields and
+        # `message_content_hash` named arguments, so this key enters neither
+        # wherever it sits. Decided once here, at arrival, and never from the
+        # registrations later — and never exported (export_history ships
+        # neither this node's labels nor anything else unsigned).
+        if author_kind is not None:
+            message_dict["author_kind"] = author_kind
 
         if speed_summary:
             message_dict["speed_summary"] = dict(speed_summary)
@@ -4708,7 +4735,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                                         "content_hash": record.get("content_hash")})
 
     def merge_history(self, remote_messages: List[Dict[str, Any]],
-                      *, transport_node_id: Optional[str] = None) -> int:
+                      *, transport_node_id: Optional[str] = None,
+                      author_kind_of=None) -> int:
         """Merge remote messages with local history
 
         Unlike import_history(), this method:
@@ -4720,6 +4748,15 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             remote_messages: List of message dicts from peer
             transport_node_id: The node that handed the batch over (None when
                 the caller cannot name one, as the 1:1 path cannot)
+            author_kind_of: Optional callable(record) -> the writer's kind or
+                None, asked once per accepted record by a caller that knows the
+                group (GroupHistoryResponseHandler passes one reading the
+                group's `ext:` registrations). The monitor knows what a group
+                is not; the answer it stores is the record's `author_kind`,
+                decided at this arrival and never re-derived. Whatever the
+                callback says also overwrites any `author_kind` found on the
+                arriving record: the key never travels, so one found there was
+                planted by a peer.
 
         Returns:
             Count of new messages added to the live history. The records
@@ -4782,6 +4819,15 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             # description over the one this node verified (found in the second
             # review by a fresh subagent, 2026-11-20).
             checked = without_file_verdicts(checked)
+            # The writer's kind, asked of the caller's callback here at arrival
+            # and never off the wire: the key never travels (export_history),
+            # so one found on an arriving record was put there by a peer, and
+            # it goes whatever the callback says.
+            kind = author_kind_of(checked) if author_kind_of is not None else None
+            if kind is not None:
+                checked = dict(checked, author_kind=kind)
+            elif "author_kind" in checked:
+                checked = {k: v for k, v in checked.items() if k != "author_kind"}
             # Verified first, so a record refused by signature is refused on
             # both routes.
             if boundary and is_before_boundary(checked, boundary):

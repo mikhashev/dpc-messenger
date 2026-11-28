@@ -26,6 +26,7 @@ from ..conversation_monitor import (
     same_moment,
 )
 from .. import rejected_records
+from ..author_kind import arrival_author_kind, merge_stamp_for
 from .voice_transcription_handler import settle_parked_transcriptions
 from .group_access import may_share_group, off_the_roster, refuse_group_access
 from ..firewall import is_blocked_by
@@ -685,6 +686,12 @@ class GroupTextHandler(MessageHandler):
                 # names the check that found nothing to recompute, and leaving
                 # it off would let add_message mark a peer's record "own".
                 verification=verification,
+                # The writer's kind, decided against the group's registrations
+                # as this node holds them at arrival and never re-derived.
+                # Only an external agent needs a stored fact; everything else
+                # is read off `sender_type` when the line is rendered.
+                author_kind=arrival_author_kind(
+                    group, sender_node_id, sender_name, payload.get("sender_type")),
                 # Only where the author's signature covers it.
                 mention_depth=(
                     payload.get("mention_depth")
@@ -1276,6 +1283,16 @@ class GroupHistoryResponseHandler(MessageHandler):
     def command_name(self) -> str:
         return "GROUP_HISTORY_RESPONSE"
 
+    def _arrival_author_kind_of(self, group_id):
+        """The merge route's stamp: a callback answering the writer's kind of
+        each arriving record from the group's registrations as this node holds
+        them at the batch's arrival (`author_kind.merge_stamp_for`). The monitor
+        knows what a group is not; this handler knows the group manager, and
+        the callback is the seam between the two."""
+        group = (self.service.group_manager.get_group(group_id)
+                 if self.service.group_manager else None)
+        return merge_stamp_for(group)
+
     async def handle(self, sender_node_id: str, payload: Dict[str, Any]) -> Optional[Any]:
         """
         Handle GROUP_HISTORY_RESPONSE message.
@@ -1355,7 +1372,8 @@ class GroupHistoryResponseHandler(MessageHandler):
             # merge_history returns a count; which records it added is read off
             # the ids, with no await between the two reads, so a second answer
             # arriving a few ms later finds them present and adds nothing.
-            added = monitor.merge_history(history, transport_node_id=sender_node_id)
+            added = monitor.merge_history(history, transport_node_id=sender_node_id,
+                                          author_kind_of=self._arrival_author_kind_of(group_id))
             if added:
                 incoming = {m.get("id") for m in history if isinstance(m, dict)}
                 merged = [m for m in getattr(monitor, "message_history", [])

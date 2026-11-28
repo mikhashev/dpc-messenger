@@ -272,7 +272,8 @@ def test_a_filename_cannot_end_the_marker_or_start_a_line_of_its_own():
 
 def test_the_prefix_is_not_touched_by_the_marker():
     rec = _record([KEPT])
-    assert (history_prefix(rec) + history_body(rec)).startswith("[#3 | 02:11:03 | User] what is this?")
+    assert (history_prefix(rec) + history_body(rec)).startswith(
+        "[#3 | 02:11:03 | User | node | unsigned, older format] what is this?")
 
 
 def test_a_later_turn_of_the_agent_reads_the_marker_and_the_image_turn_matches_its_replay(tmp_path):
