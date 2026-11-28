@@ -192,7 +192,9 @@ async def test_the_removed_nodes_signed_post_is_refused_at_the_creator_and_not_s
 @pytest.mark.asyncio
 async def test_a_removed_nodes_post_relayed_by_a_member_is_dropped_and_the_member_is_not_told(creator, caplog):
     """A member whose roster is stale stored and relayed it; the creator drops it
-    and says nothing to the member, which is not the one refused."""
+    and says nothing to the member, which is not the one refused. The person is
+    told: a member's relay of a post whose author is off the roster is kept as
+    a rejected record (reason `not_a_member`) naming the member that passed it."""
     removed_id, signer = creator.removed
     member_id = creator.member[0]
     gid = creator.group.group_id
@@ -201,7 +203,8 @@ async def test_a_removed_nodes_post_relayed_by_a_member_is_dropped_and_the_membe
         await creator.handler.handle(member_id, _agent_post(gid, removed_id, signer))
 
     assert creator.service.stored == []
-    creator.service.local_api.broadcast_event.assert_not_awaited()
+    shown = [c.args[0] for c in creator.service.local_api.broadcast_event.await_args_list]
+    assert shown == ["group_record_rejected"], "one red row, and no group_text_received"
     assert _frames(creator.service) == []
     assert any("relayed by" in r.getMessage() and removed_id[:20] in r.getMessage()
                for r in caplog.records), [r.getMessage() for r in caplog.records]

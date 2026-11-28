@@ -65,6 +65,11 @@ describe('rejectedReasonText', () => {
     expect(rejectedReasonText('unnamed')).toBe(
       'refused; this build did not name the reason');
   });
+
+  it('says what not_a_member is: the words name the member that relayed it', () => {
+    expect(rejectedReasonText('not_a_member')).toBe(
+      'its author is not a member of this group; a member relayed it');
+  });
 });
 
 describe('rejectedRecordTime', () => {

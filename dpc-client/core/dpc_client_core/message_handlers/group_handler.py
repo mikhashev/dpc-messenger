@@ -523,6 +523,15 @@ class GroupTextHandler(MessageHandler):
                     str(payload.get("message_id"))[:8], group_id, sender_node_id[:20],
                     str(author_node_id)[:20], verification,
                 )
+                # A member's handover only, like every red row: what a node
+                # outside the roster hands over is dropped as it always was,
+                # or that node could put its own text into the chat as a row.
+                # The row names the member that relayed the post, not the
+                # author as a fault — the claimed author is the record's
+                # say-so; the member is what this node watched hand it over.
+                if self._delivered_by_member(group_id, transport_node_id):
+                    await self._keep_rejected_record(
+                        transport_node_id, group_id, payload, text, {"reason": "not_a_member"})
             return None
         if verification == "unverified" and author_node_id != sender_node_id:
             # Stored anyway — refusing on first contact would be a denial of

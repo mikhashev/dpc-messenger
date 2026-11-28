@@ -1,8 +1,9 @@
 """The refusals this node has made, kept where only this node reads them.
 
-A group record refused on arrival — its signature is wrong, or the
+A group record refused on arrival — its signature is wrong, the
 `reject_unsigned` setting refuses a record with no signature this node can
-check — is dropped: it never enters `message_history`, is never exported and
+check, or a member relayed a post whose author is not on the group's roster —
+is dropped: it never enters `message_history`, is never exported and
 never reaches an agent. Before this store the drop left one log line, and
 nobody could later ask what came, from where, when and why. Now every such
 refusal is also kept here as one row, and the open chat is told (`UI_EVENT`),
@@ -72,7 +73,7 @@ logger = logging.getLogger(__name__)
 
 REASONS = ("signer_mismatch", "content_hash_mismatch", "signature_check_failed",
            "invalid_signature", "unsigned", "unknown_preimage", "conflict",
-           "unnamed")
+           "not_a_member", "unnamed")
 PER_NODE_CAP = 100
 TOTAL_CAP = 1000
 TEXT_LIMIT = 2000        # characters of the refused record's text that are kept

@@ -6,7 +6,7 @@
 
 import type { RejectedRecord } from '$lib/types';
 
-// The eight reasons this node refuses a record for, as words a person can read
+// The nine reasons this node refuses a record for, as words a person can read
 // on the row. The codes are the backend's; two of them (unsigned,
 // unknown_preimage) are refusals by this node's own setting, not accusations
 // against the sender, and their words say so. Neither is `conflict`: nothing
@@ -22,6 +22,7 @@ export const REJECTED_REASON_TEXT: Record<RejectedRecord['reason'], string> = {
   unsigned: "no signature, refused by this node's setting",
   unknown_preimage: "signed over a format this node cannot check, refused by this node's setting",
   conflict: 'the same id arrived with different content; the copy held here is kept',
+  not_a_member: 'its author is not a member of this group; a member relayed it',
   unnamed: 'refused; this build did not name the reason',
 };
 

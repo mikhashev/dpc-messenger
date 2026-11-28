@@ -3245,8 +3245,10 @@ A message in a group: a human's, or an agent's.
    before steps 3-8: nothing is stored, relayed, shown or woken, and no dedup key is kept.
    When the author is the transport sender it is answered `GROUP_ACCESS_DENIED` with reason
    `not_a_member`; a relayed copy is dropped with a WARNING and the relaying member is told
-   nothing, since it is not the node refused. An `agents` entry is not membership: a removal
-   keeps it so a re-add restores it, and nothing writes one for a node outside `members`.
+   nothing, since it is not the node refused. A relayed copy handed over by a member is kept
+   as a **rejected record**, reason `not_a_member`, naming the member that relayed it. An
+   `agents` entry is not membership: a removal keeps it so a re-add restores it, and nothing
+   writes one for a node outside `members`.
    `unverified` where the author is not the transport sender: a `CERT_REQUEST` for the
    author goes to the transport sender.
 3. **Blocked author.** When the author or the `agent_owner` is in `blocked_nodes`, the

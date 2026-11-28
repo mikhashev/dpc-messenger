@@ -123,6 +123,15 @@ def _cert_bytes(node_id, key):
     return cert.public_bytes(serialization.Encoding.PEM)
 
 
+def _cache_the_certificate(tmp_path, monkeypatch, author_node_id, key):
+    """Point the verifier's home at the test's folder and cache the author's
+    certificate there, so the signature it checks is the author's own."""
+    monkeypatch.setattr(commit_integrity, "DPC_HOME_DIR", tmp_path)
+    (tmp_path / "peers").mkdir(exist_ok=True)
+    (tmp_path / "peers" / f"{author_node_id}.crt").write_bytes(
+        _cert_bytes(author_node_id, key))
+
+
 def _signed_payload(author_node_id, signer, text="no mentions here", **overrides):
     """A GROUP_TEXT as the author's node would send it."""
     payload = {
@@ -596,3 +605,80 @@ async def test_an_outsiders_rewrite_of_a_held_record_gets_no_row_a_members_does(
     assert rows[0]["transport_node_id"] == RELAY
     assert rows[0]["text"] == "transfer denied"
     assert len(_rejected_events(member_relay)) == 1
+
+
+# ---------------------------------------------------------------------------
+# A post whose author is off the roster: a member's relay of it is kept as a
+# rejected record (reason `not_a_member`) naming the member; a relay off the
+# roster keeps nothing, and the author itself is answered, not recorded.
+# ---------------------------------------------------------------------------
+
+def _a_post_by_an_author_off_the_roster(tmp_path, monkeypatch):
+    """A GROUP_TEXT honestly signed by the node it names as its author, whose
+    certificate is cached: the signature check says `verified`, so the roster
+    alone is what refuses it."""
+    author_node_id, key = _author_key()
+    _cache_the_certificate(tmp_path, monkeypatch, author_node_id, key)
+    return _signed_payload(author_node_id, CommitSigner(author_node_id, key)), author_node_id
+
+
+@pytest.mark.asyncio
+async def test_a_post_relayed_by_a_member_whose_author_is_off_the_roster_is_kept(
+        tmp_path, monkeypatch, store):
+    """The member check used to drop a relayed copy whose author is off the
+    roster with its WARNING and nothing else — the quietest way to push a
+    post into a group. A member's handover is now kept as a red row too, so
+    the person sees which of their own members passed it; the record itself
+    is still stored nowhere, relayed never, and nobody is answered."""
+    payload, author_node_id = _a_post_by_an_author_off_the_roster(tmp_path, monkeypatch)
+
+    receiver = _Receiver(SELF, RELAY, monkeypatch)  # members: SELF, RELAY
+    receiver._get_or_create_conversation_monitor(GROUP)
+    await GroupTextHandler(service=receiver).handle(RELAY, payload)
+
+    row = _one_row(store)
+    assert row["reason"] == "not_a_member"
+    assert row["transport_node_id"] == RELAY, "the row names the member that relayed it"
+    assert row["claimed_sender_node_id"] == author_node_id
+    assert row["text"] == payload["text"]
+    events = _rejected_events(receiver)
+    assert len(events) == 1 and events[0] == row
+    assert receiver.conversation_monitors[GROUP].message_history == []
+    assert receiver.p2p_manager.sent == [], "nothing was answered or relayed"
+
+
+@pytest.mark.asyncio
+async def test_the_same_post_from_a_relay_off_the_roster_too_keeps_nothing(
+        tmp_path, monkeypatch, store):
+    """Neither the author nor the node that handed the post over is on the
+    roster: no row, no event, nothing sent — what it was before the reason
+    existed."""
+    payload, _author_node_id = _a_post_by_an_author_off_the_roster(tmp_path, monkeypatch)
+
+    receiver = _Receiver(SELF, SELF, monkeypatch)  # members: SELF only
+    receiver._get_or_create_conversation_monitor(GROUP)
+    await GroupTextHandler(service=receiver).handle(OUTSIDER, payload)
+
+    assert store.for_conversation(GROUP) == []
+    assert receiver.local_api.events == []
+    assert receiver.p2p_manager.sent == []
+
+
+@pytest.mark.asyncio
+async def test_the_author_itself_off_the_roster_is_answered_and_never_recorded(
+        tmp_path, monkeypatch, store):
+    """The author-delivered case is what it always was: answered
+    GROUP_ACCESS_DENIED in the words `refuse_group_access` sends — a denial
+    is an answer, not a red row — and no row, no event, nothing else sent."""
+    payload, author_node_id = _a_post_by_an_author_off_the_roster(tmp_path, monkeypatch)
+
+    receiver = _Receiver(SELF, RELAY, monkeypatch)  # members: SELF, RELAY
+    receiver._get_or_create_conversation_monitor(GROUP)
+    await GroupTextHandler(service=receiver).handle(author_node_id, payload)
+
+    assert receiver.p2p_manager.sent == [
+        (author_node_id, {"command": "GROUP_ACCESS_DENIED",
+                          "payload": {"group_id": GROUP, "reason": "not_a_member"}}),
+    ], "refused to the author only, in the words the wire already uses"
+    assert store.for_conversation(GROUP) == []
+    assert receiver.local_api.events == []
