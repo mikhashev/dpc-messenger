@@ -554,6 +554,44 @@ async def test_a_plain_duplicate_is_still_skipped_before_the_monitor_is_loaded(
 
 
 @pytest.mark.asyncio
+async def test_a_refused_frame_of_a_record_this_node_holds_makes_no_row_before_the_monitor_is_loaded(
+        tmp_path, monkeypatch, store):
+    """The live keeper asked «already held?» through `conversation_monitors.get`,
+    and it runs before any get-or-create: with no monitor loaded the answer was
+    always «no», and a refused copy of a record this node holds stood as a red
+    row beside its own shown twin. The keeper loads the group's monitor the way
+    the conflict check does, and asks plainly."""
+    author_node_id, key = _author_key()
+    stranger_id, stranger_key = _author_key()
+    _cache_the_certificate(tmp_path, monkeypatch, author_node_id, key)
+    held = {"group_id": GROUP, "text": "transfer approved", "sender_name": "Mike (linux)",
+            "sender_node_id": author_node_id, "sender_type": "human", "message_id": "m-live-1",
+            "timestamp": TIMESTAMP, "mentions": []}
+    receiver = _ReceiverOnDisk(SELF, [SELF, author_node_id], monkeypatch, tmp_path)
+
+    await GroupTextHandler(service=receiver).handle(author_node_id, dict(held))
+    held_hash = receiver.conversation_monitors[GROUP].message_history[0].get("content_hash")
+    assert held_hash, "the premise: the held record carries the hash the frame will name"
+    # As between restarts: no monitor, no dedup set; what the node holds is on disk.
+    receiver.conversation_monitors.clear()
+    receiver._processed_message_ids.clear()
+
+    # The same record again, its hash signed by somebody else's key: the
+    # signature does not verify, so the frame is refused.
+    refused = dict(held, content_hash=held_hash, signer_node_id=author_node_id,
+                   preimage_version=PREIMAGE_VERSION,
+                   signature=CommitSigner(stranger_id, stranger_key).sign_commit(held_hash))
+    await GroupTextHandler(service=receiver).handle(author_node_id, refused)
+
+    assert receiver.conversation_monitors, "the keeper loaded the group's monitor to ask"
+    assert store.for_conversation(GROUP) == [], (
+        "a refused copy of a record this node holds is not news twice")
+    assert _rejected_events(receiver) == []
+    assert [m["id"] for m in receiver.conversation_monitors[GROUP].message_history] == ["m-live-1"]
+    assert receiver.p2p_manager.sent == []
+
+
+@pytest.mark.asyncio
 async def test_an_outsiders_rewrite_of_a_held_record_gets_no_row_a_members_does(
         tmp_path, monkeypatch, store, caplog):
     """The member gate holds for the conflict row too. An outsider's frame can

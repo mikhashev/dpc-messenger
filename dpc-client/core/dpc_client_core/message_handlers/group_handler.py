@@ -418,9 +418,13 @@ class GroupTextHandler(MessageHandler):
         break the handler — the refusal stands either way — so every failure
         is logged and swallowed.
         """
-        monitor = self.service.conversation_monitors.get(group_id)
-        holds_identical = getattr(monitor, "holds_identical", None)
-        if holds_identical is not None and holds_identical(payload.get("message_id"), payload):
+        # The group's monitor, loaded if the group was never opened this
+        # session: the same get-or-create the conflict check makes below. Read
+        # out of the map with `.get`, «already held» answered «no» until some
+        # other path loaded the group, and a refused copy of this node's own
+        # record stood as a red row.
+        monitor = self.service._get_or_create_conversation_monitor(group_id)
+        if monitor.holds_identical(payload.get("message_id"), payload):
             return
         try:
             entry, _is_new = await asyncio.to_thread(

@@ -135,6 +135,10 @@ class _CreatorService:
                 # to the dedup.
                 return False
 
+            def holds_identical(self, message_id, record):
+                # And with nothing held, nothing is held identically.
+                return False
+
         return _Monitor()
 
 

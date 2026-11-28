@@ -3570,10 +3570,11 @@ PARTICIPANTS' CULTURAL CONTEXTS:
 
         Each record the checks refuse is also kept in the rejected-records
         store (arrived `sync`) in ONE write, and the rows are left in
-        `last_import_recorded` for the caller to tell the UI — except a
-        refusal of a copy this node already holds (`holds_identical`), which
-        is not news twice: the record stands in the history, so the refusal
-        makes no row. A wholly refused import leaves its rows too.
+        `last_import_recorded` for the caller to tell the UI. A wholly refused
+        import leaves its rows too. There is no «not news twice» on this route
+        (a merge makes no row for a refused copy of a record this node holds):
+        an import REPLACES the history, so that copy is about to leave it with
+        the rest, and the row is the only trace it was here and was refused.
         """
         self.last_import_recorded: List[Dict[str, Any]] = []
         if not messages:
@@ -3594,8 +3595,10 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             if checked is None:
                 logger.warning("Rejected imported message %s: %s", msg.get("id", "?"), verdict)
                 refused += 1
-                if not self.holds_identical(msg.get("id"), msg):
-                    refused_rows.append(self._rejected_row(msg, refusal, transport_node_id))
+                # No «not news twice» here: this route replaces the history,
+                # so a refused copy of a record this node holds is about to
+                # leave it — the row is the only trace that it was here.
+                refused_rows.append(self._rejected_row(msg, refusal, transport_node_id))
                 continue
             accepted.append(checked)
 

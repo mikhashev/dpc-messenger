@@ -16,10 +16,18 @@ A wholly refused import leaves its rows as well: the rows are kept before the
 a 1:1 monitor keyed by the sender's node id.
 """
 
+import datetime
 import types
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
+from dpc_protocol import commit_integrity
+from dpc_protocol.commit_integrity import CommitSigner
+from dpc_protocol.message_signing import PREIMAGE_VERSION, message_content_hash
 from dpc_client_core import rejected_records
 from dpc_client_core.conversation_monitor import ConversationMonitor
 from dpc_client_core.message_handlers.chat_history_handlers import (
@@ -151,22 +159,67 @@ async def test_an_import_where_nothing_passes_still_leaves_its_rows(
 
 
 
-def test_a_refused_copy_of_a_record_this_node_already_holds_is_not_rowed_on_import(
-        tmp_path, store):
-    """Rule B on the third route: a legacy record the monitor already holds,
-    refused only because `reject_unsigned` is on, makes no row — the record
-    stands in the history it keeps."""
+TS = "2026-11-28T00:00:00+00:00"
+
+
+def _peer_who_signs(tmp_path, monkeypatch):
+    """The peer's key, with its certificate cached: its signed records verify."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, PEER)])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject).issuer_name(subject)
+        .public_key(key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=365))
+        .sign(key, hashes.SHA256())
+    )
+    monkeypatch.setattr(commit_integrity, "DPC_HOME_DIR", tmp_path)
+    peers = tmp_path / "peers"
+    peers.mkdir(exist_ok=True)
+    (peers / f"{PEER}.crt").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    return key
+
+
+def _signed_record(key, *, mid, content):
+    """A record the peer signed as this 1:1's far end does: over OUR node id,
+    which is the room name it holds."""
+    record = {"id": mid, "role": "user", "content": content, "sender_node_id": PEER,
+              "sender_name": "Peer", "timestamp": TS}
+    record["content_hash"] = message_content_hash(
+        conversation_id=SELF, message_id=mid, sender_node_id=PEER, sender_name="Peer",
+        sender_type=None, agent_owner=None, timestamp=TS, content=content, tool_calls=None,
+    )
+    record["signature"] = CommitSigner(PEER, key).sign_commit(record["content_hash"])
+    record["signer_node_id"] = PEER
+    record["preimage_version"] = PREIMAGE_VERSION
+    return record
+
+
+def test_a_refused_copy_of_a_record_this_node_holds_is_rowed_on_import(
+        tmp_path, store, monkeypatch):
+    """No «not news twice» on this route. An import REPLACES the history: a
+    refused copy of a record this node holds leaves it with the rest, so the
+    row is the only trace that it was here and was refused. (The merge route
+    keeps the held copy, and makes no row.)"""
+    key = _peer_who_signs(tmp_path, monkeypatch)
     monitor = _one_to_one(tmp_path, settings=_Settings(True))
     held = {"id": "m-1", "role": "user", "content": "the plan stands",
-            "sender_node_id": PEER, "sender_name": "Peer",
-            "timestamp": "2026-11-28T00:00:00+00:00"}
+            "sender_node_id": PEER, "sender_name": "Peer", "timestamp": TS}
     assert monitor.add_message_with_id(dict(held)) == "added"
 
-    monitor.import_history([dict(held)], transport_node_id=PEER)
+    # The peer's answer: our old record back — unsigned, so the gate refuses
+    # it — beside one signed record that passes.
+    signed = _signed_record(key, mid="m-2", content="the plan moved")
+    monitor.import_history([dict(held), signed], transport_node_id=PEER)
 
-    assert store.for_conversation(PEER) == [], "not news twice, on this route too"
-    assert monitor.last_import_recorded == []
-    assert [m["id"] for m in monitor.message_history] == ["m-1"]
+    rows = store.for_conversation(PEER)
+    assert [row["record_id"] for row in rows] == ["m-1"], "the refused held copy is named"
+    assert rows[0]["reason"] == "unsigned"
+    assert monitor.last_import_recorded == rows
+    assert [m["id"] for m in monitor.message_history] == ["m-2"], (
+        "the import replaced the history: the held copy is gone, and the row is its trace")
 
 
 def test_the_batches_refusals_cost_one_write(tmp_path, store, monkeypatch):
