@@ -1863,7 +1863,7 @@ export async function saveNetworkConfig(config: any): Promise<any> {
 
 // The config-parity feature keys that belong to their feature views, not to a
 // settings form (card order 7): the composer's image cap, the Extract Knowledge
-// keys, the synced-history gate, and the HuggingFace offline mode (auto/on/off)
+// keys, the history gate (live or synced), and the HuggingFace offline mode (auto/on/off)
 export async function getVisionConfig(): Promise<any> {
     return sendCommand('get_vision_config', {});
 }

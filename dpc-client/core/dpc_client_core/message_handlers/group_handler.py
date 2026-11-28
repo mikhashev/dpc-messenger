@@ -22,6 +22,7 @@ from ..conversation_monitor import (
     later_boundary,
     live_history_boundary_of,
     parse_moment,
+    reject_unsigned_is_on,
     same_moment,
 )
 from .. import rejected_records
@@ -282,10 +283,14 @@ class GroupTextHandler(MessageHandler):
           unverified — cannot check yet (peer certificate not cached); kept,
                        flagged, and re-checkable later. Rejecting here would be
                        a denial of service against ourselves on first contact.
-          legacy     — no signature fields at all; a node that predates this.
+          legacy     — no signature fields at all, or a preimage this build
+                       cannot recompute; a node that predates or outruns it.
                        Author falls back to the transport, because a claimed
                        sender_node_id with nothing behind it is worth less than
-                       the socket it came from.
+                       the socket it came from. With `reject_unsigned` on —
+                       the gate the history routes read too (`reject_unsigned_is_on`,
+                       off by default) — both are refused instead, `unsigned`
+                       and `unknown_preimage`, and kept as rejected records.
           rejected   — a signature that is present and wrong.
 
         `refused`, when the caller passes a dict, is filled at every rejection
@@ -303,8 +308,18 @@ class GroupTextHandler(MessageHandler):
         content_hash = payload.get("content_hash")
         signature = payload.get("signature")
         signer = payload.get("signer_node_id")
+        # The same reader of the setting the history routes use. A service
+        # without settings — the test doubles — reads off, and both classes
+        # below keep the verdict they always had.
+        gate = reject_unsigned_is_on(getattr(self.service, "settings", None))
 
         if not (content_hash and signature and signer):
+            if gate:
+                self.logger.warning(
+                    "Rejecting group message %s from %s: no signature and reject_unsigned is on",
+                    str(payload.get("message_id"))[:8], str(claimed)[:20]
+                )
+                return reject("unsigned")
             return transport_node_id, "legacy", None
 
         version = payload.get("preimage_version")
@@ -312,7 +327,16 @@ class GroupTextHandler(MessageHandler):
             # Signed over a preimage we do not know how to recompute. Treated
             # as legacy rather than rejected: this is what a node one version
             # ahead or behind looks like, and cutting it off is not a security
-            # decision, it is an outage.
+            # decision, it is an outage — so the gate alone (`reject_unsigned`,
+            # off by default) may refuse it, as it refuses a record with no
+            # signature, and the refusal is kept for the person to see.
+            if gate:
+                self.logger.warning(
+                    "Rejecting group message %s from %s: preimage %s cannot be recomputed "
+                    "and reject_unsigned is on",
+                    str(payload.get("message_id"))[:8], str(claimed)[:20], str(version)[:20]
+                )
+                return reject("unknown_preimage")
             return transport_node_id, "legacy", None
 
         if signer != claimed:

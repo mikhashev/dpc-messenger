@@ -737,6 +737,25 @@ from dpc_protocol.message_signing import (
 logger = logging.getLogger(__name__)
 
 
+def reject_unsigned_is_on(settings) -> bool:
+    """Whether a record this node cannot check is refused rather than labelled.
+
+    Covers both classes the verdict `legacy` names: no signature fields, and a
+    preimage version this node cannot recompute. Read by both paths that meet
+    them — the history routes through the monitor, the live group path through
+    the handler — so one setting answers both. A settings object without the
+    getter (or whose getter raises) reads off: a double or a partial build
+    keeps the records, as the default does.
+    """
+    getter = getattr(settings, "get_reject_unsigned_history", None)
+    if not callable(getter):
+        return False
+    try:
+        return bool(getter())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @dataclass
 class Message:
     """Represents a chat message"""
@@ -4340,15 +4359,10 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         """Whether a record this node cannot check is refused rather than labelled.
 
         Covers both classes the gate calls `legacy`: no signature fields, and a
-        preimage version this node cannot recompute.
+        preimage version this node cannot recompute. The one reader of the
+        setting, `reject_unsigned_is_on`, which the live group path shares.
         """
-        getter = getattr(self.settings, "get_reject_unsigned_history", None)
-        if not callable(getter):
-            return False
-        try:
-            return bool(getter())
-        except Exception:  # noqa: BLE001
-            return False
+        return reject_unsigned_is_on(self.settings)
 
     def _room_candidates(self) -> tuple:
         """The names this conversation can go by, for recomputing a hash.

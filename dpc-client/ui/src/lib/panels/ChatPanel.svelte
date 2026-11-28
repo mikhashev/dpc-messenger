@@ -1437,7 +1437,7 @@
 
 <!-- Context toggle + file transfer UI + input row -->
 <div class="chat-input">
-  <!-- The synced-history gate ([history] reject_unsigned, config-parity card, order 7):
+  <!-- The history gate ([history] reject_unsigned, config-parity card, order 7):
        node-level, so every chat shows it, not only the AI chats' Context Settings row. -->
   <HistorySyncSettings />
   {#if $aiChats.has(activeChatId) && !activeChatId.startsWith('telegram-')}

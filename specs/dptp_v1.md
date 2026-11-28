@@ -3229,7 +3229,10 @@ A message in a group: a human's, or an agent's.
    other unheld id. The membership test needs the author, so it is step 2's last part.
 2. **Author and verdict** (§4.2). Not all of `content_hash`, `signature`,
    `signer_node_id` present, or a `preimage_version` the receiver cannot recompute:
-   `legacy`, and the author is the transport sender. `signer_node_id` differing from
+   `legacy`, and the author is the transport sender — unless the receiver's
+   `reject_unsigned` setting is on, in which case both are `rejected` (reasons
+   `unsigned` and `unknown_preimage`) and kept as rejected records, like any
+   refusal this step makes. `signer_node_id` differing from
    `sender_node_id`, a recomputed hash differing from `content_hash`, or a signature that
    fails or cannot be evaluated: `rejected`. No cached certificate for the signer:
    `unverified`, author as claimed. Otherwise `verified`, author as claimed
@@ -3716,7 +3719,10 @@ id is not answered.
    that is the reason to be able to refuse `legacy` at all.
 4. **An unimplementable `PREIMAGE_VERSION` is `legacy`, not `rejected`.** That
    is what a node one version ahead looks like; refusing it is an outage, not a
-   security decision.
+   security decision. The `reject_unsigned` gate, where the implementation has
+   one, refuses it when on all the same — as it refuses a record with no
+   signature — and keeps it as a rejected record; the verdict stays `legacy`
+   wherever the gate is off.
 5. **`conversation_id` is recomputed from the receiver's own state**, never
    read from the message — otherwise a record signed for one room verifies in
    another. In a 1:1 conversation the two sides do not agree on the name: each

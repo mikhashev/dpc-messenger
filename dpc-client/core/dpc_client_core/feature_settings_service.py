@@ -3,8 +3,8 @@ FeatureSettingsService — the config-parity feature keys that belong to their f
 views, not to a settings form (card
 THE-MUSIC-FILE-TRANSFER-VISION-AND-KNOWLEDGE-KEYS-HAVE-NO-CONTROL-IN-THE-UI, order 7):
 the image size cap where images are sent, the knowledge extraction keys at the
-Extract Knowledge action, the synced-history gate at the conversation view, and the
-HuggingFace offline mode beside the background-model keys.
+Extract Knowledge action, the history gate (live or synced) at the conversation
+view, and the HuggingFace offline mode beside the background-model keys.
 
 Follows the BackgroundModelsService pattern (docs/decisions/001-service-split.md): each
 pair of keys is small, no older service owns the writer side, and the readers stay where
@@ -14,7 +14,7 @@ Responsibilities:
 - get/save of [vision] max_image_size_mb (the composer's image cap)
 - get/save of [knowledge] cultural_perspectives_enabled and cold_fallback_provider
   (the Extract Knowledge action)
-- get/save of [history] reject_unsigned (the synced-record gate)
+- get/save of [history] reject_unsigned (the record gate, live or synced)
 - get/save of [hf] offline_mode (three states: auto / on / off)
 
 NOT in scope (stays where it is):
@@ -119,7 +119,7 @@ class FeatureSettingsService:
             return {"status": "error", "message": str(e)}
 
     async def get_history_sync_config(self) -> Dict[str, Any]:
-        """The synced-history gate (`[history] reject_unsigned`)."""
+        """The history gate (`[history] reject_unsigned`), live or synced."""
         try:
             return {"status": "success", **self.settings.get_history_sync_settings()}
         except Exception as e:
@@ -127,7 +127,7 @@ class FeatureSettingsService:
             return {"status": "error", "message": str(e)}
 
     async def save_history_sync_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
-        """Save the synced-history gate. A key left out keeps its stored value; an
+        """Save the history gate. A key left out keeps its stored value; an
         invalid one is refused with its reason and nothing is written."""
         if not isinstance(config, dict):
             return {"status": "error",

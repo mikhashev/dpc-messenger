@@ -2,7 +2,8 @@
 
 A group record refused on arrival — its signature is wrong, the
 `reject_unsigned` setting refuses a record with no signature this node can
-check, or a member relayed a post whose author is not on the group's roster —
+check, arriving live or in a synced history, or a member relayed a post
+whose author is not on the group's roster —
 is dropped: it never enters `message_history`, is never exported and
 never reaches an agent. Before this store the drop left one log line, and
 nobody could later ask what came, from where, when and why. Now every such

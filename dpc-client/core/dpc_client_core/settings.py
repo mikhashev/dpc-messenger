@@ -445,7 +445,7 @@ class Settings:
         self._config['history'] = {
             # Off while history written before ADR-036 is still in circulation:
             # it carries no signature, and a third of what is on disk is that old.
-            'reject_unsigned': 'false'  # Refuse a synced record whose signature this node cannot check (stored labelled `verification: legacy` either way)
+            'reject_unsigned': 'false'  # Refuse a record, live or synced, whose signature this node cannot check (stored labelled `verification: legacy` either way)
         }
 
         self._config['file_transfer'] = {
@@ -731,7 +731,7 @@ class Settings:
         return value.lower() in ('true', '1', 'yes')
 
     def get_reject_unsigned_history(self) -> bool:
-        """Whether a history record this node cannot check is refused.
+        """Whether a record this node cannot check is refused.
 
         Two classes, not one — the key names the first and gates both: a record
         carrying no signature fields, and one signed over a `PREIMAGE_VERSION`
@@ -740,8 +740,10 @@ class Settings:
         Off by default: records written before ADR-036 carry no signature, and
         export_history ships none for them, so refusing would strand history
         that already exists. Turn it on once those have aged out — with it off
-        such a record is stored labelled `verification: legacy`, the live
-        path's word for the same absence, never as a checked one.
+        such a record is stored labelled `verification: legacy`, never as a
+        checked one. One setting, both arrivals: the history routes read it for
+        a record in a synced history, and the live group path for a frame as
+        it arrives, keeping the refusal as a rejected record.
         """
         value = self.get('history', 'reject_unsigned', 'false')
         return value.lower() in ('true', '1', 'yes')
@@ -1790,8 +1792,8 @@ class Settings:
             self.set('knowledge', key, text)
 
     def get_history_sync_settings(self) -> Dict[str, Any]:
-        """`[history] reject_unsigned`, as the synced-record gate reads it now (per synced
-        record, conversation_monitor's `_reject_unsigned`)."""
+        """`[history] reject_unsigned`, as the gate reads it now (per record, live or
+        synced, conversation_monitor's `reject_unsigned_is_on`)."""
         return {"reject_unsigned": self.get_reject_unsigned_history()}
 
     def set_history_sync_settings(self, reject_unsigned: Optional[bool] = None) -> None:
