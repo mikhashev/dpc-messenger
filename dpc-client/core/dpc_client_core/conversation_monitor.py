@@ -654,7 +654,8 @@ def consolidate_conversation_stores(
                             preimage_version=m.get("preimage_version"),
                             text=m.get("content"),
                         )
-                    except Exception:
+                    except Exception as exc:
+                        rejected_records.note_failure(exc)
                         logger.warning(
                             "The conflicting record %s of %s could not be kept in the "
                             "rejected-records store", m.get("id", "?"), conversation_id,
@@ -4887,7 +4888,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             return []
         try:
             kept = rejected_records.get_store().record_many(rows)
-        except Exception:
+        except Exception as exc:
+            rejected_records.note_failure(exc)
             logger.warning("%d refused record(s) could not be kept in the "
                            "rejected-records store", len(rows), exc_info=True)
             return []

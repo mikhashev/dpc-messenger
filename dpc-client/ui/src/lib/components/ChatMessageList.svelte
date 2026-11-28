@@ -8,7 +8,7 @@
   import ThinkingBlock from './ThinkingBlock.svelte';
   import { showsThinkingBlock } from '$lib/utils/thinkingVisibility';
   import AgentProgressCollapsible from './AgentProgressCollapsible.svelte';
-  import { agentLiveTools, agentLiveAgentIds, agentStopNotes, blockedNodeIds, attachmentRequests, activeFileTransfers, sendCommand, rejectedRecords } from '$lib/coreService';
+  import { agentLiveTools, agentLiveAgentIds, agentStopNotes, blockedNodeIds, attachmentRequests, activeFileTransfers, sendCommand, rejectedRecords, rejectedRecordsMeta } from '$lib/coreService';
   import {
     isMissingHere, showsRequestButton, requestKey, requestStatusText, requestFromAnswer,
   } from '$lib/utils/attachmentRequest';
@@ -157,6 +157,11 @@
   // slotted in front of the message their time precedes (utils/rejectedRows.ts).
   let rejectedRows = $derived($rejectedRecords.get(conversationId) ?? []);
   let rejectedSlots = $derived(rejectedRowSlots(displayMessages, rejectedRows));
+  // What the rows cannot say by themselves: how many of this chat's refusals
+  // moved to the store's archive (past the caps, never read back), and
+  // whether the store last failed to read or keep — the rows above may be
+  // incomplete, and this is the only thing that says so.
+  let rejectedMeta = $derived($rejectedRecordsMeta.get(conversationId) ?? null);
   // The refused text is folded away until the person opens it, keyed by the
   // row's own key as expandedRuns above is keyed by its run's.
   let expandedRejected = $state<Record<string, boolean>>({});
@@ -712,6 +717,21 @@
     {@render rejectedRow(row)}
   {/each}
 
+  <!-- Two quiet lines under the chat's red rows, about the rows themselves.
+       The first says how many of this chat's refusals the store's caps moved
+       to the archive: kept on disk, never read back, and before this line
+       invisible — the live file is a window, not a log. The second, in the
+       row's red, says the store failed to read or keep, so the rows above
+       may be incomplete. Plain text both: a fact and a warning, no action. -->
+  {#if rejectedMeta && rejectedMeta.archived > 0}
+    <div class="rejected-archive-note">
+      {rejectedMeta.archived} more refused record{rejectedMeta.archived === 1 ? ' of this chat is' : 's of this chat are'} in the archive
+    </div>
+  {/if}
+  {#if rejectedMeta?.error}
+    <div class="rejected-store-note">Refused records could not be read or kept. The red rows may be incomplete.</div>
+  {/if}
+
   <!-- Unified agent collapsible: tool calls + streaming text in one block (S187).
        liveToolCalls.length keeps it visible when switching INTO a chat with an active
        run (snapshot present) before the next progress event arrives. -->
@@ -879,6 +899,23 @@
     cursor: pointer;
     color: #c53030;
     padding: 0;
+  }
+
+  /* One quiet line under the red rows: the chat's refusals that moved past
+     the live file's caps. Grey and small — a fact about the store, not an
+     alarm in the chat. */
+  .rejected-archive-note {
+    margin: 0 0 1rem 0.5rem;
+    font-size: 0.8rem;
+    color: #888;
+  }
+
+  /* The store's own failure, in the row's red: the rows above may be
+     incomplete, and that is the one thing the chat must not whisper. */
+  .rejected-store-note {
+    margin: 0 0 1rem 0.5rem;
+    font-size: 0.8rem;
+    color: #c53030;
   }
 
   /* An agent turn that ended without an answer (stopped, killed, refused,

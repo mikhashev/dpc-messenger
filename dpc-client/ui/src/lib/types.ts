@@ -145,6 +145,16 @@ export type RejectedRecord = {
   text_truncated: boolean;
 };
 
+/** What the red rows cannot say by themselves (DPC #111): how many of this
+ *  chat's refused records moved to the store's archive — past the caps, kept
+ *  on disk, never read back at runtime — and whether the store itself last
+ *  failed to read or keep, in which case the rows on screen may be
+ *  incomplete. `error` is a fixed sentence, never the raw error text. */
+export type RejectedRecordsMeta = {
+  archived: number;        // rows of this chat that moved to the archive
+  error: string | null;    // set while the store could not be read or kept
+};
+
 // --- Provider System ---
 
 export interface ProviderInfo {

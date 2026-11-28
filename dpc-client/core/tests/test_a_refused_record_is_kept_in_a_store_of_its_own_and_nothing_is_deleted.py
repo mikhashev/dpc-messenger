@@ -236,6 +236,91 @@ def test_the_total_cap_moves_the_oldest_row_whatever_node_delivered_it(tmp_path)
     assert [row["record_id"] for row in rows] == [f"m-{i}" for i in range(1, 6)]
 
 
+def test_the_header_counts_the_archived_rows_per_conversation(tmp_path):
+    """The live file is a window, not a log: its own header carries, per
+    conversation, how many of that chat's rows the caps moved to the archive
+    — without it, a forger who changed the content every time made the older
+    rows slide past the window with nothing saying how many had left."""
+    store = RejectedRecordStore(tmp_path / "state" / rejected_records.FILE_NAME, total_cap=4)
+    clock = Clock(datetime(2026, 11, 28, tzinfo=timezone.utc))
+
+    # Interleaved by time, so the total cap's oldest-first victims come from
+    # both conversations: a-0 goes, then o-0 goes.
+    for room, prefix in ((GROUP, "a"), (OTHER, "o"), (GROUP, "b"), (OTHER, "p"),
+                         (GROUP, "c"), (OTHER, "q")):
+        clock.tick()
+        store.record(**_a_refusal(conversation_id=room, record_id=f"{prefix}-1"), now=clock)
+
+    header = json.loads(store.file_path.read_text(encoding="utf-8"))
+    assert header["archived"] == {GROUP: 1, OTHER: 1}, "one victim per conversation"
+    assert len(header["records"]) == 4, "the live file holds the cap"
+    assert store.archived_count(GROUP) == 1
+    assert store.archived_count(OTHER) == 1
+
+    # The count survives a reload — a fresh store reads it off the file, for
+    # the archive itself is never read at runtime.
+    reloaded = RejectedRecordStore(store.file_path, total_cap=4)
+    assert reloaded.archived_count(GROUP) == 1
+    assert reloaded.archived_count(OTHER) == 1
+
+    # And the next overflow adds to the count, it does not restart it.
+    clock.tick()
+    store.record(**_a_refusal(record_id="a-2"), now=clock)
+    assert json.loads(store.file_path.read_text(encoding="utf-8"))["archived"] == {
+        GROUP: 2, OTHER: 1}
+    assert store.archived_count(GROUP) == 2
+
+
+def test_an_older_file_without_the_header_loads_and_bad_counts_become_zero(tmp_path):
+    path = tmp_path / "state" / rejected_records.FILE_NAME
+    store = RejectedRecordStore(path, total_cap=1)
+    clock = Clock(datetime(2026, 11, 28, tzinfo=timezone.utc))
+    store.record(**_a_refusal(), now=clock)
+    clock.tick()
+    store.record(**_a_refusal(record_id="m-2"), now=clock)  # one victim archived
+    assert store.archived_count(GROUP) == 1
+
+    # A file written before the header existed: the rows still load, the
+    # counts start from {}.
+    on_disk = json.loads(path.read_text(encoding="utf-8"))
+    del on_disk["archived"]
+    path.write_text(json.dumps(on_disk), encoding="utf-8")
+    older = RejectedRecordStore(path, total_cap=1)
+    assert older.archived_count(GROUP) == 0
+    assert [row["record_id"] for row in older.for_conversation(GROUP)] == ["m-2"]
+
+    # A hand-edited count that is not a number reads as 0, a numeric string
+    # as its int — the row counters' own rule — and other rooms stay whole.
+    on_disk["archived"] = {GROUP: "not a number", OTHER: "2"}
+    path.write_text(json.dumps(on_disk), encoding="utf-8")
+    edited = RejectedRecordStore(path, total_cap=1)
+    assert edited.archived_count(GROUP) == 0
+    assert edited.archived_count(OTHER) == 2
+
+    # A header that is not a mapping at all is an empty one; the rows stand.
+    on_disk["archived"] = "nope"
+    path.write_text(json.dumps(on_disk), encoding="utf-8")
+    broken = RejectedRecordStore(path, total_cap=1)
+    assert broken.archived_count(OTHER) == 0
+    assert [row["record_id"] for row in broken.for_conversation(GROUP)] == ["m-2"]
+
+
+def test_archived_count_answers_zero_for_a_conversation_with_none(tmp_path):
+    path = tmp_path / "state" / rejected_records.FILE_NAME
+    empty = RejectedRecordStore(path)
+    assert empty.archived_count(GROUP) == 0, "no file yet, no count, nothing created"
+    assert not path.exists()
+
+    store = RejectedRecordStore(path, total_cap=1)
+    clock = Clock(datetime(2026, 11, 28, tzinfo=timezone.utc))
+    store.record(**_a_refusal(), now=clock)
+    clock.tick()
+    store.record(**_a_refusal(record_id="m-2"), now=clock)  # GROUP overflowed once
+    assert store.archived_count(GROUP) == 1
+    assert store.archived_count("group-never-seen") == 0
+    assert store.archived_count(OTHER) == 0
+
+
 def test_the_archive_line_lands_before_the_live_file_is_rewritten(tmp_path):
     """The one ordering that must never flip: archive first, live rewrite after."""
     store = RejectedRecordStore(tmp_path / "state" / rejected_records.FILE_NAME, total_cap=1)
@@ -243,7 +328,7 @@ def test_the_archive_line_lands_before_the_live_file_is_rewritten(tmp_path):
 
     store.record(**_a_refusal(), now=clock)
 
-    def refusing_write(path, records):
+    def refusing_write(path, records, archived=None):
         raise RuntimeError("the live writer broke")
 
     original = rejected_records._write_live_file
@@ -458,3 +543,34 @@ def test_many_threads_share_one_store(tmp_path, monkeypatch):
     assert all(store is grabbed[0] for store in grabbed)
     assert rejected_records.get_store() is grabbed[0]
     rejected_records.set_store(None)
+
+
+def test_a_failure_is_noted_held_and_cleared_by_the_next_write(tmp_path, monkeypatch):
+    """A store that fails used to be one log line: the red rows stopped and
+    nobody could tell the protection was off. `note_failure` holds the latest
+    failure for the command to carry, and one successful write clears it."""
+    monkeypatch.setattr(rejected_records, "_last_failure", None)
+    assert rejected_records.last_failure() is None
+
+    rejected_records.note_failure(ValueError("the disk said no"))
+    noted = rejected_records.last_failure()
+    assert noted is not None
+    assert "ValueError" in noted["error"], "the class name is kept"
+    assert "the disk said no" in noted["error"], "and the message beside it"
+    moment = datetime.fromisoformat(noted["at"])
+    assert moment.utcoffset() == timedelta(0), "the moment is aware UTC"
+
+    # The note is cut at 200 characters, class name and message together.
+    rejected_records.note_failure(ValueError("x" * 500))
+    again = rejected_records.last_failure()
+    assert len(again["error"]) <= 200
+    assert again["error"].startswith("ValueError")
+
+    # A later failure replaces the earlier one: the slot holds the latest.
+    rejected_records.note_failure(OSError("the file is locked"))
+    assert "OSError" in rejected_records.last_failure()["error"]
+
+    # One successful write clears it — the protection is back on.
+    store = RejectedRecordStore(tmp_path / "state" / rejected_records.FILE_NAME)
+    store.record(**_a_refusal(), now=Clock(datetime(2026, 11, 28, tzinfo=timezone.utc)))
+    assert rejected_records.last_failure() is None

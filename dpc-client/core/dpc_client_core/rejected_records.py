@@ -24,6 +24,21 @@ the two loses a duplicate at worst. The archive is never read, trimmed or
 deleted at runtime. A row that went to the archive and arrives again later
 starts a fresh live row; the archive keeps its earlier history.
 
+The live file is a window, not a log, so its own header carries `archived`:
+per conversation, how many of that chat's rows the caps have moved to the
+archive. Without the count a forger who changed the content every time made
+a new row every time, the older rows slid past the window, and nothing said
+how many had left. The count is a convenience, not a promise: the archive
+line is appended before the live file is rewritten, so a crash between the
+two loses that step's increments while the rows themselves are safe in the
+archive.
+
+A keeper that cannot write, and a reader that cannot read, used to be one
+log line each: the red rows stopped and nobody could tell the protection
+was off. `note_failure` now holds the latest such failure for
+`get_rejected_records` to carry to the chat (`store_error`), and the next
+successful `record_many` write clears it.
+
 A repeat of the same refusal — the same conversation, record id, reason,
 delivering node and both content hashes (`_identity_of`) — is counted on the
 row it already has, never appended again.
@@ -122,9 +137,15 @@ def _fsync_directory(folder: Path) -> None:
         os.close(fd)
 
 
-def _write_live_file(path: Path, records: List[Dict[str, Any]]) -> None:
+def _write_live_file(path: Path, records: List[Dict[str, Any]],
+                     archived: Optional[Dict[str, int]] = None) -> None:
     """Replace the live file in one step, so a reader sees the old rows or the
     new ones, never half of either.
+
+    `archived` is the header's per-conversation count of the rows the caps
+    moved to the archive, written with every live write — the live file is a
+    window, and the header is the only place the size of what slid past it is
+    kept (the archive itself is never read at runtime).
 
     A temp file in the same folder, then `os.replace`, retried a few times when
     Windows refuses because a reader holds the file. Raises whatever the
@@ -136,7 +157,8 @@ def _write_live_file(path: Path, records: List[Dict[str, Any]]) -> None:
     path = Path(path)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps({"version": 1, "records": records}, ensure_ascii=False, indent=2)
+    text = json.dumps({"version": 1, "archived": archived or {}, "records": records},
+                      ensure_ascii=False, indent=2)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0),
                  _LIVE_FILE_MODE)
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
@@ -231,6 +253,8 @@ class RejectedRecordStore:
         # One lock around every read-modify-write, the archive append included.
         self._lock = threading.RLock()
         self._records: Optional[List[Dict[str, Any]]] = None  # loaded on first use
+        # The header's per-conversation archive counts, loaded beside the rows.
+        self._archived: Optional[Dict[str, int]] = None
 
     # -- reading --
 
@@ -245,28 +269,41 @@ class RejectedRecordStore:
         hold a row without them (or with something that is not a number), and
         a repeat of that row used to raise KeyError inside the caller's
         `except Exception` — one bad row cost a refusal.
+
+        The header's `archived` counts are loaded beside the rows and just as
+        forgiving: a file written before the header existed loads `{}`, a
+        header that is not a mapping loads `{}` too, and a count that is not
+        a number reads as `int(value)` or 0 — the row counters' own rule —
+        for one hand-edited value must cost neither the rows nor the counts.
         """
         if self._records is not None:
             return self._records
         records: List[Dict[str, Any]] = []
+        archived: Dict[str, int] = {}
         try:
             try:
                 raw = self.file_path.read_text(encoding="utf-8")
             except FileNotFoundError:
+                self._archived = archived
                 return records  # nothing kept yet: empty, and nothing to move aside
             data = json.loads(raw) if raw.strip() else {}
             rows = data.get("records") if isinstance(data, dict) else None
             if not isinstance(rows, list):
                 raise ValueError("the live file does not hold {version, records}")
             records = [row for row in rows if isinstance(row, dict) and row.get("key")]
+            header = data.get("archived")
+            if isinstance(header, dict):
+                archived = {str(room): _as_count(count) for room, count in header.items()}
         except (OSError, ValueError) as exc:
             self._move_unreadable_aside(exc)
             records = []
+            archived = {}
         for row in records:
             for name in _COUNTERS:
                 row[name] = _as_count(row.get(name))
         records.sort(key=lambda row: str(row.get("last_seen", "")))
         self._records = records
+        self._archived = archived
         return records
 
     def _move_unreadable_aside(self, exc: Exception) -> None:
@@ -286,6 +323,16 @@ class RejectedRecordStore:
         with self._lock:
             return [dict(row) for row in self._load()
                     if row.get("conversation_id") == conversation_id]
+
+    def archived_count(self, conversation_id: str) -> int:
+        """How many of this conversation's rows the caps have moved to the
+        archive. The live file's own header says it — the window's note of the
+        size of what slid past it — for the archive is never read at runtime.
+        The count is a convenience (see the module docstring): a crash between
+        the archive append and the live rewrite can leave it behind the truth."""
+        with self._lock:
+            self._load()
+            return self._archived.get(conversation_id, 0)
 
     # -- writing --
 
@@ -487,7 +534,14 @@ class RejectedRecordStore:
                 victims.append(records.pop(index))
             if victims:
                 self._append_archive(victims)
-            _write_live_file(self.file_path, records)
+                # Only after the lines are on disk: the header's counts are the
+                # note of what the archive holds, and a failed append must not
+                # count rows that never left the live list.
+                for victim in victims:
+                    room = victim.get("conversation_id")
+                    self._archived[room] = int(self._archived.get(room, 0) or 0) + 1
+            _write_live_file(self.file_path, records, self._archived)
+            _note_recovery()
             return results
 
     def _prepared(self, row: Dict[str, Any]) -> Dict[str, Any]:
@@ -556,3 +610,40 @@ def set_store(store: Optional[RejectedRecordStore]) -> None:
     with _store_lock:
         _store = store
         _store_home = None if store is None else _dpc_home()
+
+
+#: The latest store failure a keeper noted (`note_failure`): when the red rows
+#: stop, this is the only thing that says why. A dict with the aware UTC
+#: moment (`at`) and the exception's class name and message cut to 200
+#: characters (`error`), or None while the store is thought healthy.
+_last_failure: Optional[Dict[str, str]] = None
+
+
+def note_failure(exc: Exception) -> None:
+    """Hold the latest failure to read or write the store, for the keepers'
+    `except` blocks: the refusal itself still stands, but the protection the
+    store gives is off until a write succeeds again, and `last_failure` is
+    how the chat learns that (`get_rejected_records` carries it as
+    `store_error`). The exception's class name and message are kept as one
+    string, sanitised (`_clean`, for a message may carry the surrogate that
+    broke the write) and cut at 200 characters — a note, not a log."""
+    global _last_failure
+    _last_failure = {
+        "at": datetime.now(timezone.utc).isoformat(),
+        "error": _clean(f"{type(exc).__name__}: {exc}")[:200],
+    }
+
+
+def last_failure() -> Optional[Dict[str, str]]:
+    """The failure `note_failure` holds, or None: `get_rejected_records`
+    answers it beside the rows so the UI can say when they may be
+    incomplete. Only a successful `record_many` write clears the slot — a
+    read that works says nothing about whether the next write will."""
+    return _last_failure
+
+
+def _note_recovery() -> None:
+    """Clear the failure slot: one live-file write has succeeded since the
+    failure was noted, so the protection is back on."""
+    global _last_failure
+    _last_failure = None

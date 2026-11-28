@@ -63,6 +63,61 @@ async def test_the_command_answers_the_stores_rows_for_the_asked_conversation(st
     assert empty["conversation_id"] == "group-not-held"
 
 
+async def test_the_answer_carries_the_archive_count_and_the_stores_own_failure(
+        store, monkeypatch):
+    from dpc_client_core.service import CoreService
+
+    monkeypatch.setattr(rejected_records, "_last_failure", None)
+    when = datetime(2026, 11, 28, tzinfo=timezone.utc)
+    clock = lambda: when  # noqa: E731 - one fixed moment for every row
+    # A cap tight enough to move one of the two rows to the archive, so the
+    # count the header carries is not zero.
+    store.total_cap = 1
+    store.record(**_refusal(GROUP, "m-1"), now=clock)
+    store.record(**_refusal(GROUP, "m-2"), now=clock)
+
+    service = CoreService.__new__(CoreService)
+    answer = await service.get_rejected_records(GROUP)
+
+    assert answer["status"] == "success"
+    assert answer["archived"] == 1, "the chat learns how many rows left the window"
+    assert answer["store_error"] is None
+
+    # A failure a keeper noted travels beside the rows: the read worked, the
+    # writing may not have.
+    rejected_records.note_failure(OSError("the disk is full"))
+    answer = await service.get_rejected_records(GROUP)
+    assert answer["status"] == "success"
+    assert answer["archived"] == 1
+    assert answer["store_error"] is not None
+    assert "OSError" in answer["store_error"]["error"]
+    assert answer["store_error"]["at"]
+
+
+async def test_a_store_that_cannot_be_read_is_answered_not_raised(tmp_path):
+    """The command had no try: a store that raised through `for_conversation`
+    took the exception to the UI socket. Now the socket gets one error answer
+    and nothing is raised past the method."""
+    from dpc_client_core.service import CoreService
+
+    class Broken(rejected_records.RejectedRecordStore):
+        def for_conversation(self, conversation_id):
+            raise OSError("the file is locked")
+
+    rejected_records.set_store(
+        Broken(tmp_path / "rejected-records" / rejected_records.FILE_NAME))
+    try:
+        service = CoreService.__new__(CoreService)
+        answer = await service.get_rejected_records(GROUP)
+    finally:
+        rejected_records.set_store(None)
+
+    assert answer["status"] == "error"
+    assert answer["conversation_id"] == GROUP
+    assert answer["message"] == "the store could not be read"
+    assert "records" not in answer
+
+
 async def test_the_command_travels_the_dispatcher_to_the_core(store):
     """The allowlist is the door: without the entry the dispatcher refuses the
     command however right the method is (test_local_api.py's guard checks the

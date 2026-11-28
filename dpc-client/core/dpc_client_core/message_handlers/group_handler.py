@@ -470,7 +470,8 @@ class GroupTextHandler(MessageHandler):
                 preimage_version=payload.get("preimage_version"),
                 text=text,
             )
-        except Exception:
+        except Exception as exc:
+            rejected_records.note_failure(exc)
             self.logger.exception(
                 "The refused group record %s could not be kept in the rejected-records store",
                 str(payload.get("message_id"))[:8],

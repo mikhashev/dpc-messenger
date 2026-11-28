@@ -83,7 +83,7 @@ def test_a_batch_of_five_refusals_writes_the_live_file_once(tmp_path, monkeypatc
     original = rejected_records._write_live_file
     monkeypatch.setattr(
         rejected_records, "_write_live_file",
-        lambda path, records: (writes.append(path), original(path, records))[1],
+        lambda path, records, archived=None: (writes.append(path), original(path, records, archived))[1],
     )
     clock = Clock(datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc))
     rows = [_a_refusal(record_id=f"m-{i}", now=clock) for i in range(5)]

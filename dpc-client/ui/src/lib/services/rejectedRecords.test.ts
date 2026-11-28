@@ -18,6 +18,7 @@ import { get } from 'svelte/store';
 import {
   upsertRejectedRecordInMap, replaceRejectedRecordsInMap, mergeRejectedAnswer,
   upsertRejectedRecord, loadRejectedRecords, rejectedRecords,
+  rejectedRecordsMeta, setRejectedRecordsMetaInMap, REJECTED_RECORDS_BROKEN,
 } from './rejectedRecords';
 import { sendCommand } from '$lib/coreService';
 import type { RejectedRecord } from '$lib/types';
@@ -27,6 +28,7 @@ const sendCommandMock = vi.mocked(sendCommand);
 
 beforeEach(() => {
   rejectedRecords.set(new Map());
+  rejectedRecordsMeta.set(new Map());
   sendCommandMock.mockReset();
 });
 
@@ -222,5 +224,65 @@ describe('a live event during a load is not erased by its snapshot', () => {
     secondAnswer({ status: 'success', conversation_id: 'group-tidy', records: [] });
     await second;
     expect(get(rejectedRecords).get('group-tidy')).toEqual([]);
+  });
+});
+
+describe('setRejectedRecordsMetaInMap', () => {
+  it('sets one conversation\'s meta and leaves the others untouched', () => {
+    const before = setRejectedRecordsMetaInMap(new Map(), 'group-b', { archived: 2, error: null });
+    const out = setRejectedRecordsMetaInMap(before, 'group-a', { archived: 5, error: null });
+    expect(out.get('group-a')).toEqual({ archived: 5, error: null });
+    expect(out.get('group-b')).toEqual({ archived: 2, error: null });
+  });
+
+  it('replaces the meta held for a conversation, and does not mutate the map it was given', () => {
+    const before = setRejectedRecordsMetaInMap(new Map(), 'group-a', { archived: 1, error: null });
+    const snapshot = new Map(before);
+    const out = setRejectedRecordsMetaInMap(before, 'group-a', { archived: 2, error: REJECTED_RECORDS_BROKEN });
+    expect(out.get('group-a')).toEqual({ archived: 2, error: REJECTED_RECORDS_BROKEN });
+    expect(before).toEqual(snapshot);
+  });
+});
+
+describe('the meta map follows the load\'s answer', () => {
+  it('is filled from a success answer: the archive count, no error', async () => {
+    sendCommandMock.mockResolvedValue({
+      status: 'success', conversation_id: 'group-a',
+      records: [row('k1')], archived: 3, store_error: null,
+    });
+    await loadRejectedRecords('group-a');
+    expect(get(rejectedRecordsMeta).get('group-a')).toEqual({ archived: 3, error: null });
+  });
+
+  it('carries the store\'s own write failure as the fixed sentence, not the raw error', async () => {
+    // The read worked, but a keeper failed to write: the rows on screen may
+    // be incomplete, and that is what the chat must be able to say.
+    sendCommandMock.mockResolvedValue({
+      status: 'success', conversation_id: 'group-a',
+      records: [], archived: 0,
+      store_error: { at: '2026-11-29T00:00:00+00:00', error: 'OSError: the disk is full' },
+    });
+    await loadRejectedRecords('group-a');
+    const meta = get(rejectedRecordsMeta).get('group-a');
+    expect(meta?.error).toBe(REJECTED_RECORDS_BROKEN);
+    expect(meta?.error).not.toContain('OSError');
+  });
+
+  it('sets the error from a non-success answer, keeping the count last known', async () => {
+    sendCommandMock.mockResolvedValueOnce({
+      status: 'success', conversation_id: 'group-a', records: [], archived: 4, store_error: null,
+    });
+    await loadRejectedRecords('group-a');
+    sendCommandMock.mockResolvedValueOnce({
+      status: 'error', conversation_id: 'group-a', message: 'the store could not be read',
+    });
+    await loadRejectedRecords('group-a');
+    expect(get(rejectedRecordsMeta).get('group-a')).toEqual({ archived: 4, error: REJECTED_RECORDS_BROKEN });
+  });
+
+  it('sets the error from a thrown request', async () => {
+    sendCommandMock.mockRejectedValue(new Error('the socket closed'));
+    await loadRejectedRecords('group-a');
+    expect(get(rejectedRecordsMeta).get('group-a')).toEqual({ archived: 0, error: REJECTED_RECORDS_BROKEN });
   });
 });

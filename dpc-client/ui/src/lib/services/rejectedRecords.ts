@@ -10,11 +10,23 @@
 // in node without the store's wiring (which imports coreService for sendCommand).
 
 import { writable, get } from 'svelte/store';
-import type { RejectedRecord } from '$lib/types';
+import type { RejectedRecord, RejectedRecordsMeta } from '$lib/types';
 import { sendCommand } from '$lib/coreService';
 
 /** conversation id -> the rejected rows kept for that chat. */
 export const rejectedRecords = writable<Map<string, RejectedRecord[]>>(new Map());
+
+/** conversation id -> what the rows cannot say by themselves: how many of the
+ *  chat's refusals moved to the store's archive, and whether the store last
+ *  failed to read or keep. Filled by `loadRejectedRecords` from the answer's
+ *  `archived` and `store_error`. */
+export const rejectedRecordsMeta = writable<Map<string, RejectedRecordsMeta>>(new Map());
+
+/** The one sentence the chat prints while the store cannot be read or kept:
+ *  fixed words, never the raw error — the error's text is this node's
+ *  business, not the chat's. */
+export const REJECTED_RECORDS_BROKEN =
+  'Refused records could not be read or kept. The red rows may be incomplete.';
 
 /** Insert a row under its conversation, or replace the one already held under
  *  the same key (a repeat or a refresh of the same refused record) in place.
@@ -43,6 +55,33 @@ export function replaceRejectedRecordsInMap(
   const out = new Map(map);
   out.set(conversationId, records);
   return out;
+}
+
+/** Set one conversation's meta, other conversations untouched. Pure: always a
+ *  new Map, the given one is not mutated. */
+export function setRejectedRecordsMetaInMap(
+  map: Map<string, RejectedRecordsMeta>,
+  conversationId: string,
+  meta: RejectedRecordsMeta,
+): Map<string, RejectedRecordsMeta> {
+  const out = new Map(map);
+  out.set(conversationId, meta);
+  return out;
+}
+
+function setRejectedRecordsMeta(conversationId: string, meta: RejectedRecordsMeta): void {
+  rejectedRecordsMeta.update((map) => setRejectedRecordsMetaInMap(map, conversationId, meta));
+}
+
+/** Mark the chat's store broken: the fixed sentence in `error`, and `archived`
+ *  left at whatever was last known — a failed read knows nothing new, and the
+ *  count it already had is no lie. */
+function markRejectedRecordsBroken(conversationId: string): void {
+  rejectedRecordsMeta.update((map) => setRejectedRecordsMetaInMap(
+    map,
+    conversationId,
+    { archived: map.get(conversationId)?.archived ?? 0, error: REJECTED_RECORDS_BROKEN },
+  ));
 }
 
 /** Keys upserted by a live event while a load was in flight for that chat. A
@@ -101,7 +140,10 @@ export function mergeRejectedAnswer(
  *  history panel's newest page). The answer is a snapshot, so rows that arrived
  *  live while it was in flight are merged over it rather than erased by it.
  *  The store is left alone on any failure — rows already on screen stay there —
- *  with one warn, as the neighbouring loaders do. */
+ *  with one warn, as the neighbouring loaders do. The meta map follows the
+ *  answer both ways: `archived` and a clean `error` on success, the fixed
+ *  broken sentence on a non-success answer or a thrown request, so the chat
+ *  can say when its red rows may be incomplete. */
 export async function loadRejectedRecords(conversationId: string): Promise<void> {
   const arrived = new Set<string>();
   keysArrivedDuringLoad.set(conversationId, arrived);
@@ -117,11 +159,19 @@ export async function loadRejectedRecords(conversationId: string): Promise<void>
       const merged = mergeRejectedAnswer(
         answerRows, get(rejectedRecords).get(conversationId) ?? [], arrived);
       replaceRejectedRecords(conversationId, merged);
+      setRejectedRecordsMeta(conversationId, {
+        archived: typeof result.archived === 'number' ? result.archived : 0,
+        // `store_error` is the backend's note of a keeper that failed to write:
+        // the read worked, the rows may still be incomplete.
+        error: result.store_error ? REJECTED_RECORDS_BROKEN : null,
+      });
       return;
     }
     console.warn(`[RejectedRecords] ${conversationId}: ${result?.message ?? result?.status ?? 'no answer'}`);
+    markRejectedRecordsBroken(conversationId);
   } catch (e) {
     console.warn(`[RejectedRecords] ${conversationId}:`, e);
+    markRejectedRecordsBroken(conversationId);
   } finally {
     // Only this load's own set: a second load for the same chat may have
     // installed its own while this one was answering. A chat with no load in

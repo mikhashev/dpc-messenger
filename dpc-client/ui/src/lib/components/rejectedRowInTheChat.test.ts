@@ -135,6 +135,49 @@ describe('the rejected row in ChatMessageList', () => {
   });
 });
 
+describe('the quiet lines under the chat\'s red rows', () => {
+  it('reads its meta from the meta store, for this conversation', () => {
+    expect(chat).toMatch(/\$rejectedRecordsMeta\.get\(conversationId\)/);
+  });
+
+  it('says how many more refused records sit in the archive, only when there are any', () => {
+    // The live file is a window: the count is the only thing that says how
+    // much of this chat's refusal history slid past it.
+    // The verb follows the count too: "1 … record of this chat is", "2 … records … are".
+    expect(chat).toMatch(
+      /\{rejectedMeta\.archived\} more refused record\{rejectedMeta\.archived === 1 \? ' of this chat is' : 's of this chat are'\} in the archive/,
+    );
+    const line = chat.indexOf('more refused record');
+    const gate = chat.lastIndexOf('{#if rejectedMeta && rejectedMeta.archived > 0}', line);
+    expect(gate, 'the line is gated on a count greater than zero').toBeGreaterThan(-1);
+    expect(gate).toBeLessThan(line);
+  });
+
+  it('places both lines under the last rejected row, inside the chat window', () => {
+    const renders = [...chat.matchAll(/\{@render rejectedRow\(row\)\}/g)];
+    expect(renders.length).toBeGreaterThanOrEqual(2);
+    const last = renders[renders.length - 1].index!;
+    const archive = chat.indexOf('more refused record');
+    const failure = chat.indexOf('Refused records could not be read');
+    expect(archive).toBeGreaterThan(last);
+    expect(failure).toBeGreaterThan(archive);
+    // Still inside the chat window's markup, before the agent progress block.
+    const window = chat.indexOf('<div\n  class="chat-window"');
+    expect(archive).toBeGreaterThan(window);
+    expect(chat.indexOf('AgentProgressCollapsible', failure)).toBeGreaterThan(failure);
+  });
+
+  it('says the store failed in the row\'s own words, gated on the error', () => {
+    expect(chat).toContain('Refused records could not be read or kept. The red rows may be incomplete.');
+    const line = chat.indexOf('Refused records could not be read');
+    const gate = chat.lastIndexOf('{#if rejectedMeta?.error}', line);
+    expect(gate).toBeGreaterThan(-1);
+    expect(gate).toBeLessThan(line);
+    const rule = chat.match(/\.rejected-store-note\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(rule, 'the failure line wears the row\'s red').toContain('color: #c53030');
+  });
+});
+
 describe('the group_record_rejected event in coreService', () => {
   function branch(): string {
     const at = core.indexOf('message.event === "group_record_rejected"');

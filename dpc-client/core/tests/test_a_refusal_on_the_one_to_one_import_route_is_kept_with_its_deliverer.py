@@ -229,7 +229,7 @@ def test_the_batches_refusals_cost_one_write(tmp_path, store, monkeypatch):
     original = rejected_records._write_live_file
     monkeypatch.setattr(
         rejected_records, "_write_live_file",
-        lambda path, records: (writes.append(path), original(path, records))[1],
+        lambda path, records, archived=None: (writes.append(path), original(path, records, archived))[1],
     )
     monitor = _one_to_one(tmp_path, settings=_Settings(True))
 

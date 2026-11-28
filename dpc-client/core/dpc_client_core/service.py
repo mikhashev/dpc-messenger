@@ -7532,18 +7532,39 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """The refused records kept for this conversation (rejected_records.py).
 
         The chat's red rows: what this node refused, from whom and why. The
-        store's live file only — the archive is never read at runtime — and
-        never served to an agent tool. A slow command: the read goes to a
-        thread because it may wait on the store's lock while a refusal is
-        being written, and that wait must not hold the UI socket's read loop.
+        store's live file only — the archive is never read at runtime, its
+        rows for this chat counted in `archived` — and never served to an
+        agent tool. A slow command: the read goes to a thread because it may
+        wait on the store's lock while a refusal is being written, and that
+        wait must not hold the UI socket's read loop. A store that cannot be
+        read is answered, never raised: the socket gets `status: "error"`,
+        for silence here is how a dead store hides. On a good read the answer
+        also carries `store_error` — the latest failure the keepers noted,
+        None while there was none — so the chat can say when the red rows may
+        be incomplete even though the read itself worked.
         """
-        records = await asyncio.to_thread(
-            rejected_records.get_store().for_conversation, conversation_id
-        )
+
+        def _read():
+            store = rejected_records.get_store()
+            return (store.for_conversation(conversation_id),
+                    store.archived_count(conversation_id))
+
+        try:
+            records, archived = await asyncio.to_thread(_read)
+        except Exception:
+            logger.warning("The rejected-records store could not be read for %s",
+                           conversation_id, exc_info=True)
+            return {
+                "status": "error",
+                "conversation_id": conversation_id,
+                "message": "the store could not be read",
+            }
         return {
             "status": "success",
             "conversation_id": conversation_id,
             "records": records,
+            "archived": archived,
+            "store_error": rejected_records.last_failure(),
         }
 
     async def propose_new_session(self, conversation_id: str) -> Dict[str, Any]:

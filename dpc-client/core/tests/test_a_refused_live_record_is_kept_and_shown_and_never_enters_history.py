@@ -264,6 +264,33 @@ async def test_a_raising_signature_check_is_kept_as_signature_check_failed(
 
 
 @pytest.mark.asyncio
+async def test_a_store_that_fails_on_the_live_path_leaves_its_failure_noted(
+        tmp_path, monkeypatch, store):
+    """A store that fails was silence: the refusal still stood, the red row
+    just never came, and nobody could tell the protection was off. The keeper
+    swallows the failure as before — the handler must not break — but notes
+    it, for `get_rejected_records` to carry to the chat."""
+    monkeypatch.setattr(rejected_records, "_last_failure", None)
+    author_node_id, key = _author_key()
+    _cache_the_certificate(tmp_path, monkeypatch, author_node_id, key)
+
+    def broken(*args, **kwargs):
+        raise OSError("the disk is full")
+
+    monkeypatch.setattr(store, "record", broken)
+    payload, transport = _by_way_of_an_invalid_signature(author_node_id, key)
+    receiver = await _receive(payload, transport, author_node_id, monkeypatch, tmp_path)
+
+    assert store.for_conversation(GROUP) == []
+    assert _rejected_events(receiver) == [], "no row was kept, so no event for one"
+    noted = rejected_records.last_failure()
+    assert noted is not None, "the swallowed exception left its note"
+    assert "OSError" in noted["error"]
+    assert "the disk is full" in noted["error"]
+    assert receiver.conversation_monitors[GROUP].message_history == []
+
+
+@pytest.mark.asyncio
 async def test_a_hash_mismatch_row_carries_the_recomputed_hash(tmp_path, monkeypatch, store):
     author_node_id, key = _author_key()
     monkeypatch.setattr(commit_integrity, "DPC_HOME_DIR", tmp_path)

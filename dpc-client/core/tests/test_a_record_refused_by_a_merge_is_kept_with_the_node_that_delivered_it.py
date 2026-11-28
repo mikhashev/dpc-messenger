@@ -266,7 +266,7 @@ def test_a_batch_of_three_refusals_writes_the_live_file_once(
     original = rejected_records._write_live_file
     monkeypatch.setattr(
         rejected_records, "_write_live_file",
-        lambda path, records: (writes.append(path), original(path, records))[1],
+        lambda path, records, archived=None: (writes.append(path), original(path, records, archived))[1],
     )
 
     added = monitor.merge_history(
@@ -283,6 +283,31 @@ def test_a_batch_of_three_refusals_writes_the_live_file_once(
         "bad-1", "bad-2", "bad-3"]
     assert [row["record_id"] for row in store.for_conversation(GROUP)] == [
         "bad-1", "bad-2", "bad-3"]
+
+
+def test_a_store_that_fails_on_the_merge_leaves_its_failure_noted(
+        tmp_path, monkeypatch, signing_identity, store):
+    """A store that fails was silence: the refusal still stood, the red rows
+    just stopped, and nobody could tell the protection was off. The keeper
+    now notes the failure for `get_rejected_records` to carry to the chat."""
+    monkeypatch.setattr(rejected_records, "_last_failure", None)
+    _cache_the_certificate(tmp_path, monkeypatch, signing_identity)
+    monitor = _monitor(tmp_path)
+
+    def broken(rows):
+        raise OSError("the disk is full")
+
+    monkeypatch.setattr(store, "record_many", broken)
+
+    added = monitor.merge_history([_forged(signing_identity)], transport_node_id=BOB)
+
+    assert added == 0, "the refusal stands, the merge goes on"
+    assert store.for_conversation(GROUP) == []
+    assert monitor.last_merge_recorded == [], "nothing is told the UI for rows never kept"
+    noted = rejected_records.last_failure()
+    assert noted is not None, "the swallowed exception left its note"
+    assert "OSError" in noted["error"]
+    assert "the disk is full" in noted["error"]
 
 
 def test_a_refused_copy_of_a_record_this_node_already_holds_is_not_rowed(
