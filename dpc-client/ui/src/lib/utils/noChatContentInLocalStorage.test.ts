@@ -18,6 +18,7 @@ const UI_PREFERENCE_KEYS = new Set([
     // box and minimised flag under its WindowSpec key. Written through a
     // `storage?.setItem(spec.key, ...)` handle the scan did not see until it learned `?.`.
     'dpc.agentMap.window',          // AgentMap
+    'dpc.firewall.window',          // FirewallEditor (Firewall Access Control): its size
     'dpc.groupSettings.window',     // GroupSettingsDialog
     'dpc.musicPlayer.window',       // MusicPlayer
     'dpc.musicPlayer.preferences',  // MusicPlayer: shuffle, repeat, volume (never the library)
@@ -40,6 +41,7 @@ const UI_PREFERENCE_VALUES: Record<string, string[]> = {
     notificationPreference: ["permissionGranted?'enabled':'disabled'"],
     permissionRequestedAt: ['newDate().toISOString()'],
     'dpc.agentMap.window': ['JSON.stringify(state)'],
+    'dpc.firewall.window': ['JSON.stringify(state)'],
     'dpc.groupSettings.window': ['JSON.stringify(state)'],
     'dpc.musicPlayer.window': ['JSON.stringify(state)'],
     'dpc.musicPlayer.preferences': ['JSON.stringify(prefs)'],
@@ -198,7 +200,9 @@ describe('localStorage holds UI preferences only', () => {
     });
 
     it('resolves every WindowSpec key it holds windows to', () => {
-        expect(windowSpecKeys(files).sort()).toEqual(['dpc.agentMap.window', 'dpc.groupSettings.window', 'dpc.musicPlayer.window']);
+        expect(windowSpecKeys(files).sort()).toEqual([
+            'dpc.agentMap.window', 'dpc.firewall.window', 'dpc.groupSettings.window', 'dpc.musicPlayer.window',
+        ]);
     });
 
     it('catches an optional-chain write of an unknown key (the scan sees `?.`)', () => {

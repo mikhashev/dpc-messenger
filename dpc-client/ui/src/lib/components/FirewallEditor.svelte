@@ -12,6 +12,15 @@
   import { confirmAsync } from '$lib/utils/dialog';
   import { PROVED_CONNECTION_ALLOW_VALUES, provedConnectionEntry, setProvedConnectionRule } from '$lib/fileTransferPermission';
   import { rememberedEntryLine, withCurrentRemembered, type RememberedEntry } from '$lib/extractionConsent';
+  import {
+    FIREWALL_WINDOW,
+    centredRect,
+    clampRect,
+    parseWindowState,
+    resizeRect,
+    saveWindowState,
+    type WindowRect,
+  } from '$lib/utils/windowGeometry';
 
   export let open: boolean = false;
 
@@ -1088,12 +1097,78 @@
     delete editedRules.file_transfer.nodes[nodeId];
     editedRules = editedRules;  // Trigger Svelte reactivity
   }
+
+  // The window: it opens centred with the stylesheet's box, and once the person has
+  // pulled its corner only the size is remembered, not the place. Until then the box
+  // stays null and the stylesheet alone says where the window is.
+  const limits = FIREWALL_WINDOW.limits;
+  let box: WindowRect | null = null;
+  let placed = false;
+  let gesture: { px: number; py: number; start: WindowRect } | null = null;
+  let modalEl: HTMLDivElement;
+
+  const viewport = () => ({ width: window.innerWidth, height: window.innerHeight });
+  function storage(): Storage | null {
+    try {
+      return window.localStorage;
+    } catch {
+      return null;
+    }
+  }
+
+  // Each opening takes the remembered size, centred in the viewport as it is now;
+  // nothing remembered leaves the stylesheet's box exactly as it was.
+  $: if (open && rules) {
+    if (!placed) {
+      const stored = parseWindowState(storage()?.getItem(FIREWALL_WINDOW.key));
+      box = stored ? centredRect(clampRect(stored.rect, viewport(), false, limits), viewport()) : null;
+      placed = true;
+    }
+  } else {
+    placed = false;
+  }
+
+  function beginResize(e: PointerEvent) {
+    if (e.button !== 0) return;
+    const r = modalEl.getBoundingClientRect();
+    box = { x: r.left, y: r.top, width: r.width, height: r.height };
+    gesture = { px: e.clientX, py: e.clientY, start: box };
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    e.preventDefault();
+  }
+
+  function moveResize(e: PointerEvent) {
+    if (!gesture) return;
+    box = resizeRect(gesture.start, e.clientX - gesture.px, e.clientY - gesture.py, viewport(), limits);
+  }
+
+  function endResize(e: PointerEvent) {
+    if (!gesture) return;
+    gesture = null;
+    const el = e.currentTarget as HTMLElement;
+    if (el.hasPointerCapture?.(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    if (box) saveWindowState(storage(), { rect: box, minimised: false }, FIREWALL_WINDOW);
+  }
+
+  function refit() {
+    if (open && box) box = clampRect(box, viewport(), false, limits);
+  }
 </script>
+
+<svelte:window on:resize={refit} />
 
 {#if open && rules}
   <!-- svelte-ignore a11y-no-static-element-interactions -->
   <div class="modal-overlay" on:keydown={handleKeydown} role="presentation">
-    <div class="modal" role="dialog" aria-labelledby="firewall-dialog-title" tabindex="-1">
+    <div
+      class="modal"
+      class:sized={box !== null}
+      role="dialog"
+      aria-labelledby="firewall-dialog-title"
+      tabindex="-1"
+      bind:this={modalEl}
+      style={box ? `left: ${box.x}px; top: ${box.y}px; width: ${box.width}px; height: ${box.height}px` : ''}
+    >
       <div class="modal-header">
         <h2 id="firewall-dialog-title">Firewall Access Control</h2>
         <div class="header-actions">
@@ -2514,6 +2589,15 @@
       <div class="modal-footer">
         <button class="btn btn-close" on:click={close}>Close</button>
       </div>
+      <div
+        class="resize-handle"
+        role="presentation"
+        title="Drag to resize"
+        on:pointerdown={beginResize}
+        on:pointermove={moveResize}
+        on:pointerup={endResize}
+        on:pointercancel={endResize}
+      ></div>
     </div>
   </div>
 {/if}
@@ -2534,6 +2618,7 @@
   }
 
   .modal {
+    position: relative;
     background: white;
     border-radius: 8px;
     width: 95%;
@@ -2542,6 +2627,14 @@
     display: flex;
     flex-direction: column;
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+  }
+
+  /* A box the person sized sits on the overlay (fixed, so left/top are viewport
+     coordinates) with its caps lifted; the resize gesture keeps it in view. */
+  .modal.sized {
+    position: absolute;
+    max-width: none;
+    max-height: none;
   }
 
   .modal-header {
@@ -2571,14 +2664,18 @@
     color: #333;
   }
 
+  /* The tabs outgrew one line at the default width and the last ones hung outside the window, so the row wraps. */
   .tabs {
     display: flex;
+    flex-wrap: wrap;
+    flex-shrink: 0;
     border-bottom: 2px solid #e0e0e0;
     background: #f9f9f9;
   }
 
   .tab {
-    flex: 1;
+    flex: 1 1 auto;
+    white-space: nowrap;
     padding: 0.75rem 1rem;
     border: none;
     background: none;
@@ -2602,6 +2699,18 @@
     padding: 1.5rem;
     overflow-y: auto;
     flex: 1;
+  }
+
+  .resize-handle {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 18px;
+    height: 18px;
+    cursor: nwse-resize;
+    touch-action: none;
+    background: linear-gradient(135deg, transparent 0 50%, #999 50% 56%, transparent 56% 70%, #999 70% 76%, transparent 76%);
+    border-bottom-right-radius: 8px;
   }
 
   .section {

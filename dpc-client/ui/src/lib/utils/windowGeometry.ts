@@ -71,6 +71,12 @@ export const GROUP_SETTINGS_WINDOW: WindowSpec = {
     limits: { minWidth: 360, minHeight: 280, defaultWidth: 480, defaultHeight: 720 },
 };
 
+/** Firewall Access Control: the wide dialogue. It opens centred and remembers only its size. */
+export const FIREWALL_WINDOW: WindowSpec = {
+    key: 'dpc.firewall.window',
+    limits: { minWidth: MIN_WIDTH, minHeight: MIN_HEIGHT, defaultWidth: 1100, defaultHeight: 720 },
+};
+
 function between(value: number, low: number, high: number): number {
     return Math.min(Math.max(value, low), Math.max(low, high));
 }
@@ -95,6 +101,11 @@ export function defaultRect(vp: Viewport, limits = AGENT_MAP_WINDOW.limits): Win
     const height = Math.min(limits.defaultHeight, vp.height - 2 * VIEWPORT_MARGIN);
     const box = clampRect({ x: 0, y: 0, width, height }, vp, false, limits);
     return { ...box, x: Math.round((vp.width - box.width) / 2), y: Math.round((vp.height - box.height) / 2) };
+}
+
+/** The same box centred in the viewport (its size kept): a window that remembers only its size opens here. */
+export function centredRect(rect: WindowRect, vp: Viewport): WindowRect {
+    return { ...rect, x: Math.round((vp.width - rect.width) / 2), y: Math.round((vp.height - rect.height) / 2) };
 }
 
 /** The box after a header drag of (dx, dy) from `start`. */

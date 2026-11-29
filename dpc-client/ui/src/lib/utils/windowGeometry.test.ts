@@ -3,12 +3,14 @@ import {
     AGENT_MAP_WINDOW,
     DEFAULT_HEIGHT,
     DEFAULT_WIDTH,
+    FIREWALL_WINDOW,
     GROUP_SETTINGS_WINDOW,
     HEADER_HEIGHT,
     MIN_HEIGHT,
     MIN_WIDTH,
     VIEWPORT_MARGIN,
     WINDOW_STORAGE_KEY,
+    centredRect,
     clampRect,
     defaultRect,
     isClick,
@@ -217,5 +219,28 @@ describe('a window of another kind', () => {
     it('gives its own default box when nothing is stored', () => {
         expect(loadWindowState(memory(), VP, GROUP_SETTINGS_WINDOW))
             .toEqual({ rect: defaultRect(VP, limits), minimised: false });
+    });
+});
+
+describe('the Firewall window', () => {
+    it('is remembered under its own key, apart from the other windows', () => {
+        expect(FIREWALL_WINDOW.key).toBe('dpc.firewall.window');
+        expect(FIREWALL_WINDOW.key).not.toBe(AGENT_MAP_WINDOW.key);
+        expect(FIREWALL_WINDOW.key).not.toBe(GROUP_SETTINGS_WINDOW.key);
+    });
+
+    it('works within the shared minimum sizes', () => {
+        expect(FIREWALL_WINDOW.limits.minWidth).toBe(MIN_WIDTH);
+        expect(FIREWALL_WINDOW.limits.minHeight).toBe(MIN_HEIGHT);
+    });
+
+    it('centres a box smaller than the viewport, its size kept', () => {
+        expect(centredRect({ x: 0, y: 0, width: 1100, height: 720 }, VP))
+            .toEqual({ x: 250, y: 90, width: 1100, height: 720 });
+    });
+
+    it('puts a box as large as the viewport at the corner', () => {
+        expect(centredRect({ x: 40, y: 40, width: 1600, height: 900 }, VP))
+            .toEqual({ x: 0, y: 0, width: 1600, height: 900 });
     });
 });
