@@ -1536,6 +1536,11 @@ export function sendCommand(command: string, payload: any = {}, commandId?: stri
                     timeout = 300000;
                 } else if (command === 'transcribe_audio') {
                     timeout = TRANSCRIBE_QUEUE_WAIT_MS + TRANSCRIBE_WORK_MARGIN_MS;
+                } else if (command === 'align_music_lyrics' || command === 'transcribe_music_lyrics') {
+                    // Same allowance as transcribe_audio: both load Whisper and read the whole
+                    // track, and a long one takes minutes on the CPU (246 s on 2026-11-29) while
+                    // the 60 s default gave up with the backend still running.
+                    timeout = TRANSCRIBE_QUEUE_WAIT_MS + TRANSCRIBE_WORK_MARGIN_MS;
                 } else if (command === 'start_music_engine' || command === 'stop_music_engine'
                     || command === 'measure_music_take_loudness' || command === 'stop_local_engine') {
                     // 180s: an engine start waits up to 60 s for /health (yue2.cpp may first split

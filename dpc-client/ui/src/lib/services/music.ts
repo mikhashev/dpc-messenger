@@ -942,8 +942,9 @@ export function lookupLyricsOnLrclib(
 /** "Transcribe" (the lyrics chain's explicit step 4): the core runs DPC's transcription
  *  on the track's file and stores the lines as `source: transcribe`. Over the person's
  *  own lyrics the core also needs `overwriteManual`, which the Lyrics area passes only
- *  after the person confirms. A long run can outlast this call's timeout; the core goes
- *  on, and the Lyrics area follows it through get_music_lyrics (`runTranscribe`). */
+ *  after the person confirms. The call waits as long as a dictation does (the same
+ *  allowance as `transcribe_audio`); if a run still outlasts it, the core goes on, and
+ *  the Lyrics area follows it through get_music_lyrics (`runTranscribe`). */
 export function transcribeMusicLyrics(
     trackId: string,
     opts: { overwriteManual?: boolean } = {},
