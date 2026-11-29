@@ -20,7 +20,7 @@ import logging
 import pathlib
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from ..dpc_agent.agent import DpcAgent, AgentConfig
+from ..dpc_agent.agent import DpcAgent, AgentConfig, TELEGRAM_OWNER_MESSAGE_SOURCE
 from ..dpc_agent.loop import stop_note_text, without_tag_calls
 from ..dpc_agent.run_gate import RunGate, StoppedWhileWaiting, _RUN_GATES, get_run_gate, hold, turn_title  # noqa: F401
 from ..providers.base import ModelNotCachedError
@@ -47,6 +47,16 @@ _ONE_TO_ONE_DOORS = {
     "telegram": "telegram",
     "discord": "discord",
 }
+
+# The doors the owner's own typed message comes through, and the kind its record
+# then carries: the line the agent reads says a human wrote it
+# (A-HISTORY-LINE-DOES-NOT-SAY-WHETHER-ITS-AUTHOR-CAN-DECIDE). Not
+# `is_owner_caller`'s set: a bridge ("external_agent") is one of the owner's
+# doors for permission, but its post is an agent's, and the bridge's own writer
+# stamps that record. Every other source — a Telegram stranger, Discord, no
+# source at all — stores no kind: this node cannot know who typed those, and a
+# scheduled task's prompt is written by the scheduler, not typed at all.
+_HUMAN_PROMPT_SOURCES = frozenset({"ui", TELEGRAM_OWNER_MESSAGE_SOURCE})
 
 
 def one_to_one_chat_context(
@@ -1313,6 +1323,7 @@ class DpcAgentManager:
                 sender_name=sender_name,
                 message_source=message_source,
                 telegram_chat_id=telegram_chat_id,
+                sender_type="human" if message_source in _HUMAN_PROMPT_SOURCES else None,
             )
         monitor.add_message(
             role="assistant",
@@ -1452,7 +1463,8 @@ class DpcAgentManager:
 
         if not _skip_history and not is_group:
             self._record_prompt(monitor, message, sender_name, attachments=attachments,
-                                message_source=message_source, telegram_chat_id=telegram_chat_id)
+                                message_source=message_source, telegram_chat_id=telegram_chat_id,
+                                sender_type="human" if message_source in _HUMAN_PROMPT_SOURCES else None)
 
             # tokens_after_last_response is updated after each LLM response
             # (writer below this block) from accurate token counts. No additive
@@ -1715,9 +1727,14 @@ class DpcAgentManager:
                        attachments: Optional[List[Dict[str, Any]]] = None,
                        task_type: Optional[str] = None,
                        message_source: Optional[str] = None,
-                       telegram_chat_id: Optional[str] = None) -> None:
+                       telegram_chat_id: Optional[str] = None,
+                       sender_type: Optional[str] = None) -> None:
         """The user-side record a run answers, saved at once, with the turn's source
-        and, for a Telegram message, the chat it came from (the reply goes there)."""
+        and, for a Telegram message, the chat it came from (the reply goes there).
+        `sender_type` says who typed the message where the door knows it — the
+        owner's own doors pass "human"; a writer that does not know (a scheduled
+        task's prompt, a stranger's message) leaves it off, and the line the agent
+        reads then names only the node that stored it."""
         monitor.add_message(
             role="user",
             content=message,
@@ -1728,6 +1745,7 @@ class DpcAgentManager:
             task_type=task_type,
             message_source=message_source,
             telegram_chat_id=telegram_chat_id,
+            sender_type=sender_type,
         )
         monitor.save_history()
 
@@ -1774,6 +1792,7 @@ class DpcAgentManager:
             timestamp=utc_now_iso(),
             sender_node_id=conversation_id,
             sender_name=self._agent_display_name or self.agent_id or "DPC Agent",
+            sender_type="agent",
             thinking=thinking,
             streaming_raw=streaming_raw,
             tool_calls=tool_calls or None,

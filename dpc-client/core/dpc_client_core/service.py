@@ -10377,6 +10377,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             timestamp=utc_now_iso(),
                             sender_node_id=getattr(self.p2p_manager, "node_id", "local-user"),
                             sender_name="User",
+                            sender_type="human",
                         )
                         monitor.save_history()
                         await self.local_api.broadcast_event("user_message_confirmed", {
@@ -11124,6 +11125,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     timestamp=utc_now_iso(),
                     sender_node_id=node_id,
                     sender_name=self.p2p_manager.get_display_name() or "User",
+                    sender_type="human",
                 )
                 recorded = True
                 monitor.save_history()
@@ -11175,6 +11177,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 timestamp=utc_now_iso(),
                 sender_node_id=_user_node_id,
                 sender_name=self.p2p_manager.get_display_name() or "User",
+                sender_type="human",
             )
             recorded = True
             monitor.save_history()

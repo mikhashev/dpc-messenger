@@ -31,7 +31,7 @@ has, grep before you coin.
 
 Every term, alphabetically; a leading underscore or backtick is ignored for the order.
 
-**A** — [accepted_request](#accepted_request) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
+**A** — [accepted_request](#accepted_request) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
 
 **B** — [background call](#background-call) · [`before_message_id`](#before_message_id) · [billing](#billing) · [Block / Unblock](#block--unblock) · [`block_peer` / `unblock_peer`](#block_peer--unblock_peer) · [`blocked_nodes`](#blocked_nodes) · [board / backlog](#board--backlog) · [bridge](#bridge) · [burst](#burst) · [bytes_per_second](#bytes_per_second)
 
@@ -1276,6 +1276,12 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Met in:** code, rules, wire
 - **Meaning:** What a receiver concludes about an arriving record: hash and signature check against a cached certificate; the same except the certificate is not yet cached; or no signature this receiver can recompute. The verdict is the receiver's, and absence of a signature is never acceptance. `own` is the fourth word and the other side of the relation: the record was written on this node, so no signature was checked — there was nothing to check. Stamped by `add_message` on every record it stores without `signature_fields`; a peer's record takes only the verdict its caller checked and is never stamped `own`. Stored outside `chain_hash` and `content_hash`, never exported, never read off the wire — every node labels its own copy. In the chat row it draws nothing (this node's own words are not a warning); where a line names the sender's verdict, the words are "written on this node" (`local_wake_sender`'s phrase, service.py). The mark's limit, stated plainly (the reviewer's point, #125): no hash covers the mark itself — whoever can edit history.json on this disk can change it unnoticed. It protects against a foreign node's record reading as this node's, not against access to this disk.
 - **Defined in:** [specs/dptp_v1.md §4.2](../specs/dptp_v1.md#42-verdicts-on-receipt), [`conversation_monitor.py`](../dpc-client/core/dpc_client_core/conversation_monitor.py) for `own`
+
+### author_kind
+
+- **Met in:** code
+- **Meaning:** The writer's kind as this node decided it once, when the record arrived: `external agent` for a post whose sender is registered as an `ext:` agent of the group, and absent for everything else — human, agent and node are read off the record's `sender_type` when the line is rendered, so only the one word the registrations alone can name is stored. Never re-derived from the registrations later, so a tag removed after arrival does not relabel old lines. Outside both hashes like **verdict**, and never exported: it is this node's own unsigned label, and one found on an arriving record is stripped, because a peer must not be able to plant a label in this node's prompt. Stamped on three paths: the live group arrival, the two history routes through the merge callback, and this node's own send path.
+- **Defined in:** [`author_kind.py`](../dpc-client/core/dpc_client_core/author_kind.py), [`conversation_monitor.py` `add_message`](../dpc-client/core/dpc_client_core/conversation_monitor.py), [`dpc_agent/context.py` `history_prefix`](../dpc-client/core/dpc_client_core/dpc_agent/context.py)
 
 ### conflict
 

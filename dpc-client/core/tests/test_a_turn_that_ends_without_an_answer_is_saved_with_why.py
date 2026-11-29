@@ -45,12 +45,14 @@ NOT_DONE = (
 )
 
 # The keys an answer's record had before `turn_end` existed, signed, plus the
-# verdict mark every record this node writes now carries (`verification`).
+# verdict mark every record this node writes now carries (`verification`) and
+# the writer's kind the 1:1 writers pass since the agent's answer says `agent`
+# (`sender_type`, inside the signed preimage).
 ANSWER_KEYS = {
     "id", "role", "content", "timestamp", "sender_node_id", "sender_name",
-    "thinking", "streaming_raw", "tool_calls", "msg_index", "chain_hash",
-    "content_hash", "tool_calls_digest", "signature", "signer_node_id",
-    "preimage_version", "verification",
+    "sender_type", "thinking", "streaming_raw", "tool_calls", "msg_index",
+    "chain_hash", "content_hash", "tool_calls_digest", "signature",
+    "signer_node_id", "preimage_version", "verification",
 }
 
 
@@ -355,10 +357,11 @@ def _on_disk(tmp_path):
 
 
 def _recomputed_content_hash(rec):
-    """The preimage as add_message computed it before turn_end existed."""
+    """The preimage as add_message computed it before turn_end existed, with the
+    record's own kind since the 1:1 answer writer passes one."""
     return message_content_hash(
         conversation_id=CID, message_id=rec["id"], sender_node_id=rec.get("sender_node_id"),
-        sender_name=rec.get("sender_name"), sender_type=None, agent_owner=None,
+        sender_name=rec.get("sender_name"), sender_type=rec.get("sender_type"), agent_owner=None,
         timestamp=rec["timestamp"], content=rec["content"], tool_calls=rec.get("tool_calls"),
         mention_depth=None,
     )

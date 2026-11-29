@@ -1657,6 +1657,7 @@ Send a voice message and it will be transcribed and processed\\.
                         source="telegram",
                         message_source=TELEGRAM_OWNER_MESSAGE_SOURCE if from_owner else "telegram",
                         telegram_chat_id=chat_id,
+                        sender_type="human" if from_owner else None,
                     )
                     monitor.save_history()
                     # Broadcast cc_agent_mention for CC's MCP bridge
@@ -2116,6 +2117,7 @@ Send a voice message and it will be transcribed and processed\\.
                         source="telegram",
                         message_source=TELEGRAM_OWNER_MESSAGE_SOURCE if from_owner else "telegram",
                         telegram_chat_id=chat_id,
+                        sender_type="human" if from_owner else None,
                     )
                     monitor.save_history()
                     await self._broadcast_history_to_ui(conversation_id)
