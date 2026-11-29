@@ -75,6 +75,14 @@ jobs:
       - name: Chromium for the tests that run the snapshot walk
         working-directory: dpc-client/core
         run: uv run playwright install --with-deps chromium
+      # ffmpeg and ffprobe for the music tests that decode, measure or encode a real file
+      # through them: both are found with `shutil.which`, and this one package carries both.
+      # The engine is a fake in these tests, but without the binaries the job is answered
+      # `unsupported` and the take is never measured (the run of 2026-11-28: 21 of this
+      # job's 23 failures). The version is the runner's, 6.1 on 24.04, not the one a
+      # developer has on Windows; a difference in what it produces shows as a red test.
+      - name: ffmpeg and ffprobe for the music tests
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg
       # Baseline measured on Windows 2026-08-20: 4 failed · 2086 passed · 3 skipped (160s).
       # They were deselected by name, not hidden by a bare `|| true`, and each one has a
       # backlog entry (CI-BASELINE-FOUR-TESTS-FAIL-BEFORE-THE-FIRST-RUN). One remains: the two
@@ -105,7 +113,10 @@ jobs:
       # dpc-protocol declares no test dependency at all, so a bare `uv sync` leaves its six
       # test files unrunnable. `--with pytest` supplies it for the run instead of editing a
       # shared package's pyproject.toml from CI's side; move it into a dev group there when
-      # someone touches that file for its own reasons.
+      # someone touches that file for its own reasons. `--with pyyaml` for the same reason:
+      # dpc_protocol/markdown_manager.py imports yaml when it is imported and the package
+      # declares only cryptography, so its one importer failed to import on 2026-11-28. Its
+      # proper home is that package's `dependencies`, not this line.
       - name: Pytest
         working-directory: dpc-protocol
-        run: uv run --with pytest python -m pytest -q
+        run: uv run --with pytest --with pyyaml python -m pytest -q

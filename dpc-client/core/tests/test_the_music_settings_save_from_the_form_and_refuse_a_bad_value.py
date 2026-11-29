@@ -132,12 +132,16 @@ class TestAnEngineFormSave:
 
     @pytest.mark.asyncio
     async def test_the_player_forms_payload_lands_in_config_ini(self, home, host):
-        out = await MusicCommandsMixin.save_music_settings(host, config=dict(PLAYER_FORM))
+        # A path that is absolute on this machine: `D:/music-exports` is one on Windows
+        # only, and on the CI runner (Linux) the writer refuses it as relative.
+        export_dir = str(home / "music-exports")
+        out = await MusicCommandsMixin.save_music_settings(
+            host, config={**PLAYER_FORM, "export_dir": export_dir})
         assert out["status"] == "ok"
         file = Settings(home)
         # `_music_export_root` reads the folder through `os.path.normpath`, so the writer
-        # stores the normalised spelling (`D:\music-exports` on Windows).
-        assert file.get("music", "export_dir") == os.path.normpath("D:/music-exports")
+        # stores the normalised spelling (backslashes on Windows).
+        assert file.get("music", "export_dir") == os.path.normpath(export_dir)
         assert file.get("music", "stream_ranges_linux") == "true"
         assert file.get("music", "poll_interval_s") == "30"
 

@@ -101,7 +101,15 @@ async def test_a_file_that_runs_when_clicked_is_never_posted(tmp_path, home, mon
     except OSError:
         pytest.skip(f"this file system does not keep the name {name!r}")
     await w.turn([{"path": str(f)}])
-    assert "is not a type that may be posted" in _tool_results(w), _tool_results(w)[-800:]
+    # The tool strips the path, as read_file does. Windows drops a name's trailing dots
+    # and spaces, so `a.cmd. ` is `a.cmd` on disk there and the stripped path finds it
+    # and is refused by its extension. A POSIX file system keeps `a.cmd. `: the stripped
+    # path names a file that is not there, and the tool refuses that. Refused on both.
+    out = _tool_results(w)
+    if Path(str(f).strip()).is_file():
+        assert "is not a type that may be posted" in out, out[-800:]
+    else:
+        assert "is not a file." in out, out[-800:]
     assert w.all_chat_files() == []
 
 
