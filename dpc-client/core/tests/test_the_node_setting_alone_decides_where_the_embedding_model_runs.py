@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from dpc_client_core import config_file
 from dpc_client_core.background_models_service import (
     BackgroundModelsService, migrate_profile_embedding_devices,
 )
@@ -222,6 +223,52 @@ class TestTheMigrationOfTheProfileCopies:
         migrate_profile_embedding_devices(settings, firewall)
         assert (tmp_path / "home" / "config.ini").read_text(encoding="utf-8") == before["ini"]
         assert firewall.access_file_path.read_text(encoding="utf-8") == before["rules"]
+
+    def test_a_config_ini_that_cannot_be_written_stops_no_start_and_keeps_the_copies(
+            self, tmp_path, caplog, monkeypatch):
+        settings, firewall, before = _migration_world(tmp_path, {
+            "agent_x": {"memory": {"embedding_device": "cpu"}},
+        })
+
+        def refused(*_args, **_kwargs):
+            raise PermissionError("config.ini is held by another process")
+
+        monkeypatch.setattr(config_file, "write_text", refused)
+        with caplog.at_level(logging.ERROR, logger="dpc_client_core.background_models_service"):
+            migrate_profile_embedding_devices(settings, firewall)  # must not raise
+
+        failed = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(failed) == 1, failed
+        assert "Could not move cpu from profile agent_x" in failed[0]
+        assert "PermissionError: config.ini is held by another process" in failed[0]
+        assert "the copies stay for the next start" in failed[0]
+        # Not moved on disk, so not retired: the next start finds the copy and tries again.
+        assert firewall.access_file_path.read_text(encoding="utf-8") == before["rules"]
+        assert "embedding_device" in _rules_of(firewall.access_file_path)["agent_profiles"]["agent_x"]["memory"]
+        # The setter changes memory before it writes, so this run uses the device all the same.
+        assert settings.get_embedding_device() == "cpu"
+
+    def test_a_rules_file_that_cannot_be_written_stops_no_start(self, tmp_path, caplog, monkeypatch):
+        settings, firewall, _ = _migration_world(tmp_path, {
+            "agent_x": {"memory": {"embedding_device": "cpu"}},
+        })
+
+        def refused(*_args, **_kwargs):
+            raise PermissionError("privacy_rules.json is read-only")
+
+        monkeypatch.setattr(ContextFirewall, "_replace_rules_file", refused)
+        with caplog.at_level(logging.ERROR, logger="dpc_client_core.background_models_service"):
+            migrate_profile_embedding_devices(settings, firewall)  # must not raise
+
+        # The move into config.ini is done and stands; only the retirement is left for the next start.
+        assert settings.get_embedding_device() == "cpu"
+        assert "embedding_device = cpu" in (tmp_path / "home" / "config.ini").read_text(encoding="utf-8")
+        failed = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(failed) == 1, failed
+        assert "Could not retire memory.embedding_device from the agent profiles" in failed[0]
+        assert "PermissionError: privacy_rules.json is read-only" in failed[0]
+        assert "config.ini keeps what was written above, the copies stay for the next start" in failed[0]
+        assert "embedding_device" in _rules_of(firewall.access_file_path)["agent_profiles"]["agent_x"]["memory"]
 
     def test_the_hand_over_sees_the_migrated_value(self, tmp_path, fake_loader):
         settings, firewall, _ = _migration_world(tmp_path, {

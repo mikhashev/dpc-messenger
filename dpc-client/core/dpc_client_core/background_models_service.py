@@ -43,6 +43,10 @@ def migrate_profile_embedding_devices(settings: Any, firewall: Any) -> None:
     copy writes nothing, so a second start is a no-op. The caller hands the migrated
     value to the memory module right after (service start), so a moved device is in
     force in the same run.
+
+    A start is never stopped by this migration: a config.ini or a rules file that
+    cannot be written is one ERROR line, the copies stay as they are on disk, and
+    the next start tries again.
     """
     rules = firewall.get_rules_as_dict()
     profiles = rules.get("agent_profiles")
@@ -68,7 +72,18 @@ def migrate_profile_embedding_devices(settings: Any, firewall: Any) -> None:
                 "the first in file order wins",
                 ", ".join(f"{name}={value}" for name, value in devices),
             )
-        settings.set_background_model_settings(embedding_device=winner)
+        try:
+            settings.set_background_model_settings(embedding_device=winner)
+        except (OSError, ValueError) as e:
+            # The setter changes memory before it writes: this run uses the device
+            # all the same. Not on disk, so not retired from the profiles.
+            logger.error(
+                "Could not move %s from profile %s into [memory] embedding_device "
+                "(%s: %s); this run uses it all the same, config.ini on disk does not "
+                "have it, and the copies stay for the next start",
+                winner, winner_name, e.__class__.__name__, e,
+            )
+            return
         logger.info(
             "Moved %s from profile %s into [memory] embedding_device, "
             "and retired the key from %d profile(s)",
@@ -88,7 +103,15 @@ def migrate_profile_embedding_devices(settings: Any, firewall: Any) -> None:
 
     for _name, block in holders:
         del block["embedding_device"]
-    ok, message, errors = firewall.save_rules_from_dict(rules)
+    try:
+        ok, message, errors = firewall.save_rules_from_dict(rules)
+    except OSError as e:
+        logger.error(
+            "Could not retire memory.embedding_device from the agent profiles "
+            "(%s: %s); config.ini keeps what was written above, the copies stay "
+            "for the next start", e.__class__.__name__, e,
+        )
+        return
     if not ok:
         logger.error(
             "Could not retire memory.embedding_device from the agent profiles "
