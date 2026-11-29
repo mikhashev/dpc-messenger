@@ -1,0 +1,17 @@
+#!/bin/sh
+# Installed by: git config core.hooksPath tools/git-hooks
+#
+# Runs private_data_check.py over the lines the commit adds. The interpreter search is
+# commit-msg's, for the reasons written there; this file too must stay 100755 and LF.
+here="$(dirname "$0")"
+for py in python3 python; do
+    if "$py" -c "import sys" >/dev/null 2>&1; then
+        exec "$py" "$here/private_data_check.py"
+    fi
+done
+if py -3 -c "import sys" >/dev/null 2>&1; then
+    exec py -3 "$here/private_data_check.py"
+fi
+echo "pre-commit: no Python interpreter found (tried python3, python, py -3);" >&2
+echo "pre-commit: the commit was not checked. Deliberate exception: git commit --no-verify" >&2
+exit 1

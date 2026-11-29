@@ -183,7 +183,7 @@ one test on a neighbouring variant: whitespace or separator, another order, an e
 set as well as unset, an empty or boundary value. A reviewer asks for that test, or probes it, before
 approving.
 
-## Commit message hook — one command per clone
+## Commit hooks — one command per clone
 
 ```bash
 git config core.hooksPath tools/git-hooks
@@ -192,9 +192,16 @@ git config core.hooksPath tools/git-hooks
 The hook **refuses a commit message containing Cyrillic** and **warns when a teammate's name
 stands beside a quotation**: a commit message is public and permanent, a chat line is
 neither. Write the reason in English and attribute the decision — «Mike's call, 2026-08-28» —
-rather than transcribing the sentence. Deliberate exception: `git commit --no-verify`. The
-wrapper `tools/git-hooks/commit-msg` must keep `100755` in the index and LF endings, or git
-skips it on Linux and macOS; the why is in the comments of `commit-msg` and
+rather than transcribing the sentence.
+
+`pre-commit` and the same message hook **refuse private data in a public repository**: public
+IP addresses, e-mails, keys, home paths with a user name, and every entry of the untracked
+denylist `.claude/gates/personal_data_denylist.txt` (`tools/git-hooks/private_data_check.py`).
+**No artist or track used in our trials is named** in code, tests, docs or a message: say what
+mattered about the input, and add the name to the denylist.
+
+Deliberate exception: `git commit --no-verify`. The wrappers in `tools/git-hooks/` must keep
+`100755` in the index and LF endings, or git skips them on Linux and macOS; the why is in the comments of `commit-msg` and
 `commit_msg_check.py`, the tests in `tests/test_a_commit_message_carries_no_quoted_chat.py`.
 
 ## Security and privacy invariants

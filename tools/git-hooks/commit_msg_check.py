@@ -18,12 +18,23 @@ republished chat line even when it is in English, and the warning names the
 alternative rather than blocking: attribute the decision, do not transcribe the
 sentence.
 
+**Private data is refused** in the message as it is in the diff
+(`private_data_check.py`), and a body over `BODY_LINES` lines warns: the body says why
+in a few lines, the diff and the board carry the rest.
+
 Escape hatch: `git commit --no-verify`. It exists, it is not hidden, and using
 it deliberately is a different act from never having been asked.
 """
 import re
 import sys
+from pathlib import Path
 from typing import List, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import private_data_check as private  # noqa: E402
+
+BODY_LINES = 12
 
 CYRILLIC = re.compile(r"[Ѐ-ӿԀ-ԯ]")
 
@@ -56,6 +67,12 @@ def check(message: str) -> Tuple[List[str], List[str]]:
     return refusals, warnings
 
 
+def body_lines(message: str) -> int:
+    """Written lines under the subject, trailers (`Co-Authored-By: ...`) not counted."""
+    lines = strip_comments(message).strip().splitlines()[1:]
+    return sum(1 for l in lines if l.strip() and not re.match(r"^[A-Za-z-]+-[Bb]y: ", l))
+
+
 def main(argv: List[str]) -> int:
     # The message being refused is not ASCII by definition, and a Windows console
     # is not UTF-8 by default — without this the reason for the refusal prints as
@@ -79,8 +96,23 @@ def main(argv: List[str]) -> int:
         print("commit-msg: attribute the decision rather than transcribing the sentence.\n",
               file=sys.stderr)
 
+    long_body = body_lines(message)
+    if long_body > BODY_LINES:
+        print(f"commit-msg: the body is {long_body} lines; say why in a few, the diff and the board "
+              "carry the rest.\n", file=sys.stderr)
+
+    # Below the scissors line `commit -v` puts the diff, which git does not store.
+    kept = message.split("\n# ------------------------ >8")[0]
+    found = private.report(((f"line {n}", l) for n, l in enumerate(strip_comments(kept).splitlines(), 1)),
+                           private.denylist())
+    if found:
+        print("commit-msg: refused - the message carries what must not be public:\n", file=sys.stderr)
+        for line in found:
+            print(f"  {line}", file=sys.stderr)
+        print("\n  (deliberate exception: git commit --no-verify)", file=sys.stderr)
+
     if not refusals:
-        return 0
+        return 1 if found else 0
 
     print("commit-msg: refused — the message carries Cyrillic, and a commit message is\n"
           "public and permanent. Write the reason in English; a verbatim line from the\n"
