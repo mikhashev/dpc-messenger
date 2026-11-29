@@ -16,7 +16,7 @@ import os
 
 import pytest
 
-from dpc_client_core.settings import Settings
+from dpc_client_core.settings import Settings, _MARK_KEY, _MARK_SECTION, _MARK_VALUE
 
 
 def _read(home):
@@ -26,7 +26,9 @@ def _read(home):
 
 
 def _old_config(home, local_transcription=None, extra_sections=None):
-    """A config.ini written before the key existed."""
+    """A config.ini written before the key existed, already carrying the
+    percent-migration mark: a marked file is the one the start does not touch,
+    so the seed is the only writer this file exercises."""
     lines = ["[hub]", "url = http://localhost:8000", ""]
     if local_transcription is not None:
         lines.append("[local_transcription]")
@@ -37,6 +39,7 @@ def _old_config(home, local_transcription=None, extra_sections=None):
             lines.append(f"[{section}]")
             lines += [f"{k} = {v}" for k, v in items.items()]
             lines.append("")
+    lines += ["", f"[{_MARK_SECTION}]", f"{_MARK_KEY} = {_MARK_VALUE}"]
     (home / "config.ini").write_text("\n".join(lines), encoding="utf-8")
 
 

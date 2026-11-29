@@ -3,10 +3,12 @@
 The writers used to double every '%' ('%' -> '%%') so configparser's
 interpolation would not eat it; interpolation is off now, and a file written by
 those writers would read back doubled forever. At load (`__init__` and
-`reload`) every key in `_PERCENT_LITERAL_KEYS` whose value contains '%%' is
-un-doubled in memory, so the value reads right and the next write stores it
-single. A '%%' in a key outside the table — a JSON value may legitimately hold
-one — is left exactly as written and named in a warning.
+`reload`) a file WITHOUT the mark is un-doubled once — in memory, and in the
+file itself together with the mark, so the next start does not un-double again
+(the once-per-file behaviour is pinned by
+test_a_doubled_percent_is_un_doubled_once_and_then_a_mark_says_so) — and the
+value reads right. A '%%' in a key outside the table — a JSON value may
+legitimately hold one — is left exactly as written and named in a warning.
 """
 
 import logging
@@ -47,8 +49,10 @@ def test_the_next_write_of_the_key_stores_it_single_and_leaves_the_rest_alone(tm
     settings.set_history_sync_settings(True)
     raw = (tmp_path / "config.ini").read_text(encoding="utf-8")
     assert "username = " + SINGLE in raw
-    assert "servers = stun:a%%b" in raw, "a key the save did not touch is not rewritten"
-    # And a fresh load does not un-double anything further (idempotent).
+    # The first start already rewrote the file once with every un-doubled value
+    # and the mark, so the key the save did not touch is single on disk too.
+    assert "servers = stun:a%b" in raw, "a key the save did not touch is not rewritten"
+    # And a fresh load does not un-double anything further (the mark says once).
     assert Settings(tmp_path).get("turn", "username") == SINGLE
 
 

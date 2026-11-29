@@ -176,11 +176,13 @@ _SEEDED_KEYS: Dict[tuple, tuple] = {
 # Keys whose writers used to double a literal '%' ('%' -> '%%') so configparser's
 # interpolation would not eat it, before `config_file.new_parser` turned interpolation
 # off. A file written by those writers still holds doubled percents; at load
-# (`__init__` and `reload`) every tabled key whose value contains '%%' is un-doubled to
-# '%' in memory, so the next write stores it single. A '%%' in a key outside this table
-# is left exactly as written (a JSON value may legitimately hold one) and named in a
-# warning. Each entry's comment names the writer that doubled it; the table is tied to
-# the setters by test_the_percent_migration_table_names_exactly_the_doubled_keys.
+# (`__init__` and `reload`) a file WITHOUT the mark below is un-doubled once — in
+# memory, and in the file together with the mark — and after the mark a '%%' in a
+# tabled key is a literal the person typed, which stays as written across restarts.
+# A '%%' in a key outside this table is left exactly as written (a JSON value may
+# legitimately hold one) and named in a warning. Each entry's comment names the writer
+# that doubled it; the table is tied to the setters by
+# test_the_percent_migration_table_names_exactly_the_doubled_keys.
 _PERCENT_LITERAL_KEYS: FrozenSet[tuple] = frozenset({
     ('turn', 'servers'),                   # set_network_settings, through _ice_urls_text
     ('turn', 'fallback_servers'),          # set_network_settings, through _ice_urls_text
@@ -207,6 +209,53 @@ _PERCENT_LITERAL_KEYS: FrozenSet[tuple] = frozenset({
     ('voice_messages', 'mime_types'),      # set_voice_messages_settings
     ('voice_messages', 'default_codec'),   # set_voice_messages_settings
 })
+
+# The mark that this file's legacy doubled percents were un-doubled once, and the
+# file's format version from here on: the next change to the format bumps it (Mike's
+# call 2026-11-29, on CC's review of the config.ini variant B). It lives in these
+# three constants and nowhere else.
+_MARK_SECTION = "meta"
+_MARK_KEY = "config_version"
+_MARK_VALUE = "1"
+
+
+def _undouble_percents_in(parser: configparser.ConfigParser, report: bool = True) -> int:
+    """Un-double in `parser` what the old doubling writers left in a file.
+
+    Every `_PERCENT_LITERAL_KEYS` key whose value contains '%%' is un-doubled to
+    '%', so the value reads right and the next write stores it single; it works
+    on the start-up copy in memory and on a fresh parser about to be written.
+    Returns how many keys carried a doubled percent. A '%%' in a key outside the
+    table is left exactly as written (a JSON value may legitimately hold one)
+    and named in a warning, unless `report` is off — a second pass over the same
+    file, whose keys the first pass already named."""
+    migrated = 0
+    for section in parser.sections():
+        for key, value in parser.items(section):
+            if "%%" not in value:
+                continue
+            if (section, key) in _PERCENT_LITERAL_KEYS:
+                parser.set(section, key, value.replace("%%", "%"))
+                migrated += 1
+            elif report:
+                logger.warning("config.ini: [%s] %s holds a doubled percent outside "
+                               "_PERCENT_LITERAL_KEYS; left as written", section, key)
+    if migrated and report:
+        logger.info("config.ini: un-doubled a legacy doubled percent in %d keys", migrated)
+    return migrated
+
+
+def _carries_the_mark(parser: configparser.ConfigParser) -> bool:
+    """Whether `parser` — the file as it was just read — already has the mark."""
+    return parser.has_option(_MARK_SECTION, _MARK_KEY)
+
+
+def _set_the_mark(parser: configparser.ConfigParser) -> None:
+    """The mark, set on `parser`: the start-up copy in memory, or a parser about
+    to be written."""
+    if not parser.has_section(_MARK_SECTION):
+        parser.add_section(_MARK_SECTION)
+    parser.set(_MARK_SECTION, _MARK_KEY, _MARK_VALUE)
 
 
 class Settings:
@@ -235,10 +284,12 @@ class Settings:
                     self._recreate_config_with_backup()
                 else:
                     self._config = loaded.parser
-                    # The seed re-reads the file into memory, so the un-doubling of a
-                    # legacy doubled percent runs after it, on the file's values.
+                    # The seed re-reads the file into memory, so the migration of a
+                    # legacy doubled percent runs after it, on the file's values; and
+                    # it runs once per file — the mark is what the file just loaded
+                    # carries, and the seed never writes or removes one.
                     seeded = self._seed_missing_keys() or 0  # or 0: a test stubs the seed away
-                    migrated = self._undouble_legacy_percents()
+                    migrated = self._migrate_legacy_percents(_carries_the_mark(self._config))
                     logger.info("config.ini: %s decided: read as %s, %s newlines, "
                                 "%d keys seeded, %d doubled percents un-doubled",
                                 self.config_file, loaded.encoding, repr(loaded.newline),
@@ -249,29 +300,77 @@ class Settings:
         else:
             self._create_default_config()
 
-    def _undouble_legacy_percents(self) -> int:
-        """Un-double in memory what the old doubling writers left in the file.
+    def _migrate_legacy_percents(self, marked: bool) -> int:
+        """Un-double a legacy doubled percent once per file, writing the mark that says so.
 
-        Files written before interpolation was turned off hold `%%` wherever the
-        value meant `%` (the writers named in `_PERCENT_LITERAL_KEYS`); at load
-        every tabled key's value is un-doubled, so the next write stores it
-        single. Returns how many keys carried a doubled percent. A `%%` in a key
-        outside the table is left exactly as written (a JSON value may
-        legitimately hold one) and named in a warning."""
-        migrated = 0
-        for section in self._config.sections():
-            for key, value in self._config.items(section):
-                if "%%" not in value:
-                    continue
-                if (section, key) in _PERCENT_LITERAL_KEYS:
-                    self._config.set(section, key, value.replace("%%", "%"))
-                    migrated += 1
-                else:
-                    logger.warning("config.ini: [%s] %s holds a doubled percent outside "
-                                   "_PERCENT_LITERAL_KEYS; left as written", section, key)
-        if migrated:
-            logger.info("config.ini: un-doubled a legacy doubled percent in %d keys", migrated)
+        A file without the mark (written by the doubling writers, brought from
+        another machine, restored from a copy) is un-doubled in memory; a marked
+        one returns 0 and touches nothing, so a `%%` typed after the mark is a
+        literal that survives restarts. The mark then reaches the file in one of
+        two shapes:
+
+        - nothing was un-doubled: one `key = value` line, inserted the way
+          `_seed_missing_keys` inserts lines — every other line, comment and
+          newline convention of the file stays;
+        - something was: the un-doubled values must reach the disk together with
+          the mark, or the next start would read the old `%%` literally, so the
+          whole file is rewritten once through configparser's serialiser and its
+          comments are not kept — the one case where they are lost, and it
+          touches only a file that still holds a legacy `%%`.
+
+        A mark that cannot be written is one WARNING and nothing raised, as
+        `_seed_missing_keys` answers a file it cannot write: memory keeps the
+        un-doubled values, and the next start, finding no mark, migrates again.
+        Returns how many keys were un-doubled."""
+        if marked:
+            return 0
+        migrated = _undouble_percents_in(self._config)
+        try:
+            if migrated:
+                loaded = config_file.load_parser(self.config_file)
+                # The memory pass above already named every doubled percent outside
+                # the table; this pass fixes only what is about to be written.
+                _undouble_percents_in(loaded.parser, report=False)
+                _set_the_mark(loaded.parser)
+                config_file.write_text(
+                    self.config_file, config_file.serialize(loaded.parser, loaded.newline))
+                logger.info("config.ini: wrote %d keys with their percent single and the "
+                            "mark; the file was rewritten once, so its comments are not kept",
+                            migrated)
+            else:
+                self._append_the_mark()
+        except (OSError, UnicodeDecodeError, configparser.Error) as e:
+            logger.warning("config.ini: could not write the percent-migration mark (%s); "
+                           "the un-doubled values stay in memory and the next start "
+                           "migrates again", e)
+            return migrated
+        _set_the_mark(self._config)  # memory mirrors the file, which now carries the mark
         return migrated
+
+    def _append_the_mark(self) -> None:
+        """Append the mark as lines, the way `_seed_missing_keys` inserts them: under
+        an existing section header when there is one, else as a new little section at
+        the end, with the file's own newline convention — no other line of the file
+        is touched. The section is judged on the file's own text, not on the merged
+        memory, which after a `reload` may hold a mark an earlier file had."""
+        text = config_file.read_text(self.config_file)
+        newline = "\r\n" if "\r\n" in text else "\n"
+        lines = text.splitlines()
+        on_file = config_file.new_parser()
+        on_file.read_string(text)
+        if on_file.has_option(_MARK_SECTION, _MARK_KEY):
+            return  # the file gained a mark between the load and here; a second line would break it
+        line = f"{_MARK_KEY} = {_MARK_VALUE}"
+        header = next((i for i, existing in enumerate(lines)
+                       if self._section_named(existing) == _MARK_SECTION), None)
+        if header is not None:
+            lines.insert(header + 1, line)
+        elif not on_file.has_section(_MARK_SECTION):
+            # A blank line first only when the last line is not blank already.
+            lines += ([""] if lines and lines[-1].strip() else []) + [f"[{_MARK_SECTION}]", line]
+        else:  # a header this reader does not find: a second one would break the file
+            raise OSError(f"the [{_MARK_SECTION}] header was not found in the file")
+        config_file.write_text(self.config_file, newline.join(lines) + newline)
 
     def _seed_missing_keys(self) -> int:
         """Write each `_SEEDED_KEYS` entry the loaded config lacks, as one line put under its section
@@ -673,6 +772,10 @@ class Settings:
             # OpenAI SDK
             'openai': 'WARNING',
         }
+
+        # A fresh file is new-format by construction: it carries the migration mark
+        # from the start, so a `%%` saved into it is a literal and never migrates.
+        _set_the_mark(self._config)
 
         # Ensure directory exists
         self.dpc_home_dir.mkdir(parents=True, exist_ok=True)
@@ -2850,12 +2953,17 @@ class Settings:
         inventory).
 
         The read goes through `config_file` (UTF-8 with the locale fallback) and
-        un-doubles a legacy doubled percent in the tabled keys, as `__init__`
-        does.
+        migrates a legacy doubled percent once per file, as `__init__` does. The
+        mark is judged on the file as it was just read — parsed into a throwaway
+        parser — not on the merged memory, which may still hold a mark from an
+        earlier file while the person put an older one in place.
         """
         if self.config_file.exists():
-            self._config.read_string(config_file.read_text(self.config_file))
-            self._undouble_legacy_percents()
+            text = config_file.read_text(self.config_file)
+            on_disk = config_file.new_parser()
+            on_disk.read_string(text)  # raises as the merge below would, on a broken file
+            self._config.read_string(text)
+            self._migrate_legacy_percents(_carries_the_mark(on_disk))
 
 
 # Self-test
