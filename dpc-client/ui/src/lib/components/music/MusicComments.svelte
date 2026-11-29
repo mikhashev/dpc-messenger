@@ -35,6 +35,7 @@
   import { ensureComments, loadComments, musicComments, musicCommentsError, removeComment, saveComment } from '$lib/services/musicComments';
   import { musicJobs, proposeEdit } from '$lib/services/musicJobs';
   import { buildEditRequest, canCutWithShift, editActionState, editLimits, editProposal, isEditAction, REPAINT_ACTIONS } from '$lib/utils/musicEdit';
+  import { VOCAL_LANGUAGES, VOCAL_LANGUAGE_AUTO, vocalLanguageLabel } from '$lib/utils/musicCreate';
 
   let {
     trackId = null,
@@ -68,7 +69,7 @@
     ensureComments(trackId);
   });
 
-  type Form = { id: string | null; start: string; end: string; text: string; action: string; caption: string; cut: boolean };
+  type Form = { id: string | null; start: string; end: string; text: string; action: string; caption: string; cut: boolean; vocalLanguage: string };
   let form = $state<Form | null>(null);
   let formError = $state('');
   let notice = $state('');
@@ -101,7 +102,7 @@
 
   async function openNew() {
     if (!trackId) return;
-    form = { id: null, start: secondsText(loaded ? currentTime : 0) || '0', end: '', text: '', action: 'note', caption: '', cut: false };
+    form = { id: null, start: secondsText(loaded ? currentTime : 0) || '0', end: '', text: '', action: 'note', caption: '', cut: false, vocalLanguage: '' };
     notice = '';
     formError = '';
     await tick();
@@ -110,7 +111,7 @@
 
   async function openRegion(start: number, end: number) {
     if (!trackId) return;
-    form = { id: null, start: secondsText(start) || '0', end: secondsText(end), text: '', action: 'note', caption: '', cut: false };
+    form = { id: null, start: secondsText(start) || '0', end: secondsText(end), text: '', action: 'note', caption: '', cut: false, vocalLanguage: '' };
     notice = '';
     formError = '';
     await tick();
@@ -135,7 +136,7 @@
   });
 
   async function openEdit(c: MusicComment) {
-    form = { id: c.id, start: secondsText(c.t_start), end: secondsText(c.t_end), text: c.text, action: c.action, caption: '', cut: false };
+    form = { id: c.id, start: secondsText(c.t_start), end: secondsText(c.t_end), text: c.text, action: c.action, caption: '', cut: false, vocalLanguage: '' };
     notice = '';
     formError = '';
     await tick();
@@ -186,7 +187,8 @@
       formError = r.error ?? '';
       return;
     }
-    const p = editProposal({ action: form.action, ...r.value, caption: form.caption, cut_with_shift: form.cut && cutPossible },
+    const p = editProposal({ action: form.action, ...r.value, caption: form.caption, vocalLanguage: form.vocalLanguage,
+                             cut_with_shift: form.cut && cutPossible },
                            duration > 0 ? duration : null, limits);
     if (p.error || !p.value) {
       formError = p.error ?? '';
@@ -291,6 +293,15 @@
           <label class="field">
             <span class="muted tiny">Style (the track's caption; empty = read from a DPC take's own record)</span>
             <input class="text-input" type="text" bind:value={form.caption} disabled={busy} placeholder="e.g. synthwave, warm pads, female vocal" />
+          </label>
+          <label class="field">
+            <span class="muted tiny">Vocal language</span>
+            <select class="text-input" bind:value={form.vocalLanguage} disabled={busy}>
+              <option value="">{VOCAL_LANGUAGE_AUTO}</option>
+              {#each VOCAL_LANGUAGES as code (code)}
+                <option value={code}>{vocalLanguageLabel(code)}</option>
+              {/each}
+            </select>
           </label>
         {/if}
         {#if cutPossible}

@@ -44,6 +44,7 @@
     sectionFromRegion,
     similarFieldOf,
     songSupport,
+    takesVocalLanguage,
     useAcestepCover,
     validateSimilarForm,
     type SimilarErrors,
@@ -51,6 +52,7 @@
     type SongMode,
     type SongSource,
   } from '$lib/utils/musicSimilar';
+  import { VOCAL_LANGUAGES, VOCAL_LANGUAGE_AUTO, VOCAL_LANGUAGE_AUTO_SOURCE, vocalLanguageLabel } from '$lib/utils/musicCreate';
 
   let { source, mode = 'same_style', region = null, onclose, oncreate }: {
     source: SongSource;
@@ -341,6 +343,21 @@
       <p class="muted tiny">{YUE2_COVER_CAVEATS}</p>
     {/if}
     {#if form.engine === 'acestep'}<p class="muted tiny">The cover is as long as the source; it works without lyrics.</p>{/if}
+  {/if}
+
+  {#if takesVocalLanguage(form)}
+    <div class="form-row">
+      <label class="field">
+        <span class="field-label">Vocal language</span>
+        <select class="list-select" bind:value={form.vocalLanguage}>
+          <option value="">{form.mode === 'same_style' && form.lyricsMode === 'new'
+            ? VOCAL_LANGUAGE_AUTO_SOURCE : VOCAL_LANGUAGE_AUTO}</option>
+          {#each VOCAL_LANGUAGES as code (code)}
+            <option value={code}>{vocalLanguageLabel(code)}</option>
+          {/each}
+        </select>
+      </label>
+    </div>
   {/if}
 
   <div class="form-row">

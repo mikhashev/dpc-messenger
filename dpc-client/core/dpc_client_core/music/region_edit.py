@@ -104,7 +104,7 @@ ENGINE_OUTPUT_FORMAT = "wav32"    # float: ace-server skips its peak normalisati
 CONTROL_FORMAT = "wav s24 48 kHz stereo"
 
 _PARAM_KEYS = ("engine", "takes", "seed", "allowed_zone", "splice_bounds", "crossfade_ms", "caption", "lyrics",
-               "cut_with_shift")
+               "cut_with_shift", "vocal_language")
 _SOURCE_KEYS = ("source_content_hash", "source_duration_s")
 MAX_TEXT = 4000
 
@@ -188,7 +188,7 @@ def normalize_params_edit(action: str, params: Any, region: Any, *, duration_s: 
                            "source_content_hash": content_hash if isinstance(content_hash, str) else None,
                            "source_duration_s": round(float(duration_s), 4)}
     if action == REMOVE_REGION:
-        for k in ("seed", "allowed_zone", "splice_bounds", "caption", "lyrics"):
+        for k in ("seed", "allowed_zone", "splice_bounds", "caption", "lyrics", "vocal_language"):
             if params.get(k) is not None:
                 raise EditError(f"{k} is for a repaint; remove_region uses no model", k)
         cut = params.get("cut_with_shift", False)
@@ -222,6 +222,12 @@ def normalize_params_edit(action: str, params: Any, region: Any, *, duration_s: 
             if len(v) > MAX_TEXT:
                 raise EditError(f"{k} is {len(v)} characters; at most {MAX_TEXT}", k)
             out[k] = v.strip() if k == "caption" else v
+    try:
+        language = js.check_vocal_language(params, js.ENGINE_ACESTEP, params.get("lyrics") == "[Instrumental]")
+    except js.ParamsError as exc:
+        raise EditError(exc.message, exc.field)
+    if language is not None:
+        out["vocal_language"] = language
     allowed = _range(params.get("allowed_zone"), "allowed_zone")
     if allowed is None:
         allowed = intent
@@ -336,7 +342,8 @@ def engine_window(allowed: Tuple[float, float], control_frames: int, rate: int =
 
 
 def build_repaint_request(*, caption: str, lyrics: str, window: EngineWindow, seed: int, takes: int,
-                          inference_steps: int, synth_model: str, vae: str) -> bytes:
+                          inference_steps: int, synth_model: str, vae: str,
+                          vocal_language: Optional[str] = None) -> bytes:
     """The `request` part of acestep.cpp's `/synth` multipart for a repaint (ARCHITECTURE.md "Repaint";
     request.cpp field names). One request with `synth_batch_size` = the takes: the source is shared by
     the batch (ace-server.cpp `handle_synth`) and variant i gets seed + i (`synth_worker`)."""
@@ -345,6 +352,8 @@ def build_repaint_request(*, caption: str, lyrics: str, window: EngineWindow, se
            "repainting_start": window.sent_start_s, "repainting_end": window.sent_end_s,
            "seed": int(seed), "synth_batch_size": int(takes), "inference_steps": int(inference_steps),
            "output_format": ENGINE_OUTPUT_FORMAT, "synth_model": synth_model, "vae": vae}
+    if vocal_language:
+        req["vocal_language"] = vocal_language
     return json.dumps(req, ensure_ascii=False).encode("utf-8")
 
 

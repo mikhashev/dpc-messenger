@@ -69,6 +69,8 @@ export interface EditFormValues {
     text: string;
     /** The track's style, sent as the repaint's caption; empty = the core finds it in the track's record. */
     caption?: string;
+    /** A repaint's `vocal_language`; empty = the core reads it from the lyrics the repaint sings. */
+    vocalLanguage?: string;
     cut_with_shift?: boolean;
 }
 
@@ -92,6 +94,7 @@ export function editProposal(v: EditFormValues, duration: number | null | undefi
     const params: Record<string, unknown> = {};
     const caption = (v.caption ?? '').trim();
     if (caption && REPAINT_ACTIONS.includes(v.action)) params.caption = caption;
+    if (v.vocalLanguage && REPAINT_ACTIONS.includes(v.action)) params.vocal_language = v.vocalLanguage;
     if (v.cut_with_shift) {
         if (v.action !== 'remove_region') return { error: 'Cut with shift is for Remove region only.' };
         if (!canCutWithShift(v.end_s, duration, limits.cut_with_shift_near_end_s)) {
@@ -119,6 +122,7 @@ export function buildEditRequest(
     if (typeof proposal.params?.caption === 'string' && proposal.params.caption.trim()) {
         form.caption = proposal.params.caption.trim();
     }
+    if (proposal.params?.vocal_language) form.vocal_language = proposal.params.vocal_language;
     if (proposal.params?.cut_with_shift) form.cut_with_shift = true;
     return {
         surface: 'player',

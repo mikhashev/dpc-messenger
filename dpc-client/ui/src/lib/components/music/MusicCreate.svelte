@@ -34,6 +34,8 @@
   import {
     BACKBONE_CHOICES,
     ENGINE_CHOICES,
+    VOCAL_LANGUAGES,
+    VOCAL_LANGUAGE_AUTO,
     VOICE_NOTE,
     backbonePresent,
     buildCreateRequest,
@@ -57,6 +59,7 @@
     limitsFrom,
     shortCapWarning,
     validateFromTextForm,
+    vocalLanguageLabel,
     yue2Adapters,
     type EngineKey,
     type FormErrors,
@@ -591,6 +594,17 @@
     {/if}
     {#if instrumentalNote}<p class="muted tiny" role="status">{instrumentalNote}</p>{/if}
     <p id="mc-lyrics-error" class="field-error" role="alert">{errors.lyrics ?? ''}</p>
+    {#if selectedEngine === 'acestep' && !$musicCreateDraft.instrumental}
+      <label class="field-label" for="mc-vocal-language">Vocal language</label>
+      <select id="mc-vocal-language" class="list-select" bind:value={$musicCreateDraft.vocalLanguage}
+        onchange={() => clearError('vocalLanguage')} aria-invalid={!!errors.vocalLanguage} aria-describedby="mc-vocal-language-error">
+        <option value="">{VOCAL_LANGUAGE_AUTO}</option>
+        {#each VOCAL_LANGUAGES as code (code)}
+          <option value={code}>{vocalLanguageLabel(code)}</option>
+        {/each}
+      </select>
+      <p id="mc-vocal-language-error" class="field-error" role="alert">{errors.vocalLanguage ?? ''}</p>
+    {/if}
 
     <label class="field-label" for="mc-style">Style</label>
     <input

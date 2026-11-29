@@ -570,15 +570,40 @@ export interface FromTextForm {
     /** The Prepare lyrics check (music/lyrics_prep.py) and the exact text and engine it describes;
      *  it becomes the job's `lyrics_prep` only while those still match (`lyricsPrepFor`). */
     lyricsPrep?: LyricsPrepState | null;
+    /** acestep only, sung lyrics: the job's `vocal_language`; '' leaves it to the core (read from the lyrics,
+     *  else none). */
+    vocalLanguage?: string;
 }
 
-export type FormField = 'lyrics' | 'style' | 'variants' | 'duration' | 'seed' | 'engine' | 'backbone' | 'voice' | 'form';
+/** The values of acestep.cpp's `vocal_language` a person can name (core job_schemas.ACESTEP_VOCAL_LANGUAGES
+ *  without 'unknown'). yue2.cpp takes no language. */
+export const VOCAL_LANGUAGES: readonly string[] = [
+    'ar', 'az', 'bg', 'bn', 'ca', 'cs', 'da', 'de', 'el', 'en', 'es', 'fa', 'fi', 'fr', 'he', 'hi', 'hr', 'ht', 'hu',
+    'id', 'is', 'it', 'ja', 'ko', 'la', 'lt', 'ms', 'ne', 'nl', 'no', 'pa', 'pl', 'pt', 'ro', 'ru', 'sa', 'sk', 'sr',
+    'sv', 'sw', 'ta', 'te', 'th', 'tl', 'tr', 'uk', 'ur', 'vi', 'yue', 'zh',
+];
+export const VOCAL_LANGUAGE_AUTO = 'Auto (read from the lyrics)';
+/** The empty choice where the engine writes the lyrics, so there is no text to read yet. */
+export const VOCAL_LANGUAGE_AUTO_SOURCE = "Auto (the source track's language, if DPC knows it)";
+
+/** "Russian (ru)" in the interface's English, or the code where the runtime has no name for it. */
+export function vocalLanguageLabel(code: string): string {
+    try {
+        const name = new Intl.DisplayNames(['en'], { type: 'language' }).of(code);
+        return name && name !== code ? `${name} (${code})` : code;
+    } catch {
+        return code;
+    }
+}
+
+export type FormField = 'lyrics' | 'style' | 'variants' | 'duration' | 'seed' | 'engine' | 'backbone' | 'voice' | 'vocalLanguage' | 'form';
 export type FormErrors = Partial<Record<FormField, string>>;
 
 export function emptyFromTextForm(limits: FromTextLimits = DEFAULT_FROM_TEXT_LIMITS, engine: EngineKey = DEFAULT_ENGINE): FromTextForm {
     return {
         title: '', lyrics: '', instrumental: false, style: '', variants: limits.variants.default, duration: limits.duration_s.default, seed: '',
         engine, backbone: 'stock', voice: '', voiceMusic: ADAPTER_MUSIC_DEFAULT, voiceSound: ADAPTER_SOUND_DEFAULT,
+        vocalLanguage: '',
     };
 }
 
@@ -601,6 +626,7 @@ export function buildCreateRequest(form: FromTextForm): MusicRequest {
             if (Number.isFinite(vs)) payloadForm.voice_sound = vs;
         }
     }
+    if (engine === 'acestep' && !form.instrumental && form.vocalLanguage) payloadForm.vocal_language = form.vocalLanguage;
     const variants = asNumber(form.variants);
     if (Number.isInteger(variants)) payloadForm.variants = variants;
     const duration = asNumber(form.duration);
@@ -675,6 +701,7 @@ export function validateFromTextForm(form: FromTextForm, limits: FromTextLimits 
             } else extra.adapters = [{ name: form.voice, music, sound }];
         }
     }
+    if (engine === 'acestep' && !form.instrumental && form.vocalLanguage) extra.vocal_language = form.vocalLanguage;
     if (Object.keys(errors).length) return { ok: false, errors };
     const prep = lyricsPrepFor(form.lyricsPrep, lyrics, engine);
     if (Object.keys(prep).length) extra.lyrics_prep = prep;
@@ -692,6 +719,7 @@ export function formFieldOf(coreField: string | null | undefined): FormField {
         case 'engine': return 'engine';
         case 'backbone': return 'backbone';
         case 'adapters': return 'voice';
+        case 'vocal_language': return 'vocalLanguage';
         default: return 'form';
     }
 }

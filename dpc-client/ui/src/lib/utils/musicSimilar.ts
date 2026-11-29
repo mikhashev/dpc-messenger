@@ -87,6 +87,8 @@ export interface SimilarForm {
     coverStrength: number;
     variants: number;
     durationS: string;
+    /** acestep only, sung lyrics: the job's `vocal_language`; '' leaves it to the core. */
+    vocalLanguage?: string;
 }
 
 export type SimilarErrors = Partial<Record<'caption' | 'variants' | 'duration' | 'keep' | 'source' | 'form', string>>;
@@ -102,6 +104,7 @@ export function emptySimilarForm(source: SongSource, mode: SongMode = 'same_styl
         lyricsTheme: '', reference: 'description', engine: 'yue2', engineChosen: false, coverScore: 'melody',
         coverLyrics: 'reuse', coverStrength: 1, sectionStart: '0', sectionEnd: String(end),
         variants: 2, durationS: String(Math.min(Math.max(d, DURATION.acestep.min), DURATION.acestep.max)),
+        vocalLanguage: '',
     };
 }
 
@@ -248,6 +251,11 @@ export type SimilarValidation =
     | { ok: true; type: string; trackId: string; params: Record<string, unknown> }
     | { ok: false; errors: SimilarErrors };
 
+/** Whether the request can name a vocal language: acestep.cpp, with lyrics sung (yue2.cpp takes none). */
+export function takesVocalLanguage(form: SimilarForm): boolean {
+    return form.engine === 'acestep' && (form.mode === 'cover' ? form.coverLyrics : form.lyricsMode) !== 'none';
+}
+
 /** The `propose_music_job` request of the form, or the errors to show on its fields. */
 export function validateSimilarForm(form: SimilarForm): SimilarValidation {
     const errors: SimilarErrors = {};
@@ -306,6 +314,7 @@ export function validateSimilarForm(form: SimilarForm): SimilarValidation {
             params.reference = form.reference;
         }
     }
+    if (takesVocalLanguage(form) && form.vocalLanguage) params.vocal_language = form.vocalLanguage;
     if (Object.keys(errors).length) return { ok: false, errors };
     return { ok: true, type: SONG_TYPE[form.mode], trackId: form.source.id, params };
 }
@@ -329,6 +338,7 @@ export function buildSimilarRequest(form: SimilarForm, params: Record<string, un
     if (params.cot !== undefined) payloadForm.cot = params.cot;
     if (params.vocal_only !== undefined) payloadForm.vocal_only = params.vocal_only;
     if (params.cover_strength !== undefined) payloadForm.cover_strength = params.cover_strength;
+    if (params.vocal_language !== undefined) payloadForm.vocal_language = params.vocal_language;
     if (params.variants !== undefined) payloadForm.variants = params.variants;
     if (params.duration_s !== undefined) payloadForm.duration_s = params.duration_s;
     return {

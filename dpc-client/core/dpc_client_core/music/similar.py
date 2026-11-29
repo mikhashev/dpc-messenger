@@ -12,7 +12,10 @@ run (`listen_only_source`, `track_not_ready`, `missing_lyrics`).
   from-text path (`MusicJobRunner._produce`). The caption is the person's (built from the kept
   attributes); a kept BPM, key and time signature go to the LM as its metadata (`bpm`, `keyscale`,
   `timesignature`), which it never overwrites. Lyrics: reuse sends the lines, none `[Instrumental]`, new
-  the given lines or "" (the LM writes them, steered by `lyrics_theme` in the caption). With `reference:
+  the given lines or "" (the LM writes them, steered by `lyrics_theme` in the caption). Every acestep.cpp
+  body, a cover's too, names the `vocal_language` of its lyrics when there is one to name
+  (`runner.vocal_language_for`); new lyrics the LM writes take the source track's (`_source_language`). With
+  `reference:
   audio` the source is sent to `/synth` as `ref_audio`, acestep.cpp's timbre reference
   (`src/pipeline-synth.cpp` `run_text2music`, `ops_encode_timbre`): whether it steers the style beyond
   timbre is not verified.
@@ -78,6 +81,7 @@ from . import cover_score as cs
 from . import describe
 from . import job_schemas as js
 from . import provenance as prov
+from . import vocal_language
 from . import web_sources
 from .acestep import MODEL_FILES
 from .engine_base import MusicEngineError
@@ -201,22 +205,31 @@ def _keep_metadata(params: Mapping[str, Any]) -> Dict[str, Any]:
     return {lm_key: keep[k] for k, lm_key in KEEP_TO_LM.items() if k in keep}
 
 
-def build_song_lm_body(params: Mapping[str, Any], seed: int) -> bytes:
+def build_song_lm_body(params: Mapping[str, Any], seed: int, source_language: Optional[str] = None) -> bytes:
     """acestep.cpp's `/lm` body for a text2music song job: the from-text body with the lyrics as sent
     and the kept metadata."""
-    from .runner import build_lm_body
+    from .runner import build_lm_body, vocal_language_for
     req = json.loads(build_lm_body(text_view(params), seed).decode("utf-8"))
     req["lyrics"] = engine_lyrics(params)
+    # Again, against the lyrics this body sends: the text view has none for new lyrics the LM writes.
+    req.pop("vocal_language", None)
+    language = vocal_language_for(params, req["lyrics"], source_language)
+    if language:
+        req["vocal_language"] = language
     req.update(_keep_metadata(params))
     return json.dumps(req, ensure_ascii=False).encode("utf-8")
 
 
 def build_cover_body(params: Mapping[str, Any], seed: int) -> bytes:
-    """acestep.cpp's `/synth` request of a cover (the source goes beside it as the `audio` part)."""
+    """acestep.cpp's `/synth` request of a cover (the source goes beside it as the `audio` part). A cover runs no
+    LM, so the `vocal_language` here is all acestep.cpp is told (else `unknown`, src/pipeline-synth-ops.cpp:417)."""
+    from .runner import vocal_language_for
+    language = vocal_language_for(params, engine_lyrics(params))
     req: Dict[str, Any] = {
         "task_type": "cover",
         "caption": caption_sent(params),
         "lyrics": lyrics_text(params) or "",
+        **({"vocal_language": language} if language else {}),
         "audio_cover_strength": params["cover_strength"],
         **_keep_metadata(params),
         "seed": seed,
@@ -415,6 +428,29 @@ async def run_song_job(runner: Any, job: dict) -> None:
                 logger.warning("music: could not remove %s", p, exc_info=True)
 
 
+async def _source_language(runner: Any, library: Any, track_id: str, params: Mapping[str, Any]) -> Optional[str]:
+    """The source track's language for new lyrics the LM writes (`lyrics_mode` new, no lines, none chosen), else
+    None: what its stored lyrics show or record (the runner's lyrics hook; nothing is transcribed for this), else
+    the `vocal_language` the track's own DPC record says was sent."""
+    from .runner import _base_record
+    if params["lyrics_mode"] != "new" or params.get("lyrics") or params.get("vocal_language"):
+        return None
+    record = None
+    if runner._lyrics_get is not None:
+        try:
+            record = await runner._lyrics_get(track_id)
+        except Exception:
+            logger.warning("music: the stored lyrics of %s could not be read for their language", track_id,
+                           exc_info=True)
+    found = vocal_language.of_record(record)
+    if found:
+        return found
+    path = library.get_track_path(track_id)
+    if path is None:
+        return None
+    return vocal_language.code_of((await asyncio.to_thread(_base_record, Path(path))).get("vocal_language_sent"))
+
+
 async def _prepare(runner: Any, job: dict, out_dir: Path, source_wav: Path) -> _Prepared:
     """The source, the decoded audio and the payloads, while the job is still `queued`."""
     from .runner import LM_PAYLOAD, SYNTH_PAYLOAD, _JobFailure, _file_sha256, job_request_title, read_wav_info, \
@@ -501,7 +537,7 @@ async def _prepare(runner: Any, job: dict, out_dir: Path, source_wav: Path) -> _
         if LM_PAYLOAD in have:
             lm_body = await runner._call(runner.store.read_payload, job_id, LM_PAYLOAD)
         else:
-            lm_body = build_song_lm_body(params, seed)
+            lm_body = build_song_lm_body(params, seed, await _source_language(runner, library, track_id, params))
             await runner._call(runner.store.write_payload, job_id, LM_PAYLOAD, lm_body, endpoint="/lm")
     elif key == js.ENGINE_ACESTEP and SYNTH_PAYLOAD not in have:
         await runner._call(runner.store.write_payload, job_id, SYNTH_PAYLOAD, build_cover_body(params, seed),

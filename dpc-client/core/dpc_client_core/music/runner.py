@@ -151,6 +151,7 @@ from . import job_schemas as js
 from . import provenance as prov
 from . import region_edit as re_
 from . import similar as song_jobs
+from . import vocal_language
 from .acestep import MODEL_FILES
 from .audio_tags import AlreadyTagged, TagError, flac_add_comments, flac_read_comments
 from .engine_base import MusicEngineError
@@ -304,6 +305,26 @@ def take_title_of(job: Optional[Mapping[str, Any]], variant: int, total_variants
 # -- the request bodies --------------------------------------------------------------
 
 
+def vocal_language_for(params: Mapping[str, Any], lyrics: str,
+                       source_language: Optional[str] = None,
+                       recorded: Optional[str] = None) -> Optional[str]:
+    """The `vocal_language` an acestep.cpp request sends with `lyrics` (the lyrics field as sent), or None to send
+    none. `[Instrumental]` is `unknown` (what acestep.cpp makes of it itself, src/request.cpp:224-227). Else the
+    person's choice (`params.vocal_language`, then `lyrics_prep.vocal_language`); else `recorded`, the language
+    already sent with these very lyrics; else what the lyrics themselves
+    show (`vocal_language.of_text`); else, only where there is no text to read (new lyrics the LM writes, a repaint
+    with no known lyrics), `source_language`, the source track's."""
+    if lyrics == INSTRUMENTAL_LYRICS:
+        return js.VOCAL_LANGUAGE_UNKNOWN
+    prep = params.get("lyrics_prep")
+    for chosen in (params.get("vocal_language"), prep.get("vocal_language") if isinstance(prep, Mapping) else None):
+        if isinstance(chosen, str) and chosen.strip():
+            return chosen.strip()
+    if recorded:
+        return recorded
+    return vocal_language.of_text(lyrics) if lyrics.strip() else source_language
+
+
 def build_lm_body(params: Mapping[str, Any], seed: int) -> bytes:
     """The `/lm` body, in the shape of the trial's `request_lm.json`, plus the model
     names (the server's folder holds more than one DiT)."""
@@ -313,10 +334,9 @@ def build_lm_body(params: Mapping[str, Any], seed: int) -> bytes:
         "lyrics": lyrics if lyrics is not None else INSTRUMENTAL_LYRICS,
         "duration": params["duration_s"],
     }
-    prep = params.get("lyrics_prep") or {}
-    lang = prep.get("vocal_language") if isinstance(prep, Mapping) else None
-    if isinstance(lang, str) and lang.strip():
-        req["vocal_language"] = lang.strip()
+    language = vocal_language_for(params, req["lyrics"])
+    if language:
+        req["vocal_language"] = language
     req.update({
         "seed": seed,
         "inference_steps": js.FROM_TEXT_INFERENCE_STEPS,
@@ -371,8 +391,12 @@ def build_yue2_body(params: Mapping[str, Any], seed: int, adapters: Optional[Lis
 
 
 def build_synth_body(lm_answer: Dict[str, Any], *, seed: int, batch_size: int) -> bytes:
-    """The `/synth` body: the LM's answer with the trial's overrides (`run_trial.py`)."""
+    """The `/synth` body: the LM's answer with the trial's overrides (`run_trial.py`). The answer carries the
+    `vocal_language` the `/lm` body named; an instrumental's is set to `unknown` here too, whatever the LM wrote
+    over it (it fills an `unknown` with its own guess, 973517b src/metadata-fsm.h:656, which `/synth` discards)."""
     r0 = dict(lm_answer)
+    if r0.get("lyrics") == INSTRUMENTAL_LYRICS:
+        r0["vocal_language"] = js.VOCAL_LANGUAGE_UNKNOWN
     r0["output_format"] = js.ENGINE_OUTPUT_FORMAT
     r0["synth_batch_size"] = batch_size
     r0["seed"] = seed
@@ -1565,6 +1589,13 @@ class MusicJobRunner:
                 window = re_.engine_window(zones["allowed"], pcm.frames, pcm.rate)
                 request.update({"seed": seed, "caption": caption.strip(), "caption_from": cap_from,
                                 "lyrics": lyrics, "lyrics_from": lyr_from, "engine_window": window.as_dict()})
+                base_language = vocal_language.code_of(base_rec.get("vocal_language_sent"))
+                # The base's own words again: the language it was sung with stays (a choice the text cannot show).
+                same_words = lyrics != INSTRUMENTAL_LYRICS and lyrics == base_rec.get("lyrics")
+                language = vocal_language_for(params, lyrics, base_language,
+                                              recorded=base_language if same_words else None)
+                if language:
+                    request["vocal_language"] = language
             body = json.dumps(request, ensure_ascii=False).encode("utf-8")
             await self._call(self.store.write_payload, job_id, EDIT_PAYLOAD, body, endpoint=None)
             wrote = True
@@ -1601,7 +1632,8 @@ class MusicJobRunner:
                 synth = re_.build_repaint_request(
                     caption=caption.strip(), lyrics=lyrics, window=window, seed=seed,
                     takes=params["takes"], inference_steps=js.FROM_TEXT_INFERENCE_STEPS,
-                    synth_model=MODEL_FILES["dit"], vae=MODEL_FILES["vae"])
+                    synth_model=MODEL_FILES["dit"], vae=MODEL_FILES["vae"],
+                    vocal_language=request.get("vocal_language"))
                 await self._call(self.store.write_payload, job_id, SYNTH_PAYLOAD, synth, endpoint="/synth")
                 wrote = True
         if wrote:

@@ -184,6 +184,16 @@ DURATION_MIN_S, DURATION_MAX_S, DURATION_DEFAULT_S = 10, 600, 120
 FROM_TEXT_DIT_MODEL = "turbo"
 FROM_TEXT_DIT_QUANT = "Q8"
 FROM_TEXT_INFERENCE_STEPS = 8
+# The values of acestep.cpp's `vocal_language` (973517b src/metadata-fsm.h:201-207; `unknown` is its "no specific
+# language"). The engine itself takes any string and forces it into the LM's metadata (src/request.cpp:90,
+# src/pipeline-lm.cpp:801-802, src/metadata-fsm.h `force_field`), so the door holds the value to this list. yue2.cpp
+# (e646d52 src/request.cpp) reads no language at all.
+VOCAL_LANGUAGE_UNKNOWN = "unknown"
+ACESTEP_VOCAL_LANGUAGES = (
+    "ar", "az", "bg", "bn", "ca", "cs", "da", "de", "el", "en", "es", "fa", "fi", "fr", "he", "hi", "hr", "ht", "hu",
+    "id", "is", "it", "ja", "ko", "la", "lt", "ms", "ne", "nl", "no", "pa", "pl", "pt", "ro", "ru", "sa", "sk", "sr",
+    "sv", "sw", "ta", "te", "th", "tl", "tr", "uk", "ur", "vi", "yue", "zh", VOCAL_LANGUAGE_UNKNOWN,
+)
 
 # yue2.cpp [P] (decision 40): the duration is a cap.
 YUE2_DURATION_MIN_S, YUE2_DURATION_MAX_S, YUE2_DURATION_DEFAULT_S = 30, 360, 180
@@ -216,7 +226,7 @@ DURATION_LIMITS = {
 }
 
 _PARAMS_FROM_TEXT_KEYS = ("lyrics", "style", "variants", "duration_s", "seed", "lyrics_prep", "engine",
-                          "backbone", "cot", "adapters")
+                          "backbone", "cot", "adapters", "vocal_language")
 _YUE2_ONLY_KEYS = ("backbone", "cot", "adapters")
 
 _JOB_REQUIRED = (
@@ -568,6 +578,25 @@ def _normalize_adapters(raw: Any) -> list:
     return out
 
 
+def check_vocal_language(params: Mapping[str, Any], engine: str, instrumental: bool) -> Optional[str]:
+    """The person's `vocal_language` of a job, trimmed and lower case, or None when they left it empty (the key is
+    then not stored, so a record written before the param still normalizes to itself; `runner.vocal_language_for`
+    says what is sent). acestep.cpp only, one of `ACESTEP_VOCAL_LANGUAGES`; an instrumental takes `unknown` alone."""
+    raw = params.get("vocal_language")
+    if raw is None or (_is_str(raw) and not raw.strip()):
+        return None
+    value = raw.strip().lower() if _is_str(raw) else None
+    if value not in ACESTEP_VOCAL_LANGUAGES:
+        raise ParamsError("vocal_language", f"vocal_language must be one of {', '.join(ACESTEP_VOCAL_LANGUAGES)}, "
+                                            f"or left out, got {raw!r}")
+    if engine != ENGINE_ACESTEP:
+        raise ParamsError("vocal_language", "vocal_language is an acestep param; yue2.cpp takes no language input "
+                                            "(leave it out, or name engine acestep)")
+    if instrumental and value != VOCAL_LANGUAGE_UNKNOWN:
+        raise ParamsError("vocal_language", "an instrumental has no vocal language; leave vocal_language out")
+    return value
+
+
 def normalize_params_from_text(
     params: Any, *, missing_engine: str = DEFAULT_FROM_TEXT_ENGINE, check_context: bool = True
 ) -> Dict[str, Any]:
@@ -578,7 +607,8 @@ def normalize_params_from_text(
     means: the store reads old records with `acestep`), `variants` 2, `duration_s` the
     engine's (yue2 180, acestep 120), `seed` null (the runner draws one), `lyrics_prep` {}
     (the generate dialog fills it); for yue2 also `backbone` `stock`, `cot` `full`,
-    `adapters` []. The yue2 keys are refused on an acestep job. `lyrics` and `style` must
+    `adapters` []. The yue2 keys are refused on an acestep job, and `vocal_language`
+    (`check_vocal_language`, kept only when given) on a yue2 job. `lyrics` and `style` must
     be given. The lyrics are kept verbatim: nothing is stripped or normalised, so U+0301
     stress marks and the person's line breaks stay. The engine value is kept as given, so
     the legacy constant stays the legacy constant."""
@@ -645,6 +675,10 @@ def normalize_params_from_text(
         raise ParamsError("lyrics_prep", f"lyrics_prep must be plain JSON: {exc}")
     out["lyrics_prep"] = lyrics_prep
     out["engine"] = engine
+    # `[Instrumental]` is acestep.cpp's own instrumental marker (`runner.INSTRUMENTAL_LYRICS`).
+    language = check_vocal_language(params, key, lyrics is None or lyrics == "[Instrumental]")
+    if language is not None:
+        out["vocal_language"] = language
 
     if key == ENGINE_ACESTEP:
         given = [k for k in _YUE2_ONLY_KEYS if k in params]
@@ -851,7 +885,7 @@ SONG_TEXT_MAX_CHARS = 4000          # one keep value, the caption basis, the sou
 _SONG_KEYS = ("source_track_id", "source_kind", "source_title", "source_content_hash", "source_duration_s",
               "keep", "caption", "caption_basis", "source_caption", "lyrics_mode", "lyrics", "lyrics_source",
               "lyrics_theme",
-              "reference", "reference_uri", "variants", "duration_s", "engine", "seed")
+              "reference", "reference_uri", "variants", "duration_s", "engine", "seed", "vocal_language")
 _SONG_COVER_KEYS = ("kept", "melody_source", "cover_strength", "vocal_only", "lyrics_times")
 # Same style on yue2.cpp (Mike 2026-11-26, option 3 "both"): Music Flamingo describes the source and a section of the
 # source's own semantic codes opens the song (yue2.cpp `source_tokens`, `source_start`, `source_end`; e646d52
@@ -1201,6 +1235,9 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
     out["source_caption"] = _short_text(params, "source_caption", "") or ""
     out["engine"] = engine
     out.update(_song_lyrics(job_type, engine, params))
+    language = check_vocal_language(params, engine, out["lyrics_mode"] == "none")
+    if language is not None:
+        out["vocal_language"] = language
     # The text the synth request will carry (`song_text_sent`), joiners and the theme's words included: both the
     # size bound (`MAX_SONG_TEXT_BYTES`, as a text job's) and the context count it, not the parts raw.
     try:
