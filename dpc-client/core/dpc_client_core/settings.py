@@ -503,7 +503,7 @@ class Settings:
         # embeddings can sit on the CPU while Whisper takes the card. Written so a
         # new user can see them; until 2026-10-27 only Whisper's was.
         self._config['memory'] = {
-            'embedding_device': 'auto'  # Where the embedding model (indexing, Active Recall) runs for every agent: auto, cpu, cuda or mps. auto = an agent profile's memory.embedding_device, else cuda, then mps, then cpu; any other value overrides the profiles
+            'embedding_device': 'auto'  # Where the embedding model (indexing, Active Recall) runs for every agent: auto, cpu, cuda or mps. auto = cuda, then mps, then cpu; any other value is used as is. One setting for the whole node — the per-profile copies were migrated here once and retired
         }
 
         self._config['knowledge_graph'] = {
@@ -914,11 +914,11 @@ class Settings:
     def get_embedding_device(self) -> str:
         """Where the embedding model runs for this node: "auto" (default), "cpu", "cuda" or "mps".
 
-        The model is one per process, so its device is the node's, not an agent's.
-        Any value but "auto" overrides every agent profile's `memory.embedding_device`;
-        "auto" leaves the choice where it was before this key existed — the first
-        profile to ask, else cuda, then mps, then cpu. An unknown value falls back to
-        "auto", for the reason `get_gliner_device` gives.
+        The model is one per process, so its device is the node's, not an agent's —
+        this key is the only source: the per-profile `memory.embedding_device` copies
+        were migrated into it once at startup and retired. "auto" is the automatic
+        choice, cuda then mps then cpu; any other accepted value is used as is. An
+        unknown value falls back to "auto", for the reason `get_gliner_device` gives.
         """
         value = self.get('memory', 'embedding_device', 'auto').strip().lower()
         if value in ('auto', 'cpu', 'cuda', 'mps'):

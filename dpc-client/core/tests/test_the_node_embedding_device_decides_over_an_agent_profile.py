@@ -1,10 +1,10 @@
 """The embedding model's device belongs to the node, not to an agent.
 
 The model is one per process, so "where it runs" has one answer for all agents.
-`[memory] embedding_device` in config.ini gives it: any value but auto overrides
-every profile's `memory.embedding_device`, and a profile that said otherwise is
-warned once. Under auto nothing changes — the first profile to ask decides, as
-before the key existed.
+`[memory] embedding_device` in config.ini is the only source (the per-profile
+`memory.embedding_device` copies were migrated into it once and retired):
+any value but auto is used as is, and auto is the automatic choice — cuda,
+then mps, then cpu. Nothing is overruled any more, so nothing warns.
 
 `torch.cuda.is_available` is forced True so that auto and cpu have different
 answers on a CPU-only runner, and the loader is a stand-in: these test where the
@@ -28,11 +28,9 @@ def _clean_state(monkeypatch):
     import torch
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     memory._singleton_providers.clear()
-    memory._overridden_devices_reported.clear()
     saved = memory._node_embedding_device
     yield
     memory._singleton_providers.clear()
-    memory._overridden_devices_reported.clear()
     memory._node_embedding_device = saved
 
 
@@ -58,24 +56,24 @@ def _warnings(caplog):
 
 class TestANamedNodeDeviceWins:
 
-    def test_cpu_on_the_node_puts_the_model_on_cpu_though_a_profile_says_cuda(self, fake_loader):
+    def test_cpu_on_the_node_puts_the_model_on_cpu_though_a_caller_says_cuda(self, fake_loader):
         memory.set_node_embedding_device("cpu")
         provider = memory.get_embedding_provider(model_name="test/node-a", device="cuda")
         assert provider.device == "cpu"
         provider._load_model()
         assert fake_loader["device"] == "cpu", "the weights go where config.ini says"
 
-    def test_the_overruled_profile_is_warned_once(self, caplog):
+    def test_a_caller_the_node_overrules_is_silent(self, caplog):
+        """The "ignored, the node setting decides" warning is gone with the profiles:
+        no production caller names a device any more, so nothing is overruled, and
+        the info line already names config.ini as the source."""
         memory.set_node_embedding_device("cpu")
         with caplog.at_level(logging.WARNING, logger=memory.log.name):
             memory.get_embedding_provider(model_name="test/node-b", device="cuda")
             memory.get_embedding_provider(model_name="test/node-b", device="cuda")
-            memory.get_embedding_provider(model_name="test/node-b", device="cuda")
-        warned = _warnings(caplog)
-        assert len(warned) == 1
-        assert "the node setting in config.ini decides" in warned[0].getMessage()
+        assert _warnings(caplog) == []
 
-    def test_a_profile_that_agrees_or_says_nothing_is_silent(self, caplog):
+    def test_a_caller_that_agrees_or_says_nothing_is_silent(self, caplog):
         memory.set_node_embedding_device("cpu")
         with caplog.at_level(logging.WARNING, logger=memory.log.name):
             memory.get_embedding_provider(model_name="test/node-c", device="cpu")
@@ -96,17 +94,18 @@ class TestANamedNodeDeviceWins:
                    for r in caplog.records)
 
 
-class TestAutoKeepsTodaysBehaviour:
+class TestAutoIsTheAutomaticChoice:
 
-    def test_the_first_profile_to_ask_decides(self, fake_loader):
+    def test_a_caller_that_names_a_device_under_auto_gets_it(self, fake_loader):
+        """No production caller does; this keeps the singleton's own rule honest."""
         memory.set_node_embedding_device("auto")
         provider = memory.get_embedding_provider(model_name="test/auto-a", device="cpu")
         assert provider.device == "cpu"
         provider._load_model()
         assert fake_loader["device"] == "cpu"
 
-    def test_no_profile_value_is_the_automatic_choice(self, fake_loader):
-        """Auto still resolves to the card when there is one, and since the card lease (ADR-052 3.4)
+    def test_no_device_named_is_the_automatic_choice(self, fake_loader):
+        """Auto resolves to the card when there is one, and since the card lease (ADR-052 3.4)
         that means lease-gated: the weights load on the CPU and reach the card only inside a stint."""
         memory.set_node_embedding_device("auto")
         provider = memory.get_embedding_provider(model_name="test/auto-b", device=None)
@@ -115,7 +114,7 @@ class TestAutoKeepsTodaysBehaviour:
         assert fake_loader["device"] == "cpu"
         assert provider.compute_device == "cpu"
 
-    def test_a_later_profile_that_disagrees_gets_the_old_first_caller_warning(self, caplog):
+    def test_a_later_caller_that_disagrees_gets_the_old_first_caller_warning(self, caplog):
         memory.set_node_embedding_device("auto")
         memory.get_embedding_provider(model_name="test/auto-c", device="cpu")
         with caplog.at_level(logging.WARNING, logger=memory.log.name):
@@ -124,12 +123,13 @@ class TestAutoKeepsTodaysBehaviour:
         assert any("first caller decides" in r.getMessage() for r in caplog.records)
         assert not any("config.ini decides" in r.getMessage() for r in caplog.records)
 
-    def test_the_info_line_names_the_profile_as_the_source(self, caplog):
+    def test_the_info_line_no_longer_names_a_profile_as_the_source(self, caplog):
         memory.set_node_embedding_device("auto")
         with caplog.at_level(logging.INFO, logger=memory.log.name):
             memory.get_embedding_provider(model_name="test/auto-d", device="cpu")
-        assert any("decided by the first agent profile to ask" in r.getMessage()
-                   for r in caplog.records)
+        sources = [r.getMessage() for r in caplog.records if "decided by" in r.getMessage()]
+        assert any("decided by the first caller to name a device" in m for m in sources)
+        assert not any("agent profile" in m for m in sources), sources
 
     def test_a_process_that_never_set_it_behaves_as_auto(self):
         memory._node_embedding_device = None
@@ -164,11 +164,13 @@ class TestTheConfigIniKey:
         assert self._settings(tmp_path, ini).get_embedding_device() == "auto"
 
 
-def test_the_service_hands_the_setting_over_right_after_reading_settings():
-    """Structural: the push happens in CoreService.__init__, before any agent exists.
+def test_the_service_hands_the_setting_over_after_the_profile_migration_before_any_agent():
+    """Structural: the push happens in CoreService.__init__ after the profile copies
+    are migrated into config.ini (so a moved device is in force in the same run) and
+    before any agent exists.
 
     Starting a CoreService here would bind ports; this reads the constructor
-    instead and checks the call follows `self.settings = Settings(...)`.
+    instead and checks the order of the three calls.
     """
     src = (Path(memory.__file__).resolve().parents[1] / "service.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
@@ -178,9 +180,13 @@ def test_the_service_hands_the_setting_over_right_after_reading_settings():
     )
     lines = [ast.unparse(s) for s in init.body]
     settings_at = next(i for i, s in enumerate(lines) if s.startswith("self.settings = Settings("))
+    firewall_at = next(i for i, s in enumerate(lines)
+                       if s.startswith("self.firewall = ContextFirewall("))
+    migrate_at = next(i for i, s in enumerate(lines)
+                      if s == "migrate_profile_embedding_devices(self.settings, self.firewall)")
     push_at = next(i for i, s in enumerate(lines)
                    if s == "set_node_embedding_device(self.settings.get_embedding_device())")
-    assert settings_at < push_at
+    assert settings_at < firewall_at < migrate_at < push_at
     agents_at = [i for i, s in enumerate(lines) if "AgentManager(" in s or "agent_service" in s.lower()]
     assert agents_at, "the constructor no longer builds the agent service — re-anchor this test"
     assert all(push_at < i for i in agents_at)

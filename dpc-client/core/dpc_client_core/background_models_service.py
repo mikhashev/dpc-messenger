@@ -7,8 +7,11 @@ config-parity audit (audit/config_ui_parity_2026-11-27.md) found none of them ha
 writer (card A-NODE-HAS-NO-ONE-SWITCH-THAT-KEEPS-ITS-BACKGROUND-MODELS-OFF-THE-GPU).
 
 Responsibilities:
-- get/save of [memory] embedding_device
+- get/save of [memory] embedding_device — the only source since the per-profile
+  `memory.embedding_device` copies were migrated into it once and retired
+  (THE-AGENT-PROFILE-COPIES-OF-EMBEDDING-DEVICE-STILL-DECIDE-WHILE-THE-FORM-SAYS-AUTO)
 - get/save of [knowledge_graph] gliner_device and backend
+- the one-startup migration of those profile copies (migrate_profile_embedding_devices)
 
 NOT in scope (stays where it is):
 - the readers themselves (service start, knowledge_graph.KnowledgeGraph)
@@ -18,7 +21,80 @@ NOT in scope (stays where it is):
 import logging
 from typing import Any, Dict
 
+from .dpc_agent.memory import loaded_embedding_device
+
 logger = logging.getLogger(__name__)
+
+#: The devices a profile copy could name (the config.ini reader's own set).
+_PROFILE_DEVICES = ("cpu", "cuda", "mps")
+
+
+def migrate_profile_embedding_devices(settings: Any, firewall: Any) -> None:
+    """Retire the per-profile `memory.embedding_device` copies, once, at startup.
+
+    The copies were editable only by hand in JSON and still decided while the form
+    said auto. In the spirit of the firewall's own `_migrate_tool_settings_out_of_tools`
+    (firewall.py): values are moved, never rewritten. When the node setting is still
+    auto, the first profile in file order that names a device is written to config.ini
+    through the existing setter — a disagreement is one warning listing every name and
+    value, and the first still wins; when the node setting already names a device, it
+    stands. The key is then removed from every profile and the rules are saved through
+    the firewall's own API. Other profile keys are untouched, and a start that finds no
+    copy writes nothing, so a second start is a no-op. The caller hands the migrated
+    value to the memory module right after (service start), so a moved device is in
+    force in the same run.
+    """
+    rules = firewall.get_rules_as_dict()
+    profiles = rules.get("agent_profiles")
+    if not isinstance(profiles, dict):
+        return
+    holders = []  # (profile name, its memory block), in file order
+    for name, profile in profiles.items():
+        block = profile.get("memory") if isinstance(profile, dict) else None
+        if isinstance(block, dict) and "embedding_device" in block:
+            holders.append((name, block))
+    if not holders:
+        return
+
+    named = [(name, block["embedding_device"]) for name, block in holders]
+    devices = [(name, value.strip().lower()) for name, value in named
+               if isinstance(value, str) and value.strip().lower() in _PROFILE_DEVICES]
+    node = settings.get_embedding_device()
+    if node == "auto" and devices:
+        winner_name, winner = devices[0]
+        if len({value for _, value in devices}) > 1:
+            logger.warning(
+                "Agent profiles disagree about memory.embedding_device (%s); "
+                "the first in file order wins",
+                ", ".join(f"{name}={value}" for name, value in devices),
+            )
+        settings.set_background_model_settings(embedding_device=winner)
+        logger.info(
+            "Moved %s from profile %s into [memory] embedding_device, "
+            "and retired the key from %d profile(s)",
+            winner, winner_name, len(holders),
+        )
+    elif node != "auto":
+        logger.info(
+            "The node setting %s stands, the key retired from %d profile(s)",
+            node, len(holders),
+        )
+    else:
+        logger.info(
+            "No profile named a device; [memory] embedding_device stays auto, "
+            "the key retired from %d profile(s)",
+            len(holders),
+        )
+
+    for _name, block in holders:
+        del block["embedding_device"]
+    ok, message, errors = firewall.save_rules_from_dict(rules)
+    if not ok:
+        logger.error(
+            "Could not retire memory.embedding_device from the agent profiles "
+            "(%s: %s); config.ini keeps what was written above, the copies stay "
+            "for the next start", message, "; ".join(errors),
+        )
 
 
 class BackgroundModelsService:
@@ -37,18 +113,25 @@ class BackgroundModelsService:
 
     async def get_background_model_config(self) -> Dict[str, Any]:
         """
-        Get the background model configuration (the three node-level keys).
+        Get the background model configuration (the three node-level keys) and where
+        the embedding model runs right now.
 
         UI Integration: Called when user opens the background models form. The getter
         answers what the readers would resolve now; see the settings docstring for
         when a written value is in force (per key, and said so in the form).
+        `embedding_device_in_use` is the loaded provider's device, or None before the
+        first use in this backend run — read off the loaded provider only
+        (`memory.loaded_embedding_device`), never by resolving "auto", which would
+        import torch; an attribute read keeps this command cheap.
 
         Returns:
             Dict with the background model settings
         """
         try:
             config = self.settings.get_background_model_settings()
-            return {"status": "success", **config}
+            return {"status": "success",
+                    "embedding_device_in_use": loaded_embedding_device(),
+                    **config}
         except Exception as e:
             logger.error("Error getting background model config: %s", e, exc_info=True)
             return {

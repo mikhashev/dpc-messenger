@@ -28,17 +28,12 @@ class MemoryConfig:
     # not decide how much memory an indexing pass needs. Changing it moves the vectors
     # of every document longer than the limit, so it wants a reindex, not a restart.
     max_tokens: int = 4096
-    # Where the embedding model runs. None keeps the automatic choice — cuda, then
-    # mps, then cpu — which is what every install had before this field existed.
-    # "cpu" is the reason it exists: the card this process shares is the binding
-    # constraint on the model the agents wait for, and embeddings are background
-    # work (indexing, Active Recall) whose latency nobody watches. The model is a
-    # per-process singleton, so the first agent to build it decides for all of
-    # them; a later disagreement is logged rather than silently honoured.
-    # The node's `[memory] embedding_device` in config.ini comes first: any value
-    # but "auto" there overrides this field for every agent (memory.py,
-    # _resolve_embedding_device), and this field decides only under "auto".
-    embedding_device: Optional[str] = None
+    # Where the embedding model runs is NOT here: the model is one per process, so
+    # its device belongs to the node — `[memory] embedding_device` in config.ini
+    # (memory.py, _resolve_embedding_device). The per-profile copies this field
+    # once held were migrated into config.ini once and retired; a hand-written
+    # `memory.embedding_device` left in a profile is dropped by from_dict and
+    # decides nothing.
     # Who sees each layer, {"L5"|"L6"|"EXT": "private"|"shared"}; None or a missing key
     # keeps agent.DEFAULT_LAYER_AUDIENCE. And the node_groups entry naming the owner's
     # own nodes. ADR-048; read live by agent.DpcAgent.turn_audience.

@@ -5,8 +5,9 @@
  * backend readers' own sets — the embedding model knows mps, GLiNER does not.
  */
 
-/** Where the embedding model may run ([memory] embedding_device). `auto` = an agent
- * profile's memory.embedding_device, else cuda, then mps, then cpu. */
+/** Where the embedding model may run ([memory] embedding_device — the only source;
+ * the per-profile copies were migrated into it once and retired). `auto` = cuda,
+ * then mps, then cpu. */
 export const EMBEDDING_DEVICES: readonly string[] = ['auto', 'cpu', 'cuda', 'mps'];
 
 /** Where the GLiNER entity model may run ([knowledge_graph] gliner_device). `auto` =

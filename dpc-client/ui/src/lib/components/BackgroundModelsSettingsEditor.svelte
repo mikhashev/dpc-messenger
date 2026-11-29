@@ -22,6 +22,12 @@
   // so the answer is one already — this guards the error paths).
   let bmDraft = { embedding_device: 'auto', gliner_device: 'auto', backend: 'sqlite' };
 
+  // Where the embedding model runs right now: the loaded provider's device, or
+  // null before the first use in this backend run (the backend reads it off the
+  // loaded provider only — resolving auto would import torch, and the model is
+  // lazy). The status line under the select says which of the two it is.
+  let embeddingDeviceInUse: string | null = null;
+
   let loading = false;
   let loadError = '';
   let bmBusy = false;
@@ -51,6 +57,9 @@
           gliner_device: allowedValue(bm.gliner_device, GLINER_DEVICES, 'auto'),
           backend: allowedValue(bm.backend, KG_BACKENDS, 'sqlite'),
         };
+        embeddingDeviceInUse = typeof bm.embedding_device_in_use === 'string'
+          ? bm.embedding_device_in_use
+          : null;
       } else if (bm?.status === 'error') {
         loadError = bm.message || 'Could not read the background model settings';
       }
@@ -157,10 +166,13 @@
                 <option value={device}>{device}</option>
               {/each}
             </select>
+            {#if embeddingDeviceInUse}
+              <span class="field-status">Embedding model runs on: {embeddingDeviceInUse}</span>
+            {:else}
+              <span class="field-status">Embedding model is not loaded yet; it takes this setting at first use.</span>
+            {/if}
             <span class="field-hint">
-              The embedding model (indexing, Active Recall). auto = an agent profile's
-              choice, else cuda, then mps, then cpu; any other value overrides every agent.
-              Takes effect at the next backend start — the model loads once per run.
+              The embedding model (indexing, Active Recall) for every agent. auto = cuda, then mps, then cpu; any other value is used as is. One setting for the whole node: a profile's copy no longer decides. Takes effect at the next backend start — the model loads once per run.
             </span>
           </div>
           <div class="form-row">
@@ -314,6 +326,13 @@
     font-size: 0.8rem;
   }
 
+  .field-status {
+    display: block;
+    color: #888;
+    font-size: 0.8rem;
+    font-style: italic;
+  }
+
   .section-error {
     padding: 0.5rem;
     background: #f8d7da;
@@ -363,7 +382,8 @@
     box-shadow: 0 0 0 3px rgba(25, 118, 210, 0.1);
   }
 
-  .form-row .field-hint {
+  .form-row .field-hint,
+  .form-row .field-status {
     grid-column: 2;
     margin-bottom: 0.25rem;
   }
@@ -394,7 +414,8 @@
     }
 
     .form-row select,
-    .form-row .field-hint {
+    .form-row .field-hint,
+    .form-row .field-status {
       grid-column: 1;
     }
   }

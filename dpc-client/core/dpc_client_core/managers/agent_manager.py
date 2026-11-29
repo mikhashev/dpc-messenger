@@ -389,7 +389,6 @@ class DpcAgentManager:
             max_rounds=self.config.get("max_rounds", 200),
             enable_task_queue=self.config.get("enable_task_queue", True),
             **self._billing_kwargs(),
-            embedding_device=_mem_cfg_for_agent.embedding_device,
             embedding_model=_mem_cfg_for_agent.embedding_model,
         )
 
@@ -543,7 +542,6 @@ class DpcAgentManager:
                             provider = get_embedding_provider(
                                 model_name=_actual_model,
                                 max_tokens=int(mem_cfg.max_tokens),
-                                device=mem_cfg.embedding_device,
                                 local_files_only=True,
                             ) if _provider_ref is None else _provider_ref
                             # The agent built its provider before this config was read, so

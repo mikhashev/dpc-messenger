@@ -335,11 +335,12 @@ class AgentConfig:
     # needs a shape either way; the runtime block prints the word only when set.
     billing_model_explicit: bool = False
 
-    # Device and name of the embedding model, carried here because the agent builds
-    # the per-process singleton before the manager's index pass runs — a value that
-    # only reached the index pass would apply to nothing on the live path. None on
-    # either means "whatever get_embedding_provider defaults to".
-    embedding_device: Optional[str] = None
+    # Name of the embedding model, carried here because the agent builds the
+    # per-process singleton before the manager's index pass runs — a value that
+    # only reached the index pass would apply to nothing on the live path. None
+    # means "whatever get_embedding_provider defaults to". The device is not
+    # carried: it is the node's ([memory] embedding_device), applied inside
+    # get_embedding_provider.
     embedding_model: Optional[str] = None
 
 
@@ -434,7 +435,6 @@ class DpcAgent:
         from .model_download import is_model_downloaded
         _embedding_kwargs = {
             "local_files_only": True,
-            "device": self.config.embedding_device,
         }
         _embedding_model_name = self.config.embedding_model or DEFAULT_EMBEDDING_MODEL
         _embedding_kwargs["model_name"] = _embedding_model_name

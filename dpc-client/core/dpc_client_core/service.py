@@ -1005,10 +1005,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         # Load settings (supports environment variables and config file)
         self.settings = Settings(home)
-        # Before any agent builds the embedding model: its device belongs to the
-        # node ([memory] embedding_device), and the first build fixes it.
-        from .dpc_agent.memory import set_node_embedding_device
-        set_node_embedding_device(self.settings.get_embedding_device())
 
         # Initialize offline mode components
         self.token_cache = TokenCache(
@@ -1022,6 +1018,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         # Initialize all major components
         self.firewall = ContextFirewall(home / PRIVACY_RULES)
+        # The per-profile `memory.embedding_device` copies are retired into
+        # config.ini once, here — after the firewall (which owns the profiles)
+        # exists and before any agent builds the embedding model.
+        from .background_models_service import migrate_profile_embedding_devices
+        migrate_profile_embedding_devices(self.settings, self.firewall)
+        # Before any agent builds the embedding model: its device belongs to the
+        # node ([memory] embedding_device — after the migration above, the only
+        # source), and the first build fixes it.
+        from .dpc_agent.memory import set_node_embedding_device
+        set_node_embedding_device(self.settings.get_embedding_device())
         self.llm_manager = LLMManager(home / PROVIDERS_CONFIG)
         from .providers.whisper_provider import (set_cpu_route_source, set_idle_unload_source,
                                                  set_unloaded_listener)

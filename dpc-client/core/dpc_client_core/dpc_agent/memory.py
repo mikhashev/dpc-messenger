@@ -369,41 +369,31 @@ _singleton_providers: Dict[str, "EmbeddingProvider"] = {}
 _singleton_lock = threading.Lock()
 
 #: The node's `[memory] embedding_device` from config.ini, handed over once by the
-#: service at start (`set_node_embedding_device`). None means "auto": the agent
-#: profile that asks first decides, as before the key existed. A process that
-#: never sets it (a script, a test) keeps that behaviour.
+#: service at start (`set_node_embedding_device`) — the only source of the setting:
+#: the per-profile copies were migrated into config.ini once and retired. None means
+#: "auto": the automatic choice, cuda then mps then cpu, resolved at first use.
 _node_embedding_device: Optional[str] = None
-#: (model, profile device) pairs already told that config.ini overrode them.
-_overridden_devices_reported: set = set()
 
 
 def set_node_embedding_device(value: Optional[str]) -> None:
-    """Record the node-wide embedding device; "auto" or None leaves it to the profiles."""
+    """Record the node-wide embedding device; "auto" or None is the automatic choice."""
     global _node_embedding_device
     v = value.strip().lower() if isinstance(value, str) else "auto"
     _node_embedding_device = v if v in ("cpu", "cuda", "mps") else None
 
 
-def _resolve_embedding_device(model_name: str, requested: Optional[str]) -> Optional[str]:
-    """The device a request for `model_name` gets: the node's, when config.ini names one.
+def _resolve_embedding_device(requested: Optional[str] = None) -> Optional[str]:
+    """The device a request gets: the node's `[memory] embedding_device`, or None for auto.
 
-    The model is one per process, so its device belongs to the node, not to an agent.
-    An explicit `[memory] embedding_device` wins over any profile value, and a profile
-    that said something else is told once rather than silently overruled.
+    The model is one per process, so its device belongs to the node, not to an agent;
+    the per-profile copies of this setting were migrated into config.ini once and
+    retired, so nothing is overruled any more. A `requested` value from a caller that
+    names one itself (no production caller does) is normalised — "auto" reads as
+    None — and decides only while the node says auto.
     """
     if isinstance(requested, str) and requested.strip().lower() == "auto":
         requested = None
-    node = _node_embedding_device
-    if node is None:
-        return requested
-    if requested is not None and requested != node and (model_name, requested) not in _overridden_devices_reported:
-        _overridden_devices_reported.add((model_name, requested))
-        log.warning(
-            "Embedding model %s: an agent profile asks for device %s — ignored, "
-            "the node setting in config.ini decides ([memory] embedding_device = %s)",
-            model_name, requested, node,
-        )
-    return node
+    return _node_embedding_device if _node_embedding_device is not None else requested
 
 
 def get_embedding_provider(model_name: str = DEFAULT_EMBEDDING_MODEL, **kwargs) -> "EmbeddingProvider":
@@ -415,19 +405,21 @@ def get_embedding_provider(model_name: str = DEFAULT_EMBEDDING_MODEL, **kwargs) 
     that states it is honoured on the shared instance rather than ignored. Queries and
     documents then pass through the same window, which is the only way their vectors
     are comparable. The device is resolved against the node's config.ini first
-    (`_resolve_embedding_device`).
+    (`_resolve_embedding_device`); no caller carries a device of its own any more —
+    the per-profile copies were retired.
     """
     with _singleton_lock:
         if "device" in kwargs or _node_embedding_device is not None:
-            kwargs["device"] = _resolve_embedding_device(model_name, kwargs.get("device"))
+            kwargs["device"] = _resolve_embedding_device(kwargs.get("device"))
         if model_name not in _singleton_providers:
             provider = EmbeddingProvider(model_name=model_name, **kwargs)
             _singleton_providers[model_name] = provider
             if _node_embedding_device is not None:
                 source = "[memory] embedding_device in config.ini"
             elif kwargs.get("device") is not None:
-                source = ("the first agent profile to ask (memory.embedding_device; "
-                          "[memory] embedding_device = auto in config.ini)")
+                # Only a caller that named a device itself (a test does; nothing in
+                # the product does). Not "the automatic choice": it did not choose.
+                source = "the first caller to name a device"
             else:
                 source = "the automatic choice (cuda, then mps, then cpu)"
             # The stated device, not `provider.device`: resolving "auto" imports
@@ -446,14 +438,32 @@ def get_embedding_provider(model_name: str = DEFAULT_EMBEDDING_MODEL, **kwargs) 
             # Unlike max_tokens, this one cannot be reconciled after the fact: the
             # weights are already on a device and moving them is not what a caller
             # asking for a provider expects to trigger. Saying so is the point —
-            # the setting is per agent and the model is per process, so a second
-            # agent asking for something else must not read as if it were obeyed.
+            # the model is per process and the first caller fixed it, so a second
+            # caller asking for something else must not read as if it were obeyed.
             log.warning(
                 "Embedding model %s already loaded on %s; request for %s ignored "
                 "(one model per process, first caller decides)",
                 model_name, provider.device, wanted_device,
             )
         return provider
+
+
+def loaded_embedding_device() -> Optional[str]:
+    """The device of the embedding provider when its model is already loaded in this
+    process, else None.
+
+    Read off the loaded provider only, never by resolving "auto": that imports torch,
+    and the caller that asks (BackgroundModelsService.get_background_model_config,
+    for the status line under the form's select) must stay a cheap attribute read —
+    it runs in the command loop, and before the first use nothing knows the resolved
+    device. A loaded provider's `device` cannot newly import torch: the load already
+    did. The model is one per process, so one loaded provider answers for the node.
+    """
+    with _singleton_lock:
+        for provider in _singleton_providers.values():
+            if provider._model is not None:
+                return provider.device
+    return None
 
 
 def _embedding_cache_root() -> pathlib.Path:

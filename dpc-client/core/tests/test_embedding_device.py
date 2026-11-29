@@ -14,16 +14,17 @@ def _clean_singletons():
     memory._singleton_providers.clear()
 
 
-def test_the_device_is_absent_by_default_so_nothing_changes_for_an_install_that_never_sets_it():
-    assert MemoryConfig().embedding_device is None
-    assert get_memory_config({}).embedding_device is None
-    assert AgentConfig().embedding_device is None
+def test_no_config_carries_a_device_any_more_the_node_setting_is_the_only_source():
+    """The per-profile field is gone, not default-None: the node's `[memory]
+    embedding_device` in config.ini decides (the copies were migrated into it once
+    and retired), so an install that never sets it keeps the automatic choice."""
+    assert "embedding_device" not in MemoryConfig.__dataclass_fields__
+    assert "embedding_device" not in AgentConfig.__dataclass_fields__
 
 
-def test_a_device_written_in_the_agent_config_survives_the_round_trip():
+def test_a_hand_written_device_in_the_agent_config_is_dropped():
     cfg = get_memory_config({"memory": {"embedding_device": "cpu"}})
-    assert cfg.embedding_device == "cpu"
-    assert MemoryConfig.from_dict(cfg.to_dict()).embedding_device == "cpu"
+    assert "embedding_device" not in cfg.to_dict()
 
 
 def test_the_first_caller_decides_the_device():
@@ -62,7 +63,7 @@ def test_the_model_name_has_a_default_in_the_dataclass_so_removing_it_from_confi
     assert get_memory_config({"memory": {"enabled": True}}).embedding_model == "BAAI/bge-m3"
 
 
-def test_the_agent_config_carries_the_model_name_as_well_as_the_device():
+def test_the_agent_config_still_carries_the_model_name():
     assert AgentConfig().embedding_model is None
     assert AgentConfig(embedding_model="some/model").embedding_model == "some/model"
 
