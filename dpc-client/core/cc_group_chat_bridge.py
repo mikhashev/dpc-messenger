@@ -70,13 +70,15 @@ def _read_config():
     cc_agent_bridge, it sets up no import path for the package), so it cannot
     read through `config_file`; it takes the one part of that reader it needs
     on its own parser: `interpolation=None`, so a '%' in the display name it
-    reads (the backend writes one without doubling) reads as typed.
+    reads (the backend writes one without doubling) reads as typed. It reads
+    the bytes as `config_file` does too, byte-order mark dropped: left in place,
+    the mark made this parser see no section header, and the read raised.
     """
     import configparser
     config = configparser.ConfigParser(interpolation=None)
     cfg_path = CONFIG_PATH if CONFIG_PATH != _INITIAL_CONFIG_PATH else _dpc_home() / "config.ini"
     if cfg_path.exists():
-        config.read(cfg_path, encoding="utf-8")
+        config.read(cfg_path, encoding="utf-8-sig")
     return config
 
 

@@ -8,6 +8,7 @@ at import time, so the earliest reader (run_service, before huggingface loads)
 can use it too.
 """
 
+import codecs
 import configparser
 import io
 import locale
@@ -37,18 +38,28 @@ def new_parser() -> configparser.ConfigParser:
 def read_text(path) -> str:
     """The file's text: UTF-8, or the locale's encoding when UTF-8 fails.
 
-    A file that decodes in neither raises UnicodeDecodeError to the caller (the
-    caller decides what an unreadable file means); a missing file is ``""``.
+    A UTF-8 byte-order mark at the head of the file is dropped. A file that
+    decodes in neither raises UnicodeDecodeError to the caller (the caller
+    decides what an unreadable file means); a missing file is ``""``.
     """
     return _decode(path)[0]
 
 
 def _decode(path) -> tuple:
-    """`(text, encoding)`: the file decoded as UTF-8, falling back once."""
+    """`(text, encoding)`: the file decoded as UTF-8, falling back once.
+
+    A file starting with a UTF-8 byte-order mark (Notepad's "UTF-8 with BOM",
+    PowerShell's UTF-8) is read as `utf-8-sig`, which drops the mark; left in
+    place it made configparser see no section header on the first line. A file
+    without the mark is read exactly as before, and the encoding named here
+    says which of the two it was.
+    """
     try:
         data = Path(path).read_bytes()
     except FileNotFoundError:
         return "", "utf-8"
+    if data.startswith(codecs.BOM_UTF8):
+        return data.decode("utf-8-sig"), "utf-8-sig"
     try:
         return data.decode("utf-8"), "utf-8"
     except UnicodeDecodeError:
