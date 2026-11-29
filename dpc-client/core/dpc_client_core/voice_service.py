@@ -529,11 +529,6 @@ class VoiceService:
                 config_value = str(value) if not isinstance(value, list) else ",".join(value)
                 self.settings.set('voice_transcription', key, config_value)
 
-            # Persist to disk (each set() already writes; this names the intent — the
-            # method was `save()` until the first caller, the voice settings form,
-            # found there is no such method on Settings, only save_config())
-            self.settings.save_config()
-
             # Broadcast update event to UI
             await self.local_api.broadcast_event("voice_transcription_config_updated", config)
 

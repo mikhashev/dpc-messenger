@@ -64,9 +64,16 @@ def _dpc_home() -> Path:
 
 
 def _read_config():
-    """Read config.ini once, return configparser object."""
+    """Read config.ini once, return configparser object.
+
+    This script deliberately imports nothing from dpc_client_core (unlike
+    cc_agent_bridge, it sets up no import path for the package), so it cannot
+    read through `config_file`; it takes the one part of that reader it needs
+    on its own parser: `interpolation=None`, so a '%' in the display name it
+    reads (the backend writes one without doubling) reads as typed.
+    """
     import configparser
-    config = configparser.ConfigParser()
+    config = configparser.ConfigParser(interpolation=None)
     cfg_path = CONFIG_PATH if CONFIG_PATH != _INITIAL_CONFIG_PATH else _dpc_home() / "config.ini"
     if cfg_path.exists():
         config.read(cfg_path, encoding="utf-8")

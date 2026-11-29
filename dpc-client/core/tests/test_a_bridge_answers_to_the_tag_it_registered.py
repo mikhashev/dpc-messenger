@@ -272,3 +272,14 @@ def test_help_names_no_cc_outside_the_historical_identifiers(bridge):
     scrubbed = re.sub(r"cc_display_name|cc_group_chat_bridge\.py|cc_group_mention", "", text)
     assert re.search(r"\bcc\b", scrubbed, re.IGNORECASE) is None, scrubbed
     assert "Claude Code" not in text
+
+
+def test_a_cc_display_name_holding_a_percent_sign_reads_as_typed(bridge):
+    """This bridge reads config.ini on its own parser, and it deliberately imports
+    nothing from dpc_client_core — so its parser carries the one part of the shared
+    reader it needs: interpolation=None. The backend writes the name without
+    doubling; a name with a percent sign reads as typed, not raised on."""
+    _set_node(bridge, NOBODY)
+    (bridge.DPC_HOME / "config.ini").write_text(
+        "[agent_chat]\ncc_display_name = Fa%ble\n", encoding="utf-8")
+    assert bridge._resolve_identity(GROUP, None) == "Fa%ble"

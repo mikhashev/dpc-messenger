@@ -38,6 +38,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 # invoked as `python cc_agent_bridge.py` from this directory.
 sys.path.insert(0, str(Path(__file__).parent))
 from dpc_client_core.dpc_agent.tools.registry import ToolRegistry  # noqa: E402
+from dpc_client_core.config_file import new_parser, read_text  # noqa: E402
 
 _REGISTERED_TOOL_NAMES: frozenset | None = None
 
@@ -75,12 +76,16 @@ def _dpc_home() -> Path:
 
 
 def _read_config():
-    """Read config.ini once, return configparser object."""
-    import configparser
-    config = configparser.ConfigParser()
+    """Read config.ini once, return configparser object.
+
+    Through config_file, as Settings reads it: no interpolation (a '%' in a
+    display name reads as typed) and UTF-8 with the locale's encoding as the
+    fallback, so a legacy file in another encoding reads too.
+    """
+    config = new_parser()
     cfg_path = CONFIG_PATH if CONFIG_PATH != _INITIAL_CONFIG_PATH else _dpc_home() / "config.ini"
     if cfg_path.exists():
-        config.read(cfg_path, encoding="utf-8")
+        config.read_string(read_text(cfg_path))
     return config
 
 

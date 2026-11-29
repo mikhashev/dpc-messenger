@@ -248,3 +248,38 @@ def test_shutdown_reports_even_a_single_op():
 def test_nothing_pending_is_never_reported():
     assert run_service._should_report_pending(0, shutting_down=True) is False
     assert run_service._should_report_pending(0, shutting_down=False) is False
+
+
+# ─────────────────────────────────────────────────────────────
+# The [hf] read itself
+# ─────────────────────────────────────────────────────────────
+
+
+def test_an_offline_mode_value_shaped_like_a_reference_is_data_not_an_opt_in(tmp_path):
+    """config.ini is read without interpolation (`config_file`, the one reader):
+    `%(note)s` in [hf] is the text the owner typed, not a lookup that resolves to
+    `true` and opts this process out of the network. Asserted on the startup note
+    (not on HF_HUB_OFFLINE, which the auto-detection may set anyway on a machine
+    with a warm cache)."""
+    home = tmp_path / ".dpc"
+    home.mkdir()
+    (home / "config.ini").write_text(
+        "[hf]\noffline_mode = %(note)s\nnote = true\n", encoding="utf-8")
+    probe = (
+        "import run_service\n"
+        "print(run_service._HF_STARTUP_NOTE)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True, text=True,
+        cwd=str(Path(run_service.__file__).parent),
+        env={**{k: v for k, v in os.environ.items() if k != "HF_HUB_OFFLINE"},
+             "DPC_HOME": str(home)},
+    )
+    assert result.returncode == 0, result.stderr
+    note = result.stdout.strip()
+    assert "offline_mode=true" not in note, (
+        "offline_mode followed an interpolation reference: the opt-in was decided "
+        "by a neighbouring key, not by the value the owner typed"
+    )
+    assert "(auto)" in note or not note, note

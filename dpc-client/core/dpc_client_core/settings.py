@@ -5,10 +5,13 @@ import math
 import os
 import re
 import tempfile
+import threading
 from pathlib import Path
-from typing import Any, List, Optional, Dict
+from typing import Any, FrozenSet, List, Optional, Dict
 from urllib.parse import urlparse
 import configparser
+
+from . import config_file
 
 logger = logging.getLogger(__name__)
 
@@ -86,9 +89,7 @@ def _ice_urls_text(section: str, key: str, value: Any) -> str:
                     raise ValueError(f"{section}.{key} must be a comma-separated list "
                                      f"of stun:, turn: or turns: addresses.")
             entries.append(entry)
-    # '%' is configparser's interpolation mark: a literal one is written doubled, or
-    # an address holding one would not read back (and would break the whole section).
-    return ', '.join(entries).replace('%', '%%')
+    return ', '.join(entries)
 
 
 def _seed_nodes_text(value: Any) -> str:
@@ -114,9 +115,7 @@ def _seed_nodes_text(value: Any) -> str:
                 raise ValueError("dht.seed_nodes must be a comma-separated list of "
                                  "host:port entries.")
             entries.append(entry)
-    # '%' is configparser's interpolation mark: a literal one is written doubled, or
-    # an entry holding one would not read back (and would break the whole section).
-    return ', '.join(entries).replace('%', '%%')
+    return ', '.join(entries)
 
 
 def _check_model_files_dir(raw: str) -> Path:
@@ -174,6 +173,42 @@ _SEEDED_KEYS: Dict[tuple, tuple] = {
 }
 
 
+# Keys whose writers used to double a literal '%' ('%' -> '%%') so configparser's
+# interpolation would not eat it, before `config_file.new_parser` turned interpolation
+# off. A file written by those writers still holds doubled percents; at load
+# (`__init__` and `reload`) every tabled key whose value contains '%%' is un-doubled to
+# '%' in memory, so the next write stores it single. A '%%' in a key outside this table
+# is left exactly as written (a JSON value may legitimately hold one) and named in a
+# warning. Each entry's comment names the writer that doubled it; the table is tied to
+# the setters by test_the_percent_migration_table_names_exactly_the_doubled_keys.
+_PERCENT_LITERAL_KEYS: FrozenSet[tuple] = frozenset({
+    ('turn', 'servers'),                   # set_network_settings, through _ice_urls_text
+    ('turn', 'fallback_servers'),          # set_network_settings, through _ice_urls_text
+    ('webrtc', 'stun_servers'),            # set_network_settings, through _ice_urls_text
+    ('dht', 'seed_nodes'),                 # set_network_settings, through _seed_nodes_text
+    ('hub', 'url'),                        # set_network_settings
+    ('oauth', 'callback_host'),            # set_network_settings
+    ('turn', 'username'),                  # set_network_settings
+    ('turn', 'fallback_username'),         # set_network_settings
+    ('turn', 'credential'),                # set_network_settings (the token contract)
+    ('turn', 'fallback_credential'),       # set_network_settings (the token contract)
+    ('telegram', 'bot_token'),             # set_telegram_discord_settings
+    ('discord', 'bot_token'),              # set_telegram_discord_settings
+    ('local_engines', 'model_files_dir'),  # set_model_files_dir
+    ('music', 'acestep_binary'),           # set_music_settings (the path parameters)
+    ('music', 'acestep_models_dir'),       # set_music_settings (the path parameters)
+    ('music', 'yue2_binary'),              # set_music_settings (the path parameters)
+    ('music', 'yue2_models_dir'),          # set_music_settings (the path parameters)
+    ('music', 'yue2_adapters_dir'),        # set_music_settings (the path parameters)
+    ('music', 'yue2_instrumental_adapter'),  # set_music_settings
+    ('music', 'describe_alias'),           # set_music_settings
+    ('music', 'export_dir'),               # set_music_settings
+    ('knowledge', 'cold_fallback_provider'),  # set_knowledge_extraction_settings
+    ('voice_messages', 'mime_types'),      # set_voice_messages_settings
+    ('voice_messages', 'default_codec'),   # set_voice_messages_settings
+})
+
+
 class Settings:
     """
     Centralized settings management for DPC Client.
@@ -183,44 +218,78 @@ class Settings:
     def __init__(self, dpc_home_dir: Path):
         self.dpc_home_dir = dpc_home_dir
         self.config_file = dpc_home_dir / "config.ini"
-        # Support inline comments with # (common in config files)
-        self._config = configparser.ConfigParser(inline_comment_prefixes=('#',))
+        # One writer at a time: two forms saved together must not lose one's change
+        # to the other's re-read of the file (variant B).
+        self._write_lock = threading.RLock()
+        # Support inline comments with # (common in config files); no interpolation,
+        # so a literal '%' in a value needs no doubling (config_file is the one reader).
+        self._config = config_file.new_parser()
 
         # Load config if it exists
         if self.config_file.exists():
             try:
-                self._config.read(self.config_file)
+                loaded = config_file.load_parser(self.config_file)
                 # Validate that config has at least one section
-                if not self._config.sections():
+                if not loaded.parser.sections():
                     print(f"Warning: Invalid config format in {self.config_file}")
                     self._recreate_config_with_backup()
-            except configparser.Error as e:
+                else:
+                    self._config = loaded.parser
+                    # The seed re-reads the file into memory, so the un-doubling of a
+                    # legacy doubled percent runs after it, on the file's values.
+                    seeded = self._seed_missing_keys() or 0  # or 0: a test stubs the seed away
+                    migrated = self._undouble_legacy_percents()
+                    logger.info("config.ini: %s decided: read as %s, %s newlines, "
+                                "%d keys seeded, %d doubled percents un-doubled",
+                                self.config_file, loaded.encoding, repr(loaded.newline),
+                                seeded, migrated)
+            except (configparser.Error, UnicodeDecodeError) as e:
                 print(f"Warning: Failed to parse config file: {e}")
                 self._recreate_config_with_backup()
-            else:
-                self._seed_missing_keys()
         else:
             self._create_default_config()
 
-    def _seed_missing_keys(self) -> None:
+    def _undouble_legacy_percents(self) -> int:
+        """Un-double in memory what the old doubling writers left in the file.
+
+        Files written before interpolation was turned off hold `%%` wherever the
+        value meant `%` (the writers named in `_PERCENT_LITERAL_KEYS`); at load
+        every tabled key's value is un-doubled, so the next write stores it
+        single. Returns how many keys carried a doubled percent. A `%%` in a key
+        outside the table is left exactly as written (a JSON value may
+        legitimately hold one) and named in a warning."""
+        migrated = 0
+        for section in self._config.sections():
+            for key, value in self._config.items(section):
+                if "%%" not in value:
+                    continue
+                if (section, key) in _PERCENT_LITERAL_KEYS:
+                    self._config.set(section, key, value.replace("%%", "%"))
+                    migrated += 1
+                else:
+                    logger.warning("config.ini: [%s] %s holds a doubled percent outside "
+                                   "_PERCENT_LITERAL_KEYS; left as written", section, key)
+        if migrated:
+            logger.info("config.ini: un-doubled a legacy doubled percent in %d keys", migrated)
+        return migrated
+
+    def _seed_missing_keys(self) -> int:
         """Write each `_SEEDED_KEYS` entry the loaded config lacks, as one line put under its section
         header (the section appended when absent), so every other line and comment stays as it is.
         Nothing is written when none is missing; a file that cannot be written is left alone, and
-        the getters read the same default.
+        the getters read the same default. Returns how many keys were seeded.
 
-        The file keeps its own line endings (CRLF or LF, read with `newline=''`; a file with any
-        CRLF is written back with CRLF), so a seed never rewrites every line of it (Johnny #24).
-        Both opens use the locale's default encoding, as `self._config.read` in `__init__` and
-        `reload` does: an explicit UTF-8 here would read and write the file differently from them.
-        The values in memory are then the file's, read back from it."""
+        The file keeps its own line endings (CRLF or LF; a file with any CRLF is written back
+        with CRLF), so a seed never rewrites every line of it (Johnny #24). Reading and writing
+        go through `config_file` (UTF-8, atomic replace), as `__init__` and `reload` do. The
+        values in memory are then the file's, read back from it."""
         missing = [(section, key) for (section, key) in _SEEDED_KEYS
                    if not self._config.has_option(section, key)]
         if not missing:
-            return
+            return 0
         named = ", ".join(f"[{section}] {key}" for section, key in missing)
         try:
-            with open(self.config_file, 'r', newline='') as f:
-                text = f.read()
+            text = config_file.read_text(self.config_file)
             newline = "\r\n" if "\r\n" in text else "\n"
             lines = text.splitlines()
             for section, key in missing:
@@ -233,14 +302,13 @@ class Settings:
                     lines += ["", f"[{section}]", line]
                 else:  # a header this reader does not find: a second one would break the file
                     raise OSError(f"the [{section}] header was not found in the file")
-            with open(self.config_file, 'w', newline='') as f:
-                f.write(newline.join(lines) + newline)
-        except OSError as e:
+            config_file.write_text(self.config_file, newline.join(lines) + newline)
+        except (OSError, UnicodeDecodeError) as e:
             logger.warning("config.ini: could not write %s (%s); the defaults apply unwritten", named, e)
-            return
+            return 0
         try:
-            self._config.read(self.config_file)
-        except configparser.Error as e:
+            self._config.read_string(config_file.read_text(self.config_file))
+        except (configparser.Error, UnicodeDecodeError) as e:
             logger.warning("config.ini: %s written but the file does not read back (%s)", named, e)
         for section, key in missing:
             if not self._config.has_option(section, key):
@@ -251,6 +319,7 @@ class Settings:
                     self._config.add_section(section)
                 self._config.set(section, key, _SEEDED_KEYS[(section, key)][0])
         logger.info("config.ini: wrote %s with the default", named)
+        return len(missing)
 
     def _section_named(self, line: str) -> Optional[str]:
         """The section a config.ini line opens, read as configparser reads it, or None."""
@@ -608,13 +677,18 @@ class Settings:
         # Ensure directory exists
         self.dpc_home_dir.mkdir(parents=True, exist_ok=True)
 
-        # Write config file
-        with open(self.config_file, 'w') as f:
-            f.write("# D-PC Client Configuration\n")
-            f.write("# You can override these settings with environment variables:\n")
-            f.write("# DPC_HUB_URL, DPC_OAUTH_CALLBACK_PORT, DPC_TURN_USERNAME, DPC_TURN_CREDENTIAL, etc.\n")
-            f.write("# Inline comments are supported: key = value  # comment\n\n")
-            self._config.write(f)
+        # Write config file — the one writer (UTF-8, atomic); a fresh file has
+        # nothing to preserve, so it takes the platform's own newlines.
+        newline = os.linesep
+        header = newline.join([
+            "# D-PC Client Configuration",
+            "# You can override these settings with environment variables:",
+            "# DPC_HUB_URL, DPC_OAUTH_CALLBACK_PORT, DPC_TURN_USERNAME, DPC_TURN_CREDENTIAL, etc.",
+            "# Inline comments are supported: key = value  # comment",
+            "",
+        ])
+        config_file.write_text(self.config_file,
+                               header + config_file.serialize(self._config, newline))
 
         print(f"[OK] Created default config at {self.config_file}")
 
@@ -789,10 +863,16 @@ class Settings:
 
     def clear_model_download_declined(self, model_name: str) -> None:
         """Undo a persisted decline (`reset_model_download_decline`)."""
-        if self._config.has_section('model_downloads') and self._config.has_option('model_downloads', model_name):
-            self._config.remove_option('model_downloads', model_name)
-            with open(self.config_file, 'w') as f:
-                self._config.write(f)
+        if not (self._config.has_section('model_downloads')
+                and self._config.has_option('model_downloads', model_name)):
+            return
+        self._config.remove_option('model_downloads', model_name)
+
+        def mutate(parser: configparser.ConfigParser) -> None:
+            if parser.has_section('model_downloads'):
+                parser.remove_option('model_downloads', model_name)
+
+        self._rewrite(mutate)
 
     def get_kg_backend(self) -> str:
         """Knowledge graph backend selection (ADR-024 Phase 1.5).
@@ -1070,15 +1150,68 @@ class Settings:
             return None
 
     def set(self, section: str, key: str, value: str):
-        """Set a configuration value in the config file."""
+        """Set a configuration value in the config file.
+
+        The change lands in the start-up copy in memory and on the disk file
+        through `_rewrite` (variant B): the file as it is NOW decides what the
+        next write stores, so a hand edit survives it.
+        """
         if not self._config.has_section(section):
             self._config.add_section(section)
 
         self._config.set(section, key, value)
 
-        # Save to file
-        with open(self.config_file, 'w') as f:
-            self._config.write(f)
+        def mutate(parser: configparser.ConfigParser) -> None:
+            if not parser.has_section(section):
+                parser.add_section(section)
+            parser.set(section, key, value)
+
+        self._rewrite(mutate)
+
+    def _rewrite(self, mutate) -> None:
+        """Change only what `mutate` changes, in the file as it is on disk now
+        (variant B: a hand edit made while the backend runs survives the next
+        save).
+
+        The file is re-read into a FRESH parser here — never the start-up copy —
+        `mutate` is applied to that (set / remove / add section), and the result
+        is written atomically, with the file's own newline convention. The
+        start-up copy (`self._config`, which the caller has already updated with
+        the same change) is deliberately NOT replaced by what was re-read: a
+        hand edit reaches the running backend's memory only at a restart or a
+        `reload()`. A file missing at write time gets the start-up copy, as
+        `set` wrote it before. A file that no longer parses at write time is
+        copied to `config.ini.bak` first (as `_recreate_config_with_backup`
+        does), never silently overwritten. Comments are lost on a write — every
+        line is rewritten through configparser's own serialiser; keeping them
+        is variant C, a separate card.
+        """
+        with self._write_lock:
+            if self.config_file.exists():
+                try:
+                    fresh, newline, _encoding = config_file.load_parser(self.config_file)
+                except (configparser.Error, UnicodeDecodeError) as e:
+                    import shutil
+                    backup_file = self.config_file.with_suffix('.ini.bak')
+                    try:
+                        shutil.copy(self.config_file, backup_file)
+                    except OSError as copy_error:
+                        logger.warning("config.ini: could not be read before a write (%s) and could "
+                                       "not be backed up (%s); the in-memory settings are written "
+                                       "in its place", e, copy_error)
+                    else:
+                        logger.warning("config.ini: could not be read before a write (%s); the "
+                                       "unreadable file was copied to %s and the in-memory "
+                                       "settings written in its place", e, backup_file)
+                    config_file.write_text(self.config_file,
+                                           config_file.serialize(self._config, os.linesep))
+                    return
+                mutate(fresh)
+                config_file.write_text(self.config_file,
+                                       config_file.serialize(fresh, newline))
+            else:
+                config_file.write_text(self.config_file,
+                                       config_file.serialize(self._config, os.linesep))
 
     def get_model_files_dir(self) -> Path:
         """The model files folder (`[local_engines] model_files_dir`), resolved.
@@ -1114,8 +1247,7 @@ class Settings:
             self.set('local_engines', 'model_files_dir', '')
             return self.get_model_files_dir()
         folder = _check_model_files_dir(raw)
-        # '%' is configparser's interpolation mark: a literal one is written doubled.
-        self.set('local_engines', 'model_files_dir', str(folder).replace('%', '%%'))
+        self.set('local_engines', 'model_files_dir', str(folder))
         return self.get_model_files_dir()
 
     def get_swap_when_idle(self) -> bool:
@@ -1650,7 +1782,7 @@ class Settings:
             if given is not None:
                 if not isinstance(given, str):
                     raise ValueError(f"music.{key} must be a path (empty = the default).")
-                values[key] = given.strip().replace('%', '%%')
+                values[key] = given.strip()
         for key, given in (('acestep_port', acestep_port), ('yue2_port', yue2_port),
                            ('stream_port', stream_port)):
             if given is not None:
@@ -1684,7 +1816,7 @@ class Settings:
             if not isinstance(yue2_instrumental_adapter, str):
                 raise ValueError("music.yue2_instrumental_adapter must be an adapter name, 'none', or empty "
                                  "(the default adapter).")
-            values['yue2_instrumental_adapter'] = yue2_instrumental_adapter.strip().replace('%', '%%')
+            values['yue2_instrumental_adapter'] = yue2_instrumental_adapter.strip()
         if yue2_max_seq is not None:
             if isinstance(yue2_max_seq, bool) or not isinstance(yue2_max_seq, int) or yue2_max_seq < 0:
                 raise ValueError("music.yue2_max_seq must be a whole number of at least 0 (0 = the model "
@@ -1698,8 +1830,7 @@ class Settings:
         if describe_alias is not None:
             if not isinstance(describe_alias, str) or not describe_alias.strip():
                 raise ValueError("music.describe_alias must be 'auto', 'none', or a provider alias.")
-            # '%' is configparser's interpolation mark: a literal one is written doubled.
-            values['describe_alias'] = describe_alias.strip().replace('%', '%%')
+            values['describe_alias'] = describe_alias.strip()
         for key, given in (('auto_align_lyrics', auto_align_lyrics), ('lrclib_enabled', lrclib_enabled),
                            ('stream_ranges_linux', stream_ranges_linux)):
             if given is not None:
@@ -1720,7 +1851,7 @@ class Settings:
                 chosen = Path(os.path.normpath(chosen))
                 if chosen.parent == chosen:
                     raise ValueError(f"music.export_dir cannot be a filesystem root: {chosen}")
-                raw = str(chosen).replace('%', '%%')
+                raw = str(chosen)
             values['export_dir'] = raw
         for key, text in values.items():
             self.set('music', key, text)
@@ -1787,7 +1918,7 @@ class Settings:
             if not alias:
                 values['cold_fallback_provider'] = ''
             else:
-                values['cold_fallback_provider'] = alias.replace('%', '%%')
+                values['cold_fallback_provider'] = alias
         for key, text in values.items():
             self.set('knowledge', key, text)
 
@@ -1837,8 +1968,12 @@ class Settings:
         if state == 'auto':
             if self._config.has_section('hf') and self._config.has_option('hf', 'offline_mode'):
                 self._config.remove_option('hf', 'offline_mode')
-                with open(self.config_file, 'w') as f:
-                    self._config.write(f)
+
+                def mutate(parser: configparser.ConfigParser) -> None:
+                    if parser.has_section('hf'):
+                        parser.remove_option('hf', 'offline_mode')
+
+                self._rewrite(mutate)
             return
         self.set('hf', 'offline_mode', 'true' if state == 'on' else 'false')
 
@@ -2070,8 +2205,7 @@ class Settings:
                     or not all(isinstance(m, str) for m in mime_types)
                     or not [m for m in (str(m).strip() for m in mime_types) if m]):
                 raise ValueError("mime_types must be a list of audio mime types, at least one.")
-            # '%' is configparser's interpolation mark: a literal one is written doubled.
-            values['mime_types'] = ','.join(m.strip() for m in mime_types if m.strip()).replace('%', '%%')
+            values['mime_types'] = ','.join(m.strip() for m in mime_types if m.strip())
         if default_sample_rate is not None:
             if isinstance(default_sample_rate, bool) or not isinstance(default_sample_rate, int) or default_sample_rate <= 0:
                 raise ValueError("default_sample_rate must be a whole number of Hz above 0.")
@@ -2083,8 +2217,7 @@ class Settings:
         if default_codec is not None:
             if not isinstance(default_codec, str) or not default_codec.strip():
                 raise ValueError("default_codec must be a codec name, e.g. opus.")
-            # '%' is configparser's interpolation mark: a literal one is written doubled.
-            values['default_codec'] = default_codec.strip().replace('%', '%%')
+            values['default_codec'] = default_codec.strip()
         if auto_transcribe is not None:
             if not isinstance(auto_transcribe, bool):
                 raise ValueError("auto_transcribe must be true or false.")
@@ -2359,9 +2492,7 @@ class Settings:
             if clearing:
                 writes.append((section, 'bot_token', ''))
             elif stripped:
-                # '%' is configparser's interpolation mark: a literal one is written doubled,
-                # or a token holding one would not read back (settings, local_engines).
-                writes.append((section, 'bot_token', stripped.replace('%', '%%')))
+                writes.append((section, 'bot_token', stripped))
         if discord:
             limits = (
                 ('discord.guardrails', 'rate_limit_per_user_max', 1),
@@ -2656,15 +2787,12 @@ class Settings:
                 if parsed.scheme not in ('http', 'https') or not parsed.netloc:
                     raise ValueError("hub.url must be an http:// or https:// "
                                      "address.")
-                # A URL may legitimately carry a percent-encoded character, and '%'
-                # is configparser's interpolation mark: each is written doubled.
-                writes.append((section, key,
-                               value.strip().rstrip('/').replace('%', '%%')))
+                writes.append((section, key, value.strip().rstrip('/')))
             elif (section, key) == ('oauth', 'callback_host'):
                 if not isinstance(value, str) or not value.strip() or len(value.split()) > 1:
                     raise ValueError("oauth.callback_host must be a host name "
                                      "or address without spaces.")
-                writes.append((section, key, value.strip().replace('%', '%%')))
+                writes.append((section, key, value.strip()))
             elif (section, key) in (('turn', 'servers'),
                                     ('turn', 'fallback_servers'),
                                     ('webrtc', 'stun_servers')):
@@ -2685,8 +2813,7 @@ class Settings:
                                     ('turn', 'fallback_username')):
                 if not isinstance(value, str):
                     raise ValueError(f"{section}.{key} must be a string.")
-                # '%' is configparser's interpolation mark: a literal one is written doubled.
-                writes.append((section, key, value.strip().replace('%', '%%')))
+                writes.append((section, key, value.strip()))
             else:
                 raise ValueError(f"{section}.{key} is not a key "
                                  f"the Network form writes.")
@@ -2706,30 +2833,29 @@ class Settings:
             if clearing:
                 writes.append(('turn', key, ''))
             elif stripped:
-                # '%' is configparser's interpolation mark: a literal one is written doubled,
-                # or a credential holding one would not read back (settings, local_engines).
-                writes.append(('turn', key, stripped.replace('%', '%%')))
+                writes.append(('turn', key, stripped))
         for section, key, text in writes:
             self.set(section, key, text)
-
-    def save_config(self):
-        """Save configuration to file."""
-        with open(self.config_file, 'w') as f:
-            self._config.write(f)
 
     def reload(self):
         """Reload configuration from file.
 
-        `read()` merges rather than replaces: a key **deleted** from the file on
-        disk keeps whatever this object already had for it. Every caller today
-        reloads after a value changed — the provider-alias cascade rewrites names
-        in place — so the merge is harmless. It stops being harmless the day
-        something removes a key and expects the reload to forget it; that needs a
-        fresh ConfigParser, not this call (Johnny, 2026-08-23 review of the alias
+        `read_string()` merges rather than replaces: a key **deleted** from the
+        file on disk keeps whatever this object already had for it — it is
+        forgotten only by a restart. Every caller today reloads after a value
+        changed — the provider-alias cascade rewrites names in place — so the
+        merge is harmless. It stops being harmless the day something removes a
+        key and expects the reload to forget it; that needs a fresh
+        ConfigParser, not this call (Johnny, 2026-08-23 review of the alias
         inventory).
+
+        The read goes through `config_file` (UTF-8 with the locale fallback) and
+        un-doubles a legacy doubled percent in the tabled keys, as `__init__`
+        does.
         """
         if self.config_file.exists():
-            self._config.read(self.config_file)
+            self._config.read_string(config_file.read_text(self.config_file))
+            self._undouble_legacy_percents()
 
 
 # Self-test

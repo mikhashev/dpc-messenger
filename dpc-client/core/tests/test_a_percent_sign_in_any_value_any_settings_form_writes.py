@@ -1,18 +1,21 @@
 """A percent sign in any value any settings form writes.
 
-'%' is configparser's interpolation mark. Written unescaped, a value holding one did
-one of two things, and both were wrong: the write failed with an error that quoted
-the whole value (a TURN password went to the UI that way, after the keys ahead of it
-in the same save had reached the disk), or a value shaped like ``%(x)s`` was stored
-and every later read of its section raised, again quoting part of the value.
+'%' used to be configparser's interpolation mark. Written unescaped, a value holding
+one did one of two things, and both were wrong: the write failed with an error that
+quoted the whole value (a TURN password went to the UI that way, after the keys ahead
+of it in the same save had reached the disk), or a value shaped like ``%(x)s`` was
+stored and every later read of its section raised, again quoting part of the value.
+The first fix doubled every '%' on the way in (``%%``); this file was written to hold
+that fix to every key, because the first review of it had missed three.
 
-The first fix named the keys a review had found, and a review found what it had
-missed. So this file does not name keys: it takes every settings-form setter, every
-string parameter and every per-section key from the services' own lists, and offers
-each one a value holding a percent sign in both shapes at once. Whatever the setter
-does with it must be one of two things, and nothing else: refuse it without quoting
-the value, or store it so that a fresh Settings reads the file and gives the value
-back as typed. A key added to any form later is covered the day it is added.
+Since interpolation was turned off (`config_file.new_parser`, the one reader), no
+value needs doubling: it is stored and read as typed, by every reader of the file.
+This file keeps its enumeration and now demands the new behaviour: a value holding a
+percent sign must be stored verbatim — single, not doubled — and a fresh Settings
+must read it back as typed. A key added to any form later is covered the day it is
+added; a file written by the doubling writers is migrated at load
+(`_PERCENT_LITERAL_KEYS`, pinned by
+test_the_percent_migration_table_names_exactly_the_doubled_keys).
 """
 from __future__ import annotations
 
@@ -92,7 +95,7 @@ def _set(settings, setter, section, key, value):
 
 class TestEveryFormKeyTakesAPercentSign:
     @pytest.mark.parametrize("setter, section, key", _cases())
-    def test_it_is_refused_without_quoting_or_stored_and_read_back(
+    def test_it_is_refused_without_quoting_or_stored_verbatim_and_read_back(
             self, home, setter, section, key):
         settings = Settings(home)
         config_ini = _config_ini(home)
@@ -111,10 +114,13 @@ class TestEveryFormKeyTakesAPercentSign:
         # whose parameter names are not config.ini section and key names.
         stored = config_ini.read_bytes()
         assert stored != before, "the value was neither refused nor written"
-        assert b"%(x)s" not in stored.replace(b"%%(x)s", b""), \
-            "the interpolation shape reached config.ini single: it would break every read"
-        # A fresh Settings is a fresh read of the whole file: nothing in it fails to load.
-        Settings(home)
+        assert PCT.encode() in stored, "the value reached config.ini changed, not as typed"
+        # A fresh Settings is a fresh read of the whole file: nothing in it fails to
+        # load, and the value comes back as typed — single percent, no doubling.
+        fresh = Settings(home)
+        read_back = [value for name in fresh._config.sections()
+                     for _key, value in fresh._config.items(name)]
+        assert PCT in read_back, "a fresh Settings does not read the value back as typed"
 
     def test_the_cover_is_whole(self):
         """The lists are the services' own: a form with no key here is a form this file

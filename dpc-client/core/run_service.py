@@ -56,12 +56,14 @@ os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "true")
 import configparser as _hf_configparser
 from pathlib import Path as _HFPath
 from dpc_protocol.paths import dpc_home as _hf_dpc_home
-_hf_cfg = _hf_configparser.ConfigParser(inline_comment_prefixes=('#',))
+from dpc_client_core.config_file import new_parser as _hf_new_parser
+from dpc_client_core.config_file import read_text as _hf_read_text
+_hf_cfg = _hf_new_parser()
 _hf_cfg_path = _hf_dpc_home() / "config.ini"
 if _hf_cfg_path.exists():
     try:
-        _hf_cfg.read(_hf_cfg_path, encoding="utf-8")
-    except _hf_configparser.Error:
+        _hf_cfg.read_string(_hf_read_text(_hf_cfg_path))
+    except (_hf_configparser.Error, UnicodeDecodeError):
         pass  # malformed config — proceed without the offline opt-in
 
 def _hf_required_models() -> set:

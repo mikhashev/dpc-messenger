@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, Union
 
+from dpc_client_core import config_file
+
 log = logging.getLogger(__name__)
 
 # A command may run for its timeout; nothing said how much memory it may take
@@ -86,9 +88,9 @@ def _config_ceiling_raw() -> Optional[str]:
         return cached_raw
     if cached_stamp is None or cached_stamp[0] != stamp[0]:
         cached_raw = None  # another file's value is not this one's last
-    parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
+    parser = config_file.new_parser()
     try:
-        parser.read(path)
+        parser.read_string(config_file.read_text(path))
         if not parser.sections():  # Settings' own test for an invalid file
             raise configparser.Error("no sections")
     except (configparser.Error, OSError, UnicodeDecodeError) as exc:

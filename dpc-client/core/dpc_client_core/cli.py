@@ -24,6 +24,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from dpc_client_core import config_file
+
 START_COMMAND = "uv run python run_service.py"
 AUTH_TIMEOUT_S = 5.0
 FAST_TIMEOUT_S = 30.0
@@ -49,11 +51,11 @@ def _setting(home: Path, section: str, key: str, fallback: str) -> str:
     env = os.environ.get(f"DPC_{section.upper()}_{key.upper()}")
     if env is not None:
         return env
-    config = configparser.ConfigParser()
+    config = config_file.new_parser()
     try:
-        config.read(home / "config.ini", encoding="utf-8")
+        config.read_string(config_file.read_text(home / "config.ini"))
         return config.get(section, key)
-    except (configparser.Error, OSError):
+    except (configparser.Error, OSError, UnicodeDecodeError):
         return fallback
 
 

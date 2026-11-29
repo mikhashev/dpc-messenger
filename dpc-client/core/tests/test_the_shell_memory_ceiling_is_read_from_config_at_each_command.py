@@ -145,8 +145,10 @@ def test_a_file_that_is_not_ini_never_raises(home):
 
 
 def test_a_file_caught_mid_write_keeps_the_last_value(home):
-    """`Settings.set()` truncates before it writes; a read in between sees an
-    empty file, and that must not drop the ceiling to the default."""
+    """A file caught mid-write (an editor truncating in place, a sync tool) may be
+    read as empty; that must not drop the ceiling to the default. Settings itself
+    now replaces atomically, but this reader must not depend on every writer doing
+    so."""
     from dpc_client_core.dpc_agent.tools.process import _read_memory_ceiling
     write_config(home, 1000)
     assert _read_memory_ceiling() == 1000
@@ -154,6 +156,21 @@ def test_a_file_caught_mid_write_keeps_the_last_value(home):
     assert _read_memory_ceiling() == 1000
     write_config(home, 3000)
     assert _read_memory_ceiling() == 3000
+
+
+def test_a_value_shaped_like_an_interpolation_reference_is_data_not_a_reference(home):
+    """config.ini is read without interpolation (`config_file.new_parser`, the one
+    reader): `%(note)s` in a value is the text the owner typed, not a lookup of the
+    neighbouring key — the ceiling from a reference-shape value is the default, and
+    a percent anywhere in the file costs nothing."""
+    from dpc_client_core.dpc_agent.tools.process import _read_memory_ceiling
+    write_config(home, body=(
+        "[hub]\nurl = http://localhost:8000\n\n"
+        "[system]\nauto_collect_device_info = true\n"
+        "note = 4096\nshell_memory_limit_mb = %(note)s\n"
+        "other = a%(x)s%b\n"
+    ))
+    assert _read_memory_ceiling() == 8192, "the value followed a reference, not the text"
 
 
 def test_run_shell_obeys_a_ceiling_set_only_in_config(home):

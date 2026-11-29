@@ -12,6 +12,7 @@ touched, and a file that already has it is not rewritten.
 """
 
 import configparser
+import os
 
 import pytest
 
@@ -136,14 +137,16 @@ class TestIdleUnloadSIsWrittenForTheOwner:
 
     def test_a_config_that_cannot_be_written_still_loads(self, tmp_path, monkeypatch):
         _old_config(tmp_path)
-        real_open = open
+        real_replace = os.replace
 
-        def refusing_open(path, mode="r", *args, **kwargs):
-            if "w" in mode and str(path).endswith("config.ini"):
+        def refusing_replace(src, dst):
+            # The seed writes atomically now (config_file.write_text): the refusal
+            # must sit on the replace, where the write lands, not on open().
+            if str(dst).endswith("config.ini"):
                 raise PermissionError("read-only")
-            return real_open(path, mode, *args, **kwargs)
+            return real_replace(src, dst)
 
-        monkeypatch.setattr("builtins.open", refusing_open)
+        monkeypatch.setattr(os, "replace", refusing_replace)
         s = Settings(tmp_path)
         assert s.get_local_transcription_idle_unload_s() == 300.0
 

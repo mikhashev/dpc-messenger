@@ -103,6 +103,17 @@ def test_no_token_file_says_the_backend_is_not_running(tmp_path, capsys):
     assert "Traceback" not in err
 
 
+def test_an_api_host_holding_a_percent_is_read_as_typed(tmp_path, monkeypatch):
+    """config.ini is read without interpolation (`config_file`, the one reader), so
+    a host holding a percent sign reaches the URL instead of silently falling back
+    to 127.0.0.1."""
+    monkeypatch.delenv("DPC_API_HOST", raising=False)
+    monkeypatch.delenv("DPC_API_PORT", raising=False)
+    (tmp_path / "config.ini").write_text(
+        "[api]\nhost = a%(x)s%b\nport = 9999\n", encoding="utf-8")
+    assert cli.api_url(tmp_path) == "ws://a%(x)s%b:9999"
+
+
 def test_a_backend_that_does_not_answer_gets_the_start_command(home, monkeypatch, capsys):
     monkeypatch.setenv("DPC_API_PORT", "1")  # nothing listens on port 1
     assert cli.main(["gateway", "state"], home=home) == 1
