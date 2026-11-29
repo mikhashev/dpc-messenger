@@ -65,7 +65,7 @@ class FakeAudio extends EventTarget {
         super();
         FakeAudio.last = this;
     }
-    set src(v: string) { this.attrs.set('src', v); this.currentTime = 0; }
+    set src(v: string) { this.attrs.set('src', v); this.currentTime = 0; this.error = null; }
     get src() { return this.attrs.get('src') ?? ''; }
     getAttribute(n: string) { return this.attrs.get(n) ?? null; }
     removeAttribute(n: string) { this.attrs.delete(n); }
@@ -267,6 +267,23 @@ describe('a read error under the player reloads the same source once per failure
         expect(h.logLines.filter(l => l.startsWith('error reload'))).toHaveLength(1);
         expect(get(m.musicPlayback).playing).toBe(false);
         expect(get(m.musicPlayback).notice).toContain('Could not play');
+    });
+
+    it('Play after the reload failed too loads the track again from where it first failed', async () => {
+        const m = await freshService(['a'], 0);
+        const audio = FakeAudio.last!;
+        readError(audio, 40);
+        await settle();
+        audio.error = { code: 4, message: '' }; // the reloaded source is refused
+        audio.paused = true;
+        audio.fire('error');
+        h.logLines.length = 0;
+        await m.togglePlay();
+        await settle();
+        expect(h.logLines.some(l => l.startsWith('source #'))).toBe(true);
+        expect(audio.error).toBeNull();
+        expect(audio.currentTime).toBe(40);
+        expect(get(m.musicPlayback).playing).toBe(true);
     });
 
     it('after a track change a read error is reloaded once again', async () => {

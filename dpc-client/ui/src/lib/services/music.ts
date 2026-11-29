@@ -806,6 +806,14 @@ export async function togglePlay(): Promise<void> {
     const s = get(musicPlayback);
     const cur = currentId(s.queue);
     if (audio && s.loadedId && s.loadedId === cur) {
+        // A failed element has no source left to play: load the track again, from where it stopped.
+        if (audio.error) {
+            const q = freshQueueAt(cur);
+            if (currentId(q) === cur) {
+                await startAt(q, q.index, true, errorReload?.token === audioToken ? errorReload.from : s.currentTime);
+                return;
+            }
+        }
         if (audio.paused) await audio.play().catch(e => say(`Could not start: ${e instanceof Error ? e.message : String(e)}`));
         else audio.pause();
         return;

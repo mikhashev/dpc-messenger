@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 
 _COPY_CHUNK = 4 * 1024 * 1024
 FLAC_VORBIS_COMMENT = 4
+FLAC_PADDING = 1
 PROVENANCE_TAG = "DPC_PROVENANCE"       # the one key, in every format's own text-tag mechanism
 WAV_INFO_PROVENANCE_KEY = "DPCP"        # the old WAV form: a LIST/INFO item; still read, never written
 WAV_ID3_CHUNK_IDS = (b"id3 ", b"ID3 ")  # the RIFF chunk that holds an ID3v2 tag; ffmpeg reads both cases
@@ -177,6 +178,15 @@ def _flac_audio_digest(path: Path) -> Tuple[str, str]:
     return h.hexdigest(), md5
 
 
+def _flac_take_from_padding(blocks: List[Tuple[int, bytes, int]], grown: int) -> None:
+    """Give `grown` bytes of the metadata back from a PADDING block, so the audio keeps its offset and the file
+    its size: a player streaming the file goes on reading it. Nothing changes when no block can hold it."""
+    for i, (kind, _body, length) in enumerate(blocks):
+        if kind == FLAC_PADDING and 0 <= length - grown < 1 << 24:
+            blocks[i] = (kind, bytes(length - grown), length - grown)
+            return
+
+
 def _flac_write_comments(
     path: Path,
     comments: Mapping[str, str],
@@ -226,10 +236,14 @@ def _flac_write_comments(
     if len(body) >= 1 << 24:
         raise TagError("the comment block would be over 16 MB")
     if vc_index is None:
+        grown = 4 + len(body)
         vc_index = 1
         blocks = blocks[:1] + [(FLAC_VORBIS_COMMENT, body, len(body))] + blocks[1:]
     else:
+        grown = len(body) - blocks[vc_index][2]
         blocks[vc_index] = (FLAC_VORBIS_COMMENT, body, len(body))
+    if replace_existing:
+        _flac_take_from_padding(blocks, grown)
     tmp = path.with_name(path.name + ".tagging")
     try:
         with open(path, "rb") as src, open(tmp, "wb") as dst:

@@ -515,3 +515,60 @@ def test_a_junk_id3_chunk_over_16_mib_is_left_byte_for_byte_and_the_record_gets_
     assert junk_bytes_of(wav, b"ID3 ") == [big]
     assert at.wav_provenance_state(wav) == {"status": "present", "text": '{"ours":1}', "where": "id3", "reason": None}
     assert pcm_md5(wav) == md5_before and not list(tmp_path.glob("*.tagging"))
+
+
+# -- a tag update leaves the audio where a player reads it -----------------------------------------
+
+AUDIO = bytes(range(256)) * 8
+
+
+def padded_flac(path: Path, padding) -> Path:
+    blocks = [(0, bytes(34))] + ([] if padding is None else [(1, bytes(padding))])
+    raw = b"fLaC"
+    for i, (kind, body) in enumerate(blocks):
+        raw += bytes([kind | (0x80 if i == len(blocks) - 1 else 0)]) + len(body).to_bytes(3, "big") + body
+    path.write_bytes(raw + AUDIO)
+    return path
+
+
+def audio_offset(path: Path) -> int:
+    return path.read_bytes().index(AUDIO)
+
+
+@pytest.mark.parametrize("values", [("one line",), ("short", "a much longer text " * 40), ("long " * 100, "x")])
+def test_an_update_that_fits_the_padding_keeps_the_size_and_the_audio_offset(tmp_path, values):
+    flac = padded_flac(tmp_path / "a.flac", 8192)
+    size, offset = flac.stat().st_size, audio_offset(flac)
+    for value in values:
+        at.flac_upsert_comments(flac, {"SYNCEDLYRICS": value})
+        assert (flac.stat().st_size, audio_offset(flac)) == (size, offset)
+        assert at.flac_read_comments(flac)["SYNCEDLYRICS"] == value
+
+
+def test_an_update_may_use_the_whole_padding(tmp_path):
+    probe = padded_flac(tmp_path / "probe.flac", None)
+    at.flac_upsert_comments(probe, {"SYNCEDLYRICS": "abc"})
+    needed = audio_offset(probe) - audio_offset(padded_flac(tmp_path / "bare.flac", None))
+    flac = padded_flac(tmp_path / "a.flac", needed)
+    size = flac.stat().st_size
+    at.flac_upsert_comments(flac, {"SYNCEDLYRICS": "abc"})
+    assert flac.stat().st_size == size
+
+
+@pytest.mark.parametrize("padding", [None, 16])
+def test_an_update_the_padding_cannot_hold_is_still_written(tmp_path, padding):
+    flac = padded_flac(tmp_path / "a.flac", padding)
+    size = flac.stat().st_size
+    at.flac_upsert_comments(flac, {"SYNCEDLYRICS": "a line " * 50})
+    assert flac.stat().st_size > size and flac.read_bytes().endswith(AUDIO)
+    assert at.flac_read_comments(flac)["SYNCEDLYRICS"].startswith("a line")
+
+
+def test_a_first_tag_leaves_the_padding_for_later_updates(tmp_path):
+    flac = padded_flac(tmp_path / "a.flac", 8192)
+    size = flac.stat().st_size
+    at.flac_add_comments(flac, {"DPC_PROVENANCE": "{}"})
+    assert flac.stat().st_size > size
+    size, offset = flac.stat().st_size, audio_offset(flac)
+    at.flac_upsert_comments(flac, {"SYNCEDLYRICS": "a line"})
+    assert (flac.stat().st_size, audio_offset(flac)) == (size, offset)
