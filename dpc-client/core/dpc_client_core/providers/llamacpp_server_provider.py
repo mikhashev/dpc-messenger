@@ -35,7 +35,7 @@ import re
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Iterable, Optional, List, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 import httpx
 from openai import AsyncOpenAI
@@ -2031,16 +2031,24 @@ class LlamaServerProvider(DeepSeekProvider):
 
     @_in_one_slot_call
     async def generate_with_audio(self, prompt: str, audio: Union[bytes, bytearray, str, Path],
+                                  *, earlier_turn: Optional[Mapping[str, str]] = None,
                                   **kwargs) -> str:
         """Audio on the DPC-owned child, the twin of `generate_with_vision`: one
         user message, the clip as an `input_audio` part (`audio_part`) and then
-        the prompt. It starts the child through the same `_ensure_for` as every
-        call here (card lease, slot queue, supervisor start).
+        the prompt. With `earlier_turn` (a mapping of `prompt` and `answer`,
+        both text) the audio still rides the first user message, now with that
+        prompt, the model's answer follows as an assistant message, and `prompt`
+        is the last user message — the describer asks twice, so its first
+        answer is the conversation's earlier turn (music/describe.py); the clip
+        is sent once either way. It starts the child through the same
+        `_ensure_for` as every call here (card lease, slot queue, supervisor
+        start).
 
         `audio` is the file's bytes or a local path (WAV, MP3 or FLAC). Refused
-        before the call: an alias that takes no audio, and audio the server
-        could not decode. Thinking is off unless the caller or the alias names
-        a rung, as on the vision path.
+        before the call: an alias that takes no audio, audio the server could
+        not decode, an `earlier_turn` that is not a mapping of `prompt` and
+        `answer` both non-empty text. Thinking is off unless the caller or the
+        alias names a rung, as on the vision path.
 
         `response_format` (optional, the OpenAI shape) goes into the request as
         it is, so the server holds the answer to its JSON schema
@@ -2050,14 +2058,31 @@ class LlamaServerProvider(DeepSeekProvider):
                 f"llamacpp_server provider '{self.alias}' takes no audio: its projector is not "
                 "declared an audio one (mmproj_kind audio or vision+audio) and no live child says "
                 "modalities.audio")
+        if earlier_turn is not None and not (
+                isinstance(earlier_turn, Mapping)
+                and isinstance(earlier_turn.get("prompt"), str) and earlier_turn.get("prompt")
+                and isinstance(earlier_turn.get("answer"), str) and earlier_turn.get("answer")):
+            raise ValueError(
+                f"llamacpp_server provider '{self.alias}' was given an earlier turn that is not a "
+                "mapping of 'prompt' and 'answer', both non-empty text")
         self._last_thinking = None
         self._last_usage = None
         # Built once and sent by every retry; each attempt's record sees only its hash.
         part, size = audio_part(audio, self.alias)
         fmt = part["input_audio"]["format"]
-        messages = [{"role": "user", "content": [part, {"type": "text", "text": prompt}]}]
-        record_messages = [{"role": "user", "content": [audio_record_part(part, size),
-                                                        {"type": "text", "text": prompt}]}]
+        if earlier_turn is None:
+            messages = [{"role": "user", "content": [part, {"type": "text", "text": prompt}]}]
+            record_messages = [{"role": "user", "content": [audio_record_part(part, size),
+                                                            {"type": "text", "text": prompt}]}]
+        else:
+            messages = [{"role": "user", "content": [part, {"type": "text", "text": earlier_turn["prompt"]}]},
+                        {"role": "assistant", "content": earlier_turn["answer"]},
+                        {"role": "user", "content": [{"type": "text", "text": prompt}]}]
+            record_messages = [{"role": "user",
+                                "content": [audio_record_part(part, size),
+                                            {"type": "text", "text": earlier_turn["prompt"]}]},
+                               {"role": "assistant", "content": earlier_turn["answer"]},
+                               {"role": "user", "content": [{"type": "text", "text": prompt}]}]
         del part
 
         async def _call():

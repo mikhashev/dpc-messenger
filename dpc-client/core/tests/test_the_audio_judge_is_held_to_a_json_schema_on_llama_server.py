@@ -133,6 +133,22 @@ async def test_an_audio_call_without_a_response_format_sends_none(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_the_judge_sends_exactly_one_user_message_and_no_earlier_turn(tmp_path):
+    """The two-turn asking is the describer's (music/describe.py); the judge keeps the single-turn wire."""
+    server = _Server(json.dumps(GOOD))
+    p = _flamingo(server)
+    wav = tmp_path / "take.wav"
+    wav.write_bytes(_wav_bytes())
+
+    out = await qc.judge_take(p, "music_flamingo", take=TAKE, job=JOB, audio=wav)
+
+    assert out["judge"]["status"] == "done", out["judge"]["error"]
+    msgs = server.bodies[0]["messages"]
+    assert len(msgs) == 1 and msgs[0]["role"] == "user"
+    assert [c["type"] for c in msgs[0]["content"]] == ["input_audio", "text"]
+
+
+@pytest.mark.asyncio
 async def test_a_cut_answer_is_a_failed_judge_that_names_the_ceiling(tmp_path):
     """The probe's 120 s take: the answer ran to the ceiling. The schema bounds it, but a cut is named."""
     server = _Server('{"scores": {"style_match": 8, "mood"', finish="length")
@@ -231,6 +247,7 @@ async def test_a_provider_without_constrained_output_keeps_the_marker_path(tmp_p
             return True
 
         async def generate_with_audio(self, prompt, audio, **kwargs):
+            assert "earlier_turn" not in kwargs          # the judge asks once, never over an earlier turn
             self.kwargs = kwargs
             nonce = re.search(r"the code (\w+) and three", prompt).group(1)
             return f"<<<VERDICT_BEGIN {nonce}>>>{json.dumps(GOOD)}<<<VERDICT_END {nonce}>>>"

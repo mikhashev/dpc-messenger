@@ -222,6 +222,8 @@ def test_a_four_minute_source_is_heard_whole_and_a_long_one_in_three_windows():
 
 
 class _Describer:
+    FREE = "A Kazakh folk ballad: a male voice sings over a circling dombra, about 96 bpm, in D minor."
+
     def __init__(self, answer=ANSWER, hears=True):
         self.answer, self.hears, self.calls = answer, hears, []
         self.config = {"type": "llamacpp_server", "gguf_path": "D:/m/music-flamingo-hf.Q8_0.gguf"}
@@ -238,6 +240,8 @@ class _Describer:
 
     async def generate_with_audio(self, prompt, audio, **kwargs):
         self.calls.append((prompt, Path(audio).name, kwargs))
+        if kwargs.get("response_format") is None:                 # the first turn, the free description
+            return self.FREE
         return json.dumps(self.answer) if isinstance(self.answer, dict) else self.answer
 
 
@@ -255,13 +259,19 @@ async def test_the_describer_is_asked_under_the_schema_with_no_text_of_the_perso
     model, seen = _Describer(), []
     doc = await describe.describe_audio(model, "music_flamingo", src, source_s=237.4, content_hash="md5:" + "b" * 32,
                                         work_dir=tmp_path / "w", decode=_copy_decoder(seen))
-    prompt, _name, kw = model.calls[0]
+    assert len(model.calls) == 2                                     # the free ask, then the JSON ask
+    free_prompt, _n, free_kw = model.calls[0]
+    assert free_prompt == describe.describe_free_prompt() and "response_format" not in free_kw
+    assert free_kw["max_tokens"] == describe.DESCRIBE_FREE_MAX_TOKENS
+    prompt, _name, kw = model.calls[1]                               # the JSON call, the second of the two
     assert kw["response_format"]["json_schema"]["name"] == describe.DESCRIBE_SCHEMA_NAME
     assert kw["temperature"] == 0.0 and kw["max_tokens"] == describe.DESCRIBE_MAX_TOKENS
+    assert kw["earlier_turn"] == {"prompt": describe.describe_free_prompt(), "answer": _Describer.FREE}
     assert "whole song" in prompt and seen == [(None, None)]
     assert doc["status"] == "done" and doc["whole"] is True and doc["answer"]["bpm"] == 96
     assert doc["model"] == "music-flamingo-hf.Q8_0" and "does not rank" in doc["caveat"]
-    assert doc["usage"] == [{"prompt_tokens": 7100, "completion_tokens": 90, "finish_reason": "stop"}]
+    assert doc["usage"] == [{"free": {"prompt_tokens": 7100, "completion_tokens": 90, "finish_reason": "stop"},
+                             "json": {"prompt_tokens": 7100, "completion_tokens": 90, "finish_reason": "stop"}}]
     assert not list((tmp_path / "w").iterdir())                       # the decoded window is removed
     describe.write_cached(tmp_path, doc)
     assert describe.read_cached(tmp_path, "md5:" + "b" * 32)["answer"] == doc["answer"]
@@ -276,6 +286,17 @@ async def test_the_describer_is_asked_under_the_schema_with_no_text_of_the_perso
         await describe.describe_audio(rambling, "x", src, source_s=10, content_hash=None, work_dir=tmp_path / "w",
                                       decode=_copy_decoder([]))
     assert err.value.code == "failed"
+
+
+def test_the_take_carries_the_blank_free_answer_mark_and_nothing_when_the_free_answer_came():
+    doc = {"schema": describe.DESCRIBE_SCHEMA, "status": "done", "source_content_hash": "md5:" + "b" * 32,
+           "alias": "music_flamingo", "model": "music-flamingo-hf.Q8_0", "answer": ANSWER, "whole": True,
+           "windows": [{"start_s": 0.0, "end_s": 237.4}], "cached": False, "free_answer_blank": True}
+    said = similar._describe_said(doc)
+    assert said["status"] == "done" and said["free_answer_blank"] is True    # the mark reaches song.describe
+    plain = similar._describe_said({k: v for k, v in doc.items() if k != "free_answer_blank"})
+    assert "free_answer_blank" not in plain                                  # an ordinary take says nothing of it
+    assert similar._describe_said({"status": describe.SKIPPED, "reason": "not asked"})["reason"] == "not asked"
 
 
 # -- the cut ----------------------------------------------------------------------------------------
@@ -533,11 +554,11 @@ async def test_describe_source_answers_the_suggestion_and_keeps_it_by_the_audio_
     assert out["suggestion"] == {"caption": ANSWER["style"],
                                  "keep": {"genre": "kazakh folk", "bpm": 96, "key": "D minor", "timesig": "3/4",
                                           "mood": "wistful", "vocals": "vocals"}}
-    assert out["description"]["cached"] is False and len(model.calls) == 1
+    assert out["description"]["cached"] is False and len(model.calls) == 2      # each describe is two turns
     again = await service.describe_music_track(track_id=TRACK)
-    assert again["description"]["cached"] is True and len(model.calls) == 1      # the kept one, no second call
+    assert again["description"]["cached"] is True and len(model.calls) == 2      # the kept one, no second asking
     fresh = await service.describe_music_track(track_id=TRACK, refresh=True)
-    assert fresh["description"]["cached"] is False and len(model.calls) == 2
+    assert fresh["description"]["cached"] is False and len(model.calls) == 4
     status = service._music_describer_status()
     assert status["status"] == "supported" and status["alias"] == "music_flamingo"
 

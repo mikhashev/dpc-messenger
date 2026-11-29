@@ -142,7 +142,9 @@
       }
       form = applyDescription(form, a.data.suggestion);
       const by = a.data.description.model ?? a.data.description.alias ?? 'the describer';
-      described = `Filled from ${by}${a.data.description.cached ? ' (kept description)' : ''}; edit before Create.`;
+      described = a.data.description.free_answer_blank
+        ? `Filled from ${by}: the model's free answer came back blank, so the JSON was asked alone; this description is not kept — press Describe again.`
+        : `Filled from ${by}${a.data.description.cached ? ' (kept description)' : ''}; edit before Create.`;
     } finally {
       describing = false;
     }

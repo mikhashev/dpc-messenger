@@ -12,6 +12,7 @@ decides, after it `/props` `modalities` does, a yes and a no alike.
 
 import base64
 import json
+import logging
 import struct
 from types import SimpleNamespace
 
@@ -309,3 +310,94 @@ async def test_a_server_error_is_reported_as_the_audio_path_failing():
     p._ensure = _ensure
     with pytest.raises(RuntimeError, match="audio failed for 'music_flamingo'.*audio input is not supported"):
         await p.generate_with_audio("caption", _wav_bytes())
+
+
+# -- the earlier turn (the describer asks twice, music/describe.py) ----------------------
+
+
+@pytest.mark.asyncio
+async def test_without_an_earlier_turn_the_audio_and_the_prompt_stay_one_user_message(tmp_path):
+    """The judge (music/qc.py) and any plain ask keep today's shape: one user message, the clip then the text."""
+    p = _provider(mmproj="mmproj.gguf", mmproj_kind="audio")
+    server = _FakeLlamaServer()
+    p.supervisor = _FakeSupervisor()
+    wav = _wav_bytes()
+    f = tmp_path / "take.wav"
+    f.write_bytes(wav)
+    seen = []
+    client = server.client()
+
+    async def _ensure():
+        seen.append(_WIRE_MESSAGES.get())                     # what `_ensure_for` hands the record
+        return client
+    p._ensure = _ensure
+
+    out = await p.generate_with_audio("Describe the style.", f)
+
+    assert out == "a slow ballad in D minor"
+    msgs = server.bodies[0]["messages"]
+    assert len(msgs) == 1 and msgs[0]["role"] == "user"
+    assert [c["type"] for c in msgs[0]["content"]] == ["input_audio", "text"]
+    assert msgs[0]["content"][1] == {"type": "text", "text": "Describe the style."}
+    record = seen[0]
+    assert len(record) == 1 and record[0]["role"] == "user"
+    clip = record[0]["content"][0]["input_audio"]
+    assert "data" not in clip and clip["bytes"] == len(wav) and len(clip["sha256_of_base64"]) == 64
+
+
+@pytest.mark.asyncio
+async def test_an_earlier_turn_rides_the_audio_once_and_the_prompt_last(tmp_path, caplog):
+    """The describer's second turn: the audio and the free ask, the model's answer, then the JSON ask."""
+    p = _provider(mmproj="mmproj.gguf", mmproj_kind="audio")
+    server = _FakeLlamaServer()
+    p.supervisor = _FakeSupervisor()
+    wav = _wav_bytes()
+    f = tmp_path / "take.wav"
+    f.write_bytes(wav)
+    seen = []
+    client = server.client()
+
+    async def _ensure():
+        seen.append(_WIRE_MESSAGES.get())
+        return client
+    p._ensure = _ensure
+    earlier = {"prompt": "Describe this track in full detail.", "answer": "A slow ballad in D minor, a male voice."}
+
+    with caplog.at_level(logging.DEBUG, logger="dpc_client_core.providers.llamacpp_server_provider"):
+        out = await p.generate_with_audio("Now the JSON.", f, earlier_turn=earlier,
+                                          response_format={"type": "json_schema"})
+
+    assert out == "a slow ballad in D minor"
+    msgs = server.bodies[0]["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user"]
+    audio = {"type": "input_audio",
+             "input_audio": {"data": base64.b64encode(wav).decode("ascii"), "format": "wav"}}
+    assert msgs[0]["content"] == [audio, {"type": "text", "text": earlier["prompt"]}]
+    assert msgs[1]["content"] == earlier["answer"]                        # the assistant turn is plain text
+    assert msgs[2]["content"] == [{"type": "text", "text": "Now the JSON."}]
+    assert [c for m in msgs for c in (m["content"] if isinstance(m["content"], list) else [])
+            if c.get("type") == "input_audio"] == [audio]                 # the clip once, in the first message
+    assert server.bodies[0]["response_format"] == {"type": "json_schema"}
+    record = seen[0]
+    assert [m["role"] for m in record] == ["user", "assistant", "user"]
+    clip = record[0]["content"][0]["input_audio"]
+    assert "data" not in clip and clip["bytes"] == len(wav) and len(clip["sha256_of_base64"]) == 64
+    assert record[0]["content"][1] == {"type": "text", "text": earlier["prompt"]}
+    assert record[1]["content"] == earlier["answer"]
+    assert record[2]["content"] == [{"type": "text", "text": "Now the JSON."}]
+    assert not any(earlier["prompt"] in r.getMessage() or earlier["answer"] in r.getMessage()
+                   for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_earlier_turn_is_refused_before_any_client_call(tmp_path):
+    p = _provider(mmproj="mmproj.gguf", mmproj_kind="audio")
+    server = _FakeLlamaServer()
+    sup = _wired(p, server)
+    f = tmp_path / "take.wav"
+    f.write_bytes(_wav_bytes())
+    for bad in ("junk", ["prompt", "answer"], {"prompt": "only a prompt"},       # not a mapping; missing answer;
+                {"prompt": "", "answer": "a"}, {"prompt": "p", "answer": ""}):   # an empty prompt or answer
+        with pytest.raises(ValueError, match="earlier turn"):
+            await p.generate_with_audio("the JSON ask", f, earlier_turn=bad)
+    assert server.bodies == [] and sup.ensure_calls == 0

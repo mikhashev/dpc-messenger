@@ -1444,7 +1444,8 @@ class MusicCommandsMixin:
     async def _music_describe_source(self, path: Path, content_hash: Optional[str], source_s: float, work_dir: Path,
                                      *, refresh: bool = False) -> Dict[str, Any]:
         """A `done` description of the audio at `path` (`describe.describe_audio`): the one kept for its hash unless
-        `refresh`, else asked of the describer and kept. One at a time. `DescribeError` when it cannot be made."""
+        `refresh`, else asked of the describer and kept (a description whose free answer came back blank is not
+        kept, `describe.free_answer_blank`). One at a time. `DescribeError` when it cannot be made."""
         home = self.settings.dpc_home_dir
         lock = self.__dict__.setdefault("_music_describe_lock", asyncio.Lock())
         async with lock:

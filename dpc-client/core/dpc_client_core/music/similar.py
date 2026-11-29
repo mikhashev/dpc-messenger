@@ -942,12 +942,16 @@ def _describe_reason(doc: Mapping[str, Any]) -> str:
 
 
 def _describe_said(doc: Mapping[str, Any]) -> Dict[str, Any]:
-    """The take's `song.describe`: what the describer was and did, by name and hash (the answer is the payload)."""
+    """The take's `song.describe`: what the describer was and did, by name and hash (the answer is the payload);
+    `free_answer_blank: True` when a window's free answer came back blank, so the JSON was asked for alone and the
+    description was not kept (`describe.py`)."""
     out: Dict[str, Any] = {"status": doc.get("status"), "payload": describe.DESCRIBE_PAYLOAD}
     if doc.get("status") == describe.DONE:
         out.update({"alias": doc.get("alias"), "model": doc.get("model"), "answer_sha256": describe.answer_sha256(doc),
                     "whole": doc.get("whole"), "windows": doc.get("windows"), "cached": bool(doc.get("cached")),
                     "role": "describes only; never ranks (it scored every take 10/10 on 2026-11-26)"})
+        if doc.get("free_answer_blank"):
+            out["free_answer_blank"] = True
     else:
         out["reason"] = _describe_reason(doc)
     return out

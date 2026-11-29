@@ -2396,6 +2396,7 @@ export interface TrackDescription {
     answer: { genre: string; tags: string[]; instruments: string[]; vocals: string; bpm: number; key: string;
               time_signature: string; mood: string; style: string } | null;
     alias?: string; model?: string; cached?: boolean; whole?: boolean; windows?: { start_s: number; end_s: number }[];
+    free_answer_blank?: boolean;
     caveat?: string;
 }
 export function describeMusicTrack(trackId: string, refresh = false): Promise<MusicAnswer<{

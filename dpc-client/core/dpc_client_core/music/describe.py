@@ -12,11 +12,19 @@ is empty, and each Keep box checked with no value (`params.keep_from_source`). A
 audio-capable llama-server alias (`supports_audio`, `generate_with_audio`), the judge's engine (`qc.py`); its first
 call starts the child through the card lease like any local engine, so it waits for a card a running engine holds.
 
-**One call, held to a schema.** The audio goes as one `input_audio` part with a fixed prompt (no text of the
-person's or of the track's goes into it) and `response_format` holding `describe_schema()`, which llama-server turns
-into a grammar (the judge's machinery: b12110 tools/server/server-common.cpp:1384-1396). The whole answer is parsed
-and checked again key for key (`parse_describe_answer`); an answer that does not parse is a failed description with
-the reason, never a guess.
+**Two turns, held to a schema.** The first turn is the model card's own free description (`describe_free_prompt`),
+the second the fixed prompt (no text of the person's or of the track's goes into either) with `response_format`
+holding `describe_schema()`, which llama-server turns into a grammar (the judge's machinery: b12110
+tools/server/server-common.cpp:1384-1396). Why two: asked for the JSON alone (2026-11-29) Music Flamingo answered
+vocals none for a sung Russian track, so a same-style song was asked for as instrumental; with its own free
+description as the conversation's earlier turn (`earlier_turn` on the provider) it answered 9 of 9 right in CC's
+probes — the free ask names the singer, the JSON ask keeps it — at about 12.7 s for a whole song against 4.3–4.6 s
+for the single ask. The free answer is the model's text about a recording (it may quote lyrics), so it reaches the
+second turn and nothing else: not the record, not the stored document, no log. It may end at its ceiling
+(`DESCRIBE_FREE_MAX_TOKENS`) and is passed on as it came; a blank one is warned about and the JSON is asked for
+alone — the ask that answered vocals none for a sung track — with the record marked `free_answer_blank` and not kept.
+The JSON answer is parsed and checked again key for key (`parse_describe_answer`); an answer that does
+not parse is a failed description with the reason, never a guess.
 
 **The answer is data.** It is the model's text about a recording anyone could have made, so it is treated like the
 person's own caption: every string is cleaned before it is stored or sent (`clean_text`: no control characters, no
@@ -26,14 +34,17 @@ fences it as data (`qc._quoted`).
 
 **How much audio fits.** Music Flamingo costs about 25 prompt tokens per audio second (measured 2026-11-26: 1915
 prompt tokens for a 30 s take, 4157 for 120 s, through the same llama-server b12110 with the alias's 16384-token
-context). A source whose tokens, the prompt and the answer fit the context is heard whole; a longer one is heard in
-`MAX_WINDOWS` windows of `WINDOW_S` (its start, middle and end) and the answers are merged (`merge_answers`): the
-tags in order of first mention, the tempo the median, the rest the most common answer (the first window's on a
-tie). The result names the windows.
+context). A source whose tokens, the two prompts and the two answers fit the context is heard whole — about 554 s
+on 16384 tokens: the free answer's ceiling sits in the second turn's context too; a longer one is heard in
+`MAX_WINDOWS` windows of `WINDOW_S` (its start, middle and end), each window taking both turns, and the answers are
+merged (`merge_answers`): the tags in order of first mention, the tempo the median, the rest the most common answer
+(the first window's on a tie). The result names the windows.
 
 **Where it is kept.** By the source's audio hash, in `<DPC home>/music/describe/<hash>.json` (written once per
 hash, read by the "Describe source" button and by every job on the same audio), and in each job as its write-once
-payload `describe.result.json`.
+payload `describe.result.json`. The document's schema word is `dpc.music-describe/2`: one stored under `/1` was
+made by the single ask that answered vocals none for a sung track, so it is not read — the audio is asked again; a
+description asked for alone (`free_answer_blank`) is not kept either, for a reader would take it for a two-turn one.
 """
 
 from __future__ import annotations
@@ -56,7 +67,7 @@ from .store import music_dir_of
 
 logger = logging.getLogger(__name__)
 
-DESCRIBE_SCHEMA = "dpc.music-describe/1"
+DESCRIBE_SCHEMA = "dpc.music-describe/2"
 DESCRIBE_PAYLOAD = "describe.result.json"
 DESCRIBE_DIR_NAME = "describe"
 DEFAULT_DESCRIBE_ALIAS = "music_flamingo"
@@ -76,6 +87,9 @@ TIMESIG_MAX_CHARS = 8
 MOOD_MAX_CHARS = 80
 STYLE_MAX_CHARS = 300
 DESCRIBE_MAX_TOKENS = 512          # the answer's bounded size (every string and list is bounded by the schema)
+DESCRIBE_FREE_MAX_TOKENS = 512     # the free description's ceiling (CC's probes: 463 tokens for a whole song, cut at
+                                   # the ceiling on some 60 s excerpts); it sits in the context of the second turn,
+                                   # which is why `plan_windows` reserves it
 # Measured on 2026-11-26 (module docstring): about 25 prompt tokens per audio second, and ~1165 for the template.
 AUDIO_TOKENS_PER_S = 25
 PROMPT_RESERVE_TOKENS = 1500
@@ -145,6 +159,13 @@ def describe_prompt(window: Optional[Tuple[float, float]] = None) -> str:
             "'E minor'), time_signature (for example '4/4'), mood (a few words), style (one comma-separated line of "
             "tags a music generator would take as its style prompt: genre, mood, instruments, vocals, tempo). "
             "Describe only what you hear; write no lyrics and nothing else.")
+
+
+def describe_free_prompt() -> str:
+    """The model card's own free-description prompt, the first turn of the two (module docstring); as probed, and
+    nothing in it comes from the person or the track."""
+    return ("Describe this track in full detail - tell me the genre, tempo, and key, then dive into the instruments, "
+            "production style, and overall mood it creates.")
 
 
 def clean_text(value: Any, limit: int) -> str:
@@ -240,10 +261,10 @@ def merge_answers(answers: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
 
 
 def plan_windows(source_s: float, context: Optional[int]) -> List[Tuple[float, float]]:
-    """The whole source when its audio, the prompt and the answer fit `context`, else `MAX_WINDOWS` windows of
-    `WINDOW_S` at its start, middle and end (fewer when they would overlap)."""
+    """The whole source when its audio, the two prompts and the two answers fit `context`, else `MAX_WINDOWS`
+    windows of `WINDOW_S` at its start, middle and end (fewer when they would overlap)."""
     ctx = int(context) if isinstance(context, int) and context > 0 else DEFAULT_CONTEXT
-    room_s = (ctx - PROMPT_RESERVE_TOKENS - DESCRIBE_MAX_TOKENS) / AUDIO_TOKENS_PER_S
+    room_s = (ctx - PROMPT_RESERVE_TOKENS - DESCRIBE_FREE_MAX_TOKENS - DESCRIBE_MAX_TOKENS) / AUDIO_TOKENS_PER_S
     if source_s <= room_s:
         return [(0.0, round(source_s, 3))]
     w = min(WINDOW_S, max(10.0, room_s))
@@ -512,7 +533,8 @@ def cache_path(dpc_home: Path, content_hash: str) -> Optional[Path]:
 
 
 def read_cached(dpc_home: Path, content_hash: Optional[str]) -> Optional[Dict[str, Any]]:
-    """A kept `done` description of this audio, or None."""
+    """A kept `done` description of this audio, or None. A description asked for alone (`free_answer_blank`) counts as
+    not kept: nothing writes one any more, and the read stays safe if one is ever found."""
     path = cache_path(dpc_home, content_hash) if content_hash else None
     if path is None:
         return None
@@ -521,15 +543,18 @@ def read_cached(dpc_home: Path, content_hash: Optional[str]) -> Optional[Dict[st
     except (OSError, ValueError):
         return None
     if (not isinstance(doc, dict) or doc.get("schema") != DESCRIBE_SCHEMA or doc.get("status") != DONE
-            or doc.get("source_content_hash") != content_hash or not isinstance(doc.get("answer"), dict)):
+            or doc.get("source_content_hash") != content_hash or not isinstance(doc.get("answer"), dict)
+            or doc.get("free_answer_blank")):
         return None
     return doc
 
 
 def write_cached(dpc_home: Path, doc: Mapping[str, Any]) -> None:
-    """Keep a `done` description by its audio hash (atomically; an existing one is replaced only by `refresh`)."""
+    """Keep a `done` description by its audio hash (atomically; an existing one is replaced only by `refresh`).
+    A description whose JSON was asked for alone (`free_answer_blank`) is not kept: a reader would take it for a
+    two-turn one, for `read_cached` compares the schema word only."""
     path = cache_path(dpc_home, doc.get("source_content_hash") or "")
-    if path is None or doc.get("status") != DONE:
+    if path is None or doc.get("status") != DONE or doc.get("free_answer_blank"):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.stem + ".", suffix=".tmp")
@@ -625,8 +650,11 @@ async def describe_audio(provider: Any, alias: str, source: Path, *, source_s: f
                          to_thread: Optional[Callable[..., Awaitable[Any]]] = None) -> Dict[str, Any]:
     """Describe the audio file `source` (`source_s` seconds long) with `provider` and answer the record (module
     docstring): `{schema, status: done, source_content_hash, alias, model, described_at, whole, windows, usage,
-    answer, caveat}`. `DescribeError` for a provider that takes no audio, a decode that failed, or an answer that is
-    not the schema's (with the reason)."""
+    answer, caveat}`, and `free_answer_blank: True` when a window's free answer was blank (the JSON was asked for alone;
+    warned about, and the description is not kept). Each window is asked twice, the free description then the JSON
+    under the schema, so `usage` has one entry per window with both calls (`free`, `json`); the free answer itself
+    is kept nowhere but the conversation (module docstring). `DescribeError` for a provider that takes no audio, a
+    decode that failed, or an answer that is not the schema's (with the reason)."""
     import asyncio
     run = to_thread or asyncio.to_thread
     supports = getattr(provider, "supports_audio", None)
@@ -640,14 +668,30 @@ async def describe_audio(provider: Any, alias: str, source: Path, *, source_s: f
     work_dir.mkdir(parents=True, exist_ok=True)
     answers: List[Dict[str, Any]] = []
     usage: List[Dict[str, Any]] = []
+    free_answer_blank = False
     for i, (start, end) in enumerate(windows):
         wav = work_dir / f"describe.w{i}.wav.part"
+        json_prompt = describe_prompt(None if whole else (start, end))
         try:
             await run(decode, source, wav, None if whole else start, None if whole else round(end - start, 3))
             try:
-                text = await generate(describe_prompt(None if whole else (start, end)), wav,
-                                      max_tokens=DESCRIBE_MAX_TOKENS, temperature=0.0,
-                                      response_format=describe_response_format())
+                free_prompt = describe_free_prompt()
+                first = await generate(free_prompt, wav, max_tokens=DESCRIBE_FREE_MAX_TOKENS, temperature=0.0)
+                free_usage = _usage(provider)                    # read now: the next call resets it
+                earlier = {"prompt": free_prompt, "answer": (first or "").strip()}
+                if earlier["answer"]:
+                    extra = {"earlier_turn": earlier}
+                else:
+                    # The single ask is the one that mishears a sung track (module docstring): said, and not kept.
+                    extra = {}
+                    free_answer_blank = True
+                    logger.warning("music: the describer's free answer for %s, window [%s, %s), was blank, so the "
+                                   "JSON was asked for alone (the single ask that answered vocals none for a sung "
+                                   "track); the description is not kept",
+                                   content_hash if content_hash is not None else f"a {source_s:g} s source",
+                                   start, end)
+                text = await generate(json_prompt, wav, max_tokens=DESCRIBE_MAX_TOKENS, temperature=0.0,
+                                      response_format=describe_response_format(), **extra)
             except Exception as exc:
                 raise DescribeError("failed", f"{type(exc).__name__}: {exc}"[:500]) from exc
         finally:
@@ -660,11 +704,14 @@ async def describe_audio(provider: Any, alias: str, source: Path, *, source_s: f
         except DescribeError as exc:
             cut = _usage(provider).get("finish_reason") == "length"
             raise DescribeError("failed", ("the answer was cut at the token ceiling; " if cut else "") + exc.message)
-        usage.append(_usage(provider))
-    return {"schema": DESCRIBE_SCHEMA, "status": DONE, "source_content_hash": content_hash, "alias": alias,
-            "model": _model_of(provider, alias), "described_at": _now(), "whole": whole,
-            "windows": [{"start_s": s, "end_s": e} for s, e in windows], "source_s": round(float(source_s), 3),
-            "usage": usage, "answer": merge_answers(answers), "caveat": CAVEAT}
+        usage.append({"free": free_usage, "json": _usage(provider)})
+    record = {"schema": DESCRIBE_SCHEMA, "status": DONE, "source_content_hash": content_hash, "alias": alias,
+              "model": _model_of(provider, alias), "described_at": _now(), "whole": whole,
+              "windows": [{"start_s": s, "end_s": e} for s, e in windows], "source_s": round(float(source_s), 3),
+              "usage": usage, "answer": merge_answers(answers), "caveat": CAVEAT}
+    if free_answer_blank:
+        record["free_answer_blank"] = True
+    return record
 
 
 def skipped(reason: str, content_hash: Optional[str] = None) -> Dict[str, Any]:
