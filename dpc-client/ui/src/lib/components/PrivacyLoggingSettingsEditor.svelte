@@ -3,13 +3,19 @@
 <!-- [system] auto_collect_device_info and collect_ai_models, [logging] level and -->
 <!-- console_level, and the [logging.modules] overrides -->
 <!-- (THE-PRIVACY-COLLECTION-AND-LOGGING-SETTINGS-HAVE-NO-CONTROL-IN-THE-UI, -->
-<!-- audit/config_ui_parity_2026-11-27.md). None of these is applied live: the switches -->
-<!-- are read when a collection runs (each backend start) and the levels once at start -->
-<!-- (run_service.setup_logging) — every field's hint says so, and no live path exists. -->
+<!-- audit/config_ui_parity_2026-11-27.md) — and the history gate [history] -->
+<!-- reject_unsigned (HistorySyncSettings, moved here from ChatPanel's composer by -->
+<!-- THE-HISTORY-SETTINGS-BLOCK-SITS-ABOVE-THE-COMPOSER-OF-EVERY-CHAT-THOUGH-IT-IS- -->
+<!-- ONE-NODE-SETTING). The collection switches and the levels are not applied live: -->
+<!-- the switches are read when a collection runs (each backend start) and the levels -->
+<!-- once at start (run_service.setup_logging) — every field's hint says so. The -->
+<!-- history gate is the one exception: it is read per record as it arrives, so a -->
+<!-- save applies at once, to the next record that arrives. -->
 
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
   import { sendCommand } from '$lib/coreService';
+  import HistorySyncSettings from '$lib/panels/HistorySyncSettings.svelte';
   import { allowedValue, boolValue, isModuleName, LOG_LEVELS } from '$lib/utils/privacyLogging';
 
   export let open: boolean = false;
@@ -272,6 +278,15 @@
           <button class="btn-save" on:click={saveLogLevels} disabled={llBusy || loading}>
             {llBusy ? 'Saving...' : 'Save log levels'}
           </button>
+        </section>
+
+        <section class="settings-section">
+          <h3>History settings</h3>
+          <p class="section-hint">
+            Takes effect at once: a save applies to the next record that arrives, live or in
+            a synced history — no restart, unlike the two sections above.
+          </p>
+          <HistorySyncSettings />
         </section>
       </div>
     </div>
