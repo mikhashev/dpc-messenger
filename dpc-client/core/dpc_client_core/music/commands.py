@@ -658,9 +658,11 @@ class MusicCommandsMixin:
                 )
 
         if non_evicting:
-            if isinstance(provider, LocalWhisperProvider) and await asyncio.to_thread(asks_for_the_card, provider):
-                from ..managers import card_lease
+            from ..managers import card_lease
 
+            # In a music job's own use (`ask_beside`) the card is that job's: the lease alone decides.
+            if (card_lease.asked_beside() is None and isinstance(provider, LocalWhisperProvider)
+                    and await asyncio.to_thread(asks_for_the_card, provider)):
                 snap = card_lease.queue_snapshot()
                 self_client = f"whisper:{alias}"
                 holders = snap.get("holders") or []
@@ -746,7 +748,7 @@ class MusicCommandsMixin:
         return raw not in _FALSE
 
     def _music_auto_align_needs_card(self) -> bool:
-        """True when background auto-align is enabled and would require the GPU card lease."""
+        """True when auto-align is enabled and would require the GPU card lease. Blocking."""
         if not self._music_auto_align_enabled():
             return False
         whisper = self._music_pick_local_whisper()
@@ -756,6 +758,11 @@ class MusicCommandsMixin:
 
         if not isinstance(whisper, LocalWhisperProvider):
             return False
+        if not getattr(whisper, "model_loaded", False):
+            from ..providers.model_sizes import is_model_cached
+
+            if not is_model_cached(getattr(whisper, "model_name", "")):
+                return False  # auto-align downloads nothing, so it will not run
         return asks_for_the_card(whisper)
 
     async def _music_auto_align_take(
@@ -767,14 +774,18 @@ class MusicCommandsMixin:
         duration_s: Optional[float] = None,
         replay: Optional[Mapping[str, Any]] = None,
         job_id: Optional[str] = None,
-    ) -> None:
-        """Best-effort forced alignment after a vocal take finishes and exits its engine card lease.
-        Never fails or blocks take storage, skips when queued jobs exist, and never evicts warm engines."""
+    ) -> Optional[bool]:
+        """Best-effort forced alignment of a stored vocal take, never failing the take and never evicting
+        a warm engine. The runner calls it inside the job's own card use (`card_lease.ask_beside`), or
+        after it, where it skips while jobs are queued. False when the card was refused, else None."""
         try:
             if not self._music_auto_align_enabled():
                 return
+            from ..managers import card_lease
+
             runner = self._music_runner_instance
-            if runner is not None and await asyncio.to_thread(runner.has_pending_jobs, exclude_job_id=job_id):
+            if (card_lease.asked_beside() is None and runner is not None
+                    and await asyncio.to_thread(runner.has_pending_jobs, exclude_job_id=job_id)):
                 logger.debug("music: auto-align skipped for %s (queued/running music jobs present)", track_id)
                 return
             lines = MusicLyrics._known_lines_from_input(lyrics)
@@ -818,6 +829,10 @@ class MusicCommandsMixin:
             )
         except MusicLibraryError as exc:
             logger.info("music: auto-align skipped for %s (%s: %s)", track_id, exc.code, exc.message)
+            from ..managers.card_lease import CardQueueRefusal
+
+            if exc.code == "card_busy" or isinstance(exc.__cause__, CardQueueRefusal):
+                return False
         except Exception as exc:
             logger.warning("music: auto-align failed for %s (%s); keeping unsynced lyrics", track_id, exc)
 
@@ -1330,6 +1345,10 @@ class MusicCommandsMixin:
             if busy and backbone is not None and running_backbone and backbone != running_backbone:
                 raise MusicEngineError("engine_busy", f"music job {busy} is using {chosen.DISPLAY} with the "
                                                       f"{running_backbone} backbone; cancel it first")
+            if getattr(self._music_runner_instance, "aligning_engine", None) == chosen.KEY:
+                # The job keeps this engine's grant for Whisper: a start now would load beside it.
+                raise MusicEngineError("engine_busy", f"lyrics are being aligned on {chosen.DISPLAY}'s card; "
+                                                      "start it when that is done")
             engines = self._music_engine_set()
             # The other music engine first, as a check only: a busy one refuses (`engine_busy`); an
             # idle one is left running, and stopped below once the card is granted, so a start refused

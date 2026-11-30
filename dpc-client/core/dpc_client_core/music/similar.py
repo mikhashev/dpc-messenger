@@ -409,6 +409,7 @@ async def run_song_job(runner: Any, job: dict) -> None:
                                      on_wait=shown, expected_s=expected):
                 await shown.settled()
                 await _on_the_card(runner, job, prepared, engine)
+                await runner._align_in_the_jobs_use(job_id, engine)
         except _Cancelled:
             await shown.settled()
             runner._clear_deferred_align(job_id)

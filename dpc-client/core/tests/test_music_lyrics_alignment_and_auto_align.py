@@ -1305,6 +1305,12 @@ async def test_cc87_important1_auto_align_runs_with_real_card_lease_after_warm_e
         svc._music_runner_instance = rig.runner
         rig.runner._auto_align = svc._music_auto_align_take
 
+        # The fallback: takes the job's own card use did not align.
+        async def nothing_in_the_jobs_use(_job_id, _engine):
+            return None
+
+        monkeypatch.setattr(rig.runner, "_align_in_the_jobs_use", nothing_in_the_jobs_use)
+
         yield_calls = []
         orig_yield = engine._yield_card
 

@@ -33,8 +33,9 @@ shared cell (`shares_with`, `l11_arithmetic`, `_try_beside`): a lease that share
 and the live free-VRAM reading does not veto; the card's VRAM reading is dropped on every change of
 holder (`commit_memory.forget_vram_reading`). Slice S4: the music engines are clients (`music:yue2`,
 `music:acestep`, built by `music.engine_base.SupervisedEngine`), so the cell has its production pair;
-`holders_in_the_way` names a waiter's holders for the music job's `card_wait`. Not here yet: the probe
-of foreign GPU use (S8).
+`holders_in_the_way` names a waiter's holders for the music job's `card_wait`. `ask_beside`: a holder
+that has taken its own memory off the card asks for another lease beside its open use, in that use's
+place in the order (a music job aligning its takes). Not here yet: the probe of foreign GPU use (S8).
 
 The queue is visible (Mike, 2026-11-25): `queue_snapshot()` is one plain dict of who holds the card, who
 waits in order and the last few grants and releases; `add_change_listener` tells `card_lease_state`
@@ -785,6 +786,36 @@ def holders_in_the_way(lease: CardLease) -> List[Dict[str, Any]]:
 # --- the line ---------------------------------------------------------------------------------------
 
 
+# The holder this context asks beside (`ask_beside`), in a list the `with` empties on its way out: a
+# context copied meanwhile (a task, a callback) keeps the list, not a standing permission.
+_ASKED_BESIDE: contextvars.ContextVar = contextvars.ContextVar("dpc_card_asked_beside", default=None)
+
+
+@contextlib.contextmanager
+def ask_beside(holder: CardLease):
+    """Lease requests made inside this block, and in tasks started inside it, are `holder`'s own work.
+
+    The caller has an open use of `holder` and has taken `holder`'s memory off the card
+    (`stop(keep_the_card=True)`); this module cannot check that. Such a request takes the arrival of
+    that use, so no waiter or card-queue place that came after it goes ahead, and `holder` is not in
+    its way: it is granted beside `holder`, which keeps the card until its use closes. Every other
+    holder, waiter and place in the way still counts. A peer's request is never one."""
+    box = [holder]
+    token = _ASKED_BESIDE.set(box)
+    try:
+        yield
+    finally:
+        box.clear()
+        _ASKED_BESIDE.reset(token)
+
+
+def asked_beside() -> Optional[CardLease]:
+    """The holder `ask_beside` names here, while it is granted with an open use; else None."""
+    box = _ASKED_BESIDE.get()
+    holder = box[0] if box else None
+    return holder if holder is not None and holder._granted and holder._uses else None
+
+
 class _LeaseWaiter:
     """One request for a lease: a grant (`acquire`) or a use (`use`). It draws its arrival from the
     card's one clock when it is asked for, so a request that goes at once and one that waited are
@@ -793,7 +824,7 @@ class _LeaseWaiter:
 
     __slots__ = ("lease", "what", "arrival", "queued_at", "give_up_at", "wait_s", "for_a_peer", "hold",
                  "opens_a_use", "expected_s", "event", "granted", "use", "made_the_grant", "grant_no",
-                 "out", "asks", "said", "ticket", "vram_mib", "fitted_for")
+                 "out", "asks", "said", "ticket", "vram_mib", "fitted_for", "beside")
 
     def __init__(self, lease: CardLease, what: str, wait_s: Optional[float], opens_a_use: bool,
                  expected_s: Optional[float], ticket: Optional[_Ticket] = None,
@@ -805,9 +836,13 @@ class _LeaseWaiter:
         # The holders L11 last tried a fit beside for, so a waiting round reads the card once per
         # change of who holds it, not every poll.
         self.fitted_for: Optional[Tuple[int, ...]] = None
-        self.arrival = next(_sup._CARD_ARRIVAL)
         self.queued_at = time.time()
         self.for_a_peer = _sup.peer_being_served() is not None
+        # `ask_beside`: the holder this request is the work of, whose place in the order it takes.
+        host = None if self.for_a_peer else asked_beside()
+        self.beside: Optional[CardLease] = None if host is lease else host
+        self.arrival = (next(_sup._CARD_ARRIVAL) if self.beside is None
+                        else min(use.arrival for use in self.beside._uses))
         self.expected_s = _positive(expected_s)
         if self.for_a_peer:
             # What is left of the trip once its own work is counted, or its door's bound when shorter.
@@ -871,8 +906,8 @@ def _blockers(waiter: _LeaseWaiter) -> List[Tuple[str, Any, Optional[str]]]:
         if not waiter.opens_a_use:
             return found
         shared = lease._beside
-        if (shared is not None and shared._granted and shared._busy_for_the_card(shared.state)
-                and not _within_the_fitted_peak(waiter)):
+        if (shared is not None and shared is not waiter.beside and shared._granted
+                and shared._busy_for_the_card(shared.state) and not _within_the_fitted_peak(waiter)):
             # A grant made beside a busy holder (L11) was fitted for one peak; a use that declares a
             # larger one (a longer length band) is fitted again before it is admitted (S3e).
             found.append(("holder", shared, shared.state))
@@ -885,7 +920,8 @@ def _blockers(waiter: _LeaseWaiter) -> List[Tuple[str, Any, Optional[str]]]:
                      if waiter.for_a_peer or place.arrival < waiter.arrival)
         return found
     found.extend(("holder", sup, state) for sup, state in _sup._live_claims())
-    found.extend(("holder", other, other.state) for other in _granted_leases() if other is not lease)
+    found.extend(("holder", other, other.state) for other in _granted_leases()
+                 if other is not lease and other is not waiter.beside)
     found.extend(("waiter", other, None) for other in _LEASE_LINE
                  if other is not waiter and not other.granted and other.lease is not lease
                  and _goes_before(other, waiter))
@@ -902,6 +938,9 @@ def _proceed(waiter: _LeaseWaiter) -> None:
         waited = time.time() - waiter.queued_at
         lease._grant(waiter.what, waited_s=waited if waited >= 0.05 else None)
         waiter.made_the_grant = True
+    if waiter.beside is not None and waiter.beside._granted:
+        lease._beside = waiter.beside
+        lease._beside_peak = max(lease._beside_peak or 0, waiter.vram_mib or 0) or None
     waiter.grant_no = lease._grant_no
     if waiter.opens_a_use:
         waiter.use = lease._open(waiter.what, waiter.arrival, waiter.hold)

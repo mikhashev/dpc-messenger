@@ -83,6 +83,12 @@ job store, which keeps the state machine; every store call goes through
 10. `register_generated(flac, job_id=...)`, then `add_take(... library_track_id=entry id,
    loudness=..., qa=..., qa_report=...)`.
 11. `finish_job` (`review`), or `fail_job` with the reason.
+12. **Auto-align** of vocal takes, when Whisper would ask for the card: right after `review`, still
+   inside the job's `in_use`. The engine is stopped with the grant kept and Whisper is granted beside
+   it (`card_lease.ask_beside`), so nobody waiting for the card gets it before the takes are aligned.
+   With another job queued and nobody waiting for the card, the takes are left to that job and the
+   engine stays up. What cannot be aligned there is parked until the card is free
+   (`_finalize_deferred`); on the CPU or a cloud Whisper it runs after the card is let go.
 
 **Cancel.** The person's Cancel moves the job to `cancelled` in the store; the runner reads
 the state between steps and on every engine poll, asks the engine to cancel its job
@@ -657,6 +663,8 @@ class MusicJobRunner:
         self._bg_align_tasks: set[asyncio.Task] = set()
         self._bg_align_lock: Optional[asyncio.Lock] = None
         self._stopping = False
+        # The engine whose card Whisper uses now, stopped under the job's grant; None otherwise.
+        self.aligning_engine: Optional[str] = None
 
     @property
     def engine(self) -> Any:
@@ -914,6 +922,7 @@ class MusicJobRunner:
                                              on_wait=shown, expected_s=js.music_expected_s(job["params"])):
                         await shown.settled()
                         await self._run_on_the_card(job_id, job, key, engine, lm_body, seed, started=started)
+                        await self._align_in_the_jobs_use(job_id, engine)
                 except _Cancelled:
                     # Cancelled while it waited in the lease line: the wait left the line (`_leaves`).
                     await shown.settled()
@@ -1978,8 +1987,81 @@ class MusicJobRunner:
         """Move `job_id` to `review` immediately once takes are stored (never blocked on auto-align)."""
         await self._change(self.store.finish_job, job_id)
 
+    async def _align_in_the_jobs_use(self, job_id: str, engine: Any) -> None:
+        """Align this job's takes, and the parked ones, while the card is still the job's: called inside
+        its `in_use`, after `_complete_generation`. Never fails the job; a take not aligned here stays
+        pending or parked."""
+        own = self._pending_align.get(job_id) or []
+        if self._auto_align is None or self._stopping or not (own or self._idle_align):
+            return
+        try:
+            job = await self._get(job_id)
+            if job is None or job["state"] != js.REVIEW or not await self._check_auto_align_needs_card():
+                return
+            if await self._the_next_job_will_align(job_id):
+                return
+            lease = engine.card_lease
+            if self._stopping or not lease.granted:
+                return
+            from ..managers import card_lease
+
+            self.aligning_engine = engine.KEY
+            await engine.stop("swap", keep_the_card=True)
+            if engine.alive():
+                return
+            with card_lease.ask_beside(lease):
+                # A task of its own, so `stop()` can bound its wait for a transcription's thread.
+                task = asyncio.get_running_loop().create_task(
+                    self._align_in_turn([(job_id, own), *self._idle_align]))
+                self._bg_align_tasks.add(task)
+                task.add_done_callback(self._bg_align_tasks.discard)
+                try:
+                    await asyncio.wait([task])
+                except asyncio.CancelledError:
+                    task.cancel()
+                    raise
+            if not task.cancelled():
+                task.result()
+        except Exception:
+            logger.warning("music: auto-align on the card of job %s failed", job_id, exc_info=True)
+        finally:
+            self.aligning_engine = None
+            self._idle_align = [(jid, items) for jid, items in self._idle_align if items]
+
+    async def _the_next_job_will_align(self, job_id: str) -> bool:
+        """True when nobody waits for the card and a queued job will come to `_align_in_the_jobs_use`:
+        the takes are left to it, and the engine is not stopped between the two jobs."""
+        from ..managers import card_lease
+
+        if card_lease.queue_snapshot().get("waiters"):
+            return False
+        queued = await self._call(self.store.list_jobs, states=[js.QUEUED])
+        return any(job.get("id") != job_id and job.get("type") != "edit" and self.runs(job)
+                   and job.get("id") not in self._skipped for job in queued)
+
+    async def _align_in_turn(self, batches: List[Tuple[str, List[Dict[str, Any]]]]) -> None:
+        """Align each batch's takes, removing each from its list; a refused card ends the round."""
+        for job_id, items in batches:
+            while items and not self._stopping and self._auto_align is not None:
+                if not await self._align_take(job_id, items[0]):
+                    return
+                del items[0]
+
+    async def _align_take(self, job_id: str, item: Dict[str, Any]) -> bool:
+        """One take through `auto_align`; False when it says the card was refused. A failure is logged."""
+        fn = self._auto_align
+        kwargs = {**item, "job_id": job_id} if self._auto_align_accepts_job_id(fn) else dict(item)
+        try:
+            return await fn(**kwargs) is not False
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("music: auto-align failed for track %s of job %s; keeping unsynced lyrics",
+                           item.get("track_id"), job_id, exc_info=True)
+            return True
+
     async def _finalize_deferred(self, job_id: str) -> None:
-        """Spawn or idle-defer background auto-alignment outside the runner loop after `finish_job` and lease release."""
+        """Spawn or idle-defer the auto-alignment `_align_in_the_jobs_use` did not do, after the lease use."""
         if job_id not in self._pending_align or self._auto_align is None or self._stopping:
             self._pending_align.pop(job_id, None)
             return
@@ -2014,8 +2096,7 @@ class MusicJobRunner:
             self._bg_align_lock = asyncio.Lock()
         async with self._bg_align_lock:
             for idx, item in enumerate(pending):
-                fn = self._auto_align
-                if self._stopping or fn is None:
+                if self._stopping or self._auto_align is None:
                     return
                 try:
                     busy = await asyncio.to_thread(self.has_pending_jobs, exclude_job_id=job_id)
@@ -2026,17 +2107,7 @@ class MusicJobRunner:
                     if await self._check_auto_align_needs_card():
                         self._park_idle_align(job_id, pending[idx:])
                     return
-                accepts_job_id = self._auto_align_accepts_job_id(fn)
-                kwargs = {**item, "job_id": job_id} if accepts_job_id else dict(item)
-                try:
-                    await fn(**kwargs)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.warning(
-                        "music: auto-align failed for track %s of job %s; keeping unsynced lyrics",
-                        item.get("track_id"), job_id, exc_info=True,
-                    )
+                await self._align_take(job_id, item)
 
     # -- a take, whichever engine made it ---------------------------------------------------
 

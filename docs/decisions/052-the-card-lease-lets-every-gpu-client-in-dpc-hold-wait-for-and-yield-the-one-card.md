@@ -3588,3 +3588,33 @@ was done instead. The underlying concern is kept wherever it stands on its own.
   #61, #64, #67 and #82 (Ark), #69 (Zcode), #83 (Johnny), #49–#50, #62, #68, #70, #71 and #85
   (Mike); new count #11 (Mike), #12 (Zcode), #13 (Ark), #14 (Johnny), #15 (Forge), #18 (Ark),
   #19 (Johnny), #20 and #21 (Forge), #22 (Zcode)
+
+## Amendment, 2026-11-30 — a music job aligns its own takes before it lets the card go
+
+Auto-align of a vocal take was parked until the card and the engines were idle, so a waiting or
+warm Strata kept a new song without timings until the person pressed Align. The job now aligns its
+takes inside its own card use. Mike's call, 2026-11-30, with the four consequences below named.
+
+**How.** After the job reaches `review` (takes can be played at once), and still inside its
+`in_use`: the runner stops the music engine with the grant kept, then asks for Whisper inside
+`card_lease.ask_beside(lease)`. Such a request takes the arrival of the holder's use, does not
+count the holder in its way, and is recorded as beside it. A peer's request is never one. The
+module cannot check that the holder's memory is off the card; the caller stops the engine first
+and does not go on if it is still alive. A manual start of that engine is refused (`engine_busy`)
+for the duration. With align off, instrumental takes, a Whisper on the CPU or one that is not
+downloaded, the card is let go at once.
+
+**What this changes in the rules above.**
+
+- **L5a.** The align goes ahead of waiters that arrived after the job's use. It is the job's own
+  work in the job's own place, and the wait it adds to them is the transcription of its takes.
+- **L11.** A second way for two grants to share the card: Whisper beside a music lease whose
+  engine is stopped, with no fit arithmetic, because the holder is taken to hold nothing. L11's
+  one cell stays the only case of sharing with a **busy** holder.
+- **The engine is not warm afterwards.** The next music job loads it again.
+- **Left to the next job.** With a music job queued and nobody waiting for the card, the engine
+  stays up and that job aligns the takes. If Strata or another client asks before that job does,
+  it goes first and the takes are aligned only after the job.
+
+A repaint job does not align inside its use; it keeps the parked path. Not observed on live
+engines.
