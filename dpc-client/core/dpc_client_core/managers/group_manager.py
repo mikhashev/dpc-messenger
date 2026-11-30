@@ -211,13 +211,23 @@ class GroupManager:
         # First, check for legacy groups that need migration
         if self.groups_dir.exists():
             for legacy_file in self.groups_dir.glob("*.json"):
-                # Skip the deleted registry file
-                if legacy_file.name in ("deleted_registry.json", "removal_registry.json"):
+                # Skip registry files and standalone history files (migrated alongside metadata)
+                if (
+                    legacy_file.name in ("deleted_registry.json", "removal_registry.json")
+                    or legacy_file.stem.endswith("_history")
+                ):
                     continue
 
                 try:
                     # Extract group_id from filename (e.g., "group-abc123.json" -> "group-abc123")
                     group_id = legacy_file.stem
+                    if not is_valid_group_id(group_id):
+                        logger.warning(
+                            "Skipping legacy group file %s: %r is not a valid group id",
+                            legacy_file.name,
+                            group_id,
+                        )
+                        continue
                     new_path = self._get_group_metadata_path(group_id)
 
                     # If new location doesn't exist, migrate
@@ -242,11 +252,12 @@ class GroupManager:
         if self.conversations_dir.exists():
             for conv_dir in self.conversations_dir.iterdir():
                 # Only process directories that look like group IDs.
-                # Exclude legacy _history-suffixed dirs (old conversation format).
+                # Exclude legacy _history-suffixed dirs and retired consolidation backups.
                 if (
                     not conv_dir.is_dir()
                     or not conv_dir.name.startswith("group-")
                     or conv_dir.name.endswith("_history")
+                    or conversation_paths.RETIRED_MARKER in conv_dir.name.lower()
                 ):
                     continue
 
@@ -264,6 +275,21 @@ class GroupManager:
                         )
                         continue
                     group = GroupMetadata.from_dict(data)
+                    if not is_valid_group_id(group.group_id):
+                        logger.warning(
+                            "Skipping %s: %r is not a valid group id",
+                            metadata_file,
+                            group.group_id,
+                        )
+                        continue
+                    if not conversation_paths.is_store_dir_name(conv_dir.name, group.group_id):
+                        logger.warning(
+                            "Skipping %s: group_id %r does not match folder %s",
+                            metadata_file,
+                            group.group_id,
+                            conv_dir.name,
+                        )
+                        continue
                     _note_effort(group.group_id, None, group.reasoning_effort, "read from disk at startup")
                     self._groups[group.group_id] = group
                     loaded += 1
@@ -302,6 +328,15 @@ class GroupManager:
 
         This removes metadata, history, and all files received in this group.
         """
+        # A group held from before `is_valid_group_id` (e.g. a peer node id,
+        # `agent_001`, a prefix such as `dpc-node` or `group`, an upper-case
+        # alias of a real group id, or a traversal path) must never match
+        # another conversation's folder via `existing_store_dirs` or unlink
+        # outside `groups/`. Callers still drop it from `_groups`.
+        if not is_valid_group_id(group_id):
+            logger.warning("Not deleting files for invalid group id %r", group_id)
+            return
+
         try:
             # Every store folder, not just the canonical one: a group split
             # across two by the old name-dependent path would otherwise leave
@@ -310,19 +345,25 @@ class GroupManager:
             # a consolidation (`…merged-<date>`) are deliberately left: they are
             # named as backups, not as the group, and they exist to survive
             # exactly this kind of sweep.
+            base_resolved = self.conversations_dir.resolve()
             for conv_dir in conversation_paths.existing_store_dirs(
                 self.conversations_dir, group_id
             ):
+                if (
+                    conv_dir.is_symlink()
+                    or (hasattr(conv_dir, "is_junction") and conv_dir.is_junction())
+                    or conv_dir.resolve().parent != base_resolved
+                ):
+                    logger.warning(
+                        "Not deleting %s for group %s: symlink or outside conversations dir",
+                        conv_dir,
+                        group_id,
+                    )
+                    continue
                 shutil.rmtree(conv_dir)
                 logger.info(
                     "Deleted conversation folder %s for group %s", conv_dir.name, group_id
                 )
-
-            # The legacy names are `groups/<id>.json`: an id that is not one
-            # path component would unlink a file outside `groups/`.
-            if not conversation_paths.is_safe_conversation_id(group_id):
-                logger.warning("Not deleting legacy files for unsafe group id %r", group_id)
-                return
 
             # Also clean up legacy files if they still exist (shouldn't after migration)
             legacy_file = self._get_legacy_group_path(group_id)
