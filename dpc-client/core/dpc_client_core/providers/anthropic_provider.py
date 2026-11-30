@@ -4,7 +4,7 @@ import os
 import logging
 from typing import Dict, Any, Optional, List
 
-from anthropic import AsyncAnthropic
+from anthropic import AsyncAnthropic, Timeout as AnthropicTimeout
 
 from .base import AIProvider, ANTHROPIC_THINKING_MODELS, image_base64, network_client_bounds
 from .loop_clients import LoopClients, client_property
@@ -47,7 +47,7 @@ class AnthropicProvider(AIProvider):
         if not api_key:
             raise ValueError(f"API key environment variable not set for Anthropic provider '{self.alias}'")
 
-        bounds = network_client_bounds(config)
+        bounds = network_client_bounds(config, timeout_cls=AnthropicTimeout)
         self._clients = LoopClients(lambda: AsyncAnthropic(api_key=api_key, **bounds))
         self._clients.get()
 

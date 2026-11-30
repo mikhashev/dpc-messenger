@@ -788,7 +788,8 @@ NETWORK_MAX_RETRIES = 1
 
 
 def network_client_bounds(config: Dict[str, Any],
-                          default_retries: int = NETWORK_MAX_RETRIES) -> Dict[str, Any]:
+                          default_retries: int = NETWORK_MAX_RETRIES,
+                          timeout_cls: Any = None) -> Dict[str, Any]:
     """Client kwargs — `timeout` and `max_retries` — for an SDK backed by httpx.
 
     Overridable per provider via `timeout_seconds`, `connect_timeout_seconds`,
@@ -798,8 +799,16 @@ def network_client_bounds(config: Dict[str, Any],
 
     `default_retries=0` is for a provider that retries in its own code: two
     layers multiply, and the one with backoff is the one worth keeping.
+
+    `timeout_cls` lets an SDK backed by another HTTP library (e.g.,
+    `anthropic.Timeout` -> `httpx2.Timeout` in `anthropic>=2`) construct its
+    native timeout object; defaults to `httpx.Timeout` when omitted.
     """
-    import httpx
+    if timeout_cls is None:
+        import httpx
+        cls = httpx.Timeout
+    else:
+        cls = timeout_cls
 
     def _positive(value, fallback):
         try:
@@ -814,7 +823,7 @@ def network_client_bounds(config: Dict[str, Any],
         retries = default_retries
 
     return {
-        "timeout": httpx.Timeout(
+        "timeout": cls(
             connect=_positive(config.get("connect_timeout_seconds"), NETWORK_CONNECT_TIMEOUT),
             read=_positive(config.get("timeout_seconds"), NETWORK_READ_TIMEOUT),
             write=_positive(config.get("write_timeout_seconds"), NETWORK_WRITE_TIMEOUT),
