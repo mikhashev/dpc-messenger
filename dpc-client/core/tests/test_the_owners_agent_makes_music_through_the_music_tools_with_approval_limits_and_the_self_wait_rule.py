@@ -22,10 +22,12 @@ import asyncio
 import json
 import re
 import time
+import types
 
 import pytest
 
 from dpc_client_core.dpc_agent import guards
+from dpc_client_core.dpc_agent import loop as loop_mod
 from dpc_client_core.dpc_agent.loop import _execute_with_timeout, run_llm_loop
 from dpc_client_core.dpc_agent.task_queue import TaskQueue
 from dpc_client_core.dpc_agent.tools import core as core_tools
@@ -278,45 +280,103 @@ def _asks(name, args):
         _usage())
 
 
-@pytest.mark.asyncio
-async def test_stop_ends_music_wait_between_polls_and_the_turns_queued_job_is_cancelled(home, monkeypatch):
+async def _run_stopped_wait(home, monkeypatch, *, stop_on_poll: bool):
+    """Run a propose+wait turn with POLL_INTERVAL_S > BOUND and press Stop either on poll #1
+    or during the first inter-poll sleep; returns outputs, counts, and elapsed time since Stop."""
     monkeypatch.setattr("dpc_client_core.dpc_agent.loop.load_agent_config", lambda _n: {})
+    monkeypatch.setattr(music_tools, "POLL_INTERVAL_S", 30.0)
+    monkeypatch.setattr(music_tools, "STOP_CHECK_S", 0.05)
     async with Rig(home, start_runner=False) as rig:
-        ctx = make_ctx(home, MusicService(home, rig, Person(True)))
+        service = MusicService(home, rig, Person(True))
+        ctx = make_ctx(home, service)
         reg = registry_for(ctx)
         stop, kill = asyncio.Event(), asyncio.Event()
-        pressed = {}
+        pressed: dict = {}
+        polls = 0
+        sleep_calls = 0
+        running_loop = asyncio.get_running_loop()
+
+        orig_get_music_job = service.get_music_job
+
+        async def counted_get_music_job(*a, **kw):
+            nonlocal polls
+            polls += 1
+            if stop_on_poll and polls == 1 and "at" not in pressed:
+                pressed["at"] = time.monotonic()
+                stop.set()
+            return await orig_get_music_job(*a, **kw)
+
+        monkeypatch.setattr(service, "get_music_job", counted_get_music_job)
+
+        real_sleep = time.sleep
+
+        def wrapped_sleep(dt):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if not stop_on_poll and "at" not in pressed:
+                pressed["at"] = time.monotonic()
+                running_loop.call_soon_threadsafe(stop.set)
+            real_sleep(dt)
+
+        monkeypatch.setattr(
+            music_tools,
+            "time",
+            types.SimpleNamespace(**{**vars(time), "sleep": wrapped_sleep}),
+        )
 
         def wait_for_the_job(messages):
             job_id = re.search(r"job (job_\w+)", messages[-1]["content"]).group(1)
             return _asks("music_wait", {"job_id": job_id, "timeout": 600})
 
-        llm = ScriptedLlm(_asks("music_propose_job", {"params": from_text()}), wait_for_the_job,
-                          ({"role": "assistant", "content": "Stopped while waiting.", "tool_calls": []}, _usage()))
-
-        def emit(message, tool=None, *rest, **kw):
-            if tool == "music_wait" and "at" not in pressed:
-                def press():
-                    pressed["at"] = time.monotonic()
-                    stop.set()
-                asyncio.get_running_loop().call_later(0.3, press)
+        llm = ScriptedLlm(
+            _asks("music_propose_job", {"params": from_text()}),
+            wait_for_the_job,
+            ({"role": "assistant", "content": "Stopped while waiting.", "tool_calls": []}, _usage()),
+        )
 
         text, _u, trace = await asyncio.wait_for(run_llm_loop(
             messages=[{"role": "user", "content": "make me a song"}], tools=reg, llm=llm,
-            agent_root=ctx.agent_root, emit_progress=emit, task_id="t1", conversation_id=CHAT,
-            stop_event=stop, kill_event=kill), BOUND)
+            agent_root=ctx.agent_root, emit_progress=lambda *a, **k: None, task_id="t1",
+            conversation_id=CHAT, stop_event=stop, kill_event=kill), BOUND)
         ended = time.monotonic()
 
-        assert trace["turn_end"] == "stopped" and text == "Stopped while waiting."
-        assert ended - pressed["at"] < 1.5, "the wait did not see the Stop between polls"
-        waited = [m["content"] for m in llm.calls[-1] if m["role"] == "tool"][-1]
-        assert "The wait ended: the turn was stopped." in waited
         [job] = rig.store.list_jobs()
-        assert job["requested_by"]["turn_id"] and job["requested_by"]["agent_id"] == AGENT
         deadline = time.monotonic() + 5
         while rig.store.get_job(job["id"])["state"] != js.CANCELLED:
             assert time.monotonic() < deadline, "the stopped turn's queued job was not cancelled"
             await asyncio.sleep(0.02)
+        return text, trace, llm, rig.store.get_job(job["id"]), polls, sleep_calls, ended - pressed["at"]
+
+
+@pytest.mark.asyncio
+async def test_stop_ends_music_wait_between_polls_and_the_turns_queued_job_is_cancelled(home, monkeypatch):
+    text, trace, llm, job, polls, _sleep_calls, elapsed = await _run_stopped_wait(
+        home, monkeypatch, stop_on_poll=False,
+    )
+    assert polls == 1, "music_wait ran a second poll instead of stopping between polls"
+    assert trace["turn_end"] == "stopped" and text == "Stopped while waiting."
+    assert elapsed < 5.0, "the wait did not see the Stop between polls"
+    waited = [m["content"] for m in llm.calls[-1] if m["role"] == "tool"][-1]
+    assert "The wait ended: the turn was stopped." in waited
+    assert job["requested_by"]["turn_id"] and job["requested_by"]["agent_id"] == AGENT
+    assert job["state"] == js.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_stop_during_poll_skips_inter_poll_sleep_and_does_not_wait_for_gc(home, monkeypatch):
+    real_collect = loop_mod.gc.collect
+    monkeypatch.setattr(loop_mod.gc, "collect", lambda *a, **k: (time.sleep(1.5), real_collect())[1])
+
+    text, trace, llm, job, polls, sleep_calls, elapsed = await _run_stopped_wait(
+        home, monkeypatch, stop_on_poll=True,
+    )
+    assert polls == 1
+    assert sleep_calls == 0
+    assert elapsed < 1.2, f"Stop took {elapsed:.2f}s; inter-poll sleep or gc.collect() ran"
+    assert trace["turn_end"] == "stopped" and text == "Stopped while waiting."
+    waited = [m["content"] for m in llm.calls[-1] if m["role"] == "tool"][-1]
+    assert "The wait ended: the turn was stopped." in waited
+    assert job["state"] == js.CANCELLED
 
 
 # -- (h) the turn's wait budget ----------------------------------------------------------

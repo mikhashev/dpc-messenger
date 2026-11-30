@@ -255,31 +255,105 @@ def test_nothing_pending_is_never_reported():
 # ─────────────────────────────────────────────────────────────
 
 
-def test_an_offline_mode_value_shaped_like_a_reference_is_data_not_an_opt_in(tmp_path):
-    """config.ini is read without interpolation (`config_file`, the one reader):
-    `%(note)s` in [hf] is the text the owner typed, not a lookup that resolves to
-    `true` and opts this process out of the network. Asserted on the startup note
-    (not on HF_HUB_OFFLINE, which the auto-detection may set anyway on a machine
-    with a warm cache)."""
-    home = tmp_path / ".dpc"
-    home.mkdir()
-    (home / "config.ini").write_text(
-        "[hf]\noffline_mode = %(note)s\nnote = true\n", encoding="utf-8")
+def _run_hf_startup_probe(dpc_home: Path, *, cache_dir: Path | None = None, hf_home: Path | None = None) -> dict:
+    """Import run_service in an isolated subprocess and return its HF startup state."""
+    stripped = {"HF_HUB_OFFLINE", "HF_HUB_CACHE", "HF_HOME", "HUGGINGFACE_HUB_CACHE"}
+    env = {k: v for k, v in os.environ.items() if k not in stripped}
+    env["DPC_HOME"] = str(dpc_home)
+    if cache_dir is not None:
+        env["HF_HUB_CACHE"] = str(cache_dir)
+    if hf_home is not None:
+        env["HF_HOME"] = str(hf_home)
+
     probe = (
-        "import run_service\n"
-        "print(run_service._HF_STARTUP_NOTE)\n"
+        "import json, os, run_service\n"
+        "print(json.dumps({\n"
+        '    "raw": run_service._hf_cfg.get("hf", "offline_mode", fallback=None),\n'
+        '    "note": run_service._HF_STARTUP_NOTE,\n'
+        '    "offline_env": os.environ.get("HF_HUB_OFFLINE"),\n'
+        "}))\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", probe],
-        capture_output=True, text=True,
+        capture_output=True,
+        text=True,
         cwd=str(Path(run_service.__file__).parent),
-        env={**{k: v for k, v in os.environ.items() if k != "HF_HUB_OFFLINE"},
-             "DPC_HOME": str(home)},
+        env=env,
     )
     assert result.returncode == 0, result.stderr
-    note = result.stdout.strip()
-    assert "offline_mode=true" not in note, (
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def test_an_offline_mode_value_shaped_like_a_reference_is_data_not_an_opt_in(tmp_path):
+    """config.ini is read without interpolation (`config_file`, the one reader):
+    `%(note)s` in [hf] is the text the owner typed, not a lookup that resolves to
+    `true` and opts this process out of the network."""
+    home = tmp_path / ".dpc"
+    home.mkdir()
+    cache_dir = tmp_path / "empty_hf_cache"
+    cache_dir.mkdir()
+    (home / "config.ini").write_text(
+        "[hf]\noffline_mode = %(note)s\nnote = true\n", encoding="utf-8"
+    )
+    data = _run_hf_startup_probe(home, cache_dir=cache_dir)
+    assert data["raw"] == "%(note)s"
+    assert "offline_mode=true" not in data["note"], (
         "offline_mode followed an interpolation reference: the opt-in was decided "
         "by a neighbouring key, not by the value the owner typed"
     )
-    assert "(auto)" in note or not note, note
+    assert data["note"].startswith("HF Hub stays online — not fully cached:")
+    assert data["offline_env"] is None
+
+
+def test_an_offline_mode_reference_stays_data_with_a_warm_cache(tmp_path):
+    """With a warm cache, `%(note)s` still does not trigger an explicit opt-in;
+    auto-detection is what takes the process offline."""
+    home = tmp_path / ".dpc"
+    home.mkdir()
+    cache_dir = tmp_path / "warm_hf_cache"
+    cache_dir.mkdir()
+    for m in run_service._hf_required_models():
+        _make_cached_model(cache_dir, m)
+    (home / "config.ini").write_text(
+        "[hf]\noffline_mode = %(note)s\nnote = true\n", encoding="utf-8"
+    )
+    data = _run_hf_startup_probe(home, cache_dir=cache_dir)
+    assert data["raw"] == "%(note)s"
+    assert "offline_mode=true" not in data["note"]
+    assert "(auto)" in data["note"]
+    assert data["offline_env"] == "1"
+
+
+def test_an_offline_mode_reference_to_false_does_not_suppress_autodetect(tmp_path):
+    """`%(note)s` referencing `note = false` is not parsed as an explicit false,
+    so auto-detection still proceeds when HF_HOME holds a warm hub cache."""
+    home = tmp_path / ".dpc"
+    home.mkdir()
+    hf_home = tmp_path / "hf_home"
+    hub = hf_home / "hub"
+    hub.mkdir(parents=True)
+    for m in run_service._hf_required_models():
+        _make_cached_model(hub, m)
+    (home / "config.ini").write_text(
+        "[hf]\noffline_mode = %(note)s\nnote = false\n", encoding="utf-8"
+    )
+    data = _run_hf_startup_probe(home, hf_home=hf_home)
+    assert data["raw"] == "%(note)s"
+    assert "(auto)" in data["note"]
+    assert data["offline_env"] == "1"
+
+
+def test_an_offline_mode_reference_to_default_section_is_data_not_an_opt_in(tmp_path):
+    """A `%(note)s` reference pointing at [DEFAULT] is equally treated as raw data."""
+    home = tmp_path / ".dpc"
+    home.mkdir()
+    cache_dir = tmp_path / "empty_hf_cache"
+    cache_dir.mkdir()
+    (home / "config.ini").write_text(
+        "[DEFAULT]\nnote = true\n\n[hf]\noffline_mode = %(note)s\n", encoding="utf-8"
+    )
+    data = _run_hf_startup_probe(home, cache_dir=cache_dir)
+    assert data["raw"] == "%(note)s"
+    assert "offline_mode=true" not in data["note"]
+    assert data["note"].startswith("HF Hub stays online — not fully cached:")
+    assert data["offline_env"] is None

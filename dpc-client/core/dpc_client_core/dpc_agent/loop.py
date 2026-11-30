@@ -1770,6 +1770,7 @@ async def _execute_with_timeout(
     agent_id: str = "",
     turn_id: str = "",
     message_id: str = "",
+    stop_event: Optional[asyncio.Event] = None,
 ) -> Dict[str, Any]:
     """Execute a tool call with a hard timeout using shared executor.
 
@@ -1876,11 +1877,21 @@ async def _execute_with_timeout(
         note_turn(tool=None)
         # Don't shutdown the shared executor - it will be reused
         # Force garbage collection after each tool execution to prevent memory accumulation.
-        # Not when the call is being cancelled (a Kill): a full collection runs on the event
-        # loop and takes about a second in a large process (CI, 2026-11-06), and the Kill
-        # is meant to end the turn at once.
+        # Not when the call is being cancelled (a Kill) or the turn has been stopped (Stop):
+        # a full collection runs on the event loop and takes about a second in a large process
+        # (CI, 2026-11-06), and both Kill and Stop must end the turn promptly rather than
+        # blocking the event loop on a full collection.
         task = asyncio.current_task()
-        if task is None or not task.cancelling():
+        stop_ev = stop_event if stop_event is not None else (
+            getattr(ctx, "turn_stop_event", None) if ctx is not None else None
+        )
+        stopped = False
+        if stop_ev is not None:
+            try:
+                stopped = bool(stop_ev.is_set())
+            except Exception:
+                stopped = False
+        if (task is None or not task.cancelling()) and not stopped:
             gc.collect()
 
 
@@ -2736,6 +2747,7 @@ async def run_llm_loop(
                 agent_id=_divergence_agent,
                 turn_id=turn_id,
                 message_id=message_id,
+                stop_event=stop_event,
             ), kill_event)
 
             truncated_result = _truncate_tool_result(exec_result["result"])
