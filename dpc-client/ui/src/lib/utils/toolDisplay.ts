@@ -40,6 +40,7 @@ const audioArg = (input: string) => extractFirst(input, 'audio_path');
 const imageArg = (input: string) => extractFirst(input, 'image_path');
 const jobArg = (input: string) => extractFirst(input, 'job_id');
 const trackArg = (input: string) => extractFirst(input, 'track_id');
+const trackOrTakeArg = (input: string) => extractFirst(input, 'track_id') || extractFirst(input, 'take_id');
 // music_propose_job nests its style under params; the style is what a person recognises.
 const styleArg = (input: string) => {
     try {
@@ -148,6 +149,7 @@ const TOOL_DISPLAY: Record<string, ToolDisplayEntry> = {
     music_list_takes:   { label: 'Music takes',        category: 'music', argExtract: jobArg },
     music_list_library: { label: 'Music library',      category: 'music', argExtract: patternArg },
     music_get_lyrics:   { label: 'Track lyrics',       category: 'music', argExtract: trackArg },
+    music_describe_track: { label: 'Describe track',   category: 'music', argExtract: trackOrTakeArg },
     music_playlist_add: { label: 'Add to playlist',    category: 'music' },
     chat_post_file:     { label: 'Post file in chat',  category: 'music', argExtract: pathArg },
 };

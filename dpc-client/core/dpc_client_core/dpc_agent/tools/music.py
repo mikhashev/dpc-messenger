@@ -1,9 +1,9 @@
 """
 DPC Agent — music tools for the owner's agent (ADR-051 D42-D51; ADR-052 section 3.5).
 
-Nine tools over the core music service: `music_capabilities`, `music_propose_job`,
+Ten tools over the core music service: `music_capabilities`, `music_propose_job`,
 `music_check`, `music_wait`, `music_cancel_job`, `music_list_takes`, `music_list_library`,
-`music_get_lyrics`, `music_playlist_add` (`chat_post_file`, the tenth name of D42, is its own
+`music_get_lyrics`, `music_describe_track`, `music_playlist_add` (`chat_post_file`, the eleventh name, is its own
 module). Each is off by default. They were `owner_only` (D43); since ADR-053 each asks the
 owner when someone other than the owner asked for the turn (`owner_approval_for_others`, the
 registry's gate), and each checks again, per call, as a second line (`_not_owner`).
@@ -61,7 +61,8 @@ log = logging.getLogger(__name__)
 
 MUSIC_TOOL_NAMES = frozenset({
     "music_capabilities", "music_propose_job", "music_check", "music_wait", "music_cancel_job",
-    "music_list_takes", "music_list_library", "music_get_lyrics", "music_playlist_add",
+    "music_list_takes", "music_list_library", "music_get_lyrics", "music_describe_track",
+    "music_playlist_add",
 })
 
 # music_wait (D42): poll every 2 s; `timeout` 600 s by default, 900 s at most; the tool's own
@@ -82,6 +83,9 @@ SERVICE_CALL_TIMEOUT_S = 20.0
 ONE_CALL_TOOL_TIMEOUT_S = 30
 # music_propose_job waits for the person (the schedule approval's 60 s) and makes a few calls.
 PROPOSE_TOOL_TIMEOUT_S = 100
+# music_describe_track decodes audio and runs Music Flamingo on a cache miss (up to 290 s service call).
+DESCRIBE_TOOL_TIMEOUT_S = 300
+DESCRIBE_SERVICE_CALL_TIMEOUT_S = 290.0
 
 # check_back's delay: the job's expected time plus Strata's cold start after it (about 23 s,
 # ADR-052 section 3.5), rounded up. A job whose time is not known (acestep.cpp) counts this.
@@ -115,7 +119,7 @@ def _not_owner(ctx: ToolContext, name: str) -> Optional[str]:
             f"only after the owner approves it. Nothing was run.")
 
 
-def _service_call(ctx: ToolContext, method: str, **kwargs: Any) -> Dict[str, Any]:
+def _service_call(ctx: ToolContext, method: str, *, timeout: float = SERVICE_CALL_TIMEOUT_S, **kwargs: Any) -> Dict[str, Any]:
     """Run the CoreService command `method` on the service loop and return its answer."""
     service = getattr(ctx, "dpc_service", None)
     loop = getattr(ctx, "agent_event_loop", None)
@@ -124,7 +128,7 @@ def _service_call(ctx: ToolContext, method: str, **kwargs: Any) -> Dict[str, Any
         raise _Unavailable("the music service is not available in this context")
     future = asyncio.run_coroutine_threadsafe(fn(**kwargs), loop)
     try:
-        return future.result(timeout=SERVICE_CALL_TIMEOUT_S)
+        return future.result(timeout=timeout)
     except BaseException:
         future.cancel()
         raise
@@ -437,7 +441,7 @@ def _get_job(ctx: ToolContext, job_id: str, doing: Optional[str] = None) -> tupl
     return (job, None)
 
 
-def _guarded(name: str):
+def _guarded(name: str, *, timeout_s: float = SERVICE_CALL_TIMEOUT_S):
     """Owner check, then the body; a service that cannot be reached is said in words."""
     def wrap(fn):
         def run(ctx: ToolContext, *args: Any, **kwargs: Any) -> str:
@@ -449,7 +453,7 @@ def _guarded(name: str):
             except _Unavailable as exc:
                 return f"⚠️ {name}: {exc}."
             except TimeoutError:
-                return f"⚠️ {name}: the music service did not answer within {int(SERVICE_CALL_TIMEOUT_S)} s."
+                return f"⚠️ {name}: the music service did not answer within {int(timeout_s)} s."
         run.__name__ = fn.__name__
         run.__doc__ = fn.__doc__
         run.__wrapped__ = fn  # the registry's alias resolver reads the real signature
@@ -1088,6 +1092,102 @@ def music_get_lyrics(ctx: ToolContext, track_id: str) -> str:
     return head + "):\n" + "\n".join(lines)
 
 
+def _describe_track_validate(track_id: Any = None, take_id: Any = None, refresh: Any = False) -> tuple:
+    """Validate arguments for `music_describe_track`.
+
+    Returns `(kind, target_id, refresh_bool, None)` on success, or
+    `(None, None, False, error_message)` on invalid arguments.
+    """
+    if not isinstance(refresh, bool):
+        return None, None, False, "⚠️ music_describe_track: refresh must be true or false."
+    if track_id is not None and not isinstance(track_id, str):
+        return None, None, False, "⚠️ music_describe_track: track_id must be a string."
+    if take_id is not None and not isinstance(take_id, str):
+        return None, None, False, "⚠️ music_describe_track: take_id must be a string."
+    tid = track_id.strip() if isinstance(track_id, str) else ""
+    kid = take_id.strip() if isinstance(take_id, str) else ""
+    if tid and kid:
+        return None, None, False, "⚠️ music_describe_track: give either track_id or take_id, not both."
+    if tid:
+        return "track", tid, refresh, None
+    if kid:
+        return "take", kid, refresh, None
+    return None, None, False, "⚠️ music_describe_track: give track_id or take_id."
+
+
+def _format_description(target_label: str, answer: Dict[str, Any]) -> str:
+    """Format a Music Flamingo description record as clean, deterministic text."""
+    doc = answer.get("description") or {}
+    desc = doc.get("answer") or {}
+    cached = "yes" if doc.get("cached") else "no"
+    model = doc.get("model") or ""
+    alias = doc.get("alias") or ""
+    model_part = f"{model} ({alias})" if model and alias and model != alias else (model or alias or "unknown")
+    if doc.get("whole"):
+        coverage = "whole"
+    else:
+        wins = doc.get("windows") or []
+        spans = ", ".join(
+            f"{w.get('start_s')}–{w.get('end_s')} s"
+            for w in wins if isinstance(w, dict)
+        )
+        coverage = f"windows: {spans}" if spans else "windows: unknown"
+    lines = [
+        f"{target_label} (cached: {cached}, model: {model_part}, coverage: {coverage})",
+    ]
+    for key, label in (
+        ("vocals", "vocals"),
+        ("genre", "genre"),
+        ("mood", "mood"),
+        ("bpm", "bpm"),
+        ("key", "key"),
+        ("time_signature", "time_signature"),
+    ):
+        val = desc.get(key)
+        if val is not None and val != "":
+            lines.append(f"{label}: {val}")
+    for key in ("instruments", "tags"):
+        items = desc.get(key)
+        if isinstance(items, list) and items:
+            lines.append(f"{key}: {', '.join(str(x) for x in items)}")
+    if desc.get("style"):
+        lines.append(f"style: {desc['style']}")
+    if doc.get("caveat"):
+        lines.append(f"caveat: {doc['caveat']}")
+    return "\n".join(lines)
+
+
+@_guarded("music_describe_track", timeout_s=DESCRIBE_SERVICE_CALL_TIMEOUT_S)
+def music_describe_track(ctx: ToolContext, track_id: Optional[str] = None,
+                         take_id: Optional[str] = None, refresh: bool = False) -> str:
+    """Hear what a library track or generated take sounds like via Music Flamingo (description only)."""
+    kind, tid, do_refresh, err = _describe_track_validate(track_id, take_id, refresh)
+    if err:
+        return err
+    target_label = f"{kind} {tid}"
+    doing = f"describing {target_label}"
+    if _chat_scoped_music(ctx):
+        if kind == "track":
+            refused = _verify_track_in_this_chat(ctx, tid, doing)
+        else:
+            _take, refused = _verify_take_in_this_chat(ctx, tid, doing)
+        if refused:
+            return refused
+    method = "describe_music_track" if kind == "track" else "describe_music_take"
+    key = "track_id" if kind == "track" else "take_id"
+    from ...managers.llama_server_supervisor import a_card_borrow, waiting_for_the_card_at_most
+    with a_card_borrow(), waiting_for_the_card_at_most(DESCRIBE_TOOL_TIMEOUT_S, "the tool's own timeout"):
+        answer = _service_call(
+            ctx, method,
+            timeout=DESCRIBE_SERVICE_CALL_TIMEOUT_S,
+            **{key: tid, "refresh": do_refresh},
+        )
+    refused = _error_text(answer, doing)
+    if refused:
+        return refused
+    return _format_description(target_label, answer)
+
+
 @_guarded("music_playlist_add")
 def music_playlist_add(ctx: ToolContext, playlist_id: str, track_ids: Optional[List[str]] = None,
                        take_id: Optional[str] = None) -> str:
@@ -1396,6 +1496,21 @@ def get_tools() -> List[ToolEntry]:
                "A library track's lyrics, from what DPC has stored or found locally. Never asks the internet.",
                {"track_id": {"type": "string", "description": "A library track id."}},
                ["track_id"], music_get_lyrics),
+        _entry("music_describe_track",
+               "Describe what a library track (track_id) or generated take (take_id, including unpromoted "
+               "takes) sounds like using Music Flamingo: vocals, genre, instruments, mood, BPM, key, time "
+               "signature, and style. Description only — never a quality score or ranking. On a cache miss "
+               "this uses ~9.5 GB VRAM on the GPU (cached descriptions return immediately without using the "
+               "GPU; on a local LLM engine, a cache miss swaps the engine out mid-turn or is refused on "
+               "Strata if parked conversations would be dropped).",
+               {"track_id": {"type": "string",
+                             "description": "A library track id (give track_id or take_id, not both)."},
+                "take_id": {"type": "string",
+                            "description": "A music take id, including unpromoted takes (give track_id or "
+                                           "take_id, not both)."},
+                "refresh": {"type": "boolean", "default": False,
+                            "description": "Re-run Music Flamingo instead of reading the cached description."}},
+               [], music_describe_track, timeout_sec=DESCRIBE_TOOL_TIMEOUT_S),
         _entry("music_playlist_add",
                "Add library tracks (track_ids) or a take (take_id, once it is in the library) to the end "
                "of one of the person's playlists (ids from music_list_library).",
@@ -1470,6 +1585,32 @@ def _lyrics_approval(ctx: ToolContext, args: Dict[str, Any]):
     return Ask(f"read lyrics of track {track_id} (chat {_chat_label(ctx)})")
 
 
+def _describe_approval(ctx: ToolContext, args: Dict[str, Any]):
+    from ..owner_approval import Ask, GPU_CARD_COST_LINE, Refuse
+    kind, tid, do_refresh, err = _describe_track_validate(
+        args.get("track_id"), args.get("take_id"), args.get("refresh", False)
+    )
+    if err:
+        return Refuse(err)
+    target_label = f"{kind} {tid}"
+    doing = f"describing {target_label}"
+    try:
+        if kind == "track":
+            refused = _verify_track_in_this_chat(ctx, tid, doing)
+        else:
+            _take, refused = _verify_take_in_this_chat(ctx, tid, doing)
+    except _Unavailable as exc:
+        return Refuse(f"⚠️ music_describe_track: {exc}.")
+    except TimeoutError:
+        return Refuse(f"⚠️ music_describe_track: the music service did not answer within "
+                      f"{int(SERVICE_CALL_TIMEOUT_S)} s.")
+    if refused:
+        return Refuse(refused)
+    suffix = " [refresh]" if do_refresh else ""
+    return Ask(f"describe music {target_label} (chat {_chat_label(ctx)}){suffix}",
+               cost=GPU_CARD_COST_LINE)
+
+
 def _playlist_add_approval(ctx: ToolContext, args: Dict[str, Any]):
     from ..owner_approval import Refuse
     track_ids = [t for t in (args.get("track_ids") or []) if isinstance(t, str) and t]
@@ -1497,6 +1638,7 @@ def get_tools() -> List[ToolEntry]:  # noqa: F811
         "music_list_takes": _job_read_approval("list takes of music job"),
         "music_list_library": _library_approval,
         "music_get_lyrics": _lyrics_approval,
+        "music_describe_track": _describe_approval,
         "music_playlist_add": _playlist_add_approval,
     }
     if set(checks) != MUSIC_TOOL_NAMES:

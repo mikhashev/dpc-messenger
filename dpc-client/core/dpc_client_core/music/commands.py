@@ -1494,6 +1494,14 @@ class MusicCommandsMixin:
             alias, _why = self._music_describe_alias()
             return mp_describe.failed(exc.message, alias, content_hash)
 
+    @staticmethod
+    def _describe_suggestion(doc: Mapping[str, Any]) -> Dict[str, Any]:
+        """What the Create form fills from a description (`caption` and `keep` values)."""
+        answer = doc.get("answer") or {}
+        keep = {k: v for k in js.KEEP_FROM_SOURCE_KEYS
+                if (v := mp_describe.keep_value(k, answer)) is not None}
+        return {"caption": answer.get("style") or "", "keep": keep}
+
     @slow_command
     async def describe_music_track(self, track_id: Any = None, refresh: Any = False) -> Dict[str, Any]:
         """The form's "Describe source": `{track_id, description, suggestion: {caption, keep}}`, where `description`
@@ -1523,11 +1531,37 @@ class MusicCommandsMixin:
                 raise MusicJobError("track_not_ready", "the track's length is not known yet", field="track_id")
             work = self.settings.dpc_home_dir / "temp" / "music-describe"
             doc = await self._music_describe_source(Path(path), content_hash, source_s, work, refresh=refresh)
-            answer = doc.get("answer") or {}
-            keep = {k: v for k in js.KEEP_FROM_SOURCE_KEYS
-                    if (v := mp_describe.keep_value(k, answer)) is not None}
             return {"status": "ok", "track_id": tid, "description": doc,
-                    "suggestion": {"caption": answer.get("style") or "", "keep": keep}}
+                    "suggestion": self._describe_suggestion(doc)}
+        except mp_describe.DescribeError as exc:
+            return _error(MusicJobError(exc.code, exc.message))
+        except Exception as exc:
+            return _error(exc)
+
+    @slow_command
+    async def describe_music_take(self, take_id: Any = None, refresh: Any = False) -> Dict[str, Any]:
+        """Agent-facing describer for a generated take (including unpromoted takes):
+        `{take_id, description, suggestion: {caption, keep}}`. Not exposed on `MUSIC_COMMANDS`."""
+        try:
+            tid = _need_str(take_id, "take_id", "invalid_params")
+            if not isinstance(refresh, bool):
+                raise MusicJobError("invalid_params", "refresh must be true or false", field="refresh")
+            store = await self._music_jobs()
+            take = await asyncio.to_thread(store.get_take, tid)
+            file = take.get("file") or {}
+            path = path_of_file_uri(file.get("uri"))
+            if path is None or not await asyncio.to_thread(path.is_file):
+                raise MusicJobError("invalid_source", "the take's file is missing", field="take_id")
+            content_hash = file.get("content_hash")
+            if not content_hash:
+                raise MusicJobError("track_not_ready", "the take's audio hash is not recorded yet", field="take_id")
+            source_s = mp_describe.seconds_or_none(file.get("duration_s"))
+            if source_s is None:
+                raise MusicJobError("track_not_ready", "the take's length is not known yet", field="take_id")
+            work = self.settings.dpc_home_dir / "temp" / "music-describe"
+            doc = await self._music_describe_source(Path(path), content_hash, source_s, work, refresh=refresh)
+            return {"status": "ok", "take_id": tid, "description": doc,
+                    "suggestion": self._describe_suggestion(doc)}
         except mp_describe.DescribeError as exc:
             return _error(MusicJobError(exc.code, exc.message))
         except Exception as exc:

@@ -5,13 +5,14 @@ import panel from '../components/AgentPermissionsPanel.svelte?raw';
 
 const NAMES = [
   'music_capabilities', 'music_propose_job', 'music_check', 'music_wait', 'music_cancel_job',
-  'music_list_takes', 'music_list_library', 'music_get_lyrics', 'music_playlist_add', 'chat_post_file',
+  'music_list_takes', 'music_list_library', 'music_get_lyrics', 'music_describe_track',
+  'music_playlist_add', 'chat_post_file',
 ];
 
 describe('the Music category', () => {
-  it('lists the nine music_* tools and chat_post_file, once each', () => {
+  it('lists the ten music_* tools and chat_post_file, once each', () => {
     expect(musicToolKeys()).toEqual(NAMES);
-    expect(new Set(musicToolKeys()).size).toBe(10);
+    expect(new Set(musicToolKeys()).size).toBe(11);
   });
   it('is owner-only', () => {
     expect(MUSIC_TOOL_CATEGORY.ownerOnly).toBe(true);
