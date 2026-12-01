@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, NoReturn, Optional, Tuple
 
 from .. import process_registry as _procreg
+from ..resource_snapshot import async_log_operation_resources
 from . import kv_snapshots as _kv
 from . import llama_server_fetcher as _fetcher
 from .llama_server_fetcher import (
@@ -3545,56 +3546,60 @@ class LlamaServerSupervisor:
                 raise self._draining_error()
             if self._proc and self._proc.returncode is None and self.props:
                 return self.props
-            # Before the card is claimed, and never a fetch on this loop: a missing
-            # pin is offered to the owner and refused, or installed in a thread when
-            # no consent service is bound. A retained pin that passed a start runs
-            # meanwhile (Mike's call, 2026-11-01): the owner is asked with "degrade".
-            self._pin_root = None
-            binary = await asyncio.to_thread(resolve_binary, self.config)
-            fallback: Optional[Path] = None
-            if not self.config.get("binary_path"):
-                plan = await asyncio.to_thread(
-                    self._plan_pin_start, Path(binary).parent if binary is not None else None
-                )
-                if binary is None and plan["start"] is not None and not (
-                    peer_being_served() is None and _MODEL_DOWNLOAD_SERVICE is None
-                ):
-                    if peer_being_served() is None:
-                        await self._offer_new_pin(_fetcher, plan["start"])
-                elif binary is None:
-                    if peer_being_served() is None and _MODEL_DOWNLOAD_SERVICE is None:
-                        binary = await asyncio.to_thread(install_pin)
-                        plan = {"start": Path(binary).parent, "fallback": plan["retained"]}
-                    else:
-                        await self._refuse_missing_pin()
-                fallback = plan["fallback"]
-                if plan["start"] is not None and _is_pin(plan["start"]):
-                    self._pin_root = plan["start"]
-                    binary = plan["start"] / server_binary_name()
-            if self._draining:
-                raise self._draining_error()
-            await self._within(request, self._clear_unfinished_start())
-            await self._within(request, self._await_predecessor())
-            # Before the ladder: its free-VRAM refusal would otherwise name the
-            # model's size instead of the engine that holds the card.
-            await self._free_the_card(request)
-            self._claim_card()
-            if request is not None:
-                request.passes()  # in the stretch of the claim: the next place reads it as busy
-            try:
-                self.port = self.port or _free_port()
+            async with async_log_operation_resources(
+                "engine_start",
+                f"{getattr(self, 'ENGINE', 'llama-server')}[{getattr(self, 'alias', '?')}]",
+            ):
+                # Before the card is claimed, and never a fetch on this loop: a missing
+                # pin is offered to the owner and refused, or installed in a thread when
+                # no consent service is bound. A retained pin that passed a start runs
+                # meanwhile (Mike's call, 2026-11-01): the owner is asked with "degrade".
+                self._pin_root = None
+                binary = await asyncio.to_thread(resolve_binary, self.config)
+                fallback: Optional[Path] = None
+                if not self.config.get("binary_path"):
+                    plan = await asyncio.to_thread(
+                        self._plan_pin_start, Path(binary).parent if binary is not None else None
+                    )
+                    if binary is None and plan["start"] is not None and not (
+                        peer_being_served() is None and _MODEL_DOWNLOAD_SERVICE is None
+                    ):
+                        if peer_being_served() is None:
+                            await self._offer_new_pin(_fetcher, plan["start"])
+                    elif binary is None:
+                        if peer_being_served() is None and _MODEL_DOWNLOAD_SERVICE is None:
+                            binary = await asyncio.to_thread(install_pin)
+                            plan = {"start": Path(binary).parent, "fallback": plan["retained"]}
+                        else:
+                            await self._refuse_missing_pin()
+                    fallback = plan["fallback"]
+                    if plan["start"] is not None and _is_pin(plan["start"]):
+                        self._pin_root = plan["start"]
+                        binary = plan["start"] / server_binary_name()
+                if self._draining:
+                    raise self._draining_error()
+                await self._within(request, self._clear_unfinished_start())
+                await self._within(request, self._await_predecessor())
+                # Before the ladder: its free-VRAM refusal would otherwise name the
+                # model's size instead of the engine that holds the card.
+                await self._free_the_card(request)
+                self._claim_card()
+                if request is not None:
+                    request.passes()  # in the stretch of the claim: the next place reads it as busy
+                try:
+                    self.port = self.port or _free_port()
 
-                async def launch() -> Dict[str, Any]:
-                    child = self._pin_root / server_binary_name() if self._pin_root is not None else binary
-                    if self.config.get("cache_type_k") is not None or self.config.get("cache_type_v") is not None:
-                        self._warn_if_explicit_type_exceeds_budget()
-                        return await self._launch(child)
-                    return await self._launch_auto_kv(child)
+                    async def launch() -> Dict[str, Any]:
+                        child = self._pin_root / server_binary_name() if self._pin_root is not None else binary
+                        if self.config.get("cache_type_k") is not None or self.config.get("cache_type_v") is not None:
+                            self._warn_if_explicit_type_exceeds_budget()
+                            return await self._launch(child)
+                        return await self._launch_auto_kv(child)
 
-                return await self._launch_unless_left_alone(self._launch_pin(launch, fallback))
-            except BaseException:
-                self._release_card_unless_live()
-                raise
+                    return await self._launch_unless_left_alone(self._launch_pin(launch, fallback))
+                except BaseException:
+                    self._release_card_unless_live()
+                    raise
 
     # --- the running pin: retained, rolled back to, passed (B2 step 3) ---------
 
@@ -5762,9 +5767,16 @@ class LlamaServerSupervisor:
         live = proc is not None and proc.returncode is None
         began = time.monotonic()
         try:
-            await self._stop_child()
-            if live and self._proc is None:
-                self._last_stop_s = time.monotonic() - began  # what the next save leaves room for
+            if live:
+                async with async_log_operation_resources(
+                    "engine_stop",
+                    f"{getattr(self, 'ENGINE', 'llama-server')}[{getattr(self, 'alias', '?')}]",
+                ):
+                    await self._stop_child()
+                    if self._proc is None:
+                        self._last_stop_s = time.monotonic() - began  # what the next save leaves room for
+            else:
+                await self._stop_child()
         finally:
             if self._proc is not None and self._proc.returncode is None:
                 _CARD_CLAIMS[self] = "claimed"  # `_kill_or_keep` could not stop it: it still holds the card

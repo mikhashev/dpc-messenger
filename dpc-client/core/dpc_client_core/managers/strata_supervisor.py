@@ -68,6 +68,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
+from ..resource_snapshot import async_log_operation_resources
 from . import kv_snapshots as _kv
 from . import llama_server_supervisor as _base
 from .commit_memory import describe_free_commit, read_free_commit, read_free_commit_or_physical
@@ -1876,76 +1877,80 @@ class StrataSupervisor(LlamaServerSupervisor):
                     f"strata[{self.alias}] is not running, and a call served to peer "
                     f"{peer} does not start it"
                 )
-            install_here = False
-            fallback: Optional[Path] = None
-            self._pin_root = None
-            if self.install_is_the_pin():
-                # Before the card is claimed, and never a fetch on this loop: a missing
-                # pin is offered to the owner and refused, and neither asked for nor
-                # fetched for a peer. An installed engine of another backend than
-                # `strata_engine_backend` is missing. A retained pin that passed a
-                # start runs meanwhile; only the owner is asked, with "degrade".
-                try:
-                    installed = await asyncio.to_thread(strata_fetcher.resolve_install, self.config)
-                except (ValueError, OSError) as e:
-                    raise self._install_not_ready(e) from None
-                plan = await asyncio.to_thread(self._plan_pin_start, installed)
-                fallback = plan["fallback"]
-                if installed is None:
-                    for_peer = _STARTED_FOR_PEER.get()
-                    asks = for_peer is not None or _base._MODEL_DOWNLOAD_SERVICE is not None
-                    if asks and plan["start"] is not None:
-                        if for_peer is None:
-                            await self._offer_new_pin(strata_fetcher, plan["start"])
-                    elif asks:
-                        await self._refuse_missing_pin(
-                            strata_fetcher, STRATA_RELEASE_TAG, for_peer, sized_by_alias=True,
-                        )
-                    else:
-                        install_here = True
-                        fallback = plan["retained"]
-                if not install_here and plan["start"] is not None and _base._is_pin(plan["start"]):
-                    self._pin_root = plan["start"]
-                if self._draining:
-                    raise self._draining_error()
-            await self._within(request, self._clear_unfinished_start())
-            await self._within(request, self._await_predecessor())
-            await self._free_the_card(request)
-            self._claim_card()
-            if request is not None:
-                request.passes()  # in the stretch of the claim: the next place reads it as busy
-            try:
-                if install_here:
-                    # No consent service bound: installed in a thread, and only now. The
-                    # install holds one engine (Strata's updater keeps only the new and the
-                    # previous one, and a start cannot be told a build), so a different
-                    # backend replaces the whole install; with the card held and the
-                    # superseded launcher gone, no launcher runs from what it replaces.
+            async with async_log_operation_resources(
+                "engine_start",
+                f"{getattr(self, 'ENGINE', 'strata')}[{getattr(self, 'alias', '?')}]",
+            ):
+                install_here = False
+                fallback: Optional[Path] = None
+                self._pin_root = None
+                if self.install_is_the_pin():
+                    # Before the card is claimed, and never a fetch on this loop: a missing
+                    # pin is offered to the owner and refused, and neither asked for nor
+                    # fetched for a peer. An installed engine of another backend than
+                    # `strata_engine_backend` is missing. A retained pin that passed a
+                    # start runs meanwhile; only the owner is asked, with "degrade".
                     try:
-                        root = await asyncio.to_thread(strata_fetcher.ensure_install, self.config)
-                    except (ValueError, OSError, RuntimeError) as e:
+                        installed = await asyncio.to_thread(strata_fetcher.resolve_install, self.config)
+                    except (ValueError, OSError) as e:
                         raise self._install_not_ready(e) from None
-                    if isinstance(root, Path) and _base._is_pin(root):
-                        self._pin_root = root
+                    plan = await asyncio.to_thread(self._plan_pin_start, installed)
+                    fallback = plan["fallback"]
+                    if installed is None:
+                        for_peer = _STARTED_FOR_PEER.get()
+                        asks = for_peer is not None or _base._MODEL_DOWNLOAD_SERVICE is not None
+                        if asks and plan["start"] is not None:
+                            if for_peer is None:
+                                await self._offer_new_pin(strata_fetcher, plan["start"])
+                        elif asks:
+                            await self._refuse_missing_pin(
+                                strata_fetcher, STRATA_RELEASE_TAG, for_peer, sized_by_alias=True,
+                            )
+                        else:
+                            install_here = True
+                            fallback = plan["retained"]
+                    if not install_here and plan["start"] is not None and _base._is_pin(plan["start"]):
+                        self._pin_root = plan["start"]
                     if self._draining:
                         raise self._draining_error()
-                self.port = self.port or _free_port()
+                await self._within(request, self._clear_unfinished_start())
+                await self._within(request, self._await_predecessor())
+                await self._free_the_card(request)
+                self._claim_card()
+                if request is not None:
+                    request.passes()  # in the stretch of the claim: the next place reads it as busy
+                try:
+                    if install_here:
+                        # No consent service bound: installed in a thread, and only now. The
+                        # install holds one engine (Strata's updater keeps only the new and the
+                        # previous one, and a start cannot be told a build), so a different
+                        # backend replaces the whole install; with the card held and the
+                        # superseded launcher gone, no launcher runs from what it replaces.
+                        try:
+                            root = await asyncio.to_thread(strata_fetcher.ensure_install, self.config)
+                        except (ValueError, OSError, RuntimeError) as e:
+                            raise self._install_not_ready(e) from None
+                        if isinstance(root, Path) and _base._is_pin(root):
+                            self._pin_root = root
+                        if self._draining:
+                            raise self._draining_error()
+                    self.port = self.port or _free_port()
 
-                async def launch() -> Dict[str, Any]:
-                    python = self.python_path()
-                    script = self.server_script()
-                    for needed in (python, script):
-                        if not needed.exists():
-                            raise LlamaServerError(
-                                f"strata[{self.alias}]: {needed} does not exist — is "
-                                f"{self.install_dir()} a Strata install with its venv set up?"
-                            )
-                    return await self._launch(python)
+                    async def launch() -> Dict[str, Any]:
+                        python = self.python_path()
+                        script = self.server_script()
+                        for needed in (python, script):
+                            if not needed.exists():
+                                raise LlamaServerError(
+                                    f"strata[{self.alias}]: {needed} does not exist — is "
+                                    f"{self.install_dir()} a Strata install with its venv set up?"
+                                )
+                        return await self._launch(python)
 
-                return await self._launch_unless_left_alone(self._launch_pin(launch, fallback))
-            except BaseException:
-                self._release_card_unless_live()
-                raise
+                    return await self._launch_unless_left_alone(self._launch_pin(launch, fallback))
+                except BaseException:
+                    self._release_card_unless_live()
+                    raise
 
     # --- the running pin (B2 step 3) -------------------------------------------------
 

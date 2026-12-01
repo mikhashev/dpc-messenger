@@ -23,6 +23,7 @@ from . import rejected_records
 from .managers import kv_snapshots
 from .managers.llama_server_supervisor import BackgroundCallSkipped, a_background_call, card_queue_refusal_in
 from .p2p_manager import peer_proof
+from .resource_snapshot import async_log_operation_resources
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -1975,337 +1976,338 @@ DO NOT include any text before or after the JSON. DO NOT use markdown code block
         # Both the proposal and the error proposal below must name the same
         # window, or two voters could verify against different ones.
 
-        # Detect conversation type (v0.9.3)
-        self.conversation_type = self._detect_conversation_type()
-        logger.info("Monitor %s: Detected conversation type: %s",
-                   self.conversation_id, self.conversation_type)
+        async with async_log_operation_resources("knowledge_extraction", self.conversation_id):
+            # Detect conversation type (v0.9.3)
+            self.conversation_type = self._detect_conversation_type()
+            logger.info("Monitor %s: Detected conversation type: %s",
+                       self.conversation_id, self.conversation_type)
 
-        # Get cultural perspectives setting
-        cultural_perspectives_enabled = False
-        if self.settings:
-            cultural_perspectives_enabled = self.settings.get_cultural_perspectives_enabled()
+            # Get cultural perspectives setting
+            cultural_perspectives_enabled = False
+            if self.settings:
+                cultural_perspectives_enabled = self.settings.get_cultural_perspectives_enabled()
 
-        # Load participant cultural contexts (only if enabled)
-        cultural_contexts = []
-        if cultural_perspectives_enabled:
-            for participant in self.participants:
-                if 'context' in participant:
-                    context = participant['context']
-                    if hasattr(context, 'cognitive_profile') and context.cognitive_profile:
-                        if context.cognitive_profile.cultural_background:
-                            cultural_contexts.append(context.cognitive_profile.cultural_background)
+            # Load participant cultural contexts (only if enabled)
+            cultural_contexts = []
+            if cultural_perspectives_enabled:
+                for participant in self.participants:
+                    if 'context' in participant:
+                        context = participant['context']
+                        if hasattr(context, 'cognitive_profile') and context.cognitive_profile:
+                            if context.cognitive_profile.cultural_background:
+                                cultural_contexts.append(context.cognitive_profile.cultural_background)
 
-        # Format conversation
-        # Use full_conversation for manual extraction (includes all messages)
-        # Use message_buffer only for automatic incremental extraction
-        messages_to_analyze = self.full_conversation if self.full_conversation else self.message_buffer
-        _anchor_hashes = self.window_content_hashes(messages_to_analyze)
-        messages_text = self._format_messages_for_analysis(messages_to_analyze)
+            # Format conversation
+            # Use full_conversation for manual extraction (includes all messages)
+            # Use message_buffer only for automatic incremental extraction
+            messages_to_analyze = self.full_conversation if self.full_conversation else self.message_buffer
+            _anchor_hashes = self.window_content_hashes(messages_to_analyze)
+            messages_text = self._format_messages_for_analysis(messages_to_analyze)
 
-        # Extract voice transcriptions from message_history (v0.13.2+)
-        # Includes transcribed text for knowledge extraction
-        transcriptions_text = self._extract_transcriptions_from_history()
-        messages_text += transcriptions_text
+            # Extract voice transcriptions from message_history (v0.13.2+)
+            # Includes transcribed text for knowledge extraction
+            transcriptions_text = self._extract_transcriptions_from_history()
+            messages_text += transcriptions_text
 
-        # Build cultural context section (conditional)
-        cultural_section = ""
-        if cultural_perspectives_enabled:
-            cultural_section = f"""
+            # Build cultural context section (conditional)
+            cultural_section = ""
+            if cultural_perspectives_enabled:
+                cultural_section = f"""
 PARTICIPANTS' CULTURAL CONTEXTS:
 {', '.join(cultural_contexts) if cultural_contexts else 'Not specified'}
 """
 
-        # LLM confirmation for self-reflection candidate (keyword pre-filter ran in _detect_conversation_type)
-        if self.conversation_type == "self_reflection_candidate":
-            confirmed = await self._is_self_reflection_conversation(messages_text)
-            self.conversation_type = "self_reflection" if confirmed else "general"
+            # LLM confirmation for self-reflection candidate (keyword pre-filter ran in _detect_conversation_type)
+            if self.conversation_type == "self_reflection_candidate":
+                confirmed = await self._is_self_reflection_conversation(messages_text)
+                self.conversation_type = "self_reflection" if confirmed else "general"
 
-        # Select type-specific prompt builder (v0.9.3)
-        if self.conversation_type == "task":
-            prompt = self._get_task_extraction_prompt(messages_text, cultural_section)
-        elif self.conversation_type == "technical":
-            prompt = self._get_technical_extraction_prompt(messages_text, cultural_section)
-        elif self.conversation_type == "decision":
-            prompt = self._get_decision_extraction_prompt(messages_text, cultural_section)
-        elif self.conversation_type == "self_reflection":
-            prompt = self._get_self_reflection_extraction_prompt(messages_text, cultural_section)
-        else:  # general (fallback)
-            prompt = self._get_general_extraction_prompt(messages_text, cultural_section)
+            # Select type-specific prompt builder (v0.9.3)
+            if self.conversation_type == "task":
+                prompt = self._get_task_extraction_prompt(messages_text, cultural_section)
+            elif self.conversation_type == "technical":
+                prompt = self._get_technical_extraction_prompt(messages_text, cultural_section)
+            elif self.conversation_type == "decision":
+                prompt = self._get_decision_extraction_prompt(messages_text, cultural_section)
+            elif self.conversation_type == "self_reflection":
+                prompt = self._get_self_reflection_extraction_prompt(messages_text, cultural_section)
+            else:  # general (fallback)
+                prompt = self._get_general_extraction_prompt(messages_text, cultural_section)
 
-        try:
-            # Infer inference settings (uses tracked settings if available, otherwise infers from conversation type)
-            compute_host, model, provider = self._infer_inference_settings()
+            try:
+                # Infer inference settings (uses tracked settings if available, otherwise infers from conversation type)
+                compute_host, model, provider = self._infer_inference_settings()
 
-            # Use AI query function if available (supports remote inference), otherwise use llm_manager (local only)
-            inference_result = None  # Save for metadata extraction
-            response = None
-            primary_error = None
-            if self.ai_query_func:
-                try:
-                    inference_result = await self.ai_query_func(
-                        prompt=prompt,
-                        compute_host=compute_host,
-                        model=model,
-                        provider=provider
-                    )
-                    response = inference_result["response"]
-                except Exception as primary_error:
-                    # Try fallback: if primary was remote, try local; if primary was local, try remote
-                    fallback_attempted = False
+                # Use AI query function if available (supports remote inference), otherwise use llm_manager (local only)
+                inference_result = None  # Save for metadata extraction
+                response = None
+                primary_error = None
+                if self.ai_query_func:
+                    try:
+                        inference_result = await self.ai_query_func(
+                            prompt=prompt,
+                            compute_host=compute_host,
+                            model=model,
+                            provider=provider
+                        )
+                        response = inference_result["response"]
+                    except Exception as primary_error:
+                        # Try fallback: if primary was remote, try local; if primary was local, try remote
+                        fallback_attempted = False
 
-                    # Case 1: Remote failed, retry here — on the cold fallback,
-                    # never on the global text default: the retry carries the
-                    # same transcript as the call that failed.
-                    local_retry = self._cold_fallback_alias() if compute_host else None
-                    if local_retry:
-                        self._guard_fallback_target(None, local_retry, primary_error)
-                        logger.warning("Remote inference failed, retrying on '%s': %s", local_retry, primary_error)
-                        fallback_attempted = True
-                        try:
-                            inference_result = await self.ai_query_func(
-                                prompt=prompt,
-                                compute_host=None,  # Force local inference
-                                model=None,
-                                provider=local_retry
-                            )
-                            response = inference_result["response"]
-                            # Same shape as _calculate_knowledge_score's copy of this
-                            # block — a papered-over peer refusal must not go silent
-                            # here either (THE-COLD-FALLBACK-HIDES-A-D2-REFUSAL).
-                            self._note_compute_fallback(
-                                node_id=compute_host,
-                                requested_alias=provider,
-                                reason=str(primary_error),
-                                fallback_alias=local_retry,
-                            )
-                            primary_error = None  # Success! Clear error
-                        except Exception as local_error:
-                            logger.error("Local inference fallback also failed: %s", local_error)
-
-                    # Case 2: Local failed (or wasn't configured), try remote as fallback
-                    # Works for peer conversations (dpc-node-) and group conversations (last_compute_host set).
-                    # Skipped when the target is known not to be on a proved
-                    # connection — see the matching comment in _calculate_knowledge_score.
-                    elif not compute_host and (self.conversation_id.startswith("dpc-node-") or self.last_compute_host):
-                        remote_host = self.last_compute_host or self.conversation_id
-                        proved, tier = self._check_peer_proof(remote_host)
-                        if proved is False:
-                            logger.info(
-                                "Not retrying %s for knowledge extraction — connection is not "
-                                "proved (tier=%s), the host would refuse it: %s",
-                                remote_host[:20], tier, primary_error,
-                            )
-                        else:
-                            self._guard_fallback_target(remote_host, None, primary_error, model=self.last_model)
-                            logger.warning("Local inference failed, trying remote compute %s as fallback: %s", remote_host[:20], primary_error)
+                        # Case 1: Remote failed, retry here — on the cold fallback,
+                        # never on the global text default: the retry carries the
+                        # same transcript as the call that failed.
+                        local_retry = self._cold_fallback_alias() if compute_host else None
+                        if local_retry:
+                            self._guard_fallback_target(None, local_retry, primary_error)
+                            logger.warning("Remote inference failed, retrying on '%s': %s", local_retry, primary_error)
                             fallback_attempted = True
                             try:
                                 inference_result = await self.ai_query_func(
                                     prompt=prompt,
-                                    compute_host=remote_host,
-                                    model=self.last_model,
-                                    provider=None
+                                    compute_host=None,  # Force local inference
+                                    model=None,
+                                    provider=local_retry
                                 )
                                 response = inference_result["response"]
+                                # Same shape as _calculate_knowledge_score's copy of this
+                                # block — a papered-over peer refusal must not go silent
+                                # here either (THE-COLD-FALLBACK-HIDES-A-D2-REFUSAL).
+                                self._note_compute_fallback(
+                                    node_id=compute_host,
+                                    requested_alias=provider,
+                                    reason=str(primary_error),
+                                    fallback_alias=local_retry,
+                                )
                                 primary_error = None  # Success! Clear error
-                            except Exception as remote_error:
-                                logger.error("Remote inference fallback also failed: %s", remote_error)
+                            except Exception as local_error:
+                                logger.error("Local inference fallback also failed: %s", local_error)
 
-                    # If no fallback attempted or both failed, raise original error
-                    if primary_error:
-                        if not fallback_attempted:
-                            logger.error("Inference failed and no fallback available")
-                        else:
-                            logger.error("Both primary and fallback inference failed")
-                        raise primary_error
-            else:
-                # Fallback to direct llm_manager call (local only)
-                response = await self.llm_manager.query(
-                    prompt=prompt,
-                    provider_alias=provider
-                )
+                        # Case 2: Local failed (or wasn't configured), try remote as fallback
+                        # Works for peer conversations (dpc-node-) and group conversations (last_compute_host set).
+                        # Skipped when the target is known not to be on a proved
+                        # connection — see the matching comment in _calculate_knowledge_score.
+                        elif not compute_host and (self.conversation_id.startswith("dpc-node-") or self.last_compute_host):
+                            remote_host = self.last_compute_host or self.conversation_id
+                            proved, tier = self._check_peer_proof(remote_host)
+                            if proved is False:
+                                logger.info(
+                                    "Not retrying %s for knowledge extraction — connection is not "
+                                    "proved (tier=%s), the host would refuse it: %s",
+                                    remote_host[:20], tier, primary_error,
+                                )
+                            else:
+                                self._guard_fallback_target(remote_host, None, primary_error, model=self.last_model)
+                                logger.warning("Local inference failed, trying remote compute %s as fallback: %s", remote_host[:20], primary_error)
+                                fallback_attempted = True
+                                try:
+                                    inference_result = await self.ai_query_func(
+                                        prompt=prompt,
+                                        compute_host=remote_host,
+                                        model=self.last_model,
+                                        provider=None
+                                    )
+                                    response = inference_result["response"]
+                                    primary_error = None  # Success! Clear error
+                                except Exception as remote_error:
+                                    logger.error("Remote inference fallback also failed: %s", remote_error)
 
-            # Try to extract and parse JSON from response (with repair attempts)
-            import json
-            import re
-
-            # Guard: empty/whitespace-only response means the LLM produced no JSON
-            # to parse at all (commonly: thinking-budget exhausted before text
-            # generation started, see DPC chat S133 [B2]). Skip the parse loop
-            # rather than running repair on an empty string and raising a
-            # confusing "Expecting value" error.
-            if not response or not response.strip():
-                logger.warning(
-                    "LLM returned empty response for %s — skipping proposal generation",
-                    self.conversation_id,
-                )
-                raise ValueError("LLM returned empty response (no JSON to parse)")
-
-            result = None
-            json_str = None
-
-            # Attempt 1: Extract outermost JSON object with balanced-bracket parser.
-            # Handles arbitrary nesting depth — the old regex only handled 2 levels and
-            # would capture an inner fragment (e.g. the bias section) when the LLM wraps
-            # its output in a 3-level structure like {"analysis": {"entries": [...]}}.
-            json_str = self._extract_json_object(response)
-            if json_str:
-                try:
-                    result = json.loads(json_str)
-                except json.JSONDecodeError:
-                    # Attempt 2: Try repairing the extracted JSON
-                    try:
-                        repaired = self._repair_json(json_str)
-                        result = json.loads(repaired)
-                        logger.debug("Successfully repaired malformed JSON")
-                    except json.JSONDecodeError as e:
-                        logger.warning("Failed to repair extracted JSON: %s", e)
-                        result = None
-
-            # Attempt 3: Try parsing whole response
-            if result is None:
-                try:
-                    result = json.loads(response.strip())
-                except json.JSONDecodeError:
-                    # Attempt 4: Try repairing the whole response
-                    try:
-                        repaired = self._repair_json(response.strip())
-                        result = json.loads(repaired)
-                        logger.debug("Successfully repaired malformed response")
-                    except json.JSONDecodeError as e:
-                        # All attempts failed
-                        raise ValueError(f"Failed to extract valid JSON after repair attempts: {e}")
-
-            # Determine extraction model and host from inference result
-            extraction_model_name = model  # From _infer_inference_settings()
-            if not extraction_model_name and inference_result:
-                # Try to extract from inference result dict (has model, provider, compute_host)
-                extraction_model_name = inference_result.get('model')
-
-            extraction_host_name = "local" if not compute_host else compute_host
-
-            # Build knowledge entries
-            if not result.get('entries'):
-                logger.warning(
-                    "Knowledge extraction returned no entries for %s. "
-                    "Result keys: %s | Response preview: %.300s",
-                    self.conversation_id,
-                    list(result.keys()),
-                    response,
-                )
-            entries = []
-            for entry_data in result.get('entries', []):
-                source = KnowledgeSource(
-                    type="ai_summary",
-                    conversation_id=self.conversation_id,
-                    participants=[p['node_id'] for p in self.participants],
-                    confidence_score=entry_data.get('confidence', 1.0),
-                    sources_cited=entry_data.get('sources', []),
-                    cultural_perspectives_considered=result.get('cultural_perspectives', []),
-                    extraction_model=extraction_model_name,
-                    extraction_host=extraction_host_name
-                )
-
-                # Handle cultural context (only if enabled)
-                cultural_context = entry_data.get('cultural_context', 'Universal') if cultural_perspectives_enabled else 'Universal'
-                entry = KnowledgeEntry(
-                    content=entry_data.get('content', ''),
-                    tags=entry_data.get('tags', []),
-                    source=source,
-                    confidence=entry_data.get('confidence', 1.0),
-                    cultural_specific=(cultural_context != 'Universal') if cultural_perspectives_enabled else False,
-                    requires_context=[cultural_context] if (cultural_perspectives_enabled and cultural_context != 'Universal') else [],
-                    # Per-entry alternatives (S34 fix). Fallback to commit-level for backward compat.
-                    alternative_viewpoints=entry_data.get('alternatives', []) or result.get('alternatives', [])
-                )
-                entries.append(entry)
-
-            # Calculate average confidence
-            avg_confidence = sum(e.confidence for e in entries) / len(entries) if entries else 1.0
-
-            # Sanitize alternatives (convert objects to strings if needed)
-            raw_alternatives = result.get('alternatives', [])
-            alternatives = []
-            for alt in raw_alternatives:
-                if isinstance(alt, str):
-                    alternatives.append(alt)
-                elif isinstance(alt, dict):
-                    # Extract string from dict (common AI response pattern)
-                    alternatives.append(alt.get('description') or alt.get('text') or alt.get('content') or str(alt))
+                        # If no fallback attempted or both failed, raise original error
+                        if primary_error:
+                            if not fallback_attempted:
+                                logger.error("Inference failed and no fallback available")
+                            else:
+                                logger.error("Both primary and fallback inference failed")
+                            raise primary_error
                 else:
-                    alternatives.append(str(alt))
+                    # Fallback to direct llm_manager call (local only)
+                    response = await self.llm_manager.query(
+                        prompt=prompt,
+                        provider_alias=provider
+                    )
 
-            # Sanitize devil_advocate (convert object to string if needed)
-            raw_devil_advocate = result.get('devil_advocate')
-            if raw_devil_advocate is None:
-                devil_advocate = None
-            elif isinstance(raw_devil_advocate, str):
-                devil_advocate = raw_devil_advocate
-            elif isinstance(raw_devil_advocate, dict):
-                # Extract string from dict (common AI response pattern)
-                devil_advocate = (raw_devil_advocate.get('critique') or
-                                 raw_devil_advocate.get('analysis') or
-                                 raw_devil_advocate.get('text') or
-                                 raw_devil_advocate.get('content') or
-                                 str(raw_devil_advocate))
-            else:
-                devil_advocate = str(raw_devil_advocate)
+                # Try to extract and parse JSON from response (with repair attempts)
+                import json
+                import re
 
-            # Create proposal (extraction_model_name and extraction_host_name already determined above)
-            proposal = KnowledgeCommitProposal(
-                conversation_id=self.conversation_id,
-                topic=result.get('topic', 'conversation_summary'),
-                summary=result.get('summary', 'Knowledge from group discussion'),
-                entries=entries,
-                participants=[p['node_id'] for p in self.participants],
-                based_on_content_hashes=_anchor_hashes,
-                proposed_by=proposed_by,
-                initiated_by=initiated_by,
-                cultural_perspectives=result.get('cultural_perspectives', []),
-                alternatives=alternatives,
-                flagged_assumptions=result.get('flagged_assumptions', []),
-                devil_advocate=devil_advocate,
-                avg_confidence=avg_confidence,
-                extraction_model=extraction_model_name,
-                extraction_host=extraction_host_name,
-                status='proposed'
-            )
+                # Guard: empty/whitespace-only response means the LLM produced no JSON
+                # to parse at all (commonly: thinking-budget exhausted before text
+                # generation started, see DPC chat S133 [B2]). Skip the parse loop
+                # rather than running repair on an empty string and raising a
+                # confusing "Expecting value" error.
+                if not response or not response.strip():
+                    logger.warning(
+                        "LLM returned empty response for %s — skipping proposal generation",
+                        self.conversation_id,
+                    )
+                    raise ValueError("LLM returned empty response (no JSON to parse)")
 
-            return proposal
+                result = None
+                json_str = None
 
-        except knowledge_routing.FallbackNeedsConsent:
-            raise  # a refusal for KnowledgeService to name, not a failed extraction
-        except Exception as e:
-            logger.error("Error generating commit proposal: %s", e, exc_info=True)
-            logger.error("  LLM Response preview: %s...", response[:300] if 'response' in locals() and response is not None and isinstance(response, str) else 'N/A')
+                # Attempt 1: Extract outermost JSON object with balanced-bracket parser.
+                # Handles arbitrary nesting depth — the old regex only handled 2 levels and
+                # would capture an inner fragment (e.g. the bias section) when the LLM wraps
+                # its output in a 3-level structure like {"analysis": {"entries": [...]}}.
+                json_str = self._extract_json_object(response)
+                if json_str:
+                    try:
+                        result = json.loads(json_str)
+                    except json.JSONDecodeError:
+                        # Attempt 2: Try repairing the extracted JSON
+                        try:
+                            repaired = self._repair_json(json_str)
+                            result = json.loads(repaired)
+                            logger.debug("Successfully repaired malformed JSON")
+                        except json.JSONDecodeError as e:
+                            logger.warning("Failed to repair extracted JSON: %s", e)
+                            result = None
 
-            # Determine error message based on exception type
-            error_msg = 'Failed to extract knowledge'
-            error_str = str(e).lower()
+                # Attempt 3: Try parsing whole response
+                if result is None:
+                    try:
+                        result = json.loads(response.strip())
+                    except json.JSONDecodeError:
+                        # Attempt 4: Try repairing the whole response
+                        try:
+                            repaired = self._repair_json(response.strip())
+                            result = json.loads(repaired)
+                            logger.debug("Successfully repaired malformed response")
+                        except json.JSONDecodeError as e:
+                            # All attempts failed
+                            raise ValueError(f"Failed to extract valid JSON after repair attempts: {e}")
 
-            if 'access denied' in error_str or 'not authorized' in error_str:
-                error_msg += ' - Remote inference denied and no local provider available'
-            elif 'not connected' in error_str or 'connection' in error_str:
-                error_msg += ' - Service not available (check if Ollama/AI provider is running)'
-            elif 'no providers configured' in error_str or 'provider not found' in error_str:
-                error_msg += ' - No AI provider configured. Add a provider in Settings'
-            elif 'connection refused' in error_str or 'timeout' in error_str:
-                error_msg += ' - AI service not responding (is Ollama running?)'
-            elif 'model not found' in error_str:
-                error_msg += ' - Model not available. Check your AI provider configuration'
-            elif response:
-                error_msg += ' - LLM did not return valid JSON'
-            else:
-                error_msg += f' - {str(e)[:100]}'
+                # Determine extraction model and host from inference result
+                extraction_model_name = model  # From _infer_inference_settings()
+                if not extraction_model_name and inference_result:
+                    # Try to extract from inference result dict (has model, provider, compute_host)
+                    extraction_model_name = inference_result.get('model')
 
-            # Return empty proposal on error
-            return KnowledgeCommitProposal(
-                conversation_id=self.conversation_id,
-                topic='error',
-                summary=error_msg,
-                participants=[p['node_id'] for p in self.participants],
-                based_on_content_hashes=_anchor_hashes,
-            )
+                extraction_host_name = "local" if not compute_host else compute_host
+
+                # Build knowledge entries
+                if not result.get('entries'):
+                    logger.warning(
+                        "Knowledge extraction returned no entries for %s. "
+                        "Result keys: %s | Response preview: %.300s",
+                        self.conversation_id,
+                        list(result.keys()),
+                        response,
+                    )
+                entries = []
+                for entry_data in result.get('entries', []):
+                    source = KnowledgeSource(
+                        type="ai_summary",
+                        conversation_id=self.conversation_id,
+                        participants=[p['node_id'] for p in self.participants],
+                        confidence_score=entry_data.get('confidence', 1.0),
+                        sources_cited=entry_data.get('sources', []),
+                        cultural_perspectives_considered=result.get('cultural_perspectives', []),
+                        extraction_model=extraction_model_name,
+                        extraction_host=extraction_host_name
+                    )
+
+                    # Handle cultural context (only if enabled)
+                    cultural_context = entry_data.get('cultural_context', 'Universal') if cultural_perspectives_enabled else 'Universal'
+                    entry = KnowledgeEntry(
+                        content=entry_data.get('content', ''),
+                        tags=entry_data.get('tags', []),
+                        source=source,
+                        confidence=entry_data.get('confidence', 1.0),
+                        cultural_specific=(cultural_context != 'Universal') if cultural_perspectives_enabled else False,
+                        requires_context=[cultural_context] if (cultural_perspectives_enabled and cultural_context != 'Universal') else [],
+                        # Per-entry alternatives (S34 fix). Fallback to commit-level for backward compat.
+                        alternative_viewpoints=entry_data.get('alternatives', []) or result.get('alternatives', [])
+                    )
+                    entries.append(entry)
+
+                # Calculate average confidence
+                avg_confidence = sum(e.confidence for e in entries) / len(entries) if entries else 1.0
+
+                # Sanitize alternatives (convert objects to strings if needed)
+                raw_alternatives = result.get('alternatives', [])
+                alternatives = []
+                for alt in raw_alternatives:
+                    if isinstance(alt, str):
+                        alternatives.append(alt)
+                    elif isinstance(alt, dict):
+                        # Extract string from dict (common AI response pattern)
+                        alternatives.append(alt.get('description') or alt.get('text') or alt.get('content') or str(alt))
+                    else:
+                        alternatives.append(str(alt))
+
+                # Sanitize devil_advocate (convert object to string if needed)
+                raw_devil_advocate = result.get('devil_advocate')
+                if raw_devil_advocate is None:
+                    devil_advocate = None
+                elif isinstance(raw_devil_advocate, str):
+                    devil_advocate = raw_devil_advocate
+                elif isinstance(raw_devil_advocate, dict):
+                    # Extract string from dict (common AI response pattern)
+                    devil_advocate = (raw_devil_advocate.get('critique') or
+                                     raw_devil_advocate.get('analysis') or
+                                     raw_devil_advocate.get('text') or
+                                     raw_devil_advocate.get('content') or
+                                     str(raw_devil_advocate))
+                else:
+                    devil_advocate = str(raw_devil_advocate)
+
+                # Create proposal (extraction_model_name and extraction_host_name already determined above)
+                proposal = KnowledgeCommitProposal(
+                    conversation_id=self.conversation_id,
+                    topic=result.get('topic', 'conversation_summary'),
+                    summary=result.get('summary', 'Knowledge from group discussion'),
+                    entries=entries,
+                    participants=[p['node_id'] for p in self.participants],
+                    based_on_content_hashes=_anchor_hashes,
+                    proposed_by=proposed_by,
+                    initiated_by=initiated_by,
+                    cultural_perspectives=result.get('cultural_perspectives', []),
+                    alternatives=alternatives,
+                    flagged_assumptions=result.get('flagged_assumptions', []),
+                    devil_advocate=devil_advocate,
+                    avg_confidence=avg_confidence,
+                    extraction_model=extraction_model_name,
+                    extraction_host=extraction_host_name,
+                    status='proposed'
+                )
+
+                return proposal
+
+            except knowledge_routing.FallbackNeedsConsent:
+                raise  # a refusal for KnowledgeService to name, not a failed extraction
+            except Exception as e:
+                logger.error("Error generating commit proposal: %s", e, exc_info=True)
+                logger.error("  LLM Response preview: %s...", response[:300] if 'response' in locals() and response is not None and isinstance(response, str) else 'N/A')
+
+                # Determine error message based on exception type
+                error_msg = 'Failed to extract knowledge'
+                error_str = str(e).lower()
+
+                if 'access denied' in error_str or 'not authorized' in error_str:
+                    error_msg += ' - Remote inference denied and no local provider available'
+                elif 'not connected' in error_str or 'connection' in error_str:
+                    error_msg += ' - Service not available (check if Ollama/AI provider is running)'
+                elif 'no providers configured' in error_str or 'provider not found' in error_str:
+                    error_msg += ' - No AI provider configured. Add a provider in Settings'
+                elif 'connection refused' in error_str or 'timeout' in error_str:
+                    error_msg += ' - AI service not responding (is Ollama running?)'
+                elif 'model not found' in error_str:
+                    error_msg += ' - Model not available. Check your AI provider configuration'
+                elif response:
+                    error_msg += ' - LLM did not return valid JSON'
+                else:
+                    error_msg += f' - {str(e)[:100]}'
+
+                # Return empty proposal on error
+                return KnowledgeCommitProposal(
+                    conversation_id=self.conversation_id,
+                    topic='error',
+                    summary=error_msg,
+                    participants=[p['node_id'] for p in self.participants],
+                    based_on_content_hashes=_anchor_hashes,
+                )
 
     def _format_messages_for_analysis(self, messages: List[Message]) -> str:
         """Format messages as text for LLM analysis

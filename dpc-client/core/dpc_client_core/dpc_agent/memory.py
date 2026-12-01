@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from .. import cpu_work as _cpu_work
+from ..resource_snapshot import module_tensor_mb as _module_tensor_mb
 from .utils import (
     utc_now_iso, read_text, write_text, append_jsonl, short,
     get_agent_root, ensure_agent_dirs, auto_commit_agent_change
@@ -464,6 +465,44 @@ def loaded_embedding_device() -> Optional[str]:
             if provider._model is not None:
                 return provider.device
     return None
+
+
+def loaded_embedding_models() -> List[Dict[str, Any]]:
+    """Read-only snapshot of loaded in-process embedding models (never resolves auto/torch)."""
+    with _singleton_lock:
+        providers = list(_singleton_providers.values())
+    pid = os.getpid()
+    models: List[Dict[str, Any]] = []
+    for provider in providers:
+        model = getattr(provider, "_model", None)
+        if model is None:
+            continue
+        if getattr(provider, "_gated", False):
+            card = getattr(provider, "_card", None)
+            device = "cuda" if (card is not None and getattr(card, "on_gpu", False)) else "cpu"
+        else:
+            device = getattr(provider, "_device", None) or "cpu"
+        if str(device).startswith("cuda"):
+            location = "vram"
+        elif device == "mps":
+            location = "unified"
+        else:
+            location = "ram"
+        tensor_mb = _module_tensor_mb(model)
+        models.append(
+            {
+                "kind": "embedding",
+                "name": provider.model_name,
+                "model": provider.model_name,
+                "location": location,
+                "device": device,
+                "in_process": True,
+                "ram_mb": tensor_mb if location != "vram" else None,
+                "vram_mib": tensor_mb if location == "vram" else None,
+                "pid": pid,
+            }
+        )
+    return models
 
 
 def _embedding_cache_root() -> pathlib.Path:

@@ -66,6 +66,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional, Tuple
 
 from .. import process_registry as _procreg
+from ..resource_snapshot import async_log_operation_resources
 from ..managers.card_lease import CardLease, LeaseRefusal
 from .capabilities import EngineStatus
 from .engine_build import read_engine_build
@@ -578,7 +579,10 @@ class SupervisedEngine:
                 raise MusicEngineError("card_busy", f"{self.DISPLAY} lost the card before its start; "
                                                     "start it again")
             try:
-                await self._start_locked()
+                async with async_log_operation_resources(
+                    "engine_start", f"{self.PROCESS_LAUNCHER}[{self.DISPLAY}]"
+                ):
+                    await self._start_locked()
             except BaseException:
                 if not self.alive():
                     self._let_go_of_the_card("failed_start")
@@ -779,7 +783,10 @@ class SupervisedEngine:
             return False
         self._stopping = True
         try:
-            await self._stop_proc(proc, why)
+            async with async_log_operation_resources(
+                "engine_stop", f"{self.PROCESS_LAUNCHER}[{self.DISPLAY}]({why})"
+            ):
+                await self._stop_proc(proc, why)
         finally:
             self._stopping = False
             if not keep_the_card and not self.alive():

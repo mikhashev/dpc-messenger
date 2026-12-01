@@ -22,6 +22,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
+from ..resource_snapshot import log_operation_resources
 from .index_keys import KEY_FORMAT, l5_key
 from .retrieval import RetrievalBackend, TextAddItem, VectorAddItem
 from .text_extract import extract_text, is_binary
@@ -36,15 +37,26 @@ _last_index_time: Dict[str, float] = {}
 
 
 
+@contextlib.contextmanager
 def bulk_embedding(embedding_provider, texts: List[str], what: str = "index rebuild"):
     """The card lease stint for a bulk pass over `texts` (ADR-052 3.4): one lease use for the pass on a
     lease-gated `EmbeddingProvider` when the card is free and enough of the texts are not cached, let
     go when an owner's request waits and when the pass ends; nothing for any other provider (a CPU
     setting, a fake, a remote one). `what` names the use in the card queue."""
     from .memory import EmbeddingProvider
-    if isinstance(embedding_provider, EmbeddingProvider):
-        return embedding_provider.card_stint(what, texts)
-    return contextlib.nullcontext()
+    inner = (
+        embedding_provider.card_stint(what, texts)
+        if isinstance(embedding_provider, EmbeddingProvider)
+        else contextlib.nullcontext()
+    )
+    count = texts if isinstance(texts, int) else len(texts)
+    if not count:
+        with inner as dev:
+            yield dev
+        return
+    with log_operation_resources("embedding_reindex", f"{what} ({count} texts)"):
+        with inner as dev:
+            yield dev
 
 
 def should_index(filepath: str) -> bool:

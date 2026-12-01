@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from ..providers.base import EngineCountError
+from ..resource_snapshot import async_log_operation_resources
 
 log = logging.getLogger(__name__)
 
@@ -1388,453 +1389,454 @@ async def run_sleep(
     synthesis_unparsable: Optional[json.JSONDecodeError] = None
     synthesis_dump: Optional[Path] = None
     try:
-        results_dir = conversation_dir / "sleep_results"
-        results_dir.mkdir(exist_ok=True)
-        # One-shot rename of legacy `session_<N>.json` → `result_<stem>.json`.
-        # Idempotent — no-op after the first cycle that runs the new code path.
-        _migrate_legacy_results(results_dir)
+        async with async_log_operation_resources("sleep", agent_id or conversation_dir.name):
+            results_dir = conversation_dir / "sleep_results"
+            results_dir.mkdir(exist_ok=True)
+            # One-shot rename of legacy `session_<N>.json` → `result_<stem>.json`.
+            # Idempotent — no-op after the first cycle that runs the new code path.
+            _migrate_legacy_results(results_dir)
 
-        if group_id:
-            # Group-only mode: read only from this group's archives
-            conversations_dir = conversation_dir.parent
-            group_dir = None
-            for d in conversations_dir.iterdir():
-                if d.is_dir() and d.name.startswith(group_id):
-                    group_dir = d
-                    break
-            if not group_dir:
+            if group_id:
+                # Group-only mode: read only from this group's archives
+                conversations_dir = conversation_dir.parent
+                group_dir = None
+                for d in conversations_dir.iterdir():
+                    if d.is_dir() and d.name.startswith(group_id):
+                        group_dir = d
+                        break
+                if not group_dir:
+                    _write_sleep_state(conversation_dir, {"status": "awake"})
+                    return {"status": "error", "message": f"Group {group_id} not found"}
+                digests = _collect_group_archive_digests(group_dir, agent_id)
+            else:
+                digests = _find_archive_digests(conversation_dir)
+
+                # Group archives — immutable, dedup'd by sha256 below.
+                # Live group history is intentionally NOT analyzed: it grows on every
+                # message, so the per-archive hash key never converges. Group analysis
+                # happens at reset_session points via group_archive entries.
+                conversations_dir = conversation_dir.parent
+                for group_dir in conversations_dir.iterdir():
+                    if group_dir.is_dir() and group_dir.name.startswith("group-"):
+                        archive_digests = _collect_group_archive_digests(group_dir, agent_id)
+                        if archive_digests:
+                            digests.extend(archive_digests)
+                            log.info("Sleep pipeline: added %d group archive sessions from %s", len(archive_digests), group_dir.name)
+
+            if not digests:
                 _write_sleep_state(conversation_dir, {"status": "awake"})
-                return {"status": "error", "message": f"Group {group_id} not found"}
-            digests = _collect_group_archive_digests(group_dir, agent_id)
-        else:
-            digests = _find_archive_digests(conversation_dir)
+                return {"status": "no_new_sessions", "sessions_analyzed": 0}
 
-            # Group archives — immutable, dedup'd by sha256 below.
-            # Live group history is intentionally NOT analyzed: it grows on every
-            # message, so the per-archive hash key never converges. Group analysis
-            # happens at reset_session points via group_archive entries.
-            conversations_dir = conversation_dir.parent
-            for group_dir in conversations_dir.iterdir():
-                if group_dir.is_dir() and group_dir.name.startswith("group-"):
-                    archive_digests = _collect_group_archive_digests(group_dir, agent_id)
-                    if archive_digests:
-                        digests.extend(archive_digests)
-                        log.info("Sleep pipeline: added %d group archive sessions from %s", len(archive_digests), group_dir.name)
+            # Sort ascending by `date` so downstream code can rely on chronological
+            # order: `period` uses dates[0]/dates[-1], and `most_recent_finding`
+            # below picks max(digest_date). Empty/missing dates sort first
+            # (= oldest treatment).
+            digests.sort(key=lambda d: d.get("date", ""))
 
-        if not digests:
-            _write_sleep_state(conversation_dir, {"status": "awake"})
-            return {"status": "no_new_sessions", "sessions_analyzed": 0}
+            log.info("Sleep pipeline: %d candidate sessions for %s", len(digests), agent_id or conversation_dir.name)
 
-        # Sort ascending by `date` so downstream code can rely on chronological
-        # order: `period` uses dates[0]/dates[-1], and `most_recent_finding`
-        # below picks max(digest_date). Empty/missing dates sort first
-        # (= oldest treatment).
-        digests.sort(key=lambda d: d.get("date", ""))
+            per_session_findings = []
+            cached_count = 0
+            analyzed_count = 0
+            total = len(digests)
+            for i, digest in enumerate(digests):
+                archive_file = digest.get("archive_file", "")
+                archive_hash = _compute_archive_hash(digest, conversation_dir)
+                result_path = results_dir / _result_filename(archive_file) if archive_file else None
 
-        log.info("Sleep pipeline: %d candidate sessions for %s", len(digests), agent_id or conversation_dir.name)
+                # Hash-skip path: result exists with matching archive_hash → reuse,
+                # no LLM call. Empty hash (missing archive bytes) bypasses cache and
+                # re-analyzes; force=True also bypasses cache (manual re-run after
+                # prompt change).
+                if (not force and result_path is not None and result_path.exists()
+                        and archive_hash):
+                    try:
+                        cached = json.loads(result_path.read_text(encoding="utf-8"))
+                        if cached.get("archive_hash") == archive_hash:
+                            per_session_findings.append(cached)
+                            cached_count += 1
+                            if progress_callback:
+                                await progress_callback(i, total, "cached", archive_file)
+                            continue
+                    except (json.JSONDecodeError, OSError):
+                        pass  # fall through to re-analyze
 
-        per_session_findings = []
-        cached_count = 0
-        analyzed_count = 0
-        total = len(digests)
-        for i, digest in enumerate(digests):
-            archive_file = digest.get("archive_file", "")
-            archive_hash = _compute_archive_hash(digest, conversation_dir)
-            result_path = results_dir / _result_filename(archive_file) if archive_file else None
-
-            # Hash-skip path: result exists with matching archive_hash → reuse,
-            # no LLM call. Empty hash (missing archive bytes) bypasses cache and
-            # re-analyzes; force=True also bypasses cache (manual re-run after
-            # prompt change).
-            if (not force and result_path is not None and result_path.exists()
-                    and archive_hash):
+                log.info("Sleep: analyzing session %d/%d (%s)", i + 1, total, archive_file)
+                if progress_callback:
+                    await progress_callback(i, total, "analyzing", archive_file)
                 try:
-                    cached = json.loads(result_path.read_text(encoding="utf-8"))
-                    if cached.get("archive_hash") == archive_hash:
-                        per_session_findings.append(cached)
-                        cached_count += 1
-                        if progress_callback:
-                            await progress_callback(i, total, "cached", archive_file)
-                        continue
-                except (json.JSONDecodeError, OSError):
-                    pass  # fall through to re-analyze
+                    finding = await _analyze_single_session(digest, conversation_dir, llm_manager, provider_alias=provider_alias)
+                    if finding:
+                        if archive_hash:
+                            finding["archive_hash"] = archive_hash
+                        per_session_findings.append(finding)
+                        analyzed_count += 1
+                        if result_path is not None:
+                            result_path.write_text(json.dumps(finding, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception as e:
+                    err_desc = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                    log.warning("Sleep: failed to analyze session %d: %s", i + 1, err_desc)
+                    per_session_findings.append({"error": err_desc, "archive_file": archive_file})
 
-            log.info("Sleep: analyzing session %d/%d (%s)", i + 1, total, archive_file)
-            if progress_callback:
-                await progress_callback(i, total, "analyzing", archive_file)
+            log.info("Sleep pipeline: %d sessions ready (%d analyzed, %d cached)",
+                     len(per_session_findings), analyzed_count, cached_count)
+
+            if not per_session_findings:
+                _write_sleep_state(conversation_dir, {"status": "awake"})
+                return {"status": "no_analyzable_sessions", "sessions_analyzed": 0}
+
+            # ADR-024 Phase 2: GLiNER entity extraction (before LLM synthesis)
+            gliner_entities: list = []
             try:
-                finding = await _analyze_single_session(digest, conversation_dir, llm_manager, provider_alias=provider_alias)
-                if finding:
-                    if archive_hash:
-                        finding["archive_hash"] = archive_hash
-                    per_session_findings.append(finding)
-                    analyzed_count += 1
-                    if result_path is not None:
-                        result_path.write_text(json.dumps(finding, ensure_ascii=False, indent=2), encoding="utf-8")
-            except Exception as e:
-                err_desc = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-                log.warning("Sleep: failed to analyze session %d: %s", i + 1, err_desc)
-                per_session_findings.append({"error": err_desc, "archive_file": archive_file})
-
-        log.info("Sleep pipeline: %d sessions ready (%d analyzed, %d cached)",
-                 len(per_session_findings), analyzed_count, cached_count)
-
-        if not per_session_findings:
-            _write_sleep_state(conversation_dir, {"status": "awake"})
-            return {"status": "no_analyzable_sessions", "sessions_analyzed": 0}
-
-        # ADR-024 Phase 2: GLiNER entity extraction (before LLM synthesis)
-        gliner_entities: list = []
-        try:
-            from .knowledge_graph import KnowledgeGraph, NodeType
-            from .utils import get_agent_root
-            _agent_root = get_agent_root(agent_id) if agent_id else conversation_dir.parent.parent / "agents" / conversation_dir.name
-            _kg = KnowledgeGraph(_agent_root)
-            _ner_texts = []
-            _session_nodes = []  # (source_id, label) for SessionArchive nodes to ensure
-            for f in per_session_findings:
-                if "error" not in f:
-                    summary = f.get("summary", "") or json.dumps(f, ensure_ascii=False)[:3000]
-                    archive = f.get("archive_file", "")
-                    source_id, label = _build_session_source_id(archive)
-                    if source_id:
-                        _session_nodes.append((source_id, label))
-                    _ner_texts.append({"source_id": source_id, "text": summary})
-            # L5b: group sessions don't go through extract_structural_edges, so
-            # their sa: nodes don't exist in the graph by default. Ensure them
-            # here so persist_extracted_entities can attach MENTIONS edges
-            # instead of dropping them via skip-orphan.
-            for source_id, label in _session_nodes:
-                _kg._ensure_node(source_id, NodeType.SESSION_ARCHIVE, label)
-            if _ner_texts:
-                # Run GLiNER inference in a worker thread — GLiNER.from_pretrained()
-                # may trigger a synchronous HF model download on first use that
-                # blocks the event loop for minutes and stalls Discord
-                # heartbeats / WebSocket auth (S111 incident). Subsequent
-                # calls (model cached) are fast but still CPU-bound, so
-                # offloading keeps the loop responsive either way.
-                #
-                # SQLite writes must run on the main thread (the connection's
-                # owner), so persist_extracted_entities() is called here, not
-                # inside the worker.
-                gliner_entities = await asyncio.to_thread(_kg.extract_entities_gliner, _ner_texts)
-                if gliner_entities:
-                    edges_added = _kg.persist_extracted_entities(gliner_entities)
-                    log.info("Sleep pipeline: GLiNER extracted %d entities (%d edges) from %d sessions",
-                             len(gliner_entities), edges_added, len(_ner_texts))
-        except Exception as e:
-            log.debug("Sleep pipeline: GLiNER entity extraction skipped: %s", e)
-
-        dates = [d.get("date", "") for d in digests if d.get("date")]
-        period = f"{dates[0][:10]} to {dates[-1][:10]}" if len(dates) >= 2 else dates[0][:10] if dates else "unknown"
-
-        # Pre-compute most-recent finding deterministically so the LLM only
-        # formats it, not picks it. Without this, the LLM picks `last_session`
-        # by position in the prompt rather than chronology, and the result
-        # was a 3-day-stale trivial group session over fresh 1:1 work.
-        non_error_findings = [f for f in per_session_findings if "error" not in f]
-        findings_sorted_desc = sorted(
-            non_error_findings,
-            key=lambda f: f.get("digest_date", ""),
-            reverse=True,
-        )
-        most_recent_finding = findings_sorted_desc[0] if findings_sorted_desc else None
-        most_recent_text = (
-            json.dumps(most_recent_finding, ensure_ascii=False, indent=2)
-            if most_recent_finding else "(no analyzable session)"
-        )
-
-        if progress_callback:
-            await progress_callback(total, total, "synthesizing", "")
-
-        entity_section = ""
-        if gliner_entities:
-            unique_entities = sorted({e["entity"] for e in gliner_entities})
-            entity_section = ENTITY_RELATION_SECTION.format(
-                entity_list=", ".join(unique_entities)
-            )
-
-        # Adaptive synthesis budget (S119): pack findings newest-to-oldest until
-        # SYNTHESIS_BUDGET_FACTOR * model context_window is reached. Bounded by
-        # the actual provider model, not a magic constant — caps growth at
-        # ~200-350 sessions without crashing into context limits.
-        target_alias = provider_alias or llm_manager.default_provider
-        target_provider = llm_manager.providers.get(target_alias) if target_alias else None
-        target_model = target_provider.model if target_provider else None
-
-        # A local engine is asked for its window and for every count: no estimate
-        # stands in for either (EngineCountError ends the synthesis instead).
-        engine = _engine_of(target_provider)
-        if engine is not None:
-            context_window = await engine.engine_context_window()
-        else:
-            context_window = llm_manager.alias_context_window(target_alias) if target_model else 0
-        if not context_window:
-            context_window = 128000  # safe default for unknown providers
-            log.warning(
-                "Sleep synthesis: target model unknown (alias=%s), using default context_window=%d",
-                target_alias, context_window,
-            )
-
-        # Estimate template overhead — SYNTHESIS_PROMPT formatted with empty
-        # findings + the most_recent block + entity_section. Anything we
-        # already commit to including before the variable findings_text.
-        template_skeleton = SYNTHESIS_PROMPT.format(
-            n=len(per_session_findings),
-            period=period,
-            most_recent=most_recent_text,
-            findings="",
-            entity_section=entity_section,
-        )
-        if engine is not None:
-            template_overhead_tokens = await engine.engine_token_count(template_skeleton)
-            selected_findings, finding_counts = await _select_findings_on_the_engine(
-                findings_sorted_desc, engine, context_window, template_overhead_tokens,
-            )
-            tokens_used = sum(finding_counts)
-        else:
-            if target_model:
-                template_overhead_tokens = llm_manager.count_tokens(template_skeleton, target_model)
-            else:
-                template_overhead_tokens = len(template_skeleton) // 4
-
-            selected_findings, tokens_used = _select_findings_within_budget(
-                findings_sorted_desc,
-                llm_manager,
-                target_model,
-                context_window,
-                template_overhead_tokens,
-            )
-
-        def _synthesis_prompt_of(findings: List[Dict[str, Any]]) -> str:
-            return SYNTHESIS_PROMPT.format(
-                n=len(findings),
-                period=period,
-                most_recent=most_recent_text,
-                findings="\n\n".join(
-                    _render_finding_block(i + 1, f) for i, f in enumerate(findings)
-                ),
-                entity_section=entity_section,
-            )
-
-        prompt_tokens_on_engine = None
-        month_summaries = None
-        over_budget = len(selected_findings) < len(findings_sorted_desc)
-        if engine is not None and not over_budget:
-            synthesis_prompt, fitted, prompt_tokens_on_engine = (
-                await _fit_prompt_on_the_engine(
-                    selected_findings, _synthesis_prompt_of, engine, context_window,
-                )
-            )
-            over_budget = len(fitted) < len(selected_findings)
-            selected_findings = fitted
-
-        if over_budget:
-            # The raw findings do not fit one prompt: month summaries stand in for them.
-            def _from_month_summaries(findings_text: str, n: int) -> str:
-                return SYNTHESIS_FROM_MONTH_SUMMARIES_PROMPT.format(
-                    n=n, period=period, most_recent=most_recent_text,
-                    findings=findings_text, entity_section=entity_section,
-                )
-
-            month_summaries = await _synthesis_over_month_summaries(
-                findings_sorted_desc,
-                errored_months=_months_with_an_errored_session(digests, per_session_findings),
-                results_dir=results_dir,
-                scope=re.sub(r"[^A-Za-z0-9_.-]", "_", f"group-{group_id}") if group_id else "all",
-                count=_token_counter(engine, llm_manager, target_model),
-                engine=engine, llm_manager=llm_manager, provider_alias=provider_alias,
-                context_window=context_window, template_of=_from_month_summaries,
-                progress_callback=progress_callback,
-            )
-            synthesis_prompt = month_summaries["prompt"]
-            tokens_used = month_summaries["tokens_used"]
-            prompt_tokens_on_engine = month_summaries["prompt_tokens_on_engine"]
-            findings_tokens = month_summaries["findings_tokens"]
-            budget_available = month_summaries["budget_available"]
-            included_findings = month_summaries["included_findings"]
-            oldest_included_date = month_summaries["oldest_included_date"]
-        else:
-            if engine is not None:
-                # The trim drops the oldest, so what is kept is a prefix of the counted.
-                findings_tokens = sum(finding_counts[:len(selected_findings)])
-                tokens_used = prompt_tokens_on_engine
-                budget_available = _engine_prompt_limit(context_window)
-            else:
-                budget_available = _compute_synthesis_budget(context_window, template_overhead_tokens)
-            included_findings = len(selected_findings)
-            oldest_included_date = (
-                selected_findings[-1].get("digest_date", "")[:10] if selected_findings else ""
-            )
-        synthesis_budget_info = {
-            "total_findings": len(findings_sorted_desc),
-            "included_findings": included_findings,
-            "oldest_included_date": oldest_included_date,
-            "budget_tokens_used": tokens_used,
-            "budget_tokens_available": budget_available,
-        }
-        if month_summaries is not None:
-            synthesis_budget_info["month_summaries"] = month_summaries["info"]
-        if prompt_tokens_on_engine is not None:
-            # On an engine the budget is the one limit, and "used" is the whole prompt
-            # counted against it; the findings' own share is kept beside.
-            synthesis_budget_info["prompt_tokens_on_engine"] = prompt_tokens_on_engine
-            synthesis_budget_info["findings_tokens_on_engine"] = findings_tokens
-
-        log.info(
-            "Sleep synthesis budget: %d/%d findings, %d/%d tokens (context_window=%d, model=%s%s%s)",
-            included_findings, len(findings_sorted_desc),
-            tokens_used, budget_available, context_window, target_model or "unknown",
-            "" if prompt_tokens_on_engine is None
-            else f", counted on the engine, findings={findings_tokens}",
-            "" if month_summaries is None else (
-                f", month summaries: {month_summaries['info']['built']} built, "
-                f"{month_summaries['info']['cached']} cached, {month_summaries['info']['failed']} failed"),
-        )
-
-        if engine is None and month_summaries is None:
-            synthesis_prompt = _synthesis_prompt_of(selected_findings)
-
-        response = await llm_manager.query(
-            synthesis_prompt,
-            provider_alias=provider_alias,
-            timeout=SYNTHESIS_TIMEOUT_SECONDS,
-            # The ceiling this call reserved for itself, and the cap that keeps the
-            # think block from spending it. A provider that does not read either
-            # ignores them; the local one reads both, and it is the one that was
-            # writing half a brief.
-            **_synthesis_request_limits(context_window),
-        )
-        if not response or not response.strip():
-            raise ValueError(
-                "LLM returned empty response (extended thinking may have consumed all output tokens)"
-            )
-        try:
-            parsed = _parse_llm_answer(
-                response, required_dicts=("morning_brief", "sleep_findings"),
-            )
-        except json.JSONDecodeError as err:
-            synthesis_dump = _capture_unparsable(
-                response, err,
-                label="synthesis",
-                usage=_last_usage_of(llm_manager, provider_alias),
-                dump_dir=results_dir,
-            )
-            synthesis_unparsable = err
-            raise
-        if parsed.fixes:
-            _capture_unparsable(
-                response, parsed.strict_error,
-                label="synthesis",
-                usage=_last_usage_of(llm_manager, provider_alias),
-                dump_dir=results_dir,
-                repaired_fixes=parsed.fixes,
-            )
-        result = parsed.data
-
-        morning_brief = result.get("morning_brief", {})
-        sleep_findings = result.get("sleep_findings", {})
-
-        extracted_relations = result.get("extracted_relations", [])
-        if extracted_relations and gliner_entities:
-            try:
-                from .knowledge_graph import KnowledgeGraph, GraphEdge, EdgeType, NodeType, _utc_now
+                from .knowledge_graph import KnowledgeGraph, NodeType
                 from .utils import get_agent_root
                 _agent_root = get_agent_root(agent_id) if agent_id else conversation_dir.parent.parent / "agents" / conversation_dir.name
                 _kg = KnowledgeGraph(_agent_root)
-                now = _utc_now()
-                added = 0
-                for rel in extracted_relations:
-                    conf = rel.get("confidence", 0)
-                    justification = rel.get("justification", "")
-                    if conf < 0.7 or len(justification) < 20:
-                        continue
-                    source = rel.get("source", "").lower().replace(" ", "_")
-                    target = rel.get("target", "").lower().replace(" ", "_")
-                    rel_type = rel.get("relation_type", "SUPPORTS")
-                    try:
-                        edge_type = EdgeType(rel_type)
-                    except ValueError:
-                        edge_type = EdgeType.SUPPORTS
-                    src_id = f"e:{source}"
-                    tgt_id = f"e:{target}"
-                    _kg._ensure_node(src_id, NodeType.ENTITY, rel.get("source", source))
-                    _kg._ensure_node(tgt_id, NodeType.ENTITY, rel.get("target", target))
-                    props = {"source": "llm_relation"}
-                    if rel.get("needs_review"):
-                        props["needs_review"] = True
-                    if _kg._add_edge_safe(src_id, tgt_id, edge_type, justification, now, props):
-                        added += 1
-                if added or extracted_relations:
-                    log.info("Sleep pipeline: LLM relations — %d new of %d proposed", added, len(extracted_relations))
+                _ner_texts = []
+                _session_nodes = []  # (source_id, label) for SessionArchive nodes to ensure
+                for f in per_session_findings:
+                    if "error" not in f:
+                        summary = f.get("summary", "") or json.dumps(f, ensure_ascii=False)[:3000]
+                        archive = f.get("archive_file", "")
+                        source_id, label = _build_session_source_id(archive)
+                        if source_id:
+                            _session_nodes.append((source_id, label))
+                        _ner_texts.append({"source_id": source_id, "text": summary})
+                # L5b: group sessions don't go through extract_structural_edges, so
+                # their sa: nodes don't exist in the graph by default. Ensure them
+                # here so persist_extracted_entities can attach MENTIONS edges
+                # instead of dropping them via skip-orphan.
+                for source_id, label in _session_nodes:
+                    _kg._ensure_node(source_id, NodeType.SESSION_ARCHIVE, label)
+                if _ner_texts:
+                    # Run GLiNER inference in a worker thread — GLiNER.from_pretrained()
+                    # may trigger a synchronous HF model download on first use that
+                    # blocks the event loop for minutes and stalls Discord
+                    # heartbeats / WebSocket auth (S111 incident). Subsequent
+                    # calls (model cached) are fast but still CPU-bound, so
+                    # offloading keeps the loop responsive either way.
+                    #
+                    # SQLite writes must run on the main thread (the connection's
+                    # owner), so persist_extracted_entities() is called here, not
+                    # inside the worker.
+                    gliner_entities = await asyncio.to_thread(_kg.extract_entities_gliner, _ner_texts)
+                    if gliner_entities:
+                        edges_added = _kg.persist_extracted_entities(gliner_entities)
+                        log.info("Sleep pipeline: GLiNER extracted %d entities (%d edges) from %d sessions",
+                                 len(gliner_entities), edges_added, len(_ner_texts))
             except Exception as e:
-                # WARNING, not debug. This is the only writer of the only edge class
-                # with no source outside the graph — 40.8% of the fleet's edges and
-                # growing. If it dies (a provider alias rots, the response shape
-                # changes) everything around it still reports success: sleep completes,
-                # the brief renders, the backup dumps a graph that has quietly stopped
-                # growing. GLM 5.2 called this the single point where this whole
-                # architecture can fail invisibly forever.
-                log.warning("Sleep pipeline: LLM relation extraction failed — the "
-                            "irreplaceable edge class gained nothing this cycle: %s", e,
-                            exc_info=True)
+                log.debug("Sleep pipeline: GLiNER entity extraction skipped: %s", e)
 
-        if month_summaries is not None:
-            # Period, count and last date come from raw sessions, not from summaries or the model.
-            morning_brief["period"] = period
-            morning_brief["sessions_analyzed"] = len(findings_sorted_desc)
-            if most_recent_finding and isinstance(morning_brief.get("last_session"), dict):
-                morning_brief["last_session"]["date"] = most_recent_finding.get("digest_date", "")[:10]
+            dates = [d.get("date", "") for d in digests if d.get("date")]
+            period = f"{dates[0][:10]} to {dates[-1][:10]}" if len(dates) >= 2 else dates[0][:10] if dates else "unknown"
 
-        morning_brief["generated_at"] = datetime.now(timezone.utc).isoformat()
-        morning_brief["consumed"] = False
-        morning_brief["synthesis_budget"] = synthesis_budget_info
-        sleep_findings["generated_at"] = datetime.now(timezone.utc).isoformat()
-
-        if not group_id:
-            (conversation_dir / MORNING_BRIEF_FILE).write_text(
-                json.dumps(morning_brief, ensure_ascii=False, indent=2), encoding="utf-8"
+            # Pre-compute most-recent finding deterministically so the LLM only
+            # formats it, not picks it. Without this, the LLM picks `last_session`
+            # by position in the prompt rather than chronology, and the result
+            # was a 3-day-stale trivial group session over fresh 1:1 work.
+            non_error_findings = [f for f in per_session_findings if "error" not in f]
+            findings_sorted_desc = sorted(
+                non_error_findings,
+                key=lambda f: f.get("digest_date", ""),
+                reverse=True,
             )
-        (conversation_dir / SLEEP_FINDINGS_FILE).write_text(
-            json.dumps(sleep_findings, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+            most_recent_finding = findings_sorted_desc[0] if findings_sorted_desc else None
+            most_recent_text = (
+                json.dumps(most_recent_finding, ensure_ascii=False, indent=2)
+                if most_recent_finding else "(no analyzable session)"
+            )
 
-        _write_sleep_state(conversation_dir, {
-            "status": "awake",
-            "last_completed": datetime.now(timezone.utc).isoformat(),
-            "sessions_analyzed": len(digests),
-        })
+            if progress_callback:
+                await progress_callback(total, total, "synthesizing", "")
 
-        try:
-            from .consolidation import tier1_consolidate
-            agent_name = agent_id or conversation_dir.name
-            knowledge_dir = conversation_dir.parent.parent / "agents" / agent_name / "knowledge"
-            if knowledge_dir.is_dir():
-                consolidation_result = tier1_consolidate(knowledge_dir)
-                log.info("Sleep: tier1 consolidation — %d stale of %d files", consolidation_result.get("stale_marked", 0), consolidation_result.get("total", 0))
-        except Exception as e:
-            log.warning("Sleep: tier1 consolidation failed (non-fatal): %s", e)
+            entity_section = ""
+            if gliner_entities:
+                unique_entities = sorted({e["entity"] for e in gliner_entities})
+                entity_section = ENTITY_RELATION_SECTION.format(
+                    entity_list=", ".join(unique_entities)
+                )
 
-        # The graph's backup, taken where it belongs: right after the one writer that
-        # produces edges nothing can rebuild. A dump only ever taken by hand is a dump
-        # that exists until someone forgets, and this class is 40.8% of the fleet's
-        # edges — 57.2% on warren — with no source outside the store.
-        #
-        # Sleep is the moment: the run has just finished writing, no pass is clearing
-        # structural edges underneath, and the agent is by definition not busy.
-        # Non-fatal by construction — a failed backup must never cost a night's work.
-        try:
-            _export_graph_snapshot(agent_id, conversation_dir)
-        except Exception as e:
-            log.warning("Sleep: knowledge graph export failed (non-fatal): %s", e)
+            # Adaptive synthesis budget (S119): pack findings newest-to-oldest until
+            # SYNTHESIS_BUDGET_FACTOR * model context_window is reached. Bounded by
+            # the actual provider model, not a magic constant — caps growth at
+            # ~200-350 sessions without crashing into context limits.
+            target_alias = provider_alias or llm_manager.default_provider
+            target_provider = llm_manager.providers.get(target_alias) if target_alias else None
+            target_model = target_provider.model if target_provider else None
 
-        log.info("Sleep pipeline complete: %d sessions analyzed, morning_brief.json written", len(digests))
+            # A local engine is asked for its window and for every count: no estimate
+            # stands in for either (EngineCountError ends the synthesis instead).
+            engine = _engine_of(target_provider)
+            if engine is not None:
+                context_window = await engine.engine_context_window()
+            else:
+                context_window = llm_manager.alias_context_window(target_alias) if target_model else 0
+            if not context_window:
+                context_window = 128000  # safe default for unknown providers
+                log.warning(
+                    "Sleep synthesis: target model unknown (alias=%s), using default context_window=%d",
+                    target_alias, context_window,
+                )
 
-        return {
-            "status": "completed",
-            "sessions_analyzed": len(digests),
-            "morning_brief": morning_brief,
-        }
+            # Estimate template overhead — SYNTHESIS_PROMPT formatted with empty
+            # findings + the most_recent block + entity_section. Anything we
+            # already commit to including before the variable findings_text.
+            template_skeleton = SYNTHESIS_PROMPT.format(
+                n=len(per_session_findings),
+                period=period,
+                most_recent=most_recent_text,
+                findings="",
+                entity_section=entity_section,
+            )
+            if engine is not None:
+                template_overhead_tokens = await engine.engine_token_count(template_skeleton)
+                selected_findings, finding_counts = await _select_findings_on_the_engine(
+                    findings_sorted_desc, engine, context_window, template_overhead_tokens,
+                )
+                tokens_used = sum(finding_counts)
+            else:
+                if target_model:
+                    template_overhead_tokens = llm_manager.count_tokens(template_skeleton, target_model)
+                else:
+                    template_overhead_tokens = len(template_skeleton) // 4
+
+                selected_findings, tokens_used = _select_findings_within_budget(
+                    findings_sorted_desc,
+                    llm_manager,
+                    target_model,
+                    context_window,
+                    template_overhead_tokens,
+                )
+
+            def _synthesis_prompt_of(findings: List[Dict[str, Any]]) -> str:
+                return SYNTHESIS_PROMPT.format(
+                    n=len(findings),
+                    period=period,
+                    most_recent=most_recent_text,
+                    findings="\n\n".join(
+                        _render_finding_block(i + 1, f) for i, f in enumerate(findings)
+                    ),
+                    entity_section=entity_section,
+                )
+
+            prompt_tokens_on_engine = None
+            month_summaries = None
+            over_budget = len(selected_findings) < len(findings_sorted_desc)
+            if engine is not None and not over_budget:
+                synthesis_prompt, fitted, prompt_tokens_on_engine = (
+                    await _fit_prompt_on_the_engine(
+                        selected_findings, _synthesis_prompt_of, engine, context_window,
+                    )
+                )
+                over_budget = len(fitted) < len(selected_findings)
+                selected_findings = fitted
+
+            if over_budget:
+                # The raw findings do not fit one prompt: month summaries stand in for them.
+                def _from_month_summaries(findings_text: str, n: int) -> str:
+                    return SYNTHESIS_FROM_MONTH_SUMMARIES_PROMPT.format(
+                        n=n, period=period, most_recent=most_recent_text,
+                        findings=findings_text, entity_section=entity_section,
+                    )
+
+                month_summaries = await _synthesis_over_month_summaries(
+                    findings_sorted_desc,
+                    errored_months=_months_with_an_errored_session(digests, per_session_findings),
+                    results_dir=results_dir,
+                    scope=re.sub(r"[^A-Za-z0-9_.-]", "_", f"group-{group_id}") if group_id else "all",
+                    count=_token_counter(engine, llm_manager, target_model),
+                    engine=engine, llm_manager=llm_manager, provider_alias=provider_alias,
+                    context_window=context_window, template_of=_from_month_summaries,
+                    progress_callback=progress_callback,
+                )
+                synthesis_prompt = month_summaries["prompt"]
+                tokens_used = month_summaries["tokens_used"]
+                prompt_tokens_on_engine = month_summaries["prompt_tokens_on_engine"]
+                findings_tokens = month_summaries["findings_tokens"]
+                budget_available = month_summaries["budget_available"]
+                included_findings = month_summaries["included_findings"]
+                oldest_included_date = month_summaries["oldest_included_date"]
+            else:
+                if engine is not None:
+                    # The trim drops the oldest, so what is kept is a prefix of the counted.
+                    findings_tokens = sum(finding_counts[:len(selected_findings)])
+                    tokens_used = prompt_tokens_on_engine
+                    budget_available = _engine_prompt_limit(context_window)
+                else:
+                    budget_available = _compute_synthesis_budget(context_window, template_overhead_tokens)
+                included_findings = len(selected_findings)
+                oldest_included_date = (
+                    selected_findings[-1].get("digest_date", "")[:10] if selected_findings else ""
+                )
+            synthesis_budget_info = {
+                "total_findings": len(findings_sorted_desc),
+                "included_findings": included_findings,
+                "oldest_included_date": oldest_included_date,
+                "budget_tokens_used": tokens_used,
+                "budget_tokens_available": budget_available,
+            }
+            if month_summaries is not None:
+                synthesis_budget_info["month_summaries"] = month_summaries["info"]
+            if prompt_tokens_on_engine is not None:
+                # On an engine the budget is the one limit, and "used" is the whole prompt
+                # counted against it; the findings' own share is kept beside.
+                synthesis_budget_info["prompt_tokens_on_engine"] = prompt_tokens_on_engine
+                synthesis_budget_info["findings_tokens_on_engine"] = findings_tokens
+
+            log.info(
+                "Sleep synthesis budget: %d/%d findings, %d/%d tokens (context_window=%d, model=%s%s%s)",
+                included_findings, len(findings_sorted_desc),
+                tokens_used, budget_available, context_window, target_model or "unknown",
+                "" if prompt_tokens_on_engine is None
+                else f", counted on the engine, findings={findings_tokens}",
+                "" if month_summaries is None else (
+                    f", month summaries: {month_summaries['info']['built']} built, "
+                    f"{month_summaries['info']['cached']} cached, {month_summaries['info']['failed']} failed"),
+            )
+
+            if engine is None and month_summaries is None:
+                synthesis_prompt = _synthesis_prompt_of(selected_findings)
+
+            response = await llm_manager.query(
+                synthesis_prompt,
+                provider_alias=provider_alias,
+                timeout=SYNTHESIS_TIMEOUT_SECONDS,
+                # The ceiling this call reserved for itself, and the cap that keeps the
+                # think block from spending it. A provider that does not read either
+                # ignores them; the local one reads both, and it is the one that was
+                # writing half a brief.
+                **_synthesis_request_limits(context_window),
+            )
+            if not response or not response.strip():
+                raise ValueError(
+                    "LLM returned empty response (extended thinking may have consumed all output tokens)"
+                )
+            try:
+                parsed = _parse_llm_answer(
+                    response, required_dicts=("morning_brief", "sleep_findings"),
+                )
+            except json.JSONDecodeError as err:
+                synthesis_dump = _capture_unparsable(
+                    response, err,
+                    label="synthesis",
+                    usage=_last_usage_of(llm_manager, provider_alias),
+                    dump_dir=results_dir,
+                )
+                synthesis_unparsable = err
+                raise
+            if parsed.fixes:
+                _capture_unparsable(
+                    response, parsed.strict_error,
+                    label="synthesis",
+                    usage=_last_usage_of(llm_manager, provider_alias),
+                    dump_dir=results_dir,
+                    repaired_fixes=parsed.fixes,
+                )
+            result = parsed.data
+
+            morning_brief = result.get("morning_brief", {})
+            sleep_findings = result.get("sleep_findings", {})
+
+            extracted_relations = result.get("extracted_relations", [])
+            if extracted_relations and gliner_entities:
+                try:
+                    from .knowledge_graph import KnowledgeGraph, GraphEdge, EdgeType, NodeType, _utc_now
+                    from .utils import get_agent_root
+                    _agent_root = get_agent_root(agent_id) if agent_id else conversation_dir.parent.parent / "agents" / conversation_dir.name
+                    _kg = KnowledgeGraph(_agent_root)
+                    now = _utc_now()
+                    added = 0
+                    for rel in extracted_relations:
+                        conf = rel.get("confidence", 0)
+                        justification = rel.get("justification", "")
+                        if conf < 0.7 or len(justification) < 20:
+                            continue
+                        source = rel.get("source", "").lower().replace(" ", "_")
+                        target = rel.get("target", "").lower().replace(" ", "_")
+                        rel_type = rel.get("relation_type", "SUPPORTS")
+                        try:
+                            edge_type = EdgeType(rel_type)
+                        except ValueError:
+                            edge_type = EdgeType.SUPPORTS
+                        src_id = f"e:{source}"
+                        tgt_id = f"e:{target}"
+                        _kg._ensure_node(src_id, NodeType.ENTITY, rel.get("source", source))
+                        _kg._ensure_node(tgt_id, NodeType.ENTITY, rel.get("target", target))
+                        props = {"source": "llm_relation"}
+                        if rel.get("needs_review"):
+                            props["needs_review"] = True
+                        if _kg._add_edge_safe(src_id, tgt_id, edge_type, justification, now, props):
+                            added += 1
+                    if added or extracted_relations:
+                        log.info("Sleep pipeline: LLM relations — %d new of %d proposed", added, len(extracted_relations))
+                except Exception as e:
+                    # WARNING, not debug. This is the only writer of the only edge class
+                    # with no source outside the graph — 40.8% of the fleet's edges and
+                    # growing. If it dies (a provider alias rots, the response shape
+                    # changes) everything around it still reports success: sleep completes,
+                    # the brief renders, the backup dumps a graph that has quietly stopped
+                    # growing. GLM 5.2 called this the single point where this whole
+                    # architecture can fail invisibly forever.
+                    log.warning("Sleep pipeline: LLM relation extraction failed — the "
+                                "irreplaceable edge class gained nothing this cycle: %s", e,
+                                exc_info=True)
+
+            if month_summaries is not None:
+                # Period, count and last date come from raw sessions, not from summaries or the model.
+                morning_brief["period"] = period
+                morning_brief["sessions_analyzed"] = len(findings_sorted_desc)
+                if most_recent_finding and isinstance(morning_brief.get("last_session"), dict):
+                    morning_brief["last_session"]["date"] = most_recent_finding.get("digest_date", "")[:10]
+
+            morning_brief["generated_at"] = datetime.now(timezone.utc).isoformat()
+            morning_brief["consumed"] = False
+            morning_brief["synthesis_budget"] = synthesis_budget_info
+            sleep_findings["generated_at"] = datetime.now(timezone.utc).isoformat()
+
+            if not group_id:
+                (conversation_dir / MORNING_BRIEF_FILE).write_text(
+                    json.dumps(morning_brief, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            (conversation_dir / SLEEP_FINDINGS_FILE).write_text(
+                json.dumps(sleep_findings, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+
+            _write_sleep_state(conversation_dir, {
+                "status": "awake",
+                "last_completed": datetime.now(timezone.utc).isoformat(),
+                "sessions_analyzed": len(digests),
+            })
+
+            try:
+                from .consolidation import tier1_consolidate
+                agent_name = agent_id or conversation_dir.name
+                knowledge_dir = conversation_dir.parent.parent / "agents" / agent_name / "knowledge"
+                if knowledge_dir.is_dir():
+                    consolidation_result = tier1_consolidate(knowledge_dir)
+                    log.info("Sleep: tier1 consolidation — %d stale of %d files", consolidation_result.get("stale_marked", 0), consolidation_result.get("total", 0))
+            except Exception as e:
+                log.warning("Sleep: tier1 consolidation failed (non-fatal): %s", e)
+
+            # The graph's backup, taken where it belongs: right after the one writer that
+            # produces edges nothing can rebuild. A dump only ever taken by hand is a dump
+            # that exists until someone forgets, and this class is 40.8% of the fleet's
+            # edges — 57.2% on warren — with no source outside the store.
+            #
+            # Sleep is the moment: the run has just finished writing, no pass is clearing
+            # structural edges underneath, and the agent is by definition not busy.
+            # Non-fatal by construction — a failed backup must never cost a night's work.
+            try:
+                _export_graph_snapshot(agent_id, conversation_dir)
+            except Exception as e:
+                log.warning("Sleep: knowledge graph export failed (non-fatal): %s", e)
+
+            log.info("Sleep pipeline complete: %d sessions analyzed, morning_brief.json written", len(digests))
+
+            return {
+                "status": "completed",
+                "sessions_analyzed": len(digests),
+                "morning_brief": morning_brief,
+            }
 
     except Exception as e:
         err_desc = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__

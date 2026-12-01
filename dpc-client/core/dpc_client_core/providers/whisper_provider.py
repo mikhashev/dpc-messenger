@@ -7,8 +7,10 @@ import os
 import logging
 import threading
 import time
+import weakref
 from typing import Awaitable, Callable, Dict, Any, Optional, List
 
+from ..resource_snapshot import async_log_operation_resources, module_tensor_mb as _module_tensor_mb
 from .base import AIProvider, ModelNotCachedError
 from .model_sizes import model_size_bytes
 
@@ -183,6 +185,49 @@ _cpu_route_source: Optional[Callable[[], Dict[str, Any]]] = None
 # (a CPU twin's, or any local Whisper whose model runs on the CPU), by call, holding the alias. Each
 # is CPU contention for the next choice.
 _CPU_RUNS: Dict[int, str] = {}
+_LIVE_PROVIDERS: "weakref.WeakSet[LocalWhisperProvider]" = weakref.WeakSet()
+_LIVE_PROVIDERS_LOCK = threading.Lock()
+
+
+def loaded_whisper_models() -> List[Dict[str, Any]]:
+    """Read-only snapshot of loaded in-process Whisper models (never loads or queries CUDA)."""
+    with _LIVE_PROVIDERS_LOCK:
+        providers = list(_LIVE_PROVIDERS)
+    pid = os.getpid()
+    models: List[Dict[str, Any]] = []
+    for provider in providers:
+        if getattr(provider, "_successor", None) is not None:
+            continue
+        if not (getattr(provider, "model_loaded", False) or getattr(provider, "pipeline", None) is not None):
+            continue
+        device = provider._device_in_use()
+        dev_str = str(device) if device is not None else ""
+        if dev_str.startswith("cuda"):
+            location = "vram"
+        elif device in ("mps", "mlx"):
+            location = "unified"
+        else:
+            location = "ram"
+        pipeline = getattr(provider, "pipeline", None)
+        tensor_mb = (
+            _module_tensor_mb(getattr(pipeline, "model", None))
+            if pipeline is not None and pipeline != "mlx"
+            else None
+        )
+        models.append(
+            {
+                "kind": "whisper",
+                "name": provider.alias,
+                "model": provider.model_name,
+                "location": location,
+                "device": device,
+                "in_process": True,
+                "ram_mb": tensor_mb if location != "vram" else None,
+                "vram_mib": tensor_mb if location == "vram" else None,
+                "pid": pid,
+            }
+        )
+    return models
 
 
 def cpu_transcriptions_running() -> List[str]:
@@ -639,6 +684,8 @@ class LocalWhisperProvider(AIProvider):
         self.is_cpu_twin = bool(config.get("_cpu_twin_of"))
         self._cpu_twin: Optional["LocalWhisperProvider"] = None
         self.last_route: Optional[Dict[str, Any]] = None
+        with _LIVE_PROVIDERS_LOCK:
+            _LIVE_PROVIDERS.add(self)
 
         logger.info(f"LocalWhisperProvider '{alias}' initialized (model={self.model_name}, device={self.device})")
 
@@ -2102,7 +2149,8 @@ class LocalWhisperProvider(AIProvider):
         device, lease = await self._route_for_the_card()
         if lease is None:
             return await self._transcribe_holding(audio_path, release_if_loaded_here, language, task, None,
-                                                  audio_s=audio_s, with_detail=with_detail)
+                                                  audio_s=audio_s, with_detail=with_detail,
+                                                  purpose=purpose)
         what = purpose or "transcription"
         # L11 (S3e): this call's declared peak, by its length band (the worst band when unknown).
         peak = whisper_vram_mib(self.model_name, audio_s)
@@ -2127,7 +2175,8 @@ class LocalWhisperProvider(AIProvider):
                 try:
                     return await self._transcribe_holding(audio_path, release_if_loaded_here,
                                                           language, task, lease, audio_s=audio_s,
-                                                          device=device, with_detail=with_detail)
+                                                          device=device, with_detail=with_detail,
+                                                          purpose=purpose)
                 finally:
                     runs.pop(id(token), None)
         finally:
@@ -2136,75 +2185,79 @@ class LocalWhisperProvider(AIProvider):
     async def _transcribe_holding(self, audio_path: str, release_if_loaded_here: bool,
                                   language: Optional[str], task: Optional[str],
                                   lease: Optional[Any], audio_s: Optional[float] = None,
-                                  device: Optional[str] = None, with_detail: bool = False) -> Dict[str, Any]:
+                                  device: Optional[str] = None, with_detail: bool = False,
+                                  purpose: Optional[str] = None) -> Dict[str, Any]:
         """The body of `transcribe` once the card is held (`lease`) or not needed (None); `device` is
         the route's, for a load under the lease."""
         # The lock is taken even when the model is loaded, so the use is counted
         # atomically with the load and an unload in progress is waited for.
-        run = object()
-        try:
-            async with self._load_lock:
-                self._refuse_if_retired()
-                loaded_here = not self.model_loaded
-                if loaded_here:
-                    if self._loads_on_the_cpu(device):
-                        # L12 point 3: a load on the CPU is CPU contention too, counted from before it
-                        # starts (Zcode #85, minor), under the lock: a call that waits for it is not.
-                        _CPU_RUNS[id(run)] = self.alias
-                    _, error, cancelled = await self._load_under_the_lease(lease, device)
-                    if error is not None:
-                        if self.is_cpu_twin and not isinstance(error, ModelNotCachedError):
-                            raise TwinDidNotLoad(str(error) or type(error).__name__) from error
-                        raise error
-                    if cancelled:
-                        self._settle_finished_load()
-                        raise asyncio.CancelledError
-                # A reload may have replaced this object while it waited or loaded: count on
-                # the replacement, which holds the shared model state.
-                counted = self._current_owner()
-                if counted is not self:
-                    self._copy_state_to(counted)
-                counted._active_transcriptions += 1
-                counted._drained.clear()
-                counted._cancel_idle_task()
-        except BaseException:
-            _CPU_RUNS.pop(id(run), None)  # a load that failed, was cancelled or was refused counts no more
-            raise
-        try:
-            # The device the model ended up on decides, whatever the load was expected to run on.
-            if counted._device_in_use() == "cpu":
-                _CPU_RUNS[id(run)] = counted.alias  # L12 point 3: CPU contention while it runs
-            else:
+        async with async_log_operation_resources(
+            "transcription", f"{self.alias}:{purpose or 'transcription'}"
+        ):
+            run = object()
+            try:
+                async with self._load_lock:
+                    self._refuse_if_retired()
+                    loaded_here = not self.model_loaded
+                    if loaded_here:
+                        if self._loads_on_the_cpu(device):
+                            # L12 point 3: a load on the CPU is CPU contention too, counted from before it
+                            # starts (Zcode #85, minor), under the lock: a call that waits for it is not.
+                            _CPU_RUNS[id(run)] = self.alias
+                        _, error, cancelled = await self._load_under_the_lease(lease, device)
+                        if error is not None:
+                            if self.is_cpu_twin and not isinstance(error, ModelNotCachedError):
+                                raise TwinDidNotLoad(str(error) or type(error).__name__) from error
+                            raise error
+                        if cancelled:
+                            self._settle_finished_load()
+                            raise asyncio.CancelledError
+                    # A reload may have replaced this object while it waited or loaded: count on
+                    # the replacement, which holds the shared model state.
+                    counted = self._current_owner()
+                    if counted is not self:
+                        self._copy_state_to(counted)
+                    counted._active_transcriptions += 1
+                    counted._drained.clear()
+                    counted._cancel_idle_task()
+            except BaseException:
+                _CPU_RUNS.pop(id(run), None)  # a load that failed, was cancelled or was refused counts no more
+                raise
+            try:
+                # The device the model ended up on decides, whatever the load was expected to run on.
+                if counted._device_in_use() == "cpu":
+                    _CPU_RUNS[id(run)] = counted.alias  # L12 point 3: CPU contention while it runs
+                else:
+                    _CPU_RUNS.pop(id(run), None)
+                overrides = {}
+                if language is not None:
+                    overrides["language"] = language
+                if task is not None:
+                    overrides["task"] = task
+                if _a_positive(audio_s) is not None:
+                    overrides["audio_s"] = audio_s
+                if with_detail:
+                    overrides["with_detail"] = True
+                return await self._transcribe_loaded(audio_path, **overrides)
+            finally:
                 _CPU_RUNS.pop(id(run), None)
-            overrides = {}
-            if language is not None:
-                overrides["language"] = language
-            if task is not None:
-                overrides["task"] = task
-            if _a_positive(audio_s) is not None:
-                overrides["audio_s"] = audio_s
-            if with_detail:
-                overrides["with_detail"] = True
-            return await self._transcribe_loaded(audio_path, **overrides)
-        finally:
-            _CPU_RUNS.pop(id(run), None)
-            owner = counted._current_owner()
-            if owner._active_transcriptions > 0:
-                owner._active_transcriptions -= 1
-            else:
-                logger.error("Whisper '%s' (object %x, called on %x): a transcription ended with no "
-                             "use counted; the counter is kept at 0", owner.alias, id(owner), id(self))
-            if owner._active_transcriptions == 0:
-                owner._drained.set()
-                try:
-                    if release_if_loaded_here and loaded_here:
-                        try:
-                            await owner.unload_if_idle("released")
-                        except Exception:
-                            logger.exception("Whisper '%s': releasing the model after the run failed",
-                                             owner.alias)
-                finally:
-                    owner.schedule_idle_unload()  # also when this await was cancelled
+                owner = counted._current_owner()
+                if owner._active_transcriptions > 0:
+                    owner._active_transcriptions -= 1
+                else:
+                    logger.error("Whisper '%s' (object %x, called on %x): a transcription ended with no "
+                                 "use counted; the counter is kept at 0", owner.alias, id(owner), id(self))
+                if owner._active_transcriptions == 0:
+                    owner._drained.set()
+                    try:
+                        if release_if_loaded_here and loaded_here:
+                            try:
+                                await owner.unload_if_idle("released")
+                            except Exception:
+                                logger.exception("Whisper '%s': releasing the model after the run failed",
+                                                 owner.alias)
+                    finally:
+                        owner.schedule_idle_unload()  # also when this await was cancelled
 
     def _note_length_mismatch(self, audio_s: Optional[float], decoded_s: float) -> None:
         """A WARNING when the estimate's length and the decoded one differ by more than

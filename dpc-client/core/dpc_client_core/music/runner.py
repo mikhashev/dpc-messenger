@@ -153,6 +153,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
 
+from ..resource_snapshot import async_log_operation_resources
+
 from . import job_schemas as js
 from . import provenance as prov
 from . import region_edit as re_
@@ -877,76 +879,77 @@ class MusicJobRunner:
         job = await self._get(job_id)
         if job is None or job["state"] != js.QUEUED or not self.runs(job):
             return
-        if job["type"] == "edit":
-            await self._run_edit(job)
-            return
-        if job["type"] in js.SONG_TYPES:
-            await song_jobs.run_song_job(self, job)
-            return
-        started = False
-        try:
-            while True:
-                fell: Optional[_FallBack] = None
-                key = js.engine_of(job["params"])
-                engine = self.engines.find(key)
-                if engine is None:
-                    logger.error("music: job %s names engine %s, which this DPC has not set up", job_id, key)
-                    reason = f"engine {key!r} is not set up in this DPC; install or configure it and propose the job again"
-                    await (self._fail(job_id, reason) if started else self._refuse(job_id, reason))
-                    return
-                if key == js.ENGINE_YUE2:
-                    try:
-                        seed = await self._yue2_payloads(job)
-                    except (MusicEngineError, MusicJobError) as exc:
-                        # The adapter went missing between the proposal and the run, or a payload
-                        # cannot be written (too large, or an unrecorded earlier file that differs).
-                        why = self._fall_back_why(job, exc, "is no longer offered by the adapters folders")
-                        moved = await self._fall_back(job_id, why, exc.message) if why else None
-                        if moved is None:
-                            await self._refuse(job_id, exc.message)
-                            return
-                        job = moved
-                        continue
-                    lm_body = b""
-                else:
-                    try:
-                        lm_body, seed = await self._lm_payload(job)
-                    except MusicJobError as exc:
-                        await (self._fail(job_id, exc.message) if started else self._refuse(job_id, exc.message))
+        async with async_log_operation_resources("music_job", f"{job_id}:{job['type']}"):
+            if job["type"] == "edit":
+                await self._run_edit(job)
+                return
+            if job["type"] in js.SONG_TYPES:
+                await song_jobs.run_song_job(self, job)
+                return
+            started = False
+            try:
+                while True:
+                    fell: Optional[_FallBack] = None
+                    key = js.engine_of(job["params"])
+                    engine = self.engines.find(key)
+                    if engine is None:
+                        logger.error("music: job %s names engine %s, which this DPC has not set up", job_id, key)
+                        reason = f"engine {key!r} is not set up in this DPC; install or configure it and propose the job again"
+                        await (self._fail(job_id, reason) if started else self._refuse(job_id, reason))
                         return
-                shown = _CardWait(self, job_id, engine.card_lease)
-                try:
-                    # The card first (ADR-052 section 3.2): one lease use for the whole job, asked for while
-                    # the job is queued; no deadline of its own, only the person's cancel ends the wait.
-                    async with engine.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id),
-                                             on_wait=shown, expected_s=js.music_expected_s(job["params"])):
+                    if key == js.ENGINE_YUE2:
+                        try:
+                            seed = await self._yue2_payloads(job)
+                        except (MusicEngineError, MusicJobError) as exc:
+                            # The adapter went missing between the proposal and the run, or a payload
+                            # cannot be written (too large, or an unrecorded earlier file that differs).
+                            why = self._fall_back_why(job, exc, "is no longer offered by the adapters folders")
+                            moved = await self._fall_back(job_id, why, exc.message) if why else None
+                            if moved is None:
+                                await self._refuse(job_id, exc.message)
+                                return
+                            job = moved
+                            continue
+                        lm_body = b""
+                    else:
+                        try:
+                            lm_body, seed = await self._lm_payload(job)
+                        except MusicJobError as exc:
+                            await (self._fail(job_id, exc.message) if started else self._refuse(job_id, exc.message))
+                            return
+                    shown = _CardWait(self, job_id, engine.card_lease)
+                    try:
+                        # The card first (ADR-052 section 3.2): one lease use for the whole job, asked for while
+                        # the job is queued; no deadline of its own, only the person's cancel ends the wait.
+                        async with engine.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id),
+                                                 on_wait=shown, expected_s=js.music_expected_s(job["params"])):
+                            await shown.settled()
+                            await self._run_on_the_card(job_id, job, key, engine, lm_body, seed, started=started)
+                            await self._align_in_the_jobs_use(job_id, engine)
+                    except _Cancelled:
+                        # Cancelled while it waited in the lease line: the wait left the line (`_leaves`).
                         await shown.settled()
-                        await self._run_on_the_card(job_id, job, key, engine, lm_body, seed, started=started)
-                        await self._align_in_the_jobs_use(job_id, engine)
-                except _Cancelled:
-                    # Cancelled while it waited in the lease line: the wait left the line (`_leaves`).
-                    await shown.settled()
-                    self._clear_deferred_align(job_id)
-                    logger.info("music: job %s cancelled while it waited for the card", job_id)
-                except _FallBack as exc:
-                    self._clear_deferred_align(job_id)
-                    fell = exc   # handled once this engine's lease use has ended
-                finally:
-                    # A grant with nothing on the card (the job ended before its engine came up) goes back.
-                    engine.card_lease.release_when_empty("its job ended with no engine running", holds=engine.alive)
-                if fell is None:
-                    await self._finalize_deferred(job_id)
-                    return
-                # The running job moves to the fallback engine, which asks for the card through its own
-                # lease use; the idle engine left behind is let go by the usual exclusive start.
-                moved = None if await self._cancelled(job_id) else await self._fall_back(job_id, fell.why, fell.detail)
-                if moved is None:
-                    if not await self._cancelled(job_id):
-                        await self._fail(job_id, fell.detail)
-                    return
-                job, started = moved, True
-        finally:
-            self._clear_deferred_align(job_id)
+                        self._clear_deferred_align(job_id)
+                        logger.info("music: job %s cancelled while it waited for the card", job_id)
+                    except _FallBack as exc:
+                        self._clear_deferred_align(job_id)
+                        fell = exc   # handled once this engine's lease use has ended
+                    finally:
+                        # A grant with nothing on the card (the job ended before its engine came up) goes back.
+                        engine.card_lease.release_when_empty("its job ended with no engine running", holds=engine.alive)
+                    if fell is None:
+                        await self._finalize_deferred(job_id)
+                        return
+                    # The running job moves to the fallback engine, which asks for the card through its own
+                    # lease use; the idle engine left behind is let go by the usual exclusive start.
+                    moved = None if await self._cancelled(job_id) else await self._fall_back(job_id, fell.why, fell.detail)
+                    if moved is None:
+                        if not await self._cancelled(job_id):
+                            await self._fail(job_id, fell.detail)
+                        return
+                    job, started = moved, True
+            finally:
+                self._clear_deferred_align(job_id)
 
     @staticmethod
     def _adapter_mentioned(name: str, message: str) -> bool:

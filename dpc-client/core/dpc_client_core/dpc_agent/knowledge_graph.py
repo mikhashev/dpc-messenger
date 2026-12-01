@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 from .. import cpu_work as _cpu_work
+from ..resource_snapshot import log_operation_resources, module_tensor_mb as _module_tensor_mb
 from .index_keys import l5_key, l6_key
 
 
@@ -236,6 +237,38 @@ def _warn_if_device_differs(device: Optional[str]) -> None:
         "(one model per process, first caller decides)",
         loaded, device,
     )
+
+
+def loaded_gliner_models() -> List[Dict[str, Any]]:
+    """Read-only snapshot of loaded in-process GLiNER model (never loads or queries CUDA)."""
+    model = _GLINER_MODEL
+    if model is None:
+        return []
+    if _GLINER_GATED:
+        card = _GLINER_CARD
+        device = "cuda" if (card is not None and getattr(card, "on_gpu", False)) else "cpu"
+    else:
+        device = _GLINER_DEVICE or "cpu"
+    if str(device).startswith("cuda"):
+        location = "vram"
+    elif device == "mps":
+        location = "unified"
+    else:
+        location = "ram"
+    tensor_mb = _module_tensor_mb(model)
+    return [
+        {
+            "kind": "gliner",
+            "name": GLINER_MODEL_NAME,
+            "model": GLINER_MODEL_NAME,
+            "location": location,
+            "device": device,
+            "in_process": True,
+            "ram_mb": tensor_mb if location != "vram" else None,
+            "vram_mib": tensor_mb if location == "vram" else None,
+            "pid": os.getpid(),
+        }
+    ]
 
 
 @dataclass
@@ -1762,21 +1795,22 @@ class KnowledgeGraph:
         if not texts:
             return []
 
-        model = _get_gliner_model(getattr(self, "_gliner_device", None))
-        if model is None:
-            return []
+        with log_operation_resources("gliner_pass", f"{len(texts)} texts"):
+            model = _get_gliner_model(getattr(self, "_gliner_device", None))
+            if model is None:
+                return []
 
-        if entity_types is None:
-            entity_types = DEFAULT_ENTITY_TYPES
+            if entity_types is None:
+                entity_types = DEFAULT_ENTITY_TYPES
 
-        usable = [item for item in texts if len(item.get("text", "") or "") >= 20]
-        card = _gliner_card_client()
-        # More than one text is bulk work: a lease-gated model takes one card lease use for it
-        # (ADR-052 3.4, S7); a single text never asks and computes where the model is.
-        stint = (card.stint("entity extraction", len(usable)) if card is not None and len(usable) > 1
-                 else contextlib.nullcontext())
-        with stint:
-            return _predict_entities(model, card, usable, entity_types, len(texts))
+            usable = [item for item in texts if len(item.get("text", "") or "") >= 20]
+            card = _gliner_card_client()
+            # More than one text is bulk work: a lease-gated model takes one card lease use for it
+            # (ADR-052 3.4, S7); a single text never asks and computes where the model is.
+            stint = (card.stint("entity extraction", len(usable)) if card is not None and len(usable) > 1
+                     else contextlib.nullcontext())
+            with stint:
+                return _predict_entities(model, card, usable, entity_types, len(texts))
 
     def persist_extracted_entities(self, entities: List[dict]) -> int:
         """Write Entity nodes + MENTIONS edges for entities produced by
