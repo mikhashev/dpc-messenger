@@ -625,46 +625,18 @@ class GroupTextHandler(MessageHandler):
 
         self.service._processed_message_ids.add(dedup_key)  # bounds itself, oldest out first
 
-        # Relay to group members the sender may not be directly connected to.
-        # In a star topology (B↔A↔C, but B↛C), A must relay B's message to C.
-        # Dedup key already set above prevents relay loops.
         group = self.service.group_manager.get_group(group_id)
-        if blocked_author:
-            self.logger.info(
-                "Group message %s in %s is by blocked node %s: stored, not relayed, wakes nobody",
-                str(message_id)[:8], group_id, blocked_author,
-            )
-        elif group:
-            relay_msg = {"command": "GROUP_TEXT", "payload": payload}
-            for member_id in group.members:
-                if member_id == self.service.p2p_manager.node_id:
-                    continue  # Skip self
-                if member_id == sender_node_id:
-                    continue  # Skip original sender
-                if member_id in self.service.p2p_manager.peers:
-                    try:
-                        await self.service.p2p_manager.send_message_to_peer(member_id, relay_msg)
-                        self.logger.debug(
-                            "Relayed GROUP_TEXT %s from %s to %s",
-                            message_id[:8], sender_node_id[:20], member_id[:20]
-                        )
-                    except Exception as e:
-                        self.logger.error(
-                            "Failed to relay group message to %s: %s", member_id[:20], e
-                        )
 
         # Use sender-provided timestamp if available (v0.20.0)
         timestamp = payload.get("timestamp", datetime.now(timezone.utc).isoformat())
 
-        # Store first, then tell the UI. The order is the whole fix for the
-        # missing numbers: msg_index is assigned when the monitor writes the
-        # record, so a broadcast sent beforehand had nothing to carry and every
-        # message from a peer arrived unnumbered. Both send paths in service.py
-        # already feed the monitor first for exactly this reason.
+        # Persist first, then relay, then tell the UI. Storing before relaying
+        # ensures a stop during relay leaves the first copy on disk so a later
+        # rewrite under the same message_id hits held_copy_conflicts, and assigns
+        # msg_index before broadcast_event runs.
         msg_index = None
+        persisted = False
         try:
-            monitor = self.service._get_or_create_conversation_monitor(group_id)
-
             conv_message = ConvMessage(
                 message_id=message_id,
                 conversation_id=group_id,
@@ -703,13 +675,50 @@ class GroupTextHandler(MessageHandler):
 
             # Buffer message for manual extraction
             await monitor.on_message(conv_message)
-            monitor.save_history()
+            saved = monitor.save_history()
+            persisted = saved is not False
 
             history = monitor.get_message_history()
             if history and history[-1].get("id") == message_id:
                 msg_index = history[-1].get("msg_index")
         except Exception as e:
             self.logger.error("Error in group conversation monitoring: %s", e, exc_info=True)
+            persisted = False
+
+        if not persisted:
+            self.service._processed_message_ids.discard(dedup_key)
+
+        # Relay to group members the sender may not be directly connected to.
+        # In a star topology (B<->A<->C, but B!->C), A must relay B's message to C.
+        # Dedup key already set above prevents relay loops.
+        if blocked_author:
+            self.logger.info(
+                "Group message %s in %s is by blocked node %s: stored, not relayed, wakes nobody",
+                str(message_id)[:8], group_id, blocked_author,
+            )
+        elif not persisted:
+            self.logger.warning(
+                "Skipped relay for group message %s in %s: history was not persisted",
+                str(message_id)[:8], group_id,
+            )
+        elif group:
+            relay_msg = {"command": "GROUP_TEXT", "payload": payload}
+            for member_id in group.members:
+                if member_id == self.service.p2p_manager.node_id:
+                    continue  # Skip self
+                if member_id == sender_node_id:
+                    continue  # Skip original sender
+                if member_id in self.service.p2p_manager.peers:
+                    try:
+                        await self.service.p2p_manager.send_message_to_peer(member_id, relay_msg)
+                        self.logger.debug(
+                            "Relayed GROUP_TEXT %s from %s to %s",
+                            message_id[:8], sender_node_id[:20], member_id[:20]
+                        )
+                    except Exception as e:
+                        self.logger.error(
+                            "Failed to relay group message to %s: %s", member_id[:20], e
+                        )
 
         # Broadcast to UI
         await self.service.local_api.broadcast_event("group_text_received", {
