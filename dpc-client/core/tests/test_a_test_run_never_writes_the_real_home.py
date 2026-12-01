@@ -28,8 +28,6 @@ NOT_GUARDED = {
     "dpc_client_core.managers.local_engine_pin_fetcher",  # `_engine_pins_in_tmp`
     "dpc_client_core.dpc_agent.training.audit_data",
     "dpc_client_core.dpc_agent.training.extract_triples_from_kg",
-    "dpc_client_core.dpc_agent.training.extract_triples_from_markdown",
-    "dpc_client_core.dpc_agent.training.paraphrase_corpus",
     "dpc_client_core.dpc_agent.training.prepare_corpus",
 }
 
