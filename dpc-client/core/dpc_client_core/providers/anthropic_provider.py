@@ -142,12 +142,13 @@ class AnthropicProvider(AIProvider):
             # When thinking is enabled, max_tokens must be > budget_tokens
             effective_max_tokens = self.max_tokens if self.max_tokens else 4096
 
-            # Build API parameters
+            # Build API parameters.
+            # `anthropic>=2` removed `temperature` from `AsyncMessages.create()`,
+            # so configured `temperature` does not apply to Anthropic API calls.
             api_params = {
                 "model": self.model,
                 "max_tokens": effective_max_tokens,
                 "messages": [{"role": "user", "content": prompt}],
-                "temperature": kwargs.get("temperature", self.temperature),
             }
 
             # Add extended thinking if enabled and supported
@@ -231,10 +232,11 @@ class AnthropicProvider(AIProvider):
         content.append({"type": "text", "text": prompt})
 
         try:
+            # `anthropic>=2` removed `temperature` from `AsyncMessages.create()`,
+            # so configured `temperature` does not apply to Anthropic API calls.
             response = await self.client.messages.create(
                 model=self.model,
                 messages=[{"role": "user", "content": content}],
-                temperature=kwargs.get("temperature", self.temperature),
                 max_tokens=kwargs.get("max_tokens", self.max_tokens or 4096)
             )
             self._log_usage(response, "vision")

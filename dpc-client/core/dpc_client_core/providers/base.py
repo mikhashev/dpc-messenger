@@ -801,7 +801,7 @@ def network_client_bounds(config: Dict[str, Any],
     layers multiply, and the one with backoff is the one worth keeping.
 
     `timeout_cls` lets an SDK backed by another HTTP library (e.g.,
-    `anthropic.Timeout` -> `httpx2.Timeout` in `anthropic>=2`) construct its
+    `anthropic.Timeout` -> `httpx2.Timeout` in `anthropic>=1.0.0`) construct its
     native timeout object; defaults to `httpx.Timeout` when omitted.
     """
     if timeout_cls is None:

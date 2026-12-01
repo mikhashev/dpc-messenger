@@ -401,3 +401,94 @@ async def test_the_zai_loop_is_bounded_the_same_way(monkeypatch):
     assert clock.now <= provider.max_retry_seconds, (
         f"budget {provider.max_retry_seconds}s, left at {clock.now}s"
     )
+
+
+def _recording_anthropic_client(captured_calls: list[dict]):
+    """Build a fake AsyncAnthropic-like client that validates kwargs against AsyncMessages.create."""
+    import inspect
+    from types import SimpleNamespace
+    from anthropic.resources.messages.messages import AsyncMessages
+
+    sig = inspect.signature(AsyncMessages.create)
+
+    class _FakeMessages:
+        async def create(self, **kwargs):
+            sig.bind(None, **kwargs)
+            captured_calls.append(kwargs)
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="ok")],
+                usage=None,
+            )
+
+    return SimpleNamespace(messages=_FakeMessages())
+
+
+@pytest.mark.asyncio
+async def test_anthropic_generate_response_arguments_bind_real_sdk_signature(monkeypatch):
+    """AnthropicProvider.generate_response kwargs must bind AsyncMessages.create
+    and omit `temperature` (removed in anthropic>=2) for both plain and thinking calls."""
+    monkeypatch.setenv("TEST_PROVIDER_KEY", "sk-not-a-real-key")
+    from dpc_client_core.providers.anthropic_provider import AnthropicProvider
+
+    plain = AnthropicProvider(
+        "t",
+        {
+            "api_key_env": "TEST_PROVIDER_KEY",
+            "model": "claude-sonnet-4-5",
+            "temperature": 0.7,
+        },
+    )
+    thinking = AnthropicProvider(
+        "t-think",
+        {
+            "api_key_env": "TEST_PROVIDER_KEY",
+            "model": "claude-sonnet-4-5",
+            "temperature": 0.7,
+            "thinking": {"enabled": True, "budget_tokens": 2048},
+        },
+    )
+
+    plain_calls: list[dict] = []
+    thinking_calls: list[dict] = []
+    plain.client = _recording_anthropic_client(plain_calls)
+    thinking.client = _recording_anthropic_client(thinking_calls)
+
+    assert await plain.generate_response("hello", temperature=0.3) == "ok"
+    assert await thinking.generate_response("hello", temperature=0.3) == "ok"
+
+    assert len(plain_calls) == 1
+    assert "temperature" not in plain_calls[0]
+    assert "thinking" not in plain_calls[0]
+
+    assert len(thinking_calls) == 1
+    assert "temperature" not in thinking_calls[0]
+    assert thinking_calls[0]["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+
+
+@pytest.mark.asyncio
+async def test_anthropic_generate_with_vision_arguments_bind_real_sdk_signature(monkeypatch):
+    """AnthropicProvider.generate_with_vision kwargs must bind AsyncMessages.create
+    and omit `temperature` (removed in anthropic>=2)."""
+    monkeypatch.setenv("TEST_PROVIDER_KEY", "sk-not-a-real-key")
+    from dpc_client_core.providers.anthropic_provider import AnthropicProvider
+
+    provider = AnthropicProvider(
+        "t",
+        {
+            "api_key_env": "TEST_PROVIDER_KEY",
+            "model": "claude-sonnet-4-5",
+            "temperature": 0.7,
+        },
+    )
+    calls: list[dict] = []
+    provider.client = _recording_anthropic_client(calls)
+
+    result = await provider.generate_with_vision(
+        "describe",
+        [{"base64": "AQID", "mime_type": "image/png"}],
+        temperature=0.2,
+    )
+
+    assert result == "ok"
+    assert len(calls) == 1
+    assert "temperature" not in calls[0]
