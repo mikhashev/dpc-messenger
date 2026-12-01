@@ -2689,6 +2689,47 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         self.message_buffer.append(message_obj)
         self.full_conversation.append(message_obj)
 
+    def rollback_unsaved_message(
+        self, message_id: str, *, previous_dirty: Optional[bool] = None
+    ) -> bool:
+        """Remove an in-memory message whose history save did not succeed.
+
+        Undoes the in-memory mutations performed by `on_message` / `add_message`
+        for `message_id` (`message_ids`, `message_history`, `message_buffer`,
+        `full_conversation`, and optionally `_history_dirty`) so an in-session
+        retry after storage recovers is not dropped as a duplicate or treated
+        as an already-held record.
+
+        Returns True if any state for `message_id` was removed.
+        """
+        if not message_id:
+            return False
+        removed = False
+        if message_id in self.message_ids:
+            self.message_ids.discard(message_id)
+            removed = True
+        before_hist = len(self.message_history)
+        self.message_history = [
+            m for m in self.message_history if m.get("id") != message_id
+        ]
+        if len(self.message_history) != before_hist:
+            removed = True
+        before_buf = len(self.message_buffer)
+        self.message_buffer = [
+            m for m in self.message_buffer if getattr(m, "message_id", None) != message_id
+        ]
+        if len(self.message_buffer) != before_buf:
+            removed = True
+        before_full = len(self.full_conversation)
+        self.full_conversation = [
+            m for m in self.full_conversation if getattr(m, "message_id", None) != message_id
+        ]
+        if len(self.full_conversation) != before_full:
+            removed = True
+        if removed and previous_dirty is not None:
+            self._history_dirty = previous_dirty
+        return removed
+
     def get_message_history(self) -> List[Dict[str, str]]:
         """Get the full conversation history
 

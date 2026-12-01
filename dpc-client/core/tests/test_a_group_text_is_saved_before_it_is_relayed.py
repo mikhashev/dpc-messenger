@@ -11,8 +11,11 @@ Real `GroupTextHandler`, real disk-backed `ConversationMonitor` (real
 `CommitSigner`, and `RejectedRecordStore`.
 """
 
+import asyncio
 import datetime
+import errno
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +28,7 @@ from dpc_protocol import commit_integrity
 from dpc_protocol.commit_integrity import CommitSigner
 from dpc_protocol.crypto import generate_node_id
 from dpc_protocol.message_signing import PREIMAGE_VERSION, message_content_hash
+from dpc_client_core import conversation_monitor as conversation_monitor_mod
 from dpc_client_core import rejected_records
 from dpc_client_core.conversation_monitor import ConversationMonitor
 from dpc_client_core.message_handlers.group_handler import GroupTextHandler
@@ -67,6 +71,7 @@ class _P2P:
         self.edge_received = []
         self.stop_on_relay = False
         self.on_send = None
+        self.on_send_async = None
 
     async def send_message_to_peer(self, node_id, message):
         self.sent.append((node_id, message))
@@ -74,6 +79,8 @@ class _P2P:
             self.edge_received.append(message["payload"]["text"])
         if self.on_send is not None:
             self.on_send(node_id, message)
+        if self.on_send_async is not None:
+            await self.on_send_async(node_id, message)
         if self.stop_on_relay:
             self.stop_on_relay = False
             raise _ProcessStopped("process stopped mid-relay")
@@ -246,6 +253,7 @@ async def test_a_group_text_is_persisted_before_it_is_relayed_and_numbered_on_br
     )
 
     call_order = []
+    disk_ids_at_broadcast = []
     disk_ids_at_relay = []
 
     orig_save = ConversationMonitor.save_history
@@ -256,23 +264,26 @@ async def test_a_group_text_is_persisted_before_it_is_relayed_and_numbered_on_br
 
     monkeypatch.setattr(ConversationMonitor, "save_history", spy_save)
 
+    def on_broadcast(name, _payload):
+        if name == "group_text_received":
+            call_order.append("broadcast")
+            if history_path.exists():
+                disk_ids_at_broadcast.extend(m["id"] for m in _read_disk_messages(history_path))
+
     def on_send(_peer_id, message):
         if message.get("command") == "GROUP_TEXT":
             call_order.append("relay")
             if history_path.exists():
                 disk_ids_at_relay.extend(m["id"] for m in _read_disk_messages(history_path))
 
-    def on_broadcast(name, _payload):
-        if name == "group_text_received":
-            call_order.append("broadcast")
-
-    receiver.p2p_manager.on_send = on_send
     receiver.local_api.on_broadcast = on_broadcast
+    receiver.p2p_manager.on_send = on_send
 
     payload = _signed_payload(author_id, signer, "hello edge", message_id="m-1")
     await GroupTextHandler(service=receiver).handle(author_id, payload)
 
-    assert call_order == ["save_history", "relay", "broadcast"]
+    assert call_order == ["save_history", "broadcast", "relay"]
+    assert disk_ids_at_broadcast == ["m-1"]
     assert disk_ids_at_relay == ["m-1"]
     assert receiver.p2p_manager.edge_received == ["hello edge"]
 
@@ -283,39 +294,128 @@ async def test_a_group_text_is_persisted_before_it_is_relayed_and_numbered_on_br
 
 
 @pytest.mark.asyncio
-async def test_a_failed_save_does_not_relay_the_unpersisted_record(
+async def test_concurrent_group_texts_broadcast_in_msg_index_order_even_while_relay_waits(
     tmp_path, monkeypatch, store, author
+):
+    author_id, signer = author
+    history_path = tmp_path / "concurrent" / "history.json"
+    receiver = _ReceiverOnDisk(
+        RELAY, [RELAY, author_id, EDGE], monkeypatch, history_path, peers=[EDGE]
+    )
+
+    m1_in_relay = asyncio.Event()
+    m2_broadcasted = asyncio.Event()
+    timeline = []
+
+    def on_broadcast(name, payload):
+        if name == "group_text_received":
+            timeline.append(("broadcast", payload["message_id"], payload["msg_index"]))
+            if payload["message_id"] == "m-2":
+                m2_broadcasted.set()
+
+    async def on_send_async(_peer_id, message):
+        if message.get("command") != "GROUP_TEXT":
+            return
+        msg_id = message["payload"]["message_id"]
+        timeline.append(("relay_start", msg_id))
+        if msg_id == "m-1":
+            m1_in_relay.set()
+            await asyncio.wait_for(m2_broadcasted.wait(), timeout=5.0)
+        timeline.append(("relay_done", msg_id))
+
+    receiver.local_api.on_broadcast = on_broadcast
+    receiver.p2p_manager.on_send_async = on_send_async
+
+    handler = GroupTextHandler(service=receiver)
+    p1 = _signed_payload(author_id, signer, "first", message_id="m-1")
+    p2 = _signed_payload(author_id, signer, "second", message_id="m-2")
+
+    task1 = asyncio.create_task(handler.handle(author_id, p1))
+    await asyncio.wait_for(m1_in_relay.wait(), timeout=5.0)
+
+    # At this point m-1 has persisted and broadcasted, and is suspended inside relay.
+    task2 = asyncio.create_task(handler.handle(author_id, p2))
+    await asyncio.wait_for(asyncio.gather(task1, task2), timeout=5.0)
+
+    ui_events = [p for n, p in receiver.local_api.events if n == "group_text_received"]
+    assert [(e["message_id"], e["msg_index"]) for e in ui_events] == [("m-1", 1), ("m-2", 2)]
+
+    # Verify m-1 broadcasted before its relay completed and m-2 broadcasted before m-1 relay finished.
+    assert timeline.index(("broadcast", "m-1", 1)) < timeline.index(("relay_start", "m-1"))
+    assert timeline.index(("broadcast", "m-2", 2)) < timeline.index(("relay_done", "m-1"))
+
+    disk_messages = _read_disk_messages(history_path)
+    assert [(m["id"], m["msg_index"]) for m in disk_messages] == [("m-1", 1), ("m-2", 2)]
+    assert set(receiver.p2p_manager.edge_received) == {"first", "second"}
+    assert len(receiver.p2p_manager.edge_received) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_save_does_not_relay_the_unpersisted_record(
+    tmp_path, monkeypatch, store, author, caplog
 ):
     author_id, signer = author
     dedup_key = f"{GROUP}:m-1"
 
-    # Case 1: monitor.save_history() returns False.
+    # Case 1: real disk write failure causes save_history() to return False.
     history_path_1 = tmp_path / "case1" / "history.json"
     receiver_1 = _ReceiverOnDisk(
         RELAY, [RELAY, author_id, EDGE], monkeypatch, history_path_1, peers=[EDGE]
     )
     monitor_1 = receiver_1._get_or_create_conversation_monitor(GROUP)
-    orig_save_1 = monitor_1.save_history
-    monkeypatch.setattr(monitor_1, "save_history", lambda: False)
+
+    baseline = _signed_payload(author_id, signer, "baseline", message_id="m-0")
+    await GroupTextHandler(service=receiver_1).handle(author_id, dict(baseline))
+    assert receiver_1.p2p_manager.edge_received == ["baseline"]
+    assert monitor_1._history_dirty is False
+    assert [m["id"] for m in _read_disk_messages(history_path_1)] == ["m-0"]
+
+    orig_atomic_write = conversation_monitor_mod.atomic_write_text
+
+    def failing_atomic_write(_path, _text):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(conversation_monitor_mod, "atomic_write_text", failing_atomic_write)
 
     payload_1 = _signed_payload(author_id, signer, "transfer approved", message_id="m-1")
     await GroupTextHandler(service=receiver_1).handle(author_id, dict(payload_1))
 
-    assert receiver_1.p2p_manager.edge_received == []
+    assert receiver_1.p2p_manager.edge_received == ["baseline"]
     assert dedup_key not in receiver_1._processed_message_ids
-    assert not history_path_1.exists()
+    assert "m-1" not in monitor_1.message_ids
+    assert [m["id"] for m in monitor_1.message_history] == ["m-0"]
+    assert all(m.message_id != "m-1" for m in monitor_1.message_buffer)
+    assert all(m.message_id != "m-1" for m in monitor_1.full_conversation)
+    assert monitor_1._history_dirty is False
+    ui_events_1 = [p for n, p in receiver_1.local_api.events if n == "group_text_received"]
+    assert [(e["message_id"], e["msg_index"]) for e in ui_events_1] == [("m-0", 1)]
+    assert [m["id"] for m in _read_disk_messages(history_path_1)] == ["m-0"]
 
-    # Recover save_history and reload monitor (keeping _processed_message_ids intact).
-    monkeypatch.setattr(monitor_1, "save_history", orig_save_1)
-    receiver_1.conversation_monitors.clear()
+    # Recover disk write and retry m-1 in the same session without clearing conversation_monitors.
+    monkeypatch.setattr(conversation_monitor_mod, "atomic_write_text", orig_atomic_write)
 
     await GroupTextHandler(service=receiver_1).handle(author_id, dict(payload_1))
 
-    assert receiver_1.p2p_manager.edge_received == ["transfer approved"]
-    assert history_path_1.exists()
+    assert receiver_1.p2p_manager.edge_received == ["baseline", "transfer approved"]
     disk_1 = _read_disk_messages(history_path_1)
-    assert [m["id"] for m in disk_1] == ["m-1"]
-    assert disk_1[0]["content"] == "transfer approved"
+    assert [(m["id"], m["msg_index"]) for m in disk_1] == [("m-0", 1), ("m-1", 2)]
+    assert disk_1[1]["content"] == "transfer approved"
+    ui_events_1_after = [p for n, p in receiver_1.local_api.events if n == "group_text_received"]
+    assert [(e["message_id"], e["msg_index"]) for e in ui_events_1_after] == [("m-0", 1), ("m-1", 2)]
+
+    # Verify a fresh monitor loads the persisted chain cleanly without chain errors.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        fresh_monitor = ConversationMonitor(
+            conversation_id=GROUP,
+            participants=[{"node_id": RELAY, "name": "self", "context": "local"}],
+            llm_manager=None,
+        )
+        fresh_monitor._get_history_path = lambda: history_path_1
+        assert fresh_monitor.load_history() is True
+    assert fresh_monitor._chain_rebuilt is False
+    assert [(m["id"], m["msg_index"]) for m in fresh_monitor.message_history] == [("m-0", 1), ("m-1", 2)]
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
 
     # Case 2: monitor.on_message() raises OSError("disk full").
     history_path_2 = tmp_path / "case2" / "history.json"
@@ -348,6 +448,55 @@ async def test_a_failed_save_does_not_relay_the_unpersisted_record(
     assert [m["id"] for m in disk_2] == ["m-1"]
     assert disk_2[0]["content"] == "transfer approved"
     assert [m["id"] for m in monitor_2.message_history] == ["m-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_authors_failed_save_does_not_log_stored_and_retries_in_session(
+    tmp_path, monkeypatch, store, author, caplog
+):
+    author_id, signer = author
+    dedup_key = f"{GROUP}:m-1"
+    history_path = tmp_path / "blocked-fail" / "history.json"
+    receiver = _ReceiverOnDisk(
+        RELAY, [RELAY, author_id, EDGE], monkeypatch, history_path,
+        peers=[EDGE], blocked=[author_id],
+    )
+    monitor = receiver._get_or_create_conversation_monitor(GROUP)
+
+    orig_atomic_write = conversation_monitor_mod.atomic_write_text
+
+    def failing_atomic_write(_path, _text):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(conversation_monitor_mod, "atomic_write_text", failing_atomic_write)
+
+    payload = _signed_payload(author_id, signer, "@Ark blocked post", message_id="m-1")
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        await GroupTextHandler(service=receiver).handle(author_id, dict(payload))
+
+    assert all("stored" not in r.getMessage().lower() for r in caplog.records)
+    assert not history_path.exists()
+    assert receiver.p2p_manager.edge_received == []
+    assert receiver.local_api.events == []
+    assert "m-1" not in monitor.message_ids
+    assert dedup_key not in receiver._processed_message_ids
+
+    # Recover disk write and retry in-session without clearing conversation_monitors.
+    monkeypatch.setattr(conversation_monitor_mod, "atomic_write_text", orig_atomic_write)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        await GroupTextHandler(service=receiver).handle(author_id, dict(payload))
+
+    assert history_path.exists()
+    disk_messages = _read_disk_messages(history_path)
+    assert [m["id"] for m in disk_messages] == ["m-1"]
+    assert disk_messages[0]["msg_index"] == 1
+    ui_events = [p for n, p in receiver.local_api.events if n == "group_text_received"]
+    assert len(ui_events) == 1
+    assert ui_events[0]["msg_index"] == 1
+    assert any("stored, not relayed, wakes nobody" in r.getMessage() for r in caplog.records)
+    assert receiver.p2p_manager.edge_received == []
 
 
 @pytest.mark.asyncio

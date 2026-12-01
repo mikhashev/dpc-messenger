@@ -630,12 +630,14 @@ class GroupTextHandler(MessageHandler):
         # Use sender-provided timestamp if available (v0.20.0)
         timestamp = payload.get("timestamp", datetime.now(timezone.utc).isoformat())
 
-        # Persist first, then relay, then tell the UI. Storing before relaying
-        # ensures a stop during relay leaves the first copy on disk so a later
-        # rewrite under the same message_id hits held_copy_conflicts, and assigns
-        # msg_index before broadcast_event runs.
+        # Persist first, then broadcast to UI, then relay. Storing before
+        # broadcasting and relaying ensures a stop during relay leaves the
+        # first copy on disk so a later rewrite under the same message_id hits
+        # held_copy_conflicts, assigns msg_index before broadcast_event runs,
+        # and delivers UI events in msg_index order without waiting on relay.
         msg_index = None
         persisted = False
+        was_dirty = getattr(monitor, "_history_dirty", None)
         try:
             conv_message = ConvMessage(
                 message_id=message_id,
@@ -687,6 +689,36 @@ class GroupTextHandler(MessageHandler):
 
         if not persisted:
             self.service._processed_message_ids.discard(dedup_key)
+            rollback = getattr(monitor, "rollback_unsaved_message", None)
+            if callable(rollback):
+                rollback(message_id, previous_dirty=was_dirty)
+            if blocked_author:
+                self.logger.warning(
+                    "Group message %s in %s by blocked node %s was not persisted: "
+                    "dropped, not relayed, wakes nobody",
+                    str(message_id)[:8], group_id, blocked_author,
+                )
+            else:
+                self.logger.warning(
+                    "Skipped broadcast and relay for group message %s in %s: history was not persisted",
+                    str(message_id)[:8], group_id,
+                )
+            return None
+
+        # Broadcast to UI before relaying so UI receives messages in persisted msg_index order
+        await self.service.local_api.broadcast_event("group_text_received", {
+            "group_id": group_id,
+            "sender_node_id": sender_node_id,
+            "sender_name": sender_name,
+            "sender_type": payload.get("sender_type", "human"),
+            "agent_owner": payload.get("agent_owner"),
+            "text": text,
+            "message_id": message_id,
+            "timestamp": timestamp,
+            "mentions": payload.get("mentions", []),
+            "verification": verification,
+            "msg_index": msg_index,
+        })
 
         # Relay to group members the sender may not be directly connected to.
         # In a star topology (B<->A<->C, but B!->C), A must relay B's message to C.
@@ -695,11 +727,6 @@ class GroupTextHandler(MessageHandler):
             self.logger.info(
                 "Group message %s in %s is by blocked node %s: stored, not relayed, wakes nobody",
                 str(message_id)[:8], group_id, blocked_author,
-            )
-        elif not persisted:
-            self.logger.warning(
-                "Skipped relay for group message %s in %s: history was not persisted",
-                str(message_id)[:8], group_id,
             )
         elif group:
             relay_msg = {"command": "GROUP_TEXT", "payload": payload}
@@ -719,21 +746,6 @@ class GroupTextHandler(MessageHandler):
                         self.logger.error(
                             "Failed to relay group message to %s: %s", member_id[:20], e
                         )
-
-        # Broadcast to UI
-        await self.service.local_api.broadcast_event("group_text_received", {
-            "group_id": group_id,
-            "sender_node_id": sender_node_id,
-            "sender_name": sender_name,
-            "sender_type": payload.get("sender_type", "human"),
-            "agent_owner": payload.get("agent_owner"),
-            "text": text,
-            "message_id": message_id,
-            "timestamp": timestamp,
-            "mentions": payload.get("mentions", []),
-            "verification": verification,
-            "msg_index": msg_index,
-        })
 
         # Detect @Ark / @CC mentions and route to agents
         if not blocked_author:
