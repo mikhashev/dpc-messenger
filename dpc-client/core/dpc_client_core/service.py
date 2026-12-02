@@ -11274,10 +11274,19 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             # Get thinking/reasoning from last LLM round if available
             thinking_text = None
             thinking_tokens = None
+            thinking_source = None
             if hasattr(agent, '_last_usage') and agent._last_usage:
                 thinking_text = agent._last_usage.get("thinking")
                 if thinking_text:
-                    thinking_tokens = len(thinking_text) // 4  # rough token estimate
+                    reported = agent._last_usage.get("last_thinking_tokens")
+                    if reported is None:
+                        reported = agent._last_usage.get("reasoning_tokens")
+                    if reported is not None:
+                        thinking_tokens = int(reported)
+                        thinking_source = agent._last_usage.get("thinking_source")
+                    else:
+                        thinking_tokens = len(thinking_text) // 4  # rough token estimate
+                        thinking_source = "estimated"
 
             # Get tool_calls from agent trace for collapsible rendering
             _trace = getattr(agent, '_last_trace', None) or {}
@@ -11321,6 +11330,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     "tokens_after_last_response_at": session_state.get("tokens_after_last_response_at"),
                     "thinking": thinking_text,
                     "thinking_tokens": thinking_tokens,
+                    "thinking_source": thinking_source,
                     "tool_calls": clip_tool_calls(tool_calls_for_response) if tool_calls_for_response else [],
                     "user_msg_index": user_msg_index,
                     "assistant_msg_index": assistant_msg_index,
@@ -12044,6 +12054,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 # Include thinking fields if available (v1.4+)
                 "thinking": result.get("thinking"),
                 "thinking_tokens": result.get("thinking_tokens"),
+                "thinking_source": result.get("thinking_source"),
             }
 
             # Phase 7: Add AI response to conversation history. The thinking and

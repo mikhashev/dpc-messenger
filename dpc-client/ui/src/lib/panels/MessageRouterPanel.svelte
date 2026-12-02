@@ -370,6 +370,7 @@
         // v1.4+: Extract thinking fields for reasoning models
         const thinkingContent = message.status === 'OK' ? message.payload.thinking : undefined;
         const thinkingTokenCount = message.status === 'OK' ? message.payload.thinking_tokens : undefined;
+        const thinkingSource = message.status === 'OK' ? message.payload.thinking_source : undefined;
         const toolCallsData = message.status === 'OK' ? (message.payload.tool_calls || []) : [];
         // The record's own mark, read the way a reload reads it (mapBackendMessage).
         const turnEnd = message.status === 'OK' ? turnEndOf(message.payload.turn_end) : undefined;
@@ -437,6 +438,7 @@
                   msg_index: assistantMsgIndex || m.msg_index || 0,
                   thinking: thinkingContent,
                   thinkingTokens: thinkingTokenCount,
+                  thinkingSource,
                   tool_calls: toolCallsData.length > 0 ? toolCallsData : undefined,
                   streamingRaw: capturedStreamingText || undefined,
                   turnEnd,

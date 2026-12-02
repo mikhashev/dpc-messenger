@@ -108,6 +108,7 @@ def _empty_role_entry() -> dict:
         "duration_s": 0.0,
         "counts_source": {"ours": 0, "engine": 0},
         "peer_proved": {"true": 0, "false": 0, "none": 0},
+        "thinking_source": {"engine": 0, "estimated": 0, "none": 0},
         "cost": {}, "cost_reference": {}, "cost_free": 0, "unpriced": 0,
         "tariff": {}, "tariff_unpriceable": 0, "untariffed": 0,
     }
@@ -195,6 +196,7 @@ def test_the_two_sides_of_a_shared_call_each_read_their_own_numbers():
         "prompt_tokens": 1000, "completion_tokens": 500, "duration_s": 4.0,
         "counts_source": {"ours": 1, "engine": 0},
         "peer_proved": {"true": 1, "false": 0, "none": 0},
+        "thinking_source": {"engine": 0, "estimated": 0, "none": 1},
         "cost": {}, "cost_free": 1, "unpriced": 0,
         "tariff": {"EUR": {"amount": pytest.approx(SERVED_AMOUNT), "rows": 1}},
     }
@@ -212,6 +214,7 @@ def test_the_two_sides_of_a_shared_call_each_read_their_own_numbers():
             "prompt_tokens": 400, "completion_tokens": 200, "duration_s": 4.0,
             "counts_source": {"ours": 0, "engine": 2},
             "peer_proved": {"true": 2, "false": 0, "none": 0},
+            "thinking_source": {"engine": 0, "estimated": 0, "none": 2},
             "cost": {}, "unpriced": 2,
             "tariff": {"EUR": {"amount": pytest.approx(CONSUMED_AMOUNT), "rows": 1}},
             "tariff_unpriceable": 1,
@@ -227,6 +230,7 @@ def test_the_two_sides_of_a_shared_call_each_read_their_own_numbers():
             "prompt_tokens": 100, "completion_tokens": 50, "duration_s": 1.0,
             "counts_source": {"ours": 0, "engine": 1},
             "peer_proved": {"true": 0, "false": 0, "none": 1},
+            "thinking_source": {"engine": 0, "estimated": 0, "none": 1},
             "cost": {"USD": {"amount": 0.02, "rows": 1}}, "untariffed": 1,
         },
     }
@@ -343,7 +347,7 @@ def test_the_burn_summary_still_answers_exactly_what_it_did():
     assert set(summary["by_caller"][ALICE]) == {
         "row_count", "prompt_tokens", "completion_tokens", "thinking_tokens",
         "cost", "cost_reference", "cost_free", "unpriced", "peer_proved",
-        "output_includes_thinking",
+        "output_includes_thinking", "thinking_source",
     }
 
 

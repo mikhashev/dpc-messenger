@@ -20,11 +20,13 @@
     formatOwed,
     formatReference,
     formatSpent,
+    formatThinkingLabel,
     formatTokens,
     monthKey,
     monthLabel,
     shapeUsage,
     shiftMonth,
+    thinkingTitle,
     type NamedNode,
     type UsageResponse,
     type UsageView,
@@ -131,7 +133,7 @@
             <span class="numbers-cell muted">
               <span>{row.calls} {row.calls === 1 ? 'call' : 'calls'}</span>
               <span>{formatTokens(row.promptTokens)} in / {formatTokens(row.completionTokens)} out</span>
-              {#if row.thinkingTokens > 0}<span>{formatTokens(row.thinkingTokens)} thinking</span>{/if}
+              {#if row.thinkingTokens > 0}<span title={thinkingTitle(row)}>{formatThinkingLabel(row)}</span>{/if}
               <span title={durationTitle(list.role)}>{formatDuration(row.durationS)} {durationLabel(list.role)}</span>
               {#if list.role === 'served'}
                 <span class="money">owed to this node {formatOwed(row.owed)}</span>

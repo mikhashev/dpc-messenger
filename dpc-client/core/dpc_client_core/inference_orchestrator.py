@@ -189,6 +189,7 @@ class InferenceOrchestrator:
                 # Include thinking fields if available (v1.4+)
                 "thinking": result_data.get("thinking") if isinstance(result_data, dict) else None,
                 "thinking_tokens": result_data.get("thinking_tokens") if isinstance(result_data, dict) else None,
+                "thinking_source": result_data.get("thinking_source") if isinstance(result_data, dict) else None,
             }
         except ConnectionError as e:
             raise ValueError(f"Compute host {compute_host} is not connected") from e

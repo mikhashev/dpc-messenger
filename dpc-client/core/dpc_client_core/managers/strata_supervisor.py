@@ -2034,9 +2034,11 @@ class StrataSupervisor(LlamaServerSupervisor):
     def _check_build_info(self, props: Any) -> None:
         """Strata's version check is `_check_version`, from /metrics."""
 
-    def _expected_engine_version(self) -> str:
-        """The engine version of the running pin: its marker's, else the pinned constant."""
-        if self._pin_root is None or not self.install_is_the_pin():
+    def _expected_engine_version(self) -> Optional[str]:
+        """Expected engine version: pin marker (else constant) in pin mode; live engine in checkout mode."""
+        if not self.install_is_the_pin():
+            return self.engine_version
+        if self._pin_root is None:
             return STRATA_ENGINE_VERSION
         engine = (strata_fetcher.read_marker(self._pin_root) or {}).get("engine")
         version = engine.get("version") if isinstance(engine, dict) else None
@@ -2100,12 +2102,14 @@ class StrataSupervisor(LlamaServerSupervisor):
         # The record outlives the process: no call sent before this launch is in the new engine.
         self._kv_loaded_mono = time.monotonic()
         try:
+            # Clear the previous launch's engine metadata before pre-launch KV sweep so a
+            # checkout restart after a rebuild never sweeps against a stale version.
+            self.engine_version = None
+            self._engine_drafting = None
             # Before the start config, which reads the outcome; the base's own call is skipped.
             await asyncio.to_thread(self._prepare_kv_snapshots)
             self.write_start_config(self.port)
             self.vram_released = None
-            self.engine_version = None
-            self._engine_drafting = None
             try:
                 self._vram_free_before = await asyncio.to_thread(_base._free_vram_mib)
             except Exception:
@@ -2128,6 +2132,7 @@ class StrataSupervisor(LlamaServerSupervisor):
                 # not started again until a person resets it.
                 await self._fail_closed(NO_ENGINE_VERSION, note=_NO_VERSION_NOTE, refused_start=True)
                 raise _base._build_fault(self._refusal())
+            await asyncio.to_thread(self._sweep_kv_for_live_version)
             failed = await self._smoke()
             if failed is not None:
                 body = failed if exit_code_words(failed) else None
@@ -2918,10 +2923,24 @@ class StrataSupervisor(LlamaServerSupervisor):
             self._refuse_a_file_in_the_way(folder)
         super()._prepare_kv_snapshots()
 
+    def _sweep_kv_for_live_version(self) -> None:
+        """In checkout mode, sweep stale-version snapshots once `/metrics` names the live engine."""
+        if self.install_is_the_pin() or not self.engine_version or self._kv_folder_off:
+            return
+        folder = self._kv_folder()
+        if folder is None:
+            return
+        cap = _kv.cap_bytes_of(self.config)
+        _kv.sweep(folder, alias=self.alias, now=time.time(),
+                  expected=self._kv_expected_identity(), cap_bytes=cap)
+
     def _kv_expected_identity(self) -> Dict[str, Any]:
         """Engine version, model and the configured drafter; a key left out is not compared.
         Drafting auto has no drafter key: the engine's refusal at the restore deletes such a file."""
-        identity: Dict[str, Any] = {"engine_version": self._expected_engine_version()}
+        identity: Dict[str, Any] = {}
+        version = self._expected_engine_version()
+        if version:
+            identity["engine_version"] = version
         model = self._kv_model()
         if model:
             identity["model"] = model

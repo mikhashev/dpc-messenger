@@ -940,6 +940,7 @@ def _new_group_entry() -> Dict[str, Any]:
         "unpriced": 0,
         "peer_proved": {"true": 0, "false": 0, "none": 0},
         "output_includes_thinking": {"includes": 0, "excludes": 0, "unknown": 0},
+        "thinking_source": {"engine": 0, "estimated": 0, "none": 0},
     }
 
 
@@ -988,6 +989,9 @@ def _fold(bucket: Dict[str, Any], key: Any, row: Dict[str, Any]) -> None:
     if includes not in OUTPUT_INCLUDES_THINKING:
         includes = "unknown"
     entry["output_includes_thinking"][includes] += 1
+    ts = row.get("thinking_source")
+    ts_key = ts if ts in THINKING_SOURCES else "none"
+    entry["thinking_source"][ts_key] += 1
 
 
 def _within(started_at: Any, since_dt: Optional[datetime], until_dt: Optional[datetime]) -> bool:
@@ -1020,6 +1024,7 @@ def _new_role_entry() -> Dict[str, Any]:
         "duration_s": 0.0,
         "counts_source": {"ours": 0, "engine": 0},
         "peer_proved": {"true": 0, "false": 0, "none": 0},
+        "thinking_source": {"engine": 0, "estimated": 0, "none": 0},
         "cost": {},
         "cost_reference": {},
         "cost_free": 0,
@@ -1066,6 +1071,10 @@ def _fold_role(
     proved = row.get("peer_proved")
     proved_key = "true" if proved is True else "false" if proved is False else "none"
     entry["peer_proved"][proved_key] += 1
+
+    ts = row.get("thinking_source")
+    ts_key = ts if ts in THINKING_SOURCES else "none"
+    entry["thinking_source"][ts_key] += 1
 
     _fold_cost(entry, row)
 

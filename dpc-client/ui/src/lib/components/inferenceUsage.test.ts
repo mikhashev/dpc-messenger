@@ -8,6 +8,7 @@ import {
   formatOwed,
   formatReference,
   formatSpent,
+  formatThinkingLabel,
   formatTokens,
   monthKey,
   monthLabel,
@@ -15,6 +16,7 @@ import {
   parseConsumedKey,
   shapeUsage,
   shiftMonth,
+  thinkingTitle,
   type NamedNode,
   type UsageResponse,
   type WireGroup,
@@ -35,6 +37,7 @@ const group = (over: Partial<WireGroup> = {}): WireGroup => ({
   thinking_tokens: 0,
   duration_s: 4,
   counts_source: { ours: 0, engine: 1 },
+  thinking_source: { engine: 0, estimated: 0, none: 0 },
   peer_proved: { true: 1, false: 0, none: 0 },
   cost: {},
   cost_reference: {},
@@ -442,5 +445,66 @@ describe('a list-price reference is not spend', () => {
 
   it('reads blank where the group carries no reference amount', () => {
     expect(formatReference([])).toBe('');
+  });
+});
+
+describe('thinking_source badges, labels, and tooltips', () => {
+  it('emits no est. thinking badge and omits (est.) when all thinking was engine-counted', () => {
+    const view = shapeUsage({
+      own: {
+        by_alias: {
+          qwen: group({
+            thinking_tokens: 1234,
+            thinking_source: { engine: 47, estimated: 0, none: 0 },
+          }),
+        },
+      },
+    }, NAMES, '2026-09');
+    const row = view.lists[2].rows[0];
+    expect(row.badges).not.toContainEqual(
+      expect.objectContaining({ text: expect.stringContaining('est. thinking') }),
+    );
+    expect(row.thinkingSource).toEqual({ engine: 47, estimated: 0, none: 0 });
+    expect(formatThinkingLabel(row)).toBe('1 234 thinking');
+    expect(thinkingTitle(row)).toBe('Counted by the engine');
+  });
+
+  it('emits est. thinking badge on own, served, and consumed rows and marks label (est.)', () => {
+    const ts = { engine: 0, estimated: 12, none: 0 };
+    expect(badgesOf(group({ thinking_source: ts }), 'own'))
+      .toContainEqual({ kind: 'quota', text: '12 est. thinking' });
+    expect(badgesOf(group({ thinking_source: ts }), 'served'))
+      .toContainEqual({ kind: 'quota', text: '12 est. thinking' });
+    expect(badgesOf(group({ thinking_source: ts }), 'consumed'))
+      .toContainEqual({ kind: 'quota', text: '12 est. thinking' });
+
+    const view = shapeUsage({
+      own: {
+        by_alias: {
+          deepseek: group({ thinking_tokens: 1234, thinking_source: ts }),
+        },
+      },
+    }, NAMES, '2026-09');
+    const row = view.lists[2].rows[0];
+    expect(formatThinkingLabel(row)).toBe('1 234 thinking (est.)');
+    expect(thinkingTitle(row)).toBe('0 engine-counted, 12 estimated (chars/4)');
+  });
+
+  it('marks mixed engine and estimated thinking counts and names both in the tooltip', () => {
+    const ts = { engine: 5, estimated: 3, none: 0 };
+    expect(badgesOf(group({ thinking_source: ts }), 'served'))
+      .toContainEqual({ kind: 'quota', text: '3 est. thinking' });
+
+    const view = shapeUsage({
+      served: {
+        by_caller: {
+          [ALICE]: group({ thinking_tokens: 2500, thinking_source: ts }),
+        },
+      },
+    }, NAMES, '2026-09');
+    const row = view.lists[0].rows[0];
+    expect(formatThinkingLabel(row)).toBe('2 500 thinking (mixed est.)');
+    expect(thinkingTitle(row)).toBe('5 engine-counted, 3 estimated (chars/4)');
+    expect(thinkingTitle({ thinkingSource: { engine: 0, estimated: 0, none: 4 } })).toBe('');
   });
 });

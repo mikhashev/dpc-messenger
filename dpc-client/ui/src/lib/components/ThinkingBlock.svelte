@@ -13,10 +13,11 @@
   interface Props {
     thinking: string;
     tokenCount?: number;
+    tokenSource?: string;
     collapsed?: boolean;
   }
 
-  let { thinking, tokenCount, collapsed = true }: Props = $props();
+  let { thinking, tokenCount, tokenSource, collapsed = true }: Props = $props();
   // Seeded from the prop and owned by the reader afterwards: a later change of
   // `collapsed` must not fold a block someone opened. untrack says that on
   // purpose — reading a prop here otherwise warns about capturing one value.
@@ -34,7 +35,7 @@
       <span class="toggle-icon" aria-hidden="true">{isExpanded ? '▼' : '▶'}</span>
       <span class="thinking-label">Thinking</span>
       {#if tokenCount}
-        <span class="token-count">({tokenCount} tokens)</span>
+        <span class="token-count">({tokenCount} tokens{tokenSource === 'estimated' ? ', estimated' : ''})</span>
       {/if}
     </button>
 

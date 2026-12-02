@@ -564,6 +564,7 @@ async def strata_status(sup: StrataSupervisor, metrics_timeout_s: float = 3.0) -
     launcher only; never starts one."""
     state = _strata_state(sup)
     version = sup.engine_version
+    expected = sup._expected_engine_version()
     failure = dict(sup.failure) if sup.failure else None
     out: Dict[str, Any] = {
         "alias": sup.alias,
@@ -572,8 +573,8 @@ async def strata_status(sup: StrataSupervisor, metrics_timeout_s: float = 3.0) -
         "port": sup.port if state in ("running", "draining", "starting") else None,
         "engine_version": version,
         "pin": strata_pin(),
-        # Against the running pin's own engine version: a retained pin is not a mismatch.
-        "version_matches": None if not version else version == sup._expected_engine_version(),
+        # Against the running pin's own engine version, or a checkout's own live engine.
+        "version_matches": None if (not version or not expected) else version == expected,
         "failure": failure,
         "vram_released": sup.vram_released,
         "last_stop_vram": dict(sup.last_stop_vram),

@@ -291,10 +291,18 @@ class TestStatusCommand:
 
     @pytest.mark.asyncio
     async def test_the_pinned_engine_version_matches_and_another_does_not(self, tmp_path):
-        p = _provider(tmp_path)
+        base = _install(tmp_path) / "strata-base.json"
+        p = StrataProvider("flash", {
+            "type": "strata", "model": "flash",
+            "strata_base_config": str(base), "conversation_cache_mib": 10240,
+        })
         p.supervisor.engine_version = STRATA_ENGINE_VERSION
         [row] = (await CoreService.local_engine_status(_HOST))["strata"]
         assert row["version_matches"] is True
+
+        p.supervisor.engine_version = "0.1.47"
+        [row] = (await CoreService.local_engine_status(_HOST))["strata"]
+        assert row["version_matches"] is False
 
     @pytest.mark.asyncio
     async def test_a_running_launcher_shows_its_metrics_summary(self, tmp_path):
@@ -317,7 +325,7 @@ class TestStatusCommand:
         sup._get = metrics
         [row] = (await CoreService.local_engine_status(_HOST))["strata"]
         assert row["state"] == "running" and row["port"] == 5123
-        assert row["version_matches"] is False
+        assert row["version_matches"] is True
         m = row["metrics"]
         assert m["max_context"] == 261120 and m["images"] is True and m["vram_free_mib"] == 2048
         assert m["conversation_cache"] == {"enabled": True, "budget_mib": 10240, "slots": 4, "parked": 2,

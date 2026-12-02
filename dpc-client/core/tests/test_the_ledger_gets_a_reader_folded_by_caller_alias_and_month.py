@@ -42,6 +42,7 @@ def _empty_group() -> dict:
         "cost": {}, "cost_reference": {}, "cost_free": 0, "unpriced": 0,
         "peer_proved": {"true": 0, "false": 0, "none": 0},
         "output_includes_thinking": {"includes": 0, "excludes": 0, "unknown": 0},
+        "thinking_source": {"engine": 0, "estimated": 0, "none": 0},
     }
 
 
@@ -85,12 +86,14 @@ def test_three_rows_fold_exactly_by_caller_alias_and_month():
         "cost": {"USD": {"amount": 0.01, "rows": 1}}, "unpriced": 0,
         "peer_proved": {"true": 0, "false": 0, "none": 1},
         "output_includes_thinking": {"includes": 0, "excludes": 0, "unknown": 1},
+        "thinking_source": {"engine": 0, "estimated": 0, "none": 1},
     }
     assert result["by_caller"]["dpc-node-alice"] == {
         **_empty_group(), "row_count": 1, "prompt_tokens": 200, "completion_tokens": 100,
         "cost": {}, "unpriced": 1,
         "peer_proved": {"true": 1, "false": 0, "none": 0},
         "output_includes_thinking": {"includes": 0, "excludes": 0, "unknown": 1},
+        "thinking_source": {"engine": 0, "estimated": 0, "none": 1},
     }
 
     ds_flash = result["by_alias"]["ds_flash"]
@@ -106,6 +109,7 @@ def test_three_rows_fold_exactly_by_caller_alias_and_month():
         "cost": {}, "unpriced": 1,
         "peer_proved": {"true": 1, "false": 0, "none": 0},
         "output_includes_thinking": {"includes": 0, "excludes": 0, "unknown": 1},
+        "thinking_source": {"engine": 0, "estimated": 0, "none": 1},
     }
 
     assert set(result["by_month"]) == {"2026-09"}
@@ -150,6 +154,7 @@ def test_a_legacy_row_without_the_new_columns_counts_under_none(tmp_path):
     group = result["by_caller"]["agent_002"]
     assert group["peer_proved"] == {"true": 0, "false": 0, "none": 1}
     assert group["output_includes_thinking"] == {"includes": 0, "excludes": 0, "unknown": 1}
+    assert group["thinking_source"] == {"engine": 0, "estimated": 0, "none": 1}
 
 
 async def test_the_local_api_command_answers_and_refuses_a_malformed_date(tmp_path, monkeypatch):

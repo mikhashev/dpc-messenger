@@ -73,6 +73,7 @@ export type Message = {
   streamingRaw?: string;       // v0.16.0+: Raw streaming text (shown in collapsible)
   thinking?: string;           // Thinking/reasoning content (v1.4+)
   thinkingTokens?: number;     // Tokens used for thinking (v1.4+)
+  thinkingSource?: string;     // How thinkingTokens were counted ('engine' | 'estimated' | 'none')
   mentions?: Mention[];        // @-mentions in group chat messages
   attachments?: MessageAttachment[];
   isError?: boolean;           // Error message styling (v0.19.2+)

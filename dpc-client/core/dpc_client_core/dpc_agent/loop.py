@@ -3066,6 +3066,15 @@ async def run_llm_loop(
                 # Carry forward thinking from each round (last non-empty thinking wins)
                 if msg.get("thinking"):
                     accumulated_usage["thinking"] = msg["thinking"]
+                    if usage.get("reasoning_tokens") is not None:
+                        accumulated_usage["last_thinking_tokens"] = int(usage["reasoning_tokens"])
+                    else:
+                        accumulated_usage.pop("last_thinking_tokens", None)
+                    ts = usage.get("thinking_source")
+                    if ts:
+                        accumulated_usage["thinking_source"] = ts
+                    else:
+                        accumulated_usage.pop("thinking_source", None)
                 # Per-round live strip for the UI counter: speed where the
                 # provider reports it (llama.cpp does, the API providers do
                 # not) plus this round's window occupancy, which every

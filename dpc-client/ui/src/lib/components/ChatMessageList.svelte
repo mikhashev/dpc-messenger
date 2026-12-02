@@ -547,7 +547,7 @@
              `sender: 'ai'`, which is how it fell under a rule written for agents
              and could never draw this block at all. -->
         {#if msg.thinking && showsThinkingBlock(conversationId, isAiSender(msg.sender, msg))}
-          <ThinkingBlock thinking={msg.thinking} tokenCount={msg.thinkingTokens} />
+          <ThinkingBlock thinking={msg.thinking} tokenCount={msg.thinkingTokens} tokenSource={msg.thinkingSource} />
         {/if}
 
         <!-- Message text (hidden for voice attachments with transcription to avoid duplication, v0.15.1+,

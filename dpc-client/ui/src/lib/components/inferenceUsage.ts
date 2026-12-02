@@ -29,6 +29,7 @@ export interface WireGroup {
   thinking_tokens?: number;
   duration_s?: number;
   counts_source?: { ours?: number; engine?: number };
+  thinking_source?: { engine?: number; estimated?: number; none?: number };
   peer_proved?: { true?: number; false?: number; none?: number };
   /** What the calls cost this node, per currency (`node_ledger._fold_cost`).
    *  Excludes `list_price_reference` rows — see `cost_reference`. */
@@ -84,6 +85,12 @@ export interface Owed {
   rows: number;
 }
 
+export interface ThinkingSourceCounts {
+  engine: number;
+  estimated: number;
+  none: number;
+}
+
 export interface UsageRow {
   /** The key the backend grouped by; unique inside its list. */
   key: string;
@@ -98,6 +105,7 @@ export interface UsageRow {
   promptTokens: number;
   completionTokens: number;
   thinkingTokens: number;
+  thinkingSource: ThinkingSourceCounts;
   durationS: number;
   /** This node's own spend on these rows, per currency — empty on a consumed
    *  row by construction: the money stayed with the node that ran the call. */
@@ -211,6 +219,22 @@ export function formatTokens(count: number): string {
   return String(whole).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
 }
 
+/** Label for a row's thinking token count, marking estimated or mixed counts. */
+export function formatThinkingLabel(row: Pick<UsageRow, 'thinkingTokens' | 'thinkingSource'>): string {
+  const base = `${formatTokens(row.thinkingTokens)} thinking`;
+  const { engine, estimated } = row.thinkingSource;
+  if (estimated <= 0) return base;
+  return engine > 0 ? `${base} (mixed est.)` : `${base} (est.)`;
+}
+
+/** Tooltip explaining how a row's thinking tokens were counted. */
+export function thinkingTitle(row: Pick<UsageRow, 'thinkingSource'>): string {
+  const { engine, estimated } = row.thinkingSource;
+  if (estimated > 0) return `${engine} engine-counted, ${estimated} estimated (chars/4)`;
+  if (engine > 0 && estimated === 0) return 'Counted by the engine';
+  return '';
+}
+
 /** An amount of money as its own size asks: cents where there are cents, four
  *  places where a call costs less than one, and never a 0.00 that hides a
  *  charge — a tariff of $0.6 per 1M tokens makes amounts this small. */
@@ -286,6 +310,8 @@ export function badgesOf(group: WireGroup, role: UsageRole): Badge[] {
   const rows = number(group.row_count);
   const recounted = number(group.counts_source?.ours);
   if (recounted > 0) badges.push({ kind: 'quota', text: `${recounted} recounted` });
+  const estimatedThinking = number(group.thinking_source?.estimated);
+  if (estimatedThinking > 0) badges.push({ kind: 'quota', text: `${estimatedThinking} est. thinking` });
   if (role !== 'own') {
     const unpriceable = number(group.tariff_unpriceable);
     if (unpriceable > 0) badges.push({ kind: 'missing', text: `${unpriceable} unpriceable` });
@@ -316,6 +342,11 @@ function rowOf(
     promptTokens: number(group.prompt_tokens),
     completionTokens: number(group.completion_tokens),
     thinkingTokens: number(group.thinking_tokens),
+    thinkingSource: {
+      engine: number(group.thinking_source?.engine),
+      estimated: number(group.thinking_source?.estimated),
+      none: number(group.thinking_source?.none),
+    },
     durationS: number(group.duration_s),
     spent: amountsOf(group.cost),
     reference: amountsOf(group.cost_reference),

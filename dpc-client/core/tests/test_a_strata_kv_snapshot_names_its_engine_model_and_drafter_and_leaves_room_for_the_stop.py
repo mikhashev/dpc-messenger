@@ -20,6 +20,7 @@ import pytest
 from dpc_client_core.managers import kv_snapshots
 from dpc_client_core.managers.llama_server_supervisor import stop_by_hand
 from dpc_client_core.managers.strata_fetcher import STRATA_ENGINE_VERSION
+from dpc_client_core.managers.strata_supervisor import StrataSupervisor
 
 from tests.test_a_strata_save_answered_500_suspends_saving_for_the_launch_and_nothing_else_does import (
     note_owner_call,
@@ -38,14 +39,28 @@ BASE_NATIVE = "D:/models/flash-next-00001-of-00002.gguf"  # the fake install's b
 class TestTheIdentity:
     def test_auto_names_the_engine_and_the_model_and_no_drafter(self, tmp_path):
         sup = saving_strata(tmp_path, tmp_path / "kv")
-        assert sup._kv_expected_identity() == {"engine_version": STRATA_ENGINE_VERSION, "model": BASE_NATIVE}
+        assert sup._kv_expected_identity() == {"model": BASE_NATIVE}
+        sup.engine_version = "0.1.46"
+        assert sup._kv_expected_identity() == {"engine_version": "0.1.46", "model": BASE_NATIVE}
         sup.config["drafting"] = "auto"
         assert "drafter" not in sup._kv_expected_identity()
 
     def test_a_chosen_drafter_and_model_file_are_named(self, tmp_path):
         sup = saving_strata(tmp_path, tmp_path / "kv", drafting="mtp", native_gguf="E:/m/other-00001.gguf")
+        assert sup._kv_expected_identity() == {"model": "E:/m/other-00001.gguf", "drafter": "mtp"}
+        sup.engine_version = "0.1.46"
         assert sup._kv_expected_identity() == {
-            "engine_version": STRATA_ENGINE_VERSION, "model": "E:/m/other-00001.gguf", "drafter": "mtp"}
+            "engine_version": "0.1.46", "model": "E:/m/other-00001.gguf", "drafter": "mtp"}
+
+    def test_pin_alias_names_the_pinned_engine_version_before_launch(self, tmp_path):
+        pin_sup = StrataSupervisor(ALIAS, {
+            "strata_base_config": "strata-base.json",
+            "conversation_cache_mib": 10240,
+            "slot_save_path": str(tmp_path / "kv"),
+            "native_gguf": "E:/m/other-00001.gguf",
+        })
+        assert pin_sup._kv_expected_identity() == {
+            "engine_version": STRATA_ENGINE_VERSION, "model": "E:/m/other-00001.gguf"}
 
     def test_with_auto_the_entry_records_the_drafter_the_engine_reported(self, tmp_path):
         sup = saving_strata(tmp_path, tmp_path / "kv")
@@ -79,7 +94,7 @@ class TestTheIdentity:
             (folder / name).write_bytes(b"\0" * 16)
             entry = kv_snapshots.new_entry(
                 file=name, alias=ALIAS, engine="strata",
-                identity={"engine_version": STRATA_ENGINE_VERSION, "model": BASE_NATIVE, "drafter": drafter},
+                identity={"engine_version": "0.1.46", "model": BASE_NATIVE, "drafter": drafter},
                 record={"agent_id": "a1", "conversation_id": name}, n_saved=10, nbytes=16, save_ms=1,
                 now=time.time())
             assert kv_snapshots.add_entry(folder, entry, cap_bytes=1 << 30)
