@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import src from './ProvidersEditor.svelte?raw';
 import {
-  LOOP_ADAPTER_LABEL, LOOP_ADAPTER_HELP, LOOP_PASSES_LABEL, LOOP_PASSES_HELP,
+  LOOP_ADAPTER_LABEL, LOOP_ADAPTER_HELP, LOOP_PASSES_LABEL, LOOP_PASSES_HELP, loopExtraArgsNote,
 } from '../utils/strataFields';
 
 // Same approach as strataEngineBackendField.test.ts: no mount harness, so read the
@@ -91,5 +91,56 @@ describe('Strata looped adapter fields', () => {
       + 'release does not know it.');
     expect(LOOP_PASSES_LABEL).toBe('Loop passes (--loop-passes)');
     expect(LOOP_PASSES_HELP).toBe('How many passes the looped adapter runs: 2 to 8. Empty: the engine default, 2.');
+  });
+
+  it('disables passes when no adapter is set (unless clearing a stale value) and shows the extra-args warning', () => {
+    const at = src.indexOf('id="strata-loop-passes-{i}"');
+    const divStart = src.lastIndexOf('<div class="form-group">', at);
+    const divEnd = src.indexOf('</div>', at);
+    const b = src.slice(divStart, divEnd);
+    expect(b).toContain('disabled={!sp.strata_loop_adapter && sp.strata_loop_passes == null}');
+    const helpAt = b.indexOf('{LOOP_PASSES_HELP}');
+    const warnAt = b.indexOf('<p class="help-text warn">{loopExtraArgsNote(sp.extra_args)}</p>');
+    expect(warnAt).toBeGreaterThan(helpAt);
+    expect(b).toContain('{#if loopExtraArgsNote(sp.extra_args)}');
+  });
+
+  it('renders Looped adapter in Display Mode right after Base config', () => {
+    const dispStart = src.indexOf("{#if provider.type === 'strata'}");
+    expect(dispStart).toBeGreaterThan(0);
+    const dispEnd = src.indexOf('{/if}', src.indexOf('{@render strataStatus(provider.alias)}', dispStart));
+    const disp = src.slice(dispStart, dispEnd);
+    const baseAt = disp.indexOf('<strong>Base config:</strong>');
+    const loopAt = disp.indexOf('<strong>Looped adapter:</strong>');
+    const cacheAt = disp.indexOf('<strong>Conversation cache:</strong>');
+    expect(loopAt).toBeGreaterThan(baseAt);
+    expect(loopAt).toBeLessThan(cacheAt);
+    expect(disp).toContain('{#if provider.strata_loop_adapter}');
+    expect(disp).toContain('{provider.strata_loop_adapter}');
+    expect(disp).toContain('provider.strata_loop_passes != null');
+    expect(disp).toContain('(2 passes, engine default)');
+  });
+});
+
+describe('loopExtraArgsNote', () => {
+  it('is empty for clean, empty, null, or undefined extra_args', () => {
+    expect(loopExtraArgsNote(undefined)).toBe('');
+    expect(loopExtraArgsNote(null)).toBe('');
+    expect(loopExtraArgsNote([])).toBe('');
+    expect(loopExtraArgsNote(['--spec', '4', '--loop-adapter-other'])).toBe('');
+  });
+
+  it('detects exact tokens and = prefix forms for --loop-adapter and --loop-passes', () => {
+    const adapterOnly = loopExtraArgsNote(['--loop-adapter', 'D:/loop.safetensors']);
+    expect(adapterOnly).toContain('--loop-adapter');
+    expect(adapterOnly).not.toContain('--loop-passes');
+
+    const passesEq = loopExtraArgsNote([' --loop-passes=4 ']);
+    expect(passesEq).toContain('--loop-passes');
+    expect(passesEq).not.toContain('--loop-adapter');
+
+    const both = loopExtraArgsNote(['--loop-adapter=a.safetensors', '--loop-passes', '6']);
+    expect(both).toContain('--loop-adapter and --loop-passes');
+    expect(both).toContain('override');
   });
 });

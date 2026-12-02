@@ -68,6 +68,9 @@ _STRATA_FLAG_KEYS = (
     "control_vector_file",
     # The engine DPC's own install runs (`strata_fetcher.resolve_engine_backend`).
     "strata_engine_backend",
+    # Changing either changes the engine argv, so a reload must restart rather than
+    # adopt the running launcher.
+    "strata_loop_adapter", "strata_loop_passes",
 )
 
 

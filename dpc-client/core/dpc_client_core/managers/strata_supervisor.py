@@ -683,10 +683,15 @@ def strata_config_errors(config: Dict[str, Any], check_paths: bool = False) -> L
     if passes is not None and (isinstance(passes, bool) or not isinstance(passes, int)
                                or not 2 <= passes <= 8):
         errors.append(f"strata_loop_passes: expected an integer 2..8, got {passes!r}")
+    has_loop_adapter = bool(str(config.get("strata_loop_adapter") or "").strip())
+    if passes is not None and not has_loop_adapter:
+        errors.append(
+            "strata_loop_passes needs strata_loop_adapter: --loop-passes applies only when a looped adapter is set"
+        )
     # Without an install dir the pin's engine runs, and the pin (Strata v0.2.20,
     # engine 0.1.66) does not know --loop-adapter: the flag needs an engine build of
     # your own, which only a Strata folder (strata_install_dir) runs.
-    if config.get("strata_loop_adapter") and not config.get("strata_install_dir"):
+    if has_loop_adapter and not config.get("strata_install_dir"):
         errors.append(
             "strata_loop_adapter needs strata_install_dir: the pinned engine "
             f"{STRATA_ENGINE_VERSION} of Strata {STRATA_RELEASE_TAG} does not know "
@@ -716,6 +721,9 @@ def strata_config_errors(config: Dict[str, Any], check_paths: bool = False) -> L
         slot = config.get("slot_save_path")
         if slot and slot_save_path_error(slot) is None and Path(slot).exists() and not Path(slot).is_dir():
             errors.append(f"slot_save_path: {slot} exists and is not a folder")
+        adapter = config.get("strata_loop_adapter")
+        if adapter and str(adapter).strip() and Path(str(adapter)).exists() and not Path(str(adapter)).is_file():
+            errors.append(f"strata_loop_adapter: {adapter} exists and is not a file")
         block_error = vision_elastic_needs_a_block(config)
         if block_error:
             errors.append(block_error)
@@ -1532,10 +1540,10 @@ class StrataSupervisor(LlamaServerSupervisor):
         # engine build knows the flag (the save refuses the pin without an install
         # dir); the base config never carries it, so _set_flag is an append here too.
         # Passes stay unwritten when unset: the engine's own default (2) applies.
-        if c.get("strata_loop_adapter"):
+        if str(c.get("strata_loop_adapter") or "").strip():
             args = _set_flag(args, "--loop-adapter", c["strata_loop_adapter"])
-        if c.get("strata_loop_passes") is not None:
-            args = _set_flag(args, "--loop-passes", c["strata_loop_passes"])
+            if c.get("strata_loop_passes") is not None:
+                args = _set_flag(args, "--loop-passes", c["strata_loop_passes"])
 
         args += [str(a) for a in (c.get("extra_args") or [])]
         cfg["args"] = args
@@ -1731,7 +1739,7 @@ class StrataSupervisor(LlamaServerSupervisor):
     def _say_the_loop_overrides(self) -> None:
         """Once per start: an `extra_args` flag that overrides the Loop fields."""
         tokens = [str(a) for a in (self.config.get("extra_args") or [])]
-        flags = [f for f in _LOOP_FLAGS if f in tokens]
+        flags = [f for f in _LOOP_FLAGS if any(t == f or t.startswith(f + "=") for t in tokens)]
         if flags:
             logger.warning(
                 "strata[%s]: extra_args carries %s, which overrides the alias fields "

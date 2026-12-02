@@ -47,7 +47,7 @@
     strataWindowHint, draftingSelectValue, draftingFromSelect, draftingHelp, DRAFTING_AUTO_LABEL,
     STRATA_DRAFTING_CHOICES, pictureReaderSelectValue, PICTURE_READER_OPTIONS, pictureReaderHelp,
     engineDraftingLine, SSD_TIER_LABEL, SSD_TIER_HINT, ssdTierExtraArgsNote,
-    LOOP_ADAPTER_LABEL, LOOP_ADAPTER_HELP, LOOP_PASSES_LABEL, LOOP_PASSES_HELP,
+    LOOP_ADAPTER_LABEL, LOOP_ADAPTER_HELP, LOOP_PASSES_LABEL, LOOP_PASSES_HELP, loopExtraArgsNote,
   } from '$lib/utils/strataFields';
 
   export let open: boolean = false;
@@ -3604,10 +3604,14 @@
                           max="8"
                           step="1"
                           value={sp.strata_loop_passes ?? ''}
+                          disabled={!sp.strata_loop_adapter && sp.strata_loop_passes == null}
                           on:input={(e) => setNum(i, 'strata_loop_passes', e.currentTarget.value)}
                           placeholder="default 2"
                         />
                         <p class="help-text">{LOOP_PASSES_HELP}</p>
+                        {#if loopExtraArgsNote(sp.extra_args)}
+                          <p class="help-text warn">{loopExtraArgsNote(sp.extra_args)}</p>
+                        {/if}
                       </div>
 
                       <h4 class="strata-subhead">Model files (paths chosen directly)</h4>
@@ -4564,6 +4568,9 @@
                     {#if provider.type === 'strata'}
                       <p><strong>Strata folder:</strong> {provider.strata_install_dir || '—'}</p>
                       <p><strong>Base config:</strong> {provider.strata_base_config || '—'}</p>
+                      {#if provider.strata_loop_adapter}
+                        <p><strong>Looped adapter:</strong> {provider.strata_loop_adapter}{provider.strata_loop_passes != null ? ` (${provider.strata_loop_passes} passes)` : ' (2 passes, engine default)'}</p>
+                      {/if}
                       <p><strong>Conversation cache:</strong>
                         {provider.conversation_cache_mib != null ? `${provider.conversation_cache_mib.toLocaleString()} MiB` : 'not set (required)'}
                         {provider.conversation_cache_slots != null ? ` / ${provider.conversation_cache_slots} conversations` : ''}</p>

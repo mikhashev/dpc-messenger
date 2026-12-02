@@ -385,6 +385,21 @@ export const LOOP_ADAPTER_HELP =
 export const LOOP_PASSES_LABEL = 'Loop passes (--loop-passes)';
 export const LOOP_PASSES_HELP = 'How many passes the looped adapter runs: 2 to 8. Empty: the engine default, 2.';
 
+const LOOP_FLAGS = ['--loop-adapter', '--loop-passes'] as const;
+
+/**
+ * The note under the loop fields when `extra_args` names one of their flags: those come last and
+ * win, so the fields are not what the engine gets. Empty when no such flag is there.
+ */
+export function loopExtraArgsNote(extraArgs: string[] | null | undefined): string {
+  if (!Array.isArray(extraArgs) || extraArgs.length === 0) return '';
+  const tokens = extraArgs.map((t) => String(t).trim());
+  const named = LOOP_FLAGS.filter((f) => tokens.some((t) => t === f || t.startsWith(`${f}=`)));
+  if (named.length === 0) return '';
+  return `Extra flags carry ${named.join(' and ')}: they come after these fields and override them. `
+    + 'Remove them there and set the values here.';
+}
+
 /**
  * The note under Context Window on a strata alias left unset. The backend then takes the
  * running engine's report, and until one runs the start config's --max-context.
