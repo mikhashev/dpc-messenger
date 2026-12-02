@@ -1547,6 +1547,14 @@ class StrataSupervisor(LlamaServerSupervisor):
 
         args += [str(a) for a in (c.get("extra_args") or [])]
         cfg["args"] = args
+        # The alias's `model` is what DPC sends in /v1/chat/completions,
+        # /v1/messages/count_tokens, and the start smoke. Strata's launcher only
+        # serves `model_name` (and `aliases`) from the start config and 404s on
+        # anything else, so renaming `model` in the UI must carry into the start
+        # config rather than leaving the base config's old `model_name`.
+        alias_model = str(c.get("model") or "").strip()
+        if alias_model:
+            cfg["model_name"] = alias_model
         cfg.setdefault("cwd", str(self.install_dir()))  # the pin's is set above
         # The base config's log sits in the install; DPC's start writes its own.
         cfg["log"] = str(self._engine_log_path)

@@ -71,6 +71,10 @@ _STRATA_FLAG_KEYS = (
     # Changing either changes the engine argv, so a reload must restart rather than
     # adopt the running launcher.
     "strata_loop_adapter", "strata_loop_passes",
+    # Changing `model` changes `cfg["model_name"]` served by Strata's launcher, so
+    # a reload must restart rather than adopt the old launcher (which would 404
+    # on the new model name).
+    "model",
 )
 
 
