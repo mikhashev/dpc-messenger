@@ -52,8 +52,18 @@ class FaissIndex:
         self._index = None
         self._chunks: List[dict] = []
         self._header = IndexHeader(model_name=model_name, dimensions=dimensions)
+        self._dimensions_in_header = True
         self._index_path = index_dir / "vectors.faiss" if index_dir else None
         self._meta_path = index_dir / "index_meta.json" if index_dir else None
+
+    def set_dimensions(self, dimensions: int) -> None:
+        """Set vector width before first write when it was deferred at init."""
+        if dimensions > 0 and (self._index is None or self.total_vectors == 0):
+            dim = int(dimensions)
+            if self._index is not None and self._index.d != dim:
+                self._index = None
+            self._header.dimensions = dim
+            self._dimensions_in_header = True
 
     def _ensure_index(self):
         if self._index is None:
@@ -174,6 +184,7 @@ class FaissIndex:
         try:
             data = json.loads(self._meta_path.read_text(encoding="utf-8"))
             h = data.get("header", {})
+            self._dimensions_in_header = bool((h.get("dimensions") or 0) > 0)
             self._header = IndexHeader(**{k: v for k, v in h.items() if k in IndexHeader.__dataclass_fields__})
             self._chunks = data.get("chunks", [])
             if self._index_path.exists():
@@ -193,6 +204,8 @@ class FaissIndex:
                 )
                 self.clear()
                 return False
+            if self._index is not None and (self._header.dimensions or 0) <= 0:
+                self._header.dimensions = int(self._index.d)
             return True
         except Exception as e:
             log.warning("Failed to load FAISS index: %s", e)
@@ -210,9 +223,10 @@ class FaissIndex:
         stored_window = self._header.max_tokens
         if max_tokens is not None and stored_window is not None and int(stored_window) != int(max_tokens):
             return True
-        stored_dim = self._header.dimensions
-        if dimensions is not None and stored_dim and int(stored_dim) != int(dimensions):
-            return True
+        if self._dimensions_in_header:
+            stored_dim = self._header.dimensions
+            if dimensions is not None and stored_dim and int(stored_dim) != int(dimensions):
+                return True
         return False
 
     def clear(self) -> None:

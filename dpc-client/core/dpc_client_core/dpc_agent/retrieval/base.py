@@ -133,6 +133,10 @@ class VectorIndex(ABC):
         """
         return False
 
+    def set_dimensions(self, dimensions: int) -> None:
+        """Set vector width before first write when it was deferred at init."""
+        pass
+
 
 class TextIndex(ABC):
     """Text/BM25 index backend (bm25s / Grafeo native BM25 / etc).

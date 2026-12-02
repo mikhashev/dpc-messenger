@@ -77,13 +77,16 @@ def test_a_legacy_file_is_migrated_once_and_the_second_start_un_doubles_nothing(
 
 
 def test_a_file_with_nothing_to_migrate_gains_only_the_mark_lines(tmp_path, caplog):
+    from dpc_client_core.settings import _SEEDED_KEYS
+
     lines = ["# D-PC Client Configuration", "", "[hub]",
-             "url = http://localhost:8000  # the hub", "", "[local_transcription]"]
-    lines += [f"{key} = {value}" for key, value in (
-        ("idle_unload_s", "300"), ("queue_wait_s", "600"), ("cpu_max_s", "600"),
-        ("cpu_max_audio_s", "300"), ("cpu_contention_factor", "1.0"),
-        ("max_duration_seconds", ""))]
-    lines += ["", "[music]", "auto_align_lyrics = true", "default_engine = yue2"]
+             "url = http://localhost:8000  # the hub"]
+    seeded_by_section: dict[str, list[tuple[str, str]]] = {}
+    for (section, key), (value, _comment) in _SEEDED_KEYS.items():
+        seeded_by_section.setdefault(section, []).append((key, value))
+    for section, pairs in seeded_by_section.items():
+        lines += ["", f"[{section}]"]
+        lines += [f"{key} = {value}" for key, value in pairs]
     text = "\r\n".join(lines) + "\r\n"  # the file's own convention is CRLF
     (tmp_path / "config.ini").write_bytes(text.encode("utf-8"))
 

@@ -18,6 +18,7 @@ import contextlib
 import json
 import logging
 import pathlib
+import sys
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from ..dpc_agent.agent import DpcAgent, AgentConfig, TELEGRAM_OWNER_MESSAGE_SOURCE
@@ -528,7 +529,10 @@ class DpcAgentManager:
                             import time
                             from pathlib import Path
                             import os
-                            from dpc_client_core.dpc_agent.memory import EmbeddingCacheCounters, get_embedding_provider
+                            from dpc_client_core.dpc_agent.index_meta import read_meta, write_meta
+                            from dpc_client_core.dpc_agent.memory import (
+                                EmbeddingCacheCounters, KNOWN_EMBEDDING_DIMENSIONS, get_embedding_provider,
+                            )
                             from dpc_client_core.dpc_agent.retrieval import (
                                 TextAddItem, VectorAddItem, make_backend_for_agent,
                             )
@@ -551,10 +555,19 @@ class DpcAgentManager:
                                 provider.max_tokens = int(mem_cfg.max_tokens)
                                 if provider._model is not None:
                                     provider._apply_token_limit()
+                            meta_path = index_dir / "index_meta.json"
+                            old_meta = read_meta(meta_path)
+                            stored_dim = int((old_meta.get("header") or {}).get("dimensions") or 0)
+                            if stored_dim > 0:
+                                initial_dims = stored_dim
+                            elif getattr(provider, "_model", None) is not None:
+                                initial_dims = provider.dimensions
+                            else:
+                                initial_dims = KNOWN_EMBEDDING_DIMENSIONS.get(_actual_model, 0)
                             backend = make_backend_for_agent(
                                 agent_root,
                                 model_name=_actual_model,
-                                dimensions=provider.dimensions,
+                                dimensions=initial_dims,
                             )
 
                             knowledge_dir = agent_root / "knowledge"
@@ -637,14 +650,6 @@ class DpcAgentManager:
                                 except Exception as e:
                                     log.debug("Extended paths indexing skipped: %s", e)
 
-                            import json as _json
-                            meta_path = index_dir / "index_meta.json"
-                            old_meta: dict = {}
-                            if meta_path.exists():
-                                try:
-                                    old_meta = _json.loads(meta_path.read_text(encoding="utf-8"))
-                                except Exception:
-                                    old_meta = {}
                             old_hashes: dict = old_meta.get("file_hashes", {}) if isinstance(old_meta, dict) else {}
                             # An index written before the backend marker existed carries
                             # no opinion about who built it. Stamp it once, without a
@@ -713,7 +718,7 @@ class DpcAgentManager:
                             # provider is a process-wide singleton shared with every other
                             # agent's pass, so anything per-pass lives here, never on it.
                             cache_counters = EmbeddingCacheCounters()
-                            embed_device = provider.device
+                            embed_device = "none"
 
                             from dpc_client_core.dpc_agent.indexing_pipeline import (
                                 IndexRepair, repair_before_embedding,
@@ -731,6 +736,26 @@ class DpcAgentManager:
                                     backend, index_dir, collected, to_embed,
                                     old_hashes, removed_files, self.agent_id,
                                 )
+                            if to_embed:
+                                actual_dims = provider.dimensions
+                                embed_device = provider.device
+                                if not needs_full_rebuild and backend.vector.needs_rebuild(
+                                    _actual_model,
+                                    max_tokens=int(provider.max_tokens),
+                                    dimensions=actual_dims,
+                                ):
+                                    log.info(
+                                        "[%s] Memory index dimensions/settings mismatch (target dim=%d), forcing full rebuild",
+                                        self.agent_id, actual_dims,
+                                    )
+                                    needs_full_rebuild = True
+                                    backend.vector.clear()
+                                    backend.text.clear()
+                                    text_only_docs = []
+                                    unchanged = []
+                                    to_embed = [(sf, dt, m) for sf, dt, m, _layer in collected]
+                                if needs_full_rebuild or backend.vector.total_items == 0:
+                                    backend.vector.set_dimensions(actual_dims)
                             # Said at the start, not only at the end: a pass killed mid-flight
                             # never reaches the summary, and its scale is what the kill was
                             # about. One embedding per file, so documents are the whole count.
@@ -750,35 +775,37 @@ class DpcAgentManager:
                                     backend.text.begin_batch()
                                 try:
                                     # Text rows only, from the document: no embedding.
-                                    backend.text.add([TextAddItem(text=t, meta=m)
-                                                      for t, m in text_only_docs])
-                                    # One card lease use for the whole pass on a lease-gated model
-                                    # (ADR-052 3.4): the card when it is free, the CPU otherwise.
-                                    with bulk_embedding(provider, [t for _, t, _ in to_embed],
-                                                        "index rebuild" if needs_full_rebuild else "index update") as stint_device:
-                                        # What the stint yields is where this pass's bulk work
-                                        # starts — cuda only when the lease was actually
-                                        # granted, cpu otherwise. A provider that is not an
-                                        # EmbeddingProvider yields nothing and the resolved
-                                        # setting stands in.
-                                        embed_device = stint_device or embed_device
-                                        for batch_start in range(0, len(to_embed), BATCH_SIZE):
-                                            if self._stop_event.is_set():
-                                                log.info("Per-file indexing interrupted by shutdown at batch %d/%d", batch_start, len(to_embed))
-                                                break
-                                            batch = to_embed[batch_start:batch_start + BATCH_SIZE]
-                                            batch_texts = [t for _, t, _ in batch]
-                                            batch_metas = [m for _, _, m in batch]
-                                            vectors = np.array(provider.embed_batch(batch_texts, counters=cache_counters), dtype=np.float32)
-                                            backend.vector.add([
-                                                VectorAddItem(vector=vec.reshape(1, -1), meta=meta)
-                                                for vec, meta in zip(vectors, batch_metas)
-                                            ])
-                                            backend.text.add([
-                                                TextAddItem(text=t, meta=m)
-                                                for t, m in zip(batch_texts, batch_metas)
-                                            ])
-                                            embedded += len(batch)
+                                    if text_only_docs:
+                                        backend.text.add([TextAddItem(text=t, meta=m)
+                                                          for t, m in text_only_docs])
+                                    if to_embed:
+                                        # One card lease use for the whole pass on a lease-gated model
+                                        # (ADR-052 3.4): the card when it is free, the CPU otherwise.
+                                        with bulk_embedding(provider, [t for _, t, _ in to_embed],
+                                                            "index rebuild" if needs_full_rebuild else "index update") as stint_device:
+                                            # What the stint yields is where this pass's bulk work
+                                            # starts — cuda only when the lease was actually
+                                            # granted, cpu otherwise. A provider that is not an
+                                            # EmbeddingProvider yields nothing and the resolved
+                                            # setting stands in.
+                                            embed_device = stint_device or embed_device
+                                            for batch_start in range(0, len(to_embed), BATCH_SIZE):
+                                                if self._stop_event.is_set():
+                                                    log.info("Per-file indexing interrupted by shutdown at batch %d/%d", batch_start, len(to_embed))
+                                                    break
+                                                batch = to_embed[batch_start:batch_start + BATCH_SIZE]
+                                                batch_texts = [t for _, t, _ in batch]
+                                                batch_metas = [m for _, _, m in batch]
+                                                vectors = np.array(provider.embed_batch(batch_texts, counters=cache_counters), dtype=np.float32)
+                                                backend.vector.add([
+                                                    VectorAddItem(vector=vec.reshape(1, -1), meta=meta)
+                                                    for vec, meta in zip(vectors, batch_metas)
+                                                ])
+                                                backend.text.add([
+                                                    TextAddItem(text=t, meta=m)
+                                                    for t, m in zip(batch_texts, batch_metas)
+                                                ])
+                                                embedded += len(batch)
                                 finally:
                                     if hasattr(backend.text, "end_batch"):
                                         backend.text.end_batch()
@@ -807,7 +834,6 @@ class DpcAgentManager:
                             if to_embed or removed_files or needs_full_rebuild or _needs_backend_stamp or repair.needed:
                                 backend.save()
                                 try:
-                                    from ..dpc_agent.index_meta import read_meta, write_meta
                                     # Re-read rather than reuse the snapshot taken at the
                                     # top of this run: backend.save() has just written a
                                     # fresh chunks list into the same file, and writing
@@ -878,12 +904,13 @@ class DpcAgentManager:
                                 log.warning("Knowledge graph build failed (non-fatal): %s", e)
 
                             # Release embedding activations; singleton model stays loaded
-                            try:
-                                import torch
-                                if torch.cuda.is_available():
-                                    torch.cuda.empty_cache()
-                            except Exception:
-                                pass
+                            if embedded > 0 and "torch" in sys.modules:
+                                try:
+                                    import torch
+                                    if torch.cuda.is_available():
+                                        torch.cuda.empty_cache()
+                                except Exception:
+                                    pass
 
                         except ModelNotCachedError as e:
                             # What the user sees: nothing — index rebuild is skipped

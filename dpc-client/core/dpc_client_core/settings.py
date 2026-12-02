@@ -149,6 +149,8 @@ def _check_model_files_dir(raw: str) -> Path:
 # touched (the firewall's `_seed_missing_tools_into_rules` does the same for privacy_rules.json).
 # ADR-052, item 7's carrier (Mike, 2026-11-23). {(section, key): (default, comment)}
 _SEEDED_KEYS: Dict[tuple, tuple] = {
+    ('memory', 'idle_unload_s'): (
+        '300', 'Unload the embedding model (frees RAM/VRAM) after this many idle seconds; 0 = never'),
     ('local_transcription', 'idle_unload_s'): (
         '300', 'Unload the model (frees VRAM) after this many idle seconds; 0 = never'),
     ('local_transcription', 'queue_wait_s'): (
@@ -602,7 +604,8 @@ class Settings:
         # embeddings can sit on the CPU while Whisper takes the card. Written so a
         # new user can see them; until 2026-10-27 only Whisper's was.
         self._config['memory'] = {
-            'embedding_device': 'auto'  # Where the embedding model (indexing, Active Recall) runs for every agent: auto, cpu, cuda or mps. auto = cuda, then mps, then cpu; any other value is used as is. One setting for the whole node — the per-profile copies were migrated here once and retired
+            'embedding_device': 'auto',  # Where the embedding model (indexing, Active Recall) runs for every agent: auto, cpu, cuda or mps. auto = cuda, then mps, then cpu; any other value is used as is. One setting for the whole node — the per-profile copies were migrated here once and retired
+            'idle_unload_s': _SEEDED_KEYS[('memory', 'idle_unload_s')][0]  # Unload the embedding model (frees RAM/VRAM) after this many idle seconds; 0 = never
         }
 
         self._config['knowledge_graph'] = {
@@ -2079,6 +2082,18 @@ class Settings:
                 self._rewrite(mutate)
             return
         self.set('hf', 'offline_mode', 'true' if state == 'on' else 'false')
+
+    def get_embedding_idle_unload_s(self) -> float:
+        """`[memory] idle_unload_s`: seconds after the last embedding call before the loaded model
+        is unloaded to free RAM/VRAM. 0 = never. The default is the seed table's (`_SEEDED_KEYS`, 300)."""
+        default = _SEEDED_KEYS[('memory', 'idle_unload_s')][0]
+        raw = self.get('memory', 'idle_unload_s', default)
+        try:
+            value = float(str(raw).strip())
+        except (TypeError, ValueError):
+            logger.warning("[memory] idle_unload_s is unreadable (%r); using %s", raw, default)
+            return float(default)
+        return value if value > 0 else 0.0
 
     def get_local_transcription_idle_unload_s(self) -> float:
         """`[local_transcription] idle_unload_s`: seconds after the last transcription

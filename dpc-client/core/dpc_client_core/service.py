@@ -1026,8 +1026,12 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         # Before any agent builds the embedding model: its device belongs to the
         # node ([memory] embedding_device — after the migration above, the only
         # source), and the first build fixes it.
-        from .dpc_agent.memory import set_node_embedding_device
+        from .dpc_agent.memory import (
+            set_idle_unload_source as set_embedding_idle_unload_source,
+            set_node_embedding_device,
+        )
         set_node_embedding_device(self.settings.get_embedding_device())
+        set_embedding_idle_unload_source(self.settings.get_embedding_idle_unload_s)
         self.llm_manager = LLMManager(home / PROVIDERS_CONFIG)
         from .providers.whisper_provider import (set_cpu_route_source, set_idle_unload_source,
                                                  set_unloaded_listener)
@@ -2212,6 +2216,13 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             await provider.unload_model_async()
         except Exception as e:
             logger.error(f"Error unloading Whisper model during shutdown: {e}", exc_info=True)
+
+        # Unload embedding models if loaded and cancel idle timers (free RAM/VRAM before shutdown)
+        try:
+            from .dpc_agent.memory import shutdown_unload_embedding_models
+            shutdown_unload_embedding_models()
+        except Exception as e:
+            logger.error(f"Error unloading embedding models during shutdown: {e}", exc_info=True)
 
         # Shutdown LLMManager (close async HTTP clients to prevent event loop errors)
         try:

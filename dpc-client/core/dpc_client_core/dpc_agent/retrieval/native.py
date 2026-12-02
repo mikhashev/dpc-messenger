@@ -102,6 +102,9 @@ class NativeVectorIndex(VectorIndex):
                       dimensions: Optional[int] = None) -> bool:
         return self._inner.needs_rebuild(model_name, max_tokens=max_tokens, dimensions=dimensions)
 
+    def set_dimensions(self, dimensions: int) -> None:
+        self._inner.set_dimensions(dimensions)
+
 
 class NativeTextIndex(TextIndex):
     """ABC wrapper over BM25Index (bm25s + stopwords-iso tokenization)."""

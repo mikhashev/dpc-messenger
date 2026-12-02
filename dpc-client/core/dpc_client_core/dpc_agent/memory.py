@@ -25,7 +25,7 @@ import re
 import threading
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .. import cpu_work as _cpu_work
 from ..resource_snapshot import module_tensor_mb as _module_tensor_mb
@@ -369,6 +369,27 @@ KNOWN_EMBEDDING_DIMENSIONS = {"BAAI/bge-m3": 1024}
 _singleton_providers: Dict[str, "EmbeddingProvider"] = {}
 _singleton_lock = threading.Lock()
 
+DEFAULT_IDLE_UNLOAD_S: float = 300.0
+_idle_unload_source: Optional[Callable[[], float]] = None
+
+
+def set_idle_unload_source(source: Optional[Callable[[], float]]) -> None:
+    """Register where EmbeddingProvider reads `[memory] idle_unload_s` (seconds, 0 = never)."""
+    global _idle_unload_source
+    _idle_unload_source = source
+
+
+def shutdown_unload_embedding_models() -> None:
+    """Cancel idle timers and unload all singleton embedding providers on service shutdown."""
+    with _singleton_lock:
+        providers = list(_singleton_providers.values())
+    for provider in providers:
+        try:
+            provider.unload()
+        except Exception as e:
+            log.warning("Error unloading embedding model %s during shutdown: %s",
+                        getattr(provider, "model_name", "?"), e)
+
 #: The node's `[memory] embedding_device` from config.ini, handed over once by the
 #: service at start (`set_node_embedding_device`) — the only source of the setting:
 #: the per-profile copies were migrated into config.ini once and retired. None means
@@ -660,7 +681,8 @@ class EmbeddingProvider:
 
     def __init__(self, model_name: str = DEFAULT_EMBEDDING_MODEL,
                  device: Optional[str] = None, max_tokens: int = 4096,
-                 local_files_only: bool = True):
+                 local_files_only: bool = True,
+                 idle_unload_s: Optional[float] = None):
         self.model_name = model_name
         self.max_tokens = max_tokens
         self._device = device
@@ -671,6 +693,11 @@ class EmbeddingProvider:
         self._card = None
         self._gated: Optional[bool] = None
         self._card_lock = threading.Lock()
+        self._idle_unload_s_override = idle_unload_s
+        self._idle_lock = threading.Lock()
+        self._idle_timer: Optional[threading.Timer] = None
+        self._idle_epoch: int = 0
+        self._active_calls: int = 0
 
     @property
     def device(self) -> str:
@@ -809,6 +836,115 @@ class EmbeddingProvider:
         window = int(self.max_tokens)
         return sum(1 for text in texts if not has(text, self.model_name, window))
 
+    # -- idle unload (ADR-052) --
+
+    def _idle_unload_s(self) -> float:
+        """Seconds of idleness before unloading; 0 = never."""
+        if self._idle_unload_s_override is not None:
+            try:
+                raw = float(self._idle_unload_s_override)
+            except (TypeError, ValueError):
+                log.warning("Embedding model %s: idle_unload_s %r is not a number; disabling idle unload",
+                            self.model_name, self._idle_unload_s_override)
+                return 0.0
+        elif _idle_unload_source is not None:
+            try:
+                raw = float(_idle_unload_source())
+            except Exception:
+                log.warning("Embedding model %s: [memory] idle_unload_s is unreadable; using %g s",
+                            self.model_name, DEFAULT_IDLE_UNLOAD_S)
+                return DEFAULT_IDLE_UNLOAD_S
+        else:
+            # Standalone tests/scripts without service wiring never auto-unload unexpectedly.
+            return 0.0
+        return float(raw) if raw > 0 else 0.0
+
+    def _cancel_idle_timer(self) -> None:
+        idle_lock = getattr(self, "_idle_lock", None)
+        if idle_lock is None:
+            return
+        with idle_lock:
+            self._idle_epoch = getattr(self, "_idle_epoch", 0) + 1
+            timer = getattr(self, "_idle_timer", None)
+            self._idle_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    @contextlib.contextmanager
+    def _using(self):
+        """Hold off idle unload for the duration of an operation, then arm the timer when idle."""
+        idle_lock = getattr(self, "_idle_lock", None)
+        if idle_lock is None:
+            yield
+            return
+        with idle_lock:
+            self._active_calls += 1
+            self._idle_epoch += 1
+            timer = self._idle_timer
+            self._idle_timer = None
+        if timer is not None:
+            timer.cancel()
+        try:
+            yield
+        finally:
+            with idle_lock:
+                self._active_calls = max(0, self._active_calls - 1)
+                should_arm = self._active_calls == 0
+            if should_arm:
+                self.schedule_idle_unload()
+
+    def schedule_idle_unload(self) -> None:
+        """(Re)arm the idle timer for the loaded model when no calls are active."""
+        idle_lock = getattr(self, "_idle_lock", None)
+        if idle_lock is None:
+            return
+        with idle_lock:
+            timer = getattr(self, "_idle_timer", None)
+            self._idle_timer = None
+            if timer is not None:
+                timer.cancel()
+            self._idle_epoch += 1
+            epoch = self._idle_epoch
+            if getattr(self, "_model", None) is None or self._active_calls > 0:
+                return
+            delay = self._idle_unload_s()
+            if delay <= 0:
+                return
+            t = threading.Timer(delay, self._on_idle_timer, args=(epoch,))
+            t.daemon = True
+            self._idle_timer = t
+            t.start()
+
+    def _on_idle_timer(self, epoch: int) -> None:
+        self.unload_if_idle(epoch=epoch)
+
+    def unload_if_idle(self, epoch: Optional[int] = None) -> bool:
+        """Unload the model if still idle at `epoch`. Lock order: device_lock/_gpu_semaphore -> _load_lock -> _idle_lock."""
+        idle_lock = getattr(self, "_idle_lock", None)
+        if idle_lock is None:
+            return False
+        with idle_lock:
+            if (epoch is not None and epoch != self._idle_epoch) or self._active_calls > 0 or self._model is None:
+                return False
+        card = getattr(self, "_card", None)
+        device_lock = card.device_lock if card is not None else self._gpu_semaphore
+        load_lock = getattr(self, "_load_lock", None) or contextlib.nullcontext()
+        with device_lock, load_lock:
+            with idle_lock:
+                if (epoch is not None and epoch != self._idle_epoch) or self._active_calls > 0 or self._model is None:
+                    return False
+                if card is not None and getattr(card, "in_stint", False):
+                    return False
+                self._idle_timer = None
+                self._model = None
+            if card is not None:
+                card.model_dropped()
+            import gc
+            gc.collect()
+            _release_device_memory()
+        log.info("Unloaded idle embedding model %s", getattr(self, "model_name", DEFAULT_EMBEDDING_MODEL))
+        return True
+
     @contextlib.contextmanager
     def card_stint(self, what: str, texts):
         """Bulk work over `texts` (an index pass, a reindex of many files), from a worker thread; only
@@ -818,13 +954,14 @@ class EmbeddingProvider:
         request waits; the rest of the batch runs on the CPU. Any other device: nothing happens.
         `what` names the use in the card queue and never carries chat content. Yields the device the
         batch starts on."""
-        card = self._card_client()
-        if card is None:
-            yield self.device
-            return
-        self._load_model()
-        with card.stint(what, self.uncached(texts)) as device:
-            yield device
+        with self._using():
+            card = self._card_client()
+            if card is None:
+                yield self.device
+                return
+            self._load_model()
+            with card.stint(what, self.uncached(texts)) as device:
+                yield device
 
     @contextlib.contextmanager
     def _compute(self, items: int):
@@ -935,18 +1072,19 @@ class EmbeddingProvider:
                                               on_cpu=(device or self.compute_device) == "cpu")
 
     def embed(self, text: str) -> List[float]:
-        import numpy as np
-        self._load_model()
-        cache = _get_disk_cache()
-        # Read once: the instance is shared and another caller may restate the window.
-        window = int(self.max_tokens)
-        cached = cache.get(text, self.model_name, window, self._loaded_dimensions())
-        if cached is not None:
-            return cached.tolist()
-        with self._compute(1) as device, self._counted_on_the_cpu(device):
-            vector = np.asarray(self._model.encode(text, normalize_embeddings=True), dtype=np.float32)
-        cache.put(text, self.model_name, window, vector)
-        return vector.tolist()
+        with self._using():
+            import numpy as np
+            self._load_model()
+            cache = _get_disk_cache()
+            # Read once: the instance is shared and another caller may restate the window.
+            window = int(self.max_tokens)
+            cached = cache.get(text, self.model_name, window, self._loaded_dimensions())
+            if cached is not None:
+                return cached.tolist()
+            with self._compute(1) as device, self._counted_on_the_cpu(device):
+                vector = np.asarray(self._model.encode(text, normalize_embeddings=True), dtype=np.float32)
+            cache.put(text, self.model_name, window, vector)
+            return vector.tolist()
 
     def _encode_within_memory(self, texts: List[str]) -> List[List[float]]:
         """Encode, halving the batch whenever the device says it cannot hold it.
@@ -978,58 +1116,66 @@ class EmbeddingProvider:
         `counters`, when the caller hands one in, leaves this call's real cache hits and misses
         on the caller's object; the debug line below keeps saying nothing about an all-miss
         batch, which is why the pass summary reads the counters, not the log."""
-        self._load_model()
-        import numpy as np
-        cache = _get_disk_cache()
-        window = int(self.max_tokens)
-        dimensions = self._loaded_dimensions()
-        results: List[Optional[List[float]]] = [None] * len(texts)
-        misses: List[tuple] = []
-        for i, text in enumerate(texts):
-            cached = cache.get(text, self.model_name, window, dimensions)
-            if cached is not None:
-                results[i] = cached.tolist()
-            else:
-                misses.append((i, text))
-        if misses:
-            miss_texts = [t for _, t in misses]
-            with self._compute(len(miss_texts)) as device, self._counted_on_the_cpu(device):
-                vectors = self._encode_within_memory(miss_texts)
-            for (idx, text), vec in zip(misses, vectors):
-                # Rounded to float32 here as in the cache, so hit and miss agree.
-                vec = np.asarray(vec, dtype=np.float32)
-                cache.put(text, self.model_name, window, vec)
-                results[idx] = vec.tolist()
-        hits = len(texts) - len(misses)
-        if counters is not None:
-            counters.hits += hits
-            counters.misses += len(misses)
-        if hits > 0:
-            log.debug("Embedding cache: %d hits, %d misses out of %d texts", hits, len(misses), len(texts))
-        return results
+        with self._using():
+            self._load_model()
+            import numpy as np
+            cache = _get_disk_cache()
+            window = int(self.max_tokens)
+            dimensions = self._loaded_dimensions()
+            results: List[Optional[List[float]]] = [None] * len(texts)
+            misses: List[tuple] = []
+            for i, text in enumerate(texts):
+                cached = cache.get(text, self.model_name, window, dimensions)
+                if cached is not None:
+                    results[i] = cached.tolist()
+                else:
+                    misses.append((i, text))
+            if misses:
+                miss_texts = [t for _, t in misses]
+                with self._compute(len(miss_texts)) as device, self._counted_on_the_cpu(device):
+                    vectors = self._encode_within_memory(miss_texts)
+                for (idx, text), vec in zip(misses, vectors):
+                    # Rounded to float32 here as in the cache, so hit and miss agree.
+                    vec = np.asarray(vec, dtype=np.float32)
+                    cache.put(text, self.model_name, window, vec)
+                    results[idx] = vec.tolist()
+            hits = len(texts) - len(misses)
+            if counters is not None:
+                counters.hits += hits
+                counters.misses += len(misses)
+            if hits > 0:
+                log.debug("Embedding cache: %d hits, %d misses out of %d texts", hits, len(misses), len(texts))
+            return results
 
     @property
     def dimensions(self) -> int:
-        self._load_model()
-        # sentence-transformers 5.4 renamed it and warns on the old name.
-        dim = getattr(self._model, "get_embedding_dimension", None) \
-            or self._model.get_sentence_embedding_dimension
-        return dim()
+        with self._using():
+            self._load_model()
+            # sentence-transformers 5.4 renamed it and warns on the old name.
+            dim = getattr(self._model, "get_embedding_dimension", None) \
+                or self._model.get_sentence_embedding_dimension
+            return dim()
 
     def unload(self):
         """Drop the model and hand its device memory back (ADR-052 new card (c): dropping the reference
         alone freed nothing). Under the lock every encode takes (a lease-gated model's device lock,
         else the semaphore), so no encode runs on it; a stint that held the card computes on the CPU
         from here and keeps its use until it ends."""
-        card = self._card
-        with card.device_lock if card is not None else self._gpu_semaphore:
+        self._cancel_idle_timer()
+        card = getattr(self, "_card", None)
+        device_lock = card.device_lock if card is not None else self._gpu_semaphore
+        load_lock = getattr(self, "_load_lock", None) or contextlib.nullcontext()
+        with device_lock, load_lock:
+            was_loaded = getattr(self, "_model", None) is not None
             self._model = None
             if card is not None:
                 card.model_dropped()
-            import gc
-            gc.collect()
-            _release_device_memory()
-        log.info("Unloaded embedding model %s", self.model_name)
+            if was_loaded:
+                import gc
+                gc.collect()
+                _release_device_memory()
+        if was_loaded:
+            log.info("Unloaded embedding model %s", getattr(self, "model_name", DEFAULT_EMBEDDING_MODEL))
 
 
 class Memory:

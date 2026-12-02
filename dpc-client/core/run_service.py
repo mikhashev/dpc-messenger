@@ -5,6 +5,29 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 
+
+def _default_omp_threads() -> str:
+    # Physical-core proxy capped at 16: preserves full PyTorch CPU bge-m3 speed
+    # while bounding OpenMP thread pools on high-core hosts.
+    return str(min(16, max(1, (os.cpu_count() or 4) // 2)))
+
+
+def configure_native_thread_limits(env=None) -> dict[str, str]:
+    """Set conservative native BLAS/OMP/tokenizer thread limits before imports."""
+    target = os.environ if env is None else env
+    defaults = {
+        "OPENBLAS_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": _default_omp_threads(),
+        "TOKENIZERS_PARALLELISM": "false",
+    }
+    for key, val in defaults.items():
+        target.setdefault(key, val)
+    return {key: target[key] for key in defaults}
+
+
+configure_native_thread_limits()
+
 # HF fast-transfer guard — must run BEFORE any import that pulls in
 # huggingface_hub. The env var is read at huggingface_hub import time, not at
 # use time, so per-consumer guards (memory.py, whisper_provider.py, etc.) are
@@ -251,6 +274,8 @@ elif not _hf_offline_set:
         _hf_announce(f"HF cache check skipped ({_hf_exc}) — staying online")
 
 import argparse
+import ast
+import importlib.util
 import platform  # Import the platform module to check the OS
 import subprocess
 import sys
@@ -462,6 +487,37 @@ def _warn_if_voice_memory_missing():
         )
 
 
+def _torch_build_has_gpu_backend() -> bool | None:
+    """Return whether installed torch has a GPU build without importing torch."""
+    if "torch" in sys.modules:
+        return bool(sys.modules["torch"].cuda.is_available())
+    spec = importlib.util.find_spec("torch")
+    if spec is None or not spec.origin:
+        return None
+    version_file = Path(spec.origin).parent / "version.py"
+    try:
+        tree = ast.parse(version_file.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+            value_node = node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+            value_node = node.value
+        else:
+            continue
+        if not isinstance(value_node, ast.Constant):
+            continue
+        val = value_node.value
+        if isinstance(val, str) and bool(val.strip()):
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id in ("cuda", "hip", "rocm"):
+                    return True
+    return False
+
+
 def dependency_setup():
     """Check GPU/torch status at startup (ADR-012).
 
@@ -470,25 +526,22 @@ def dependency_setup():
     if there's a mismatch; with torch absent (the `voice-memory` extra not
     installed) there is nothing to verify.
     """
+    has_gpu_torch = _torch_build_has_gpu_backend()
+    if has_gpu_torch is None or has_gpu_torch is True:
+        return
     try:
-        import torch
-        if torch.cuda.is_available():
-            return
-        try:
-            from dpc_client_core.dpc_agent.tools.process import run_probe
+        from dpc_client_core.dpc_agent.tools.process import run_probe
 
-            result = run_probe(
-                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-                launcher="device_probe", text=True, timeout=5
-            )
-            if result.returncode == 0:
-                gpu_name = result.stdout.strip()
-                print(f"\n[DPC] NVIDIA GPU detected ({gpu_name}) but torch lacks CUDA.")
-                print("[DPC] The torch build comes from the cu128 index in pyproject.toml; "
-                      "check `uv sync --dry-run` before re-syncing, a bare sync drops the extras.\n")
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            pass
-    except ImportError:
+        result = run_probe(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            launcher="device_probe", text=True, timeout=5
+        )
+        if result.returncode == 0:
+            gpu_name = result.stdout.strip()
+            print(f"\n[DPC] NVIDIA GPU detected ({gpu_name}) but torch lacks CUDA.")
+            print("[DPC] The torch build comes from the cu128 index in pyproject.toml; "
+                  "check `uv sync --dry-run` before re-syncing, a bare sync drops the extras.\n")
+    except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
 
 
