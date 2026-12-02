@@ -374,6 +374,17 @@ export function engineBackendOptions(
   return [{ value: '', label: 'Strata picks for this card (default)' }, ...values.map((v) => ({ value: v, label: v }))];
 }
 
+/** The looped adapter (`strata_loop_adapter` / `strata_loop_passes`): a checkpoint the
+ *  engine applies once per pass, a pass count of 2..8. The engine flag is new — only
+ *  an own Strata folder's build knows it; the pinned release does not. */
+export const LOOP_ADAPTER_LABEL = 'Looped adapter (--loop-adapter)';
+export const LOOP_ADAPTER_HELP =
+  'A .safetensors looped-adapter checkpoint the engine applies once per pass, buying depth for ' +
+  "VRAM. Needs an engine build that knows the flag — an own Strata folder; the pinned release " +
+  'does not know it.';
+export const LOOP_PASSES_LABEL = 'Loop passes (--loop-passes)';
+export const LOOP_PASSES_HELP = 'How many passes the looped adapter runs: 2 to 8. Empty: the engine default, 2.';
+
 /**
  * The note under Context Window on a strata alias left unset. The backend then takes the
  * running engine's report, and until one runs the start config's --max-context.

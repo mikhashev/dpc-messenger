@@ -554,6 +554,7 @@ MODEL_FILE_FLAGS: Dict[str, str] = {
 # Every alias key that names a file or folder, for the existence check on save.
 STRATA_PATH_KEYS = (
     "strata_install_dir", "strata_base_config", *MODEL_FILE_FLAGS, "mmproj", "control_vector_file",
+    "strata_loop_adapter",
 )
 
 _SHARD_RE = re.compile(r"^(?P<stem>.*)-(?P<i>\d{5})-of-(?P<n>\d{5})(?P<ext>\.gguf)$", re.IGNORECASE)
@@ -677,6 +678,20 @@ def strata_config_errors(config: Dict[str, Any], check_paths: bool = False) -> L
                   conversation_spill_mib_error(config.get("conversation_spill_mib"))):
         if error:
             errors.append(error)
+    # The looped adapter's passes: an engine range, checked whole (no 2.5 passes).
+    passes = config.get("strata_loop_passes")
+    if passes is not None and (isinstance(passes, bool) or not isinstance(passes, int)
+                               or not 2 <= passes <= 8):
+        errors.append(f"strata_loop_passes: expected an integer 2..8, got {passes!r}")
+    # Without an install dir the pin's engine runs, and the pin (Strata v0.2.20,
+    # engine 0.1.66) does not know --loop-adapter: the flag needs an engine build of
+    # your own, which only a Strata folder (strata_install_dir) runs.
+    if config.get("strata_loop_adapter") and not config.get("strata_install_dir"):
+        errors.append(
+            "strata_loop_adapter needs strata_install_dir: the pinned engine "
+            f"{STRATA_ENGINE_VERSION} of Strata {STRATA_RELEASE_TAG} does not know "
+            "--loop-adapter; an own engine build (a Strata folder) is required"
+        )
     params = config.get("model_params")
     if params is not None and not isinstance(params, dict):
         errors.append(f"model_params must be an object, got {params!r}")
@@ -1110,6 +1125,9 @@ _SSD_TIER_ON_RE = re.compile(r"conversation cache: SSD tier in (?P<dir>.+), up t
 _SSD_TIER_OFF_RE = re.compile(r"conversation cache: no SSD tier: (?P<why>.+)")
 # Flags the alias field `conversation_spill_mib` owns; the same flag in `extra_args` wins.
 _SPILL_FLAGS = ("--conversation-spill-mib", "--conversation-spill-dir")
+# Flags the alias fields `strata_loop_adapter` / `strata_loop_passes` own; the same
+# flag in `extra_args` wins.
+_LOOP_FLAGS = ("--loop-adapter", "--loop-passes")
 # The SSD tier's folder inside the alias's `slot_save_path` (Strata's own name for it).
 SSD_TIER_FOLDER = "conversation-spill"
 
@@ -1510,6 +1528,15 @@ class StrataSupervisor(LlamaServerSupervisor):
                 "(\"vision\"); turn one of them off"
             )
 
+        # The looped adapter: a checkpoint the engine re-reads per pass. Only an own
+        # engine build knows the flag (the save refuses the pin without an install
+        # dir); the base config never carries it, so _set_flag is an append here too.
+        # Passes stay unwritten when unset: the engine's own default (2) applies.
+        if c.get("strata_loop_adapter"):
+            args = _set_flag(args, "--loop-adapter", c["strata_loop_adapter"])
+        if c.get("strata_loop_passes") is not None:
+            args = _set_flag(args, "--loop-passes", c["strata_loop_passes"])
+
         args += [str(a) for a in (c.get("extra_args") or [])]
         cfg["args"] = args
         cfg.setdefault("cwd", str(self.install_dir()))  # the pin's is set above
@@ -1661,6 +1688,7 @@ class StrataSupervisor(LlamaServerSupervisor):
                 cfg["slot_save_path"] = ""
                 cfg["args"] = _set_flag(cfg["args"], "--conversation-spill-mib", 0)  # the tier is off with the layer
         self._say_the_spill_inputs(cfg)
+        self._say_the_loop_overrides()
         if self.install_is_the_pin() and strata_fetcher.engine_folder(self.install_dir()) is None:
             raise LlamaServerError(
                 f"strata[{self.alias}]: DPC's own install of Strata {STRATA_RELEASE_TAG} at "
@@ -1699,6 +1727,16 @@ class StrataSupervisor(LlamaServerSupervisor):
                 logger.warning(
                     "strata[%s]: extra_args carries %s, which overrides the alias field "
                     "conversation_spill_mib; that field is the place for it", self.alias, flag)
+
+    def _say_the_loop_overrides(self) -> None:
+        """Once per start: an `extra_args` flag that overrides the Loop fields."""
+        tokens = [str(a) for a in (self.config.get("extra_args") or [])]
+        flags = [f for f in _LOOP_FLAGS if f in tokens]
+        if flags:
+            logger.warning(
+                "strata[%s]: extra_args carries %s, which overrides the alias fields "
+                "strata_loop_adapter / strata_loop_passes; those fields are the place for them",
+                self.alias, " and ".join(flags))
 
     def _unload_expected(self) -> bool:
         """Whether an `unloaded` engine is a configured state rather than a death.

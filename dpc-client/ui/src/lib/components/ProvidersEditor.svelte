@@ -47,6 +47,7 @@
     strataWindowHint, draftingSelectValue, draftingFromSelect, draftingHelp, DRAFTING_AUTO_LABEL,
     STRATA_DRAFTING_CHOICES, pictureReaderSelectValue, PICTURE_READER_OPTIONS, pictureReaderHelp,
     engineDraftingLine, SSD_TIER_LABEL, SSD_TIER_HINT, ssdTierExtraArgsNote,
+    LOOP_ADAPTER_LABEL, LOOP_ADAPTER_HELP, LOOP_PASSES_LABEL, LOOP_PASSES_HELP,
   } from '$lib/utils/strataFields';
 
   export let open: boolean = false;
@@ -158,6 +159,8 @@
     strata_install_dir?: string;
     strata_base_config?: string;
     strata_engine_backend?: string; // Strata's --backend word; empty = Strata picks by the card
+    strata_loop_adapter?: string;   // --loop-adapter, a .safetensors looped-adapter checkpoint; needs an own engine build
+    strata_loop_passes?: number;    // --loop-passes, 2..8; unset = the engine default (2)
     native_gguf?: string;        // --native, the first shard
     ple_gguf?: string;           // --ple-gguf, suggested from the first shard
     pack_dir?: string;           // --pack
@@ -356,11 +359,13 @@
   // --- strata (ADR-044 point 7) ---------------------------------------------
 
   type StrataPathKey = 'strata_install_dir' | 'strata_base_config' | 'native_gguf' | 'ple_gguf'
-    | 'pack_dir' | 'mtp_dir' | 'expert_profile' | 'mmproj' | 'control_vector_file' | 'slot_save_path';
+    | 'pack_dir' | 'mtp_dir' | 'expert_profile' | 'mmproj' | 'control_vector_file' | 'slot_save_path'
+    | 'strata_loop_adapter';
 
   const STRATA_PICK: Record<StrataPathKey, { title: string; directory?: boolean; ext?: string[] }> = {
     strata_install_dir: { title: 'Select the Strata folder (serve/server.py, .venv)', directory: true },
     strata_base_config: { title: 'Select a Strata run config (strata-<model>.json)', ext: ['json'] },
+    strata_loop_adapter: { title: 'Select the looped adapter (.safetensors)', ext: ['safetensors'] },
     native_gguf: { title: 'Select the first model shard (…-00001-of-0000N.gguf)', ext: ['gguf'] },
     ple_gguf: { title: 'Select the PLE shard (--ple-gguf)', ext: ['gguf'] },
     pack_dir: { title: 'Select the expert pack folder (--pack)', directory: true },
@@ -3570,6 +3575,39 @@
                         {:else}
                           <p class="help-text">{ENGINE_BACKEND_HELP}</p>
                         {/if}
+                      </div>
+
+                      <div class="form-group">
+                        <label for="strata-loop-adapter-{i}">{LOOP_ADAPTER_LABEL}</label>
+                        <div class="path-row">
+                          <input
+                            id="strata-loop-adapter-{i}"
+                            type="text"
+                            value={sp.strata_loop_adapter ?? ''}
+                            on:change={(e) => setStrataPath(i, 'strata_loop_adapter', e.currentTarget.value)}
+                            placeholder="looped-adapter.safetensors (empty = none)"
+                          />
+                          {#if canBrowse}
+                            <button type="button" class="btn btn-browse" on:click={() => pickStrataPath(i, 'strata_loop_adapter')}
+                              title="Pick the looped adapter">Browse…</button>
+                          {/if}
+                        </div>
+                        <p class="help-text">{LOOP_ADAPTER_HELP}</p>
+                      </div>
+
+                      <div class="form-group">
+                        <label for="strata-loop-passes-{i}">{LOOP_PASSES_LABEL}</label>
+                        <input
+                          id="strata-loop-passes-{i}"
+                          type="number"
+                          min="2"
+                          max="8"
+                          step="1"
+                          value={sp.strata_loop_passes ?? ''}
+                          on:input={(e) => setNum(i, 'strata_loop_passes', e.currentTarget.value)}
+                          placeholder="default 2"
+                        />
+                        <p class="help-text">{LOOP_PASSES_HELP}</p>
                       </div>
 
                       <h4 class="strata-subhead">Model files (paths chosen directly)</h4>
