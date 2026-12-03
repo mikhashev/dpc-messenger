@@ -2215,21 +2215,26 @@ def schedule_task(
                     f"Cancel it first if this one should replace it."
                 )
 
-            # ADR-051 D49 (Mike #46, #53-#57; Zcode #67 P2): a return to a music or ComfyUI job
-            # this agent proposed and that is still queued or running asks nothing, since the
-            # person approved that job when it was proposed. It is bound to the job alone:
-            # core sets its delay and composes its wake text, and a delay, text or anything
-            # else the agent put in is not used.
+            # ADR-051 D49: a return to a music job this agent proposed and that is still
+            # queued or running asks nothing. For local ComfyUI jobs, DPC wakes the agent
+            # automatically on queue completion or immediate failure — do not queue an ETA-based
+            # check_back timer or ask approval.
             if own_job_found:
-                if own_music is not None:
-                    from .music import check_back_delay_s
-                    job_kind, job_id_key, job_ref = "music", "music_job_id", own_music.get("id")
-                    wake_text = music_return_text(own_music)
-                    computed_delay = check_back_delay_s(own_music)
-                else:
-                    job_kind, job_id_key, job_ref = "ComfyUI", "comfyui_job_id", own_comfy.job_id
-                    wake_text = comfyui_return_text(own_comfy)
-                    computed_delay = comfyui_check_back_delay_s(own_comfy)
+                if own_comfy is not None:
+                    log.info(
+                        "check_back for ComfyUI job %s: automatic wake-once active, no timer queued",
+                        own_comfy.job_id,
+                    )
+                    return (
+                        f"✓ Automatic wake-on-completion is already active for ComfyUI job "
+                        f"{own_comfy.job_id} — DPC will wake you once when your queued ComfyUI "
+                        f"job(s) finish (or immediately on failure), with no timer or approval needed."
+                        + dropped_note
+                    )
+                from .music import check_back_delay_s
+                job_kind, job_id_key, job_ref = "music", "music_job_id", own_music.get("id")
+                wake_text = music_return_text(own_music)
+                computed_delay = check_back_delay_s(own_music)
                 given_delay = delay_seconds
                 given_text = any(k != job_id_key for k in data)
                 data = {job_id_key: job_ref, "text": wake_text}

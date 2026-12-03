@@ -50,13 +50,17 @@ from dpc_client_core.managers.comfyui_card import (
     COMFYUI_UNKNOWN_ETA_S,
     ComfyUICardCoordinator,
     ComfyUIJob,
+    ComfyUIWakeEvent,
     get_comfyui_coordinator,
     is_local_comfyui_url,
     new_comfyui_job,
     reset_comfyui_coordinator_for_tests,
     set_comfyui_idle_unload_source,
     set_comfyui_job_failed_listener,
+    set_comfyui_local_model_checker,
     set_comfyui_own_addresses_source,
+    set_comfyui_state_path,
+    set_comfyui_wake_handler,
 )
 from dpc_client_core.managers.llama_server_supervisor import (
     LlamaServerSupervisor,
@@ -201,6 +205,9 @@ def _isolated_card_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     set_comfyui_idle_unload_source(None)
     set_comfyui_own_addresses_source(None)
     set_comfyui_job_failed_listener(None)
+    set_comfyui_state_path(None)
+    set_comfyui_local_model_checker(None)
+    set_comfyui_wake_handler(None)
     reset_comfyui_coordinator_for_tests()
 
     yield home
@@ -209,6 +216,9 @@ def _isolated_card_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     set_comfyui_idle_unload_source(None)
     set_comfyui_own_addresses_source(None)
     set_comfyui_job_failed_listener(None)
+    set_comfyui_state_path(None)
+    set_comfyui_local_model_checker(None)
+    set_comfyui_wake_handler(None)
     core_tools._pending_schedule_approvals.clear()
     base_mod._CARD_CLAIMS.clear()
     _ACTIVE_SUPERVISORS.clear()
@@ -255,12 +265,24 @@ def _install_coordinator(
     unresponsive_max_polls: int = 5,
     url_switch_timeout_s: Optional[float] = None,
     on_job_failed: Optional[Callable[[ComfyUIJob], Any]] = None,
+    state_path: Optional[Path] = None,
+    wake_handler: Optional[Callable[[ComfyUIWakeEvent], Any]] = None,
+    is_local_model_fn: Optional[Callable[[str, Optional[str]], bool]] = None,
+    vram_retry_s: Optional[float] = None,
 ) -> tuple[ComfyUICardCoordinator, httpx.AsyncClient]:
     client = server.make_client() if hasattr(server, "make_client") else server
     monkeypatch.setattr(cf, "_get_client", lambda: client)
     kwargs: Dict[str, Any] = {}
     if url_switch_timeout_s is not None:
         kwargs["url_switch_timeout_s"] = url_switch_timeout_s
+    if state_path is not None:
+        kwargs["state_path"] = state_path
+    if wake_handler is not None:
+        kwargs["wake_handler"] = wake_handler
+    if is_local_model_fn is not None:
+        kwargs["is_local_model_fn"] = is_local_model_fn
+    if vram_retry_s is not None:
+        kwargs["vram_retry_s"] = vram_retry_s
     coord = ComfyUICardCoordinator(
         client_getter=lambda: client,
         vram_free_fn=vram_free_fn or (lambda while_stopping=False: 30000),
@@ -341,8 +363,8 @@ async def test_local_llm_turn_defers_submit_and_refuses_self_wait_then_swaps_aft
 
             assert submit_dt < 1.5, "comfyui_submit must not deadlock while turn holds card"
             assert submit_out.startswith("Queued for GPU card (job_id=comfy_"), submit_out
-            assert "comfyui_job_id" in submit_out
-            assert "check_back" in submit_out
+            assert "wake-on-completion" in submit_out
+            assert "Do NOT poll" in submit_out
             assert sup.alias in submit_out
             assert len(server.prompt_requests) == 0, "no POST /prompt while local LLM turn holds card"
 
@@ -355,7 +377,7 @@ async def test_local_llm_turn_defers_submit_and_refuses_self_wait_then_swaps_aft
             wait_dt = time.monotonic() - t1
 
             assert wait_dt < 1.0, "comfyui_wait must refuse self-wait immediately"
-            assert "check_back" in wait_out and "comfyui_job_id" in wait_out
+            assert job_id in wait_out and "wake you automatically" in wait_out
             assert sup.alias in wait_out
             assert len(server.prompt_requests) == 0
 
@@ -830,7 +852,7 @@ async def test_schedule_task_exemption_and_return_only_for_comfyui_jobs(
 
         assert ctx_owner._agent.queue._queue == []
 
-        # Own unfinished job: schedules cleanly, core-composes text and delay_seconds
+        # Own unfinished job: automatic wake-once is already active; no ETA timer queued and no approval asked
         scheduled_out = await asyncio.to_thread(
             core_tools.schedule_task,
             ctx_owner,
@@ -838,15 +860,10 @@ async def test_schedule_task_exemption_and_return_only_for_comfyui_jobs(
             json.dumps({"comfyui_job_id": own_job.job_id, "text": "ignored custom text"}),
             5,
         )
-        assert scheduled_out.startswith("✓ Scheduled task"), scheduled_out
+        assert scheduled_out.startswith("✓ Automatic wake-on-completion is already active"), scheduled_out
+        assert own_job.job_id in scheduled_out
         assert person.asked == []
-        [task] = ctx_owner._agent.queue._queue
-        assert task.data["comfyui_job_id"] == own_job.job_id
-        assert task.data["text"] == cf.comfyui_return_text(own_job)
-        expected_delay = cf.comfyui_check_back_delay_s(own_job)
-        assert expected_delay == 100
-        assert f"delay={expected_delay}s" in scheduled_out
-        assert cf.comfyui_check_back_delay_s(foreign_agent_job) == COMFYUI_UNKNOWN_ETA_S + 25
+        assert ctx_owner._agent.queue._queue == []
     finally:
         await coord.shutdown()
         await client.aclose()
@@ -3702,3 +3719,739 @@ async def test_r5_vram_two_servers_measured_and_verified_individually(
     finally:
         await coord.shutdown()
         await client.aclose()
+
+
+# ── 9. Wake-once, restart persistence, and VRAM gate ─────────────────────────
+
+
+def _vram_mock_client(
+    *,
+    on_prompt: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
+    initial_vram_mib: int = 24000,
+    drop_target_mib: int = 1200,
+) -> tuple[httpx.AsyncClient, Dict[str, Any]]:
+    MIB = 1024 * 1024
+    state: Dict[str, Any] = {
+        "prompt_requests": [],
+        "free_requests": [],
+        "queue_requests": 0,
+        "queue_running": [],
+        "queue_pending": [],
+        "history": {},
+        "vram_mib": initial_vram_mib,
+        "drop_target_mib": drop_target_mib,
+        "free_status": 200,
+        "connect_error_on_all": False,
+        "seq": 0,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if state["connect_error_on_all"]:
+            raise httpx.ConnectError("comfyui offline", request=request)
+        path = urlparse(str(request.url)).path
+        if path == "/prompt":
+            body = json.loads(request.content.decode("utf-8"))
+            state["prompt_requests"].append(body)
+            state["seq"] += 1
+            pid = body.get("prompt_id") or f"pid-{state['seq']}"
+            if on_prompt is not None:
+                res = on_prompt(pid, body)
+                if isinstance(res, httpx.Response):
+                    return res
+            return httpx.Response(200, json={"prompt_id": pid})
+        if path == "/queue":
+            state["queue_requests"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "queue_running": list(state["queue_running"]),
+                    "queue_pending": list(state["queue_pending"]),
+                },
+            )
+        if path == "/history":
+            return httpx.Response(200, json=dict(state["history"]))
+        if path.startswith("/history/"):
+            pid = path.split("/history/", 1)[1]
+            data = {pid: state["history"][pid]} if pid in state["history"] else {}
+            return httpx.Response(200, json=data)
+        if path == "/system_stats":
+            return httpx.Response(
+                200,
+                json={"devices": [{"type": "cuda", "torch_vram_total": state["vram_mib"] * MIB}]},
+            )
+        if path == "/free":
+            body = json.loads(request.content.decode("utf-8")) if request.content else {}
+            state["free_requests"].append(body)
+            if state["free_status"] == 200:
+                state["vram_mib"] = state["drop_target_mib"]
+            return httpx.Response(state["free_status"], json={})
+        return httpx.Response(404)
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False), state
+
+
+@pytest.mark.asyncio
+async def test_wake1_seven_clip_queue_wakes_once_after_last_clip_with_vram_cleared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loop = asyncio.get_running_loop()
+    state_box: Dict[str, Any] = {}
+
+    def on_prompt(pid: str, body: Dict[str, Any]) -> httpx.Response:
+        clip_idx = len(state_box["s"]["prompt_requests"])
+        state_box["s"]["history"][pid] = {
+            "status": {"status_str": "success", "completed": True, "messages": []},
+            "outputs": {"9": {"videos": [{"filename": f"clip_{clip_idx}.mp4", "subfolder": ""}]}},
+        }
+        return httpx.Response(200, json={"prompt_id": pid})
+
+    client, srv = _vram_mock_client(on_prompt=on_prompt)
+    state_box["s"] = srv
+    wakes: List[ComfyUIWakeEvent] = []
+    wake_ev = asyncio.Event()
+
+    async def on_wake(ev: ComfyUIWakeEvent) -> bool:
+        wakes.append(ev)
+        wake_ev.set()
+        return True
+
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        wake_handler=on_wake,
+        is_local_model_fn=lambda _a, _p: True,
+        state_path=tmp_path / "comfyui_jobs.json",
+    )
+    ctx = _make_ctx(tmp_path, agent_id="agent-7", conversation_id="group-123", turn_id="t7", loop=loop)
+    ctx._agent = SimpleNamespace(_wake_alias="strata-local")
+    ctx.reply_telegram_chat_id = "tg-77"
+    ctx.asker = {"node_id": "dpc-node-1", "name": "Owner", "kind": "human"}
+
+    try:
+        coord.mark_turn_active("t7")
+        for _ in range(7):
+            job = new_comfyui_job(
+                cf.DEFAULT_API_URL,
+                SIMPLE_WORKFLOW,
+                workflow_label="clip.json",
+                agent_id="agent-7",
+                conversation_id="group-123",
+                turn_id="t7",
+                **cf._wake_routing_context(ctx),
+            )
+            await coord.enqueue(job)
+        await asyncio.sleep(0.05)
+        coord.finish_turn("t7")
+
+        await asyncio.wait_for(wake_ev.wait(), BOUND)
+        await asyncio.sleep(0.05)
+        assert len(wakes) == 1
+        ev = wakes[0]
+        assert ev.reason == "queue_complete"
+        assert ev.agent_id == "agent-7"
+        assert ev.conversation_id == "group-123"
+        assert ev.provider_alias == "strata-local"
+        assert ev.reply_telegram_chat_id == "tg-77"
+        assert ev.asker is not None
+        assert ev.asker["node_id"] == "dpc-node-1"
+        assert ev.asker["name"] == "Owner"
+        assert ev.asker["kind"] == "human"
+        assert ev.vram_cleared is True
+        assert ev.remaining_jobs == []
+        assert len(ev.jobs) == 7
+        assert [j.outputs[0] for j in ev.jobs] == [f"clip_{i}.mp4" for i in range(1, 8)]
+        assert len(srv["free_requests"]) == 1, "must stay warm between clips and /free only once at queue end"
+        assert coord.card_lease.granted is False
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake2_mid_queue_failure_wakes_immediately_clears_vram_before_wake_and_pauses_next_clip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    state_box: Dict[str, Any] = {}
+    clip3_started = asyncio.Event()
+    failure_wake_started = asyncio.Event()
+    allow_failure_wake_finish = asyncio.Event()
+
+    def on_prompt(pid: str, _body: Dict[str, Any]) -> httpx.Response:
+        idx = len(state_box["s"]["prompt_requests"])
+        if idx == 1:
+            state_box["s"]["history"][pid] = {
+                "status": {"status_str": "success", "completed": True, "messages": []},
+                "outputs": {"9": {"images": [{"filename": "ok1.png", "subfolder": ""}]}},
+            }
+        elif idx == 2:
+            state_box["s"]["history"][pid] = {
+                "status": {"status_str": "error", "messages": [["execution_error", {"exception_message": "OOM"}]]},
+                "outputs": {},
+            }
+        else:
+            clip3_started.set()
+            state_box["s"]["history"][pid] = {
+                "status": {"status_str": "success", "completed": True, "messages": []},
+                "outputs": {"9": {"images": [{"filename": "ok3.png", "subfolder": ""}]}},
+            }
+        return httpx.Response(200, json={"prompt_id": pid})
+
+    client, srv = _vram_mock_client(on_prompt=on_prompt)
+    state_box["s"] = srv
+    wakes: List[tuple[ComfyUIWakeEvent, int, bool]] = []
+    all_done = asyncio.Event()
+
+    async def on_wake(ev: ComfyUIWakeEvent) -> bool:
+        # Record free count & card_lease state BEFORE wake turn runs
+        wakes.append((ev, len(srv["free_requests"]), coord.card_lease.granted))
+        if ev.reason == "job_failed":
+            failure_wake_started.set()
+            await allow_failure_wake_finish.wait()
+        elif ev.reason == "queue_complete":
+            all_done.set()
+        return True
+
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        wake_handler=on_wake,
+        is_local_model_fn=lambda _a, _p: True,
+    )
+    try:
+        for idx in range(3):
+            await coord.enqueue(
+                new_comfyui_job(
+                    cf.DEFAULT_API_URL,
+                    SIMPLE_WORKFLOW,
+                    workflow_label=f"clip{idx + 1}.json",
+                    agent_id="agent-a",
+                    conversation_id="chat-1",
+                )
+            )
+
+        await asyncio.wait_for(failure_wake_started.wait(), BOUND)
+        await asyncio.sleep(0.05)
+        assert not clip3_started.is_set(), "clip 3 must wait while failure wake holds the floor"
+        fail_ev, free_count_at_fail, lease_at_fail = wakes[0]
+        assert fail_ev.reason == "job_failed"
+        assert fail_ev.vram_cleared is True
+        assert free_count_at_fail == 1
+        assert lease_at_fail is False
+        assert [j.state for j in fail_ev.jobs] == ["done", "failed"]
+        assert len(fail_ev.remaining_jobs) == 1
+
+        allow_failure_wake_finish.set()
+        await asyncio.wait_for(all_done.wait(), BOUND)
+        assert clip3_started.is_set()
+        assert wakes[1][0].reason == "queue_complete"
+        assert [j.outputs for j in wakes[1][0].jobs] == [["ok3.png"]]
+    finally:
+        allow_failure_wake_finish.set()
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake3_external_cancel_and_restart_disappearance_wake_immediately_while_turn_stop_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loop = asyncio.get_running_loop()
+    state_box: Dict[str, Any] = {}
+    mode = {"case": "disappeared"}
+    wakes: List[ComfyUIWakeEvent] = []
+    wake_ev = asyncio.Event()
+
+    def on_prompt(pid: str, _body: Dict[str, Any]) -> httpx.Response:
+        if mode["case"] == "interrupted":
+            state_box["s"]["history"][pid] = {
+                "status": {"status_str": "error", "messages": [["execution_interrupted", {}]]},
+                "outputs": {},
+            }
+        # For "disappeared": omit from queue & history so coordinator detects disappearance
+        return httpx.Response(200, json={"prompt_id": pid})
+
+    client, srv = _vram_mock_client(on_prompt=on_prompt)
+    state_box["s"] = srv
+
+    async def on_wake(ev: ComfyUIWakeEvent) -> bool:
+        wakes.append(ev)
+        wake_ev.set()
+        return True
+
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        poll_s=0.02,
+        wake_handler=on_wake,
+        is_local_model_fn=lambda _a, _p: False,
+    )
+    try:
+        # Neighbor A: prompt disappeared from ComfyUI queue & history -> wakes immediately
+        j1 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, agent_id="agent-a", conversation_id="chat-a")
+        await coord.enqueue(j1)
+        await asyncio.wait_for(wake_ev.wait(), BOUND)
+        assert wakes[-1].reason == "job_interrupted"
+        assert wakes[-1].jobs[0].state == "cancelled"
+
+        # Neighbor B: execution_interrupted in /history -> wakes immediately
+        wake_ev.clear()
+        mode["case"] = "interrupted"
+        j2 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, agent_id="agent-a", conversation_id="chat-b")
+        await coord.enqueue(j2)
+        await asyncio.wait_for(wake_ev.wait(), BOUND)
+        assert wakes[-1].reason == "job_interrupted"
+        assert "interrupted" in (wakes[-1].jobs[0].error or "").lower()
+
+        # Neighbor C: cancel_queued_of_turn (user Stop) -> must NOT wake
+        wake_ev.clear()
+        sup = LlamaServerSupervisor("qwen-stop", {"gguf_path": "D:/m.gguf"})
+        _fake_child(sup)
+        await sup.ensure_running()
+        _ACTIVE_SUPERVISORS[sup.alias] = sup
+        ctx = _make_ctx(tmp_path, agent_id="agent-a", conversation_id="chat-stop", turn_id="t-stop", loop=loop)
+        ctx._comfyui_managed_turn = True
+        async with card_held_for(sup.alias, "accepted_request", agent_id="agent-a", conversation_id="chat-stop"):
+            out = await asyncio.to_thread(cf.comfyui_submit, ctx, workflow_json=SIMPLE_WORKFLOW)
+            assert "job_id=" in out
+            assert coord.cancel_queued_of_turn("t-stop", "agent-a") == 1
+        cf.finish_comfyui_turn(ctx, "t-stop")
+        await asyncio.sleep(0.1)
+        assert not wake_ev.is_set(), "turn Stop cancel must not trigger wake"
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake4_vram_gate_blocks_local_wake_until_released_while_cloud_skips_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    state_box: Dict[str, Any] = {}
+
+    def on_prompt(pid: str, _body: Dict[str, Any]) -> httpx.Response:
+        state_box["s"]["history"][pid] = {
+            "status": {"status_str": "success", "completed": True, "messages": []},
+            "outputs": {"9": {"images": [{"filename": "img.png", "subfolder": ""}]}},
+        }
+        return httpx.Response(200, json={"prompt_id": pid})
+
+    client, srv = _vram_mock_client(on_prompt=on_prompt, initial_vram_mib=26000, drop_target_mib=25500)
+    state_box["s"] = srv
+    wakes: List[ComfyUIWakeEvent] = []
+    wake_ev = asyncio.Event()
+    local_flag = {"val": True}
+
+    async def on_wake(ev: ComfyUIWakeEvent) -> bool:
+        wakes.append(ev)
+        wake_ev.set()
+        return True
+
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        poll_s=0.02,
+        vram_free_timeout_s=0.05,
+        vram_poll_s=0.01,
+        vram_retry_s=0.03,
+        wake_handler=on_wake,
+        is_local_model_fn=lambda _a, _p: local_flag["val"],
+    )
+    try:
+        # Local agent + ComfyUI refuses VRAM drop (stays at 25500 MiB) -> deferred
+        j_local = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, agent_id="agent-loc", conversation_id="chat-1")
+        await coord.enqueue(j_local)
+        await until(lambda: j_local.state == "done")
+        await asyncio.sleep(0.08)
+        assert wakes == [], "must NOT wake local LLM while VRAM stays at 25500 MiB"
+        assert coord.card_lease.granted is True
+
+        # Now ComfyUI releases VRAM to 800 MiB on retry -> lease releases & agent wakes
+        srv["drop_target_mib"] = 800
+        await asyncio.wait_for(wake_ev.wait(), BOUND)
+        assert len(wakes) == 1
+        assert wakes[0].vram_cleared is True
+        assert coord.card_lease.granted is False
+
+        # Neighbor: cloud/vendor agent wakes WITHOUT calling POST /free
+        wake_ev.clear()
+        free_before = len(srv["free_requests"])
+        local_flag["val"] = False
+        j_cloud = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, agent_id="agent-cloud", conversation_id="chat-2")
+        await coord.enqueue(j_cloud)
+        await asyncio.wait_for(wake_ev.wait(), BOUND)
+        assert len(wakes) == 2
+        assert wakes[1].vram_cleared is False
+        assert len(srv["free_requests"]) == free_before
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake5_dpc_restart_persistence_and_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    state_file = tmp_path / "state" / "comfyui_jobs.json"
+    state_box: Dict[str, Any] = {}
+
+    def slow_on_prompt(pid: str, _body: Dict[str, Any]) -> httpx.Response:
+        state_box["s"]["queue_running"] = [[0, pid, {}, {}, []]]
+        return httpx.Response(200, json={"prompt_id": pid})
+
+    client1, srv1 = _vram_mock_client(on_prompt=slow_on_prompt)
+    state_box["s"] = srv1
+    coord1 = ComfyUICardCoordinator(
+        client_getter=lambda: client1,
+        vram_free_fn=lambda **_: 30000,
+        poll_s=0.02,
+        vram_free_timeout_s=0.2,
+        vram_poll_s=0.02,
+        state_path=state_file,
+    )
+    try:
+        j_running = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            workflow_label="long.json",
+            agent_id="agent-r",
+            conversation_id="chat-r",
+            provider_alias="strata-local",
+            message_source="ui",
+            asker={"node_id": "n1", "name": "Owner", "kind": "human"},
+        )
+        await coord1.enqueue(j_running)
+        await until(lambda: j_running.prompt_id is not None)
+        pid = j_running.prompt_id
+        assert state_file.exists()
+    finally:
+        await coord1.shutdown()
+        await client1.aclose()
+
+    # Case A: Render finished in ComfyUI while DPC was down -> recover_on_startup frees VRAM & wakes once
+    srv1["queue_running"] = []
+    srv1["history"][pid] = {
+        "status": {"status_str": "success", "completed": True, "messages": []},
+        "outputs": {"9": {"videos": [{"filename": "recovered.mp4", "subfolder": ""}]}},
+    }
+    client2, srv2 = _vram_mock_client()
+    srv2["history"] = dict(srv1["history"])
+    wakes2: List[ComfyUIWakeEvent] = []
+
+    async def on_wake2(ev: ComfyUIWakeEvent) -> bool:
+        wakes2.append(ev)
+        return True
+
+    coord2 = ComfyUICardCoordinator(
+        client_getter=lambda: client2,
+        vram_free_fn=lambda **_: 30000,
+        poll_s=0.02,
+        vram_free_timeout_s=0.2,
+        vram_poll_s=0.02,
+        state_path=state_file,
+        wake_handler=on_wake2,
+        is_local_model_fn=lambda _a, _p: True,
+    )
+    try:
+        assert await coord2.recover_on_startup() == 1
+        assert len(wakes2) == 1
+        assert wakes2[0].reason == "startup_reconciled"
+        assert wakes2[0].jobs[0].outputs == ["recovered.mp4"]
+        assert wakes2[0].vram_cleared is True
+        assert len(srv2["free_requests"]) == 1
+    finally:
+        await coord2.shutdown()
+        await client2.aclose()
+
+    # Case B: Still running on restart -> re-attaches without re-POSTing /prompt, then wakes on finish
+    persisted_b = {
+        "version": 1,
+        "jobs": [
+            new_comfyui_job(
+                cf.DEFAULT_API_URL,
+                SIMPLE_WORKFLOW,
+                workflow_label="still.json",
+                agent_id="agent-b",
+                conversation_id="chat-b",
+                job_id="comfy_bbbb11112222",
+            ).to_persisted_dict()
+        ],
+    }
+    persisted_b["jobs"][0]["state"] = "running"
+    persisted_b["jobs"][0]["prompt_id"] = "pid-still-1"
+    state_file.write_text(json.dumps(persisted_b), encoding="utf-8")
+
+    client3, srv3 = _vram_mock_client()
+    srv3["queue_running"] = [[0, "pid-still-1", {}, {}, []]]
+    wakes3: List[ComfyUIWakeEvent] = []
+    wake3_ev = asyncio.Event()
+
+    async def on_wake3(ev: ComfyUIWakeEvent) -> bool:
+        wakes3.append(ev)
+        wake3_ev.set()
+        return True
+
+    coord3 = ComfyUICardCoordinator(
+        client_getter=lambda: client3,
+        vram_free_fn=lambda **_: 30000,
+        poll_s=0.02,
+        vram_free_timeout_s=0.2,
+        vram_poll_s=0.02,
+        state_path=state_file,
+        wake_handler=on_wake3,
+        is_local_model_fn=lambda _a, _p: True,
+    )
+    try:
+        assert await coord3.recover_on_startup() == 1
+        await until(lambda: coord3.card_lease.granted is True)
+        assert len(srv3["prompt_requests"]) == 0, "must NOT re-submit POST /prompt for running job"
+        assert wakes3 == []
+
+        srv3["queue_running"] = []
+        srv3["history"]["pid-still-1"] = {
+            "status": {"status_str": "success", "completed": True, "messages": []},
+            "outputs": {"9": {"images": [{"filename": "done_after_restart.png", "subfolder": ""}]}},
+        }
+        await asyncio.wait_for(wake3_ev.wait(), BOUND)
+        assert wakes3[0].reason == "queue_complete"
+        assert wakes3[0].jobs[0].outputs == ["done_after_restart.png"]
+    finally:
+        await coord3.shutdown()
+        await client3.aclose()
+
+    # Case C & D: Prompt missing on ComfyUI (restarted) + queued unsubmitted job, then unreachable ComfyUI
+    q_job = new_comfyui_job(
+        cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, workflow_label="q.json", agent_id="agent-c", conversation_id="chat-c",
+        job_id="comfy_cccc11112222",
+    )
+    r_job = new_comfyui_job(
+        cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, workflow_label="r.json", agent_id="agent-c", conversation_id="chat-c",
+        job_id="comfy_cccc33334444",
+    )
+    r_job.state = "running"
+    r_job.prompt_id = "pid-gone"
+    state_file.write_text(json.dumps({"version": 1, "jobs": [r_job.to_persisted_dict(), q_job.to_persisted_dict()]}), encoding="utf-8")
+
+    client4, srv4 = _vram_mock_client()
+    wakes4: List[ComfyUIWakeEvent] = []
+    coord4 = ComfyUICardCoordinator(
+        client_getter=lambda: client4,
+        vram_free_fn=lambda **_: 30000,
+        poll_s=0.02,
+        vram_free_timeout_s=0.2,
+        vram_poll_s=0.02,
+        state_path=state_file,
+        wake_handler=lambda ev: wakes4.append(ev) or True,
+        is_local_model_fn=lambda _a, _p: False,
+    )
+    try:
+        assert await coord4.recover_on_startup() == 2
+        assert len(wakes4) == 1
+        assert {j.job_id for j in wakes4[0].jobs} == {"comfy_cccc11112222", "comfy_cccc33334444"}
+    finally:
+        await coord4.shutdown()
+        await client4.aclose()
+
+    # Case D: ComfyUI unreachable on startup
+    r_job2 = new_comfyui_job(
+        cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, workflow_label="down.json", agent_id="agent-d", conversation_id="chat-d",
+        job_id="comfy_dddd11112222",
+    )
+    r_job2.state = "running"
+    r_job2.prompt_id = "pid-down"
+    state_file.write_text(json.dumps({"version": 1, "jobs": [r_job2.to_persisted_dict()]}), encoding="utf-8")
+    client5, srv5 = _vram_mock_client()
+    srv5["connect_error_on_all"] = True
+    wakes5: List[ComfyUIWakeEvent] = []
+    coord5 = ComfyUICardCoordinator(
+        client_getter=lambda: client5,
+        vram_free_fn=lambda **_: 30000,
+        poll_s=0.02,
+        state_path=state_file,
+        wake_handler=lambda ev: wakes5.append(ev) or True,
+        is_local_model_fn=lambda _a, _p: False,
+    )
+    try:
+        assert await coord5.recover_on_startup() == 1
+        assert len(wakes5) == 1
+        assert wakes5[0].jobs[0].state == "failed"
+        assert "unreachable" in (wakes5[0].jobs[0].error or "").lower()
+    finally:
+        await coord5.shutdown()
+        await client5.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake6_inline_comfyui_wait_suppresses_wake_while_timeout_hands_off_to_wake_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loop = asyncio.get_running_loop()
+    state_box: Dict[str, Any] = {}
+    mode = {"slow": False}
+
+    def on_prompt(pid: str, _body: Dict[str, Any]) -> httpx.Response:
+        if mode["slow"]:
+            state_box["s"]["queue_running"] = [[0, pid, {}, {}, []]]
+        else:
+            state_box["s"]["history"][pid] = {
+                "status": {"status_str": "success", "completed": True, "messages": []},
+                "outputs": {"9": {"images": [{"filename": "inline.png", "subfolder": ""}]}},
+            }
+        return httpx.Response(200, json={"prompt_id": pid})
+
+    client, srv = _vram_mock_client(on_prompt=on_prompt)
+    state_box["s"] = srv
+    wakes: List[ComfyUIWakeEvent] = []
+    wake_ev = asyncio.Event()
+
+    async def on_wake(ev: ComfyUIWakeEvent) -> bool:
+        wakes.append(ev)
+        wake_ev.set()
+        return True
+
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        poll_s=0.02,
+        wake_handler=on_wake,
+        is_local_model_fn=lambda _a, _p: False,
+    )
+    try:
+        # Case A: comfyui_wait gets Done inline -> zero redundant wake
+        ctx1 = _make_ctx(tmp_path, agent_id="agent-w", conversation_id="chat-inline", turn_id="tw1", loop=loop)
+        ctx1._comfyui_managed_turn = True
+        coord.mark_turn_active("tw1")
+        sub1 = await asyncio.to_thread(cf.comfyui_submit, ctx1, workflow_json=SIMPLE_WORKFLOW)
+        m1 = re.search(r"job_id=(comfy_[0-9a-f]{12})", sub1)
+        assert m1 is not None
+        wait1 = await asyncio.to_thread(cf.comfyui_wait, ctx1, m1.group(1), 30)
+        assert wait1 == "Done. outputs=inline.png"
+        cf.finish_comfyui_turn(ctx1, "tw1")
+        await asyncio.sleep(0.08)
+        assert wakes == []
+
+        # Case B: simulated short waiter timing out hands off to wake-once cleanly
+        mode["slow"] = True
+        monkeypatch.setattr(cf, "_SUBMIT_READY_WAIT_S", 0.05)
+        ctx2 = _make_ctx(tmp_path, agent_id="agent-w", conversation_id="chat-timeout", turn_id="tw2", loop=loop)
+        ctx2._comfyui_managed_turn = True
+        coord.mark_turn_active("tw2")
+        sub2 = await asyncio.to_thread(cf.comfyui_submit, ctx2, workflow_json=SIMPLE_WORKFLOW)
+        m2 = re.search(r"job_id=(comfy_[0-9a-f]{12})", sub2)
+        assert m2 is not None
+        job2 = coord.get_job(m2.group(1))
+        assert job2 is not None and job2.prompt_id is not None
+        coord.enter_waiter(job2.job_id)
+        coord.exit_waiter(job2.job_id)
+        cf.finish_comfyui_turn(ctx2, "tw2")
+        await asyncio.sleep(0.05)
+        assert wakes == []
+
+        # Render finishes later -> agent wakes once!
+        srv["queue_running"] = []
+        srv["history"][job2.prompt_id] = {
+            "status": {"status_str": "success", "completed": True, "messages": []},
+            "outputs": {"9": {"images": [{"filename": "after_timeout.png", "subfolder": ""}]}},
+        }
+        await asyncio.wait_for(wake_ev.wait(), BOUND)
+        assert len(wakes) == 1
+        assert wakes[0].jobs[0].outputs == ["after_timeout.png"]
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake7_core_service_wake_handler_and_local_model_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    agent_dir = tmp_path / "agents" / "agent_w7"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    default_q = TaskQueue(agent_dir)
+    default_q._running = True
+    alias_scheduled: List[Any] = []
+    default_scheduled: List[Any] = []
+
+    class _TargetAgent:
+        def __init__(self, sink: List[Any], alias: Optional[str]) -> None:
+            self.queue = default_q
+            self._wake_alias = alias
+            self._sink = sink
+
+        def schedule_task(self, task_type: str, data: Dict[str, Any], priority: Any, delay_seconds: int = 0):
+            payload = dict(data)
+            if self._wake_alias:
+                payload["_provider_alias"] = self._wake_alias
+            task = self.queue.schedule(
+                task_type=task_type, data=payload, priority=priority, scheduled_at=None
+            )
+            self._sink.append(task)
+            return task
+
+    alias_agent = _TargetAgent(alias_scheduled, "strata-local")
+    default_agent = _TargetAgent(default_scheduled, None)
+    manager = SimpleNamespace(
+        _agent=default_agent,
+        _get_or_create_agent_for_provider=lambda alias: alias_agent,
+    )
+
+    class _DpcProvider:
+        async def _ensure_manager(self, agent_id: Optional[str] = None):
+            assert agent_id == "agent_w7"
+            return manager
+
+    approval_asked: List[Any] = []
+    monkeypatch.setattr(
+        core_tools,
+        "_await_schedule_approval",
+        lambda *a, **kw: approval_asked.append((a, kw)) or (False, "unexpected"),
+    )
+
+    svc = CoreService.__new__(CoreService)
+    svc._shutdown_event = asyncio.Event()
+    svc.peer_metadata = None
+    svc.llm_manager = SimpleNamespace(
+        providers={
+            "dpc_agent": _DpcProvider(),
+            "strata-local": SimpleNamespace(config={"type": "llamacpp_server"}),
+            "claude-cloud": SimpleNamespace(config={"type": "anthropic"}),
+            "peer-llm": SimpleNamespace(config={"type": "remote_peer", "peer_id": "dpc-node-peer"}),
+        },
+        agent_provider="strata-local",
+        default_provider="strata-local",
+    )
+
+    monkeypatch.setattr(
+        "dpc_client_core.dpc_agent.utils.load_agent_config",
+        lambda _aid: {"provider_alias": "strata-local", "compute_host": ""},
+    )
+    assert svc._is_agent_on_local_model("agent_w7", "strata-local") is True
+    assert svc._is_agent_on_local_model("agent_w7", "claude-cloud") is False
+    assert svc._is_agent_on_local_model("agent_w7", "peer-llm") is False
+
+    ev = ComfyUIWakeEvent(
+        agent_id="agent_w7",
+        conversation_id="group-999",
+        reason="queue_complete",
+        jobs=[],
+        remaining_jobs=[],
+        vram_cleared=True,
+        provider_alias="strata-local",
+        reply_telegram_chat_id="tg-55",
+        message_source="group",
+        asker={"node_id": "n1", "name": "Owner", "kind": "human"},
+        text="All done!",
+    )
+    ok = await svc._wake_agent_for_comfyui(ev)
+    assert ok is True
+    assert approval_asked == []
+    assert len(alias_scheduled) == 1
+    task = alias_scheduled[0]
+    assert task.task_type == "check_back"
+    assert task.scheduled_at is None
+    assert task.data["_reply_conversation_id"] == "group-999"
+    assert task.data["_reply_telegram_chat_id"] == "tg-55"
+    assert task.data["_message_source"] == "group"
+    assert task.data["_asker"] == {"node_id": "n1", "name": "Owner", "kind": "human"}
+    assert task.data["_check_back_depth"] == 0
+    assert task.data["_provider_alias"] == "strata-local"
+    assert task.data["text"] == "All done!"

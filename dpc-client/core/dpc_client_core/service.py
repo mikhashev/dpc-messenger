@@ -1041,13 +1041,19 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         from .managers.comfyui_card import (
             set_comfyui_idle_unload_source,
             set_comfyui_job_failed_listener,
+            set_comfyui_local_model_checker,
             set_comfyui_own_addresses_source,
+            set_comfyui_state_path,
+            set_comfyui_wake_handler,
         )
         set_comfyui_idle_unload_source(self.settings.get_comfyui_idle_unload_s)
         set_comfyui_own_addresses_source(
             lambda: getattr(getattr(self, "p2p_manager", None), "own_addresses", None)
         )
         set_comfyui_job_failed_listener(self._on_comfyui_job_failed)
+        set_comfyui_state_path(home / "state" / "comfyui_jobs.json")
+        set_comfyui_local_model_checker(self._is_agent_on_local_model)
+        set_comfyui_wake_handler(self._wake_agent_for_comfyui)
 
         # Register callback for re-injecting CoreService after providers reload
         self.llm_manager.set_on_providers_reload(self._inject_service_into_providers)
@@ -1807,6 +1813,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         # engine (yue2.cpp or acestep.cpp) only when a job needs it. A failure is logged and
         # leaves jobs queued.
         await self.start_music_jobs()
+        comfy_recovery_task = asyncio.create_task(self._recover_comfyui_jobs_on_startup())
+        comfy_recovery_task.set_name("comfyui_startup_recovery")
+        self._background_tasks.add(comfy_recovery_task)
+        comfy_recovery_task.add_done_callback(self._background_tasks.discard)
 
         # Run knowledge integrity check
         logger.info("Running knowledge integrity check")
@@ -3894,6 +3904,121 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         tasks = self.__dict__.setdefault("_comfyui_event_tasks", set())
         tasks.add(task)
         task.add_done_callback(tasks.discard)
+
+    def _is_agent_on_local_model(
+        self, agent_id: str, provider_alias: Optional[str] = None
+    ) -> bool:
+        """Return False only when the target agent clearly routes to a peer or cloud vendor."""
+        try:
+            from .dpc_agent.provider_facts import provider_facts_for
+            from .dpc_agent.utils import load_agent_config
+
+            cfg = load_agent_config(agent_id) or {}
+            effective_alias = provider_alias or cfg.get("provider_alias")
+            compute_host = str(cfg.get("compute_host") or "")
+            facts = provider_facts_for(
+                getattr(self, "llm_manager", None),
+                effective_alias,
+                compute_host,
+                peer_metadata=getattr(self, "peer_metadata", None),
+            )
+            if facts.get("route") == "peer":
+                return False
+            if facts.get("provider_kind") == "vendor":
+                return False
+            return True
+        except Exception:
+            logger.debug("ComfyUI local-model resolution failed for %s; assuming local", agent_id, exc_info=True)
+            return True
+
+    async def _recover_comfyui_jobs_on_startup(self) -> None:
+        """Reconcile any ComfyUI jobs persisted across restart and notify affected agents."""
+        try:
+            from .managers.comfyui_card import get_comfyui_coordinator
+
+            await get_comfyui_coordinator().recover_on_startup()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("ComfyUI startup job recovery failed", exc_info=True)
+
+    async def _wake_agent_for_comfyui(self, event: Any) -> bool:
+        """Schedule an approval-free wake-up task once an agent's ComfyUI queue finishes or fails."""
+        llm_manager = getattr(self, "llm_manager", None)
+        providers = getattr(llm_manager, "providers", None) or {}
+        dpc_provider = providers.get("dpc_agent")
+        if dpc_provider is None or not hasattr(dpc_provider, "_ensure_manager"):
+            logger.warning("ComfyUI wake skipped for %s: dpc_agent provider unavailable", event.agent_id)
+            return False
+
+        try:
+            manager = await dpc_provider._ensure_manager(agent_id=event.agent_id)
+        except Exception:
+            logger.warning("ComfyUI wake could not initialize agent %s", event.agent_id, exc_info=True)
+            return False
+
+        target_agent = None
+        if (
+            event.provider_alias
+            and event.provider_alias in providers
+            and hasattr(manager, "_get_or_create_agent_for_provider")
+        ):
+            try:
+                target_agent = manager._get_or_create_agent_for_provider(event.provider_alias)
+            except Exception:
+                logger.warning(
+                    "ComfyUI wake could not obtain per-alias agent %r for %s; falling back to default",
+                    event.provider_alias,
+                    event.agent_id,
+                    exc_info=True,
+                )
+        if target_agent is None:
+            target_agent = getattr(manager, "_agent", None)
+
+        queue = getattr(target_agent, "queue", None)
+        if target_agent is None or queue is None or not getattr(queue, "is_running", lambda: False)():
+            logger.warning(
+                "ComfyUI wake skipped for %s (%s): agent task processor is not running",
+                event.agent_id,
+                event.conversation_id,
+            )
+            return False
+
+        from .dpc_agent.task_queue import TaskPriority
+
+        task_data: Dict[str, Any] = {
+            "text": event.text,
+            "_reply_conversation_id": event.conversation_id,
+            "_check_back_depth": 0,
+            "_comfyui_wake_reason": event.reason,
+            "_comfyui_job_ids": [j.job_id for j in event.jobs],
+        }
+        if event.reply_telegram_chat_id:
+            task_data["_reply_telegram_chat_id"] = event.reply_telegram_chat_id
+        if event.message_source is not None:
+            task_data["_message_source"] = event.message_source
+        if event.asker is not None:
+            task_data["_asker"] = dict(event.asker)
+
+        task = target_agent.schedule_task(
+            task_type="check_back",
+            data=task_data,
+            priority=TaskPriority.HIGH,
+            delay_seconds=0,
+        )
+
+        # If a local-model agent was woken on a mid-queue failure while later clips remain pending,
+        # let the woken turn finish before the coordinator pops the next ComfyUI clip onto the GPU.
+        if event.remaining_jobs and self._is_agent_on_local_model(event.agent_id, event.provider_alias):
+            shutdown_ev = getattr(self, "_shutdown_event", None)
+            while getattr(task, "status", None) in ("pending", "running"):
+                if shutdown_ev is not None and shutdown_ev.is_set():
+                    break
+                if not getattr(queue, "is_running", lambda: False)():
+                    break
+                await asyncio.sleep(0.2)
+
+        return True
 
     async def _follow_alias_renames(
         self,

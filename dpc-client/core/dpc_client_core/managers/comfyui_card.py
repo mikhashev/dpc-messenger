@@ -17,12 +17,14 @@ import collections
 import contextlib
 import contextvars
 import inspect
+import json
 import logging
 import math
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import AbstractSet, Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 import httpx
@@ -32,6 +34,7 @@ from ..process_registry import ProcessRegistryClosed
 from . import commit_memory as _commit_memory
 from . import llama_server_supervisor as _sup
 from .card_lease import CardLease, LeaseRefusal, YieldOutcome, holders_in_the_way
+from .card_lease_state import write_atomically
 
 logger = logging.getLogger(__name__)
 
@@ -49,13 +52,18 @@ CHECK_BACK_COLD_START_S = 25
 UNRESPONSIVE_TIMEOUT_S = 30.0
 UNRESPONSIVE_MAX_POLLS = 5
 IDLE_RETRY_S = 30.0
+WAKE_VRAM_RETRY_S = 5.0
 
 _MAX_RETAINED_JOBS = 200
 _TERMINAL_STATES = frozenset({"done", "failed", "cancelled"})
+_STATE_VERSION = 1
 
 _idle_unload_s_source: Optional[Callable[[], float]] = None
 _own_addresses_source: Optional[Callable[[], Any]] = None
 _job_failed_listener: Optional[Callable[["ComfyUIJob"], Any]] = None
+_state_path: Optional[Path] = None
+_wake_handler: Optional[Callable[["ComfyUIWakeEvent"], Any]] = None
+_local_model_checker: Optional[Callable[[str, Optional[str]], bool]] = None
 
 
 def set_comfyui_idle_unload_source(fn: Optional[Callable[[], float]]) -> None:
@@ -74,6 +82,26 @@ def set_comfyui_job_failed_listener(fn: Optional[Callable[["ComfyUIJob"], Any]])
     """Register a callback invoked when a local ComfyUI job fails."""
     global _job_failed_listener
     _job_failed_listener = fn
+
+
+def set_comfyui_state_path(path: Optional[Path]) -> None:
+    """Register where local ComfyUI jobs are persisted across DPC restarts."""
+    global _state_path
+    _state_path = Path(path) if path is not None else None
+
+
+def set_comfyui_wake_handler(fn: Optional[Callable[["ComfyUIWakeEvent"], Any]]) -> None:
+    """Register a callback invoked once when an agent's ComfyUI queue completes or fails."""
+    global _wake_handler
+    _wake_handler = fn
+
+
+def set_comfyui_local_model_checker(
+    fn: Optional[Callable[[str, Optional[str]], bool]],
+) -> None:
+    """Register a predicate `(agent_id, provider_alias) -> bool` for local-LLM VRAM gating."""
+    global _local_model_checker
+    _local_model_checker = fn
 
 
 class _LanAddressesAdapter:
@@ -174,12 +202,190 @@ class ComfyUIJob:
     state_reason: Optional[str] = None
     card_wait: Optional[Dict[str, Any]] = None
     prompt_id: Optional[str] = None
+    requested_prompt_id: Optional[str] = None
     outputs: List[str] = field(default_factory=list)
     error: Optional[str] = None
     created_at: float = field(default_factory=time.time)
     started_at: Optional[float] = None
     finished_at: Optional[float] = None
+    provider_alias: Optional[str] = None
+    reply_telegram_chat_id: Optional[str] = None
+    message_source: Optional[str] = None
+    asker: Optional[Dict[str, Any]] = None
+    wake_requested: bool = True
+    wake_notified: bool = False
+    result_observed: bool = False
+    external_cancel: bool = False
+    active_waiters: int = 0
+    _reattach_poll: bool = False
     ready_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def to_persisted_dict(self) -> Dict[str, Any]:
+        """Serialize job metadata needed to reconcile renders and wake the agent after restart."""
+        return {
+            "job_id": self.job_id,
+            "api_url": self.api_url,
+            "workflow_label": self.workflow_label,
+            "effective_params_note": self.effective_params_note,
+            "agent_id": self.agent_id,
+            "conversation_id": self.conversation_id,
+            "turn_id": self.turn_id,
+            "eta_s": self.eta_s,
+            "state": self.state,
+            "state_reason": self.state_reason,
+            "prompt_id": self.prompt_id,
+            "requested_prompt_id": self.requested_prompt_id,
+            "outputs": list(self.outputs),
+            "error": self.error,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "provider_alias": self.provider_alias,
+            "reply_telegram_chat_id": self.reply_telegram_chat_id,
+            "message_source": self.message_source,
+            "asker": dict(self.asker) if isinstance(self.asker, dict) else None,
+            "wake_requested": bool(self.wake_requested),
+            "wake_notified": bool(self.wake_notified),
+            "result_observed": bool(self.result_observed),
+            "external_cancel": bool(self.external_cancel),
+        }
+
+    @classmethod
+    def from_persisted_dict(cls, data: Dict[str, Any]) -> Optional["ComfyUIJob"]:
+        """Restore a persisted job record (returns None on malformed payload)."""
+        if not isinstance(data, dict):
+            return None
+        job_id = data.get("job_id")
+        api_url = data.get("api_url")
+        if not isinstance(job_id, str) or not job_id or not isinstance(api_url, str) or not api_url:
+            return None
+        raw_outputs = data.get("outputs")
+        outputs = [str(o) for o in raw_outputs] if isinstance(raw_outputs, list) else []
+        raw_asker = data.get("asker")
+        asker = dict(raw_asker) if isinstance(raw_asker, dict) else None
+        job = cls(
+            job_id=job_id,
+            api_url=api_url.rstrip("/"),
+            workflow_api={},
+            workflow_label=str(data.get("workflow_label") or ""),
+            effective_params_note=str(data.get("effective_params_note") or ""),
+            agent_id=str(data.get("agent_id") or ""),
+            conversation_id=str(data.get("conversation_id") or ""),
+            turn_id=str(data.get("turn_id") or ""),
+            eta_s=data.get("eta_s"),
+            state=str(data.get("state") or "queued"),
+            state_reason=data.get("state_reason"),
+            prompt_id=data.get("prompt_id"),
+            requested_prompt_id=data.get("requested_prompt_id"),
+            outputs=outputs,
+            error=data.get("error"),
+            created_at=float(data.get("created_at") or time.time()),
+            started_at=data.get("started_at"),
+            finished_at=data.get("finished_at"),
+            provider_alias=data.get("provider_alias"),
+            reply_telegram_chat_id=data.get("reply_telegram_chat_id"),
+            message_source=data.get("message_source"),
+            asker=asker,
+            wake_requested=bool(data.get("wake_requested", True)),
+            wake_notified=bool(data.get("wake_notified", False)),
+            result_observed=bool(data.get("result_observed", False)),
+            external_cancel=bool(data.get("external_cancel", False)),
+        )
+        if job.state in _TERMINAL_STATES or job.prompt_id:
+            job.ready_event.set()
+        return job
+
+
+@dataclass
+class ComfyUIWakeJobSummary:
+    """Compact summary of one ComfyUI job delivered to an agent wake turn."""
+
+    job_id: str
+    prompt_id: Optional[str]
+    workflow_label: str
+    effective_params_note: str
+    state: str
+    outputs: List[str] = field(default_factory=list)
+    error: Optional[str] = None
+
+
+@dataclass
+class ComfyUIWakeEvent:
+    """Wake notification emitted once when an agent's ComfyUI queue ends or a job fails."""
+
+    agent_id: str
+    conversation_id: str
+    reason: str  # "queue_complete" | "job_failed" | "job_interrupted" | "startup_reconciled"
+    jobs: List[ComfyUIWakeJobSummary]
+    remaining_jobs: List[ComfyUIWakeJobSummary]
+    vram_cleared: bool
+    provider_alias: Optional[str] = None
+    reply_telegram_chat_id: Optional[str] = None
+    message_source: Optional[str] = None
+    asker: Optional[Dict[str, Any]] = None
+    text: str = ""
+
+
+def _summarize_job(job: ComfyUIJob) -> ComfyUIWakeJobSummary:
+    return ComfyUIWakeJobSummary(
+        job_id=job.job_id,
+        prompt_id=job.prompt_id,
+        workflow_label=job.workflow_label,
+        effective_params_note=job.effective_params_note,
+        state=job.state,
+        outputs=list(job.outputs),
+        error=job.error,
+    )
+
+
+def format_comfyui_wake_prompt(event: ComfyUIWakeEvent) -> str:
+    """Build the automatic wake prompt delivered to the agent."""
+    header_map = {
+        "job_failed": "ComfyUI wake-up: a ComfyUI render failed.",
+        "job_interrupted": "ComfyUI wake-up: a ComfyUI render was interrupted or disappeared from the server.",
+        "startup_reconciled": "ComfyUI wake-up (after DPC restart): reconciled your ComfyUI render queue status.",
+        "queue_complete": (
+            "ComfyUI wake-up: your queued ComfyUI render is complete."
+            if len(event.jobs) == 1
+            else f"ComfyUI wake-up: all {len(event.jobs)} ComfyUI renders in your queue have finished."
+        ),
+    }
+    lines: List[str] = [header_map.get(event.reason, "ComfyUI wake-up: render queue update.")]
+    for idx, j in enumerate(event.jobs, start=1):
+        label = j.workflow_label or "workflow"
+        params = j.effective_params_note or ""
+        pid_part = f", prompt_id={j.prompt_id}" if j.prompt_id else ""
+        prefix = f"{idx}. {j.job_id} ({label}{params}{pid_part}) — {j.state}"
+        if j.state == "done":
+            out_str = ", ".join(j.outputs) if j.outputs else "(no output files)"
+            lines.append(f"{prefix}: outputs={out_str}")
+        elif j.error:
+            lines.append(f"{prefix}: {j.error}")
+        else:
+            lines.append(prefix)
+    if event.remaining_jobs:
+        lines.append(f"Remaining queued/running jobs in this chat: {len(event.remaining_jobs)}")
+        for j in event.remaining_jobs:
+            label = j.workflow_label or "workflow"
+            lines.append(f"  - {j.job_id} ({label}): {j.state}")
+    if any(j.state == "failed" for j in event.jobs):
+        lines.append(
+            "Report the failure to the user (call comfyui_diagnose with the prompt_id if you need details) "
+            "and let them know what finished or still remains."
+        )
+    elif any(j.state == "cancelled" for j in event.jobs):
+        lines.append("Inform the user of the interrupted/restarted job status and any completed outputs.")
+    else:
+        lines.append("Inspect or share the finished output file(s) with the user.")
+    return "\n".join(lines)
+
+
+def _wake_key(job: ComfyUIJob) -> Optional[Tuple[str, str]]:
+    agent_id = (job.agent_id or "").strip()
+    conv_id = (job.conversation_id or "").strip()
+    if not agent_id or agent_id == "unknown" or not conv_id:
+        return None
+    return (agent_id, conv_id)
 
 
 def new_comfyui_job(
@@ -192,6 +398,11 @@ def new_comfyui_job(
     turn_id: str = "",
     eta_s: Optional[float] = None,
     job_id: Optional[str] = None,
+    provider_alias: Optional[str] = None,
+    reply_telegram_chat_id: Optional[str] = None,
+    message_source: Optional[str] = None,
+    asker: Optional[Dict[str, Any]] = None,
+    wake_requested: bool = True,
 ) -> ComfyUIJob:
     """Construct a queued `ComfyUIJob` with a generated `comfy_<hex>` id."""
     return ComfyUIJob(
@@ -204,6 +415,11 @@ def new_comfyui_job(
         conversation_id=conversation_id,
         turn_id=turn_id,
         eta_s=eta_s,
+        provider_alias=provider_alias,
+        reply_telegram_chat_id=reply_telegram_chat_id,
+        message_source=message_source,
+        asker=dict(asker) if isinstance(asker, dict) else None,
+        wake_requested=wake_requested,
     )
 
 
@@ -332,6 +548,11 @@ class ComfyUICardCoordinator:
         unresponsive_max_polls: int = UNRESPONSIVE_MAX_POLLS,
         url_switch_timeout_s: float = URL_SWITCH_WAIT_TIMEOUT_S,
         on_job_failed: Optional[Callable[[ComfyUIJob], Any]] = None,
+        state_path: Optional[Path] = None,
+        wake_handler: Optional[Callable[[ComfyUIWakeEvent], Any]] = None,
+        is_local_model_fn: Optional[Callable[[str, Optional[str]], bool]] = None,
+        vram_retry_s: float = WAKE_VRAM_RETRY_S,
+        use_global_hooks: bool = False,
         holder: str = "external:comfyui-local",
     ) -> None:
         self._client_getter = client_getter or _default_client_getter
@@ -347,6 +568,11 @@ class ComfyUICardCoordinator:
         self._unresponsive_max_polls = max(1, int(unresponsive_max_polls))
         self._url_switch_timeout_s = max(0.0, float(url_switch_timeout_s))
         self._on_job_failed = on_job_failed
+        self._state_path_override: Optional[Path] = Path(state_path) if state_path is not None else None
+        self._wake_handler = wake_handler
+        self._is_local_model_fn = is_local_model_fn
+        self._vram_retry_s = max(0.02, float(vram_retry_s))
+        self._use_global_hooks = bool(use_global_hooks)
 
         self._jobs_by_id: Dict[str, ComfyUIJob] = {}
         self._jobs_by_prompt: Dict[str, ComfyUIJob] = {}
@@ -361,6 +587,12 @@ class ComfyUICardCoordinator:
         self._worker_task: Optional[asyncio.Task] = None
         self._idle_task: Optional[asyncio.Task] = None
         self._idle_epoch: int = 0
+        self._active_turns: Set[str] = set()
+        self._pending_vram_wake_keys: Dict[Tuple[str, str], str] = {}
+        self._vram_blocked_notified: Set[Tuple[str, str]] = set()
+        self._vram_wake_task: Optional[asyncio.Task] = None
+        self._wake_eval_tasks: Set[asyncio.Task] = set()
+        self._state_lock = threading.Lock()
 
         self.card_lease = CardLease(
             holder,
@@ -375,6 +607,137 @@ class ComfyUICardCoordinator:
             yield_bound_s=float(vram_free_timeout_s) + 5.0,
             eta_s=self._current_eta_s,
         )
+
+    def _effective_state_path(self) -> Optional[Path]:
+        if self._state_path_override is not None:
+            return self._state_path_override
+        if self._use_global_hooks and _state_path is not None:
+            return _state_path
+        return None
+
+    def _effective_wake_handler(self) -> Optional[Callable[[ComfyUIWakeEvent], Any]]:
+        return self._wake_handler if self._wake_handler is not None else _wake_handler
+
+    def _is_local_model(self, agent_id: str, provider_alias: Optional[str]) -> bool:
+        fn = self._is_local_model_fn if self._is_local_model_fn is not None else _local_model_checker
+        if fn is None:
+            return True
+        try:
+            return bool(fn(agent_id, provider_alias))
+        except Exception:
+            logger.debug("ComfyUI local model check failed; treating as local", exc_info=True)
+            return True
+
+    def _save_state(self) -> None:
+        """Persist unfinished and unnotified jobs atomically when state storage is configured."""
+        if self._shutting_down:
+            return
+        path = self._effective_state_path()
+        if path is None:
+            return
+        jobs_payload: List[Dict[str, Any]] = []
+        for job in list(self._jobs_by_id.values()):
+            keep = job.state in ("queued", "running") or (
+                job.wake_requested and not job.wake_notified and not job.result_observed
+            )
+            if keep:
+                jobs_payload.append(job.to_persisted_dict())
+        snapshot = {
+            "version": _STATE_VERSION,
+            "updated_at": time.time(),
+            "jobs": jobs_payload,
+        }
+        with self._state_lock:
+            write_atomically(path, snapshot)
+
+    def mark_turn_active(self, turn_id: str) -> None:
+        """Record that turn `turn_id` is still executing so batch completion waits for it."""
+        if turn_id:
+            self._active_turns.add(turn_id)
+
+    def finish_turn(self, turn_id: str) -> None:
+        """Mark `turn_id` finished and evaluate wake-once for any already-terminal jobs of that turn."""
+        if not turn_id:
+            return
+        self._active_turns.discard(turn_id)
+        if self._shutting_down or self._effective_wake_handler() is None:
+            return
+        keys: Set[Tuple[str, str]] = set()
+        for job in list(self._jobs_by_id.values()):
+            if job.turn_id != turn_id:
+                continue
+            if not job.wake_requested or job.wake_notified or job.result_observed:
+                continue
+            key = _wake_key(job)
+            if key is not None:
+                keys.add(key)
+        for key in keys:
+            self._schedule_wake_eval(key)
+
+    def mark_job_observed(self, job_or_prompt_id: str) -> None:
+        """Suppress automatic wake for a job whose terminal result was already observed inline."""
+        job = self.get_job(job_or_prompt_id)
+        if job is None:
+            return
+        if not job.result_observed:
+            job.result_observed = True
+            self._save_state()
+
+    def enter_waiter(self, job_or_prompt_id: str) -> None:
+        """Track an active inline `comfyui_wait` caller so wake waits until it unwinds."""
+        job = self.get_job(job_or_prompt_id)
+        if job is not None:
+            job.active_waiters += 1
+
+    def exit_waiter(self, job_or_prompt_id: str) -> None:
+        """Release an inline waiter and wake if the job already finished unobserved (e.g. timeout)."""
+        job = self.get_job(job_or_prompt_id)
+        if job is None:
+            return
+        job.active_waiters = max(0, job.active_waiters - 1)
+        if (
+            job.active_waiters == 0
+            and job.state in _TERMINAL_STATES
+            and job.wake_requested
+            and not job.wake_notified
+            and not job.result_observed
+            and not self._shutting_down
+        ):
+            key = _wake_key(job)
+            if key is not None:
+                self._schedule_wake_eval(key)
+
+    def _schedule_wake_eval(self, key: Tuple[str, str], *, startup: bool = False) -> None:
+        if self._shutting_down or self._effective_wake_handler() is None:
+            return
+        loop = self._loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        if not self._loop:
+            self._loop = loop
+
+        def _spawn() -> None:
+            if self._shutting_down:
+                return
+            task = loop.create_task(
+                self._evaluate_wake_for_key(key, startup=startup),
+                context=contextvars.Context(),
+            )
+            self._wake_eval_tasks.add(task)
+            task.add_done_callback(self._wake_eval_tasks.discard)
+
+        try:
+            here = asyncio.get_running_loop()
+        except RuntimeError:
+            here = None
+        if here is loop:
+            _spawn()
+        else:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_spawn)
 
     def _current_eta_s(self) -> Optional[float]:
         job = self._active_job
@@ -434,6 +797,7 @@ class ComfyUICardCoordinator:
         self._trim_completed_jobs()
         self._pending.append(job)
         self._cancel_idle_task()
+        self._save_state()
         if self._worker_task is None or self._worker_task.done():
             # Fresh context so the background worker never inherits the calling turn's
             # `_CARD_HOLD` or `_PEER_CALL` (would trigger `LeaseWouldWaitOnItself`).
@@ -464,8 +828,11 @@ class ComfyUICardCoordinator:
             job.card_wait = None
             job.error = "Cancelled when turn stopped."
             job.finished_at = now
+            job.result_observed = True
             _set_event_threadsafe(job.ready_event, self._loop)
             cancelled += 1
+        if cancelled:
+            self._save_state()
         return cancelled
 
     async def wait_for_ready(
@@ -503,9 +870,18 @@ class ComfyUICardCoordinator:
         try:
             while self._pending and not self._shutting_down:
                 job = self._pending.popleft()
-                if job.state != "queued":
+                expected = "running" if job._reattach_poll else "queued"
+                if job.state != expected:
+                    continue
+                key = _wake_key(job)
+                if key is not None and key in self._pending_vram_wake_keys:
+                    self._pending.appendleft(job)
+                    await asyncio.sleep(min(self._vram_retry_s, 0.2))
                     continue
                 await self._run_one_job(job)
+                self._save_state()
+                if key is not None and not self._shutting_down:
+                    await self._evaluate_wake_for_key(key)
         finally:
             if self._worker_task is current:
                 self._worker_task = None
@@ -521,6 +897,390 @@ class ComfyUICardCoordinator:
                 elif not self._warm_loaded:
                     self._vram_free_before_use = None
                     self.card_lease.release_when_empty("comfyui_cancelled")
+
+    def _wake_lock_for(self, key: Tuple[str, str]) -> asyncio.Lock:
+        locks = self.__dict__.setdefault("_wake_locks", {})
+        lock = locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[key] = lock
+        return lock
+
+    async def _evaluate_wake_for_key(
+        self, key: Tuple[str, str], *, startup: bool = False
+    ) -> bool:
+        """Evaluate whether all/failed ComfyUI jobs for `(agent_id, conversation_id)` should wake the agent."""
+        wake_handler = self._effective_wake_handler()
+        if wake_handler is None or self._shutting_down:
+            return False
+        agent_id, conversation_id = key
+        if not agent_id or agent_id == "unknown" or not conversation_id:
+            return False
+
+        async with self._wake_lock_for(key):
+            if self._shutting_down:
+                return False
+            jobs = [
+                j for j in list(self._jobs_by_id.values())
+                if _wake_key(j) == key
+                and j.wake_requested
+                and not j.wake_notified
+                and not j.result_observed
+            ]
+            if not jobs:
+                self._pending_vram_wake_keys.pop(key, None)
+                self._vram_blocked_notified.discard(key)
+                return False
+
+            if any(j.turn_id and j.turn_id in self._active_turns for j in jobs):
+                return False
+            if any(j.active_waiters > 0 for j in jobs):
+                return False
+
+            unfinished = [j for j in jobs if j.state in ("queued", "running")]
+            terminal = [j for j in jobs if j.state in _TERMINAL_STATES]
+            if not terminal:
+                return False
+
+            urgent_failed = [j for j in terminal if j.state == "failed"]
+            urgent_interrupted = [
+                j for j in terminal if j.state == "cancelled" and j.external_cancel
+            ]
+            if unfinished and not (urgent_failed or urgent_interrupted):
+                return False
+
+            if startup and not unfinished:
+                reason = "startup_reconciled"
+            elif urgent_failed:
+                reason = "job_failed"
+            elif urgent_interrupted:
+                reason = "job_interrupted"
+            else:
+                reason = "queue_complete"
+
+            # Most recent job with routing metadata wins for alias / asker / origin fields.
+            provider_alias = next(
+                (j.provider_alias for j in reversed(jobs) if j.provider_alias), None
+            )
+            reply_telegram_chat_id = next(
+                (j.reply_telegram_chat_id for j in reversed(jobs) if j.reply_telegram_chat_id),
+                None,
+            )
+            message_source = next(
+                (j.message_source for j in reversed(jobs) if j.message_source), None
+            )
+            asker = next((j.asker for j in reversed(jobs) if j.asker), None)
+
+            is_local = self._is_local_model(agent_id, provider_alias)
+            vram_cleared = False
+            if is_local and (self._warm_urls or self.card_lease.granted):
+                self._cancel_idle_task()
+                outcome = await self._free_warm_urls(while_stopping=False, why="comfyui_wake")
+                if self._shutting_down:
+                    return False
+                if outcome in ("let_go", "nothing_to_give") and not self._warm_urls:
+                    if self._active_job is None and self.card_lease.granted:
+                        self.card_lease.release_when_empty("comfyui_wake")
+                    vram_cleared = True
+                    self._pending_vram_wake_keys.pop(key, None)
+                    self._vram_blocked_notified.discard(key)
+                else:
+                    self._pending_vram_wake_keys[key] = reason
+                    self._ensure_vram_wake_task()
+                    if outcome == "could_not_let_go" and key not in self._vram_blocked_notified:
+                        self._vram_blocked_notified.add(key)
+                        logger.warning(
+                            "ComfyUI wake for %s (%s) deferred: ComfyUI did not clear VRAM (%s)",
+                            agent_id,
+                            conversation_id,
+                            outcome,
+                        )
+                    return False
+
+            event = ComfyUIWakeEvent(
+                agent_id=agent_id,
+                conversation_id=conversation_id,
+                reason=reason,
+                jobs=[_summarize_job(j) for j in terminal],
+                remaining_jobs=[_summarize_job(j) for j in unfinished],
+                vram_cleared=vram_cleared,
+                provider_alias=provider_alias,
+                reply_telegram_chat_id=reply_telegram_chat_id,
+                message_source=message_source,
+                asker=dict(asker) if isinstance(asker, dict) else None,
+            )
+            event.text = format_comfyui_wake_prompt(event)
+
+            try:
+                res = wake_handler(event)
+                if inspect.isawaitable(res):
+                    res = await res
+            except Exception:
+                logger.warning(
+                    "ComfyUI wake handler failed for %s (%s)",
+                    agent_id,
+                    conversation_id,
+                    exc_info=True,
+                )
+                return False
+
+            if res is False:
+                return False
+
+            for j in terminal:
+                j.wake_notified = True
+            self._save_state()
+            return True
+
+    def _cancel_vram_wake_task(self) -> None:
+        task, self._vram_wake_task = self._vram_wake_task, None
+        if task is not None and not task.done():
+            with contextlib.suppress(RuntimeError):
+                task.cancel()
+
+    def _ensure_vram_wake_task(self) -> None:
+        if self._shutting_down:
+            return
+        if self._vram_wake_task is not None and not self._vram_wake_task.done():
+            return
+        loop = self._loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        self._vram_wake_task = loop.create_task(
+            self._vram_wake_retry_loop(), context=contextvars.Context()
+        )
+
+    async def _vram_wake_retry_loop(self) -> None:
+        current = asyncio.current_task()
+        try:
+            while self._pending_vram_wake_keys and not self._shutting_down:
+                await asyncio.sleep(self._vram_retry_s)
+                if self._shutting_down:
+                    return
+                for key in list(self._pending_vram_wake_keys.keys()):
+                    await self._evaluate_wake_for_key(key)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            logger.warning("ComfyUI wake VRAM retry loop failed", exc_info=True)
+        finally:
+            if self._vram_wake_task is current:
+                self._vram_wake_task = None
+
+    async def _reconcile_persisted_running_job(
+        self, client: httpx.AsyncClient, job: ComfyUIJob
+    ) -> str:
+        """Reconcile a persisted `running` job against ComfyUI after a DPC restart."""
+        api_url = (job.api_url or "").rstrip("/")
+        if job.prompt_id:
+            hist_ok = False
+            connect_only = True
+            try:
+                h_resp = await client.get(f"{api_url}/history/{job.prompt_id}", timeout=5.0)
+                if h_resp.status_code == 200:
+                    hdata = h_resp.json()
+                    if isinstance(hdata, dict):
+                        hist_ok = True
+                        if job.prompt_id in hdata:
+                            self._record_warm_url(api_url)
+                            if self._apply_history_terminal_entry(job, hdata[job.prompt_id]):
+                                job.ready_event.set()
+                                return "terminal"
+                            job._reattach_poll = True
+                            return "reattach"
+                else:
+                    connect_only = False
+            except httpx.ConnectError:
+                pass
+            except Exception:
+                connect_only = False
+
+            try:
+                q_resp = await client.get(f"{api_url}/queue", timeout=5.0)
+                if q_resp.status_code == 200:
+                    qdata = q_resp.json()
+                    if isinstance(qdata, dict):
+                        self._record_warm_url(api_url)
+                        if _queue_has_prompt(qdata, job.prompt_id):
+                            job._reattach_poll = True
+                            job.ready_event.set()
+                            return "reattach"
+                        if hist_ok:
+                            job.state = "cancelled"
+                            job.external_cancel = True
+                            job.error = (
+                                "Render was not found in ComfyUI queue or history after "
+                                "DPC restart (cancelled or ComfyUI restarted)."
+                            )
+                            job.finished_at = time.time()
+                            job.ready_event.set()
+                            return "terminal"
+                else:
+                    connect_only = False
+            except httpx.ConnectError:
+                pass
+            except Exception:
+                connect_only = False
+
+            if connect_only and not hist_ok:
+                job.state = "failed"
+                job.error = (
+                    f"ComfyUI at {api_url} is unreachable after DPC restart; "
+                    "render status could not be confirmed."
+                )
+                job.finished_at = time.time()
+                job.ready_event.set()
+                self._notify_job_failed(job)
+                return "terminal"
+
+            self._record_warm_url(api_url)
+            job._reattach_poll = True
+            job.ready_event.set()
+            return "reattach"
+
+        # No prompt_id was saved before crash: look up via requested_prompt_id / client_id.
+        connect_only = True
+        qdata = None
+        queue_ok = False
+        try:
+            q_resp = await client.get(f"{api_url}/queue", timeout=5.0)
+            if q_resp.status_code == 200 and isinstance(q_resp.json(), dict):
+                qdata = q_resp.json()
+                queue_ok = True
+            elif q_resp.status_code != 200:
+                connect_only = False
+        except httpx.ConnectError:
+            pass
+        except Exception:
+            connect_only = False
+
+        expected_client_id = f"dpc:{job.job_id}"
+        exclude_pids = {p for p in self._jobs_by_prompt.keys() if p}
+        if queue_ok:
+            matched_pid = _find_matching_prompt_in_queue(
+                qdata,
+                exclude_prompt_ids=exclude_pids,
+                expected_client_id=expected_client_id,
+                expected_prompt_id=job.requested_prompt_id,
+            )
+            if matched_pid is not None:
+                job.prompt_id = matched_pid
+                self._jobs_by_prompt[matched_pid] = job
+                self._record_warm_url(api_url)
+                job._reattach_poll = True
+                job.ready_event.set()
+                return "reattach"
+
+            hist_status, matched_hist = await self._find_matching_prompt_in_history(
+                client,
+                api_url,
+                exclude_prompt_ids=exclude_pids,
+                expected_client_id=expected_client_id,
+                expected_prompt_id=job.requested_prompt_id,
+            )
+            if hist_status == "ok" and matched_hist is not None:
+                pid, entry = matched_hist
+                job.prompt_id = pid
+                self._jobs_by_prompt[pid] = job
+                self._record_warm_url(api_url)
+                job.ready_event.set()
+                if self._apply_history_terminal_entry(job, entry):
+                    return "terminal"
+                job._reattach_poll = True
+                return "reattach"
+            if hist_status == "ok":
+                self._record_warm_url(api_url)
+                job.state = "cancelled"
+                job.external_cancel = True
+                job.error = (
+                    "Render was not found in ComfyUI queue or history after "
+                    "DPC restart (cancelled or ComfyUI restarted)."
+                )
+                job.finished_at = time.time()
+                job.ready_event.set()
+                return "terminal"
+
+        if connect_only and not queue_ok:
+            job.state = "failed"
+            job.error = (
+                f"ComfyUI at {api_url} is unreachable after DPC restart; "
+                "render status could not be confirmed."
+            )
+            job.finished_at = time.time()
+            job.ready_event.set()
+            self._notify_job_failed(job)
+            return "terminal"
+
+        self._record_warm_url(api_url)
+        job._reattach_poll = True
+        return "reattach"
+
+    async def recover_on_startup(self) -> int:
+        """Reload persisted ComfyUI jobs on startup, reconcile with ComfyUI, and wake agents."""
+        self._loop = asyncio.get_running_loop()
+        path = self._effective_state_path()
+        if path is None or not path.exists() or self._shutting_down:
+            return 0
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("ComfyUI state file %s could not be read: %s", path, exc)
+            return 0
+        items = raw.get("jobs") if isinstance(raw, dict) else None
+        if not isinstance(items, list) or not items:
+            return 0
+
+        client = self._client_getter()
+        reconciled = 0
+        keys_to_eval: List[Tuple[str, str]] = []
+        reattach_jobs: List[ComfyUIJob] = []
+
+        for entry in items:
+            job = ComfyUIJob.from_persisted_dict(entry)
+            if job is None or job.job_id in self._jobs_by_id:
+                continue
+            if job.state in _TERMINAL_STATES and (
+                not job.wake_requested or job.wake_notified or job.result_observed
+            ):
+                continue
+            self._jobs_by_id[job.job_id] = job
+            if job.prompt_id:
+                self._jobs_by_prompt[job.prompt_id] = job
+            reconciled += 1
+
+            if job.state == "queued":
+                job.state = "cancelled"
+                job.error = "Not submitted: DPC restarted before ComfyUI submission."
+                job.finished_at = time.time()
+                job.ready_event.set()
+            elif job.state == "running":
+                action = await self._reconcile_persisted_running_job(client, job)
+                if action == "reattach":
+                    reattach_jobs.append(job)
+            elif job.state in _TERMINAL_STATES:
+                self._record_warm_url(job.api_url)
+
+            key = _wake_key(job)
+            if key is not None and key not in keys_to_eval:
+                keys_to_eval.append(key)
+
+        for job in reattach_jobs:
+            self._pending.append(job)
+        if reattach_jobs and (self._worker_task is None or self._worker_task.done()):
+            self._worker_task = self._loop.create_task(
+                self._worker_loop(), context=contextvars.Context()
+            )
+        self._save_state()
+
+        for key in keys_to_eval:
+            if self._shutting_down:
+                break
+            await self._evaluate_wake_for_key(key, startup=True)
+
+        return reconciled
 
     def _notify_job_failed(self, job: ComfyUIJob) -> None:
         """Log a warning and notify registered failure listeners safely."""
@@ -611,10 +1371,12 @@ class ComfyUICardCoordinator:
 
     async def _run_one_job(self, job: ComfyUIJob) -> None:
         wait_cancelled_by_check = False
+        reattach = bool(job._reattach_poll)
+        expected_state = "running" if reattach else "queued"
 
         async def check() -> None:
             nonlocal wait_cancelled_by_check
-            if job.state != "queued" or self._shutting_down:
+            if job.state != expected_state or self._shutting_down:
                 wait_cancelled_by_check = True
                 raise asyncio.CancelledError()
 
@@ -647,14 +1409,14 @@ class ComfyUICardCoordinator:
             ):
                 job.card_wait = None
                 job.state_reason = None
-                if job.state != "queued" or self._shutting_down:
+                if job.state != expected_state or self._shutting_down:
                     if job.state == "queued":
                         job.state = "cancelled"
                         job.error = "Cancelled before ComfyUI submission."
                         job.finished_at = time.time()
                     job.ready_event.set()
                     return
-                if not await self._ensure_other_warm_urls_cleared(job, api_url):
+                if not reattach and not await self._ensure_other_warm_urls_cleared(job, api_url):
                     job.card_wait = None
                     job.state_reason = None
                     if job.state == "queued":
@@ -670,7 +1432,7 @@ class ComfyUICardCoordinator:
                 if self._vram_free_before_use is None:
                     self._vram_free_before_use = await self._read_vram_free(while_stopping=False)
                 # Re-check after awaiting _read_vram_free (to_thread yields the loop so Stop can run).
-                if job.state != "queued" or self._shutting_down:
+                if job.state != expected_state or self._shutting_down:
                     if job.state == "queued":
                         job.state = "cancelled"
                         job.error = "Cancelled before ComfyUI submission."
@@ -679,7 +1441,10 @@ class ComfyUICardCoordinator:
                     return
                 self._active_job = job
                 try:
-                    await self._submit_and_poll(job, api_url)
+                    if reattach:
+                        await self._resume_reattached_job(job, api_url)
+                    else:
+                        await self._submit_and_poll(job, api_url)
                 finally:
                     self._active_job = None
         except asyncio.CancelledError:
@@ -740,6 +1505,7 @@ class ComfyUICardCoordinator:
             )
             if interrupted:
                 job.state = "cancelled"
+                job.external_cancel = True
                 job.error = "Workflow execution interrupted in ComfyUI."
             else:
                 job.state = "failed"
@@ -755,6 +1521,22 @@ class ComfyUICardCoordinator:
             return True
         return False
 
+    async def _resume_reattached_job(self, job: ComfyUIJob, api_url: str) -> None:
+        client = self._client_getter()
+        self._record_warm_url(api_url)
+        job._reattach_poll = False
+        job.ready_event.set()
+        if job.prompt_id:
+            await self._poll_running_job(client, job, api_url)
+        else:
+            await self._recover_after_ambiguous_prompt(
+                client,
+                job,
+                api_url,
+                RuntimeError("reconciling ComfyUI prompt after DPC restart"),
+                requested_prompt_id=job.requested_prompt_id,
+            )
+
     async def _submit_and_poll(self, job: ComfyUIJob, api_url: str) -> None:
         client = self._client_getter()
         if job.state != "queued" or self._shutting_down:
@@ -768,6 +1550,8 @@ class ComfyUICardCoordinator:
         # cancel_queued_of_turn() cannot report a queued cancellation on an in-flight submit.
         job.state = "running"
         requested_prompt_id = str(uuid.uuid4())
+        job.requested_prompt_id = requested_prompt_id
+        self._save_state()
         try:
             resp = await client.post(
                 f"{api_url}/prompt",
@@ -831,6 +1615,7 @@ class ComfyUICardCoordinator:
         self._jobs_by_prompt[job.prompt_id] = job
         job.state = "running"
         job.started_at = time.time()
+        self._save_state()
         job.ready_event.set()
 
         await self._poll_running_job(client, job, api_url)
@@ -941,6 +1726,7 @@ class ComfyUICardCoordinator:
                     job.state = "running"
                     if job.started_at is None:
                         job.started_at = time.time()
+                    self._save_state()
                     job.ready_event.set()
                     await self._poll_running_job(client, job, api_url)
                     return
@@ -958,6 +1744,7 @@ class ComfyUICardCoordinator:
                     self._jobs_by_prompt[pid] = job
                     if job.started_at is None:
                         job.started_at = time.time()
+                    self._save_state()
                     job.ready_event.set()
                     if self._apply_history_terminal_entry(job, entry):
                         return
@@ -1223,7 +2010,8 @@ class ComfyUICardCoordinator:
                             except Exception:
                                 pass
                             job.state = "cancelled"
-                            job.error = "Job cancelled or cleared from ComfyUI queue."
+                            job.external_cancel = True
+                            job.error = "Job cancelled or cleared from ComfyUI queue (cancelled or ComfyUI restarted)."
                             job.finished_at = time.time()
                             return
                     else:
@@ -1697,6 +2485,9 @@ class ComfyUICardCoordinator:
 
     async def shutdown(self) -> None:
         """Stop queued jobs, cancel background tasks, free ComfyUI VRAM if idle, and release lease."""
+        # Persist unfinished / unnotified jobs BEFORE marking them cancelled on shutdown so
+        # startup reconciliation knows what was still queued or running in ComfyUI.
+        self._save_state()
         self._shutting_down = True
         now = time.time()
         while self._pending:
@@ -1728,6 +2519,20 @@ class ComfyUICardCoordinator:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await idle_task
 
+        vram_task = self._vram_wake_task
+        self._cancel_vram_wake_task()
+        if vram_task is not None and not vram_task.done() and vram_task.get_loop() is running_loop:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await vram_task
+
+        for wake_task in list(self._wake_eval_tasks):
+            if not wake_task.done():
+                wake_task.cancel()
+                if wake_task.get_loop() is running_loop:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await wake_task
+        self._wake_eval_tasks.clear()
+
         worker = self._worker_task
         self._worker_task = None
         if worker is not None and not worker.done():
@@ -1758,7 +2563,7 @@ def get_comfyui_coordinator() -> ComfyUICardCoordinator:
     global _coordinator
     with _coordinator_lock:
         if _coordinator is None:
-            _coordinator = ComfyUICardCoordinator()
+            _coordinator = ComfyUICardCoordinator(use_global_hooks=True)
         return _coordinator
 
 
@@ -1773,6 +2578,11 @@ def reset_comfyui_coordinator_for_tests(
     if old is not None and old is not coordinator:
         old._shutting_down = True
         old._cancel_idle_task()
+        old._cancel_vram_wake_task()
+        for wake_task in list(getattr(old, "_wake_eval_tasks", ())):
+            if not wake_task.done():
+                with contextlib.suppress(RuntimeError):
+                    wake_task.cancel()
         if old._worker_task is not None and not old._worker_task.done():
             with contextlib.suppress(RuntimeError):
                 old._worker_task.cancel()

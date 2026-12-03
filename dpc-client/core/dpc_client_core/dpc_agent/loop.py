@@ -2577,6 +2577,7 @@ async def run_llm_loop(
         # that waits long (music_wait, ADR-051 D51) reads these between its polls.
         _loop_ctx.turn_stop_event = stop_event
         _loop_ctx.turn_kill_event = kill_event
+        _loop_ctx._comfyui_managed_turn = True
 
     llm_trace: Dict[str, Any] = {
         "assistant_notes": [],
@@ -3584,3 +3585,8 @@ async def run_llm_loop(
                 cancel_comfyui_jobs_of_stopped_turn(_loop_ctx, turn_id)
             except Exception:
                 log.warning("Stop: cancelling the queued ComfyUI jobs of turn %s failed", turn_id, exc_info=True)
+        try:
+            from .tools.comfyui import finish_comfyui_turn
+            finish_comfyui_turn(_loop_ctx, turn_id)
+        except Exception:
+            log.warning("ComfyUI turn finish hook failed for turn %s", turn_id, exc_info=True)
