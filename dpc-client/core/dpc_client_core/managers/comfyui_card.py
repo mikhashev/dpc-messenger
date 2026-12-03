@@ -40,6 +40,9 @@ VRAM_FREE_TIMEOUT_S = 15.0
 VRAM_FREE_POLL_S = 0.5
 VRAM_FREE_MIN_DROP_MIB = 256
 VRAM_FREE_TOLERANCE_MIB = 1024
+VRAM_FREE_MIN_RECOVERY_FRACTION = 0.75
+URL_SWITCH_WAIT_TIMEOUT_S = 60.0
+HISTORY_RECOVERY_MAX_ITEMS = 64
 COMFYUI_UNKNOWN_ETA_S = 120
 CHECK_BACK_COLD_START_S = 25
 UNRESPONSIVE_TIMEOUT_S = 30.0
@@ -271,6 +274,7 @@ def _find_matching_prompt_in_queue(
     *,
     exclude_prompt_ids: AbstractSet[str] = frozenset(),
     expected_client_id: str,
+    expected_prompt_id: Optional[str] = None,
 ) -> Optional[str]:
     if not isinstance(queue_data, dict):
         return None
@@ -279,9 +283,11 @@ def _find_matching_prompt_in_queue(
         if not isinstance(entries, list):
             continue
         for item in entries:
-            if not isinstance(item, (list, tuple)) or len(item) < 4 or not item[1]:
+            if not isinstance(item, (list, tuple)) or len(item) < 2 or not item[1]:
                 continue
             pid = str(item[1])
+            if expected_prompt_id and pid == expected_prompt_id and pid not in exclude_prompt_ids:
+                return pid
             if _matches_prompt_tuple(
                 item,
                 pid,
@@ -323,6 +329,7 @@ class ComfyUICardCoordinator:
         no_probe_grace_s: float = 0.5,
         unresponsive_timeout_s: float = UNRESPONSIVE_TIMEOUT_S,
         unresponsive_max_polls: int = UNRESPONSIVE_MAX_POLLS,
+        url_switch_timeout_s: float = URL_SWITCH_WAIT_TIMEOUT_S,
         on_job_failed: Optional[Callable[[ComfyUIJob], Any]] = None,
         holder: str = "external:comfyui-local",
     ) -> None:
@@ -337,6 +344,7 @@ class ComfyUICardCoordinator:
         self._no_probe_grace_s = max(0.0, float(no_probe_grace_s))
         self._unresponsive_timeout_s = max(0.0, float(unresponsive_timeout_s))
         self._unresponsive_max_polls = max(1, int(unresponsive_max_polls))
+        self._url_switch_timeout_s = max(0.0, float(url_switch_timeout_s))
         self._on_job_failed = on_job_failed
 
         self._jobs_by_id: Dict[str, ComfyUIJob] = {}
@@ -551,8 +559,9 @@ class ComfyUICardCoordinator:
         self._sync_warm_state()
 
     async def _ensure_other_warm_urls_cleared(self, job: ComfyUIJob, api_url: str) -> bool:
-        """Wait until all warm ComfyUI URLs other than `api_url` have released VRAM."""
+        """Wait up to `_url_switch_timeout_s` until warm URLs other than `api_url` clear VRAM."""
         wait_since: Optional[float] = None
+        wait_deadline: Optional[float] = None
         while not self._shutting_down:
             if job.state != "queued":
                 return False
@@ -561,6 +570,8 @@ class ComfyUICardCoordinator:
                 job.card_wait = None
                 job.state_reason = None
                 return True
+            if wait_deadline is None:
+                wait_deadline = time.monotonic() + self._url_switch_timeout_s
             outcome = await self._free_warm_urls(
                 while_stopping=False,
                 why=f"switch_comfyui_url:{api_url}",
@@ -571,6 +582,19 @@ class ComfyUICardCoordinator:
             remaining = [u for u in self._warm_urls if u != api_url]
             if not remaining:
                 continue
+            if time.monotonic() >= wait_deadline:
+                job.card_wait = None
+                job.state_reason = None
+                job.state = "failed"
+                job.error = (
+                    f"Timed out after {self._url_switch_timeout_s:.1f}s waiting for other ComfyUI "
+                    f"server(s) to clear the GPU card ({', '.join(remaining)}; last outcome={outcome}); "
+                    "GPU card lease remains held."
+                )
+                job.finished_at = time.time()
+                job.ready_event.set()
+                self._notify_job_failed(job)
+                return False
             if wait_since is None:
                 wait_since = time.time()
             job.card_wait = {"holders": remaining, "since": wait_since}
@@ -738,10 +762,15 @@ class ComfyUICardCoordinator:
         # Flip to "running" synchronously before POST /prompt leaves the process so
         # cancel_queued_of_turn() cannot report a queued cancellation on an in-flight submit.
         job.state = "running"
+        requested_prompt_id = str(uuid.uuid4())
         try:
             resp = await client.post(
                 f"{api_url}/prompt",
-                json={"prompt": job.workflow_api, "client_id": f"dpc:{job.job_id}"},
+                json={
+                    "prompt": job.workflow_api,
+                    "client_id": f"dpc:{job.job_id}",
+                    "prompt_id": requested_prompt_id,
+                },
                 timeout=30.0,
             )
         except httpx.ConnectError as exc:
@@ -758,7 +787,9 @@ class ComfyUICardCoordinator:
             return
         except Exception as exc:
             self._record_warm_url(api_url)
-            await self._recover_after_ambiguous_prompt(client, job, api_url, exc)
+            await self._recover_after_ambiguous_prompt(
+                client, job, api_url, exc, requested_prompt_id=requested_prompt_id
+            )
             return
 
         try:
@@ -786,6 +817,7 @@ class ComfyUICardCoordinator:
                 job,
                 api_url,
                 RuntimeError(_format_prompt_error(resp.status_code, data)),
+                requested_prompt_id=requested_prompt_id,
             )
             return
 
@@ -805,30 +837,49 @@ class ComfyUICardCoordinator:
         *,
         exclude_prompt_ids: AbstractSet[str] = frozenset(),
         expected_client_id: str,
-    ) -> Optional[Tuple[str, Dict[str, Any]]]:
+        expected_prompt_id: Optional[str] = None,
+    ) -> Tuple[str, Optional[Tuple[str, Dict[str, Any]]]]:
+        if expected_prompt_id and expected_prompt_id not in exclude_prompt_ids:
+            try:
+                p_resp = await client.get(f"{api_url}/history/{expected_prompt_id}", timeout=5.0)
+                if p_resp.status_code == 200:
+                    pdata = p_resp.json()
+                    if isinstance(pdata, dict):
+                        entry = pdata.get(expected_prompt_id)
+                        if isinstance(entry, dict):
+                            return ("ok", (expected_prompt_id, entry))
+            except Exception:
+                pass
+
         try:
-            resp = await client.get(f"{api_url}/history", timeout=5.0)
+            resp = await client.get(
+                f"{api_url}/history",
+                params={"max_items": HISTORY_RECOVERY_MAX_ITEMS},
+                timeout=5.0,
+            )
         except Exception:
-            return None
+            return ("error", None)
         if resp.status_code != 200:
-            return None
+            return ("error", None)
         try:
             data = resp.json()
         except Exception:
-            return None
+            return ("error", None)
         if not isinstance(data, dict):
-            return None
+            return ("error", None)
         for pid, entry in data.items():
             if not isinstance(pid, str) or pid in self._jobs_by_prompt or not isinstance(entry, dict):
                 continue
+            if expected_prompt_id and pid == expected_prompt_id and pid not in exclude_prompt_ids:
+                return ("ok", (pid, entry))
             if _matches_prompt_tuple(
                 entry.get("prompt"),
                 pid,
                 exclude_prompt_ids=exclude_prompt_ids,
                 expected_client_id=expected_client_id,
             ):
-                return pid, entry
-        return None
+                return ("ok", (pid, entry))
+        return ("ok", None)
 
     async def _recover_after_ambiguous_prompt(
         self,
@@ -836,11 +887,15 @@ class ComfyUICardCoordinator:
         job: ComfyUIJob,
         api_url: str,
         prompt_exc: Exception,
+        *,
+        requested_prompt_id: Optional[str] = None,
     ) -> None:
         silent_polls = 0
         silent_since: Optional[float] = None
         all_connect_errors = True
-        saw_active_queue = False
+        hist_err_polls = 0
+        hist_err_since: Optional[float] = None
+        not_found_polls = 0
 
         while not self._shutting_down:
             queue_ok = False
@@ -873,6 +928,7 @@ class ComfyUICardCoordinator:
                     qdata,
                     exclude_prompt_ids=exclude_pids,
                     expected_client_id=expected_client_id,
+                    expected_prompt_id=requested_prompt_id,
                 )
                 if matched_pid is not None:
                     job.prompt_id = matched_pid
@@ -884,13 +940,14 @@ class ComfyUICardCoordinator:
                     await self._poll_running_job(client, job, api_url)
                     return
 
-                matched_hist = await self._find_matching_prompt_in_history(
+                hist_status, matched_hist = await self._find_matching_prompt_in_history(
                     client,
                     api_url,
                     exclude_prompt_ids=exclude_pids,
                     expected_client_id=expected_client_id,
+                    expected_prompt_id=requested_prompt_id,
                 )
-                if matched_hist is not None:
+                if hist_status == "ok" and matched_hist is not None:
                     pid, entry = matched_hist
                     job.prompt_id = pid
                     self._jobs_by_prompt[pid] = job
@@ -902,28 +959,63 @@ class ComfyUICardCoordinator:
                     await self._poll_running_job(client, job, api_url)
                     return
 
+                if hist_status == "error":
+                    hist_err_polls += 1
+                    now = time.monotonic()
+                    if hist_err_since is None:
+                        hist_err_since = now
+                    if (
+                        hist_err_polls >= self._unresponsive_max_polls
+                        or (now - hist_err_since) >= self._unresponsive_timeout_s
+                    ):
+                        await self._handle_unresponsive_teardown(
+                            client, api_url, was_connect_error=False
+                        )
+                        job.state = "failed"
+                        job.error = (
+                            f"ComfyUI /prompt failed ambiguously ({prompt_exc}) and /history "
+                            f"could not be verified for {hist_err_polls} polls; GPU card lease "
+                            "remains held until ComfyUI responds idle or is restarted."
+                        )
+                        job.finished_at = time.time()
+                        job.ready_event.set()
+                        self._notify_job_failed(job)
+                        return
+                    await asyncio.sleep(self._poll_s)
+                    continue
+
+                hist_err_polls = 0
+                hist_err_since = None
+
                 has_active = bool(
                     (qdata.get("queue_running") or []) or (qdata.get("queue_pending") or [])
                 )
-                if has_active:
-                    saw_active_queue = True
-                else:
+                if not has_active:
                     job.state = "failed"
-                    if saw_active_queue:
-                        job.error = (
-                            f"ComfyUI /prompt failed ambiguously ({prompt_exc}); "
-                            "waited until active render finished before releasing card."
-                        )
-                    else:
-                        job.error = (
-                            f"ComfyUI /prompt failed ambiguously ({prompt_exc}) "
-                            "and no job appeared in queue."
-                        )
+                    job.error = (
+                        f"ComfyUI /prompt failed ambiguously ({prompt_exc}); "
+                        "no job appeared in queue or history."
+                    )
+                    job.finished_at = time.time()
+                    job.ready_event.set()
+                    self._notify_job_failed(job)
+                    return
+
+                not_found_polls += 1
+                if not_found_polls >= 2:
+                    self._record_warm_url(api_url)
+                    job.state = "failed"
+                    job.error = (
+                        f"ComfyUI /prompt failed ambiguously ({prompt_exc}); "
+                        "job was not found in queue or history while another job was active; "
+                        "GPU card lease remains held."
+                    )
                     job.finished_at = time.time()
                     job.ready_event.set()
                     self._notify_job_failed(job)
                     return
             else:
+                not_found_polls = 0
                 silent_polls += 1
                 now = time.monotonic()
                 if silent_since is None:
@@ -1238,8 +1330,10 @@ class ComfyUICardCoordinator:
             job.error = "Cancelled on shutdown."
             job.finished_at = time.time()
 
-    async def _wait_for_vram_release(self, free_before: Optional[int]) -> bool:
-        """Poll free VRAM until it rises after `POST /free`, or return False on timeout."""
+    async def _wait_for_vram_release(
+        self, free_before: Optional[int], *, partial: bool = False
+    ) -> bool:
+        """Poll free VRAM until it rises meaningfully after `POST /free`, or return False on timeout."""
         if free_before is None:
             if self._no_probe_grace_s > 0.0:
                 await asyncio.sleep(self._no_probe_grace_s)
@@ -1248,11 +1342,19 @@ class ComfyUICardCoordinator:
 
         deadline = time.monotonic() + self._vram_free_timeout_s
         baseline = self._vram_free_before_use
+        if baseline is not None and not partial:
+            used_delta = max(0, baseline - free_before)
+            required_drop = max(
+                self._vram_min_drop_mib,
+                int(used_delta * VRAM_FREE_MIN_RECOVERY_FRACTION),
+            )
+        else:
+            required_drop = self._vram_min_drop_mib
         after: Optional[int] = None
         while True:
             after = await self._read_vram_free(while_stopping=True)
             if after is not None:
-                if after >= free_before + self._vram_min_drop_mib:
+                if after >= free_before + required_drop:
                     _commit_memory.forget_vram_reading()
                     return True
                 if baseline is not None and after >= baseline - self._vram_tolerance_mib:
@@ -1261,11 +1363,12 @@ class ComfyUICardCoordinator:
             if time.monotonic() >= deadline:
                 logger.warning(
                     "ComfyUI did not release VRAM within %.1fs after POST /free "
-                    "(free_before=%s MiB, after=%s MiB, baseline=%s MiB)",
+                    "(free_before=%s MiB, after=%s MiB, baseline=%s MiB, required_drop=%d MiB)",
                     self._vram_free_timeout_s,
                     free_before,
                     after,
                     baseline,
+                    required_drop,
                 )
                 return False
             await asyncio.sleep(self._vram_poll_s)
@@ -1396,7 +1499,9 @@ class ComfyUICardCoordinator:
             return "nothing_to_give"
 
         # Step D: verify VRAM drop before removing any freed URL from _warm_urls.
-        vram_released = await self._wait_for_vram_release(free_before)
+        vram_released = await self._wait_for_vram_release(
+            free_before, partial=bool(errored_urls or failed_urls or busy_urls)
+        )
         if vram_released:
             for u in freed_urls:
                 self._warm_urls.pop(u, None)

@@ -4,6 +4,7 @@ import { compile } from 'svelte/compiler';
 import { formatComfyUIJobFailedMessage } from './utils/comfyuiJobFailedMessage';
 import { createToastTimerController } from './utils/toastLifecycle';
 import {
+  MAX_COMFYUI_FAILURE_QUEUE,
   comfyuiJobFailedQueue,
   enqueueComfyUIJobFailed,
   dismissComfyUIJobFailed,
@@ -68,6 +69,18 @@ describe('comfyuiJobFailedQueue FIFO and idempotent dismissal', () => {
 
     dismissComfyUIJobFailed(id3);
     expect(get(comfyuiJobFailedQueue)).toEqual([]);
+  });
+
+  it('caps the queue at MAX_COMFYUI_FAILURE_QUEUE while preserving active head and newest failures', () => {
+    const total = MAX_COMFYUI_FAILURE_QUEUE + 5;
+    for (let i = 1; i <= total; i += 1) {
+      enqueueComfyUIJobFailed({ job_id: `job-${i}`, error: `Failure ${i}` });
+    }
+    const q = get(comfyuiJobFailedQueue);
+    expect(q.length).toBe(MAX_COMFYUI_FAILURE_QUEUE);
+    expect(q[0].event.job_id).toBe('job-1');
+    expect(q[q.length - 1].event.job_id).toBe(`job-${total}`);
+    expect(q[1].event.job_id).toBe(`job-${total - (MAX_COMFYUI_FAILURE_QUEUE - 2)}`);
   });
 });
 

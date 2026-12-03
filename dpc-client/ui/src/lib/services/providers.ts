@@ -91,14 +91,23 @@ export interface ComfyUIJobFailedToastItem {
     event: ComfyUIJobFailedEvent;
 }
 
+export const MAX_COMFYUI_FAILURE_QUEUE = 20;
+
 export const comfyuiJobFailedQueue = writable<ComfyUIJobFailedToastItem[]>([]);
 
 let _nextComfyuiFailureToastId = 1;
 
-/** Append a `comfyui_job_failed` event to the toast queue with a unique id. */
+/** Append a `comfyui_job_failed` event to the toast queue with a unique id (capped at MAX_COMFYUI_FAILURE_QUEUE). */
 export function enqueueComfyUIJobFailed(event: ComfyUIJobFailedEvent): void {
     const id = _nextComfyuiFailureToastId++;
-    comfyuiJobFailedQueue.update((queue) => [...queue, { id, event }]);
+    comfyuiJobFailedQueue.update((queue) => {
+        if (queue.length < MAX_COMFYUI_FAILURE_QUEUE) {
+            return [...queue, { id, event }];
+        }
+        // Keep queue[0] (the currently displayed toast) and retain the newest waiting entries.
+        const keepTail = MAX_COMFYUI_FAILURE_QUEUE - 2;
+        return [queue[0], ...queue.slice(queue.length - keepTail), { id, event }];
+    });
 }
 
 /** Remove a dismissed toast by id (idempotent so duplicate dismiss callbacks cannot drop the next toast). */
