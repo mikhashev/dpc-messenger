@@ -500,6 +500,18 @@ class ComfyUICardCoordinator:
         finally:
             if self._worker_task is current:
                 self._worker_task = None
+            if (
+                not self._pending
+                and self._active_job is None
+                and not self._shutting_down
+                and self.card_lease.granted
+                and self._idle_task is None
+            ):
+                if self._warm_urls:
+                    self._schedule_idle_unload(next(reversed(self._warm_urls)))
+                elif not self._warm_loaded:
+                    self._vram_free_before_use = None
+                    self.card_lease.release_when_empty("comfyui_cancelled")
 
     def _notify_job_failed(self, job: ComfyUIJob) -> None:
         """Log a warning and notify registered failure listeners safely."""
@@ -872,30 +884,30 @@ class ComfyUICardCoordinator:
                     await self._poll_running_job(client, job, api_url)
                     return
 
+                matched_hist = await self._find_matching_prompt_in_history(
+                    client,
+                    api_url,
+                    exclude_prompt_ids=exclude_pids,
+                    expected_client_id=expected_client_id,
+                )
+                if matched_hist is not None:
+                    pid, entry = matched_hist
+                    job.prompt_id = pid
+                    self._jobs_by_prompt[pid] = job
+                    if job.started_at is None:
+                        job.started_at = time.time()
+                    job.ready_event.set()
+                    if self._apply_history_terminal_entry(job, entry):
+                        return
+                    await self._poll_running_job(client, job, api_url)
+                    return
+
                 has_active = bool(
                     (qdata.get("queue_running") or []) or (qdata.get("queue_pending") or [])
                 )
                 if has_active:
                     saw_active_queue = True
                 else:
-                    matched_hist = await self._find_matching_prompt_in_history(
-                        client,
-                        api_url,
-                        exclude_prompt_ids=exclude_pids,
-                        expected_client_id=expected_client_id,
-                    )
-                    if matched_hist is not None:
-                        pid, entry = matched_hist
-                        job.prompt_id = pid
-                        self._jobs_by_prompt[pid] = job
-                        if job.started_at is None:
-                            job.started_at = time.time()
-                        job.ready_event.set()
-                        if self._apply_history_terminal_entry(job, entry):
-                            return
-                        await self._poll_running_job(client, job, api_url)
-                        return
-
                     job.state = "failed"
                     if saw_active_queue:
                         job.error = (
@@ -1016,6 +1028,9 @@ class ComfyUICardCoordinator:
         missing_polls = 0
         silent_polls = 0
         silent_since: Optional[float] = None
+        queue_silent_polls = 0
+        queue_silent_since: Optional[float] = None
+        queue_last_err = ""
         all_connect_errors = True
         last_err = ""
 
@@ -1061,21 +1076,26 @@ class ComfyUICardCoordinator:
                     except Exception as exc:
                         parsed_q = None
                         poll_connect_only = False
-                        last_err = f"/queue invalid JSON: {exc}"
+                        queue_last_err = f"/queue invalid JSON: {exc}"
+                        last_err = queue_last_err
                     if isinstance(parsed_q, dict):
                         qdata = parsed_q
                         queue_ok = True
                     elif parsed_q is not None:
                         poll_connect_only = False
-                        last_err = "/queue returned non-dict JSON"
+                        queue_last_err = "/queue returned non-dict JSON"
+                        last_err = queue_last_err
                 else:
                     poll_connect_only = False
-                    last_err = f"/queue HTTP {q_resp.status_code}"
+                    queue_last_err = f"/queue HTTP {q_resp.status_code}"
+                    last_err = queue_last_err
             except httpx.ConnectError as exc:
-                last_err = str(exc) or type(exc).__name__
+                queue_last_err = str(exc) or type(exc).__name__
+                last_err = queue_last_err
             except Exception as exc:
                 poll_connect_only = False
-                last_err = str(exc) or type(exc).__name__
+                queue_last_err = str(exc) or type(exc).__name__
+                last_err = queue_last_err
                 logger.debug("ComfyUI /queue poll error: %s", exc)
 
             if hist_ok or queue_ok:
@@ -1083,6 +1103,9 @@ class ComfyUICardCoordinator:
                 silent_since = None
                 all_connect_errors = True
                 if queue_ok:
+                    queue_silent_polls = 0
+                    queue_silent_since = None
+                    queue_last_err = ""
                     if not _queue_has_prompt(qdata, job.prompt_id):
                         missing_polls += 1
                         if missing_polls >= 2:
@@ -1108,6 +1131,62 @@ class ComfyUICardCoordinator:
                             return
                     else:
                         missing_polls = 0
+                else:
+                    queue_silent_polls += 1
+                    now = time.monotonic()
+                    if queue_silent_since is None:
+                        queue_silent_since = now
+                    if (
+                        queue_silent_polls >= self._unresponsive_max_polls
+                        or (now - queue_silent_since) >= self._unresponsive_timeout_s
+                    ):
+                        try:
+                            h_recheck = await client.get(
+                                f"{api_url}/history/{job.prompt_id}", timeout=5.0
+                            )
+                            if h_recheck.status_code == 200:
+                                hdata = h_recheck.json()
+                                if (
+                                    isinstance(hdata, dict)
+                                    and job.prompt_id in hdata
+                                    and self._apply_history_terminal_entry(
+                                        job, hdata[job.prompt_id]
+                                    )
+                                ):
+                                    return
+                        except Exception:
+                            pass
+
+                        queue_recovered = False
+                        try:
+                            q_recheck = await client.get(f"{api_url}/queue", timeout=5.0)
+                            if q_recheck.status_code == 200 and isinstance(q_recheck.json(), dict):
+                                queue_recovered = True
+                            elif q_recheck.status_code != 200:
+                                queue_last_err = f"/queue HTTP {q_recheck.status_code}"
+                        except Exception as exc:
+                            queue_last_err = str(exc) or type(exc).__name__
+
+                        if queue_recovered:
+                            queue_silent_polls = 0
+                            queue_silent_since = None
+                            queue_last_err = ""
+                            await asyncio.sleep(self._poll_s)
+                            continue
+
+                        await self._handle_unresponsive_teardown(
+                            client, api_url, was_connect_error=False
+                        )
+                        job.state = "failed"
+                        job.error = (
+                            f"ComfyUI /queue became unresponsive at {api_url} "
+                            f"after {queue_silent_polls} polls ({queue_last_err}); "
+                            "GPU card lease remains held until ComfyUI responds idle or is restarted."
+                        )
+                        job.finished_at = time.time()
+                        job.ready_event.set()
+                        self._notify_job_failed(job)
+                        return
             else:
                 silent_polls += 1
                 if not poll_connect_only:

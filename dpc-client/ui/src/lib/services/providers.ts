@@ -85,4 +85,23 @@ export interface ComfyUIJobFailedEvent {
     conversation_id?: string;
 }
 
-export const comfyuiJobFailed = writable<ComfyUIJobFailedEvent | null>(null);
+/** Queue item for `comfyui_job_failed` toasts so rapid failures display sequentially in FIFO order. */
+export interface ComfyUIJobFailedToastItem {
+    id: number;
+    event: ComfyUIJobFailedEvent;
+}
+
+export const comfyuiJobFailedQueue = writable<ComfyUIJobFailedToastItem[]>([]);
+
+let _nextComfyuiFailureToastId = 1;
+
+/** Append a `comfyui_job_failed` event to the toast queue with a unique id. */
+export function enqueueComfyUIJobFailed(event: ComfyUIJobFailedEvent): void {
+    const id = _nextComfyuiFailureToastId++;
+    comfyuiJobFailedQueue.update((queue) => [...queue, { id, event }]);
+}
+
+/** Remove a dismissed toast by id (idempotent so duplicate dismiss callbacks cannot drop the next toast). */
+export function dismissComfyUIJobFailed(id: number): void {
+    comfyuiJobFailedQueue.update((queue) => queue.filter((item) => item.id !== id));
+}

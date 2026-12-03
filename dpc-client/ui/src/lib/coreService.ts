@@ -123,7 +123,7 @@ export type {
 
 import { connectionStatus, nodeStatus, coreMessages } from './services/connection';
 import { p2pMessages, unreadMessageCounts } from './services/messaging';
-import { availableProviders, defaultProviders, providersList, peerProviders, aiResponseWithImage, firewallRulesUpdated, providerBalance, providerBalances, providerAccounts, providerRetries, noticeToast, comfyuiJobFailed, type ComfyUIJobFailedEvent } from './services/providers';
+import { availableProviders, defaultProviders, providersList, peerProviders, aiResponseWithImage, firewallRulesUpdated, providerBalance, providerBalances, providerAccounts, providerRetries, noticeToast, comfyuiJobFailedQueue, enqueueComfyUIJobFailed, dismissComfyUIJobFailed, type ComfyUIJobFailedEvent, type ComfyUIJobFailedToastItem } from './services/providers';
 import { accountRowsFromBalances, accountLevel, balanceErrorText, providerTypeLabel, type AccountRow } from './components/inferenceSharing';
 import { blockedNodeIds, loadBlockedNodes } from './services/blockedPeers';
 import { blockedIdsFromRules } from './utils/blockedPeers';
@@ -172,8 +172,8 @@ const TRANSCRIBE_WORK_MARGIN_MS = 240_000;
 export { connectionStatus, nodeStatus, coreMessages };
 export { p2pMessages, unreadMessageCounts };
 export { blockedNodeIds };
-export { availableProviders, defaultProviders, providersList, peerProviders, aiResponseWithImage, firewallRulesUpdated, providerBalance, providerBalances, providerAccounts, providerRetries, noticeToast, comfyuiJobFailed };
-export type { ComfyUIJobFailedEvent };
+export { availableProviders, defaultProviders, providersList, peerProviders, aiResponseWithImage, firewallRulesUpdated, providerBalance, providerBalances, providerAccounts, providerRetries, noticeToast, comfyuiJobFailedQueue, enqueueComfyUIJobFailed, dismissComfyUIJobFailed };
+export type { ComfyUIJobFailedEvent, ComfyUIJobFailedToastItem };
 export { fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled, activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted, attachmentRequests, fileRequestStatus };
 export { voiceOfferReceived, voiceTranscriptionReceived, voiceTranscriptionComplete, voiceTranscriptionConfig, whisperModelLoadingStarted, whisperModelLoaded, whisperModelLoadingFailed, whisperModelUnloaded };
 export { modelDownloadRequired, modelDownloadStarted, modelDownloadCompleted, modelDownloadFailed, modelDownloadProgress };
@@ -934,7 +934,7 @@ export async function connectToCoreService() {
                     noticeToast.set(message.payload);
                 }
                 else if (message.event === "comfyui_job_failed") {
-                    comfyuiJobFailed.set(message.payload);
+                    enqueueComfyUIJobFailed(message.payload);
                 }
                 // Error toast notifications (v0.14.1+ - VRAM OOM warnings, etc.)
                 else if (message.event === "error_toast") {

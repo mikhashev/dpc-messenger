@@ -2605,3 +2605,255 @@ async def test_r2_item5_second_url_waits_until_unresponsive_first_url_clears_and
     finally:
         await coord.shutdown()
         await client.aclose()
+
+
+# ── 12. Round-2 hardening tests (#185 Items 7–9 + neighbors) ─────────────────
+
+
+@pytest.mark.asyncio
+async def test_r2_item7_cancelled_queued_job_reschedules_idle_unload_and_neighbors(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Item 7: cancelling a queued job after warm idle or during active job must still schedule idle unload."""
+    idle_s = 0.12
+    monkeypatch.setattr(comfyui_card_mod, "get_comfyui_idle_unload_s", lambda: idle_s)
+    free_calls = 0
+    release_j1 = asyncio.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal free_calls
+        path = urlparse(str(request.url)).path
+        if path == "/prompt":
+            body = json.loads(request.content.decode("utf-8"))
+            pid = f"pid-{body['client_id']}"
+            return httpx.Response(200, json={"prompt_id": pid})
+        if path == "/queue":
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        if path.startswith("/history/"):
+            pid = path.split("/", 2)[2]
+            if pid.startswith("pid-dpc:comfy_active") and not release_j1.is_set():
+                return httpx.Response(200, json={})
+            return httpx.Response(
+                200,
+                json={
+                    pid: {
+                        "status": {"status_str": "success", "completed": True, "messages": []},
+                        "outputs": {"9": {"images": [{"filename": f"{pid}.png", "subfolder": ""}]}},
+                    }
+                },
+            )
+        if path == "/free":
+            free_calls += 1
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    current_vram = 29500
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        vram_free_fn=lambda **_: current_vram,
+        poll_s=0.02,
+    )
+    try:
+        # Case A: Job 1 finishes warm, Job 2 is enqueued and cancelled via cancel_queued_of_turn.
+        j1 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, job_id="comfy_done1")
+        await coord.enqueue(j1)
+        await until(lambda: j1.state == "done" and coord._active_job is None)
+        assert coord.card_lease.granted is True
+        assert coord._idle_task is not None
+
+        # Pre-cancelling j2 before enqueue forces _worker_loop to pop it cancelled without _run_one_job,
+        # OR cancelling queued j2 while loop is running must still leave idle_task scheduled.
+        j2 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, turn_id="t-cancel-idle")
+        j2.state = "cancelled"
+        await coord.enqueue(j2)
+        await until(lambda: not coord._pending and coord._worker_task is None)
+        assert coord._idle_task is not None
+
+        await until(lambda: not coord.card_lease.granted and free_calls == 1)
+        assert coord._warm_urls == {}
+
+        # Neighbor 1: j_active running while j_wait is queued & cancelled -> idle unload fires after j_active finishes.
+        release_j1.clear()
+        j_active = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, job_id="comfy_active1")
+        await coord.enqueue(j_active)
+        await until(lambda: j_active.state == "running")
+
+        j_wait = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, turn_id="t-cancel-queued")
+        await coord.enqueue(j_wait)
+        assert coord.cancel_queued_of_turn("t-cancel-queued") == 1
+        assert coord._idle_task is None
+
+        release_j1.set()
+        await until(lambda: j_active.state == "done" and not coord._pending and coord._worker_task is None)
+        assert coord._idle_task is not None
+        await until(lambda: not coord.card_lease.granted and free_calls == 2)
+
+        # Neighbor 2: idle_unload_s=0 leaves lease held even after cancelled queued job.
+        idle_s = 0.0
+        j_keep = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, job_id="comfy_keep")
+        await coord.enqueue(j_keep)
+        await until(lambda: j_keep.state == "done" and coord._active_job is None)
+        j_cancel_zero = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW)
+        j_cancel_zero.state = "cancelled"
+        await coord.enqueue(j_cancel_zero)
+        await until(lambda: not coord._pending and coord._worker_task is None)
+        await asyncio.sleep(0.18)
+        assert coord.card_lease.granted is True
+        assert free_calls == 2
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_r2_item8_prompt_recovery_finds_finished_history_while_foreign_queue_busy(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Item 8: own finished /history entry is found immediately even while foreign job stays in /queue."""
+    seen_cid = ""
+    own_in_history = True
+    foreign_running = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal seen_cid
+        path = urlparse(str(request.url)).path
+        if path == "/prompt":
+            seen_cid = json.loads(request.content.decode("utf-8"))["client_id"]
+            raise httpx.ReadTimeout("prompt response lost", request=request)
+        if path == "/queue":
+            running = (
+                [[0, "pid-foreign-busy", SIMPLE_WORKFLOW, {"client_id": "browser"}, []]]
+                if foreign_running
+                else []
+            )
+            return httpx.Response(200, json={"queue_running": running, "queue_pending": []})
+        if path == "/history":
+            if own_in_history:
+                return httpx.Response(
+                    200,
+                    json={
+                        "pid-own-fast": {
+                            "prompt": [0, "pid-own-fast", SIMPLE_WORKFLOW, {"client_id": seen_cid}, []],
+                            "status": {"status_str": "success", "completed": True, "messages": []},
+                            "outputs": {"9": {"images": [{"filename": "fast-own.png", "subfolder": ""}]}},
+                        }
+                    },
+                )
+            return httpx.Response(200, json={})
+        if path == "/free":
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(monkeypatch, client, poll_s=0.02)
+    try:
+        # Case A: foreign job keeps running continuously; own job is already in /history -> completes right away.
+        j1 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, job_id="comfy_histbusy1")
+        await coord.enqueue(j1)
+        await until(lambda: j1.state == "done" and coord._active_job is None)
+        assert j1.prompt_id == "pid-own-fast"
+        assert j1.outputs == ["fast-own.png"]
+
+        # Neighbor: own job NOT in /history while foreign job runs -> waits for foreign queue to drain before failing.
+        own_in_history = False
+        foreign_running = True
+        j2 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, job_id="comfy_histbusy2")
+        await coord.enqueue(j2)
+        await asyncio.sleep(0.08)
+        assert j2.state == "running"
+
+        foreign_running = False
+        await until(lambda: j2.state == "failed" and coord._active_job is None)
+        assert "active render finished" in (j2.error or "")
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_r2_item9_queue_500_with_live_history_bounds_poll_and_neighbors(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Item 9: persistent /queue 500 with 200 {} /history must exit bounded, notify, and hold lease."""
+    mode = "persistent_500"
+    queue_calls = 0
+    failed_ids: List[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal queue_calls
+        path = urlparse(str(request.url)).path
+        if path == "/prompt":
+            return httpx.Response(200, json={"prompt_id": f"pid-{mode}"})
+        if path.startswith("/history/"):
+            pid = path.split("/", 2)[2]
+            if mode == "history_wins":
+                return httpx.Response(
+                    200,
+                    json={
+                        pid: {
+                            "status": {"status_str": "success", "completed": True, "messages": []},
+                            "outputs": {"9": {"images": [{"filename": "hist-wins.png", "subfolder": ""}]}},
+                        }
+                    },
+                )
+            if mode == "transient_500" and queue_calls >= 3:
+                return httpx.Response(
+                    200,
+                    json={
+                        pid: {
+                            "status": {"status_str": "success", "completed": True, "messages": []},
+                            "outputs": {"9": {"images": [{"filename": "recovered.png", "subfolder": ""}]}},
+                        }
+                    },
+                )
+            return httpx.Response(200, json={})
+        if path == "/queue":
+            queue_calls += 1
+            if mode == "transient_500" and queue_calls >= 3:
+                return httpx.Response(
+                    200,
+                    json={"queue_running": [[0, f"pid-{mode}", SIMPLE_WORKFLOW, {}, []]], "queue_pending": []},
+                )
+            return httpx.Response(500, json={"error": "queue broken"})
+        if path == "/free":
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        poll_s=0.02,
+        unresponsive_max_polls=3,
+        on_job_failed=lambda j: failed_ids.append(j.job_id),
+    )
+    try:
+        # Main case: persistent /queue 500 + empty /history 200 exits after bound, notifies, keeps lease.
+        j1 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, job_id="comfy_q500")
+        await coord.enqueue(j1)
+        await until(lambda: j1.state == "failed" and coord._active_job is None)
+        assert j1.job_id in failed_ids
+        assert coord.card_lease.granted is True
+        assert cf.DEFAULT_API_URL in coord._warm_urls
+        assert "/queue" in (j1.error or "")
+
+        # Neighbor A: /queue returns 500 while /history returns terminal success -> finishes done.
+        mode = "history_wins"
+        queue_calls = 0
+        j2 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, job_id="comfy_hwins")
+        await coord.enqueue(j2)
+        await until(lambda: j2.state == "done" and coord._active_job is None)
+        assert j2.outputs == ["hist-wins.png"]
+
+        # Neighbor B: /queue fails with 500 for 2 polls then recovers to 200 -> finishes done.
+        mode = "transient_500"
+        queue_calls = 0
+        j3 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, job_id="comfy_qrec")
+        await coord.enqueue(j3)
+        await until(lambda: j3.state == "done" and coord._active_job is None)
+        assert j3.outputs == ["recovered.png"]
+    finally:
+        await coord.shutdown()
+        await client.aclose()

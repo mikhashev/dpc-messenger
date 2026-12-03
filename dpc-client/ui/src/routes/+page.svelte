@@ -8,8 +8,7 @@
   import { voteStatusAppliesTo } from '$lib/utils/voteStatusIdentity';
   import { writable } from "svelte/store";
   import { voiceMemoryNote } from "$lib/utils/voiceMemoryExtra";
-  import { connectionStatus, nodeStatus, sendCommand, resetReconnection, connectToCoreService, knowledgeCommitProposal, knowledgeVoteStatus, personalContext, tokenWarning, extractionFailure, extractionFallback, availableProviders, peerProviders, unreadMessageCounts, resetUnreadCount, setActiveChat, newSessionProposal, proposeNewSession, voteNewSession, defaultProviders, providersList, groupChats, listAgents, agentsList, sleepStateChanged, sleepProgress, sleepAgentStates, tokenUsageUpdated, setGroupReasoningEffort, updateAgentConfig, blockedNodeIds, loadGroups, noticeToast, comfyuiJobFailed } from "$lib/coreService";
-  import { consumeEvent } from "$lib/utils/consumeEvent";
+  import { connectionStatus, nodeStatus, sendCommand, resetReconnection, connectToCoreService, knowledgeCommitProposal, knowledgeVoteStatus, personalContext, tokenWarning, extractionFailure, extractionFallback, availableProviders, peerProviders, unreadMessageCounts, resetUnreadCount, setActiveChat, newSessionProposal, proposeNewSession, voteNewSession, defaultProviders, providersList, groupChats, listAgents, agentsList, sleepStateChanged, sleepProgress, sleepAgentStates, tokenUsageUpdated, setGroupReasoningEffort, updateAgentConfig, blockedNodeIds, loadGroups, noticeToast, comfyuiJobFailedQueue, dismissComfyUIJobFailed } from "$lib/coreService";
   import { formatComfyUIJobFailedMessage } from "$lib/utils/comfyuiJobFailedMessage";
   import { loadBlockedNodes, resetBlockedNodesLoad, blockPeer, unblockPeer } from "$lib/services/blockedPeers";
   import { blockConfirmQuestion, blockedNotice, unblockedNotice, groupsWithMember, peerLabel } from "$lib/utils/blockedPeers";
@@ -236,8 +235,8 @@
   // Set only by a `notice_toast` (how long it stays); null means the per-type default.
   let agentToastDuration = $state<number | null>(null);
 
-  // ComfyUI async job failure toast state
-  let comfyuiFailureToastMessage = $state<string | null>(null);
+  // ComfyUI async job failure toast head (derived from FIFO queue)
+  const activeComfyuiFailureToast = $derived($comfyuiJobFailedQueue[0] ?? null);
 
   // Add AI Chat dialog state moved to AddAIChatPanel.svelte
 
@@ -793,16 +792,6 @@
     agentToastDuration = ms;
     showAgentToast = true;
     setTimeout(() => { showAgentToast = false; agentToastDuration = null; }, ms);
-  });
-
-  // Async ComfyUI job failure: consume once so unrelated re-runs cannot replay a stale error.
-  $effect(() => {
-    if ($comfyuiJobFailed) {
-      const ev = consumeEvent(comfyuiJobFailed);
-      if (ev) {
-        comfyuiFailureToastMessage = formatComfyUIJobFailedMessage(ev);
-      }
-    }
   });
 
   function showBlockToast(message: string, type: 'info' | 'warning' | 'error') {
@@ -1813,16 +1802,18 @@
 {/if}
 
 <!-- ComfyUI Job Failed Toast -->
-{#if comfyuiFailureToastMessage}
-  <Toast
-    type="error"
-    duration={10000}
-    dismissible={true}
-    message={comfyuiFailureToastMessage}
-    onDismiss={() => {
-      comfyuiFailureToastMessage = null;
-    }}
-  />
+{#if activeComfyuiFailureToast}
+  {#key activeComfyuiFailureToast.id}
+    <Toast
+      type="error"
+      duration={10000}
+      dismissible={true}
+      message={formatComfyUIJobFailedMessage(activeComfyuiFailureToast.event)}
+      onDismiss={() => {
+        dismissComfyUIJobFailed(activeComfyuiFailureToast.id);
+      }}
+    />
+  {/key}
 {/if}
 
 <!-- Vote Result Details Dialog -->
