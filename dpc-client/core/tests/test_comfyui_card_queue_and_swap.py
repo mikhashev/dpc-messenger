@@ -284,6 +284,7 @@ def _install_coordinator(
     vram_give_up_s: Optional[float] = None,
     vram_slow_retry_s: Optional[float] = None,
     wake_handoff_timeout_s: Optional[float] = None,
+    wake_handoff_handler_timeout_s: Optional[float] = None,
     wake_max_retries: Optional[int] = None,
     max_wake_depth: Optional[int] = None,
     task_queued_checker: Optional[Callable[[str, str, List[str]], bool]] = None,
@@ -311,6 +312,8 @@ def _install_coordinator(
         kwargs["vram_slow_retry_s"] = vram_slow_retry_s
     if wake_handoff_timeout_s is not None:
         kwargs["wake_handoff_timeout_s"] = wake_handoff_timeout_s
+    if wake_handoff_handler_timeout_s is not None:
+        kwargs["wake_handoff_handler_timeout_s"] = wake_handoff_handler_timeout_s
     if wake_max_retries is not None:
         kwargs["wake_max_retries"] = wake_max_retries
     if max_wake_depth is not None:
@@ -6295,6 +6298,129 @@ async def test_wake25_message_source_only_difference_isolates_wakes(
 
         await until(lambda: len(wakes) == 2)
         assert {w.message_source for w in wakes} == {"ui", "telegram"}
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake26_f1_waiting_job_rechecks_handoff_under_lock_before_active_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """F1: a job already waiting inside card_lease.use must recheck handoff under
+    _card_op_lock before setting _active_job, release its cold lease, and wait."""
+    from dpc_client_core.managers.card_lease import CardLease
+
+    async def _noop_yield(_why: str) -> str:
+        return "let_go"
+
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt([{"filename": "f1.png", "subfolder": ""}])
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "f1.json",
+        is_local_model_fn=lambda _a, _p: True,
+        wake_handoff_timeout_s=5.0,
+    )
+    blocker = CardLease(
+        "f1-temp-holder",
+        kind="llm",
+        engine="llama",
+        display="Temp Holder",
+        vram_mib=None,
+        yield_cost="cheap",
+        on_yield=_noop_yield,
+    )
+    try:
+        await blocker.acquire("busy-turn", wait_s=1.0)
+        job_b = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-cloud",
+            conversation_id="conv-cloud",
+            provider_alias="cloud",
+            message_source="ui",
+            wake_requested=False,
+        )
+        await coord.enqueue(job_b)
+        await until(lambda: job_b.state == "queued" and job_b.card_wait is not None)
+
+        # Arm local handoff while job_b is waiting inside card_lease.use, then release blocker.
+        coord._arm_handoff("agent-local", "local-qwen")
+        blocker.release("done")
+
+        await asyncio.sleep(0.18)
+        assert len(server.prompt_requests) == 0
+        assert coord.card_lease.granted is False
+        assert job_b.state == "queued"
+
+        coord._clear_handoff()
+        await until(lambda: len(server.prompt_requests) == 1 and job_b.state == "done")
+    finally:
+        coord._clear_handoff()
+        blocker.release("cleanup")
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake27_f2_slow_wake_handler_beyond_post_wake_timeout_still_gets_full_post_wake_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """F2: when wake_handler takes longer than wake_handoff_timeout_s (bounded by
+    wake_handoff_handler_timeout_s), the full post-wake window still starts once it returns."""
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt([{"filename": "f2.png", "subfolder": ""}])
+    wakes: List[ComfyUIWakeEvent] = []
+    handler_done_at: List[float] = []
+
+    async def slow_wake(ev: ComfyUIWakeEvent):
+        wakes.append(ev)
+        if ev.agent_id == "agent-local":
+            await asyncio.sleep(0.40)
+            handler_done_at.append(time.monotonic())
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "f2.json",
+        wake_handler=slow_wake,
+        is_local_model_fn=lambda agent, _p: agent == "agent-local",
+        wake_handoff_timeout_s=0.25,
+        wake_handoff_handler_timeout_s=5.0,
+    )
+    try:
+        j1 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-local",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        j2 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-cloud",
+            conversation_id="conv-cloud",
+            provider_alias="cloud",
+            message_source="ui",
+            wake_requested=False,
+        )
+        await coord.enqueue(j1)
+        await coord.enqueue(j2)
+
+        await until(lambda: len(handler_done_at) == 1)
+        # Immediately after slow 0.40s wake_handler returns (> 0.25s), full post-wake window holds.
+        assert coord._handoff_phase == "post_wake"
+        await asyncio.sleep(0.10)
+        assert len(server.prompt_requests) == 1
+
+        # After post-wake 0.25s expires, j2 submits and finishes.
+        await until(lambda: len(server.prompt_requests) == 2 and j2.state == "done")
     finally:
         await coord.shutdown()
         await client.aclose()

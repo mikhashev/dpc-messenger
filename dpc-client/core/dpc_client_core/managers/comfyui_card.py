@@ -57,6 +57,7 @@ WAKE_VRAM_RETRY_S = 5.0
 WAKE_VRAM_GIVE_UP_S = 120.0
 WAKE_VRAM_SLOW_RETRY_S = 60.0
 WAKE_HANDOFF_TIMEOUT_S = 30.0
+WAKE_HANDOFF_HANDLER_TIMEOUT_S = 120.0
 WAKE_HANDLER_MAX_RETRIES = 12
 COMFYUI_MAX_WAKE_DEPTH = 3
 MAX_PERSISTED_ERROR_LEN = 240
@@ -775,6 +776,7 @@ class ComfyUICardCoordinator:
         vram_give_up_s: float = WAKE_VRAM_GIVE_UP_S,
         vram_slow_retry_s: float = WAKE_VRAM_SLOW_RETRY_S,
         wake_handoff_timeout_s: float = WAKE_HANDOFF_TIMEOUT_S,
+        wake_handoff_handler_timeout_s: float = WAKE_HANDOFF_HANDLER_TIMEOUT_S,
         wake_max_retries: int = WAKE_HANDLER_MAX_RETRIES,
         max_wake_depth: int = COMFYUI_MAX_WAKE_DEPTH,
         task_queued_checker: Optional[Callable[[str, str, List[str]], bool]] = None,
@@ -803,6 +805,7 @@ class ComfyUICardCoordinator:
         self._vram_give_up_s = max(0.0, float(vram_give_up_s))
         self._vram_slow_retry_s = max(0.02, float(vram_slow_retry_s))
         self._wake_handoff_timeout_s = max(0.0, float(wake_handoff_timeout_s))
+        self._wake_handoff_handler_timeout_s = max(0.0, float(wake_handoff_handler_timeout_s))
         self._wake_max_retries = max(1, int(wake_max_retries))
         self._max_wake_depth = max(1, int(max_wake_depth))
         self._task_queued_checker = task_queued_checker
@@ -833,6 +836,7 @@ class ComfyUICardCoordinator:
         self._handoff_until: float = 0.0
         self._handoff_agent_id: Optional[str] = None
         self._handoff_provider_alias: Optional[str] = None
+        self._handoff_phase: Optional[str] = None
         self._handoff_started_wall: float = 0.0
         self._handoff_token: int = 0
         self._handoff_baseline_holders: Set[Tuple[str, Any]] = set()
@@ -1262,22 +1266,32 @@ class ComfyUICardCoordinator:
                 if client and client != own:
                     target.add((str(client), row.get("since")))
         self._handoff_token += 1
-        self._handoff_until = time.monotonic() + self._wake_handoff_timeout_s
+        handler_wait = (
+            self._wake_handoff_handler_timeout_s
+            if self._wake_handoff_handler_timeout_s > 0.0
+            else self._wake_handoff_timeout_s
+        )
+        self._handoff_until = time.monotonic() + handler_wait
         self._handoff_agent_id = agent_id
         self._handoff_provider_alias = provider_alias or None
+        self._handoff_phase = "dispatching"
         self._handoff_started_wall = time.time()
         self._handoff_baseline_holders = baseline_holders
         self._handoff_baseline_waiters = baseline_waiters
         return self._handoff_token
 
-    def _refresh_handoff(self, token: Optional[int]) -> None:
+    def _activate_post_wake_handoff(self, token: Optional[int]) -> None:
         if (
             token is not None
             and self._handoff_token == token
             and self._handoff_until > 0.0
             and self._wake_handoff_timeout_s > 0.0
         ):
+            self._handoff_phase = "post_wake"
             self._handoff_until = time.monotonic() + self._wake_handoff_timeout_s
+
+    def _refresh_handoff(self, token: Optional[int]) -> None:
+        self._activate_post_wake_handoff(token)
 
     def _clear_handoff(self, *, token: Optional[int] = None) -> None:
         if token is not None and self._handoff_token != token:
@@ -1285,9 +1299,18 @@ class ComfyUICardCoordinator:
         self._handoff_until = 0.0
         self._handoff_agent_id = None
         self._handoff_provider_alias = None
+        self._handoff_phase = None
         self._handoff_started_wall = 0.0
         self._handoff_baseline_holders.clear()
         self._handoff_baseline_waiters.clear()
+
+    def _is_handoff_active(self) -> bool:
+        if self._handoff_until <= 0.0:
+            return False
+        if self._other_card_activity_present() or time.monotonic() >= self._handoff_until:
+            self._clear_handoff()
+            return False
+        return True
 
     def _other_card_activity_present(self) -> bool:
         """Return True when the woken agent's model or a newly arrived non-ComfyUI client holds/waits."""
@@ -1712,7 +1735,7 @@ class ComfyUICardCoordinator:
                     self._vram_slow_keys.discard(key)
                     self._vram_next_retry_at.pop(key, None)
                     wake_succeeded = True
-                    self._refresh_handoff(handoff_token)
+                    self._activate_post_wake_handoff(handoff_token)
                     if unfinished:
                         self._urgent_wake_sent_keys.add(key)
                     else:
@@ -2186,47 +2209,25 @@ class ComfyUICardCoordinator:
 
         api_url = (job.api_url or "").rstrip("/")
         try:
-            # Wait for any in-flight /free + handoff arming to settle before acquiring the
-            # card lease, and respect any active local-agent wake handoff window.
             while not self._shutting_down:
-                async with self._get_card_op_lock():
-                    handoff_active = (not reattach) and self._handoff_until > 0.0
-                if not handoff_active or job.state != expected_state:
-                    break
-                await self._wait_handoff_if_active(job=job)
-            # Never await card_lease.use while holding a coordinator lock (ADR-052 invariant).
-            async with self.card_lease.use(
-                f"comfyui job {job.job_id}",
-                wait_s=None,
-                check=check,
-                on_wait=on_wait,
-            ):
-                job.card_wait = None
-                job.state_reason = None
-                if job.state != expected_state or self._shutting_down:
-                    if job.state == "queued":
-                        job.state = "cancelled"
-                        job.error = "Cancelled before ComfyUI submission."
-                        job.finished_at = time.time()
-                    job.ready_event.set()
-                    return
-                if not reattach and not await self._ensure_other_warm_urls_cleared(job, api_url):
+                # Wait for any in-flight /free + handoff arming to settle before acquiring the
+                # card lease, and respect any active local-agent wake handoff window.
+                while not self._shutting_down:
+                    async with self._get_card_op_lock():
+                        handoff_active = (not reattach) and self._is_handoff_active()
+                    if not handoff_active or job.state != expected_state:
+                        break
+                    await self._wait_handoff_if_active(job=job)
+                # Never await card_lease.use while holding a coordinator lock (ADR-052 invariant).
+                deferred_for_handoff = False
+                async with self.card_lease.use(
+                    f"comfyui job {job.job_id}",
+                    wait_s=None,
+                    check=check,
+                    on_wait=on_wait,
+                ):
                     job.card_wait = None
                     job.state_reason = None
-                    if job.state == "queued":
-                        job.state = "cancelled"
-                        job.error = (
-                            "Cancelled on shutdown."
-                            if self._shutting_down
-                            else "Cancelled before ComfyUI submission."
-                        )
-                        job.finished_at = time.time()
-                    job.ready_event.set()
-                    return
-                if self._vram_free_before_use is None:
-                    self._vram_free_before_use = await self._read_vram_free(while_stopping=False)
-                # Serialize transition into active execution against concurrent /free cleanup.
-                async with self._get_card_op_lock():
                     if job.state != expected_state or self._shutting_down:
                         if job.state == "queued":
                             job.state = "cancelled"
@@ -2234,14 +2235,56 @@ class ComfyUICardCoordinator:
                             job.finished_at = time.time()
                         job.ready_event.set()
                         return
-                    self._active_job = job
-                try:
-                    if reattach:
-                        await self._resume_reattached_job(job, api_url)
-                    else:
-                        await self._submit_and_poll(job, api_url)
-                finally:
-                    self._active_job = None
+                    if not reattach and not await self._ensure_other_warm_urls_cleared(job, api_url):
+                        job.card_wait = None
+                        job.state_reason = None
+                        if job.state == "queued":
+                            job.state = "cancelled"
+                            job.error = (
+                                "Cancelled on shutdown."
+                                if self._shutting_down
+                                else "Cancelled before ComfyUI submission."
+                            )
+                            job.finished_at = time.time()
+                        job.ready_event.set()
+                        return
+                    if self._vram_free_before_use is None:
+                        self._vram_free_before_use = await self._read_vram_free(while_stopping=False)
+                    # Serialize transition into active execution against concurrent /free cleanup
+                    # and recheck wake handoff (a waiting job could enter card_lease.use right before
+                    # /free armed handoff).
+                    async with self._get_card_op_lock():
+                        if job.state != expected_state or self._shutting_down:
+                            if job.state == "queued":
+                                job.state = "cancelled"
+                                job.error = "Cancelled before ComfyUI submission."
+                                job.finished_at = time.time()
+                            job.ready_event.set()
+                            return
+                        if (not reattach) and self._is_handoff_active():
+                            deferred_for_handoff = True
+                        else:
+                            self._active_job = job
+                    if not deferred_for_handoff:
+                        try:
+                            if reattach:
+                                await self._resume_reattached_job(job, api_url)
+                            else:
+                                await self._submit_and_poll(job, api_url)
+                        finally:
+                            self._active_job = None
+                if deferred_for_handoff:
+                    if (
+                        self.card_lease.granted
+                        and not self._warm_urls
+                        and not self._warm_loaded
+                        and self._active_job is None
+                    ):
+                        self._vram_free_before_use = None
+                        self.card_lease.release_when_empty("comfyui_handoff_defer")
+                    await self._wait_handoff_if_active(job=job)
+                    continue
+                break
         except asyncio.CancelledError:
             job.card_wait = None
             job.state_reason = None
