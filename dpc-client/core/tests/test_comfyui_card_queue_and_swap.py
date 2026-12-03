@@ -3472,3 +3472,233 @@ async def test_r4_item3_stop_during_url_switch_free_await_preserves_cancelled_st
         release_probe.set()
         await coord.shutdown()
         await client.aclose()
+
+
+# ── 15. Round-5 hardening tests (#216 VRAM Cases 1–4 + neighbors) ────────────
+
+
+@pytest.mark.asyncio
+async def test_r5_vram_rejects_high_plateau_and_waits_for_slow_unload(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """#216 Case 1: high plateau (28000->26500 or global 2000->3500) must NOT release; slow unload waits for 0."""
+    MIB = 1024 * 1024
+    sys_enabled = True
+    seq_mib = iter([28000, 26500, 26500, 26500])
+    stats_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal stats_calls
+        path = urlparse(str(request.url)).path
+        if path == "/queue":
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        if path == "/system_stats":
+            stats_calls += 1
+            if not sys_enabled:
+                return httpx.Response(404)
+            vram = next(seq_mib, 26500)
+            return httpx.Response(
+                200,
+                json={"devices": [{"type": "cuda", "torch_vram_total": vram * MIB}]},
+            )
+        if path == "/free":
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    global_free = 2000
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        vram_free_fn=lambda **_: global_free,
+        vram_free_timeout_s=0.08,
+        vram_poll_s=0.02,
+    )
+    try:
+        # Case 1a (/system_stats plateau 28000 -> 26500): refused!
+        coord._vram_free_before_use = 30000
+        coord._record_warm_url(cf.DEFAULT_API_URL)
+        assert await coord._yield_card("swap") == "could_not_let_go"
+        assert cf.DEFAULT_API_URL in coord._warm_urls
+
+        # Case 1b (404 fallback global plateau 2000 -> 3500 with baseline 30000): refused!
+        sys_enabled = False
+        global_readings = iter([2000, 3500, 3500, 3500])
+        coord._vram_free_fn = lambda **_: next(global_readings, 3500)
+        assert await coord._yield_card("swap") == "could_not_let_go"
+        assert cf.DEFAULT_API_URL in coord._warm_urls
+
+        # Neighbor (slow unload): 28000 -> 26000 -> 26000 -> 0 must wait past the 26000 plateau and succeed on 0!
+        sys_enabled = True
+        stats_calls = 0
+        seq_mib = iter([28000, 26000, 26000, 0])
+        assert await coord._yield_card("swap") == "let_go"
+        assert stats_calls >= 4
+        assert coord._warm_urls == {}
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_r5_vram_accepts_idle_under_2gb_and_rejects_above_2gb(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """#216 Case 2: <= 2048 MiB remaining (e.g. 600 or 1500 MiB unchanged) releases; > 2048 MiB unchanged refuses."""
+    MIB = 1024 * 1024
+    torch_vram_mib = 600
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = urlparse(str(request.url)).path
+        if path == "/queue":
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        if path == "/system_stats":
+            return httpx.Response(
+                200,
+                json={"devices": [{"type": "cuda", "torch_vram_total": torch_vram_mib * MIB}]},
+            )
+        if path == "/free":
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        vram_free_fn=lambda **_: 24000,
+        vram_free_timeout_s=0.06,
+        vram_poll_s=0.02,
+    )
+    try:
+        for small_mib in (600, 1500, 1800):
+            torch_vram_mib = small_mib
+            coord._vram_free_before_use = 30000
+            coord._record_warm_url(cf.DEFAULT_API_URL)
+            assert await coord._yield_card("swap") == "let_go"
+            assert coord._warm_urls == {}
+
+        # Neighbor: 2500 MiB unchanged (> 2048 MiB, 0% drop) must refuse!
+        torch_vram_mib = 2500
+        coord._vram_free_before_use = 30000
+        coord._record_warm_url(cf.DEFAULT_API_URL)
+        assert await coord._yield_card("swap") == "could_not_let_go"
+        assert cf.DEFAULT_API_URL in coord._warm_urls
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_r5_vram_ignores_mps_and_cpu_system_stats_but_checks_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """#216 Case 3: macOS mps and cpu torch_vram_total are skipped -> fallback grace path; cuda is still enforced."""
+    MIB = 1024 * 1024
+    dev_type = "mps"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = urlparse(str(request.url)).path
+        if path == "/queue":
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        if path == "/system_stats":
+            return httpx.Response(
+                200,
+                json={"devices": [{"type": dev_type, "torch_vram_total": 65536 * MIB}]},
+            )
+        if path == "/free":
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        vram_free_fn=lambda **_: None,
+        vram_free_timeout_s=0.06,
+        vram_poll_s=0.02,
+        no_probe_grace_s=0.02,
+    )
+    try:
+        for ignored_type in ("mps", "cpu"):
+            dev_type = ignored_type
+            coord._record_warm_url(cf.DEFAULT_API_URL)
+            assert await coord._yield_card("swap") == "let_go"
+            assert coord._warm_urls == {}
+
+        # Neighbor: cuda reporting 64 GiB unchanged is NOT ignored and fails release.
+        dev_type = "cuda"
+        coord._record_warm_url(cf.DEFAULT_API_URL)
+        assert await coord._yield_card("swap") == "could_not_let_go"
+        assert cf.DEFAULT_API_URL in coord._warm_urls
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_r5_vram_two_servers_measured_and_verified_individually(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """#216 Case 4: before/after per server; 8188 failure never lets unfreed 8190 be popped."""
+    MIB = 1024 * 1024
+    url1 = "http://127.0.0.1:8188"
+    url2 = "http://127.0.0.1:8190"
+    vram_by_port = {8188: 20000, 8190: 4000}
+    free_status_by_port = {8188: 500, 8190: 200}
+    drop_target_by_port = {8188: 20000, 8190: 4000}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        parsed = urlparse(str(request.url))
+        port = parsed.port or 8188
+        path = parsed.path
+        if path == "/queue":
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        if path == "/system_stats":
+            return httpx.Response(
+                200,
+                json={"devices": [{"type": "cuda", "torch_vram_total": vram_by_port[port] * MIB}]},
+            )
+        if path == "/free":
+            status = free_status_by_port[port]
+            if status == 200:
+                vram_by_port[port] = drop_target_by_port[port]
+            return httpx.Response(status, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        vram_free_fn=lambda **_: 2000,
+        vram_free_timeout_s=0.06,
+        vram_poll_s=0.02,
+    )
+    try:
+        # Main Case: 8188 fails /free (500) at 20000 MiB, 8190 returns 200 at 4000->4000 MiB -> BOTH stay!
+        coord._vram_free_before_use = 30000
+        coord._record_warm_url(url1)
+        coord._record_warm_url(url2)
+        assert await coord._yield_card("swap") == "could_not_let_go"
+        assert url1 in coord._warm_urls
+        assert url2 in coord._warm_urls
+
+        # Neighbor A: 8188 fails /free (500), 8190 actually drops 4000->1500 MiB -> 8190 popped, 8188 stays.
+        drop_target_by_port[8190] = 1500
+        assert await coord._yield_card("swap") == "could_not_let_go"
+        assert url1 in coord._warm_urls
+        assert url2 not in coord._warm_urls
+
+        # Neighbor B: BOTH return 200 on /free, 8188 drops 20000->200 while 8190 stays 4000->4000 -> only 8188 popped!
+        vram_by_port[8188] = 20000
+        vram_by_port[8190] = 4000
+        free_status_by_port[8188] = 200
+        drop_target_by_port[8188] = 200
+        drop_target_by_port[8190] = 4000
+        coord._record_warm_url(url1)
+        coord._record_warm_url(url2)
+        assert await coord._yield_card("swap") == "could_not_let_go"
+        assert url1 not in coord._warm_urls
+        assert url2 in coord._warm_urls
+    finally:
+        await coord.shutdown()
+        await client.aclose()
