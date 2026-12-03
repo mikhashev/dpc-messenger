@@ -53,7 +53,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **L** — [`last_attempt`](#last_attempt) · [launcher / launcher_kind](#launcher--launcher_kind) · [`layer_audience`](#layer_audience) · [lease line](#lease-line) · [`level_guard`](#level_guard) · [`limit` (local API)](#limit-local-api) · [lineage](#lineage) · [`link_ping`](#link_ping) · [`LINK_PING`, `LINK_PONG`](#link_ping-link_pong) · [`link_silence_timeout`](#link_silence_timeout) · [`list_cached_peers`](#list_cached_peers) · [live-history boundary](#live-history-boundary) · [local engine swap](#local-engine-swap) · [`local_addresses`](#local_addresses) · [`lyrics_prep`](#lyrics_prep)
 
-**M** — [Match sections](#match-sections) · [`MAX_HELLO_FRAME_BYTES`](#max_hello_frame_bytes) · [max_output_tokens](#max_output_tokens) · [`max_proved_connections_per_ip`](#max_proved_connections_per_ip) · [memory layers (L1–L7)](#memory-layers-l1l7) · [memory limit per command](#memory-limit-per-command) · [memory system](#memory-system) · [mention](#mention) · [mention_depth](#mention_depth) · [menu row / menu](#menu-row--menu) · [message signing / preimage](#message-signing--preimage) · [message source](#message-source) · [`mmproj_kind`](#mmproj_kind) · [model download consent](#model-download-consent) · [model files folder](#model-files-folder) · [month summary](#month-summary) · [morning brief](#morning-brief) · [mp.lineage/1](#mplineage1) · [mp.qa/1](#mpqa1) · [mp.qc/1](#mpqc1) · [music job `variants`](#music-job-variants) · [music QA gate](#music-qa-gate) · [music_* tools](#music_-tools)
+**M** — [Match sections](#match-sections) · [`MAX_HELLO_FRAME_BYTES`](#max_hello_frame_bytes) · [max_output_tokens](#max_output_tokens) · [`max_proved_connections_per_ip`](#max_proved_connections_per_ip) · [memory layers (L1–L7)](#memory-layers-l1l7) · [memory limit per command](#memory-limit-per-command) · [memory system](#memory-system) · [mention](#mention) · [mention_depth](#mention_depth) · [menu row / menu](#menu-row--menu) · [message signing / preimage](#message-signing--preimage) · [message source](#message-source) · [`mmproj_kind`](#mmproj_kind) · [model child](#model-child) · [model download consent](#model-download-consent) · [model files folder](#model-files-folder) · [month summary](#month-summary) · [morning brief](#morning-brief) · [mp.lineage/1](#mplineage1) · [mp.qa/1](#mpqa1) · [mp.qc/1](#mpqc1) · [music job `variants`](#music-job-variants) · [music QA gate](#music-qa-gate) · [music_* tools](#music_-tools)
 
 **N** — [network](#network) · [New Session](#new-session) · [no_answer](#no_answer) · [node](#node) · [node ledger](#node-ledger) · [node_id](#node_id) · [not_held / busy / not_the_requested_file](#not_held--busy--not_the_requested_file) · [not_offered / upload_limit](#not_offered--upload_limit)
 
@@ -1368,6 +1368,13 @@ line under each agent in the sidebar; the open chat shows no line of its own (Mi
 - **Met in:** code, rules
 - **Meaning:** `launcher` is the label `run_supervised` logs in `spawned pid N for <launcher>`: a tool's name (`run_shell`, `read_document`), a tool's name with a mode (`git_tool(sandbox)`), or, for a spawn no tool made, a subsystem (`strata`, `llamacpp_server`, `browser`, `device_probe`, `git_helper`, `acestep_server` and `yue2_server` — the music engines, ADR-051 D30, D35). `launcher_kind` says which, `tool` or `subsystem`, written at birth; `tool` with no **spawn origin** is a lost attribution and a defect, never read as "DPC started it itself". Not the Strata launcher, the program ADR-044's supervisor starts, which the Providers screen also calls the launcher.
 - **Defined in:** [decisions/046 — Decision, point 3](decisions/046-the-backend-owns-every-process-it-starts.md#decision)
+
+### model child
+
+- **Term note:** (`model_child`)
+- **Met in:** rules
+- **Meaning:** A child process of the backend that holds one background model (Whisper, bge-m3 or GLiNER) and nothing else. It starts on the first call that needs the model and exits after 30 s without calls, or at once when the card is asked for and it is idle, so its memory goes back to the system. `model_child` is its **launcher** word. Not built yet. Not a local **engine**, which serves chat models. Mike's call, 2026-12-03.
+- **Defined in:** [decisions/055 — D1 and D2](decisions/055-each-background-model-runs-in-its-own-process-that-exits-when-idle.md#d1-what-is-a-child)
 
 ### conversation_id / chat
 
