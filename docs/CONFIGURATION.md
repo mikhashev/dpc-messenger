@@ -61,7 +61,7 @@ mv ~/.dpc/.dpc_access.json ~/.dpc/privacy_rules.json
 
 ## Default Configuration
 
-On first run the client writes **26 sections and 155 keys** into `~/.dpc/config.ini`.
+On first run the client writes **33 sections and 167 keys** into `~/.dpc/config.ini`.
 The four below are the ones most people touch; the rest are in
 [the complete reference](#complete-reference-every-key-the-code-writes), which is
 generated from the code rather than maintained by hand.
@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **32 sections, 157 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **33 sections, 167 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -766,6 +766,12 @@ An empty default means the key is written blank and the feature stays off until 
 |---|---|---|
 | `port` | `9999` |  |
 | `host` | `127.0.0.1` |  |
+
+#### `[comfyui]`
+
+| Key | Default | Notes |
+|---|---|---|
+| `idle_unload_s` | `300` | Unload ComfyUI models via POST /free (frees VRAM) after this many idle seconds; 0 = never |
 
 #### `[connection]`
 
@@ -852,7 +858,7 @@ An empty default means the key is written blank and the feature stays off until 
 
 | Key | Default | Notes |
 |---|---|---|
-| `enabled` | `false` | Serve /v1/models and /v1/chat/completions to local tools (ADR-041). This node's own aliases need `compute.enabled` in privacy_rules.json too — open only when both are true — while a peer's `remote:<peer>:<alias>` needs this switch alone |
+| `enabled` | `false` | Serve /v1/models, /v1/chat/completions and /v1/messages to local tools (ADR-041). This node's own aliases need `compute.enabled` in privacy_rules.json too — open only when both are true — while a peer's `remote:<peer>:<alias>` needs this switch alone |
 | `port` | `9997` | 9998 is the file server, 9999 the local API |
 | `host` | `127.0.0.1` | Not configurable: any other value is refused at start (ADR-041 D1) |
 
@@ -870,7 +876,7 @@ An empty default means the key is written blank and the feature stays off until 
 
 | Key | Default | Notes |
 |---|---|---|
-| `reject_unsigned` | `false` | Refuse a synced record whose signature this node cannot check (stored labelled `verification: legacy` either way) |
+| `reject_unsigned` | `false` | Refuse a record, live or synced, whose signature this node cannot check (stored labelled `verification: legacy` either way) |
 
 #### `[hole_punch]`
 
@@ -916,6 +922,12 @@ An empty default means the key is written blank and the feature stays off until 
 | `enabled` | `true` | Enable local Whisper transcription (v0.13.1+) |
 | `fallback_to_openai` | `true` | Fallback to OpenAI API if local fails |
 | `max_file_size_mb` | `25` | Deprecated fallback when max_duration_seconds is empty: max audio file size in MB for local transcription |
+| `max_duration_seconds` | *(empty)* | Max audio duration in seconds for local Whisper; 0 = unlimited, empty = legacy max_file_size_mb |
+| `idle_unload_s` | `300` | Unload the model (frees VRAM) after this many idle seconds; 0 = never |
+| `queue_wait_s` | `600` | How long a person's transcription may wait in line for the GPU; 0 = do not wait |
+| `cpu_max_s` | `600` | The CPU takes a transcription only when its estimate is within this many seconds; 0 = never use the CPU |
+| `cpu_max_audio_s` | `300` | Audio longer than this never goes to the CPU; 0 = never use the CPU |
+| `cpu_contention_factor` | `1.0` | The CPU's estimate is multiplied by this while the CPU computes something else |
 
 #### `[logging]`
 
@@ -942,7 +954,8 @@ An empty default means the key is written blank and the feature stays off until 
 
 | Key | Default | Notes |
 |---|---|---|
-| `embedding_device` | `auto` | Where the embedding model (indexing, Active Recall) runs for every agent: auto, cpu, cuda or mps. auto = an agent profile's memory.embedding_device, else cuda, then mps, then cpu; any other value overrides the profiles |
+| `embedding_device` | `auto` | Where the embedding model (indexing, Active Recall) runs for every agent: auto, cpu, cuda or mps. auto = cuda, then mps, then cpu; any other value is used as is. One setting for the whole node — the per-profile copies were migrated here once and retired |
+| `idle_unload_s` | `300` | Unload the embedding model (frees RAM/VRAM) after this many idle seconds; 0 = never |
 
 #### `[music]`
 
@@ -952,6 +965,8 @@ An empty default means the key is written blank and the feature stays off until 
 | `stream_port` | `9996` | The loopback port the player reads track bytes from (ADR-051 N8, 127.0.0.1 only, token-guarded). The app's CSP media-src names 9996, so another port also needs tauri.conf.json changed and the app rebuilt |
 | `stream_ranges_linux` | `false` | Whether the Linux player asks the track stream for HTTP Range (true) or a plain whole-file 200 (false, default). WebKitGTK 2.50 reports no duration and refuses forward seeks on a Range source and handles the plain one; turn on only to test. Windows and macOS always use Range |
 | `lrclib_enabled` | `true` | Allow the explicit "Find on LRCLIB" lookup (sends artist, title, album and duration to lrclib.net); false hides it. The automatic lyrics chain never goes online |
+| `default_engine` | `yue2` | Default music generation engine for new jobs (yue2 or acestep) |
+| `auto_align_lyrics` | `true` | Align generated vocal takes' known lyrics to audio with local Whisper when available (writes synced .lrc + library lyrics) |
 | `acestep_binary` | *(empty)* | The acestep.cpp server DPC starts for music jobs (ADR-051 D30). Empty = <DPC home>/engines/acestep.cpp/build/ace-server(.exe), or the first one found a few folders down in that build folder |
 | `acestep_models_dir` | *(empty)* | The ACE-Step GGUF folder. Empty = <DPC home>/models/music/ace-step. Needs acestep-5Hz-lm-4B-Q8_0, acestep-v15-turbo-Q8_0, Qwen3-Embedding-0.6B-Q8_0 and vae-BF16 (.gguf) |
 | `acestep_port` | `9995` | The loopback port of the acestep.cpp server (always 127.0.0.1). 0 = a free port at each start |
@@ -1406,7 +1421,7 @@ chmod 600 ~/.dpc/config.ini
 ## Reference: Environment Variables
 
 **Every key in every section has one.** The name is built mechanically —
-`DPC_<SECTION>_<KEY>`, upper case — so all 157 keys in the reference above can be set
+`DPC_<SECTION>_<KEY>`, upper case — so all 167 keys in the reference above can be set
 from the environment without appearing in any list. That includes the secrets this page
 tells you to keep out of version control: `DPC_TELEGRAM_BOT_TOKEN`, `DPC_TURN_USERNAME`,
 `DPC_TURN_CREDENTIAL`.
@@ -1425,6 +1440,19 @@ The eight most commonly used:
 | `DPC_P2P_LISTEN_HOST` | p2p | listen_host | `dual` |
 | `DPC_API_PORT` | api | port | `9999` |
 | `DPC_API_HOST` | api | host | `127.0.0.1` |
+
+### Native thread-cap defaults (`run_service.py`)
+
+Before importing native ML, BLAS, or tokenizer libraries, `dpc-client/core/run_service.py`
+(`configure_native_thread_limits`) sets conservative process defaults via `os.environ.setdefault`
+(so any value already exported in the environment still wins):
+
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `OPENBLAS_NUM_THREADS` | `1` | Keeps OpenBLAS single-threaded |
+| `NUMEXPR_NUM_THREADS` | `1` | Keeps NumExpr single-threaded |
+| `OMP_NUM_THREADS` | `min(16, max(1, (os.cpu_count() or 4) // 2))` | Physical-core proxy capped at 16 for OpenMP pools |
+| `TOKENIZERS_PARALLELISM` | `false` | Suppresses HuggingFace tokenizer fork parallelism |
 
 ---
 
@@ -2221,7 +2249,9 @@ an `abc.ABC`; [ADR-002](decisions/002-provider-abc.md)). This list moved here fr
   conversation cache has room for it right before the call; otherwise it goes out with
   checkpointing off
   ([ADR-044](decisions/044-strata-as-a-second-supervised-local-engine.md), amendment of
-  2026-11-13, which replaced "every peer call is sent with checkpointing off")
+  2026-11-13, which replaced "every peer call is sent with checkpointing off"). When non-empty,
+  the alias's `model` field overrides `model_name` in the generated start config and triggers
+  a launcher restart on change (`_STRATA_FLAG_KEYS`).
 - **OpenAI compatible** (`openai_provider.py`): OpenAI and compatible APIs (OpenAI, LM Studio, etc.)
 - **Anthropic** (`anthropic_provider.py`): Claude models
 - **DeepSeek** (`deepseek` type, `deepseek_provider.py`): pay-per-token V4 models

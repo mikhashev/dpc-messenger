@@ -1038,8 +1038,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         set_idle_unload_source(self.settings.get_local_transcription_idle_unload_s)
         set_cpu_route_source(self.settings.get_local_transcription_cpu_route)
         set_unloaded_listener(self._on_whisper_unloaded)
-        from .managers.comfyui_card import set_comfyui_idle_unload_source
+        from .managers.comfyui_card import (
+            set_comfyui_idle_unload_source,
+            set_comfyui_job_failed_listener,
+            set_comfyui_own_addresses_source,
+        )
         set_comfyui_idle_unload_source(self.settings.get_comfyui_idle_unload_s)
+        set_comfyui_own_addresses_source(
+            lambda: getattr(getattr(self, "p2p_manager", None), "own_addresses", None)
+        )
+        set_comfyui_job_failed_listener(self._on_comfyui_job_failed)
 
         # Register callback for re-injecting CoreService after providers reload
         self.llm_manager.set_on_providers_reload(self._inject_service_into_providers)
@@ -3863,6 +3871,27 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         task = loop.create_task(api.broadcast_event("whisper_model_unloaded", {
             "provider": alias, "model_name": model_name, "reason": reason}))
         tasks = self.__dict__.setdefault("_whisper_event_tasks", set())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    def _on_comfyui_job_failed(self, job: Any) -> None:
+        """Broadcast unexpected local ComfyUI job failures to connected UI clients."""
+        api = getattr(self, "local_api", None)
+        if api is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(api.broadcast_event("comfyui_job_failed", {
+            "job_id": job.job_id,
+            "prompt_id": job.prompt_id,
+            "api_url": job.api_url,
+            "error": job.error,
+            "agent_id": job.agent_id,
+            "conversation_id": job.conversation_id,
+        }))
+        tasks = self.__dict__.setdefault("_comfyui_event_tasks", set())
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
