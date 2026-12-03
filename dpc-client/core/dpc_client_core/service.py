@@ -1043,6 +1043,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             set_comfyui_job_failed_listener,
             set_comfyui_local_model_checker,
             set_comfyui_own_addresses_source,
+            set_comfyui_quiet_done_listener,
             set_comfyui_state_path,
             set_comfyui_vram_stuck_listener,
             set_comfyui_wake_handler,
@@ -1052,6 +1053,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             lambda: getattr(getattr(self, "p2p_manager", None), "own_addresses", None)
         )
         set_comfyui_job_failed_listener(self._on_comfyui_job_failed)
+        set_comfyui_quiet_done_listener(self._on_comfyui_quiet_done)
         set_comfyui_vram_stuck_listener(self._on_comfyui_vram_stuck)
         set_comfyui_state_path(home / "state" / "comfyui_jobs.json")
         set_comfyui_local_model_checker(self._is_agent_on_local_model)
@@ -3902,6 +3904,38 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             "error": job.error,
             "agent_id": job.agent_id,
             "conversation_id": job.conversation_id,
+        }))
+        tasks = self.__dict__.setdefault("_comfyui_event_tasks", set())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    def _on_comfyui_quiet_done(self, job: Any) -> None:
+        """Broadcast a non-blocking notice_toast when a stopped turn's running render finishes."""
+        api = getattr(self, "local_api", None)
+        if api is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        label = getattr(job, "workflow_label", None) or getattr(job, "job_id", "render")
+        state = getattr(job, "state", "")
+        if state == "done":
+            outputs = [str(o) for o in (getattr(job, "outputs", None) or ()) if o]
+            out_str = ", ".join(outputs[:3]) if outputs else label
+            title = "ComfyUI Render Ready"
+            msg = f"Clip finished ({out_str}); agent not woken after Stop."
+        elif state == "failed":
+            err = getattr(job, "error", None) or "render failed"
+            title = "ComfyUI Render Failed"
+            msg = f"Stopped render {label} failed: {err}"
+        else:
+            title = "ComfyUI Render Interrupted"
+            msg = f"Stopped render {label} was interrupted."
+        task = loop.create_task(api.broadcast_event("notice_toast", {
+            "title": title,
+            "message": msg,
+            "duration": 10000,
         }))
         tasks = self.__dict__.setdefault("_comfyui_event_tasks", set())
         tasks.add(task)

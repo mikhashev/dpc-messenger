@@ -60,6 +60,7 @@ from dpc_client_core.managers.comfyui_card import (
     set_comfyui_job_failed_listener,
     set_comfyui_local_model_checker,
     set_comfyui_own_addresses_source,
+    set_comfyui_quiet_done_listener,
     set_comfyui_state_path,
     set_comfyui_vram_stuck_listener,
     set_comfyui_wake_handler,
@@ -208,6 +209,7 @@ def _isolated_card_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     set_comfyui_own_addresses_source(None)
     set_comfyui_job_failed_listener(None)
     set_comfyui_vram_stuck_listener(None)
+    set_comfyui_quiet_done_listener(None)
     set_comfyui_state_path(None)
     set_comfyui_local_model_checker(None)
     set_comfyui_wake_handler(None)
@@ -220,6 +222,7 @@ def _isolated_card_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     set_comfyui_own_addresses_source(None)
     set_comfyui_job_failed_listener(None)
     set_comfyui_vram_stuck_listener(None)
+    set_comfyui_quiet_done_listener(None)
     set_comfyui_state_path(None)
     set_comfyui_local_model_checker(None)
     set_comfyui_wake_handler(None)
@@ -270,6 +273,7 @@ def _install_coordinator(
     url_switch_timeout_s: Optional[float] = None,
     on_job_failed: Optional[Callable[[ComfyUIJob], Any]] = None,
     on_vram_stuck: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    on_quiet_done: Optional[Callable[[ComfyUIJob], Any]] = None,
     state_path: Optional[Path] = None,
     wake_handler: Optional[Callable[[ComfyUIWakeEvent], Any]] = None,
     is_local_model_fn: Optional[Callable[[str, Optional[str]], bool]] = None,
@@ -285,6 +289,8 @@ def _install_coordinator(
         kwargs["url_switch_timeout_s"] = url_switch_timeout_s
     if on_vram_stuck is not None:
         kwargs["on_vram_stuck"] = on_vram_stuck
+    if on_quiet_done is not None:
+        kwargs["on_quiet_done"] = on_quiet_done
     if state_path is not None:
         kwargs["state_path"] = state_path
     if wake_handler is not None:
@@ -5358,3 +5364,131 @@ async def test_wake18_deleted_agent_returns_drop_and_does_not_recreate_folder(
     finally:
         await coord.shutdown()
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake19_stop_during_running_render_suppresses_wake_and_sends_quiet_notice_toast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    server = FakeComfyServer()
+    running_pid: List[str] = []
+
+    def on_prompt(pid: str, _body: Dict[str, Any], srv: FakeComfyServer) -> None:
+        running_pid.append(pid)
+        srv.queue_running.append([0, pid])
+
+    server.on_prompt = on_prompt
+    wakes: List[ComfyUIWakeEvent] = []
+    quiet_done: List[ComfyUIJob] = []
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        wake_handler=lambda ev: wakes.append(ev) or True,
+        on_quiet_done=quiet_done.append,
+        is_local_model_fn=lambda _a, _p: False,
+    )
+    try:
+        job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            workflow_label="clip1.json",
+            agent_id="agent-a",
+            conversation_id="chat-1",
+            turn_id="t-stop-running",
+        )
+        coord.mark_turn_active("t-stop-running")
+        await coord.enqueue(job)
+        await until(lambda: job.state == "running" and job.prompt_id is not None)
+
+        # User hits Stop while clip1 is already running in ComfyUI: queued count=0, running finishes without waking agent.
+        assert coord.cancel_queued_of_turn("t-stop-running", "agent-a") == 0
+        coord.finish_turn("t-stop-running")
+        assert job.wake_requested is False
+        assert job.quiet_notify_on_done is True
+
+        pid = running_pid[0]
+        server.queue_running.clear()
+        server.history[pid] = {
+            "status": {"status_str": "success", "completed": True, "messages": []},
+            "outputs": {"9": {"images": [{"filename": "clip1.mp4", "subfolder": ""}]}},
+        }
+        await until(lambda: job.state == "done" and len(quiet_done) == 1)
+        await asyncio.sleep(0.05)
+
+        assert wakes == []
+        assert quiet_done[0].job_id == job.job_id
+        assert quiet_done[0].outputs == ["clip1.mp4"]
+        assert job.quiet_notify_on_done is False
+
+        # CoreService._on_comfyui_quiet_done broadcasts a non-blocking notice_toast (not error_toast).
+        broadcasts: List[tuple[str, Dict[str, Any]]] = []
+
+        class _FakeLocalApi:
+            async def broadcast_event(self, event_name: str, payload: Dict[str, Any]) -> None:
+                broadcasts.append((event_name, payload))
+
+        svc = CoreService.__new__(CoreService)
+        svc.local_api = _FakeLocalApi()
+        svc._on_comfyui_quiet_done(quiet_done[0])
+        await asyncio.sleep(0.02)
+        assert len(broadcasts) == 1
+        assert broadcasts[0][0] == "notice_toast"
+        assert broadcasts[0][1]["title"] == "ComfyUI Render Ready"
+        assert "clip1.mp4" in broadcasts[0][1]["message"]
+    finally:
+        coord._active_turns.clear()
+        await coord.shutdown()
+        await client.aclose()
+
+    # Restart recovery: a stopped running render persisted before crash finishes with quiet notice and 0 wakes.
+    state_file = tmp_path / "state" / "comfyui_jobs.json"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "jobs": [
+                    {
+                        "job_id": "comfy_stop_restart",
+                        "api_url": cf.DEFAULT_API_URL,
+                        "workflow_label": "restarted.json",
+                        "agent_id": "agent-a",
+                        "conversation_id": "chat-1",
+                        "turn_id": "t-stop-restart",
+                        "state": "running",
+                        "prompt_id": "p-stop-restart",
+                        "wake_requested": False,
+                        "wake_notified": False,
+                        "result_observed": False,
+                        "quiet_notify_on_done": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    server2 = FakeComfyServer()
+    server2.history["p-stop-restart"] = {
+        "status": {"status_str": "success", "completed": True, "messages": []},
+        "outputs": {"9": {"images": [{"filename": "restarted_clip.mp4", "subfolder": ""}]}},
+    }
+    wakes2: List[ComfyUIWakeEvent] = []
+    quiet_done2: List[ComfyUIJob] = []
+    coord2, client2 = _install_coordinator(
+        monkeypatch,
+        server2,
+        state_path=state_file,
+        wake_handler=lambda ev: wakes2.append(ev) or True,
+        on_quiet_done=quiet_done2.append,
+        is_local_model_fn=lambda _a, _p: False,
+    )
+    try:
+        assert await coord2.recover_on_startup() == 1
+        assert wakes2 == []
+        assert len(quiet_done2) == 1
+        assert quiet_done2[0].outputs == ["restarted_clip.mp4"]
+        assert json.loads(state_file.read_text(encoding="utf-8"))["jobs"] == []
+    finally:
+        await coord2.shutdown()
+        await client2.aclose()

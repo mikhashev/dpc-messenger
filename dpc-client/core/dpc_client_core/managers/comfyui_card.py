@@ -71,6 +71,7 @@ _idle_unload_s_source: Optional[Callable[[], float]] = None
 _own_addresses_source: Optional[Callable[[], Any]] = None
 _job_failed_listener: Optional[Callable[["ComfyUIJob"], Any]] = None
 _vram_stuck_listener: Optional[Callable[[Dict[str, Any]], Any]] = None
+_quiet_done_listener: Optional[Callable[["ComfyUIJob"], Any]] = None
 _state_path: Optional[Path] = None
 _wake_handler: Optional[Callable[["ComfyUIWakeEvent"], Any]] = None
 _local_model_checker: Optional[Callable[[str, Optional[str]], bool]] = None
@@ -120,6 +121,14 @@ def set_comfyui_vram_stuck_listener(
     """Register an owner-notification callback for VRAM-stuck or wake-failure conditions."""
     global _vram_stuck_listener
     _vram_stuck_listener = fn
+
+
+def set_comfyui_quiet_done_listener(
+    fn: Optional[Callable[["ComfyUIJob"], Any]],
+) -> None:
+    """Register a quiet UI notification callback when a stopped render finishes."""
+    global _quiet_done_listener
+    _quiet_done_listener = fn
 
 
 class _LanAddressesAdapter:
@@ -293,6 +302,7 @@ class ComfyUIJob:
     wake_notified: bool = False
     result_observed: bool = False
     external_cancel: bool = False
+    quiet_notify_on_done: bool = False
     wake_depth: int = 0
     active_waiters: int = 0
     _reattach_poll: bool = False
@@ -326,6 +336,7 @@ class ComfyUIJob:
             "wake_notified": bool(self.wake_notified),
             "result_observed": bool(self.result_observed),
             "external_cancel": bool(self.external_cancel),
+            "quiet_notify_on_done": bool(self.quiet_notify_on_done),
             "wake_depth": max(0, int(self.wake_depth or 0)),
         }
 
@@ -378,6 +389,7 @@ class ComfyUIJob:
             wake_notified=bool(data.get("wake_notified", False)),
             result_observed=bool(data.get("result_observed", False)),
             external_cancel=bool(data.get("external_cancel", False)),
+            quiet_notify_on_done=bool(data.get("quiet_notify_on_done", False)),
             wake_depth=max(0, _safe_int(data.get("wake_depth"), 0)),
         )
         if job.state in _TERMINAL_STATES or job.prompt_id:
@@ -714,6 +726,7 @@ class ComfyUICardCoordinator:
         url_switch_timeout_s: float = URL_SWITCH_WAIT_TIMEOUT_S,
         on_job_failed: Optional[Callable[[ComfyUIJob], Any]] = None,
         on_vram_stuck: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        on_quiet_done: Optional[Callable[[ComfyUIJob], Any]] = None,
         state_path: Optional[Path] = None,
         wake_handler: Optional[Callable[[ComfyUIWakeEvent], Any]] = None,
         is_local_model_fn: Optional[Callable[[str, Optional[str]], bool]] = None,
@@ -738,6 +751,7 @@ class ComfyUICardCoordinator:
         self._url_switch_timeout_s = max(0.0, float(url_switch_timeout_s))
         self._on_job_failed = on_job_failed
         self._on_vram_stuck = on_vram_stuck
+        self._on_quiet_done = on_quiet_done
         self._state_path_override: Optional[Path] = Path(state_path) if state_path is not None else None
         self._wake_handler = wake_handler
         self._is_local_model_fn = is_local_model_fn
@@ -815,8 +829,10 @@ class ComfyUICardCoordinator:
             return
         jobs_payload: List[Dict[str, Any]] = []
         for job in list(self._jobs_by_id.values()):
-            keep = job.state in ("queued", "running") or (
-                job.wake_requested and not job.wake_notified and not job.result_observed
+            keep = (
+                job.state in ("queued", "running")
+                or (job.wake_requested and not job.wake_notified and not job.result_observed)
+                or bool(job.quiet_notify_on_done)
             )
             if keep:
                 jobs_payload.append(job.to_persisted_dict())
@@ -1035,7 +1051,7 @@ class ComfyUICardCoordinator:
         return self._jobs_by_id.get(job_or_prompt_id) or self._jobs_by_prompt.get(job_or_prompt_id)
 
     def cancel_queued_of_turn(self, turn_id: str, agent_id: Optional[str] = None) -> int:
-        """Cancel queued jobs of `turn_id` and suppress wakes for already-terminal jobs in that stopped turn."""
+        """Cancel queued jobs of `turn_id`, suppress wakes for running/terminal jobs of that stopped turn."""
         if not turn_id:
             return 0
         cancelled = 0
@@ -1056,6 +1072,12 @@ class ComfyUICardCoordinator:
                 job.result_observed = True
                 _set_event_threadsafe(job.ready_event, self._loop)
                 cancelled += 1
+            elif job.state == "running":
+                # Let an in-flight ComfyUI render finish, do not wake the agent,
+                # and emit a quiet UI notice when it completes.
+                job.wake_requested = False
+                job.quiet_notify_on_done = True
+                suppressed += 1
             elif (
                 job.state in _TERMINAL_STATES
                 and not job.wake_notified
@@ -1119,6 +1141,20 @@ class ComfyUICardCoordinator:
             except Exception:
                 logger.debug("ComfyUI vram_stuck listener raised", exc_info=True)
 
+    def _notify_quiet_done(self, job: ComfyUIJob) -> None:
+        """Emit a quiet UI notice once when a stopped turn's in-flight render reaches terminal state."""
+        if not job.quiet_notify_on_done or job.state not in _TERMINAL_STATES:
+            return
+        job.quiet_notify_on_done = False
+        self._save_state()
+        for cb in (self._on_quiet_done, _quiet_done_listener):
+            if cb is None:
+                continue
+            try:
+                cb(job)
+            except Exception:
+                logger.debug("ComfyUI quiet_done listener raised", exc_info=True)
+
     async def _worker_loop(self) -> None:
         current = asyncio.current_task()
         try:
@@ -1147,6 +1183,7 @@ class ComfyUICardCoordinator:
                 key = _wake_key(job)
                 await self._run_one_job(job)
                 self._save_state()
+                self._notify_quiet_done(job)
                 if key is not None and not self._shutting_down:
                     await self._evaluate_wake_for_key(key)
         finally:
@@ -1652,8 +1689,10 @@ class ComfyUICardCoordinator:
                     job.api_url,
                 )
                 continue
-            if job.state in _TERMINAL_STATES and (
-                not job.wake_requested or job.wake_notified or job.result_observed
+            if (
+                job.state in _TERMINAL_STATES
+                and (not job.wake_requested or job.wake_notified or job.result_observed)
+                and not job.quiet_notify_on_done
             ):
                 continue
             self._jobs_by_id[job.job_id] = job
@@ -1669,6 +1708,7 @@ class ComfyUICardCoordinator:
         reconciled = 0
         keys_to_eval: List[WakeKey] = []
         reattach_jobs: List[ComfyUIJob] = []
+        quiet_done_jobs: List[ComfyUIJob] = []
 
         for job in loaded_jobs:
             if self._shutting_down:
@@ -1695,6 +1735,9 @@ class ComfyUICardCoordinator:
                 )
                 continue
 
+            if job.quiet_notify_on_done and job.state in _TERMINAL_STATES:
+                quiet_done_jobs.append(job)
+
             key = _wake_key(job)
             if key is not None and key not in keys_to_eval:
                 keys_to_eval.append(key)
@@ -1709,6 +1752,9 @@ class ComfyUICardCoordinator:
                 self._worker_loop(), context=contextvars.Context()
             )
         self._save_state()
+
+        for job in quiet_done_jobs:
+            self._notify_quiet_done(job)
 
         for key in keys_to_eval:
             if self._shutting_down:
