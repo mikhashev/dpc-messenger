@@ -832,6 +832,11 @@ class ComfyUICardCoordinator:
         self._waking_keys: Set[WakeKey] = set()
         self._handoff_until: float = 0.0
         self._handoff_agent_id: Optional[str] = None
+        self._handoff_provider_alias: Optional[str] = None
+        self._handoff_started_wall: float = 0.0
+        self._handoff_token: int = 0
+        self._handoff_baseline_holders: Set[Tuple[str, Any]] = set()
+        self._handoff_baseline_waiters: Set[Tuple[str, Any]] = set()
         self._vram_wake_task: Optional[asyncio.Task] = None
         self._wake_eval_tasks: Set[asyncio.Task] = set()
         self._card_op_lock: Optional[asyncio.Lock] = None
@@ -1233,19 +1238,83 @@ class ComfyUICardCoordinator:
             }
         )
 
+    def _arm_handoff(
+        self, agent_id: Optional[str], provider_alias: Optional[str]
+    ) -> Optional[int]:
+        """Hold subsequent ComfyUI submissions briefly while a woken local agent claims the card."""
+        if self._wake_handoff_timeout_s <= 0.0:
+            return None
+        try:
+            snap = _card_queue_snapshot()
+        except Exception:
+            snap = {}
+        own = getattr(self.card_lease, "alias", None)
+        baseline_holders: Set[Tuple[str, Any]] = set()
+        baseline_waiters: Set[Tuple[str, Any]] = set()
+        for bucket_key, target in (
+            ("holders", baseline_holders),
+            ("waiters", baseline_waiters),
+        ):
+            for row in snap.get(bucket_key) or ():
+                if not isinstance(row, dict):
+                    continue
+                client = row.get("client")
+                if client and client != own:
+                    target.add((str(client), row.get("since")))
+        self._handoff_token += 1
+        self._handoff_until = time.monotonic() + self._wake_handoff_timeout_s
+        self._handoff_agent_id = agent_id
+        self._handoff_provider_alias = provider_alias or None
+        self._handoff_started_wall = time.time()
+        self._handoff_baseline_holders = baseline_holders
+        self._handoff_baseline_waiters = baseline_waiters
+        return self._handoff_token
+
+    def _refresh_handoff(self, token: Optional[int]) -> None:
+        if (
+            token is not None
+            and self._handoff_token == token
+            and self._handoff_until > 0.0
+            and self._wake_handoff_timeout_s > 0.0
+        ):
+            self._handoff_until = time.monotonic() + self._wake_handoff_timeout_s
+
+    def _clear_handoff(self, *, token: Optional[int] = None) -> None:
+        if token is not None and self._handoff_token != token:
+            return
+        self._handoff_until = 0.0
+        self._handoff_agent_id = None
+        self._handoff_provider_alias = None
+        self._handoff_started_wall = 0.0
+        self._handoff_baseline_holders.clear()
+        self._handoff_baseline_waiters.clear()
+
     def _other_card_activity_present(self) -> bool:
-        """Return True when another engine/lease holds or waits in the ADR-052 card queue."""
+        """Return True when the woken agent's model or a newly arrived non-ComfyUI client holds/waits."""
         try:
             snap = _card_queue_snapshot()
         except Exception:
             return False
         own = getattr(self.card_lease, "alias", None)
-        for row in snap.get("holders") or ():
-            if isinstance(row, dict) and row.get("alias") != own:
-                return True
-        for row in snap.get("waiters") or ():
-            if isinstance(row, dict) and row.get("alias") != own:
-                return True
+        for bucket_key, baseline in (
+            ("holders", self._handoff_baseline_holders),
+            ("waiters", self._handoff_baseline_waiters),
+        ):
+            for row in snap.get(bucket_key) or ():
+                if not isinstance(row, dict):
+                    continue
+                client = row.get("client")
+                if not client or client == own:
+                    continue
+                if self._handoff_agent_id and row.get("agent_id") == self._handoff_agent_id:
+                    return True
+                if self._handoff_provider_alias and client == self._handoff_provider_alias:
+                    return True
+                since = row.get("since")
+                if (str(client), since) in baseline:
+                    continue
+                if since is None or since >= self._handoff_started_wall:
+                    return True
         return False
 
     def _clear_handoff_if_agent(self, agent_id: Optional[str]) -> None:
@@ -1253,8 +1322,20 @@ class ComfyUICardCoordinator:
         if not agent_id or self._handoff_until <= 0.0:
             return
         if self._handoff_agent_id is None or agent_id == self._handoff_agent_id:
-            self._handoff_until = 0.0
-            self._handoff_agent_id = None
+            self._clear_handoff()
+
+    async def _wait_handoff_if_active(self, *, job: Optional[ComfyUIJob] = None) -> None:
+        while self._handoff_until > 0.0 and not self._shutting_down:
+            if job is not None and job.state != "queued":
+                break
+            if self._other_card_activity_present():
+                self._clear_handoff()
+                break
+            remaining_handoff = self._handoff_until - time.monotonic()
+            if remaining_handoff <= 0.0:
+                self._clear_handoff()
+                break
+            await asyncio.sleep(min(0.05, remaining_handoff))
 
     def _ensure_idle_unload_if_stranded(self) -> None:
         """Re-arm idle unload (or release an unused lease) if a wake attempt failed/dropped idle."""
@@ -1276,17 +1357,7 @@ class ComfyUICardCoordinator:
         current = asyncio.current_task()
         try:
             while self._pending and not self._shutting_down:
-                while self._handoff_until > 0.0 and not self._shutting_down:
-                    if self._other_card_activity_present():
-                        self._handoff_until = 0.0
-                        self._handoff_agent_id = None
-                        break
-                    remaining_handoff = self._handoff_until - time.monotonic()
-                    if remaining_handoff <= 0.0:
-                        self._handoff_until = 0.0
-                        self._handoff_agent_id = None
-                        break
-                    await asyncio.sleep(min(0.05, remaining_handoff))
+                await self._wait_handoff_if_active()
                 if self._shutting_down:
                     break
 
@@ -1462,179 +1533,194 @@ class ComfyUICardCoordinator:
 
                 is_local = self._is_local_model(agent_id, provider_alias)
                 vram_cleared = False
-                if is_local and (self._warm_urls or self.card_lease.granted):
-                    async with self._get_card_op_lock():
-                        if self._shutting_down:
-                            return False
-                        if self._active_job is not None:
-                            outcome: YieldOutcome = "refused"
-                        else:
-                            self._cancel_idle_task()
-                            outcome = await self._free_warm_urls(
-                                while_stopping=False, why="comfyui_wake"
-                            )
+                handoff_token: Optional[int] = None
+                wake_succeeded = False
+                try:
+                    if is_local and (self._warm_urls or self.card_lease.granted):
+                        async with self._get_card_op_lock():
                             if self._shutting_down:
                                 return False
-                            if (
-                                outcome in ("let_go", "nothing_to_give")
-                                and not self._warm_urls
-                                and self._active_job is None
-                                and self.card_lease.granted
-                            ):
-                                self.card_lease.release_when_empty("comfyui_wake")
+                            if self._active_job is not None:
+                                outcome: YieldOutcome = "refused"
+                            else:
+                                self._cancel_idle_task()
+                                outcome = await self._free_warm_urls(
+                                    while_stopping=False, why="comfyui_wake"
+                                )
+                                if self._shutting_down:
+                                    return False
+                                if (
+                                    outcome in ("let_go", "nothing_to_give")
+                                    and not self._warm_urls
+                                    and self._active_job is None
+                                ):
+                                    if self.card_lease.granted:
+                                        self.card_lease.release_when_empty("comfyui_wake")
+                                    # Arm handoff before releasing _card_op_lock so queued jobs
+                                    # cannot jump ahead while the woken agent is being scheduled.
+                                    handoff_token = self._arm_handoff(agent_id, provider_alias)
 
-                    if outcome in ("let_go", "nothing_to_give") and not self._warm_urls:
-                        vram_cleared = True
-                        self._pending_vram_wake_keys.pop(key, None)
-                        self._vram_blocked_since.pop(key, None)
-                        self._vram_blocked_notified.discard(key)
-                        self._vram_slow_keys.discard(key)
-                        self._vram_next_retry_at.pop(key, None)
-                    elif outcome == "refused":
-                        # Another render or browser queue owns the server right now:
-                        # reset stuck-VRAM timer so foreign work never cancels our wake.
-                        self._vram_blocked_since.pop(key, None)
-                        self._vram_slow_keys.discard(key)
-                        self._vram_next_retry_at[key] = time.monotonic() + self._vram_retry_s
-                        self._pending_vram_wake_keys[key] = reason
-                        self._ensure_vram_wake_task()
-                        return False
-                    else:
-                        now = time.monotonic()
-                        blocked_since = self._vram_blocked_since.setdefault(key, now)
-                        if key not in self._vram_blocked_notified:
-                            self._vram_blocked_notified.add(key)
-                            logger.warning(
-                                "ComfyUI wake for %s (%s) deferred: ComfyUI did not clear VRAM (%s)",
-                                agent_id,
-                                conversation_id,
-                                outcome,
-                            )
-                            self._notify_vram_stuck(
-                                {
-                                    "kind": "vram_blocked",
-                                    "agent_id": agent_id,
-                                    "conversation_id": conversation_id,
-                                    "outcome": outcome,
-                                    "job_ids": [j.job_id for j in terminal],
-                                }
-                            )
-                        if (now - blocked_since) >= self._vram_give_up_s:
-                            # Keep wake_state='pending' and back off to slower retries so
-                            # if VRAM later clears, the agent is still woken.
-                            self._vram_slow_keys.add(key)
-                            self._vram_next_retry_at[key] = now + self._vram_slow_retry_s
+                        if outcome in ("let_go", "nothing_to_give") and not self._warm_urls:
+                            vram_cleared = True
+                            self._pending_vram_wake_keys.pop(key, None)
+                            self._vram_blocked_since.pop(key, None)
+                            self._vram_blocked_notified.discard(key)
+                            self._vram_slow_keys.discard(key)
+                            self._vram_next_retry_at.pop(key, None)
+                        elif outcome == "refused":
+                            # Another render or browser queue owns the server right now:
+                            # reset stuck-VRAM timer so foreign work never cancels our wake.
+                            self._vram_blocked_since.pop(key, None)
+                            self._vram_slow_keys.discard(key)
+                            self._vram_next_retry_at[key] = time.monotonic() + self._vram_retry_s
+                            self._pending_vram_wake_keys[key] = reason
+                            self._ensure_vram_wake_task()
+                            return False
                         else:
-                            self._vram_next_retry_at[key] = now + self._vram_retry_s
-                        self._pending_vram_wake_keys[key] = reason
-                        self._ensure_vram_wake_task()
-                        return False
+                            now = time.monotonic()
+                            blocked_since = self._vram_blocked_since.setdefault(key, now)
+                            if key not in self._vram_blocked_notified:
+                                self._vram_blocked_notified.add(key)
+                                logger.warning(
+                                    "ComfyUI wake for %s (%s) deferred: ComfyUI did not clear VRAM (%s)",
+                                    agent_id,
+                                    conversation_id,
+                                    outcome,
+                                )
+                                self._notify_vram_stuck(
+                                    {
+                                        "kind": "vram_blocked",
+                                        "agent_id": agent_id,
+                                        "conversation_id": conversation_id,
+                                        "outcome": outcome,
+                                        "job_ids": [j.job_id for j in terminal],
+                                    }
+                                )
+                            if (now - blocked_since) >= self._vram_give_up_s:
+                                # Keep wake_state='pending' and back off to slower retries so
+                                # if VRAM later clears, the agent is still woken.
+                                self._vram_slow_keys.add(key)
+                                self._vram_next_retry_at[key] = now + self._vram_slow_retry_s
+                            else:
+                                self._vram_next_retry_at[key] = now + self._vram_retry_s
+                            self._pending_vram_wake_keys[key] = reason
+                            self._ensure_vram_wake_task()
+                            return False
+                    elif is_local and self._wake_handoff_timeout_s > 0.0:
+                        async with self._get_card_op_lock():
+                            if self._shutting_down:
+                                return False
+                            handoff_token = self._arm_handoff(agent_id, provider_alias)
 
-                event = ComfyUIWakeEvent(
-                    agent_id=agent_id,
-                    conversation_id=conversation_id,
-                    reason=reason,
-                    jobs=[_summarize_job(j) for j in terminal],
-                    remaining_jobs=[_summarize_job(j) for j in unfinished],
-                    vram_cleared=vram_cleared,
-                    provider_alias=provider_alias,
-                    reply_telegram_chat_id=reply_telegram_chat_id,
-                    message_source=message_source,
-                    asker=dict(asker) if isinstance(asker, dict) else None,
-                    wake_depth=max_depth + 1,
-                )
-                event.text = format_comfyui_wake_prompt(event)
-
-                # Write-ahead persist 'dispatching' BEFORE invoking wake_handler so a restart
-                # mid-delivery reconciles against the agent's task_queue.json instead of losing
-                # or blindly duplicating the wake.
-                for j in terminal:
-                    j.wake_state = "dispatching"
-                    j.wake_notified = False
-                self._save_state()
-
-                failed_delivery = False
-                try:
-                    res = wake_handler(event)
-                    if inspect.isawaitable(res):
-                        res = await res
-                except Exception:
-                    logger.warning(
-                        "ComfyUI wake handler failed for %s (%s)",
-                        agent_id,
-                        conversation_id,
-                        exc_info=True,
+                    event = ComfyUIWakeEvent(
+                        agent_id=agent_id,
+                        conversation_id=conversation_id,
+                        reason=reason,
+                        jobs=[_summarize_job(j) for j in terminal],
+                        remaining_jobs=[_summarize_job(j) for j in unfinished],
+                        vram_cleared=vram_cleared,
+                        provider_alias=provider_alias,
+                        reply_telegram_chat_id=reply_telegram_chat_id,
+                        message_source=message_source,
+                        asker=dict(asker) if isinstance(asker, dict) else None,
+                        wake_depth=max_depth + 1,
                     )
-                    failed_delivery = True
-                    res = False
+                    event.text = format_comfyui_wake_prompt(event)
 
-                if res == "drop":
+                    # Write-ahead persist 'dispatching' BEFORE invoking wake_handler so a restart
+                    # mid-delivery reconciles against the agent's task_queue.json instead of losing
+                    # or blindly duplicating the wake.
                     for j in terminal:
-                        j.wake_state = "none"
-                        j.wake_requested = False
+                        j.wake_state = "dispatching"
                         j.wake_notified = False
                     self._save_state()
-                    self._pending_vram_wake_keys.pop(key, None)
-                    self._vram_blocked_since.pop(key, None)
-                    self._vram_blocked_notified.discard(key)
-                    self._vram_slow_keys.discard(key)
-                    self._vram_next_retry_at.pop(key, None)
-                    self._pending_wake_retries.pop(key, None)
-                    return False
 
-                if failed_delivery or res is False:
-                    for j in terminal:
-                        j.wake_state = "pending"
-                        j.wake_notified = False
-                    self._save_state()
-                    attempts = self._pending_wake_retries.get(key, 0) + 1
-                    if attempts < self._wake_max_retries:
-                        self._pending_wake_retries[key] = attempts
-                        self._vram_next_retry_at[key] = time.monotonic() + self._vram_retry_s
-                        self._ensure_vram_wake_task()
-                    else:
-                        self._pending_wake_retries.pop(key, None)
-                        self._vram_next_retry_at.pop(key, None)
+                    failed_delivery = False
+                    try:
+                        res = wake_handler(event)
+                        if inspect.isawaitable(res):
+                            res = await res
+                    except Exception:
+                        logger.warning(
+                            "ComfyUI wake handler failed for %s (%s)",
+                            agent_id,
+                            conversation_id,
+                            exc_info=True,
+                        )
+                        failed_delivery = True
+                        res = False
+
+                    if res == "drop":
+                        self._clear_handoff(token=handoff_token)
                         for j in terminal:
                             j.wake_state = "none"
                             j.wake_requested = False
                             j.wake_notified = False
                         self._save_state()
-                        logger.error(
-                            "ComfyUI wake for %s (%s) failed after %d retries",
-                            agent_id,
-                            conversation_id,
-                            attempts,
-                        )
-                        self._notify_vram_stuck(
-                            {
-                                "kind": "wake_failed",
-                                "agent_id": agent_id,
-                                "conversation_id": conversation_id,
-                                "attempts": attempts,
-                                "job_ids": [j.job_id for j in terminal],
-                            }
-                        )
-                    return False
+                        self._pending_vram_wake_keys.pop(key, None)
+                        self._vram_blocked_since.pop(key, None)
+                        self._vram_blocked_notified.discard(key)
+                        self._vram_slow_keys.discard(key)
+                        self._vram_next_retry_at.pop(key, None)
+                        self._pending_wake_retries.pop(key, None)
+                        return False
 
-                for j in terminal:
-                    j.wake_state = "notified"
-                    j.wake_notified = True
-                self._save_state()
+                    if failed_delivery or res is False:
+                        self._clear_handoff(token=handoff_token)
+                        for j in terminal:
+                            j.wake_state = "pending"
+                            j.wake_notified = False
+                        self._save_state()
+                        attempts = self._pending_wake_retries.get(key, 0) + 1
+                        if attempts < self._wake_max_retries:
+                            self._pending_wake_retries[key] = attempts
+                            self._vram_next_retry_at[key] = time.monotonic() + self._vram_retry_s
+                            self._ensure_vram_wake_task()
+                        else:
+                            self._pending_wake_retries.pop(key, None)
+                            self._vram_next_retry_at.pop(key, None)
+                            for j in terminal:
+                                j.wake_state = "none"
+                                j.wake_requested = False
+                                j.wake_notified = False
+                            self._save_state()
+                            logger.error(
+                                "ComfyUI wake for %s (%s) failed after %d retries",
+                                agent_id,
+                                conversation_id,
+                                attempts,
+                            )
+                            self._notify_vram_stuck(
+                                {
+                                    "kind": "wake_failed",
+                                    "agent_id": agent_id,
+                                    "conversation_id": conversation_id,
+                                    "attempts": attempts,
+                                    "job_ids": [j.job_id for j in terminal],
+                                }
+                            )
+                        return False
 
-                self._pending_wake_retries.pop(key, None)
-                self._vram_blocked_since.pop(key, None)
-                self._vram_blocked_notified.discard(key)
-                self._vram_slow_keys.discard(key)
-                self._vram_next_retry_at.pop(key, None)
-                if is_local and self._wake_handoff_timeout_s > 0.0:
-                    self._handoff_until = time.monotonic() + self._wake_handoff_timeout_s
-                    self._handoff_agent_id = agent_id
-                if unfinished:
-                    self._urgent_wake_sent_keys.add(key)
-                else:
-                    self._urgent_wake_sent_keys.discard(key)
-                return True
+                    for j in terminal:
+                        j.wake_state = "notified"
+                        j.wake_notified = True
+                    self._save_state()
+
+                    self._pending_wake_retries.pop(key, None)
+                    self._vram_blocked_since.pop(key, None)
+                    self._vram_blocked_notified.discard(key)
+                    self._vram_slow_keys.discard(key)
+                    self._vram_next_retry_at.pop(key, None)
+                    wake_succeeded = True
+                    self._refresh_handoff(handoff_token)
+                    if unfinished:
+                        self._urgent_wake_sent_keys.add(key)
+                    else:
+                        self._urgent_wake_sent_keys.discard(key)
+                    return True
+                finally:
+                    if not wake_succeeded and handoff_token is not None:
+                        self._clear_handoff(token=handoff_token)
         finally:
             self._waking_keys.discard(key)
             self._ensure_idle_unload_if_stranded()
@@ -2100,10 +2186,14 @@ class ComfyUICardCoordinator:
 
         api_url = (job.api_url or "").rstrip("/")
         try:
-            # Wait for any in-flight /free + release_when_empty cleanup to finish before
-            # acquiring the card lease (never hold _card_op_lock while awaiting card_lease.use).
-            async with self._get_card_op_lock():
-                pass
+            # Wait for any in-flight /free + handoff arming to settle before acquiring the
+            # card lease, and respect any active local-agent wake handoff window.
+            while not self._shutting_down:
+                async with self._get_card_op_lock():
+                    handoff_active = (not reattach) and self._handoff_until > 0.0
+                if not handoff_active or job.state != expected_state:
+                    break
+                await self._wait_handoff_if_active(job=job)
             # Never await card_lease.use while holding a coordinator lock (ADR-052 invariant).
             async with self.card_lease.use(
                 f"comfyui job {job.job_id}",

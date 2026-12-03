@@ -6113,3 +6113,188 @@ async def test_wake24_submit_depth_cap_notifies_owner_via_notice_toast_and_queue
     finally:
         await coord2.shutdown()
         await client2.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake21b_handoff_arms_under_card_lock_before_wake_returns_and_clears_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Handoff guard must arm under _card_op_lock right after /free (before wake_handler
+    returns) so another queued clip cannot jump ahead, and clear immediately if wake fails."""
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt([{"filename": "race.png", "subfolder": ""}])
+    wake_entered = asyncio.Event()
+    wake_gate = asyncio.Event()
+    wakes_b: List[ComfyUIWakeEvent] = []
+
+    async def wake_handler(ev: ComfyUIWakeEvent):
+        if ev.agent_id == "agent-local":
+            wake_entered.set()
+            await wake_gate.wait()
+            return False
+        wakes_b.append(ev)
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "handoff_race.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda agent, _p: agent == "agent-local",
+        wake_handoff_timeout_s=5.0,
+        wake_max_retries=1,
+    )
+    try:
+        job_local = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-local",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        job_other = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-cloud",
+            conversation_id="conv-cloud",
+            provider_alias="cloud",
+            message_source="ui",
+            wake_requested=True,
+        )
+        await coord.enqueue(job_local)
+        await coord.enqueue(job_other)
+
+        await asyncio.wait_for(wake_entered.wait(), BOUND)
+        # While wake_handler is still executing, handoff must already be armed and hold clip 2.
+        assert coord._handoff_until > 0.0
+        await asyncio.sleep(0.15)
+        assert len(server.prompt_requests) == 1
+
+        # Releasing wake_handler with False clears handoff immediately so clip 2 proceeds (< 5s).
+        wake_gate.set()
+        await until(lambda: len(server.prompt_requests) == 2 and job_other.state == "done")
+        await until(lambda: len(wakes_b) == 1)
+    finally:
+        wake_gate.set()
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake21c_handoff_uses_real_queue_snapshot_client_field_ignores_self_and_preexisting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """_other_card_activity_present reads real card_lease.queue_snapshot() `client` fields:
+    ignores ComfyUI itself and pre-existing holders, while releasing for the woken agent's
+    model or newly arrived clients."""
+    from dpc_client_core.managers.card_lease import CardLease, queue_snapshot
+
+    async def _noop_yield(_why: str) -> str:
+        return "let_go"
+
+    server = FakeComfyServer()
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "real_snap.json",
+        is_local_model_fn=lambda _a, _p: True,
+        wake_handoff_timeout_s=5.0,
+    )
+    pre_lease = CardLease(
+        "preexisting-other",
+        kind="llm",
+        engine="llama",
+        display="Preexisting",
+        vram_mib=None,
+        yield_cost="cheap",
+        on_yield=_noop_yield,
+    )
+    new_lease = CardLease(
+        "new-after-wake",
+        kind="llm",
+        engine="llama",
+        display="New Arrival",
+        vram_mib=None,
+        yield_cost="cheap",
+        on_yield=_noop_yield,
+    )
+    sup_own = LlamaServerSupervisor("local-qwen", {"gguf_path": "D:/models/qwen.gguf"})
+    _fake_child(sup_own)
+    try:
+        # 1. Real snapshot with ComfyUI holding its own lease (`client="comfyui"` or own alias):
+        await coord.card_lease.acquire("self-hold", wait_s=1.0)
+        snap_self = queue_snapshot()
+        assert any(r.get("client") == coord.card_lease.alias for r in snap_self["holders"])
+        assert all("alias" not in r for r in snap_self["holders"])
+        coord._arm_handoff("agent-1", "local-qwen")
+        assert coord._other_card_activity_present() is False
+        coord._clear_handoff()
+        coord.card_lease.release("done")
+
+        # 2. Pre-existing unrelated CardLease holder before handoff must NOT cancel handoff:
+        await pre_lease.acquire("bg-task", wait_s=1.0)
+        coord._arm_handoff("agent-1", "local-qwen")
+        assert coord._other_card_activity_present() is False
+
+        # 3. Newly arriving unrelated CardLease holder AFTER handoff DOES release handoff:
+        await new_lease.acquire("turn-new", wait_s=1.0)
+        assert coord._other_card_activity_present() is True
+        new_lease.release("done")
+        coord._clear_handoff()
+        pre_lease.release("done")
+
+        # 4. Real LlamaServerSupervisor matching woken agent's `provider_alias` (`since=None`) releases:
+        await sup_own.ensure_running()
+        _ACTIVE_SUPERVISORS[sup_own.alias] = sup_own
+        snap_sup = queue_snapshot()
+        assert any(r.get("client") == "local-qwen" and r.get("since") is None for r in snap_sup["holders"])
+        coord._arm_handoff("agent-1", "local-qwen")
+        assert coord._other_card_activity_present() is True
+        coord._clear_handoff()
+    finally:
+        coord._clear_handoff()
+        pre_lease.release("cleanup")
+        new_lease.release("cleanup")
+        coord.card_lease.release("cleanup")
+        _ACTIVE_SUPERVISORS.pop(sup_own.alias, None)
+        await sup_own.stop()
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake25_message_source_only_difference_isolates_wakes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Two jobs with identical routing fields except `message_source` must get separate wakes."""
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt([{"filename": "src.png", "subfolder": ""}])
+    wakes: List[ComfyUIWakeEvent] = []
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "msg_src.json",
+        wake_handler=lambda ev: wakes.append(ev) or True,
+        is_local_model_fn=lambda _a, _p: False,
+    )
+    try:
+        shared_kw = dict(
+            agent_id="agent-shared",
+            conversation_id="conv-shared",
+            asker=None,
+            provider_alias="cloud",
+            reply_telegram_chat_id=None,
+            wake_requested=True,
+        )
+        job_ui = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, message_source="ui", **shared_kw)
+        job_tg = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, message_source="telegram", **shared_kw)
+        await coord.enqueue(job_ui)
+        await coord.enqueue(job_tg)
+
+        await until(lambda: len(wakes) == 2)
+        assert {w.message_source for w in wakes} == {"ui", "telegram"}
+    finally:
+        await coord.shutdown()
+        await client.aclose()
