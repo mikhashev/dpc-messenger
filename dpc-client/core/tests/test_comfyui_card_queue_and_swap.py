@@ -6997,3 +6997,554 @@ async def test_wake34_n12_local_wake_preempts_queued_cloud_clips_between_renders
         local_lease.release("cleanup")
         await coord.shutdown()
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake35_p1_locked_chat_wake_releases_worker_queue_and_rechecks_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P1: a slow/hung wake_handler holding one chat's lock must not stall another agent's queued clip
+    when an already-running job in that chat completes, and the completed job still wakes later."""
+    from dpc_client_core.managers.comfyui_card import _wake_key
+
+    server = FakeComfyServer()
+    a1_waking = asyncio.Event()
+    a1_gate = asyncio.Event()
+    a2_running = asyncio.Event()
+    a_events: List[ComfyUIWakeEvent] = []
+    b_events: List[ComfyUIWakeEvent] = []
+
+    def on_prompt(pid: str, body: Dict[str, Any], srv: FakeComfyServer) -> None:
+        tag = body.get("prompt", {}).get("tag", "")
+        if tag == "a2-running":
+            srv.queue_running.append([0, pid])
+            a2_running.set()
+            return
+        srv.history[pid] = {
+            "status": {"status_str": "success", "completed": True, "messages": []},
+            "outputs": {"9": {"images": [{"filename": f"{tag}.png", "subfolder": ""}]}},
+        }
+
+    server.on_prompt = on_prompt
+
+    async def wake_handler(ev: ComfyUIWakeEvent):
+        if ev.agent_id == "agent-a":
+            a_events.append(ev)
+            if len(a_events) == 1:
+                a1_waking.set()
+                await a1_gate.wait()
+        else:
+            b_events.append(ev)
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "p1_lock.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda _a, _p: False,
+    )
+    try:
+        # Earlier job in chat A already failed while waiter was unwinding, then a2 is already running.
+        a1 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            {"tag": "a1-fail", **SIMPLE_WORKFLOW},
+            agent_id="agent-a",
+            conversation_id="conv-a",
+            provider_alias="cloud",
+            message_source="ui",
+            wake_requested=True,
+        )
+        a1.state = "failed"
+        a1.error = "execution error"
+        coord._jobs_by_id[a1.job_id] = a1
+
+        a2 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            {"tag": "a2-running", **SIMPLE_WORKFLOW},
+            agent_id="agent-a",
+            conversation_id="conv-a",
+            provider_alias="cloud",
+            message_source="ui",
+            wake_requested=True,
+        )
+        b1 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            {"tag": "b1-ok", **SIMPLE_WORKFLOW},
+            agent_id="agent-b",
+            conversation_id="conv-b",
+            provider_alias="cloud",
+            message_source="ui",
+            wake_requested=True,
+        )
+        await coord.enqueue(a2)
+        await asyncio.wait_for(a2_running.wait(), BOUND)
+        await coord.enqueue(b1)
+
+        # Agent A is woken due to a1 failure while a2 is still running, and hangs in wake_handler.
+        key_a = _wake_key(a1)
+        assert key_a is not None
+        coord._schedule_wake_eval(key_a)
+        await asyncio.wait_for(a1_waking.wait(), BOUND)
+
+        # Finish a2 -> its wake sees wake_lock busy, releases free_done immediately, so b1 runs & wakes!
+        pid_a2 = a2.prompt_id
+        server.queue_running.clear()
+        server.history[pid_a2] = {
+            "status": {"status_str": "success", "completed": True, "messages": []},
+            "outputs": {"9": {"images": [{"filename": "a2.png", "subfolder": ""}]}},
+        }
+        await until(lambda: b1.state == "done" and len(b_events) == 1)
+        assert not a1_gate.is_set()
+        assert a2.state == "done"
+        assert len(a_events) == 1
+
+        # Release agent A's lock -> deferred second check must wake agent A with a2.
+        a1_gate.set()
+        await until(lambda: len(a_events) == 2 and a2.wake_state == "notified")
+        assert a_events[1].jobs[0].job_id == a2.job_id
+    finally:
+        server.queue_running.clear()
+        a1_gate.set()
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake36_p1_free_done_wait_serializes_fast_free_and_bounds_stuck_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Worker awaits `free_done` when `/free` completes within bound, and times out cleanly if wake eval
+    or `_local_wake_waiting_for_slot` stalls."""
+    from dpc_client_core.managers.comfyui_card import _wake_key
+
+    server = FakeComfyServer()
+    order: List[str] = []
+    stuck_eval_started = asyncio.Event()
+    stuck_eval_gate = asyncio.Event()
+    stuck_wk = ("agent-stuck", "conv-stuck", "", "ui", "", "local-qwen")
+    l2_key = None
+
+    def on_prompt(pid: str, body: Dict[str, Any], srv: FakeComfyServer) -> None:
+        tag = body.get("prompt", {}).get("tag", "")
+        order.append(f"submit:{tag}")
+        srv.history[pid] = {
+            "status": {"status_str": "success", "completed": True, "messages": []},
+            "outputs": {"9": {"images": [{"filename": f"{tag}.png", "subfolder": ""}]}},
+        }
+
+    server.on_prompt = on_prompt
+
+    async def wake_handler(ev: ComfyUIWakeEvent):
+        order.append(f"wake:{ev.agent_id}")
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "p1_bound.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda a, _p: a == "agent-local",
+        vram_free_timeout_s=0.1,
+        wake_handoff_timeout_s=0.05,
+    )
+    orig_free = coord._free_warm_urls
+    orig_eval = coord._evaluate_wake_for_key
+
+    async def fast_free(*, while_stopping: bool, why: str, target_urls=None):
+        order.append("free_start:fast")
+        await asyncio.sleep(0.05)
+        res = await orig_free(while_stopping=while_stopping, why=why, target_urls=target_urls)
+        order.append("free_done:fast")
+        return res
+
+    async def maybe_stuck_eval(key, *, startup: bool = False, free_done_event=None):
+        if l2_key is not None and key == l2_key:
+            stuck_eval_started.set()
+            await stuck_eval_gate.wait()
+            if free_done_event is not None:
+                free_done_event.set()
+            coord._waking_keys.discard(key)
+            return False
+        return await orig_eval(key, startup=startup, free_done_event=free_done_event)
+
+    monkeypatch.setattr(coord, "_free_warm_urls", fast_free)
+    monkeypatch.setattr(coord, "_evaluate_wake_for_key", maybe_stuck_eval)
+    try:
+        # Part A: normal fast /free completes before next queued job runs (free_done wait works).
+        l1 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            {"tag": "l1", **SIMPLE_WORKFLOW},
+            agent_id="agent-local",
+            conversation_id="conv-l1",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        b1 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            {"tag": "b1", **SIMPLE_WORKFLOW},
+            agent_id="agent-cloud",
+            conversation_id="conv-c1",
+            provider_alias="cloud",
+            message_source="ui",
+            wake_requested=False,
+        )
+        await coord.enqueue(l1)
+        await coord.enqueue(b1)
+        await until(lambda: b1.state == "done")
+        assert order.index("free_done:fast") < order.index("submit:b1")
+
+        # Part B: stuck wake eval (never sets free_done_event) times out cleanly so b2 runs.
+        l2 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            {"tag": "l2", **SIMPLE_WORKFLOW},
+            agent_id="agent-local",
+            conversation_id="conv-l2",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        l2_key = _wake_key(l2)
+        b2 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            {"tag": "b2", **SIMPLE_WORKFLOW},
+            agent_id="agent-cloud",
+            conversation_id="conv-c2",
+            provider_alias="cloud",
+            message_source="ui",
+            wake_requested=False,
+        )
+        await coord.enqueue(l2)
+        await asyncio.wait_for(stuck_eval_started.wait(), BOUND)
+        await coord.enqueue(b2)
+        await until(lambda: b2.state == "done")
+        assert not stuck_eval_gate.is_set()
+
+        # Part C: _local_wake_waiting_for_slot key stuck in _waking_keys also times out cleanly so b3 runs.
+        coord._local_wake_waiting_for_slot.add(stuck_wk)
+        coord._waking_keys.add(stuck_wk)
+        b3 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            {"tag": "b3", **SIMPLE_WORKFLOW},
+            agent_id="agent-cloud",
+            conversation_id="conv-c3",
+            provider_alias="cloud",
+            message_source="ui",
+            wake_requested=False,
+        )
+        await coord.enqueue(b3)
+        await until(lambda: b3.state == "done")
+        assert stuck_wk not in coord._local_wake_waiting_for_slot
+    finally:
+        stuck_eval_gate.set()
+        if l2_key is not None:
+            coord._waking_keys.discard(l2_key)
+        coord._waking_keys.discard(stuck_wk)
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake37_p2_and_m4_enter_waiter_unblocks_and_inflight_eval_does_not_reblock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """M4 in enter_waiter clears stuck wake pause; P2: an in-flight /free failure cannot re-block
+    a key after enter_waiter already cleared it."""
+    from dpc_client_core.managers.comfyui_card import _wake_key
+
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt([{"filename": "p2.png", "subfolder": ""}])
+    free_entered = asyncio.Event()
+    free_release = asyncio.Event()
+
+    async def wake_handler(_ev: ComfyUIWakeEvent):
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "p2_m4.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda a, _p: a == "agent-local",
+        vram_retry_s=5.0,
+    )
+
+    async def blocked_free(*, while_stopping: bool, why: str, target_urls=None):
+        free_entered.set()
+        await free_release.wait()
+        return "could_not_let_go"
+
+    monkeypatch.setattr(coord, "_free_warm_urls", blocked_free)
+    try:
+        # Part 1: M4 in enter_waiter pops existing _pending_vram_wake_keys entry.
+        j1 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-1",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        key1 = _wake_key(j1)
+        assert key1 is not None
+        coord._pending_vram_wake_keys[key1] = "job_failed"
+        await coord.enqueue(j1)
+        assert key1 in coord._pending_vram_wake_keys
+        assert coord.enter_waiter(j1.job_id, agent_id="agent-local", conversation_id="conv-1")
+        assert key1 not in coord._pending_vram_wake_keys
+        await until(lambda: j1.state == "done")
+        coord.exit_waiter(j1.job_id, agent_id="agent-local", conversation_id="conv-1")
+        j1.result_observed = True
+        j1.wake_state = "none"
+
+        # Part 2 (P2 race): eval is in-flight in /free while enter_waiter enters on a queued clip.
+        j_fail = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-2",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        j_fail.state = "failed"
+        j_fail.error = "boom"
+        coord._jobs_by_id[j_fail.job_id] = j_fail
+        j_wait = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-2",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=False,
+        )
+        key2 = _wake_key(j_fail)
+        assert key2 is not None
+        coord._record_warm_url(cf.DEFAULT_API_URL)
+
+        eval_task = asyncio.create_task(coord._evaluate_wake_for_key(key2))
+        await asyncio.wait_for(free_entered.wait(), BOUND)
+
+        # Agent is awake and waiting on j_wait while /free is mid-flight
+        coord._jobs_by_id[j_wait.job_id] = j_wait
+        assert coord.enter_waiter(j_wait.job_id, agent_id="agent-local", conversation_id="conv-2")
+
+        free_release.set()
+        assert await eval_task is False
+        assert key2 not in coord._pending_vram_wake_keys
+        assert key2 not in coord._waking_keys
+
+        # Enqueue j_wait onto worker queue -> must run immediately, not blocked!
+        await coord.enqueue(j_wait)
+        await until(lambda: j_wait.state == "done")
+    finally:
+        free_release.set()
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake38_inflight_counts_keeps_waking_key_until_all_evals_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Overlapping _evaluate_wake_for_key calls track _wake_inflight_counts and only drop
+    `_waking_keys` when the last concurrent evaluation completes."""
+    from dpc_client_core.managers.comfyui_card import _wake_key
+
+    server = FakeComfyServer()
+    first_entered = asyncio.Event()
+    first_gate = asyncio.Event()
+    second_entered = asyncio.Event()
+    second_gate = asyncio.Event()
+    calls = 0
+
+    async def wake_handler(ev: ComfyUIWakeEvent):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_entered.set()
+            await first_gate.wait()
+        else:
+            second_entered.set()
+            await second_gate.wait()
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "inflight_counts.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda _a, _p: False,
+    )
+    try:
+        j1 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-cnt",
+            conversation_id="conv-cnt",
+            provider_alias="cloud",
+            message_source="ui",
+            wake_requested=True,
+        )
+        j1.state = "done"
+        coord._jobs_by_id[j1.job_id] = j1
+        key = _wake_key(j1)
+        assert key is not None
+
+        t1 = asyncio.create_task(coord._evaluate_wake_for_key(key))
+        await asyncio.wait_for(first_entered.wait(), BOUND)
+
+        j2 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-cnt",
+            conversation_id="conv-cnt",
+            provider_alias="cloud",
+            message_source="ui",
+            wake_requested=True,
+        )
+        j2.state = "done"
+        coord._jobs_by_id[j2.job_id] = j2
+
+        t2 = asyncio.create_task(coord._evaluate_wake_for_key(key))
+        await asyncio.sleep(0.03)
+        assert coord._wake_inflight_counts.get(key) == 2
+        assert key in coord._waking_keys
+
+        first_gate.set()
+        assert await t1 is True
+        await asyncio.wait_for(second_entered.wait(), BOUND)
+        assert coord._wake_inflight_counts.get(key) == 1
+        assert key in coord._waking_keys
+
+        second_gate.set()
+        assert await t2 is True
+        assert key not in coord._wake_inflight_counts
+        assert key not in coord._waking_keys
+    finally:
+        first_gate.set()
+        second_gate.set()
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake39_p3_truncation_keeps_complete_lines_closing_brackets_and_remaining_summary():
+    """P3: prompt truncation only drops whole job lines (no unclosed [UNTRUSTED ...]),
+    reports omitted count, and preserves 'Remaining queued/running jobs in this chat: N' + footer."""
+    from dpc_client_core.managers.comfyui_card import (
+        MAX_WAKE_PROMPT_LEN,
+        ComfyUIWakeEvent,
+        ComfyUIWakeJobSummary,
+        format_comfyui_wake_prompt,
+    )
+
+    jobs = [
+        ComfyUIWakeJobSummary(
+            job_id=f"comfy_{i:03d}",
+            prompt_id=f"pid_{i}",
+            workflow_label="long_clip_" + ("w" * 100),
+            effective_params_note="steps=20, cfg=7.0, " + ("p" * 180),
+            state="done",
+            outputs=[f"C:/out/clip_{i:03d}_" + ("f" * 140) + ".png"],
+        )
+        for i in range(12)
+    ]
+    rem = [
+        ComfyUIWakeJobSummary(
+            job_id="comfy_rem_1",
+            prompt_id=None,
+            workflow_label="queued_a",
+            effective_params_note="",
+            state="queued",
+        ),
+        ComfyUIWakeJobSummary(
+            job_id="comfy_rem_2",
+            prompt_id=None,
+            workflow_label="running_b",
+            effective_params_note="",
+            state="running",
+        ),
+    ]
+    event = ComfyUIWakeEvent(
+        agent_id="agent-p3",
+        conversation_id="conv-p3",
+        reason="queue_complete",
+        jobs=jobs,
+        remaining_jobs=rem,
+        vram_cleared=True,
+    )
+    prompt = format_comfyui_wake_prompt(event)
+    assert len(prompt) <= MAX_WAKE_PROMPT_LEN
+    assert "Remaining queued/running jobs in this chat: 2" in prompt
+    assert "total=12) [truncated]" in prompt
+    assert "Inspect or share the finished output file(s) with the user." in prompt
+    for line in prompt.splitlines():
+        if "[UNTRUSTED " in line:
+            assert line.count("[UNTRUSTED ") == line.count("]")
+
+
+@pytest.mark.asyncio
+async def test_wake40_p5_retry_loop_does_not_busy_spin_while_key_waking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P5: _vram_wake_retry_loop sleeps `_vram_retry_s` rather than spinning at 0.01s when
+    an overdue retry key is already in `_waking_keys`."""
+    from dpc_client_core.managers.comfyui_card import _wake_key
+
+    server = FakeComfyServer()
+    hang_gate = asyncio.Event()
+    wake_started = asyncio.Event()
+
+    async def wake_handler(_ev: ComfyUIWakeEvent):
+        wake_started.set()
+        await hang_gate.wait()
+        return False
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "p5_spin.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda _a, _p: False,
+        vram_retry_s=0.12,
+    )
+    sleep_calls: List[float] = []
+    real_sleep = asyncio.sleep
+
+    async def spy_sleep(delay: float, *args, **kwargs):
+        sleep_calls.append(float(delay))
+        return await real_sleep(delay, *args, **kwargs)
+
+    try:
+        j = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-p5",
+            conversation_id="conv-p5",
+            provider_alias="cloud",
+            message_source="ui",
+            wake_requested=True,
+        )
+        j.state = "done"
+        coord._jobs_by_id[j.job_id] = j
+        key = _wake_key(j)
+        assert key is not None
+        coord._pending_wake_retries[key] = 1
+        coord._vram_next_retry_at[key] = 0.0
+
+        monkeypatch.setattr("dpc_client_core.managers.comfyui_card.asyncio.sleep", spy_sleep)
+        coord._ensure_vram_wake_task()
+        await asyncio.wait_for(wake_started.wait(), BOUND)
+        sleep_calls.clear()
+        await real_sleep(0.28)
+        # With vram_retry_s=0.12s over 0.28s, loop should sleep ~2-3 times, never ~28 times (0.01s spin).
+        assert len(sleep_calls) <= 4
+        assert all(d >= 0.10 for d in sleep_calls)
+    finally:
+        hang_gate.set()
+        await coord.shutdown()
+        await client.aclose()
