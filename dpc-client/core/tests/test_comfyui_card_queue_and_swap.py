@@ -1100,6 +1100,7 @@ async def test_bug1_unresponsive_poll_read_timeout_fails_notifies_and_releases_w
     failed_listener: List[str] = []
     set_comfyui_job_failed_listener(lambda j: failed_listener.append(j.job_id))
 
+    comfy_recovered = False
     free_called = False
     readings = iter([30000, 4000])
 
@@ -1113,7 +1114,11 @@ async def test_bug1_unresponsive_poll_read_timeout_fails_notifies_and_releases_w
         path = urlparse(str(request.url)).path
         if path == "/prompt":
             return httpx.Response(200, json={"prompt_id": "pid-hung"})
-        if path.startswith("/history/") or path == "/queue":
+        if path == "/queue":
+            if comfy_recovered:
+                return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+            raise httpx.ReadTimeout("mock read timeout", request=request)
+        if path.startswith("/history/"):
             raise httpx.ReadTimeout("mock read timeout", request=request)
         if path == "/free":
             free_called = True
@@ -1135,11 +1140,18 @@ async def test_bug1_unresponsive_poll_read_timeout_fails_notifies_and_releases_w
         await coord.enqueue(job)
         await until(lambda: job.state == "failed" and coord._active_job is None)
 
-        assert free_called is True
-        assert coord.card_lease.granted is False
-        assert coord._warm_urls == {}
+        assert free_called is False
+        assert coord.card_lease.granted is True
+        assert cf.DEFAULT_API_URL in coord._warm_urls
+        assert "GPU card lease remains held" in (job.error or "")
         assert failed_cb == [job.job_id]
         assert failed_listener == [job.job_id]
+
+        # Once ComfyUI responds idle again, _yield_card frees VRAM cleanly and drops warm URL.
+        comfy_recovered = True
+        assert await coord._yield_card("swap") == "let_go"
+        assert free_called is True
+        assert coord._warm_urls == {}
     finally:
         await coord.shutdown()
         await client.aclose()
@@ -1205,16 +1217,19 @@ async def test_bug1_hung_with_vram_still_held_fails_notifies_and_keeps_lease(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
     failed_cb: List[str] = []
-    # Baseline = 30000; once hung, VRAM stays at 2000 even after /free fails.
+    free_calls = 0
+    # Baseline = 30000; once hung, VRAM stays at 2000.
     readings = iter([30000])
 
     def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal free_calls
         path = urlparse(str(request.url)).path
         if path == "/prompt":
             return httpx.Response(200, json={"prompt_id": "pid-stuck"})
         if path.startswith("/history/") or path == "/queue":
             raise httpx.ReadTimeout("mock hung poll", request=request)
         if path == "/free":
+            free_calls += 1
             raise httpx.ReadTimeout("mock hung /free", request=request)
         return httpx.Response(404)
 
@@ -1235,10 +1250,14 @@ async def test_bug1_hung_with_vram_still_held_fails_notifies_and_keeps_lease(
             await until(lambda: job.state == "failed" and coord._active_job is None)
 
         assert failed_cb == [job.job_id]
+        assert free_calls == 0
         assert coord.card_lease.granted is True, "must NOT blind-release lease while hung VRAM is still consumed"
         assert cf.DEFAULT_API_URL in coord._warm_urls
         assert coord._active_job is None
-        assert any("still holds GPU VRAM" in rec.message for rec in caplog.records)
+        assert any(
+            cf.DEFAULT_API_URL in rec.message and "keeping card lease held" in rec.message
+            for rec in caplog.records
+        )
     finally:
         await coord.shutdown()
         await client.aclose()
@@ -1458,8 +1477,10 @@ async def test_bug4_prompt_read_timeout_and_silent_queue_bounds_and_tears_down(
         await until(lambda: job.state == "failed" and coord._active_job is None)
 
         assert failed_cb == [job.job_id]
-        assert free_called is True
-        assert coord.card_lease.granted is False
+        assert free_called is False
+        assert coord.card_lease.granted is True
+        assert cf.DEFAULT_API_URL in coord._warm_urls
+        assert "GPU card lease remains held" in (job.error or "")
     finally:
         await coord.shutdown()
         await client.aclose()
@@ -1772,3 +1793,329 @@ async def test_service_on_comfyui_job_failed_broadcasts_event():
         "agent_id": "agent-a",
         "conversation_id": "chat-1",
     }
+
+
+# ── 10. Issue #155 Track 1 hardening tests (Items 1, 3, 4) ───────────────────
+
+
+@pytest.mark.asyncio
+async def test_item1a_unresponsive_none_vram_probe_keeps_lease_and_recovers_when_idle(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    failed_cb: List[str] = []
+    comfy_recovered = False
+    free_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal free_calls
+        path = urlparse(str(request.url)).path
+        if path == "/prompt":
+            return httpx.Response(200, json={"prompt_id": "pid-macos"})
+        if path == "/queue":
+            if comfy_recovered:
+                return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+            raise httpx.ReadTimeout("mock queue timeout", request=request)
+        if path.startswith("/history/"):
+            raise httpx.ReadTimeout("mock history timeout", request=request)
+        if path == "/free":
+            free_calls += 1
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        vram_free_fn=lambda **_: None,
+        poll_s=0.02,
+        no_probe_grace_s=0.02,
+        unresponsive_max_polls=3,
+        on_job_failed=lambda j: failed_cb.append(j.job_id),
+    )
+    try:
+        job = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW)
+        await coord.enqueue(job)
+        await until(lambda: job.state == "failed" and coord._active_job is None)
+
+        assert failed_cb == [job.job_id]
+        assert free_calls == 0
+        assert coord.card_lease.granted is True
+        assert cf.DEFAULT_API_URL in coord._warm_urls
+        assert "GPU card lease remains held" in (job.error or "")
+
+        comfy_recovered = True
+        assert await coord._yield_card("swap") == "let_go"
+        assert free_calls == 1
+        assert coord._warm_urls == {}
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_item1b_unresponsive_baseline_vram_keeps_lease(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    failed_cb: List[str] = []
+    free_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal free_calls
+        path = urlparse(str(request.url)).path
+        if path == "/prompt":
+            return httpx.Response(200, json={"prompt_id": "pid-loading"})
+        if path.startswith("/history/") or path == "/queue":
+            raise httpx.ReadTimeout("mock loading timeout", request=request)
+        if path == "/free":
+            free_calls += 1
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        vram_free_fn=lambda **_: 24000,
+        poll_s=0.02,
+        unresponsive_max_polls=3,
+        on_job_failed=lambda j: failed_cb.append(j.job_id),
+    )
+    try:
+        job = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW)
+        await coord.enqueue(job)
+        await until(lambda: job.state == "failed" and coord._active_job is None)
+
+        assert failed_cb == [job.job_id]
+        assert free_calls == 0
+        assert coord.card_lease.granted is True
+        assert cf.DEFAULT_API_URL in coord._warm_urls
+        assert "GPU card lease remains held" in (job.error or "")
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_item1c_persistent_connect_error_fails_notifies_and_releases_lease(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    failed_cb: List[str] = []
+    free_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal free_calls
+        path = urlparse(str(request.url)).path
+        if path == "/prompt":
+            return httpx.Response(200, json={"prompt_id": "pid-gone"})
+        if path.startswith("/history/") or path == "/queue":
+            raise httpx.ConnectError("mock connection refused", request=request)
+        if path == "/free":
+            free_calls += 1
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        poll_s=0.02,
+        unresponsive_max_polls=3,
+        on_job_failed=lambda j: failed_cb.append(j.job_id),
+    )
+    try:
+        job = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW)
+        await coord.enqueue(job)
+        await until(lambda: job.state == "failed" and coord._active_job is None)
+
+        assert failed_cb == [job.job_id]
+        assert free_calls == 0
+        assert coord.card_lease.granted is False
+        assert coord._warm_urls == {}
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_item3a_yield_frees_idle_server_when_another_times_out_on_queue(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    free_urls: List[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        parsed = urlparse(str(request.url))
+        port = parsed.port or 8188
+        path = parsed.path
+        if path == "/queue":
+            if port == 8188:
+                raise httpx.ReadTimeout("mock hung /queue on 8188", request=request)
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        if path == "/free":
+            free_urls.append(f"http://{parsed.hostname}:{port}")
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(monkeypatch, client)
+    try:
+        coord._record_warm_url("http://127.0.0.1:8188")
+        coord._record_warm_url("http://127.0.0.1:8190")
+
+        outcome = await coord._yield_card("swap")
+        assert outcome == "could_not_let_go"
+        assert free_urls == ["http://127.0.0.1:8190"]
+        assert "http://127.0.0.1:8190" not in coord._warm_urls
+        assert "http://127.0.0.1:8188" in coord._warm_urls
+        assert coord._warm_loaded is True
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_item3b_yield_drops_freed_server_when_another_fails_free_500(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    free_urls: List[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        parsed = urlparse(str(request.url))
+        port = parsed.port or 8188
+        path = parsed.path
+        if path == "/queue":
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        if path == "/free":
+            free_urls.append(f"http://{parsed.hostname}:{port}")
+            if port == 8188:
+                return httpx.Response(500, json={"error": "boom"})
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(monkeypatch, client)
+    try:
+        coord._record_warm_url("http://127.0.0.1:8188")
+        coord._record_warm_url("http://127.0.0.1:8190")
+
+        outcome = await coord._yield_card("swap")
+        assert outcome == "could_not_let_go"
+        assert set(free_urls) == {"http://127.0.0.1:8188", "http://127.0.0.1:8190"}
+        assert "http://127.0.0.1:8190" not in coord._warm_urls
+        assert "http://127.0.0.1:8188" in coord._warm_urls
+        assert coord._warm_loaded is True
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_item4a_prompt_read_timeout_does_not_adopt_already_tracked_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    prompt_bodies: List[Dict[str, Any]] = []
+    queue_active = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = urlparse(str(request.url)).path
+        if path == "/prompt":
+            prompt_bodies.append(json.loads(request.content.decode("utf-8")))
+            raise httpx.ReadTimeout("mock prompt read timeout", request=request)
+        if path == "/queue":
+            running = [[0, "pid-1", SIMPLE_WORKFLOW, {}, []]] if queue_active else []
+            return httpx.Response(200, json={"queue_running": running, "queue_pending": []})
+        if path == "/history":
+            return httpx.Response(
+                200,
+                json={
+                    "pid-1": {
+                        "prompt": [0, "pid-1", SIMPLE_WORKFLOW, {}, []],
+                        "status": {"status_str": "success", "completed": True, "messages": []},
+                        "outputs": {"9": {"images": [{"filename": "old.png", "subfolder": ""}]}},
+                    }
+                },
+            )
+        if path == "/free":
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(monkeypatch, client, poll_s=0.02)
+    try:
+        job1 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, job_id="comfy_existing111")
+        job1.prompt_id = "pid-1"
+        job1.state = "done"
+        coord._jobs_by_id[job1.job_id] = job1
+        coord._jobs_by_prompt["pid-1"] = job1
+
+        job2 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, job_id="comfy_newjob222222")
+        await coord.enqueue(job2)
+        await until(lambda: len(prompt_bodies) == 1)
+        assert prompt_bodies[0].get("client_id") == "dpc:comfy_newjob222222"
+
+        await asyncio.sleep(0.06)
+        assert job2.prompt_id is None
+        assert coord._jobs_by_prompt["pid-1"] is job1
+
+        queue_active = False
+        await until(lambda: job2.state == "failed")
+        assert job2.prompt_id is None
+        assert coord._jobs_by_prompt["pid-1"] is job1
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_item4b_prompt_read_timeout_does_not_adopt_foreign_client_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    queue_active = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = urlparse(str(request.url)).path
+        if path == "/prompt":
+            raise httpx.ReadTimeout("mock prompt read timeout", request=request)
+        if path == "/queue":
+            running = (
+                [[0, "pid-browser", SIMPLE_WORKFLOW, {"client_id": "browser-tab-1"}, []]]
+                if queue_active
+                else []
+            )
+            return httpx.Response(200, json={"queue_running": running, "queue_pending": []})
+        if path == "/history":
+            return httpx.Response(
+                200,
+                json={
+                    "pid-browser": {
+                        "prompt": [
+                            0,
+                            "pid-browser",
+                            SIMPLE_WORKFLOW,
+                            {"client_id": "browser-tab-1"},
+                            [],
+                        ],
+                        "status": {"status_str": "success", "completed": True, "messages": []},
+                        "outputs": {"9": {"images": [{"filename": "browser.png", "subfolder": ""}]}},
+                    }
+                },
+            )
+        if path == "/free":
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(monkeypatch, client, poll_s=0.02)
+    try:
+        job2 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, job_id="comfy_newjob333333")
+        await coord.enqueue(job2)
+        await asyncio.sleep(0.06)
+        assert job2.prompt_id is None
+        assert "pid-browser" not in coord._jobs_by_prompt
+
+        queue_active = False
+        await until(lambda: job2.state == "failed")
+        assert job2.prompt_id is None
+        assert "pid-browser" not in coord._jobs_by_prompt
+    finally:
+        await coord.shutdown()
+        await client.aclose()

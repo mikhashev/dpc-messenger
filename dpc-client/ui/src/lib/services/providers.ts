@@ -74,3 +74,15 @@ export const providerRetries = writable<Map<string, ProviderRetry>>(new Map());
  *  shows it as a toast that goes away by itself; `error_toast` stays a blocking alert. */
 export type NoticeToast = { title: string; message: string; duration?: number };
 export const noticeToast = writable<NoticeToast | null>(null);
+
+/** Payload for `comfyui_job_failed` when an async ComfyUI generation job fails. */
+export interface ComfyUIJobFailedEvent {
+    job_id?: string;
+    prompt_id?: string | null;
+    api_url?: string;
+    error?: string;
+    agent_id?: string;
+    conversation_id?: string;
+}
+
+export const comfyuiJobFailed = writable<ComfyUIJobFailedEvent | null>(null);
