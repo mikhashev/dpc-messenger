@@ -1045,6 +1045,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             set_comfyui_own_addresses_source,
             set_comfyui_quiet_done_listener,
             set_comfyui_state_path,
+            set_comfyui_task_queued_checker,
             set_comfyui_vram_stuck_listener,
             set_comfyui_wake_handler,
         )
@@ -1056,6 +1057,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         set_comfyui_quiet_done_listener(self._on_comfyui_quiet_done)
         set_comfyui_vram_stuck_listener(self._on_comfyui_vram_stuck)
         set_comfyui_state_path(home / "state" / "comfyui_jobs.json")
+        set_comfyui_task_queued_checker(self._is_comfyui_wake_already_queued)
         set_comfyui_local_model_checker(self._is_agent_on_local_model)
         set_comfyui_wake_handler(self._wake_agent_for_comfyui)
 
@@ -3976,7 +3978,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 f"Waiting for ComfyUI to free VRAM before waking local agent {agent_id} "
                 f"(jobs: {job_ids}; other queues continue)."
             )
-        task = loop.create_task(api.broadcast_event("error_toast", {
+        task = loop.create_task(api.broadcast_event("notice_toast", {
             "title": title,
             "message": msg,
             "duration": 10000,
@@ -3986,7 +3988,50 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         task.add_done_callback(tasks.discard)
 
     @staticmethod
-    def _agent_exists_for_wake(agent_id: str) -> bool:
+    def _read_only_agent_dir(agent_id: str) -> Optional[Path]:
+        """Resolve an existing agent folder without calling `get_agent_root()` (which calls mkdir)."""
+        if not agent_id or not re.fullmatch(r"[A-Za-z0-9_-]+", agent_id):
+            return None
+        from dpc_protocol.paths import dpc_home
+
+        return dpc_home() / "agents" / agent_id
+
+    @classmethod
+    def _is_comfyui_wake_already_queued(
+        cls, agent_id: str, conversation_id: str, job_ids: List[str]
+    ) -> bool:
+        """Read-only startup check whether `agent_id`'s task_queue.json already has this wake."""
+        ro_dir = cls._read_only_agent_dir(agent_id)
+        if ro_dir is None or not job_ids:
+            return False
+        qpath = ro_dir / "state" / "task_queue.json"
+        if not qpath.is_file():
+            return False
+        try:
+            raw = json.loads(qpath.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        tasks = raw.get("tasks") if isinstance(raw, dict) else None
+        if not isinstance(tasks, list):
+            return False
+        want = set(job_ids)
+        for item in tasks:
+            if not isinstance(item, dict):
+                continue
+            if item.get("task_type") != "check_back":
+                continue
+            if item.get("status") not in ("pending", "running"):
+                continue
+            data = item.get("data")
+            if not isinstance(data, dict) or data.get("_reply_conversation_id") != conversation_id:
+                continue
+            queued_ids = data.get("_comfyui_job_ids")
+            if isinstance(queued_ids, list) and (set(str(x) for x in queued_ids) & want):
+                return True
+        return False
+
+    @classmethod
+    def _agent_exists_for_wake(cls, agent_id: str) -> bool:
         """Return False for deleted or nonexistent agents so wake never recreates their folder."""
         if not agent_id or agent_id == "unknown":
             return False
@@ -3997,7 +4042,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
             if agent_utils.AgentRegistry().get_agent(agent_id) is not None:
                 return True
-            if agent_utils.get_agent_root(agent_id).exists():
+            ro_dir = cls._read_only_agent_dir(agent_id)
+            if ro_dir is not None and ro_dir.is_dir():
                 return True
         except Exception:
             logger.debug("ComfyUI agent existence check failed for %s", agent_id, exc_info=True)

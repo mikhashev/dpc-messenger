@@ -849,6 +849,8 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                 enq = coordinator.enqueue(job)
                 if inspect.iscoroutine(enq):
                     await enq
+                if not wake_requested:
+                    coordinator.notify_wake_depth_cap(job)
 
                 notice = _comfyui_wake_notice(
                     job.job_id,
