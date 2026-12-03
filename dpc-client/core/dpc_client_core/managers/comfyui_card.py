@@ -251,29 +251,26 @@ def _queue_has_prompt(queue_data: Any, prompt_id: str) -> bool:
 def _matches_prompt_tuple(
     item: Any,
     prompt_id: str,
-    workflow_api: Dict[str, Any],
     *,
     exclude_prompt_ids: AbstractSet[str] = frozenset(),
-    expected_client_id: Optional[str] = None,
+    expected_client_id: str,
 ) -> bool:
-    if not prompt_id or prompt_id in exclude_prompt_ids:
+    if not prompt_id or prompt_id in exclude_prompt_ids or not expected_client_id:
         return False
-    if not isinstance(item, (list, tuple)) or len(item) < 3:
+    if not isinstance(item, (list, tuple)) or len(item) < 4:
         return False
-    extra = item[3] if len(item) >= 4 and isinstance(item[3], dict) else None
+    extra = item[3] if isinstance(item[3], dict) else None
     item_client_id = extra.get("client_id") if extra is not None else None
-    if item_client_id:
-        if expected_client_id is not None:
-            return str(item_client_id) == expected_client_id
-    return item[2] == workflow_api
+    if not item_client_id:
+        return False
+    return str(item_client_id) == expected_client_id
 
 
 def _find_matching_prompt_in_queue(
     queue_data: Any,
-    workflow_api: Dict[str, Any],
     *,
     exclude_prompt_ids: AbstractSet[str] = frozenset(),
-    expected_client_id: Optional[str] = None,
+    expected_client_id: str,
 ) -> Optional[str]:
     if not isinstance(queue_data, dict):
         return None
@@ -282,13 +279,12 @@ def _find_matching_prompt_in_queue(
         if not isinstance(entries, list):
             continue
         for item in entries:
-            if not isinstance(item, (list, tuple)) or len(item) < 3 or not item[1]:
+            if not isinstance(item, (list, tuple)) or len(item) < 4 or not item[1]:
                 continue
             pid = str(item[1])
             if _matches_prompt_tuple(
                 item,
                 pid,
-                workflow_api,
                 exclude_prompt_ids=exclude_prompt_ids,
                 expected_client_id=expected_client_id,
             ):
@@ -542,6 +538,36 @@ class ComfyUICardCoordinator:
             self._warm_urls.pop(clean, None)
         self._sync_warm_state()
 
+    async def _ensure_other_warm_urls_cleared(self, job: ComfyUIJob, api_url: str) -> bool:
+        """Wait until all warm ComfyUI URLs other than `api_url` have released VRAM."""
+        wait_since: Optional[float] = None
+        while not self._shutting_down:
+            if job.state != "queued":
+                return False
+            other_urls = [u for u in self._warm_urls if u != api_url]
+            if not other_urls:
+                job.card_wait = None
+                job.state_reason = None
+                return True
+            outcome = await self._free_warm_urls(
+                while_stopping=False,
+                why=f"switch_comfyui_url:{api_url}",
+                target_urls=other_urls,
+            )
+            if outcome in ("let_go", "nothing_to_give"):
+                continue
+            remaining = [u for u in self._warm_urls if u != api_url]
+            if not remaining:
+                continue
+            if wait_since is None:
+                wait_since = time.time()
+            job.card_wait = {"holders": remaining, "since": wait_since}
+            job.state_reason = (
+                f"waiting for other ComfyUI server(s) to clear the card: {', '.join(remaining)}"
+            )
+            await asyncio.sleep(self._poll_s)
+        return False
+
     async def _run_one_job(self, job: ComfyUIJob) -> None:
         wait_cancelled_by_check = False
 
@@ -584,6 +610,19 @@ class ComfyUICardCoordinator:
                     if job.state == "queued":
                         job.state = "cancelled"
                         job.error = "Cancelled before ComfyUI submission."
+                        job.finished_at = time.time()
+                    job.ready_event.set()
+                    return
+                if not await self._ensure_other_warm_urls_cleared(job, api_url):
+                    job.card_wait = None
+                    job.state_reason = None
+                    if job.state == "queued":
+                        job.state = "cancelled"
+                        job.error = (
+                            "Cancelled on shutdown."
+                            if self._shutting_down
+                            else "Cancelled before ComfyUI submission."
+                        )
                         job.finished_at = time.time()
                     job.ready_event.set()
                     return
@@ -693,7 +732,7 @@ class ComfyUICardCoordinator:
                 json={"prompt": job.workflow_api, "client_id": f"dpc:{job.job_id}"},
                 timeout=30.0,
             )
-        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        except httpx.ConnectError as exc:
             job.state = "failed"
             job.error = f"ComfyUI unreachable at {api_url}: {exc}"
             job.finished_at = time.time()
@@ -705,16 +744,9 @@ class ComfyUICardCoordinator:
                 self._vram_free_before_use = None
                 self.card_lease.release("comfyui_disconnected")
             return
-        except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError) as exc:
+        except Exception as exc:
             self._record_warm_url(api_url)
             await self._recover_after_ambiguous_prompt(client, job, api_url, exc)
-            return
-        except Exception as exc:
-            job.state = "failed"
-            job.error = f"ComfyUI /prompt request failed: {exc}"
-            job.finished_at = time.time()
-            job.ready_event.set()
-            self._notify_job_failed(job)
             return
 
         try:
@@ -724,12 +756,25 @@ class ComfyUICardCoordinator:
 
         prompt_id = data.get("prompt_id") if isinstance(data, dict) else None
         has_err = isinstance(data, dict) and bool(data.get("error"))
-        if resp.status_code >= 400 or has_err or not prompt_id:
+        if resp.status_code < 400 and prompt_id and not has_err:
+            pass
+        elif (400 <= resp.status_code < 500) or (
+            resp.status_code < 400 and has_err and not prompt_id
+        ):
             job.state = "failed"
             job.error = _format_prompt_error(resp.status_code, data)
             job.finished_at = time.time()
             job.ready_event.set()
             self._notify_job_failed(job)
+            return
+        else:
+            self._record_warm_url(api_url)
+            await self._recover_after_ambiguous_prompt(
+                client,
+                job,
+                api_url,
+                RuntimeError(_format_prompt_error(resp.status_code, data)),
+            )
             return
 
         self._record_warm_url(api_url)
@@ -745,10 +790,9 @@ class ComfyUICardCoordinator:
         self,
         client: httpx.AsyncClient,
         api_url: str,
-        workflow_api: Dict[str, Any],
         *,
         exclude_prompt_ids: AbstractSet[str] = frozenset(),
-        expected_client_id: Optional[str] = None,
+        expected_client_id: str,
     ) -> Optional[Tuple[str, Dict[str, Any]]]:
         try:
             resp = await client.get(f"{api_url}/history", timeout=5.0)
@@ -768,7 +812,6 @@ class ComfyUICardCoordinator:
             if _matches_prompt_tuple(
                 entry.get("prompt"),
                 pid,
-                workflow_api,
                 exclude_prompt_ids=exclude_prompt_ids,
                 expected_client_id=expected_client_id,
             ):
@@ -801,7 +844,7 @@ class ComfyUICardCoordinator:
                         all_connect_errors = False
                 else:
                     all_connect_errors = False
-            except (httpx.ConnectError, httpx.ConnectTimeout):
+            except httpx.ConnectError:
                 pass
             except Exception as exc:
                 all_connect_errors = False
@@ -816,7 +859,6 @@ class ComfyUICardCoordinator:
                 exclude_pids = set(self._jobs_by_prompt.keys())
                 matched_pid = _find_matching_prompt_in_queue(
                     qdata,
-                    job.workflow_api,
                     exclude_prompt_ids=exclude_pids,
                     expected_client_id=expected_client_id,
                 )
@@ -839,7 +881,6 @@ class ComfyUICardCoordinator:
                     matched_hist = await self._find_matching_prompt_in_history(
                         client,
                         api_url,
-                        job.workflow_api,
                         exclude_prompt_ids=exclude_pids,
                         expected_client_id=expected_client_id,
                     )
@@ -858,12 +899,13 @@ class ComfyUICardCoordinator:
                     job.state = "failed"
                     if saw_active_queue:
                         job.error = (
-                            f"ComfyUI /prompt timed out ({prompt_exc}); "
+                            f"ComfyUI /prompt failed ambiguously ({prompt_exc}); "
                             "waited until active render finished before releasing card."
                         )
                     else:
                         job.error = (
-                            f"ComfyUI /prompt timed out ({prompt_exc}) and no job appeared in queue."
+                            f"ComfyUI /prompt failed ambiguously ({prompt_exc}) "
+                            "and no job appeared in queue."
                         )
                     job.finished_at = time.time()
                     job.ready_event.set()
@@ -884,14 +926,14 @@ class ComfyUICardCoordinator:
                     job.state = "failed"
                     if all_connect_errors:
                         job.error = (
-                            f"ComfyUI /prompt timed out ({prompt_exc}) and became unreachable "
-                            f"at {api_url} for {silent_polls} polls."
+                            f"ComfyUI /prompt failed ambiguously ({prompt_exc}) and became "
+                            f"unreachable at {api_url} for {silent_polls} polls."
                         )
                     else:
                         job.error = (
-                            f"ComfyUI /prompt timed out ({prompt_exc}) and stayed unresponsive "
-                            f"for {silent_polls} polls; GPU card lease remains held until "
-                            "ComfyUI responds idle or is restarted."
+                            f"ComfyUI /prompt failed ambiguously ({prompt_exc}) and stayed "
+                            f"unresponsive for {silent_polls} polls; GPU card lease remains held "
+                            "until ComfyUI responds idle or is restarted."
                         )
                     job.finished_at = time.time()
                     job.ready_event.set()
@@ -935,7 +977,7 @@ class ComfyUICardCoordinator:
             else:
                 connect_only = False
                 last_err = f"/history HTTP {hist_resp.status_code}"
-        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        except httpx.ConnectError as exc:
             last_err = str(exc) or type(exc).__name__
         except Exception as exc:
             connect_only = False
@@ -958,7 +1000,7 @@ class ComfyUICardCoordinator:
             else:
                 connect_only = False
                 last_err = f"/queue HTTP {q_resp.status_code}"
-        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        except httpx.ConnectError as exc:
             last_err = str(exc) or type(exc).__name__
         except Exception as exc:
             connect_only = False
@@ -1003,7 +1045,7 @@ class ComfyUICardCoordinator:
                 else:
                     poll_connect_only = False
                     last_err = f"/history HTTP {hist_resp.status_code}"
-            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            except httpx.ConnectError as exc:
                 last_err = str(exc) or type(exc).__name__
             except Exception as exc:
                 poll_connect_only = False
@@ -1029,7 +1071,7 @@ class ComfyUICardCoordinator:
                 else:
                     poll_connect_only = False
                     last_err = f"/queue HTTP {q_resp.status_code}"
-            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            except httpx.ConnectError as exc:
                 last_err = str(exc) or type(exc).__name__
             except Exception as exc:
                 poll_connect_only = False
@@ -1171,15 +1213,30 @@ class ComfyUICardCoordinator:
             api_url,
         )
 
-    async def _free_warm_urls(self, *, while_stopping: bool, why: str) -> YieldOutcome:
-        """Check `/queue` on all warm ComfyUI servers, then `POST /free` and verify VRAM drop."""
-        urls = list(self._warm_urls.keys())
-        if not urls and self._last_api_url:
-            urls = [self._last_api_url.rstrip("/")]
-        if not urls:
-            self._warm_loaded = False
-            self._vram_free_before_use = None
-            return "nothing_to_give"
+    async def _free_warm_urls(
+        self,
+        *,
+        while_stopping: bool,
+        why: str,
+        target_urls: Optional[List[str]] = None,
+    ) -> YieldOutcome:
+        """Check `/queue` on target/warm ComfyUI servers, then `POST /free` and verify VRAM drop."""
+        if target_urls is not None:
+            urls = [
+                u.rstrip("/")
+                for u in target_urls
+                if u and u.rstrip("/") in self._warm_urls
+            ]
+            if not urls:
+                return "nothing_to_give"
+        else:
+            urls = list(self._warm_urls.keys())
+            if not urls and self._last_api_url:
+                urls = [self._last_api_url.rstrip("/")]
+            if not urls:
+                self._warm_loaded = False
+                self._vram_free_before_use = None
+                return "nothing_to_give"
 
         client = self._client_getter()
         busy_urls: List[str] = []
@@ -1190,7 +1247,7 @@ class ComfyUICardCoordinator:
         for u in urls:
             try:
                 resp = await client.get(f"{u}/queue", timeout=3.0)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
+            except httpx.ConnectError:
                 self._drop_warm_url(u)
                 continue
             except Exception as exc:
@@ -1224,7 +1281,7 @@ class ComfyUICardCoordinator:
                 return "could_not_let_go"
             if busy_urls:
                 return "refused"
-            self._sync_warm_state(clear_baseline=True)
+            self._sync_warm_state()
             return "nothing_to_give"
 
         # Step B: measure free VRAM once before unloading idle servers.
@@ -1245,7 +1302,7 @@ class ComfyUICardCoordinator:
                     failed_urls.append(u)
                 else:
                     freed_urls.append(u)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
+            except httpx.ConnectError:
                 self._drop_warm_url(u)
             except Exception as exc:
                 logger.warning("ComfyUI POST %s/free failed: %s", u, exc)
@@ -1256,23 +1313,20 @@ class ComfyUICardCoordinator:
                 return "could_not_let_go"
             if busy_urls:
                 return "refused"
-            self._sync_warm_state(clear_baseline=True)
+            self._sync_warm_state()
             return "nothing_to_give"
 
+        # Step D: verify VRAM drop before removing any freed URL from _warm_urls.
+        vram_released = await self._wait_for_vram_release(free_before)
+        if vram_released:
+            for u in freed_urls:
+                self._warm_urls.pop(u, None)
+            self._sync_warm_state()
         if errored_urls or failed_urls or busy_urls:
-            for u in freed_urls:
-                self._warm_urls.pop(u, None)
-            self._sync_warm_state()
-            _commit_memory.forget_vram_reading()
+            if not vram_released:
+                return "could_not_let_go"
             return "could_not_let_go" if (errored_urls or failed_urls) else "refused"
-
-        # Step D: verify VRAM drop once after freeing all remaining warm servers.
-        if await self._wait_for_vram_release(free_before):
-            for u in freed_urls:
-                self._warm_urls.pop(u, None)
-            self._sync_warm_state()
-            return "let_go"
-        return "could_not_let_go"
+        return "let_go" if vram_released else "could_not_let_go"
 
     async def _yield_card(self, why: str) -> YieldOutcome:
         if self._active_job is not None:
