@@ -41,6 +41,9 @@ VRAM_FREE_POLL_S = 0.5
 VRAM_FREE_MIN_DROP_MIB = 256
 VRAM_FREE_TOLERANCE_MIB = 1024
 VRAM_FREE_MIN_RECOVERY_FRACTION = 0.75
+COMFYUI_IDLE_TORCH_VRAM_MIB = 512
+VRAM_FREE_STABLE_MIN_DROP_MIB = 1024
+VRAM_FREE_STABLE_DELTA_MIB = 64
 URL_SWITCH_WAIT_TIMEOUT_S = 60.0
 HISTORY_RECOVERY_MAX_ITEMS = 64
 COMFYUI_UNKNOWN_ETA_S = 120
@@ -559,9 +562,9 @@ class ComfyUICardCoordinator:
         self._sync_warm_state()
 
     async def _ensure_other_warm_urls_cleared(self, job: ComfyUIJob, api_url: str) -> bool:
-        """Wait up to `_url_switch_timeout_s` until warm URLs other than `api_url` clear VRAM."""
+        """Wait until warm URLs other than `api_url` finish active work and clear VRAM."""
         wait_since: Optional[float] = None
-        wait_deadline: Optional[float] = None
+        stuck_deadline: Optional[float] = None
         while not self._shutting_down:
             if job.state != "queued":
                 return False
@@ -570,31 +573,35 @@ class ComfyUICardCoordinator:
                 job.card_wait = None
                 job.state_reason = None
                 return True
-            if wait_deadline is None:
-                wait_deadline = time.monotonic() + self._url_switch_timeout_s
             outcome = await self._free_warm_urls(
                 while_stopping=False,
                 why=f"switch_comfyui_url:{api_url}",
                 target_urls=other_urls,
             )
-            if outcome in ("let_go", "nothing_to_give"):
-                continue
-            remaining = [u for u in self._warm_urls if u != api_url]
-            if not remaining:
-                continue
-            if time.monotonic() >= wait_deadline:
-                job.card_wait = None
-                job.state_reason = None
-                job.state = "failed"
-                job.error = (
-                    f"Timed out after {self._url_switch_timeout_s:.1f}s waiting for other ComfyUI "
-                    f"server(s) to clear the GPU card ({', '.join(remaining)}; last outcome={outcome}); "
-                    "GPU card lease remains held."
-                )
-                job.finished_at = time.time()
-                job.ready_event.set()
-                self._notify_job_failed(job)
+            if job.state != "queued" or self._shutting_down:
                 return False
+            remaining = [u for u in self._warm_urls if u != api_url]
+            if outcome in ("let_go", "nothing_to_give") or not remaining:
+                stuck_deadline = None
+                continue
+            if outcome == "refused":
+                stuck_deadline = None
+            else:
+                if stuck_deadline is None:
+                    stuck_deadline = time.monotonic() + self._url_switch_timeout_s
+                if time.monotonic() >= stuck_deadline:
+                    job.card_wait = None
+                    job.state_reason = None
+                    job.state = "failed"
+                    job.error = (
+                        f"Timed out after {self._url_switch_timeout_s:.1f}s waiting for other ComfyUI "
+                        f"server(s) to clear the GPU card ({', '.join(remaining)}; last outcome={outcome}); "
+                        "GPU card lease remains held."
+                    )
+                    job.finished_at = time.time()
+                    job.ready_event.set()
+                    self._notify_job_failed(job)
+                    return False
             if wait_since is None:
                 wait_since = time.time()
             job.card_wait = {"holders": remaining, "since": wait_since}
@@ -1330,17 +1337,97 @@ class ComfyUICardCoordinator:
             job.error = "Cancelled on shutdown."
             job.finished_at = time.time()
 
+    async def _read_comfyui_torch_vram_mib(
+        self, client: httpx.AsyncClient, urls: List[str]
+    ) -> Optional[int]:
+        """Sum GPU `torch_vram_total` (MiB) across `urls` via `/system_stats`, or return None."""
+        if not urls:
+            return None
+        total_bytes = 0
+        for u in urls:
+            try:
+                resp = await client.get(f"{u}/system_stats", timeout=3.0)
+            except Exception:
+                return None
+            if resp.status_code != 200:
+                return None
+            try:
+                data = resp.json()
+            except Exception:
+                return None
+            devices = data.get("devices") if isinstance(data, dict) else None
+            if not isinstance(devices, list) or not devices:
+                return None
+            dict_devices = [d for d in devices if isinstance(d, dict)]
+            gpu_devices = [
+                d for d in dict_devices if str(d.get("type", "")).lower() != "cpu"
+            ] or dict_devices
+            found_gpu_vram = False
+            for dev in gpu_devices:
+                raw_vram = dev.get("torch_vram_total")
+                if (
+                    isinstance(raw_vram, (int, float))
+                    and not isinstance(raw_vram, bool)
+                    and raw_vram >= 0
+                ):
+                    total_bytes += int(raw_vram)
+                    found_gpu_vram = True
+            if not found_gpu_vram:
+                return None
+        return total_bytes // (1024 * 1024)
+
     async def _wait_for_vram_release(
-        self, free_before: Optional[int], *, partial: bool = False
+        self,
+        free_before: Optional[int],
+        *,
+        partial: bool = False,
+        client: Optional[httpx.AsyncClient] = None,
+        freed_urls: Optional[List[str]] = None,
+        torch_before: Optional[int] = None,
     ) -> bool:
-        """Poll free VRAM until it rises meaningfully after `POST /free`, or return False on timeout."""
+        """Poll ComfyUI `/system_stats` (or free VRAM fallback) until release is verified."""
+        deadline = time.monotonic() + self._vram_free_timeout_s
+
+        if torch_before is not None and client is not None and freed_urls:
+            torch_after: Optional[int] = None
+            prev_torch: Optional[int] = None
+            while True:
+                torch_after = await self._read_comfyui_torch_vram_mib(client, freed_urls)
+                if torch_after is not None:
+                    dropped = torch_before - torch_after
+                    if (
+                        torch_after <= COMFYUI_IDLE_TORCH_VRAM_MIB
+                        or (
+                            torch_before > 0
+                            and torch_after
+                            <= int(torch_before * (1.0 - VRAM_FREE_MIN_RECOVERY_FRACTION))
+                        )
+                        or (
+                            dropped >= VRAM_FREE_STABLE_MIN_DROP_MIB
+                            and prev_torch is not None
+                            and abs(torch_after - prev_torch) <= VRAM_FREE_STABLE_DELTA_MIB
+                        )
+                    ):
+                        _commit_memory.forget_vram_reading()
+                        return True
+                    prev_torch = torch_after
+                if time.monotonic() >= deadline:
+                    logger.warning(
+                        "ComfyUI did not release torch VRAM within %.1fs after POST /free "
+                        "(torch_before=%s MiB, torch_after=%s MiB)",
+                        self._vram_free_timeout_s,
+                        torch_before,
+                        torch_after,
+                    )
+                    return False
+                await asyncio.sleep(self._vram_poll_s)
+
         if free_before is None:
             if self._no_probe_grace_s > 0.0:
                 await asyncio.sleep(self._no_probe_grace_s)
             _commit_memory.forget_vram_reading()
             return True
 
-        deadline = time.monotonic() + self._vram_free_timeout_s
         baseline = self._vram_free_before_use
         if baseline is not None and not partial:
             used_delta = max(0, baseline - free_before)
@@ -1351,6 +1438,7 @@ class ComfyUICardCoordinator:
         else:
             required_drop = self._vram_min_drop_mib
         after: Optional[int] = None
+        prev_after: Optional[int] = None
         while True:
             after = await self._read_vram_free(while_stopping=True)
             if after is not None:
@@ -1360,6 +1448,16 @@ class ComfyUICardCoordinator:
                 if baseline is not None and after >= baseline - self._vram_tolerance_mib:
                     _commit_memory.forget_vram_reading()
                     return True
+                if (
+                    not partial
+                    and baseline is not None
+                    and (after - free_before) >= VRAM_FREE_STABLE_MIN_DROP_MIB
+                    and prev_after is not None
+                    and abs(after - prev_after) <= VRAM_FREE_STABLE_DELTA_MIB
+                ):
+                    _commit_memory.forget_vram_reading()
+                    return True
+                prev_after = after
             if time.monotonic() >= deadline:
                 logger.warning(
                     "ComfyUI did not release VRAM within %.1fs after POST /free "
@@ -1466,8 +1564,13 @@ class ComfyUICardCoordinator:
             self._sync_warm_state()
             return "nothing_to_give"
 
-        # Step B: measure free VRAM once before unloading idle servers.
-        free_before = await self._read_vram_free(while_stopping=while_stopping)
+        # Step B: measure ComfyUI torch VRAM (preferred) and global free VRAM before unloading idle servers.
+        torch_before = await self._read_comfyui_torch_vram_mib(client, idle_urls)
+        free_before = (
+            None
+            if torch_before is not None
+            else await self._read_vram_free(while_stopping=while_stopping)
+        )
 
         # Step C: POST /free to every server in idle_urls.
         freed_urls: List[str] = []
@@ -1500,7 +1603,11 @@ class ComfyUICardCoordinator:
 
         # Step D: verify VRAM drop before removing any freed URL from _warm_urls.
         vram_released = await self._wait_for_vram_release(
-            free_before, partial=bool(errored_urls or failed_urls or busy_urls)
+            free_before,
+            partial=bool(errored_urls or failed_urls or busy_urls),
+            client=client,
+            freed_urls=freed_urls,
+            torch_before=torch_before,
         )
         if vram_released:
             for u in freed_urls:

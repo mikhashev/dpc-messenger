@@ -3258,3 +3258,217 @@ async def test_r2_item9_queue_500_with_live_history_bounds_poll_and_neighbors(
     finally:
         await coord.shutdown()
         await client.aclose()
+
+
+# ── 14. Round-4 hardening tests (#207 Items 1–3 + neighbors) ─────────────────
+
+
+@pytest.mark.asyncio
+async def test_r4_item1_busy_url_longer_than_switch_timeout_does_not_fail_and_stuck_resets_after_refused(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """#207 Item 1: active render longer than url_switch_timeout_s never fails; refused resets stuck timer."""
+    url1 = "http://127.0.0.1:8188"
+    url2 = "http://127.0.0.1:8190"
+    u1_mode = "busy"  # "busy" | "hung" | "idle"
+    u1_freed = False
+    prompts_by_port: List[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal u1_freed
+        parsed = urlparse(str(request.url))
+        port = parsed.port or 8188
+        path = parsed.path
+        if path == "/prompt":
+            prompts_by_port.append(port)
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={"prompt_id": body.get("prompt_id") or f"pid-{port}"})
+        if path == "/queue":
+            if port == 8188:
+                if u1_mode == "hung":
+                    raise httpx.ReadTimeout("8188 hung", request=request)
+                if u1_mode == "busy":
+                    return httpx.Response(200, json={"queue_running": [[0, "long-clip", {}, {}, []]], "queue_pending": []})
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        if path.startswith("/history/"):
+            pid = path.split("/", 2)[2]
+            return httpx.Response(
+                200,
+                json={
+                    pid: {
+                        "status": {"status_str": "success", "completed": True, "messages": []},
+                        "outputs": {"9": {"images": [{"filename": f"{pid}.png", "subfolder": ""}]}},
+                    }
+                },
+            )
+        if path == "/free":
+            if port == 8188:
+                u1_freed = True
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        vram_free_fn=lambda **_: 29500 if u1_freed else 4000,
+        poll_s=0.02,
+        vram_free_timeout_s=0.05,
+        vram_poll_s=0.02,
+        url_switch_timeout_s=0.06,
+    )
+    try:
+        coord._vram_free_before_use = 30000
+        coord._record_warm_url(url1)
+
+        # Stay busy for 0.18s (> 3x url_switch_timeout_s=0.06s); job must NOT fail.
+        j1 = new_comfyui_job(url2, SIMPLE_WORKFLOW, job_id="comfy_long_busy")
+        await coord.enqueue(j1)
+        await asyncio.sleep(0.18)
+        assert j1.state == "queued"
+        assert 8190 not in prompts_by_port
+
+        u1_mode = "idle"
+        await until(lambda: j1.state == "done" and coord._active_job is None)
+        assert 8190 in prompts_by_port
+
+        # Neighbor: brief hung (0.03s) -> busy (resets stuck timer) -> hung again -> gets fresh 0.06s budget.
+        u1_freed = False
+        u1_mode = "hung"
+        coord._vram_free_before_use = 30000
+        coord._record_warm_url(url1)
+        j2 = new_comfyui_job(url2, SIMPLE_WORKFLOW, job_id="comfy_reset_stuck")
+        await coord.enqueue(j2)
+        await asyncio.sleep(0.03)
+        u1_mode = "busy"
+        await asyncio.sleep(0.08)
+        assert j2.state == "queued"  # stuck timer was reset by refused!
+
+        u1_mode = "hung"
+        await asyncio.sleep(0.03)
+        assert j2.state == "queued"  # fresh timeout budget has not expired yet
+        await until(lambda: j2.state == "failed" and coord._active_job is None)
+        assert "Timed out after" in (j2.error or "")
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_r4_item2_system_stats_torch_vram_and_stabilized_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """#207 Item 2: /system_stats proves ComfyUI VRAM drop even with game active, rejects fake drop when game closes, and stabilized fallback works."""
+    MIB = 1024 * 1024
+    sys_stats_enabled = True
+    torch_vram_mib = 4096
+    global_vram_mib = 6000
+    free_target_torch_mib = 128
+    free_target_global_mib = 10000
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal torch_vram_mib, global_vram_mib
+        path = urlparse(str(request.url)).path
+        if path == "/queue":
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        if path == "/system_stats":
+            if not sys_stats_enabled:
+                return httpx.Response(404)
+            return httpx.Response(
+                200,
+                json={"devices": [{"type": "cuda", "torch_vram_total": torch_vram_mib * MIB}]},
+            )
+        if path == "/free":
+            torch_vram_mib = free_target_torch_mib
+            global_vram_mib = free_target_global_mib
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        vram_free_fn=lambda **_: global_vram_mib,
+        vram_free_timeout_s=0.12,
+        vram_poll_s=0.02,
+    )
+    try:
+        # Case A (/system_stats): ComfyUI freed 4 GB -> 128 MiB even though game still holds 20 GB globally.
+        coord._vram_free_before_use = 30000
+        coord._record_warm_url(cf.DEFAULT_API_URL)
+        assert await coord._yield_card("swap") == "let_go"
+        assert coord._warm_urls == {}
+
+        # Case B (/system_stats negative neighbor): game closes (global VRAM jumps to 29500) while ComfyUI keeps 27700 MiB.
+        torch_vram_mib = 28000
+        free_target_torch_mib = 27700
+        global_vram_mib = 2000
+        free_target_global_mib = 29500
+        coord._vram_free_before_use = 30000
+        coord._record_warm_url(cf.DEFAULT_API_URL)
+        assert await coord._yield_card("swap") == "could_not_let_go"
+        assert cf.DEFAULT_API_URL in coord._warm_urls
+
+        # Case C (404 /system_stats fallback): ComfyUI held 4 GB + game took 2 GB -> global free rises 24000 -> 28000 and stabilizes.
+        sys_stats_enabled = False
+        global_vram_mib = 24000
+        free_target_global_mib = 28000
+        coord._vram_free_before_use = 30000
+        coord._record_warm_url(cf.DEFAULT_API_URL)
+        assert await coord._yield_card("swap") == "let_go"
+        assert coord._warm_urls == {}
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_r4_item3_stop_during_url_switch_free_await_preserves_cancelled_state(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """#207 Item 3: Stop arriving during _free_warm_urls await must keep cancelled state, not mark failed."""
+    url1 = "http://127.0.0.1:8188"
+    url2 = "http://127.0.0.1:8190"
+    failed_cb: List[str] = []
+    in_queue_probe = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    def sync_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404)
+
+    class BlockingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            path = urlparse(str(request.url)).path
+            if path == "/queue":
+                in_queue_probe.set()
+                await release_probe.wait()
+                raise httpx.ReadTimeout("hung queue", request=request)
+            return sync_handler(request)
+
+    client = httpx.AsyncClient(transport=BlockingTransport(), trust_env=False)
+    coord, _ = _install_coordinator(
+        monkeypatch,
+        client,
+        vram_free_fn=lambda **_: 10000,
+        poll_s=0.02,
+        url_switch_timeout_s=0.02,  # already elapsed by the time queue probe returns
+        on_job_failed=lambda j: failed_cb.append(j.job_id),
+    )
+    try:
+        coord._vram_free_before_use = 30000
+        coord._record_warm_url(url1)
+
+        job = new_comfyui_job(url2, SIMPLE_WORKFLOW, job_id="comfy_stop_mid_switch", turn_id="turn-stop-sw")
+        await coord.enqueue(job)
+        await in_queue_probe.wait()
+        await asyncio.sleep(0.04)  # exceed url_switch_timeout_s while awaiting _free_warm_urls
+        assert coord.cancel_queued_of_turn("turn-stop-sw") == 1
+        release_probe.set()
+
+        await until(lambda: coord._worker_task is None)
+        assert job.state == "cancelled"
+        assert failed_cb == []
+    finally:
+        release_probe.set()
+        await coord.shutdown()
+        await client.aclose()

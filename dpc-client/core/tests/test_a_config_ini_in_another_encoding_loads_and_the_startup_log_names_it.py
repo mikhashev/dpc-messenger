@@ -95,11 +95,14 @@ class TestTheStartupLine:
 
     def test_a_zero_count_is_still_on_the_line(self, tmp_path, caplog):
         (tmp_path / "config.ini").write_bytes(
-            b"[hub]\nurl = http://localhost:8000\n\n[local_transcription]\n" +
+            b"[hub]\nurl = http://localhost:8000\n"
+            b"\n[memory]\nidle_unload_s = 1\n"
+            b"\n[local_transcription]\n" +
             b"".join(b"%s = 1\n" % key for key in (
                 b"idle_unload_s", b"queue_wait_s", b"cpu_max_s", b"cpu_max_audio_s",
                 b"cpu_contention_factor", b"max_duration_seconds")) +
-            b"\n[music]\nauto_align_lyrics = true\ndefault_engine = yue2\n")
+            b"\n[music]\nauto_align_lyrics = true\ndefault_engine = yue2\n"
+            b"\n[comfyui]\nidle_unload_s = 1\n")
         with caplog.at_level(logging.INFO, logger="dpc_client_core.settings"):
             Settings(tmp_path)
 
