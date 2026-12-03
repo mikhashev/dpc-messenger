@@ -1044,6 +1044,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             set_comfyui_local_model_checker,
             set_comfyui_own_addresses_source,
             set_comfyui_state_path,
+            set_comfyui_vram_stuck_listener,
             set_comfyui_wake_handler,
         )
         set_comfyui_idle_unload_source(self.settings.get_comfyui_idle_unload_s)
@@ -1051,6 +1052,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             lambda: getattr(getattr(self, "p2p_manager", None), "own_addresses", None)
         )
         set_comfyui_job_failed_listener(self._on_comfyui_job_failed)
+        set_comfyui_vram_stuck_listener(self._on_comfyui_vram_stuck)
         set_comfyui_state_path(home / "state" / "comfyui_jobs.json")
         set_comfyui_local_model_checker(self._is_agent_on_local_model)
         set_comfyui_wake_handler(self._wake_agent_for_comfyui)
@@ -3905,6 +3907,69 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
+    def _on_comfyui_vram_stuck(self, info: Dict[str, Any]) -> None:
+        """Broadcast an owner-visible UI toast when ComfyUI blocks VRAM or wake retries fail."""
+        api = getattr(self, "local_api", None)
+        if api is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        kind = str(info.get("kind") or "vram_blocked")
+        agent_id = str(info.get("agent_id") or "")
+        job_ids = ", ".join(str(j) for j in (info.get("job_ids") or ())[:5])
+        if kind == "vram_give_up":
+            outs = [str(o) for o in (info.get("outputs") or ()) if o]
+            out_note = f" Finished files: {', '.join(outs[:5])}." if outs else ""
+            title = "ComfyUI VRAM Stuck — Wake Cancelled"
+            msg = (
+                f"ComfyUI did not free GPU VRAM in time, so agent {agent_id} was not woken "
+                f"(jobs: {job_ids}).{out_note} Free/close ComfyUI manually."
+            )
+        elif kind == "wake_depth_cap":
+            title = "ComfyUI Auto-Wake Limit Reached"
+            msg = (
+                f"Reached automatic wake limit ({info.get('max_depth', 3)}) for {agent_id} "
+                f"(jobs: {job_ids}). Continue manually when ready."
+            )
+        elif kind == "wake_failed":
+            title = "ComfyUI Wake Delivery Failed"
+            msg = f"Could not wake agent {agent_id} after render finished (jobs: {job_ids})."
+        else:
+            title = "ComfyUI Holds GPU VRAM"
+            msg = (
+                f"Waiting for ComfyUI to free VRAM before waking local agent {agent_id} "
+                f"(jobs: {job_ids}; other queues continue)."
+            )
+        task = loop.create_task(api.broadcast_event("error_toast", {
+            "title": title,
+            "message": msg,
+            "duration": 10000,
+        }))
+        tasks = self.__dict__.setdefault("_comfyui_event_tasks", set())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    @staticmethod
+    def _agent_exists_for_wake(agent_id: str) -> bool:
+        """Return False for deleted or nonexistent agents so wake never recreates their folder."""
+        if not agent_id or agent_id == "unknown":
+            return False
+        if agent_id == "default":
+            return True
+        try:
+            from .dpc_agent import utils as agent_utils
+
+            if agent_utils.AgentRegistry().get_agent(agent_id) is not None:
+                return True
+            if agent_utils.get_agent_root(agent_id).exists():
+                return True
+        except Exception:
+            logger.debug("ComfyUI agent existence check failed for %s", agent_id, exc_info=True)
+            return False
+        return False
+
     def _is_agent_on_local_model(
         self, agent_id: str, provider_alias: Optional[str] = None
     ) -> bool:
@@ -3942,8 +4007,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         except Exception:
             logger.warning("ComfyUI startup job recovery failed", exc_info=True)
 
-    async def _wake_agent_for_comfyui(self, event: Any) -> bool:
+    async def _wake_agent_for_comfyui(self, event: Any) -> Any:
         """Schedule an approval-free wake-up task once an agent's ComfyUI queue finishes or fails."""
+        if not self._agent_exists_for_wake(event.agent_id):
+            logger.warning(
+                "ComfyUI wake dropped for deleted/missing agent %s (%s)",
+                event.agent_id,
+                event.conversation_id,
+            )
+            return "drop"
+
         llm_manager = getattr(self, "llm_manager", None)
         providers = getattr(llm_manager, "providers", None) or {}
         dpc_provider = providers.get("dpc_agent")
@@ -3984,14 +4057,35 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             )
             return False
 
+        job_ids = [j.job_id for j in event.jobs]
+        job_id_set = set(job_ids)
+        for existing in list(getattr(queue, "_queue", []) or ()):
+            if existing.task_type != "check_back":
+                continue
+            if getattr(existing, "status", None) not in ("pending", "running"):
+                continue
+            edata = getattr(existing, "data", None) or {}
+            if edata.get("_reply_conversation_id") != event.conversation_id:
+                continue
+            existing_ids = set(edata.get("_comfyui_job_ids") or ())
+            if existing_ids and job_id_set and (existing_ids & job_id_set):
+                logger.debug(
+                    "ComfyUI wake skipped for %s (%s): matching task %s already in queue",
+                    event.agent_id,
+                    event.conversation_id,
+                    getattr(existing, "id", "?"),
+                )
+                return True
+
         from .dpc_agent.task_queue import TaskPriority
 
+        wake_depth = max(1, int(getattr(event, "wake_depth", 1) or 1))
         task_data: Dict[str, Any] = {
             "text": event.text,
             "_reply_conversation_id": event.conversation_id,
-            "_check_back_depth": 0,
+            "_check_back_depth": wake_depth,
             "_comfyui_wake_reason": event.reason,
-            "_comfyui_job_ids": [j.job_id for j in event.jobs],
+            "_comfyui_job_ids": job_ids,
         }
         if event.reply_telegram_chat_id:
             task_data["_reply_telegram_chat_id"] = event.reply_telegram_chat_id
@@ -4000,24 +4094,12 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         if event.asker is not None:
             task_data["_asker"] = dict(event.asker)
 
-        task = target_agent.schedule_task(
+        target_agent.schedule_task(
             task_type="check_back",
             data=task_data,
             priority=TaskPriority.HIGH,
             delay_seconds=0,
         )
-
-        # If a local-model agent was woken on a mid-queue failure while later clips remain pending,
-        # let the woken turn finish before the coordinator pops the next ComfyUI clip onto the GPU.
-        if event.remaining_jobs and self._is_agent_on_local_model(event.agent_id, event.provider_alias):
-            shutdown_ev = getattr(self, "_shutdown_event", None)
-            while getattr(task, "status", None) in ("pending", "running"):
-                if shutdown_ev is not None and shutdown_ev.is_set():
-                    break
-                if not getattr(queue, "is_running", lambda: False)():
-                    break
-                await asyncio.sleep(0.2)
-
         return True
 
     async def _follow_alias_renames(

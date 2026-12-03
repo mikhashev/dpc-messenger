@@ -560,7 +560,7 @@ def _turn_stopped(ctx: ToolContext) -> bool:
 
 
 def _wake_routing_context(ctx: ToolContext) -> Dict[str, Any]:
-    """Capture agent alias, Telegram reply chat, source, and ADR-053 asker for wake-once."""
+    """Capture agent alias, Telegram reply chat, source, ADR-053 asker, and depth for wake-once."""
     agent = getattr(ctx, "_agent", None)
     raw_alias = getattr(agent, "_wake_alias", None)
     provider_alias = str(raw_alias) if isinstance(raw_alias, str) and raw_alias else None
@@ -574,16 +574,45 @@ def _wake_routing_context(ctx: ToolContext) -> Dict[str, Any]:
         asker = _asker_record(ctx)
     except Exception:
         asker = None
+    try:
+        wake_depth = max(0, int(getattr(ctx, "check_back_depth", 0) or 0))
+    except (TypeError, ValueError):
+        wake_depth = 0
     return {
         "provider_alias": provider_alias,
         "reply_telegram_chat_id": reply_tg,
         "message_source": message_source,
         "asker": asker,
+        "wake_depth": wake_depth,
     }
 
 
-def _comfyui_wake_notice(job_id: str, reason_prefix: str = "") -> str:
+def _job_owner_kwargs(ctx: ToolContext) -> Dict[str, Any]:
+    """Owner identity fields checked before inline check/wait can suppress a job's wake."""
+    agent_id, conversation_id, _ = _turn_context(ctx)
+    routing = _wake_routing_context(ctx)
+    return {
+        "agent_id": agent_id,
+        "conversation_id": conversation_id,
+        "asker": routing.get("asker"),
+    }
+
+
+def _is_job_owner(ctx: ToolContext, job: Any) -> bool:
+    if job is None:
+        return False
+    from ...managers.comfyui_card import ComfyUICardCoordinator
+
+    return ComfyUICardCoordinator._caller_owns_job(job, **_job_owner_kwargs(ctx))
+
+
+def _comfyui_wake_notice(job_id: str, reason_prefix: str = "", *, wake_requested: bool = True, max_depth: int = 3) -> str:
     prefix = f"{reason_prefix} " if reason_prefix else ""
+    if not wake_requested:
+        return (
+            f"Automatic wake limit ({max_depth}) reached on this chain (job_id={job_id}) — "
+            f"{prefix}tell the user what is still queued and ask them to check later."
+        )
     return (
         f"Queued for automatic wake-on-completion (job_id={job_id}). "
         f"{prefix}Do NOT poll or schedule a timed check_back (ETA estimates are unreliable): "
@@ -789,6 +818,7 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
             )
 
             from ...managers.comfyui_card import (
+                COMFYUI_MAX_WAKE_DEPTH,
                 get_comfyui_coordinator,
                 is_local_comfyui_url,
                 new_comfyui_job,
@@ -799,6 +829,7 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                     return "Cancelled before ComfyUI started."
                 agent_id, conversation_id, turn_id = _turn_context(ctx)
                 routing = _wake_routing_context(ctx)
+                wake_requested = routing["wake_depth"] < COMFYUI_MAX_WAKE_DEPTH
                 coordinator = get_comfyui_coordinator()
                 if turn_id:
                     _ctx_dict(ctx, "_comfyui_turns")[turn_id] = agent_id
@@ -812,18 +843,24 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                     agent_id=agent_id,
                     conversation_id=conversation_id,
                     turn_id=turn_id,
+                    wake_requested=wake_requested,
                     **routing,
                 )
                 enq = coordinator.enqueue(job)
                 if inspect.iscoroutine(enq):
                     await enq
 
+                notice = _comfyui_wake_notice(
+                    job.job_id,
+                    wake_requested=wake_requested,
+                    max_depth=COMFYUI_MAX_WAKE_DEPTH,
+                )
                 alias = _local_alias_held()
                 if alias:
                     return (
                         f"Queued for GPU card (job_id={job.job_id}). This turn runs on the local model '{alias}' "
                         f"and holds the card, so ComfyUI will swap in and run as soon as this turn ends. "
-                        + _comfyui_wake_notice(job.job_id)
+                        + notice
                         + effective_params
                         + warnings_suffix
                     )
@@ -837,19 +874,20 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                 if job.prompt_id:
                     return (
                         f"Queued. prompt_id={job.prompt_id} (job_id={job.job_id}). "
-                        + _comfyui_wake_notice(job.job_id)
+                        + notice
                         + effective_params
                         + warnings_suffix
                     )
+                owner_kw = _job_owner_kwargs(ctx)
                 if job.state == "failed":
-                    coordinator.mark_job_observed(job.job_id)
+                    coordinator.mark_job_observed(job.job_id, **owner_kw)
                     return f"Error: {job.error}"
                 if job.state == "cancelled":
-                    coordinator.mark_job_observed(job.job_id)
+                    coordinator.mark_job_observed(job.job_id, **owner_kw)
                     return "Cancelled before ComfyUI started."
                 return (
                     f"Queued for GPU card (job_id={job.job_id}; {job.state_reason or 'waiting for card'}). "
-                    + _comfyui_wake_notice(job.job_id)
+                    + notice
                     + effective_params
                     + warnings_suffix
                 )
@@ -920,7 +958,7 @@ def comfyui_check(ctx: ToolContext, prompt_id: str, api_url: str = DEFAULT_API_U
                         return f"Status: queued (job_id={job.job_id}){reason}.{hint}"
                     terminal = _terminal_job_message(job)
                     if terminal is not None:
-                        coordinator.mark_job_observed(job.job_id)
+                        coordinator.mark_job_observed(job.job_id, **_job_owner_kwargs(ctx))
                         return terminal
                     if not job.prompt_id:
                         reason = f"; {job.state_reason}" if getattr(job, "state_reason", None) else ""
@@ -988,25 +1026,29 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
             coordinator = None
             job = None
             entered_waiter = False
+            owner_kw = _job_owner_kwargs(ctx)
+            is_owner = False
             try:
                 if is_local_comfyui_url(api_url):
                     coordinator = get_comfyui_coordinator()
                     job = coordinator.get_job(prompt_id)
                     if job is not None:
+                        is_owner = coordinator._caller_owns_job(job, **owner_kw)
                         terminal = _terminal_job_message(job)
                         if terminal is not None:
-                            coordinator.mark_job_observed(job.job_id)
+                            if is_owner:
+                                coordinator.mark_job_observed(job.job_id, **owner_kw)
                             return terminal
                         alias = _local_alias_held()
-                        if _is_self_wait(job, alias):
+                        if is_owner and _is_self_wait(job, alias):
                             return (
                                 f"Cannot wait in-turn for job_id={job.job_id}: local model '{alias}' "
                                 f"holds the card during this turn. Finish your reply without scheduling "
                                 f"a timer — DPC will wake you automatically once your ComfyUI queue "
                                 f"finishes (or immediately if a job fails)."
                             )
-                        coordinator.enter_waiter(job.job_id)
-                        entered_waiter = True
+                        if is_owner:
+                            entered_waiter = bool(coordinator.enter_waiter(job.job_id, **owner_kw))
                         if job.state == "queued" or (job.state in _UNFINISHED_STATES and not job.prompt_id):
                             remaining = max(0.0, deadline - time.monotonic())
                             await coordinator.wait_for_ready(
@@ -1019,7 +1061,8 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
                                 return "Stopped while waiting for ComfyUI."
                             terminal = _terminal_job_message(job)
                             if terminal is not None:
-                                coordinator.mark_job_observed(job.job_id)
+                                if is_owner:
+                                    coordinator.mark_job_observed(job.job_id, **owner_kw)
                                 return terminal
                             if not job.prompt_id:
                                 return (
@@ -1044,31 +1087,35 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
 
                         if status_str == "error":
                             msgs = status_info.get("messages", [])
-                            if coordinator is not None and job is not None:
-                                coordinator.mark_job_observed(job.job_id)
+                            if coordinator is not None and job is not None and is_owner:
+                                coordinator.mark_job_observed(job.job_id, **owner_kw)
                             return f"Error: workflow failed: {msgs}"
 
                         if status_str == "success":
                             outputs = collect_outputs_from_history_entry(entry)
-                            if coordinator is not None and job is not None:
-                                coordinator.mark_job_observed(job.job_id)
+                            if coordinator is not None and job is not None and is_owner:
+                                coordinator.mark_job_observed(job.job_id, **owner_kw)
                             if not outputs:
                                 return "Done but no output files found in workflow result."
                             return "Done. outputs=" + ", ".join(outputs)
 
                         if status_str:
-                            if coordinator is not None and job is not None:
-                                coordinator.mark_job_observed(job.job_id)
+                            if coordinator is not None and job is not None and is_owner:
+                                coordinator.mark_job_observed(job.job_id, **owner_kw)
                             return f"Error: ComfyUI finished with status '{status_str}'"
                     else:
                         in_queue = await _is_prompt_in_queue(client, api_url, resolved_id)
                         if in_queue is False:
-                            if job is not None and getattr(job, "state", None) in _UNFINISHED_STATES:
+                            if (
+                                is_owner
+                                and job is not None
+                                and getattr(job, "state", None) in _UNFINISHED_STATES
+                            ):
                                 job.state = "cancelled"
                                 job.external_cancel = True
                                 job.error = "prompt disappeared from ComfyUI queue (cancelled or server restarted)"
-                            if coordinator is not None and job is not None:
-                                coordinator.mark_job_observed(job.job_id)
+                            if coordinator is not None and job is not None and is_owner:
+                                coordinator.mark_job_observed(job.job_id, **owner_kw)
                             return "Error: prompt disappeared from ComfyUI queue (cancelled or server restarted)."
 
                     slice_end = min(deadline, time.monotonic() + POLL_INTERVAL_SEC)
@@ -1086,7 +1133,7 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
                 return f"Error: timeout waiting for ComfyUI ({timeout}s)."
             finally:
                 if entered_waiter and coordinator is not None and job is not None:
-                    coordinator.exit_waiter(job.job_id)
+                    coordinator.exit_waiter(job.job_id, **owner_kw)
 
         except httpx.ConnectError:
             return f"Error: cannot connect to ComfyUI at {api_url}. Is it running?"
