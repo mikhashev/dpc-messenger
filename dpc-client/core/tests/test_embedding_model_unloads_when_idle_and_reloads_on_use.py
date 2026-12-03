@@ -59,7 +59,7 @@ def _no_disk_cache(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _restore_memory_module_globals():
-    prev_source = memory._idle_unload_source
+    prev_source = memory._embedding_idle_unload_fn
     prev_device = memory._node_embedding_device
     prev_whisper_source = whisper_provider._idle_unload_source
     prev_whisper_cpu = whisper_provider._cpu_route_source
@@ -69,7 +69,7 @@ def _restore_memory_module_globals():
     try:
         yield
     finally:
-        memory.set_idle_unload_source(prev_source)
+        memory.set_embedding_idle_unload_source(prev_source)
         memory.set_node_embedding_device(prev_device)
         whisper_provider.set_idle_unload_source(prev_whisper_source)
         whisper_provider.set_cpu_route_source(prev_whisper_cpu)
@@ -230,7 +230,7 @@ def test_zero_or_unwired_source_does_not_auto_unload(monkeypatch):
     time.sleep(0.08)
     assert p_zero._model is not None and freed_zero == []
 
-    memory.set_idle_unload_source(None)
+    memory.set_embedding_idle_unload_source(None)
     p_unwired, freed_unwired, _ = _make_provider(monkeypatch, device="cpu", idle_unload_s=None)
     p_unwired.embed("stay too")
     assert p_unwired._idle_timer is None
@@ -298,8 +298,8 @@ def test_core_service_wires_embedding_idle_unload_source_and_unloads_on_shutdown
     from dpc_client_core import service as service_mod
 
     svc = service_mod.CoreService(skip_knowledge_index=True)
-    assert memory._idle_unload_source is not None
-    assert memory._idle_unload_source() == 42.0
+    assert memory._embedding_idle_unload_fn is not None
+    assert memory._embedding_idle_unload_fn() == 42.0
 
     # Also verify a provider wired only via CoreService picks up 42.0.
     p = memory.EmbeddingProvider(model_name="BAAI/bge-m3", device="cpu")

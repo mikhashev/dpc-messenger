@@ -370,13 +370,13 @@ _singleton_providers: Dict[str, "EmbeddingProvider"] = {}
 _singleton_lock = threading.Lock()
 
 DEFAULT_IDLE_UNLOAD_S: float = 300.0
-_idle_unload_source: Optional[Callable[[], float]] = None
+_embedding_idle_unload_fn: Optional[Callable[[], float]] = None
 
 
-def set_idle_unload_source(source: Optional[Callable[[], float]]) -> None:
+def set_embedding_idle_unload_source(source: Optional[Callable[[], float]]) -> None:
     """Register where EmbeddingProvider reads `[memory] idle_unload_s` (seconds, 0 = never)."""
-    global _idle_unload_source
-    _idle_unload_source = source
+    global _embedding_idle_unload_fn
+    _embedding_idle_unload_fn = source
 
 
 def shutdown_unload_embedding_models() -> None:
@@ -847,9 +847,9 @@ class EmbeddingProvider:
                 log.warning("Embedding model %s: idle_unload_s %r is not a number; disabling idle unload",
                             self.model_name, self._idle_unload_s_override)
                 return 0.0
-        elif _idle_unload_source is not None:
+        elif _embedding_idle_unload_fn is not None:
             try:
-                raw = float(_idle_unload_source())
+                raw = float(_embedding_idle_unload_fn())
             except Exception:
                 log.warning("Embedding model %s: [memory] idle_unload_s is unreadable; using %g s",
                             self.model_name, DEFAULT_IDLE_UNLOAD_S)

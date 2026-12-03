@@ -2112,10 +2112,11 @@ def schedule_task(
         if not hasattr(ctx, '_agent') or not hasattr(ctx._agent, 'queue'):
             return "⚠️ Task queue not available"
 
-        # A schedule_task this turn has only because a music tool is (ADR-051 D49, Zcode #67
-        # P1) takes nothing but a check_back to a music job this agent proposed that is still
+        # A schedule_task this turn has only because a music or ComfyUI-card tool is (ADR-051 D49,
+        # Zcode #67 P1) takes nothing but a check_back to a job this agent proposed that is still
         # queued or running. Read from the turn's context, set by DpcAgent.process.
         from .music import SCHEDULE_RETURN_ONLY_REFUSAL, music_return_text, own_music_job_to_return_to
+        from .comfyui import comfyui_check_back_delay_s, comfyui_return_text, own_comfyui_job_to_return_to
         return_only = bool(getattr(ctx, "schedule_task_music_return_only", False))
         if return_only and task_type != "check_back":
             return SCHEDULE_RETURN_ONLY_REFUSAL
@@ -2133,12 +2134,18 @@ def schedule_task(
         except json.JSONDecodeError:
             return "⚠️ task_data must be valid JSON"
 
-        # The music job this check_back returns to, when it is the agent's own and unfinished.
-        own_job = own_music_job_to_return_to(ctx, data) if task_type == "check_back" else None
-        if return_only and own_job is None:
-            named = data.get("music_job_id") if isinstance(data, dict) else None
-            why = (f" Job {named!r} is not a music job you proposed in this chat that is still queued or running."
-                   if named else " The task_data names no music_job_id.")
+        # The music or ComfyUI job this check_back returns to, when it is the agent's own and unfinished.
+        own_music = own_music_job_to_return_to(ctx, data) if task_type == "check_back" else None
+        own_comfy = (
+            own_comfyui_job_to_return_to(ctx, data)
+            if (task_type == "check_back" and own_music is None)
+            else None
+        )
+        own_job_found = own_music is not None or own_comfy is not None
+        if return_only and not own_job_found:
+            named = (data.get("music_job_id") or data.get("comfyui_job_id")) if isinstance(data, dict) else None
+            why = (f" Job {named!r} is not a job you proposed in this chat that is still queued or running."
+                   if named else " The task_data names no music_job_id or comfyui_job_id.")
             return SCHEDULE_RETURN_ONLY_REFUSAL + why
         if not isinstance(data, dict):
             return "⚠️ task_data must be a JSON object"
@@ -2208,24 +2215,32 @@ def schedule_task(
                     f"Cancel it first if this one should replace it."
                 )
 
-            # ADR-051 D49 (Mike #46, #53-#57; Zcode #67 P2): a return to a music job this
-            # agent proposed and that is still queued or running asks nothing, since the
+            # ADR-051 D49 (Mike #46, #53-#57; Zcode #67 P2): a return to a music or ComfyUI job
+            # this agent proposed and that is still queued or running asks nothing, since the
             # person approved that job when it was proposed. It is bound to the job alone:
-            # core sets its delay (check_back_delay_s) and composes its wake text, and a
-            # delay, text or anything else the agent put in is not used.
-            if own_job is not None:
-                from .music import check_back_delay_s
+            # core sets its delay and composes its wake text, and a delay, text or anything
+            # else the agent put in is not used.
+            if own_job_found:
+                if own_music is not None:
+                    from .music import check_back_delay_s
+                    job_kind, job_id_key, job_ref = "music", "music_job_id", own_music.get("id")
+                    wake_text = music_return_text(own_music)
+                    computed_delay = check_back_delay_s(own_music)
+                else:
+                    job_kind, job_id_key, job_ref = "ComfyUI", "comfyui_job_id", own_comfy.job_id
+                    wake_text = comfyui_return_text(own_comfy)
+                    computed_delay = comfyui_check_back_delay_s(own_comfy)
                 given_delay = delay_seconds
-                given_text = any(k not in ("music_job_id",) for k in data)
-                data = {"music_job_id": own_job.get("id"), "text": music_return_text(own_job)}
-                delay_seconds = check_back_delay_s(own_job)
+                given_text = any(k != job_id_key for k in data)
+                data = {job_id_key: job_ref, "text": wake_text}
+                delay_seconds = computed_delay
                 ignored = []
                 if given_delay != delay_seconds:
                     ignored.append(f"delay_seconds={given_delay}")
                 if given_text:
                     ignored.append("the text and other task_data fields")
                 music_return_note = (
-                    f" A return to your own music job {own_job.get('id')}: core set the delay "
+                    f" A return to your own {job_kind} job {job_ref}: core set the delay "
                     f"({delay_seconds}s, the job's expected time on the card plus the cold start) and "
                     f"the wake text"
                     + (f"; what you gave ({', '.join(ignored)}) was not used." if ignored else "."))
@@ -2236,10 +2251,10 @@ def schedule_task(
             # enters the queue, so that what was scheduled — and for when — is
             # visible to a human before it runs. Fail-closed: an unanswered or
             # undeliverable request is a refusal, never a silent schedule.
-            # A return to the agent's own unfinished music job is the exception above.
-            if own_job is not None:
-                log.info("check_back to the agent's own music job %s: no approval asked",
-                         own_job.get("id"))
+            # A return to the agent's own unfinished job is the exception above.
+            if own_job_found:
+                job_ref = own_music.get("id") if own_music is not None else own_comfy.job_id
+                log.info("check_back to the agent's own job %s: no approval asked", job_ref)
             elif _schedule_needs_approval(ctx):
                 when = f"in {delay_seconds}s" if delay_seconds else "immediately"
                 about = str(data.get("text") or data.get("message") or "")[:200]
@@ -3510,12 +3525,15 @@ def _schedule_task_approval(ctx: ToolContext, args: Dict[str, Any]):
     except (TypeError, ValueError):
         return Exempt("task_data is not JSON, which the tool refuses with nothing queued")
     if task_type == "check_back":
+        from .comfyui import own_comfyui_job_to_return_to
         from .music import own_music_job_to_return_to
         try:
             if own_music_job_to_return_to(ctx, data) is not None:
                 return Exempt("a return to the agent's own unfinished music job (ADR-051 D49)")
+            if own_comfyui_job_to_return_to(ctx, data) is not None:
+                return Exempt("a return to the agent's own unfinished ComfyUI job (ADR-051 D49)")
         except Exception:
-            log.debug("own music job lookup failed; check_back asks", exc_info=True)
+            log.debug("own job lookup failed; check_back asks", exc_info=True)
         return ToolAsks()
     delay = args.get("delay_seconds") or 0
     text = ""

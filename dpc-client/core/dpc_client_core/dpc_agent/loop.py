@@ -3571,7 +3571,7 @@ async def run_llm_loop(
         else:
             # A turn the owner did not ask for leaves no window under his login (Zcode #154).
             _end_foreign_turn(_loop_ctx, _divergence_agent)
-        # A person's Stop (or Kill) cancels the music jobs this turn proposed that are still
+        # A person's Stop (or Kill) cancels the music/ComfyUI jobs this turn proposed that are still
         # queued (ADR-051 D48); a running one is left alone. Nothing for a turn without one.
         if (stop_event is not None and stop_event.is_set()) or llm_trace.get("turn_end") == "killed":
             try:
@@ -3579,3 +3579,8 @@ async def run_llm_loop(
                 cancel_jobs_of_stopped_turn(_loop_ctx, turn_id)
             except Exception:
                 log.warning("Stop: cancelling the queued music jobs of turn %s failed", turn_id, exc_info=True)
+            try:
+                from .tools.comfyui import cancel_comfyui_jobs_of_stopped_turn
+                cancel_comfyui_jobs_of_stopped_turn(_loop_ctx, turn_id)
+            except Exception:
+                log.warning("Stop: cancelling the queued ComfyUI jobs of turn %s failed", turn_id, exc_info=True)

@@ -64,7 +64,18 @@ class _ComfyUI:
 
         async def send(client, request, **_kw):
             self.requests.append(request)
-            return httpx.Response(200, json={"prompt_id": "pid-7"}, request=request)
+            path = request.url.path
+            if path == "/prompt":
+                return httpx.Response(200, json={"prompt_id": "pid-7"}, request=request)
+            if path == "/history/pid-7":
+                return httpx.Response(
+                    200,
+                    json={"pid-7": {"status": {"status_str": "success"}, "outputs": {}}},
+                    request=request,
+                )
+            if path == "/queue":
+                return httpx.Response(200, json={"queue_running": [], "queue_pending": []}, request=request)
+            return httpx.Response(200, json={}, request=request)
 
         monkeypatch.setattr(httpx.AsyncClient, "send", send)
 
@@ -172,12 +183,17 @@ def _agent(tmp_path, provider, firewall=None) -> DpcAgent:
 
 
 async def _turn(tmp_path, monkeypatch, source, conversation_id, firewall=False):
+    from dpc_client_core.managers import comfyui_card
+
     comfy = _ComfyUI(monkeypatch)
     provider = _Provider()
     agent = _agent(tmp_path, provider, _firewall(tmp_path) if firewall else None)
-    answer = await asyncio.wait_for(
-        agent.process("make me a picture", conversation_id, message_source=source), 30)
-    assert answer == "the answer"
+    try:
+        answer = await asyncio.wait_for(
+            agent.process("make me a picture", conversation_id, message_source=source), 30)
+        assert answer == "the answer"
+    finally:
+        await comfyui_card.shutdown_comfyui_card()
     return provider, comfy
 
 
@@ -239,7 +255,7 @@ class TestTheOwnersTurn:
         provider, comfy = await _turn(tmp_path, monkeypatch, source, conversation_id, firewall)
         assert "comfyui_submit" in provider.offered
         assert set(COMFYUI) <= set(provider.offered)
-        assert [str(r.url) for r in comfy.requests] == [f"{cf.DEFAULT_API_URL}/prompt"]
+        assert [str(r.url) for r in comfy.requests if r.url.path == "/prompt"] == [f"{cf.DEFAULT_API_URL}/prompt"]
         assert "Queued. prompt_id=pid-7" in provider.after_call
 
 
@@ -251,7 +267,7 @@ class TestTheRoomDoesNotDecide:
     async def test_the_owners_door_runs_comfyui_whatever_class_the_room_got(self, tmp_path, monkeypatch, cls):
         monkeypatch.setattr(DpcAgent, "turn_audience", lambda self, s, c: (cls, frozenset()))
         provider, comfy = await _turn(tmp_path, monkeypatch, "ui", "conv-ui")
-        assert [str(r.url) for r in comfy.requests] == [f"{cf.DEFAULT_API_URL}/prompt"]
+        assert [str(r.url) for r in comfy.requests if r.url.path == "/prompt"] == [f"{cf.DEFAULT_API_URL}/prompt"]
 
     @pytest.mark.asyncio
     async def test_a_group_of_own_nodes_with_no_asker_is_foreign(self, tmp_path, monkeypatch):

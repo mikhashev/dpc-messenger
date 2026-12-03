@@ -1027,7 +1027,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         # node ([memory] embedding_device — after the migration above, the only
         # source), and the first build fixes it.
         from .dpc_agent.memory import (
-            set_idle_unload_source as set_embedding_idle_unload_source,
+            set_embedding_idle_unload_source,
             set_node_embedding_device,
         )
         set_node_embedding_device(self.settings.get_embedding_device())
@@ -1038,6 +1038,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         set_idle_unload_source(self.settings.get_local_transcription_idle_unload_s)
         set_cpu_route_source(self.settings.get_local_transcription_cpu_route)
         set_unloaded_listener(self._on_whisper_unloaded)
+        from .managers.comfyui_card import set_comfyui_idle_unload_source
+        set_comfyui_idle_unload_source(self.settings.get_comfyui_idle_unload_s)
 
         # Register callback for re-injecting CoreService after providers reload
         self.llm_manager.set_on_providers_reload(self._inject_service_into_providers)
@@ -2223,6 +2225,13 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             shutdown_unload_embedding_models()
         except Exception as e:
             logger.error(f"Error unloading embedding models during shutdown: {e}", exc_info=True)
+
+        # Unload ComfyUI models via POST /free and release card lease if held (free VRAM before shutdown)
+        try:
+            from .managers.comfyui_card import shutdown_comfyui_card
+            await shutdown_comfyui_card()
+        except Exception as e:
+            logger.error(f"Error shutting down ComfyUI card coordinator: {e}", exc_info=True)
 
         # Shutdown LLMManager (close async HTTP clients to prevent event loop errors)
         try:

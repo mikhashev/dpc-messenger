@@ -1,0 +1,1073 @@
+"""Tests for ComfyUI ADR-052 card-lease queue, LLM swap, VRAM release, check_back, and settings.
+
+Covers:
+1. Local-LLM turn D51 deferral (comfyui_submit returns queued job_id immediately, comfyui_wait
+   refuses self-wait) + idle LLM swap off the card after the turn ends.
+2. Free-card / cloud immediate submit + warm CardLease reuse across consecutive jobs without
+   POST /free in between, and queue_snapshot metadata.
+3. on_yield & bounded VRAM release verification via POST /free (active job refusal, manual
+   browser /queue refusal, min-drop polling, baseline tolerance, timeout -> could_not_let_go,
+   ConnectError -> nothing_to_give, non-NVIDIA None probe grace -> let_go).
+4. Idle unload timer, browser queue protection, and 0 = never.
+5. Remote api_url bypasses the local card lease.
+6. check_back permission (with_check_back), schedule_task approval exemption and core-composed
+   wake fields, Stop/Kill queued-job cancellation (direct + loop.py stop hook), and
+   _comfyui_submit_approval local/remote cost lines.
+7. comfyui_wait reliability (disappeared prompt exits immediately, non-success/non-error status
+   returns explicit error, turn_stop_event stops cleanly).
+8. settings.py seeded [comfyui] idle_unload_s and getter behavior.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import configparser
+import json
+import logging
+import re
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse
+
+import httpx
+import pytest
+
+from dpc_client_core.dpc_agent import owner_approval
+from dpc_client_core.dpc_agent.loop import run_llm_loop
+from dpc_client_core.dpc_agent.task_queue import TaskQueue
+from dpc_client_core.dpc_agent.tools import comfyui as cf
+from dpc_client_core.dpc_agent.tools import core as core_tools
+from dpc_client_core.dpc_agent.tools import music as music_tools
+from dpc_client_core.dpc_agent.tools.registry import ToolContext, ToolRegistry
+from dpc_client_core.managers import card_lease
+from dpc_client_core.managers import llama_server_supervisor as base_mod
+from dpc_client_core.managers.card_lease import LeaseWaitedTooLong
+from dpc_client_core.managers.comfyui_card import (
+    COMFYUI_UNKNOWN_ETA_S,
+    ComfyUICardCoordinator,
+    ComfyUIJob,
+    get_comfyui_coordinator,
+    is_local_comfyui_url,
+    new_comfyui_job,
+    reset_comfyui_coordinator_for_tests,
+    set_comfyui_idle_unload_source,
+)
+from dpc_client_core.managers.llama_server_supervisor import (
+    LlamaServerSupervisor,
+    card_held_for,
+    current_card_hold,
+)
+from dpc_client_core.providers.llamacpp_server_provider import _ACTIVE_SUPERVISORS
+from dpc_client_core.settings import Settings, _MARK_KEY, _MARK_SECTION, _MARK_VALUE
+from tests._card_lease_helpers import BOUND, FakeClient, nothing_left, swap, until
+from tests.test_one_local_engine_holds_the_card import _fake_child
+
+
+SIMPLE_WORKFLOW = {
+    "1": {"class_type": "KSampler", "inputs": {"steps": 20}},
+    "2": {"class_type": "SaveImage", "inputs": {"filename_prefix": "test"}},
+}
+
+
+class FakeComfyServer:
+    """In-memory ComfyUI HTTP handler backed by httpx.MockTransport."""
+
+    def __init__(self) -> None:
+        self.prompt_requests: List[Dict[str, Any]] = []
+        self.free_requests: List[Dict[str, Any]] = []
+        self.queue_requests: int = 0
+        self.history_requests: List[str] = []
+
+        self.queue_running: List[Any] = []
+        self.queue_pending: List[Any] = []
+        self.history: Dict[str, Any] = {}
+
+        self.connect_error_on_queue: bool = False
+        self.connect_error_on_free: bool = False
+        self.prompt_id_seq: int = 0
+        self.on_prompt: Optional[Callable[[str, Dict[str, Any], "FakeComfyServer"], None]] = None
+
+    def make_client(self) -> httpx.AsyncClient:
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = urlparse(str(request.url)).path
+            if path == "/prompt":
+                body = json.loads(request.content.decode("utf-8"))
+                self.prompt_requests.append({"url": str(request.url), "body": body})
+                self.prompt_id_seq += 1
+                pid = f"pid-{self.prompt_id_seq}"
+                if self.on_prompt is not None:
+                    self.on_prompt(pid, body, self)
+                return httpx.Response(200, json={"prompt_id": pid})
+
+            if path == "/queue":
+                self.queue_requests += 1
+                if self.connect_error_on_queue:
+                    raise httpx.ConnectError("mock queue connect error", request=request)
+                return httpx.Response(
+                    200,
+                    json={
+                        "queue_running": list(self.queue_running),
+                        "queue_pending": list(self.queue_pending),
+                    },
+                )
+
+            if path.startswith("/history/"):
+                pid = path.split("/history/", 1)[1]
+                self.history_requests.append(pid)
+                data = {pid: self.history[pid]} if pid in self.history else {}
+                return httpx.Response(200, json=data)
+
+            if path == "/free":
+                body = json.loads(request.content.decode("utf-8")) if request.content else {}
+                self.free_requests.append({"url": str(request.url), "body": body})
+                if self.connect_error_on_free:
+                    raise httpx.ConnectError("mock free connect error", request=request)
+                return httpx.Response(200, json={})
+
+            return httpx.Response(404, json={"error": f"unmocked path {path}"})
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
+
+
+class _QueueAgent:
+    """Minimal agent providing a running TaskQueue for schedule_task tests."""
+
+    def __init__(self, root: Path) -> None:
+        self.queue = TaskQueue(root)
+        self.queue._running = True
+        self._task_handlers: Dict[str, Any] = {}
+        self._firewall_profile = None
+
+    def schedule_task(self, task_type: str, data: Dict[str, Any], priority: Any, delay_seconds: int = 0):
+        return self.queue.schedule(
+            task_type=task_type,
+            data=data,
+            priority=priority,
+            scheduled_at=None,
+        )
+
+
+class _ApprovalPerson:
+    """Stub UI surface recording any approval requests and auto-resolving them."""
+
+    def __init__(self, answer: bool = True) -> None:
+        self.answer = answer
+        self.asked: List[Dict[str, Any]] = []
+        self.has_clients = True
+
+    async def broadcast_event(self, event: str, payload: Dict[str, Any]) -> None:
+        pass
+
+
+class _StubService:
+    def __init__(self, person: _ApprovalPerson) -> None:
+        self.local_api = person
+
+    async def announce_schedule_approval_request(self, request_id: str, **kw: Any) -> None:
+        self.local_api.asked.append(kw)
+        core_tools.resolve_schedule_approval(request_id, self.local_api.answer)
+
+    async def announce_schedule_approval_closed(self, **kw: Any) -> None:
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _isolated_card_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    home = tmp_path / "dpc-home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setattr(base_mod, "DPC_HOME", home)
+    monkeypatch.setattr(base_mod, "resolve_binary", lambda config: Path("llama-server.exe"))
+    monkeypatch.setattr(base_mod, "_total_vram_mib", lambda: None)
+    monkeypatch.setattr(base_mod, "_free_vram_mib", lambda **_: 30000)
+    monkeypatch.setattr(card_lease, "_LEASE_POLL_S", 0.005)
+    monkeypatch.setattr(base_mod, "_LEASE_ASK_AGAIN_S", 0.02)
+    monkeypatch.setattr(base_mod, "_SWAP_POLL_S", 0.005)
+    monkeypatch.setattr(cf, "_STOP_CHECK_S", 0.02)
+    monkeypatch.setattr(cf, "POLL_INTERVAL_SEC", 0.05)
+    monkeypatch.setattr(cf, "_SUBMIT_READY_WAIT_S", 2.0)
+
+    swap(True)
+    _ACTIVE_SUPERVISORS.clear()
+    base_mod._CARD_CLAIMS.clear()
+    core_tools._pending_schedule_approvals.clear()
+    set_comfyui_idle_unload_source(None)
+    reset_comfyui_coordinator_for_tests()
+
+    yield home
+
+    reset_comfyui_coordinator_for_tests()
+    set_comfyui_idle_unload_source(None)
+    core_tools._pending_schedule_approvals.clear()
+    base_mod._CARD_CLAIMS.clear()
+    _ACTIVE_SUPERVISORS.clear()
+    base_mod.bind_local_engine_settings(None)
+    base_mod.bind_owner_loop(None)
+
+
+def _make_ctx(
+    tmp_path: Path,
+    *,
+    agent_id: str = "agent-a",
+    conversation_id: str = "chat-1",
+    turn_id: str = "turn-1",
+    turn_class: str = "owner",
+    message_source: str = "ui",
+    dpc_service: Any = None,
+    loop: Optional[asyncio.AbstractEventLoop] = None,
+) -> ToolContext:
+    root = tmp_path / "agents" / agent_id
+    (root / "logs").mkdir(parents=True, exist_ok=True)
+    ctx = ToolContext(
+        agent_root=root,
+        current_task_id=conversation_id,
+        conversation_id=conversation_id,
+        turn_class=turn_class,
+        message_source=message_source,
+        dpc_service=dpc_service,
+        agent_event_loop=loop,
+    )
+    ctx.turn_id = turn_id
+    return ctx
+
+
+def _install_coordinator(
+    monkeypatch: pytest.MonkeyPatch,
+    server: FakeComfyServer,
+    *,
+    vram_free_fn: Optional[Callable[..., Optional[int]]] = None,
+    poll_s: float = 0.05,
+    vram_free_timeout_s: float = 0.5,
+    vram_poll_s: float = 0.02,
+    no_probe_grace_s: float = 0.02,
+) -> tuple[ComfyUICardCoordinator, httpx.AsyncClient]:
+    client = server.make_client()
+    monkeypatch.setattr(cf, "_get_client", lambda: client)
+    coord = ComfyUICardCoordinator(
+        client_getter=lambda: client,
+        vram_free_fn=vram_free_fn or (lambda while_stopping=False: 30000),
+        poll_s=poll_s,
+        vram_free_timeout_s=vram_free_timeout_s,
+        vram_poll_s=vram_poll_s,
+        no_probe_grace_s=no_probe_grace_s,
+    )
+    reset_comfyui_coordinator_for_tests(coordinator=coord)
+    return coord, client
+
+
+def _mark_done_on_prompt(outputs: Optional[List[Dict[str, Any]]] = None):
+    items = outputs if outputs is not None else [{"filename": "out_00001_.png", "subfolder": ""}]
+
+    def _cb(pid: str, _body: Dict[str, Any], srv: FakeComfyServer) -> None:
+        srv.history[pid] = {
+            "status": {"status_str": "success", "completed": True, "messages": []},
+            "outputs": {"9": {"images": items}},
+        }
+
+    return _cb
+
+
+# ── 1. Local-LLM turn D51 deferral + swap after turn ends ────────────────────
+
+
+@pytest.mark.asyncio
+async def test_local_llm_turn_defers_submit_and_refuses_self_wait_then_swaps_after_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loop = asyncio.get_running_loop()
+    server = FakeComfyServer()
+    prompt_seen = asyncio.Event()
+
+    def on_prompt(pid: str, _body: Dict[str, Any], srv: FakeComfyServer) -> None:
+        srv.queue_running = [[0, pid, {}, {}, []]]
+        prompt_seen.set()
+
+    server.on_prompt = on_prompt
+    coord, client = _install_coordinator(monkeypatch, server)
+
+    sup = LlamaServerSupervisor("qwen-local", {"gguf_path": "D:/models/qwen.gguf"})
+    _fake_child(sup)
+    await sup.ensure_running()
+    _ACTIVE_SUPERVISORS[sup.alias] = sup
+
+    drain_whys: List[Optional[str]] = []
+    stop_whys: List[Optional[str]] = []
+    orig_drain = sup.drain
+    orig_stop = sup.stop
+
+    async def spy_drain(timeout: Optional[float] = 120.0, why: Optional[str] = None, **kw: Any):
+        drain_whys.append(why)
+        return await orig_drain(timeout=timeout, why=why, **kw)
+
+    async def spy_stop():
+        stop_whys.append(sup._stop_why)
+        return await orig_stop()
+
+    monkeypatch.setattr(sup, "drain", spy_drain)
+    monkeypatch.setattr(sup, "stop", spy_stop)
+
+    ctx = _make_ctx(tmp_path, loop=loop)
+    try:
+        async with card_held_for(sup.alias, "accepted_request", agent_id="agent-a", conversation_id="chat-1"):
+            assert current_card_hold() is not None
+
+            t0 = time.monotonic()
+            submit_out = await asyncio.to_thread(
+                cf.comfyui_submit, ctx, workflow_json=SIMPLE_WORKFLOW
+            )
+            submit_dt = time.monotonic() - t0
+
+            assert submit_dt < 1.5, "comfyui_submit must not deadlock while turn holds card"
+            assert submit_out.startswith("Queued for GPU card (job_id=comfy_"), submit_out
+            assert "comfyui_job_id" in submit_out
+            assert "check_back" in submit_out
+            assert sup.alias in submit_out
+            assert len(server.prompt_requests) == 0, "no POST /prompt while local LLM turn holds card"
+
+            m = re.search(r"job_id=(comfy_[0-9a-f]{12})", submit_out)
+            assert m is not None
+            job_id = m.group(1)
+
+            t1 = time.monotonic()
+            wait_out = await asyncio.to_thread(cf.comfyui_wait, ctx, job_id, 60)
+            wait_dt = time.monotonic() - t1
+
+            assert wait_dt < 1.0, "comfyui_wait must refuse self-wait immediately"
+            assert "check_back" in wait_out and "comfyui_job_id" in wait_out
+            assert sup.alias in wait_out
+            assert len(server.prompt_requests) == 0
+
+        # Turn ended: coordinator swaps idle LLM off the card and runs the queued job.
+        await asyncio.wait_for(prompt_seen.wait(), BOUND)
+        job = coord.get_job(job_id)
+        assert job is not None
+        await until(lambda: job.state == "running" and job.prompt_id is not None)
+        assert coord.card_lease.granted is True
+        assert drain_whys == ["swap"]
+        assert stop_whys == ["swap"]
+        assert sup not in base_mod._CARD_CLAIMS
+
+        # Lease stays held while ComfyUI renders until /history reports success.
+        await asyncio.sleep(0.08)
+        assert coord.card_lease.granted is True
+        assert job.state == "running"
+
+        pid = job.prompt_id
+        assert pid is not None
+        server.queue_running = []
+        server.history[pid] = {
+            "status": {"status_str": "success", "completed": True, "messages": []},
+            "outputs": {"9": {"images": [{"filename": "render_00001_.png", "subfolder": "sub"}]}},
+        }
+        await until(lambda: job.state == "done")
+
+        by_job_id = await asyncio.to_thread(cf.comfyui_check, ctx, job_id)
+        by_prompt_id = await asyncio.to_thread(cf.comfyui_check, ctx, pid)
+        assert by_job_id == "Done. outputs=sub/render_00001_.png"
+        assert by_prompt_id == "Done. outputs=sub/render_00001_.png"
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+# ── 2. Cloud / free card immediate submit + warm reuse ───────────────────────
+
+
+@pytest.mark.asyncio
+async def test_free_card_submits_immediately_and_reuses_warm_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loop = asyncio.get_running_loop()
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt()
+    coord, client = _install_coordinator(monkeypatch, server)
+    ctx = _make_ctx(tmp_path, loop=loop)
+
+    try:
+        assert current_card_hold() is None
+        out1 = await asyncio.to_thread(cf.comfyui_submit, ctx, workflow_json=SIMPLE_WORKFLOW)
+        assert out1.startswith("Queued. prompt_id=pid-1 (job_id=comfy_"), out1
+        jid1 = re.search(r"job_id=(comfy_[0-9a-f]{12})", out1).group(1)
+
+        snap = card_lease.queue_snapshot()
+        assert snap["free"] is False
+        assert snap["holder"] is not None
+        assert snap["holder"]["client"] == "external:comfyui-local"
+        assert snap["holder"]["kind"] == "external"
+        assert snap["holder"]["engine"] == "comfyui"
+        assert snap["holder"]["display"] == "ComfyUI"
+
+        job1 = coord.get_job(jid1)
+        await until(lambda: job1.state == "done")
+        lease_before = coord.card_lease
+        assert lease_before.granted is True
+        assert len(server.free_requests) == 0
+
+        out2 = await asyncio.to_thread(cf.comfyui_submit, ctx, workflow_json=SIMPLE_WORKFLOW)
+        assert out2.startswith("Queued. prompt_id=pid-2 (job_id=comfy_"), out2
+        jid2 = re.search(r"job_id=(comfy_[0-9a-f]{12})", out2).group(1)
+        job2 = coord.get_job(jid2)
+        await until(lambda: job2.state == "done")
+
+        assert coord.card_lease is lease_before
+        assert coord.card_lease.granted is True
+        assert len(server.free_requests) == 0, "warm lease must be reused without POST /free"
+        assert len(server.prompt_requests) == 2
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+# ── 3. on_yield & bounded VRAM release verification (POST /free) ─────────────
+
+
+@pytest.mark.asyncio
+async def test_yield_refuses_while_active_job_present(monkeypatch: pytest.MonkeyPatch):
+    server = FakeComfyServer()
+    coord, client = _install_coordinator(monkeypatch, server)
+    try:
+        coord._last_api_url = cf.DEFAULT_API_URL
+        coord._active_job = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW)
+        outcome = await coord._yield_card("swap")
+        assert outcome == "refused"
+        assert server.free_requests == []
+    finally:
+        coord._active_job = None
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("section", ["queue_running", "queue_pending"])
+async def test_yield_refuses_when_browser_queue_non_empty(
+    monkeypatch: pytest.MonkeyPatch, section: str
+):
+    server = FakeComfyServer()
+    setattr(server, section, [[0, "browser-pid", {}, {}, []]])
+    coord, client = _install_coordinator(monkeypatch, server)
+    try:
+        coord._last_api_url = cf.DEFAULT_API_URL
+        coord._active_job = None
+        outcome = await coord._yield_card("swap")
+        assert outcome == "refused"
+        assert server.free_requests == []
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_yield_posts_free_and_polls_vram_until_drop_reached(monkeypatch: pytest.MonkeyPatch):
+    server = FakeComfyServer()
+    readings = iter([2000, 2050, 2100, 2400])
+
+    def vram_probe(while_stopping: bool = False) -> int:
+        return next(readings, 2400)
+
+    coord, client = _install_coordinator(
+        monkeypatch, server, vram_free_fn=vram_probe, vram_free_timeout_s=1.0, vram_poll_s=0.02
+    )
+    try:
+        coord._last_api_url = cf.DEFAULT_API_URL
+        coord._warm_loaded = True
+        outcome = await coord._yield_card("swap")
+        assert outcome == "let_go"
+        assert len(server.free_requests) == 1
+        assert server.free_requests[0]["body"] == {"unload_models": True, "free_memory": True}
+        assert coord._warm_loaded is False
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("free_before", [29000, 5000])
+async def test_yield_baseline_tolerance_path(monkeypatch: pytest.MonkeyPatch, free_before: int):
+    server = FakeComfyServer()
+    readings = iter([free_before, 29100])
+
+    def vram_probe(while_stopping: bool = False) -> int:
+        return next(readings, 29100)
+
+    coord, client = _install_coordinator(
+        monkeypatch, server, vram_free_fn=vram_probe, vram_free_timeout_s=0.5, vram_poll_s=0.02
+    )
+    try:
+        coord._last_api_url = cf.DEFAULT_API_URL
+        coord._vram_free_before_use = 30000
+        coord._warm_loaded = True
+        outcome = await coord._yield_card("swap")
+        assert outcome == "let_go"
+        assert len(server.free_requests) == 1
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_yield_timeout_returns_could_not_let_go_and_keeps_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt()
+    # Baseline before warm load is 30000 MiB; once loaded, free VRAM drops to 2000 MiB
+    # and never rises after POST /free -> timeout must return "could_not_let_go".
+    readings = iter([30000])
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        vram_free_fn=lambda while_stopping=False: next(readings, 2000),
+        vram_free_timeout_s=0.08,
+        vram_poll_s=0.02,
+    )
+    try:
+        job = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW)
+        await coord.enqueue(job)
+        await until(lambda: job.state == "done")
+        assert coord.card_lease.granted is True
+
+        contender = FakeClient("music:yue2", kind="music", engine="yue2.cpp", vram_mib=16000)
+        with pytest.raises(LeaseWaitedTooLong):
+            await contender.lease.acquire("music job", wait_s=0.12)
+
+        assert coord.card_lease.granted is True, "failed VRAM release must keep lease granted"
+        assert len(server.free_requests) >= 1
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_on", ["queue", "free"])
+async def test_yield_connect_error_returns_nothing_to_give(
+    monkeypatch: pytest.MonkeyPatch, fail_on: str
+):
+    server = FakeComfyServer()
+    if fail_on == "queue":
+        server.connect_error_on_queue = True
+    else:
+        server.connect_error_on_free = True
+    coord, client = _install_coordinator(monkeypatch, server)
+    try:
+        coord._last_api_url = cf.DEFAULT_API_URL
+        coord._warm_loaded = True
+        outcome = await coord._yield_card("swap")
+        assert outcome == "nothing_to_give"
+        assert coord._warm_loaded is False
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_yield_non_nvidia_probe_none_waits_grace_and_returns_let_go(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    server = FakeComfyServer()
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        vram_free_fn=lambda while_stopping=False: None,
+        no_probe_grace_s=0.05,
+    )
+    try:
+        coord._last_api_url = cf.DEFAULT_API_URL
+        coord._warm_loaded = True
+        t0 = time.monotonic()
+        outcome = await coord._yield_card("swap")
+        elapsed = time.monotonic() - t0
+        assert outcome == "let_go"
+        assert elapsed >= 0.04
+        assert len(server.free_requests) == 1
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+# ── 4. Idle unload timer & browser protection & 0 = never ───────────────────
+
+
+@pytest.mark.asyncio
+async def test_idle_unload_timer_frees_vram_and_releases_lease(monkeypatch: pytest.MonkeyPatch):
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt()
+    readings = iter([30000, 5000, 29500])
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        vram_free_fn=lambda while_stopping=False: next(readings, 29500),
+    )
+    set_comfyui_idle_unload_source(lambda: 0.05)
+    try:
+        job = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW)
+        await coord.enqueue(job)
+        await until(lambda: job.state == "done")
+        assert coord.card_lease.granted is True
+
+        await until(lambda: not coord.card_lease.granted)
+        assert len(server.free_requests) == 1
+        assert server.free_requests[0]["body"] == {"unload_models": True, "free_memory": True}
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_idle_unload_skips_when_browser_queue_non_empty(monkeypatch: pytest.MonkeyPatch):
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt()
+    coord, client = _install_coordinator(monkeypatch, server)
+    set_comfyui_idle_unload_source(lambda: 0.05)
+    try:
+        job = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW)
+        await coord.enqueue(job)
+        await until(lambda: job.state == "done")
+
+        # Browser starts a manual render before the idle timer fires.
+        server.queue_running = [[0, "browser-render", {}, {}, []]]
+        await asyncio.sleep(0.15)
+        assert server.free_requests == []
+        assert coord.card_lease.granted is True
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_idle_unload_zero_never_unloads(monkeypatch: pytest.MonkeyPatch):
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt()
+    coord, client = _install_coordinator(monkeypatch, server)
+    set_comfyui_idle_unload_source(lambda: 0.0)
+    try:
+        job = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW)
+        await coord.enqueue(job)
+        await until(lambda: job.state == "done")
+        await asyncio.sleep(0.15)
+
+        assert coord._idle_task is None
+        assert server.free_requests == []
+        assert coord.card_lease.granted is True
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+# ── 5. Remote api_url bypasses local card lease ──────────────────────────────
+
+
+def test_is_local_comfyui_url():
+    assert is_local_comfyui_url("http://127.0.0.1:8188") is True
+    assert is_local_comfyui_url("http://localhost:8189") is True
+    assert is_local_comfyui_url("http://192.168.1.50:8188") is False
+
+
+@pytest.mark.asyncio
+async def test_remote_api_url_bypasses_local_card_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loop = asyncio.get_running_loop()
+    server = FakeComfyServer()
+    coord, client = _install_coordinator(monkeypatch, server)
+    ctx = _make_ctx(tmp_path, loop=loop)
+
+    busy = FakeClient("music:yue2", kind="music", engine="yue2.cpp", outcome="refused")
+    await busy.lease.acquire("music job", wait_s=BOUND)
+    try:
+        out = await asyncio.to_thread(
+            cf.comfyui_submit,
+            ctx,
+            workflow_json=SIMPLE_WORKFLOW,
+            api_url="http://192.168.1.50:8188",
+        )
+        assert out.startswith("Queued. prompt_id=pid-1"), out
+        assert "job_id=" not in out
+        assert coord.card_lease.granted is False
+        assert len(coord._jobs_by_id) == 0
+        assert len(server.prompt_requests) == 1
+        assert server.prompt_requests[0]["url"] == "http://192.168.1.50:8188/prompt"
+    finally:
+        busy.lease.release("done")
+        await coord.shutdown()
+        await client.aclose()
+
+
+# ── 6. check_back permission, schedule_task exemption, approval text, Stop ───
+
+
+def test_with_check_back_adds_schedule_task_only_for_comfyui_or_music():
+    assert music_tools.with_check_back({"comfyui_submit"}) == {"comfyui_submit", "schedule_task"}
+    assert music_tools.with_check_back({"comfyui_check"}) == {"comfyui_check", "schedule_task"}
+    assert music_tools.with_check_back({"comfyui_wait"}) == {"comfyui_wait", "schedule_task"}
+    assert music_tools.with_check_back({"read_file"}) == {"read_file"}
+    assert music_tools.with_check_back(None) is None
+
+
+@pytest.mark.asyncio
+async def test_schedule_task_exemption_and_return_only_for_comfyui_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loop = asyncio.get_running_loop()
+    server = FakeComfyServer()
+    coord, client = _install_coordinator(monkeypatch, server)
+    person = _ApprovalPerson(answer=True)
+    service = _StubService(person)
+
+    ctx_owner = _make_ctx(tmp_path, agent_id="agent-a", conversation_id="chat-1", loop=loop, dpc_service=service)
+    ctx_owner._agent = _QueueAgent(ctx_owner.agent_root)
+
+    own_job = ComfyUIJob(
+        job_id="comfy_aaaaaaaaaaaa",
+        api_url=cf.DEFAULT_API_URL,
+        workflow_api=SIMPLE_WORKFLOW,
+        workflow_label="wf.json",
+        effective_params_note="",
+        agent_id="agent-a",
+        conversation_id="chat-1",
+        turn_id="turn-1",
+        eta_s=75.0,
+        state="queued",
+    )
+    foreign_agent_job = ComfyUIJob(
+        job_id="comfy_bbbbbbbbbbbb",
+        api_url=cf.DEFAULT_API_URL,
+        workflow_api=SIMPLE_WORKFLOW,
+        workflow_label="wf.json",
+        effective_params_note="",
+        agent_id="agent-b",
+        conversation_id="chat-1",
+        turn_id="turn-1",
+        state="queued",
+    )
+    foreign_chat_job = ComfyUIJob(
+        job_id="comfy_cccccccccccc",
+        api_url=cf.DEFAULT_API_URL,
+        workflow_api=SIMPLE_WORKFLOW,
+        workflow_label="wf.json",
+        effective_params_note="",
+        agent_id="agent-a",
+        conversation_id="chat-2",
+        turn_id="turn-1",
+        state="queued",
+    )
+    done_job = ComfyUIJob(
+        job_id="comfy_dddddddddddd",
+        api_url=cf.DEFAULT_API_URL,
+        workflow_api=SIMPLE_WORKFLOW,
+        workflow_label="wf.json",
+        effective_params_note="",
+        agent_id="agent-a",
+        conversation_id="chat-1",
+        turn_id="turn-1",
+        state="done",
+    )
+    for j in (own_job, foreign_agent_job, foreign_chat_job, done_job):
+        coord._jobs_by_id[j.job_id] = j
+
+    try:
+        # _schedule_task_approval direct checks (return_only=False)
+        res_own = core_tools._schedule_task_approval(
+            ctx_owner,
+            {"task_type": "check_back", "task_data": json.dumps({"comfyui_job_id": own_job.job_id})},
+        )
+        assert isinstance(res_own, owner_approval.Exempt)
+
+        for foreign in (foreign_agent_job, foreign_chat_job, done_job):
+            res_other = core_tools._schedule_task_approval(
+                ctx_owner,
+                {"task_type": "check_back", "task_data": json.dumps({"comfyui_job_id": foreign.job_id})},
+            )
+            assert isinstance(res_other, owner_approval.ToolAsks)
+
+        # schedule_task_music_return_only=True path
+        ctx_owner.schedule_task_music_return_only = True
+        assert isinstance(
+            core_tools._schedule_task_approval(
+                ctx_owner,
+                {"task_type": "check_back", "task_data": json.dumps({"comfyui_job_id": own_job.job_id})},
+            ),
+            owner_approval.Exempt,
+        )
+
+        # Refuses non-check_back and foreign/done jobs cleanly with nothing queued
+        non_cb = await asyncio.to_thread(
+            core_tools.schedule_task, ctx_owner, "reminder", json.dumps({"text": "hi"}), 10
+        )
+        assert non_cb == music_tools.SCHEDULE_RETURN_ONLY_REFUSAL
+
+        for foreign in (foreign_agent_job, foreign_chat_job, done_job):
+            refused = await asyncio.to_thread(
+                core_tools.schedule_task,
+                ctx_owner,
+                "check_back",
+                json.dumps({"comfyui_job_id": foreign.job_id}),
+                10,
+            )
+            assert refused.startswith(music_tools.SCHEDULE_RETURN_ONLY_REFUSAL)
+
+        assert ctx_owner._agent.queue._queue == []
+
+        # Own unfinished job: schedules cleanly, core-composes text and delay_seconds
+        scheduled_out = await asyncio.to_thread(
+            core_tools.schedule_task,
+            ctx_owner,
+            "check_back",
+            json.dumps({"comfyui_job_id": own_job.job_id, "text": "ignored custom text"}),
+            5,
+        )
+        assert scheduled_out.startswith("✓ Scheduled task"), scheduled_out
+        assert person.asked == []
+        [task] = ctx_owner._agent.queue._queue
+        assert task.data["comfyui_job_id"] == own_job.job_id
+        assert task.data["text"] == cf.comfyui_return_text(own_job)
+        expected_delay = cf.comfyui_check_back_delay_s(own_job)
+        assert expected_delay == 100
+        assert f"delay={expected_delay}s" in scheduled_out
+        assert cf.comfyui_check_back_delay_s(foreign_agent_job) == COMFYUI_UNKNOWN_ETA_S + 25
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cancel_comfyui_jobs_of_stopped_turn_and_loop_stop_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loop = asyncio.get_running_loop()
+    server = FakeComfyServer()
+    coord, client = _install_coordinator(monkeypatch, server)
+    ctx = _make_ctx(tmp_path, loop=loop)
+
+    q_t1 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, agent_id="agent-a", conversation_id="chat-1", turn_id="t1")
+    r_t1 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, agent_id="agent-a", conversation_id="chat-1", turn_id="t1")
+    r_t1.state = "running"
+    q_t2 = new_comfyui_job(cf.DEFAULT_API_URL, SIMPLE_WORKFLOW, agent_id="agent-a", conversation_id="chat-1", turn_id="t2")
+
+    for j in (q_t1, r_t1, q_t2):
+        coord._jobs_by_id[j.job_id] = j
+    ctx._comfyui_turns = {"t1": "agent-a", "t2": "agent-a"}
+
+    try:
+        assert cf.cancel_comfyui_jobs_of_stopped_turn(ctx, "t1") == 1
+        assert q_t1.state == "cancelled"
+        assert q_t1.error == "Cancelled when turn stopped."
+        assert r_t1.state == "running", "running job must NOT be cancelled"
+        assert q_t2.state == "queued", "other turn's queued job must NOT be cancelled"
+
+        # Now verify loop.py stop hook invokes cancel_comfyui_jobs_of_stopped_turn on Stop.
+        # Clear ctx.turn_id so _turn_context(ctx) reads run_llm_loop's SPAWN_ORIGIN turn_id.
+        ctx.turn_id = None
+        reg = ToolRegistry(agent_root=ctx.agent_root)
+        reg.set_context(ctx)
+        stop = asyncio.Event()
+        kill = asyncio.Event()
+
+        busy = FakeClient("music:yue2", kind="music", engine="yue2.cpp", outcome="refused")
+        await busy.lease.acquire("music job", wait_s=BOUND)
+        orig_wait_for_ready = coord.wait_for_ready
+
+        async def _wait_then_stop(job, timeout_s, **kw):
+            await orig_wait_for_ready(job, 0.03, **kw)
+            stop.set()
+
+        monkeypatch.setattr(coord, "wait_for_ready", _wait_then_stop)
+
+        class _ScriptedLlm:
+            def __init__(self) -> None:
+                self.n = 0
+
+            async def chat(self, messages, tools=None, **kw):
+                self.n += 1
+                if self.n == 1:
+                    return (
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "comfyui_submit",
+                                        "arguments": json.dumps({"workflow_json": SIMPLE_WORKFLOW}),
+                                    },
+                                }
+                            ],
+                        },
+                        {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    )
+                return (
+                    {"role": "assistant", "content": "Stopped.", "tool_calls": []},
+                    {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                )
+
+        try:
+            text, _usage, trace = await asyncio.wait_for(
+                run_llm_loop(
+                    messages=[{"role": "user", "content": "render something"}],
+                    tools=reg,
+                    llm=_ScriptedLlm(),
+                    agent_root=ctx.agent_root,
+                    emit_progress=lambda *a, **k: None,
+                    task_id="chat-1",
+                    conversation_id="chat-1",
+                    stop_event=stop,
+                    kill_event=kill,
+                ),
+                BOUND,
+            )
+        finally:
+            busy.lease.release("done")
+
+        assert trace["turn_end"] == "stopped" and text == "Stopped."
+        submitted = [j for j in coord._jobs_by_id.values() if j.job_id not in (q_t1.job_id, r_t1.job_id, q_t2.job_id)]
+        assert len(submitted) == 1
+        assert submitted[0].state == "cancelled"
+        assert submitted[0].error == "Cancelled when turn stopped."
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+def test_comfyui_submit_approval_cost_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    assert "GPU card" in cf.COMFYUI_CARD_COST_LINE
+    assert owner_approval.GPU_CARD_COST_LINE != cf.COMFYUI_CARD_COST_LINE
+    assert "does not occupy the local GPU card" in cf.REMOTE_COMFYUI_COST_LINE
+
+    ctx = _make_ctx(tmp_path)
+    local_ask = cf._comfyui_submit_approval(ctx, {"workflow_json": SIMPLE_WORKFLOW, "prompt": "a tree"})
+    assert isinstance(local_ask, owner_approval.Ask)
+    assert local_ask.cost == cf.COMFYUI_CARD_COST_LINE
+    assert "a tree" in local_ask.details
+
+    # Non-owner requests are restricted to DEFAULT_API_URL by _comfyui_foreign_refusal.
+    foreign_refuse = cf._comfyui_submit_approval(
+        ctx, {"workflow_json": SIMPLE_WORKFLOW, "api_url": "http://192.168.1.50:8188"}
+    )
+    assert isinstance(foreign_refuse, owner_approval.Refuse)
+
+    # When DEFAULT_API_URL is a remote host, _comfyui_submit_approval emits REMOTE_COMFYUI_COST_LINE.
+    monkeypatch.setattr(cf, "DEFAULT_API_URL", "http://192.168.1.50:8188")
+    remote_ask = cf._comfyui_submit_approval(ctx, {"workflow_json": SIMPLE_WORKFLOW})
+    assert isinstance(remote_ask, owner_approval.Ask)
+    assert remote_ask.cost == cf.REMOTE_COMFYUI_COST_LINE
+
+
+# ── 7. comfyui_wait reliability fixes ────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_comfyui_wait_exits_immediately_when_prompt_disappears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loop = asyncio.get_running_loop()
+    server = FakeComfyServer()
+    coord, client = _install_coordinator(monkeypatch, server)
+    ctx = _make_ctx(tmp_path, loop=loop)
+    try:
+        t0 = time.monotonic()
+        out = await asyncio.to_thread(
+            cf.comfyui_wait, ctx, "missing-pid", 60, "http://192.168.1.50:8188"
+        )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, f"comfyui_wait spun instead of exiting immediately ({elapsed:.2f}s)"
+        assert "disappeared from ComfyUI queue" in out
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_comfyui_wait_non_success_non_error_status_returns_explicit_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loop = asyncio.get_running_loop()
+    server = FakeComfyServer()
+    server.history["pid-cancelled"] = {"status": {"status_str": "cancelled"}, "outputs": {}}
+    coord, client = _install_coordinator(monkeypatch, server)
+    ctx = _make_ctx(tmp_path, loop=loop)
+    try:
+        out = await asyncio.to_thread(
+            cf.comfyui_wait, ctx, "pid-cancelled", 60, "http://192.168.1.50:8188"
+        )
+        assert out is not None
+        assert out == "Error: ComfyUI finished with status 'cancelled'"
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_comfyui_wait_stops_cleanly_on_turn_stop_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loop = asyncio.get_running_loop()
+    server = FakeComfyServer()
+    server.queue_running = [[0, "pid-running", {}, {}, []]]
+    coord, client = _install_coordinator(monkeypatch, server)
+    ctx = _make_ctx(tmp_path, loop=loop)
+    ctx.turn_stop_event = asyncio.Event()
+    try:
+        wait_task = asyncio.create_task(
+            asyncio.to_thread(cf.comfyui_wait, ctx, "pid-running", 60, "http://192.168.1.50:8188")
+        )
+        await until(lambda: len(server.history_requests) >= 1)
+        ctx.turn_stop_event.set()
+        t0 = time.monotonic()
+        out = await asyncio.wait_for(wait_task, BOUND)
+        assert time.monotonic() - t0 < 1.0
+        assert out == "Stopped while waiting for ComfyUI."
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+# ── 8. settings.py seeded [comfyui] idle_unload_s ────────────────────────────
+
+
+def test_settings_comfyui_idle_unload_s(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    s_fresh = Settings(fresh)
+    assert s_fresh.get_comfyui_idle_unload_s() == 300.0
+
+    parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
+    parser.read(fresh / "config.ini", encoding="utf-8")
+    assert parser["comfyui"]["idle_unload_s"] == "300"
+
+    # Existing config.ini lacking [comfyui] gets idle_unload_s seeded without clobbering existing keys
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    (existing / "config.ini").write_text(
+        f"[hub]\nurl = http://localhost:8000\n\n[{_MARK_SECTION}]\n{_MARK_KEY} = {_MARK_VALUE}\n",
+        encoding="utf-8",
+    )
+    s_existing = Settings(existing)
+    assert s_existing.get_comfyui_idle_unload_s() == 300.0
+    p_existing = configparser.ConfigParser(inline_comment_prefixes=("#",))
+    p_existing.read(existing / "config.ini", encoding="utf-8")
+    assert p_existing["comfyui"]["idle_unload_s"] == "300"
+    assert p_existing["hub"]["url"] == "http://localhost:8000"
+
+    # "0" -> 0.0 (never unload)
+    zero_dir = tmp_path / "zero"
+    zero_dir.mkdir()
+    (zero_dir / "config.ini").write_text(
+        f"[comfyui]\nidle_unload_s = 0\n\n[{_MARK_SECTION}]\n{_MARK_KEY} = {_MARK_VALUE}\n",
+        encoding="utf-8",
+    )
+    assert Settings(zero_dir).get_comfyui_idle_unload_s() == 0.0
+
+    # "invalid" -> logs warning and falls back to 300.0
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    (bad_dir / "config.ini").write_text(
+        f"[comfyui]\nidle_unload_s = invalid\n\n[{_MARK_SECTION}]\n{_MARK_KEY} = {_MARK_VALUE}\n",
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.WARNING):
+        val = Settings(bad_dir).get_comfyui_idle_unload_s()
+    assert val == 300.0
+    assert any("[comfyui] idle_unload_s is unreadable" in rec.message for rec in caplog.records)

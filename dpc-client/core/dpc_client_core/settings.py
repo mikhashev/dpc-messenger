@@ -172,6 +172,8 @@ _SEEDED_KEYS: Dict[tuple, tuple] = {
         'true', 'Align generated vocal takes\' known lyrics to audio with local Whisper to create timed .lrc lyrics'),
     ('music', 'default_engine'): (
         'yue2', 'Default music generation engine for new jobs (yue2 or acestep)'),
+    ('comfyui', 'idle_unload_s'): (
+        '300', 'Unload ComfyUI models via POST /free (frees VRAM) after this many idle seconds; 0 = never'),
 }
 
 
@@ -694,6 +696,10 @@ class Settings:
             'cpu_max_s': _SEEDED_KEYS[('local_transcription', 'cpu_max_s')][0],  # The CPU takes a transcription only when its estimate is within this many seconds; 0 = never use the CPU
             'cpu_max_audio_s': _SEEDED_KEYS[('local_transcription', 'cpu_max_audio_s')][0],  # Audio longer than this never goes to the CPU; 0 = never use the CPU
             'cpu_contention_factor': _SEEDED_KEYS[('local_transcription', 'cpu_contention_factor')][0]  # The CPU's estimate is multiplied by this while the CPU computes something else
+        }
+
+        self._config['comfyui'] = {
+            'idle_unload_s': _SEEDED_KEYS[('comfyui', 'idle_unload_s')][0]  # Unload ComfyUI models via POST /free (frees VRAM) after this many idle seconds; 0 = never
         }
 
         self._config['vision'] = {
@@ -2105,6 +2111,21 @@ class Settings:
             value = float(str(raw).strip())
         except (TypeError, ValueError):
             logger.warning("[local_transcription] idle_unload_s is unreadable (%r); using %s", raw, default)
+            return float(default)
+        return value if value > 0 else 0.0
+
+    def get_comfyui_idle_unload_s(self) -> float:
+        """`[comfyui] idle_unload_s`: seconds after the last ComfyUI job before models
+        are unloaded via POST /free to free the card. 0 = never. The default is the
+        seed table's (`_SEEDED_KEYS`, 300)."""
+        default = _SEEDED_KEYS[('comfyui', 'idle_unload_s')][0]
+        raw = self.get('comfyui', 'idle_unload_s', default)
+        try:
+            value = float(str(raw).strip())
+            if not math.isfinite(value):
+                raise ValueError(raw)
+        except (TypeError, ValueError):
+            logger.warning("[comfyui] idle_unload_s is unreadable (%r); using %s", raw, default)
             return float(default)
         return value if value > 0 else 0.0
 

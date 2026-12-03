@@ -186,10 +186,15 @@ def _no_card_claims_cross_tests():
     test's start would be refused by an alias that only existed in the last one.
     The holds on an alias, the callers' last calls, the card queue, the slot queue and what a swap
     leaves behind are module state beside it, cleared for the same reason; so are the card leases,
-    their line and their yields (ADR-052)."""
+    their line and their yields (ADR-052), and the ComfyUI card coordinator."""
+    import sys
     from dpc_client_core.managers import card_lease, llama_server_supervisor
 
     def clear():
+        comfyui_mod = sys.modules.get("dpc_client_core.managers.comfyui_card")
+        if comfyui_mod is not None:
+            comfyui_mod.reset_comfyui_coordinator_for_tests()
+            comfyui_mod.set_comfyui_idle_unload_source(None)
         card_lease._CARD_LEASES.clear()
         card_lease._LEASE_LINE.clear()
         card_lease._YIELDS.clear()

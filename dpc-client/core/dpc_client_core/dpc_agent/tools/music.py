@@ -1304,9 +1304,10 @@ SCHEDULE_RETURN_ONLY_REFUSAL = (
 
 
 def with_check_back(allowed: Optional[set]) -> Optional[set]:
-    """The allowed tools with `schedule_task` added wherever a music tool is allowed (D49):
-    check_back is the only way back to a job. None (no gate) stays None."""
-    if allowed is None or not (allowed & MUSIC_TOOL_NAMES):
+    """The allowed tools with `schedule_task` added wherever a music or ComfyUI-card tool is
+    allowed (D49): check_back is the only way back to a job. None (no gate) stays None."""
+    from .comfyui import COMFYUI_CARD_TOOL_NAMES
+    if allowed is None or not (allowed & (MUSIC_TOOL_NAMES | COMFYUI_CARD_TOOL_NAMES)):
         return allowed
     return allowed | {"schedule_task"}
 
