@@ -7043,6 +7043,7 @@ async def test_wake35_p1_locked_chat_wake_releases_worker_queue_and_rechecks_lat
         state_path=tmp_path / "p1_lock.json",
         wake_handler=wake_handler,
         is_local_model_fn=lambda _a, _p: False,
+        vram_free_timeout_s=15.0,
     )
     try:
         # Earlier job in chat A already failed while waiter was unwinding, then a2 is already running.
@@ -7087,7 +7088,9 @@ async def test_wake35_p1_locked_chat_wake_releases_worker_queue_and_rechecks_lat
         coord._schedule_wake_eval(key_a)
         await asyncio.wait_for(a1_waking.wait(), BOUND)
 
-        # Finish a2 -> its wake sees wake_lock busy, releases free_done immediately, so b1 runs & wakes!
+        # Finish a2 -> its wake sees wake_lock busy, releases free_done immediately (< 1s, well under 20s
+        # free_done_wait_timeout), so b1 runs & wakes without waiting for the slow wake_handler!
+        t0 = time.monotonic()
         pid_a2 = a2.prompt_id
         server.queue_running.clear()
         server.history[pid_a2] = {
@@ -7095,6 +7098,7 @@ async def test_wake35_p1_locked_chat_wake_releases_worker_queue_and_rechecks_lat
             "outputs": {"9": {"images": [{"filename": "a2.png", "subfolder": ""}]}},
         }
         await until(lambda: b1.state == "done" and len(b_events) == 1)
+        assert (time.monotonic() - t0) < 1.0
         assert not a1_gate.is_set()
         assert a2.state == "done"
         assert len(a_events) == 1
@@ -7246,11 +7250,12 @@ async def test_wake36_p1_free_done_wait_serializes_fast_free_and_bounds_stuck_fr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("free_outcome", ["could_not_let_go", "refused"])
 async def test_wake37_p2_and_m4_enter_waiter_unblocks_and_inflight_eval_does_not_reblock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, free_outcome: str
 ):
-    """M4 in enter_waiter clears stuck wake pause; P2: an in-flight /free failure cannot re-block
-    a key after enter_waiter already cleared it."""
+    """M4 in enter_waiter clears stuck wake pause; P2: an in-flight /free failure (`could_not_let_go`
+    or `refused`) cannot re-block a key after enter_waiter already cleared it."""
     from dpc_client_core.managers.comfyui_card import _wake_key
 
     server = FakeComfyServer()
@@ -7264,7 +7269,7 @@ async def test_wake37_p2_and_m4_enter_waiter_unblocks_and_inflight_eval_does_not
     coord, client = _install_coordinator(
         monkeypatch,
         server,
-        state_path=tmp_path / "p2_m4.json",
+        state_path=tmp_path / f"p2_m4_{free_outcome}.json",
         wake_handler=wake_handler,
         is_local_model_fn=lambda a, _p: a == "agent-local",
         vram_retry_s=5.0,
@@ -7273,7 +7278,7 @@ async def test_wake37_p2_and_m4_enter_waiter_unblocks_and_inflight_eval_does_not
     async def blocked_free(*, while_stopping: bool, why: str, target_urls=None):
         free_entered.set()
         await free_release.wait()
-        return "could_not_let_go"
+        return free_outcome
 
     monkeypatch.setattr(coord, "_free_warm_urls", blocked_free)
     try:
@@ -7546,5 +7551,194 @@ async def test_wake40_p5_retry_loop_does_not_busy_spin_while_key_waking(
         assert all(d >= 0.10 for d in sleep_calls)
     finally:
         hang_gate.set()
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("free_outcome", ["could_not_let_go", "refused"])
+async def test_wake41_q1_stop_on_new_job_during_free_still_retries_and_wakes_pending_a(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, free_outcome: str
+):
+    """Q1 (Stop case): if job A is pending wake during /free while job B is submitted and then
+    stopped by the user, failed /free must not block future jobs AND must still retry & wake for A."""
+    from dpc_client_core.managers.comfyui_card import _wake_key
+
+    server = FakeComfyServer()
+    free_entered = asyncio.Event()
+    free_release = asyncio.Event()
+    woken: List[ComfyUIWakeEvent] = []
+    free_calls = 0
+
+    async def wake_handler(ev: ComfyUIWakeEvent):
+        woken.append(ev)
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        vram_free_fn=lambda while_stopping=False: 32000 if server.free_calls else 30000,
+        state_path=tmp_path / f"q1_stop_{free_outcome}.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda a, _p: a == "agent-local",
+        vram_retry_s=0.05,
+        wake_handoff_timeout_s=0.05,
+    )
+    orig_free = coord._free_warm_urls
+
+    async def scripted_free(*, while_stopping: bool, why: str, target_urls=None):
+        nonlocal free_calls
+        free_calls += 1
+        if free_calls == 1:
+            free_entered.set()
+            await free_release.wait()
+            return free_outcome
+        return await orig_free(while_stopping=while_stopping, why=why, target_urls=target_urls)
+
+    monkeypatch.setattr(coord, "_free_warm_urls", scripted_free)
+    try:
+        a_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-q1-stop",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        a_job.state = "done"
+        a_job.outputs = ["a.png"]
+        coord._jobs_by_id[a_job.job_id] = a_job
+        key = _wake_key(a_job)
+        assert key is not None
+        coord._pending_vram_wake_keys[key] = "queue_complete"
+        coord._record_warm_url(cf.DEFAULT_API_URL)
+
+        eval_task = asyncio.create_task(coord._evaluate_wake_for_key(key))
+        await asyncio.wait_for(free_entered.wait(), BOUND)
+
+        # Agent enqueues B (clears M4 pause) and Mike immediately presses Stop.
+        b_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-q1-stop",
+            turn_id="turn-stop-b",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        await coord.enqueue(b_job)
+        assert coord.cancel_queued_of_turn("turn-stop-b") == 1
+
+        free_release.set()
+        assert await eval_task is False
+        assert key not in coord._pending_vram_wake_keys
+        assert a_job.wake_state == "pending"
+
+        # Retry task must still run, clear VRAM on retry, and wake the agent for A!
+        await until(lambda: a_job.wake_state == "notified" and len(woken) == 1)
+        assert [j.job_id for j in woken[0].jobs] == [a_job.job_id]
+    finally:
+        free_release.set()
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("free_outcome", ["could_not_let_go", "refused"])
+async def test_wake42_q1_wait_and_observe_b_during_free_still_retries_and_wakes_pending_a(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, free_outcome: str
+):
+    """Q1 (Wait-and-observe B case): if job A is pending wake during /free while the agent waits on B
+    and reads B's result inline, B must not be blocked AND A must still retry & wake afterwards."""
+    from dpc_client_core.managers.comfyui_card import _wake_key
+
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt([{"filename": "b_inline.png", "subfolder": ""}])
+    free_entered = asyncio.Event()
+    free_release = asyncio.Event()
+    woken: List[ComfyUIWakeEvent] = []
+    free_calls = 0
+
+    async def wake_handler(ev: ComfyUIWakeEvent):
+        woken.append(ev)
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        vram_free_fn=lambda while_stopping=False: 32000 if server.free_calls else 30000,
+        state_path=tmp_path / f"q1_wait_b_{free_outcome}.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda a, _p: a == "agent-local",
+        vram_retry_s=0.05,
+        wake_handoff_timeout_s=0.05,
+    )
+    orig_free = coord._free_warm_urls
+
+    async def scripted_free(*, while_stopping: bool, why: str, target_urls=None):
+        nonlocal free_calls
+        free_calls += 1
+        if free_calls == 1:
+            free_entered.set()
+            await free_release.wait()
+            return free_outcome
+        return await orig_free(while_stopping=while_stopping, why=why, target_urls=target_urls)
+
+    monkeypatch.setattr(coord, "_free_warm_urls", scripted_free)
+    try:
+        a_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-q1-wait",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        a_job.state = "done"
+        a_job.outputs = ["a_done.png"]
+        coord._jobs_by_id[a_job.job_id] = a_job
+        key = _wake_key(a_job)
+        assert key is not None
+        coord._record_warm_url(cf.DEFAULT_API_URL)
+
+        eval_task = asyncio.create_task(coord._evaluate_wake_for_key(key))
+        await asyncio.wait_for(free_entered.wait(), BOUND)
+
+        # Agent creates B, waits on it inline during /free; then /free returns failure.
+        b_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-q1-wait",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        coord._jobs_by_id[b_job.job_id] = b_job
+        assert coord.enter_waiter(b_job.job_id, agent_id="agent-local", conversation_id="conv-q1-wait")
+
+        free_release.set()
+        assert await eval_task is False
+        assert key not in coord._pending_vram_wake_keys
+        assert a_job.wake_state == "pending"
+
+        # B must run immediately without being blocked, and agent reads B inline before exit_waiter.
+        await coord.enqueue(b_job)
+        await until(lambda: b_job.state == "done")
+        assert coord.mark_job_observed(
+            b_job.job_id, agent_id="agent-local", conversation_id="conv-q1-wait"
+        )
+        assert coord.exit_waiter(
+            b_job.job_id, agent_id="agent-local", conversation_id="conv-q1-wait"
+        )
+
+        # Retry task must still wake the agent for unobserved job A!
+        await until(lambda: a_job.wake_state == "notified" and len(woken) == 1)
+        assert [j.job_id for j in woken[0].jobs] == [a_job.job_id]
+    finally:
+        free_release.set()
         await coord.shutdown()
         await client.aclose()

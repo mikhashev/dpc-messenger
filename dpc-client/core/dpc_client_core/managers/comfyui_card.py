@@ -1038,6 +1038,24 @@ class ComfyUICardCoordinator:
         self._vram_next_retry_at.pop(key, None)
         self._local_wake_waiting_for_slot.discard(key)
 
+    def _has_unobserved_pending_terminal(self, key: WakeKey) -> bool:
+        return any(
+            _wake_key(j) == key
+            and j.state in _TERMINAL_STATES
+            and j.wake_state == "pending"
+            and not j.result_observed
+            for j in self._jobs_by_id.values()
+        )
+
+    def _clear_pause_and_maybe_reschedule(self, key: WakeKey) -> None:
+        self._clear_vram_pause_timers(key)
+        # Q1: do not re-block queued clips in _pending_vram_wake_keys, but schedule a retry
+        # so unobserved pending terminal jobs still wake after Stop or inline wait/observe on B.
+        if self._has_unobserved_pending_terminal(key):
+            self._pending_wake_retries.setdefault(key, 0)
+            self._vram_next_retry_at[key] = time.monotonic() + self._vram_retry_s
+            self._ensure_vram_wake_task()
+
     def _clear_vram_wake_pause(self, key: Optional[WakeKey]) -> None:
         if key is None:
             return
@@ -1881,7 +1899,7 @@ class ComfyUICardCoordinator:
                                 gen_map.get(key, 0) != start_unblock_gen
                                 or self._collect_wake_batch(key, startup=startup) is None
                             ):
-                                self._clear_vram_pause_timers(key)
+                                self._clear_pause_and_maybe_reschedule(key)
                                 return False
                             # Another render or browser queue owns the server right now:
                             # reset stuck-VRAM timer so foreign work never cancels our wake.
@@ -1896,7 +1914,7 @@ class ComfyUICardCoordinator:
                                 gen_map.get(key, 0) != start_unblock_gen
                                 or self._collect_wake_batch(key, startup=startup) is None
                             ):
-                                self._clear_vram_pause_timers(key)
+                                self._clear_pause_and_maybe_reschedule(key)
                                 return False
                             now = time.monotonic()
                             blocked_since = self._vram_blocked_since.setdefault(key, now)
