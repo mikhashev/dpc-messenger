@@ -1,6 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { get } from 'svelte/store';
+import { compile } from 'svelte/compiler';
 import { formatComfyUIJobFailedMessage } from './utils/comfyuiJobFailedMessage';
+import { createToastTimerController } from './utils/toastLifecycle';
 import {
   comfyuiJobFailedQueue,
   enqueueComfyUIJobFailed,
@@ -8,6 +10,8 @@ import {
 } from './services/providers';
 import core from './coreService.ts?raw';
 import page from '../routes/+page.svelte?raw';
+import comfyuiFailureToastSrc from './components/ComfyUIFailureToast.svelte?raw';
+import toastSrc from './components/Toast.svelte?raw';
 
 describe('formatComfyUIJobFailedMessage', () => {
   it('formats both job_id and error', () => {
@@ -67,7 +71,145 @@ describe('comfyuiJobFailedQueue FIFO and idempotent dismissal', () => {
   });
 });
 
-// Source guards: there is no component render here.
+describe('ComfyUIFailureToast & Toast compiled component output', () => {
+  const usesKeyedRowDismiss = (jsCode: string) =>
+    /\$\.each\([\s\S]*?\(item\) => item\.id,[\s\S]*?onDismiss:\s*\(\) => dismissComfyUIJobFailed\(\$\.get\(item\)\.id\)/.test(
+      jsCode
+    ) && !/get onDismiss\(\)/.test(jsCode);
+
+  for (const dev of [true, false]) {
+    it(`compiles ComfyUIFailureToast.svelte cleanly with row-bound keyed dismiss (dev=${dev})`, () => {
+      const compiled = compile(comfyuiFailureToastSrc, {
+        dev,
+        filename: 'ComfyUIFailureToast.svelte',
+      });
+      expect(compiled.warnings).toEqual([]);
+      expect(usesKeyedRowDismiss(compiled.js.code)).toBe(true);
+    });
+
+    it(`compiles Toast.svelte cleanly with createToastTimerController cleanup (dev=${dev})`, () => {
+      const compiled = compile(toastSrc, {
+        dev,
+        filename: 'Toast.svelte',
+      });
+      expect(compiled.warnings).toEqual([]);
+      expect(compiled.js.code).toContain('createToastTimerController');
+      expect(compiled.js.code).toContain('controller?.destroy()');
+    });
+  }
+
+  it('defect guard: rejects the old {#if activeToast}{#key} pattern that reads reactive head id', () => {
+    const buggy = `<script lang="ts">
+      import Toast from './Toast.svelte';
+      import { comfyuiJobFailedQueue, dismissComfyUIJobFailed } from '$lib/services/providers';
+      import { formatComfyUIJobFailedMessage } from '$lib/utils/comfyuiJobFailedMessage';
+      const activeToast = $derived($comfyuiJobFailedQueue[0] ?? null);
+    </script>
+    {#if activeToast}
+      {#key activeToast.id}
+        <Toast
+          type="error"
+          duration={10000}
+          dismissible={true}
+          message={formatComfyUIJobFailedMessage(activeToast.event)}
+          onDismiss={() => dismissComfyUIJobFailed(activeToast.id)}
+        />
+      {/key}
+    {/if}`;
+    const compiled = compile(buggy, { dev: false, filename: 'ComfyUIFailureToast.svelte' });
+    expect(compiled.js.code).toContain('dismissComfyUIJobFailed($.get(activeToast).id)');
+    expect(usesKeyedRowDismiss(compiled.js.code)).toBe(false);
+  });
+});
+
+describe('Toast timer controller + comfyuiJobFailedQueue click/auto-dismiss races', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    comfyuiJobFailedQueue.set([]);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('#189 repro: double click inside 300ms fade-out dismisses only Toast #1 and shows Toast #2', () => {
+    enqueueComfyUIJobFailed({ job_id: 'job-1', error: 'Error 1' });
+    enqueueComfyUIJobFailed({ job_id: 'job-2', error: 'Error 2' });
+    enqueueComfyUIJobFailed({ job_id: 'job-3', error: 'Error 3' });
+
+    const [item1] = get(comfyuiJobFailedQueue);
+    let visible = false;
+    const c1 = createToastTimerController({
+      duration: 10000,
+      onVisibleChange: (v) => {
+        visible = v;
+      },
+      onDismiss: () => dismissComfyUIJobFailed(item1.id),
+    });
+    c1.start();
+    vi.advanceTimersByTime(50);
+    expect(visible).toBe(true);
+
+    c1.dismiss();
+    expect(visible).toBe(false);
+    vi.advanceTimersByTime(50);
+    // Second rapid click during the 300ms fade-out window must be ignored.
+    c1.dismiss();
+    vi.advanceTimersByTime(500);
+
+    expect(get(comfyuiJobFailedQueue).map((i) => i.event.job_id)).toEqual(['job-2', 'job-3']);
+    c1.destroy();
+  });
+
+  it('neighbors: auto-dismiss race, unmount during fade-out, and full 10000ms for Toast #2', () => {
+    enqueueComfyUIJobFailed({ job_id: 'job-1', error: 'Error 1' });
+    enqueueComfyUIJobFailed({ job_id: 'job-2', error: 'Error 2' });
+    enqueueComfyUIJobFailed({ job_id: 'job-3', error: 'Error 3' });
+
+    // Neighbor (a): manual dismiss at 9950ms racing with 10000ms auto-dismiss only drops job-1.
+    const [item1] = get(comfyuiJobFailedQueue);
+    const c1 = createToastTimerController({
+      duration: 10000,
+      onVisibleChange: () => {},
+      onDismiss: () => dismissComfyUIJobFailed(item1.id),
+    });
+    c1.start();
+    vi.advanceTimersByTime(9950);
+    c1.dismiss();
+    vi.advanceTimersByTime(350);
+    expect(get(comfyuiJobFailedQueue).map((i) => i.event.job_id)).toEqual(['job-2', 'job-3']);
+    c1.destroy();
+
+    // Neighbor (b): unmount/destroy 100ms into fade-out cancels pending onDismiss callback.
+    const item2 = get(comfyuiJobFailedQueue)[0];
+    const c2Cancelled = createToastTimerController({
+      duration: 10000,
+      onVisibleChange: () => {},
+      onDismiss: () => dismissComfyUIJobFailed(item2.id),
+    });
+    c2Cancelled.start();
+    c2Cancelled.dismiss();
+    vi.advanceTimersByTime(100);
+    c2Cancelled.destroy();
+    vi.advanceTimersByTime(400);
+    expect(get(comfyuiJobFailedQueue).map((i) => i.event.job_id)).toEqual(['job-2', 'job-3']);
+
+    // Neighbor (c): freshly mounted Toast #2 gets its full 10000ms before fading out to job-3.
+    const c2 = createToastTimerController({
+      duration: 10000,
+      onVisibleChange: () => {},
+      onDismiss: () => dismissComfyUIJobFailed(item2.id),
+    });
+    c2.start();
+    vi.advanceTimersByTime(9900);
+    expect(get(comfyuiJobFailedQueue).map((i) => i.event.job_id)).toEqual(['job-2', 'job-3']);
+    vi.advanceTimersByTime(500);
+    expect(get(comfyuiJobFailedQueue).map((i) => i.event.job_id)).toEqual(['job-3']);
+    c2.destroy();
+  });
+});
+
+// Source guards: verify coreService -> ComfyUIFailureToast -> +page.svelte wiring.
 describe('comfyui_job_failed WebSocket wiring', () => {
   it('coreService exports comfyuiJobFailedQueue helpers and enqueues comfyui_job_failed events', () => {
     expect(core).toContain('comfyuiJobFailedQueue');
@@ -79,12 +221,8 @@ describe('comfyui_job_failed WebSocket wiring', () => {
     expect(handler![1]).toContain('enqueueComfyUIJobFailed(message.payload)');
   });
 
-  it('+page.svelte renders activeComfyuiFailureToast inside a keyed error Toast with dismiss handler', () => {
-    expect(page).toContain('$comfyuiJobFailedQueue[0]');
-    expect(page).toContain('activeComfyuiFailureToast');
-    expect(page).toContain('{#key activeComfyuiFailureToast.id}');
-    expect(page).toContain('formatComfyUIJobFailedMessage(activeComfyuiFailureToast.event)');
-    expect(page).toContain('dismissComfyUIJobFailed(activeComfyuiFailureToast.id)');
-    expect(page).toMatch(/\{#if activeComfyuiFailureToast\}[\s\S]*?\{#key activeComfyuiFailureToast\.id\}[\s\S]*?<Toast[\s\S]*?type="error"[\s\S]*?message=\{formatComfyUIJobFailedMessage\(activeComfyuiFailureToast\.event\)\}/);
+  it('+page.svelte imports and mounts <ComfyUIFailureToast />', () => {
+    expect(page).toContain('import ComfyUIFailureToast from "$lib/components/ComfyUIFailureToast.svelte"');
+    expect(page).toContain('<ComfyUIFailureToast />');
   });
 });

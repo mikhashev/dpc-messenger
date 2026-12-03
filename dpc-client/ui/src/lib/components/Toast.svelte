@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { createToastTimerController, type ToastTimerController } from '$lib/utils/toastLifecycle';
 
   // Props
   export let message: string = '';
@@ -10,35 +11,30 @@
   export let onClick: (() => void) | null = null; // Optional click handler for the toast
 
   let visible = false;
-  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  let controller: ToastTimerController | null = null;
 
   onMount(() => {
-    // Fade in
-    setTimeout(() => {
-      visible = true;
-    }, 10);
-
-    // Auto-dismiss if duration > 0
-    if (duration > 0) {
-      timeoutId = setTimeout(() => {
-        handleDismiss();
-      }, duration);
-    }
+    controller = createToastTimerController({
+      duration,
+      onVisibleChange: (nextVisible) => {
+        visible = nextVisible;
+      },
+      onDismiss: () => {
+        if (onDismiss) {
+          onDismiss();
+        }
+      },
+    });
+    controller.start();
 
     return () => {
-      if (timeoutId) {
-        clearTimeout(timeoutId);
-      }
+      controller?.destroy();
+      controller = null;
     };
   });
 
   function handleDismiss() {
-    visible = false;
-    setTimeout(() => {
-      if (onDismiss) {
-        onDismiss();
-      }
-    }, 300); // Wait for fade-out animation
+    controller?.dismiss();
   }
 
   // Map type to icon and color
