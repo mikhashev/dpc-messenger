@@ -1007,10 +1007,13 @@ class ComfyUICardCoordinator:
         for job in list(self._jobs_by_id.values()):
             if job.turn_id != turn_id:
                 continue
-            if not job.wake_requested or job.wake_notified or job.result_observed:
-                continue
             key = _wake_key(job)
-            if key is not None:
+            if key is None:
+                continue
+            if (
+                (job.wake_requested and not job.wake_notified and not job.result_observed)
+                or self._has_unobserved_pending_terminal(key)
+            ):
                 keys.add(key)
         for key in keys:
             self._schedule_wake_eval(key)
@@ -1047,14 +1050,11 @@ class ComfyUICardCoordinator:
             for j in self._jobs_by_id.values()
         )
 
-    def _clear_pause_and_maybe_reschedule(self, key: WakeKey) -> None:
-        self._clear_vram_pause_timers(key)
-        # Q1: do not re-block queued clips in _pending_vram_wake_keys, but schedule a retry
-        # so unobserved pending terminal jobs still wake after Stop or inline wait/observe on B.
-        if self._has_unobserved_pending_terminal(key):
-            self._pending_wake_retries.setdefault(key, 0)
-            self._vram_next_retry_at[key] = time.monotonic() + self._vram_retry_s
-            self._ensure_vram_wake_task()
+    def _has_active_waiters_for_key(self, key: WakeKey) -> bool:
+        return any(
+            _wake_key(j) == key and j.active_waiters > 0
+            for j in self._jobs_by_id.values()
+        )
 
     def _clear_vram_wake_pause(self, key: Optional[WakeKey]) -> None:
         if key is None:
@@ -1094,7 +1094,15 @@ class ComfyUICardCoordinator:
             job.wake_requested = False
             job.wake_state = "none"
             self._save_state()
-        self._clear_stale_urgent_mark(_wake_key(job))
+        key = _wake_key(job)
+        self._clear_stale_urgent_mark(key)
+        if (
+            key is not None
+            and not self._shutting_down
+            and not self._has_active_waiters_for_key(key)
+            and self._has_unobserved_pending_terminal(key)
+        ):
+            self._schedule_wake_eval(key)
         return True
 
     def enter_waiter(
@@ -1133,15 +1141,13 @@ class ComfyUICardCoordinator:
         if not self._caller_owns_job(job, agent_id=agent_id, conversation_id=conversation_id, asker=asker):
             return False
         job.active_waiters = max(0, job.active_waiters - 1)
-        if (
-            job.active_waiters == 0
-            and job.state in _TERMINAL_STATES
-            and job.wake_state == "pending"
-            and not job.result_observed
-            and not self._shutting_down
-        ):
+        if not self._shutting_down:
             key = _wake_key(job)
-            if key is not None:
+            if (
+                key is not None
+                and not self._has_active_waiters_for_key(key)
+                and self._has_unobserved_pending_terminal(key)
+            ):
                 self._schedule_wake_eval(key)
         return True
 
@@ -1322,6 +1328,10 @@ class ComfyUICardCoordinator:
             self._clear_stale_urgent_mark(ckey)
         if cancelled or suppressed:
             self._save_state()
+        if not self._shutting_down:
+            for ckey in touched_keys:
+                if self._has_unobserved_pending_terminal(ckey):
+                    self._schedule_wake_eval(ckey)
         return cancelled
 
     async def wait_for_ready(
@@ -1899,7 +1909,7 @@ class ComfyUICardCoordinator:
                                 gen_map.get(key, 0) != start_unblock_gen
                                 or self._collect_wake_batch(key, startup=startup) is None
                             ):
-                                self._clear_pause_and_maybe_reschedule(key)
+                                self._clear_vram_pause_timers(key)
                                 return False
                             # Another render or browser queue owns the server right now:
                             # reset stuck-VRAM timer so foreign work never cancels our wake.
@@ -1914,7 +1924,7 @@ class ComfyUICardCoordinator:
                                 gen_map.get(key, 0) != start_unblock_gen
                                 or self._collect_wake_batch(key, startup=startup) is None
                             ):
-                                self._clear_pause_and_maybe_reschedule(key)
+                                self._clear_vram_pause_timers(key)
                                 return False
                             now = time.monotonic()
                             blocked_since = self._vram_blocked_since.setdefault(key, now)
