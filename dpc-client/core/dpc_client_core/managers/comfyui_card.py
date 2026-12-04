@@ -912,6 +912,7 @@ class ComfyUICardCoordinator:
         self._idle_task: Optional[asyncio.Task] = None
         self._idle_epoch: int = 0
         self._active_turns: Set[str] = set()
+        self._active_turn_keys: Dict[str, Set[WakeKey]] = {}
         self._pending_vram_wake_keys: Dict[WakeKey, str] = {}
         self._vram_blocked_since: Dict[WakeKey, float] = {}
         self._vram_blocked_notified: Set[WakeKey] = set()
@@ -991,19 +992,29 @@ class ComfyUICardCoordinator:
         with self._state_lock:
             write_atomically(path, snapshot)
 
-    def mark_turn_active(self, turn_id: str) -> None:
-        """Record that turn `turn_id` is still executing so batch completion waits for it."""
-        if turn_id:
-            self._active_turns.add(turn_id)
+    def mark_turn_active(self, turn_id: str, key: Optional[WakeKey] = None) -> None:
+        """Record that turn `turn_id` is still executing (and optionally its chat `key`) so batch completion waits."""
+        if not turn_id:
+            return
+        self._active_turns.add(turn_id)
+        if key is not None:
+            turn_keys = self.__dict__.setdefault("_active_turn_keys", {})
+            turn_keys.setdefault(turn_id, set()).add(key)
 
     def finish_turn(self, turn_id: str) -> None:
-        """Mark `turn_id` finished and evaluate wake-once for any already-terminal jobs of that turn."""
+        """Mark `turn_id` finished and evaluate wake-once for any already-terminal jobs or watched chats of that turn."""
         if not turn_id:
             return
         self._active_turns.discard(turn_id)
+        turn_keys = self.__dict__.get("_active_turn_keys")
+        remembered = turn_keys.pop(turn_id, None) if isinstance(turn_keys, dict) else None
         if self._shutting_down or self._effective_wake_handler() is None:
             return
         keys: Set[WakeKey] = set()
+        if remembered:
+            for key in remembered:
+                if self._has_unobserved_pending_terminal(key):
+                    keys.add(key)
         for job in list(self._jobs_by_id.values()):
             if job.turn_id != turn_id:
                 continue
@@ -1047,13 +1058,13 @@ class ComfyUICardCoordinator:
             and j.state in _TERMINAL_STATES
             and j.wake_state == "pending"
             and not j.result_observed
-            for j in self._jobs_by_id.values()
+            for j in list(self._jobs_by_id.values())
         )
 
     def _has_active_waiters_for_key(self, key: WakeKey) -> bool:
         return any(
             _wake_key(j) == key and j.active_waiters > 0
-            for j in self._jobs_by_id.values()
+            for j in list(self._jobs_by_id.values())
         )
 
     def _clear_vram_wake_pause(self, key: Optional[WakeKey]) -> None:
@@ -1071,7 +1082,7 @@ class ComfyUICardCoordinator:
             and j.state in ("queued", "running")
             and j.wake_state == "pending"
             and not j.result_observed
-            for j in self._jobs_by_id.values()
+            for j in list(self._jobs_by_id.values())
         ):
             self._urgent_wake_sent_keys.discard(key)
 
@@ -1749,9 +1760,15 @@ class ComfyUICardCoordinator:
             self._local_wake_waiting_for_slot.discard(key)
             return None
 
+        turn_keys = self.__dict__.get("_active_turn_keys") or {}
+        if any(
+            tid in self._active_turns and key in keys_set
+            for tid, keys_set in list(turn_keys.items())
+        ):
+            return None
         if any(j.turn_id and j.turn_id in self._active_turns for j in jobs):
             return None
-        if any(j.active_waiters > 0 for j in jobs):
+        if self._has_active_waiters_for_key(key):
             return None
 
         unfinished = [j for j in jobs if j.state in ("queued", "running")]

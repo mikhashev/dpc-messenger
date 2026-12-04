@@ -8072,6 +8072,8 @@ async def test_wake46_q1_long_wait_on_b_no_inflight_free_read_before_exit_waiter
         assert coord.mark_job_observed(
             b_job.job_id, agent_id="agent-local", conversation_id="conv-284-1"
         )
+        # Allow any mistakenly scheduled wake task to run while waiter is still active.
+        await asyncio.sleep(0.05)
         assert a_job.wake_state == "pending"
         assert not woken
 
@@ -8191,5 +8193,221 @@ async def test_wake47_q1_long_turn_no_inflight_free_stop_queued_b_then_finish_tu
         assert not coord._pending_wake_retries
     finally:
         server.queue_running.clear()
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake48_r1_same_turn_wait_and_check_read_both_prev_turn_jobs_zero_wakes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R1 case 1: in a new managed turn (no submit), waiting/reading B then reading A yields 0 wakes."""
+    loop = asyncio.get_running_loop()
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt([{"filename": "b.png", "subfolder": ""}])
+    woken: List[ComfyUIWakeEvent] = []
+
+    async def wake_handler(ev: ComfyUIWakeEvent):
+        woken.append(ev)
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "r1_case1.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda _a, _p: False,
+        vram_retry_s=60.0,
+    )
+    try:
+        a_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-r1",
+            conversation_id="conv-r1-1",
+            turn_id="turn-prev",
+            message_source="ui",
+            wake_requested=True,
+        )
+        a_job.state = "done"
+        a_job.outputs = ["a.png"]
+        coord._jobs_by_id[a_job.job_id] = a_job
+
+        b_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-r1",
+            conversation_id="conv-r1-1",
+            turn_id="turn-prev",
+            message_source="ui",
+            wake_requested=True,
+        )
+        await coord.enqueue(b_job)
+        await until(lambda: b_job.state == "done")
+        # Agent had not read either job yet when starting a new turn.
+        a_job.wake_state = "pending"
+        b_job.wake_state = "pending"
+        woken.clear()
+
+        ctx = _make_ctx(
+            tmp_path,
+            agent_id="agent-r1",
+            conversation_id="conv-r1-1",
+            turn_id="turn-new-1",
+            loop=loop,
+        )
+        ctx._comfyui_managed_turn = True
+
+        out_b = await asyncio.to_thread(cf.comfyui_wait, ctx, b_job.job_id)
+        assert "Done." in out_b
+        await asyncio.sleep(0.05)
+        assert len(woken) == 0
+
+        out_a = await asyncio.to_thread(cf.comfyui_check, ctx, a_job.job_id)
+        assert "Done." in out_a
+        cf.finish_comfyui_turn(ctx, "turn-new-1")
+
+        await asyncio.sleep(0.05)
+        assert len(woken) == 0
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake49_r1_same_turn_submit_and_read_c_then_read_a_zero_wakes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R1 case 2: in one managed turn, agent submits and reads C, then reads pending A -> 0 wakes."""
+    loop = asyncio.get_running_loop()
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt([{"filename": "c.png", "subfolder": ""}])
+    woken: List[ComfyUIWakeEvent] = []
+
+    async def wake_handler(ev: ComfyUIWakeEvent):
+        woken.append(ev)
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "r1_case2.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda _a, _p: False,
+        vram_retry_s=60.0,
+    )
+    try:
+        a_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-r1",
+            conversation_id="conv-r1-2",
+            turn_id="turn-prev",
+            message_source="ui",
+            wake_requested=True,
+        )
+        a_job.state = "done"
+        a_job.outputs = ["a2.png"]
+        coord._jobs_by_id[a_job.job_id] = a_job
+
+        ctx = _make_ctx(
+            tmp_path,
+            agent_id="agent-r1",
+            conversation_id="conv-r1-2",
+            turn_id="turn-new-2",
+            loop=loop,
+        )
+        ctx._comfyui_managed_turn = True
+
+        sub_out = await asyncio.to_thread(cf.comfyui_submit, ctx, workflow_json=SIMPLE_WORKFLOW)
+        assert "job_id=" in sub_out
+        c_job_id = sub_out.split("job_id=")[1].split(")")[0].split(";")[0]
+
+        wait_c = await asyncio.to_thread(cf.comfyui_wait, ctx, c_job_id)
+        assert "Done." in wait_c
+        await asyncio.sleep(0.05)
+        assert len(woken) == 0
+
+        chk_a = await asyncio.to_thread(cf.comfyui_check, ctx, a_job.job_id)
+        assert "Done." in chk_a
+        cf.finish_comfyui_turn(ctx, "turn-new-2")
+
+        await asyncio.sleep(0.05)
+        assert len(woken) == 0
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake50_r1_same_turn_read_only_b_via_check_then_exactly_one_wake_after_finish_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R1 case 3: in a managed turn without submit, reading B via comfyui_check while leaving A
+    unobserved produces 0 wakes during the turn and exactly 1 wake for A after finish_turn."""
+    loop = asyncio.get_running_loop()
+    server = FakeComfyServer()
+    woken: List[ComfyUIWakeEvent] = []
+
+    async def wake_handler(ev: ComfyUIWakeEvent):
+        woken.append(ev)
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "r1_case3.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda _a, _p: False,
+        vram_retry_s=60.0,
+    )
+    try:
+        a_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-r1",
+            conversation_id="conv-r1-3",
+            turn_id="turn-prev",
+            message_source="ui",
+            wake_requested=True,
+        )
+        a_job.state = "done"
+        a_job.outputs = ["a3.png"]
+        coord._jobs_by_id[a_job.job_id] = a_job
+
+        b_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-r1",
+            conversation_id="conv-r1-3",
+            turn_id="turn-prev",
+            message_source="ui",
+            wake_requested=True,
+        )
+        b_job.state = "done"
+        b_job.outputs = ["b3.png"]
+        coord._jobs_by_id[b_job.job_id] = b_job
+
+        ctx = _make_ctx(
+            tmp_path,
+            agent_id="agent-r1",
+            conversation_id="conv-r1-3",
+            turn_id="turn-new-3",
+            loop=loop,
+        )
+        ctx._comfyui_managed_turn = True
+
+        out_b = await asyncio.to_thread(cf.comfyui_check, ctx, b_job.job_id)
+        assert "Done." in out_b
+        await asyncio.sleep(0.05)
+        assert len(woken) == 0
+        assert a_job.wake_state == "pending"
+
+        cf.finish_comfyui_turn(ctx, "turn-new-3")
+        await until(lambda: a_job.wake_state == "notified" and len(woken) == 1)
+        assert [j.job_id for j in woken[0].jobs] == [a_job.job_id]
+        await asyncio.sleep(0.05)
+        assert len(woken) == 1
+    finally:
         await coord.shutdown()
         await client.aclose()

@@ -621,6 +621,19 @@ def _comfyui_wake_notice(job_id: str, reason_prefix: str = "", *, wake_requested
     )
 
 
+def _register_comfyui_turn(ctx: ToolContext, coordinator: Any, job: Any) -> None:
+    """Register `turn_id` in `ctx._comfyui_turns` and on `coordinator` with `job`'s chat key."""
+    from ...managers.comfyui_card import _wake_key
+
+    _, _, turn_id = _turn_context(ctx)
+    if not turn_id:
+        return
+    agent_id = getattr(job, "agent_id", "") or _turn_context(ctx)[0]
+    _ctx_dict(ctx, "_comfyui_turns")[turn_id] = agent_id
+    if getattr(ctx, "_comfyui_managed_turn", False):
+        coordinator.mark_turn_active(turn_id, _wake_key(job))
+
+
 def finish_comfyui_turn(ctx: Optional[ToolContext], turn_id: str) -> None:
     """Release turn-level ComfyUI batch guard when `turn_id` ends in `run_llm_loop`."""
     turns = getattr(ctx, "_comfyui_turns", None) if ctx is not None else None
@@ -831,10 +844,6 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                 routing = _wake_routing_context(ctx)
                 wake_requested = routing["wake_depth"] < COMFYUI_MAX_WAKE_DEPTH
                 coordinator = get_comfyui_coordinator()
-                if turn_id:
-                    _ctx_dict(ctx, "_comfyui_turns")[turn_id] = agent_id
-                    if getattr(ctx, "_comfyui_managed_turn", False):
-                        coordinator.mark_turn_active(turn_id)
                 job = new_comfyui_job(
                     api_url=api_url,
                     workflow_api=wf_str_keys,
@@ -846,6 +855,7 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                     wake_requested=wake_requested,
                     **routing,
                 )
+                _register_comfyui_turn(ctx, coordinator, job)
                 enq = coordinator.enqueue(job)
                 if inspect.iscoroutine(enq):
                     await enq
@@ -948,6 +958,9 @@ def comfyui_check(ctx: ToolContext, prompt_id: str, api_url: str = DEFAULT_API_U
                 coordinator = get_comfyui_coordinator()
                 job = coordinator.get_job(prompt_id)
                 if job is not None:
+                    owner_kw = _job_owner_kwargs(ctx)
+                    if coordinator._caller_owns_job(job, **owner_kw):
+                        _register_comfyui_turn(ctx, coordinator, job)
                     if job.state == "queued":
                         reason = f" ({job.state_reason})" if getattr(job, "state_reason", None) else ""
                         alias = _local_alias_held()
@@ -960,7 +973,7 @@ def comfyui_check(ctx: ToolContext, prompt_id: str, api_url: str = DEFAULT_API_U
                         return f"Status: queued (job_id={job.job_id}){reason}.{hint}"
                     terminal = _terminal_job_message(job)
                     if terminal is not None:
-                        coordinator.mark_job_observed(job.job_id, **_job_owner_kwargs(ctx))
+                        coordinator.mark_job_observed(job.job_id, **owner_kw)
                         return terminal
                     if not job.prompt_id:
                         reason = f"; {job.state_reason}" if getattr(job, "state_reason", None) else ""
@@ -1036,6 +1049,8 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
                     job = coordinator.get_job(prompt_id)
                     if job is not None:
                         is_owner = coordinator._caller_owns_job(job, **owner_kw)
+                        if is_owner:
+                            _register_comfyui_turn(ctx, coordinator, job)
                         terminal = _terminal_job_message(job)
                         if terminal is not None:
                             if is_owner:
