@@ -145,6 +145,11 @@ _KNOWN_CONSENT_MODELS: Dict[str, Dict[str, str]] = {
         "consequence_if_declined": "Voice messages will not be transcribed.",
         "on_decline": "degrade",
     },
+    "urchade/gliner_multi-v2.1": {
+        "purpose": "Knowledge Graph entity extraction during Sleep (GLiNER NER)",
+        "consequence_if_declined": "Automatic entity extraction during Sleep stays skipped until downloaded.",
+        "on_decline": "degrade",
+    },
     camoufox_binary.DOWNLOAD_NAME: {
         "purpose": camoufox_binary.PURPOSE,
         "consequence_if_declined": camoufox_binary.CONSEQUENCE_IF_DECLINED,
@@ -207,6 +212,43 @@ _VOICE_MEMORY_MISSING = (
     + VOICE_MEMORY_COMMAND
 )
 
+GRAPH_NER_COMMAND = "uv sync --extra graph-ner --inexact"
+
+_GRAPH_NER_MISSING = (
+    "needs the graph-ner extra (not installed); from dpc-client/core run: "
+    + GRAPH_NER_COMMAND
+)
+
+_GRAPH_NER_PACKAGE: Dict[str, str] = {
+    "urchade/gliner_multi-v2.1": "gliner",
+}
+
+_HF_GLINER_IGNORE_PATTERNS = (
+    "onnx/*",
+    "*.onnx",
+    "*.onnx_data",
+    "openvino/*",
+    "*.msgpack",
+    "*.h5",
+    "*.ot",
+    "*.tflite",
+    "flax_model*",
+    "tf_model*",
+    "rust_model*",
+    "pytorch_model.bin",
+)
+
+_HF_TOKENIZER_CONFIG_PATTERNS = (
+    "config.json",
+    "tokenizer*",
+    "special_tokens_map.json",
+    "spm.model",
+    "sentencepiece*",
+    "added_tokens.json",
+    "vocab*",
+    "merges.txt",
+)
+
 # What the two features import: Whisper (providers/whisper_provider.py) takes
 # torch, transformers, soundfile and librosa; memory search (dpc_agent/memory.py,
 # faiss_index.py) takes sentence_transformers, torch and faiss. accelerate and
@@ -260,10 +302,12 @@ class ModelDownloadService:
         used to fall through to a SentenceTransformer fetch of any HF repo id
         a caller named over the local API.
         """
+        from .dpc_agent.knowledge_graph import GLINER_MODEL_NAME
         from .dpc_agent.memory import DEFAULT_EMBEDDING_MODEL
 
         allowed = set(known_model_names())
         allowed.add(DEFAULT_EMBEDDING_MODEL)
+        allowed.add(GLINER_MODEL_NAME)
         allowed |= set(_OTHER_DOWNLOADS)
         allowed |= self._emitted_this_session
 
@@ -303,12 +347,21 @@ class ModelDownloadService:
     def _missing_package(self, model_name: str) -> Optional[str]:
         """The import name of the package that loads `model_name` when it is
         not installed, else None (installed, or a model this does not check)."""
-        package = _VOICE_MEMORY_PACKAGE.get(model_name)
+        package = _GRAPH_NER_PACKAGE.get(model_name) or _VOICE_MEMORY_PACKAGE.get(model_name)
         if package is None and self._provider_alias_for(model_name) is not None:
             package = "transformers"
         if package is not None and importlib.util.find_spec(package) is None:
             return package
         return None
+
+    def _missing_package_error(self, model_name: str) -> Optional[str]:
+        """Human-readable missing-extra message when `model_name`'s loader package is absent."""
+        package = self._missing_package(model_name)
+        if package is None:
+            return None
+        if model_name in _GRAPH_NER_PACKAGE:
+            return f"{model_name} {_GRAPH_NER_MISSING}"
+        return f"{model_name} {_VOICE_MEMORY_MISSING}"
 
     async def maybe_emit_required(
         self,
@@ -324,12 +377,11 @@ class ModelDownloadService:
         # Before any size read and before the dialog: nobody is asked to consent
         # to gigabytes that the missing package then cannot load. The reason
         # reaches the UI as the existing model_download_failed event.
-        package = self._missing_package(model_name)
-        if package is not None:
+        error = self._missing_package_error(model_name)
+        if error is not None:
             if self.settings.get_model_download_declined(model_name):
                 self._set_status(model_name, "declined")
                 return False
-            error = f"{model_name} {_VOICE_MEMORY_MISSING}"
             self._set_status(model_name, "failed", error=error)
             if model_name not in self._emitted_this_session:
                 self._emitted_this_session.add(model_name)
@@ -691,6 +743,66 @@ class ModelDownloadService:
         await self.emit_completed(model_name)
         return {"status": "success", "model_name": model_name}
 
+    async def download_gliner_model(self, model_name: Optional[str] = None) -> Dict[str, Any]:
+        """Fetch GLiNER model files (and backbone tokenizer/config) without loading weights into RAM."""
+        from .dpc_agent.knowledge_graph import GLINER_MODEL_NAME
+
+        model_name = model_name or GLINER_MODEL_NAME
+        await self.emit_started(model_name)
+
+        def _download():
+            missing_error = self._missing_package_error(model_name)
+            if missing_error is not None:
+                raise ImportError(missing_error)
+            import json
+            from huggingface_hub import snapshot_download
+
+            cache_dir = hf_cache_path()
+            os.makedirs(cache_dir, exist_ok=True)
+            local_dir = snapshot_download(
+                repo_id=model_name,
+                cache_dir=cache_dir,
+                local_files_only=False,
+                ignore_patterns=list(_HF_GLINER_IGNORE_PATTERNS),
+            )
+            if local_dir and os.path.isdir(local_dir):
+                has_weights = any(
+                    fname.endswith((".safetensors", ".bin"))
+                    for fname in os.listdir(local_dir)
+                )
+                if not has_weights:
+                    local_dir = snapshot_download(
+                        repo_id=model_name,
+                        cache_dir=cache_dir,
+                        local_files_only=False,
+                        ignore_patterns=[
+                            p for p in _HF_GLINER_IGNORE_PATTERNS if p != "pytorch_model.bin"
+                        ],
+                    )
+                gliner_cfg_path = os.path.join(local_dir, "gliner_config.json")
+                has_tokenizer = os.path.isfile(os.path.join(local_dir, "tokenizer_config.json"))
+                if os.path.isfile(gliner_cfg_path) and not has_tokenizer:
+                    with open(gliner_cfg_path, encoding="utf-8") as fh:
+                        backbone = (json.load(fh) or {}).get("model_name")
+                    if isinstance(backbone, str) and backbone and not os.path.exists(backbone):
+                        snapshot_download(
+                            repo_id=backbone,
+                            cache_dir=cache_dir,
+                            local_files_only=False,
+                            allow_patterns=list(_HF_TOKENIZER_CONFIG_PATTERNS),
+                        )
+
+        try:
+            async with self.hf_progress(model_name):
+                await asyncio.to_thread(_download)
+        except Exception as e:
+            logger.error("GLiNER model download failed: %s", e, exc_info=True)
+            await self.emit_failed(model_name, str(e))
+            return {"status": "error", "error": str(e)}
+
+        await self.emit_completed(model_name)
+        return {"status": "success", "model_name": model_name}
+
     async def download_model(self, model_name: str, provider_alias: Optional[str] = None) -> Dict[str, Any]:
         """Dispatch: a named Whisper provider downloads through itself,
         anything else goes through the embedding executor.
@@ -733,6 +845,10 @@ class ModelDownloadService:
     async def _download_model(self, model_name: str, provider_alias: Optional[str]) -> Dict[str, Any]:
         if model_name in _OTHER_DOWNLOADS:
             return await self.download_other(model_name, provider_alias)
+
+        from .dpc_agent.knowledge_graph import GLINER_MODEL_NAME
+        if model_name == GLINER_MODEL_NAME or model_name in _GRAPH_NER_PACKAGE:
+            return await self.download_gliner_model(model_name)
 
         target_provider = None
         if provider_alias and self.llm_manager and provider_alias in self.llm_manager.providers:

@@ -13520,7 +13520,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 })
 
             try:
-                result = await run_sleep(conversation_dir, sleep_llm, agent_id=agent_id, force=False, provider_alias=sleep_provider, progress_callback=_sleep_progress)
+                result = await run_sleep(
+                    conversation_dir,
+                    sleep_llm,
+                    agent_id=agent_id,
+                    force=False,
+                    provider_alias=sleep_provider,
+                    progress_callback=_sleep_progress,
+                    model_download_service=getattr(self, "model_download_service", None),
+                )
                 if result.get("status") == "completed":
                     brief = result.get("morning_brief", {})
                     chat_text = self._format_morning_brief(brief)
@@ -13689,6 +13697,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     result = await run_sleep(
                         adir, lm, agent_id=aid, force=False,
                         provider_alias=sp, progress_callback=_progress, group_id=group_id,
+                        model_download_service=getattr(self, "model_download_service", None),
                     )
                     if result.get("status") == "completed":
                         brief = result.get("morning_brief", {})

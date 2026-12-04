@@ -52,7 +52,7 @@ def gliner(monkeypatch):
 
     class GLiNER:
         @staticmethod
-        def from_pretrained(name):
+        def from_pretrained(name, **_kwargs):
             made["model"] = FakeGLiNER()
             return made["model"]
 

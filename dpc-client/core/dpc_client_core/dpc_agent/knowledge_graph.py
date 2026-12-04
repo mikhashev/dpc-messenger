@@ -310,18 +310,32 @@ def _gliner_card_client():
     return _GLINER_CARD if _GLINER_GATED else None
 
 
-def _get_gliner_model(device: Optional[str] = None):
+def _is_gliner_cache_miss(exc: OSError) -> bool:
+    """True when `exc` indicates GLiNER files are absent under `local_files_only=True`."""
+    try:
+        from huggingface_hub.errors import LocalEntryNotFoundError
+        if isinstance(exc, LocalEntryNotFoundError):
+            return True
+    except Exception:
+        pass
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "local_files_only",
+            "offline mode",
+            "cannot find an appropriate cached snapshot",
+            "cannot find the requested files",
+            "no config file found",
+        )
+    )
+
+
+def _get_gliner_model(device: Optional[str] = None, local_files_only: bool = True):
     """Return the process-wide GLiNER model, loading lazily on first call.
 
-    Returns None if `gliner` is not installed — callers should treat the
-    absence as "skip NER", mirroring the ImportError path in
-    extract_entities_gliner. Safe to call from any thread (including
-    asyncio worker threads via to_thread()).
-
-    `cpu` loads on the CPU and never asks for the card. `cuda`, and auto on a
-    machine with CUDA, are lease-gated (ADR-052 3.4, S7): the model loads on the
-    CPU and reaches the card only inside a stint of `extract_entities_gliner`
-    that holds the card lease (`managers.background_model_lease`).
+    Returns None when `gliner` is absent. When `local_files_only` is True, raises
+    `ModelNotCachedError` instead of fetching over the network.
     """
     global _GLINER_MODEL, _GLINER_DEVICE, _GLINER_GATED, _GLINER_CARD
     if _GLINER_MODEL is not None:
@@ -350,7 +364,19 @@ def _get_gliner_model(device: Optional[str] = None):
             GLINER_MODEL_NAME, load_on, reason,
             "; on the card only under the card lease, for bulk work" if gated else "",
         )
-        model = GLiNER.from_pretrained(GLINER_MODEL_NAME).to(load_on)
+        if local_files_only:
+            try:
+                model = GLiNER.from_pretrained(GLINER_MODEL_NAME, local_files_only=True).to(load_on)
+            except OSError as e:
+                if not _is_gliner_cache_miss(e):
+                    raise
+                from ..providers.base import ModelNotCachedError
+                from ..providers.model_sizes import hf_cache_path
+                raise ModelNotCachedError(
+                    model_name=GLINER_MODEL_NAME, cache_path=hf_cache_path(),
+                ) from e
+        else:
+            model = GLiNER.from_pretrained(GLINER_MODEL_NAME).to(load_on)
         if gated and _GLINER_CARD is None:
             from ..managers.background_model_lease import BackgroundModelLease
             _GLINER_CARD = BackgroundModelLease(

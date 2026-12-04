@@ -126,7 +126,7 @@ def fake_gliner(monkeypatch):
 
     class GLiNER:
         @staticmethod
-        def from_pretrained(name):
+        def from_pretrained(name, **_kwargs):
             made["model"] = _FakeModel()
             return made["model"]
 

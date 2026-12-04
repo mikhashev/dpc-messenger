@@ -47,6 +47,13 @@ _MEASURED_SIZES: Dict[Tuple[str, Optional[str]], _SizeRow] = {
     # measurement, a sum of the API's reported file sizes.
     ("openai/whisper-large-v3-turbo", "41f01f3fe87f28c78e2fbf8b568835947dd65ed9"):
         _SizeRow(1_622_443_339, "2026-09-24"),
+
+    # Measured 2026-12-04 from cached snapshot: gliner_config.json +
+    # model.safetensors + README.md + .gitattributes (1,155,836,878 B, skipping
+    # duplicate pytorch_model.bin because GLiNER prefers model.safetensors) +
+    # microsoft/mdeberta-v3-base config & tokenizer files (4,305,656 B).
+    ("urchade/gliner_multi-v2.1", "443d26d654e0324125a96bebd8e796c14ff2efe6"):
+        _SizeRow(1_160_142_534, "2026-12-04"),
 }
 
 
@@ -64,7 +71,10 @@ def is_model_cached(model_name: str) -> bool:
     """Best-effort cache check: is `model_name` already on disk?"""
     try:
         from huggingface_hub import try_to_load_from_cache
-        return try_to_load_from_cache(model_name, "config.json") is not None
+        return (
+            try_to_load_from_cache(model_name, "config.json") is not None
+            or try_to_load_from_cache(model_name, "gliner_config.json") is not None
+        )
     except Exception:
         import os
         cache_dir = hf_cache_path()

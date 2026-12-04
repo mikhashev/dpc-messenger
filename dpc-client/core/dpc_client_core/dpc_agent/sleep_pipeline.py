@@ -1349,6 +1349,7 @@ async def run_sleep(
     conversation_dir: Path, llm_manager, agent_id: str = "",
     force: bool = False, provider_alias: Optional[str] = None,
     progress_callback=None, group_id: Optional[str] = None,
+    model_download_service=None,
 ) -> Dict[str, Any]:
     state = _read_sleep_state(conversation_dir)
     if state.get("status") == "sleeping":
@@ -1487,6 +1488,7 @@ async def run_sleep(
 
             # ADR-024 Phase 2: GLiNER entity extraction (before LLM synthesis)
             gliner_entities: list = []
+            from ..providers.base import ModelNotCachedError
             try:
                 from .knowledge_graph import KnowledgeGraph, NodeType
                 from .utils import get_agent_root
@@ -1509,10 +1511,7 @@ async def run_sleep(
                 for source_id, label in _session_nodes:
                     _kg._ensure_node(source_id, NodeType.SESSION_ARCHIVE, label)
                 if _ner_texts:
-                    # Run GLiNER inference in a worker thread — GLiNER.from_pretrained()
-                    # may trigger a synchronous HF model download on first use that
-                    # blocks the event loop for minutes and stalls Discord
-                    # heartbeats / WebSocket auth (S111 incident). Subsequent
+                    # Run GLiNER inference in a worker thread — subsequent
                     # calls (model cached) are fast but still CPU-bound, so
                     # offloading keeps the loop responsive either way.
                     #
@@ -1524,6 +1523,23 @@ async def run_sleep(
                         edges_added = _kg.persist_extracted_entities(gliner_entities)
                         log.info("Sleep pipeline: GLiNER extracted %d entities (%d edges) from %d sessions",
                                  len(gliner_entities), edges_added, len(_ner_texts))
+            except ModelNotCachedError as e:
+                log.info(
+                    "Sleep pipeline: GLiNER entity extraction skipped — model %s not downloaded",
+                    e.model_name,
+                )
+                if model_download_service is not None:
+                    try:
+                        await model_download_service.maybe_emit_required(
+                            e.model_name,
+                            purpose="Knowledge Graph entity extraction during Sleep (GLiNER NER)",
+                            consequence_if_declined="Automatic entity extraction during Sleep stays skipped until downloaded.",
+                        )
+                    except Exception:
+                        log.warning(
+                            "maybe_emit_required failed for GLiNER model %s",
+                            e.model_name, exc_info=True,
+                        )
             except Exception as e:
                 log.debug("Sleep pipeline: GLiNER entity extraction skipped: %s", e)
 
