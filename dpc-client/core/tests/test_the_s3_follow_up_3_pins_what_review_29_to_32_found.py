@@ -55,7 +55,8 @@ REFUSAL_BOUND = 0.3
 
 
 @pytest.fixture
-def audio(tmp_path):
+def audio(tmp_path, monkeypatch):
+    monkeypatch.setattr(whisper_provider, "audio_seconds", lambda path: None)
     path = tmp_path / "voice.wav"
     path.write_bytes(b"RIFF....WAVEfmt fake")
     return path

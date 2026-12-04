@@ -6328,8 +6328,8 @@ async def test_wake26_f1_waiting_job_rechecks_handoff_under_lock_before_active_j
     _card_op_lock before setting _active_job, release its cold lease, and wait."""
     from dpc_client_core.managers.card_lease import CardLease
 
-    async def _noop_yield(_why: str) -> str:
-        return "let_go"
+    async def _refuse_yield(_why: str) -> str:
+        return "refused"
 
     server = FakeComfyServer()
     server.on_prompt = _mark_done_on_prompt([{"filename": "f1.png", "subfolder": ""}])
@@ -6347,7 +6347,7 @@ async def test_wake26_f1_waiting_job_rechecks_handoff_under_lock_before_active_j
         display="Temp Holder",
         vram_mib=None,
         yield_cost="cheap",
-        on_yield=_noop_yield,
+        on_yield=_refuse_yield,
     )
     try:
         await blocker.acquire("busy-turn", wait_s=1.0)
