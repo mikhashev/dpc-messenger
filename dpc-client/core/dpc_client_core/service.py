@@ -1032,6 +1032,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         )
         set_node_embedding_device(self.settings.get_embedding_device())
         set_embedding_idle_unload_source(self.settings.get_embedding_idle_unload_s)
+        from .dpc_agent.knowledge_graph import set_gliner_idle_unload_source
+        set_gliner_idle_unload_source(self.settings.get_gliner_idle_unload_s)
         self.llm_manager = LLMManager(home / PROVIDERS_CONFIG)
         from .providers.whisper_provider import (set_cpu_route_source, set_idle_unload_source,
                                                  set_unloaded_listener)
@@ -2249,6 +2251,13 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             shutdown_unload_embedding_models()
         except Exception as e:
             logger.error(f"Error unloading embedding models during shutdown: {e}", exc_info=True)
+
+        # Unload GLiNER entity model if loaded and cancel idle timer (free RAM/VRAM before shutdown)
+        try:
+            from .dpc_agent.knowledge_graph import shutdown_unload_gliner_model
+            shutdown_unload_gliner_model()
+        except Exception as e:
+            logger.error(f"Error unloading GLiNER model during shutdown: {e}", exc_info=True)
 
         # Unload ComfyUI models via POST /free and release card lease if held (free VRAM before shutdown)
         try:

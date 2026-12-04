@@ -20,7 +20,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from .. import cpu_work as _cpu_work
 from ..resource_snapshot import log_operation_resources, module_tensor_mb as _module_tensor_mb
@@ -138,6 +138,153 @@ _GLINER_GPU_S_PER_TEXT = 0.1
 _GLINER_CPU_S_PER_TEXT = 0.5
 _GLINER_MOVE_S = 3.0
 
+# -- GLiNER idle unload (ADR-055 S0.2) --
+
+DEFAULT_GLINER_IDLE_UNLOAD_S: float = 300.0
+_gliner_idle_unload_fn: Optional[Callable[[], float]] = None
+_GLINER_IDLE_LOCK = threading.Lock()
+_GLINER_IDLE_TIMER: Optional[threading.Timer] = None
+_GLINER_IDLE_EPOCH: int = 0
+_GLINER_ACTIVE_CALLS: int = 0
+
+
+def set_gliner_idle_unload_source(source: Optional[Callable[[], float]]) -> None:
+    """Register where GLiNER reads `[knowledge_graph] gliner_idle_unload_s` (seconds, 0 = never)."""
+    global _gliner_idle_unload_fn
+    _gliner_idle_unload_fn = source
+
+
+def _gliner_idle_unload_s() -> float:
+    """Seconds of idleness before unloading GLiNER; 0 = never."""
+    if _gliner_idle_unload_fn is None:
+        # Standalone tests/scripts without service wiring never auto-unload unexpectedly.
+        return 0.0
+    try:
+        raw = float(_gliner_idle_unload_fn())
+        if not (raw == raw and abs(raw) != float("inf")):
+            raise ValueError(raw)
+    except Exception:
+        log.warning("GLiNER: [knowledge_graph] gliner_idle_unload_s is unreadable; using %g s",
+                    DEFAULT_GLINER_IDLE_UNLOAD_S)
+        return DEFAULT_GLINER_IDLE_UNLOAD_S
+    return float(raw) if raw > 0 else 0.0
+
+
+def _cancel_gliner_idle_timer() -> None:
+    global _GLINER_IDLE_EPOCH, _GLINER_IDLE_TIMER
+    with _GLINER_IDLE_LOCK:
+        _GLINER_IDLE_EPOCH += 1
+        timer = _GLINER_IDLE_TIMER
+        _GLINER_IDLE_TIMER = None
+    if timer is not None:
+        timer.cancel()
+
+
+@contextlib.contextmanager
+def _gliner_using():
+    """Hold off GLiNER idle unload for the duration of an extraction, then arm timer when idle."""
+    global _GLINER_ACTIVE_CALLS, _GLINER_IDLE_EPOCH, _GLINER_IDLE_TIMER
+    with _GLINER_IDLE_LOCK:
+        _GLINER_ACTIVE_CALLS += 1
+        _GLINER_IDLE_EPOCH += 1
+        timer = _GLINER_IDLE_TIMER
+        _GLINER_IDLE_TIMER = None
+    if timer is not None:
+        timer.cancel()
+    try:
+        yield
+    finally:
+        with _GLINER_IDLE_LOCK:
+            _GLINER_ACTIVE_CALLS = max(0, _GLINER_ACTIVE_CALLS - 1)
+            should_arm = _GLINER_ACTIVE_CALLS == 0
+        if should_arm:
+            schedule_gliner_idle_unload()
+
+
+def schedule_gliner_idle_unload() -> None:
+    """(Re)arm the idle timer for the loaded GLiNER model when no calls are active."""
+    global _GLINER_IDLE_EPOCH, _GLINER_IDLE_TIMER
+    with _GLINER_IDLE_LOCK:
+        timer = _GLINER_IDLE_TIMER
+        _GLINER_IDLE_TIMER = None
+        if timer is not None:
+            timer.cancel()
+        _GLINER_IDLE_EPOCH += 1
+        epoch = _GLINER_IDLE_EPOCH
+        if _GLINER_MODEL is None or _GLINER_ACTIVE_CALLS > 0:
+            return
+        delay = _gliner_idle_unload_s()
+        if delay <= 0:
+            return
+        t = threading.Timer(delay, _on_gliner_idle_timer, args=(epoch,))
+        t.daemon = True
+        _GLINER_IDLE_TIMER = t
+        t.start()
+
+
+def _on_gliner_idle_timer(epoch: int) -> None:
+    unload_gliner_if_idle(epoch=epoch)
+
+
+def unload_gliner_if_idle(epoch: Optional[int] = None) -> bool:
+    """Unload GLiNER if still idle at `epoch`. Lock order: device_lock -> _GLINER_LOAD_LOCK -> _GLINER_IDLE_LOCK."""
+    global _GLINER_IDLE_TIMER, _GLINER_MODEL, _GLINER_DEVICE, _GLINER_GATED
+    with _GLINER_IDLE_LOCK:
+        if (epoch is not None and epoch != _GLINER_IDLE_EPOCH) or _GLINER_ACTIVE_CALLS > 0 or _GLINER_MODEL is None:
+            return False
+    card = _GLINER_CARD
+    device_lock = card.device_lock if card is not None else contextlib.nullcontext()
+    with device_lock, _GLINER_LOAD_LOCK:
+        with _GLINER_IDLE_LOCK:
+            if (epoch is not None and epoch != _GLINER_IDLE_EPOCH) or _GLINER_ACTIVE_CALLS > 0 or _GLINER_MODEL is None:
+                return False
+            if card is not None and getattr(card, "in_stint", False):
+                return False
+            _GLINER_IDLE_TIMER = None
+            _GLINER_MODEL = None
+            _GLINER_DEVICE = None
+            _GLINER_GATED = False
+        if card is not None:
+            card.model_dropped()
+        import gc
+        from .memory import _release_device_memory
+        gc.collect()
+        _release_device_memory()
+    log.info("Unloaded idle GLiNER model %s", GLINER_MODEL_NAME)
+    return True
+
+
+def unload_gliner_model() -> bool:
+    """Cancel idle timer and immediately unload GLiNER, freeing RAM/VRAM."""
+    global _GLINER_MODEL, _GLINER_DEVICE, _GLINER_GATED
+    _cancel_gliner_idle_timer()
+    card = _GLINER_CARD
+    device_lock = card.device_lock if card is not None else contextlib.nullcontext()
+    with device_lock, _GLINER_LOAD_LOCK:
+        with _GLINER_IDLE_LOCK:
+            was_loaded = _GLINER_MODEL is not None
+            _GLINER_MODEL = None
+            _GLINER_DEVICE = None
+            _GLINER_GATED = False
+        if card is not None:
+            card.model_dropped()
+        if was_loaded:
+            import gc
+            from .memory import _release_device_memory
+            gc.collect()
+            _release_device_memory()
+    if was_loaded:
+        log.info("Unloaded GLiNER model %s", GLINER_MODEL_NAME)
+    return was_loaded
+
+
+def shutdown_unload_gliner_model() -> None:
+    """Cancel idle timers and unload GLiNER on service shutdown."""
+    try:
+        unload_gliner_model()
+    except Exception as e:
+        log.warning("Error unloading GLiNER model during shutdown: %s", e)
+
 
 def _gliner_to_gpu() -> None:
     """The stint client's `to_gpu`, under its device lock, inside a granted lease use. A move of
@@ -204,7 +351,7 @@ def _get_gliner_model(device: Optional[str] = None):
             "; on the card only under the card lease, for bulk work" if gated else "",
         )
         model = GLiNER.from_pretrained(GLINER_MODEL_NAME).to(load_on)
-        if gated:
+        if gated and _GLINER_CARD is None:
             from ..managers.background_model_lease import BackgroundModelLease
             _GLINER_CARD = BackgroundModelLease(
                 "ner:gliner", kind="ner", engine="gliner",
@@ -1795,7 +1942,7 @@ class KnowledgeGraph:
         if not texts:
             return []
 
-        with log_operation_resources("gliner_pass", f"{len(texts)} texts"):
+        with _gliner_using(), log_operation_resources("gliner_pass", f"{len(texts)} texts"):
             model = _get_gliner_model(getattr(self, "_gliner_device", None))
             if model is None:
                 return []
