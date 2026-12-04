@@ -79,6 +79,8 @@ def test_whisper_download_uses_snapshot_download_without_loading_model_or_torch(
     assert calls[0]["repo_id"] == "openai/whisper-large-v3-turbo"
     assert calls[0]["local_files_only"] is False
     assert "pytorch_model*.bin" in calls[0]["ignore_patterns"]
+    assert "model.fp32*.safetensors" in calls[0]["ignore_patterns"]
+    assert "*.fp32-*.safetensors" in calls[0]["ignore_patterns"]
 
 
 def test_whisper_download_falls_back_to_bin_when_no_safetensors_present(tmp_path, monkeypatch):

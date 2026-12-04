@@ -65,12 +65,42 @@ def test_gliner_size_row_and_cache_detection(monkeypatch):
     assert model_sizes.model_size_measured_on(kg.GLINER_MODEL_NAME) == "2026-12-04"
 
     import huggingface_hub
+    # Config alone without weights (or _CACHED_NO_EXIST sentinel) is not cached.
     monkeypatch.setattr(
         huggingface_hub,
         "try_to_load_from_cache",
-        lambda name, fname: "/cached/gliner_config.json" if fname == "gliner_config.json" else None,
+        lambda name, fname: (
+            "/cached/gliner_config.json" if fname == "gliner_config.json"
+            else huggingface_hub._CACHED_NO_EXIST
+        ),
+    )
+    assert model_sizes.is_model_cached(kg.GLINER_MODEL_NAME) is False
+
+    # Config + weights means cached.
+    monkeypatch.setattr(
+        huggingface_hub,
+        "try_to_load_from_cache",
+        lambda name, fname: (
+            f"/cached/{fname}" if fname in ("gliner_config.json", "model.safetensors") else None
+        ),
     )
     assert model_sizes.is_model_cached(kg.GLINER_MODEL_NAME) is True
+
+
+def test_partial_gliner_weights_missing_raises_model_not_cached(monkeypatch):
+    class _FakeGLiNER:
+        @staticmethod
+        def from_pretrained(name, **kwargs):
+            raise FileNotFoundError("No model file found in /tmp/snap")
+
+    fake_gliner = types.ModuleType("gliner")
+    fake_gliner.GLiNER = _FakeGLiNER
+    monkeypatch.setitem(sys.modules, "gliner", fake_gliner)
+    kg._GLINER_MODEL = None
+
+    with pytest.raises(ModelNotCachedError) as exc_info:
+        kg._get_gliner_model("cpu")
+    assert exc_info.value.model_name == kg.GLINER_MODEL_NAME
 
 
 def test_cache_miss_raises_model_not_cached_and_never_retries(monkeypatch):
@@ -251,6 +281,67 @@ def test_sleep_pipeline_emits_download_required_and_completes_when_gliner_missin
     ))
 
     assert result["status"] == "completed"
+    assert result.get("entities_skipped") == "model_not_cached"
     required = [p for n, p in svc.local_api.events if n == "model_download_required"]
     assert len(required) == 1
     assert required[0]["model_name"] == kg.GLINER_MODEL_NAME
+
+
+def test_sleep_pipeline_records_entities_skipped_and_warns_on_unexpected_gliner_error(
+    tmp_path, monkeypatch, caplog
+):
+    import logging
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: object())
+    home_dir = tmp_path / "home"
+    (home_dir / "agents" / "agent_sleep" / "knowledge").mkdir(parents=True)
+    monkeypatch.setenv("DPC_HOME", str(home_dir))
+
+    conv_dir = tmp_path / "conversations" / "agent_sleep"
+    archive_dir = conv_dir / "archive"
+    archive_dir.mkdir(parents=True)
+    archive_file = "2026-12-04_001_reset_session.json"
+    (archive_dir / archive_file).write_text(json.dumps({"messages": []}), encoding="utf-8")
+
+    monkeypatch.setattr(
+        sleep_pipeline, "_find_archive_digests",
+        lambda _d: [{"archive_file": archive_file, "date": "2026-12-04T00:00:00Z"}],
+    )
+    monkeypatch.setattr(sleep_pipeline, "_compute_archive_hash", lambda _dg, _cd: "hash1")
+
+    async def _fake_analyze(digest, *_a, **_kw):
+        return {"summary": "Discussed Alice and DPC architecture.", "archive_file": digest["archive_file"]}
+
+    monkeypatch.setattr(sleep_pipeline, "_analyze_single_session", _fake_analyze)
+
+    class _FakeLLM:
+        default_provider = "cloud"
+        providers = {"cloud": types.SimpleNamespace(model="gpt-5")}
+
+        @staticmethod
+        def alias_context_window(_alias):
+            return 128000
+
+        @staticmethod
+        def count_tokens(text, _model=None):
+            return max(1, len(text) // 4)
+
+        async def query(self, _prompt, **_kwargs):
+            return json.dumps({
+                "morning_brief": {"headline": "ok"},
+                "sleep_findings": {"observations": []},
+            })
+
+    def _boom(self, _texts):
+        raise RuntimeError("broken weights")
+
+    monkeypatch.setattr(kg.KnowledgeGraph, "extract_entities_gliner", _boom)
+
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(sleep_pipeline.run_sleep(
+            conv_dir, _FakeLLM(), agent_id="agent_sleep",
+        ))
+
+    assert result["status"] == "completed"
+    assert result.get("entities_skipped", "").startswith("error: RuntimeError: broken weights")
+    assert any("GLiNER entity extraction skipped" in r.getMessage() for r in caplog.records)

@@ -71,10 +71,14 @@ def is_model_cached(model_name: str) -> bool:
     """Best-effort cache check: is `model_name` already on disk?"""
     try:
         from huggingface_hub import try_to_load_from_cache
-        return (
-            try_to_load_from_cache(model_name, "config.json") is not None
-            or try_to_load_from_cache(model_name, "gliner_config.json") is not None
-        )
+        if isinstance(try_to_load_from_cache(model_name, "config.json"), str):
+            return True
+        if isinstance(try_to_load_from_cache(model_name, "gliner_config.json"), str):
+            return (
+                isinstance(try_to_load_from_cache(model_name, "model.safetensors"), str)
+                or isinstance(try_to_load_from_cache(model_name, "pytorch_model.bin"), str)
+            )
+        return False
     except Exception:
         import os
         cache_dir = hf_cache_path()

@@ -131,7 +131,21 @@ def make_backend_for_agent(
     # empty model_name). Deriving model_name unconditionally would force
     # an embedding-provider load in tests that pass dimensions explicitly.
     if dimensions is None:
-        derived_model, dimensions = _derive_embedding_metadata(cfg, index_dir=index_dir)
+        from ..index_meta import read_meta
+        from ..memory import KNOWN_EMBEDDING_DIMENSIONS
+        from ..memory_config import get_memory_config
+
+        cfg_model = get_memory_config(cfg).embedding_model
+        resolved = False
+        if cfg_model not in KNOWN_EMBEDDING_DIMENSIONS:
+            hdr = read_meta(index_dir / "index_meta.json").get("header") or {}
+            stored_dim = int(hdr.get("dimensions") or 0)
+            stored_model = hdr.get("model_name") or ""
+            if stored_dim > 0 and (not stored_model or stored_model == cfg_model):
+                derived_model, dimensions = cfg_model, stored_dim
+                resolved = True
+        if not resolved:
+            derived_model, dimensions = _derive_embedding_metadata(cfg)
         if not model_name:
             model_name = derived_model
 
@@ -143,31 +157,19 @@ def make_backend_for_agent(
     )
 
 
-def _derive_embedding_metadata(
-    agent_config: dict,
-    index_dir: Optional[pathlib.Path] = None,
-) -> tuple[str, int]:
+def _derive_embedding_metadata(agent_config: dict) -> tuple[str, int]:
     """Look up the agent's embedding model + its vector dimension without loading weights when known.
 
     Reads `MemoryConfig` from the agent's effective config (with global
-    defaults). Prefers persisted dimensions in `<index_dir>/index_meta.json` or
-    `KNOWN_EMBEDDING_DIMENSIONS` so cheap calls (`forget`, cached queries)
-    never load `bge-m3`. Falls back to `provider.dimensions` only for uncached/unlisted models.
+    defaults). Consults `KNOWN_EMBEDDING_DIMENSIONS` before falling back to
+    `provider.dimensions` so cheap calls (`forget`, cached queries) never load `bge-m3`.
     """
-    from ..index_meta import read_meta
     from ..memory import KNOWN_EMBEDDING_DIMENSIONS, get_embedding_provider
     from ..memory_config import get_memory_config
     from ...providers.base import ModelNotCachedError
 
     mem_cfg = get_memory_config(agent_config)
     model_name = mem_cfg.embedding_model
-
-    if index_dir is not None:
-        hdr = read_meta(index_dir / "index_meta.json").get("header") or {}
-        stored_dim = int(hdr.get("dimensions") or 0)
-        stored_model = hdr.get("model_name") or ""
-        if stored_dim > 0 and (not stored_model or stored_model == model_name):
-            return model_name, stored_dim
 
     known_dim = KNOWN_EMBEDDING_DIMENSIONS.get(model_name)
     if known_dim is not None:

@@ -1488,6 +1488,7 @@ async def run_sleep(
 
             # ADR-024 Phase 2: GLiNER entity extraction (before LLM synthesis)
             gliner_entities: list = []
+            entities_skipped: Optional[str] = None
             from ..providers.base import ModelNotCachedError
             try:
                 from .knowledge_graph import KnowledgeGraph, NodeType
@@ -1523,7 +1524,13 @@ async def run_sleep(
                         edges_added = _kg.persist_extracted_entities(gliner_entities)
                         log.info("Sleep pipeline: GLiNER extracted %d entities (%d edges) from %d sessions",
                                  len(gliner_entities), edges_added, len(_ner_texts))
+                    else:
+                        import importlib.util
+                        if importlib.util.find_spec("gliner") is None:
+                            entities_skipped = "gliner_not_installed"
+                            log.info("Sleep pipeline: GLiNER entity extraction skipped — graph-ner extra not installed")
             except ModelNotCachedError as e:
+                entities_skipped = "model_not_cached"
                 log.info(
                     "Sleep pipeline: GLiNER entity extraction skipped — model %s not downloaded",
                     e.model_name,
@@ -1541,7 +1548,8 @@ async def run_sleep(
                             e.model_name, exc_info=True,
                         )
             except Exception as e:
-                log.debug("Sleep pipeline: GLiNER entity extraction skipped: %s", e)
+                entities_skipped = f"error: {type(e).__name__}: {e}"
+                log.warning("Sleep pipeline: GLiNER entity extraction skipped: %s", e)
 
             dates = [d.get("date", "") for d in digests if d.get("date")]
             period = f"{dates[0][:10]} to {dates[-1][:10]}" if len(dates) >= 2 else dates[0][:10] if dates else "unknown"
@@ -1848,11 +1856,14 @@ async def run_sleep(
 
             log.info("Sleep pipeline complete: %d sessions analyzed, morning_brief.json written", len(digests))
 
-            return {
+            out = {
                 "status": "completed",
                 "sessions_analyzed": len(digests),
                 "morning_brief": morning_brief,
             }
+            if entities_skipped is not None:
+                out["entities_skipped"] = entities_skipped
+            return out
 
     except Exception as e:
         err_desc = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__

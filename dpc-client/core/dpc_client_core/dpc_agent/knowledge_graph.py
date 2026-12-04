@@ -146,6 +146,7 @@ _GLINER_IDLE_LOCK = threading.Lock()
 _GLINER_IDLE_TIMER: Optional[threading.Timer] = None
 _GLINER_IDLE_EPOCH: int = 0
 _GLINER_ACTIVE_CALLS: int = 0
+_GLINER_UNLOAD_WHEN_IDLE: bool = False
 
 
 def set_gliner_idle_unload_source(source: Optional[Callable[[], float]]) -> None:
@@ -196,8 +197,11 @@ def _gliner_using():
     finally:
         with _GLINER_IDLE_LOCK:
             _GLINER_ACTIVE_CALLS = max(0, _GLINER_ACTIVE_CALLS - 1)
-            should_arm = _GLINER_ACTIVE_CALLS == 0
-        if should_arm:
+            idle_now = _GLINER_ACTIVE_CALLS == 0
+            deferred = idle_now and _GLINER_UNLOAD_WHEN_IDLE
+        if deferred:
+            unload_gliner_model()
+        elif idle_now:
             schedule_gliner_idle_unload()
 
 
@@ -228,12 +232,13 @@ def _on_gliner_idle_timer(epoch: int) -> None:
 
 def unload_gliner_if_idle(epoch: Optional[int] = None) -> bool:
     """Unload GLiNER if still idle at `epoch`. Lock order: device_lock -> _GLINER_LOAD_LOCK -> _GLINER_IDLE_LOCK."""
-    global _GLINER_IDLE_TIMER, _GLINER_MODEL, _GLINER_DEVICE, _GLINER_GATED
+    global _GLINER_IDLE_TIMER, _GLINER_MODEL, _GLINER_DEVICE, _GLINER_GATED, _GLINER_UNLOAD_WHEN_IDLE
     with _GLINER_IDLE_LOCK:
         if (epoch is not None and epoch != _GLINER_IDLE_EPOCH) or _GLINER_ACTIVE_CALLS > 0 or _GLINER_MODEL is None:
             return False
     card = _GLINER_CARD
     device_lock = card.device_lock if card is not None else contextlib.nullcontext()
+    dropped = None
     with device_lock, _GLINER_LOAD_LOCK:
         with _GLINER_IDLE_LOCK:
             if (epoch is not None and epoch != _GLINER_IDLE_EPOCH) or _GLINER_ACTIVE_CALLS > 0 or _GLINER_MODEL is None:
@@ -241,13 +246,17 @@ def unload_gliner_if_idle(epoch: Optional[int] = None) -> bool:
             if card is not None and getattr(card, "in_stint", False):
                 return False
             _GLINER_IDLE_TIMER = None
+            dropped = _GLINER_MODEL
             _GLINER_MODEL = None
             _GLINER_DEVICE = None
             _GLINER_GATED = False
+            _GLINER_UNLOAD_WHEN_IDLE = False
         if card is not None:
             card.model_dropped()
+    if dropped is not None:
         import gc
         from .memory import _release_device_memory
+        del dropped
         gc.collect()
         _release_device_memory()
     log.info("Unloaded idle GLiNER model %s", GLINER_MODEL_NAME)
@@ -255,27 +264,36 @@ def unload_gliner_if_idle(epoch: Optional[int] = None) -> bool:
 
 
 def unload_gliner_model() -> bool:
-    """Cancel idle timer and immediately unload GLiNER, freeing RAM/VRAM."""
-    global _GLINER_MODEL, _GLINER_DEVICE, _GLINER_GATED
+    """Cancel idle timer and unload GLiNER, deferring if an active call or stint is running."""
+    global _GLINER_MODEL, _GLINER_DEVICE, _GLINER_GATED, _GLINER_UNLOAD_WHEN_IDLE
     _cancel_gliner_idle_timer()
     card = _GLINER_CARD
     device_lock = card.device_lock if card is not None else contextlib.nullcontext()
+    dropped = None
     with device_lock, _GLINER_LOAD_LOCK:
         with _GLINER_IDLE_LOCK:
-            was_loaded = _GLINER_MODEL is not None
+            if _GLINER_MODEL is None:
+                _GLINER_UNLOAD_WHEN_IDLE = False
+                return False
+            if _GLINER_ACTIVE_CALLS > 0 or (card is not None and getattr(card, "in_stint", False)):
+                _GLINER_UNLOAD_WHEN_IDLE = True
+                return False
+            dropped = _GLINER_MODEL
             _GLINER_MODEL = None
             _GLINER_DEVICE = None
             _GLINER_GATED = False
+            _GLINER_UNLOAD_WHEN_IDLE = False
         if card is not None:
             card.model_dropped()
-        if was_loaded:
-            import gc
-            from .memory import _release_device_memory
-            gc.collect()
-            _release_device_memory()
-    if was_loaded:
+    if dropped is not None:
+        import gc
+        from .memory import _release_device_memory
+        del dropped
+        gc.collect()
+        _release_device_memory()
         log.info("Unloaded GLiNER model %s", GLINER_MODEL_NAME)
-    return was_loaded
+        return True
+    return False
 
 
 def shutdown_unload_gliner_model() -> None:
@@ -290,7 +308,10 @@ def _gliner_to_gpu() -> None:
     """The stint client's `to_gpu`, under its device lock, inside a granted lease use. A move of
     device only, never of dtype: the round trip leaves the CPU weights exactly as they were."""
     global _GLINER_DEVICE
-    _GLINER_MODEL.to("cuda")
+    model = _GLINER_MODEL
+    if model is None:
+        raise RuntimeError("GLiNER model was unloaded before GPU move")
+    model.to("cuda")
     _GLINER_DEVICE = "cuda"
     log.info("GLiNER moved to the card under the card lease")
 
@@ -327,6 +348,8 @@ def _is_gliner_cache_miss(exc: OSError) -> bool:
             "cannot find an appropriate cached snapshot",
             "cannot find the requested files",
             "no config file found",
+            "no model file found",
+            "neither 'model.",
         )
     )
 

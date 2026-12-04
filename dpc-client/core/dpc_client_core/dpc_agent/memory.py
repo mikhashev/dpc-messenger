@@ -573,9 +573,18 @@ class _EmbeddingDiskCache:
             return None
         return vector
 
-    def has(self, text: str, model_name: str, max_tokens: int) -> bool:
-        """Whether a vector is stored for `text` (its length is checked only when it is read)."""
-        return self._path(text, model_name, max_tokens).is_file()
+    def has(self, text: str, model_name: str, max_tokens: int,
+            dimensions: Optional[int] = None) -> bool:
+        """Whether a valid-width vector is stored for `text`."""
+        path = self._path(text, model_name, max_tokens)
+        if not path.is_file():
+            return False
+        if dimensions is not None:
+            try:
+                return path.stat().st_size == int(dimensions) * 4
+            except OSError:
+                return False
+        return True
 
     def put(self, text: str, model_name: str, max_tokens: int, vector) -> None:
         path = self._path(text, model_name, max_tokens)
@@ -834,6 +843,9 @@ class EmbeddingProvider:
         if has is None:
             return len(texts)
         window = int(self.max_tokens)
+        if isinstance(cache, _EmbeddingDiskCache):
+            dims = self.known_dimensions()
+            return sum(1 for text in texts if not cache.has(text, self.model_name, window, dims))
         return sum(1 for text in texts if not has(text, self.model_name, window))
 
     # -- idle unload (ADR-052) --

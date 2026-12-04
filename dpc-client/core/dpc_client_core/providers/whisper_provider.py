@@ -602,6 +602,8 @@ _WHISPER_DOWNLOAD_IGNORE_PATTERNS = (
     "tf_model*",
     "rust_model*",
     "pytorch_model*.bin",
+    "model.fp32*.safetensors",
+    "*.fp32-*.safetensors",
 )
 _WHISPER_WEIGHT_SUFFIXES = (".safetensors", ".bin")
 

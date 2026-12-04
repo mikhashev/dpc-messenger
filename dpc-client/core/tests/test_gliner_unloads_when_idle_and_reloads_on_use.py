@@ -61,6 +61,7 @@ def _restore_gliner_globals():
         kg._GLINER_CARD = prev_card
         with kg._GLINER_IDLE_LOCK:
             kg._GLINER_ACTIVE_CALLS = 0
+            kg._GLINER_UNLOAD_WHEN_IDLE = False
 
 
 def _read_ini(home):
@@ -192,7 +193,7 @@ def test_idle_timer_unloads_gliner_and_notifies_card_then_reloads_on_use(fake_gl
 
 def test_repeated_extractions_reset_timer_and_keep_gliner_warm(fake_gliner):
     loads, _freed = fake_gliner
-    kg.set_gliner_idle_unload_source(lambda: 0.14)
+    kg.set_gliner_idle_unload_source(lambda: 0.5)
 
     _extract("cpu", 1)
     assert len(loads) == 1
@@ -260,3 +261,37 @@ def test_shutdown_unload_gliner_model_cancels_timer_and_unloads(fake_gliner):
     assert kg._GLINER_MODEL is None
     assert kg._GLINER_IDLE_TIMER is None
     assert freed == [True]
+
+
+def test_shutdown_unload_defers_while_extraction_active_then_unloads(fake_gliner):
+    loads, freed = fake_gliner
+    _extract("cpu", 1)
+    model = loads[0]
+    entered = threading.Event()
+    release = threading.Event()
+    model.predict_entered = entered
+    model.pause_on_predict = release
+
+    results = []
+    worker = threading.Thread(target=lambda: results.append(_extract("cpu", 1)), daemon=True)
+    worker.start()
+    assert entered.wait(2.0)
+
+    # Shutdown unload during active extraction defers instead of clearing _GLINER_MODEL mid-call.
+    assert kg.unload_gliner_model() is False
+    assert kg._GLINER_MODEL is model
+    assert kg._GLINER_UNLOAD_WHEN_IDLE is True
+
+    release.set()
+    worker.join(timeout=2.0)
+
+    assert len(results) == 1 and len(results[0]) == 1
+    assert kg._GLINER_MODEL is None
+    assert kg._GLINER_UNLOAD_WHEN_IDLE is False
+    assert freed == [True]
+
+
+def test_gliner_to_gpu_raises_runtime_error_when_unloaded():
+    kg._GLINER_MODEL = None
+    with pytest.raises(RuntimeError, match="unloaded before GPU move"):
+        kg._gliner_to_gpu()

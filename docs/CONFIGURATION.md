@@ -905,6 +905,7 @@ An empty default means the key is written blank and the feature stays off until 
 |---|---|---|
 | `backend` | `sqlite` | Agent graph store: sqlite or grafeo; an agent's own kg_backend in its config.json overrides it |
 | `gliner_device` | `auto` | Where the GLiNER entity model runs: auto, cpu or cuda. auto = an agent's own gliner_device in its config.json, else cuda when torch sees a card; any other value overrides the agents |
+| `gliner_idle_unload_s` | `300` | Unload the GLiNER entity model (frees RAM/VRAM) after this many idle seconds; 0 = never |
 
 #### `[local_engines]`
 

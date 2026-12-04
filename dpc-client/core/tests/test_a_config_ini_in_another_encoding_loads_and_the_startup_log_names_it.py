@@ -102,7 +102,8 @@ class TestTheStartupLine:
                 b"idle_unload_s", b"queue_wait_s", b"cpu_max_s", b"cpu_max_audio_s",
                 b"cpu_contention_factor", b"max_duration_seconds")) +
             b"\n[music]\nauto_align_lyrics = true\ndefault_engine = yue2\n"
-            b"\n[comfyui]\nidle_unload_s = 1\n")
+            b"\n[comfyui]\nidle_unload_s = 1\n"
+            b"\n[knowledge_graph]\ngliner_idle_unload_s = 1\n")
         with caplog.at_level(logging.INFO, logger="dpc_client_core.settings"):
             Settings(tmp_path)
 

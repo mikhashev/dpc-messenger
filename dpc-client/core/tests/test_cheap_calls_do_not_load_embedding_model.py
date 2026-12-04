@@ -10,6 +10,7 @@ texts skips loading and card acquisition.
 
 from __future__ import annotations
 
+import asyncio
 import builtins
 import hashlib
 import json
@@ -32,7 +33,10 @@ from dpc_client_core.dpc_agent.memory import (
 from dpc_client_core.dpc_agent.retrieval import VectorAddItem, make_backend_for_agent
 from dpc_client_core.dpc_agent.retrieval.base import TextAddItem
 from dpc_client_core.dpc_agent.tools.core import memory_search
+from dpc_client_core.managers import card_lease
+from dpc_client_core.managers import llama_server_supervisor as base_mod
 from dpc_client_core.providers import model_sizes
+from tests._card_lease_helpers import BOUND, fast, holding, nothing_left  # noqa: F401
 
 
 class _FakeModel:
@@ -40,12 +44,21 @@ class _FakeModel:
 
     def __init__(self, dim: int = 1024):
         self._dim = dim
+        self.where = "cpu"
+        self.moves: list = []
         self.encoded: list = []
+        self.encoded_on: list = []
+
+    def to(self, device=None, dtype=None):
+        self.where = device
+        self.moves.append(device)
+        return self
 
     def get_embedding_dimension(self) -> int:
         return self._dim
 
     def encode(self, texts, normalize_embeddings: bool = True):
+        self.encoded_on.append(self.where)
         single = isinstance(texts, str)
         batch = [texts] if single else list(texts)
         self.encoded.append(batch)
@@ -302,3 +315,90 @@ def test_cached_memory_search_and_active_recall_do_not_load_model(isolated_cache
     assert len(candidates) >= 1
     assert spy.load_calls == 0
     assert torch_attempts == []
+
+
+def test_known_embedding_dimensions_beats_legacy_index_meta_width(isolated_cache):
+    home, _cache = isolated_cache
+    agent_root = home / "agents" / "agent_legacy"
+    index_dir = agent_root / "state" / "memory_index"
+    index_dir.mkdir(parents=True)
+    # Legacy header with empty model_name and another model's width must not override bge-m3's 1024.
+    write_meta(index_dir / "index_meta.json", {
+        "header": {"dimensions": 384},
+        "file_hashes": {},
+    })
+
+    backend = make_backend_for_agent(agent_root)
+    assert backend.vector._inner._header.dimensions == 1024
+
+
+def test_uncached_treats_wrong_dimension_cache_file_as_uncached(isolated_cache):
+    _home, cache = isolated_cache
+    cache.put("wrong", DEFAULT_EMBEDDING_MODEL, 4096, np.ones(512, dtype=np.float32))
+    cache.put("right", DEFAULT_EMBEDDING_MODEL, 4096, _unit_vec(1.0, 1024))
+
+    provider = _SpyProvider(device="cpu")
+    assert provider.uncached(["right"]) == 0
+    assert provider.uncached(["wrong"]) == 1
+    assert provider.uncached(["right", "wrong", "missing"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_lease_gated_cached_stint_never_loads_or_takes_card(isolated_cache, fast):
+    _home, cache = isolated_cache
+    docs = [f"cached doc {i}" for i in range(40)]
+    vec = _unit_vec(1.0, 1024)
+    for d in docs:
+        cache.put(d, DEFAULT_EMBEDDING_MODEL, 4096, vec)
+
+    base_mod.bind_owner_loop(asyncio.get_running_loop())
+    provider = _SpyProvider(device="cuda")
+
+    def bulk():
+        with provider.card_stint("index rebuild", docs) as where:
+            provider.embed_batch(docs[:8])
+            return where
+
+    where = await asyncio.wait_for(asyncio.to_thread(bulk), BOUND)
+    assert where == "cpu"
+    assert provider.load_calls == 0
+    assert provider._model is None
+    assert card_lease.lease_named(f"embedder:{DEFAULT_EMBEDDING_MODEL}") is None
+    assert holding() == []
+    await nothing_left()
+
+
+@pytest.mark.asyncio
+async def test_lease_gated_stint_with_wrong_width_cache_takes_card_and_recomputes(
+    isolated_cache, fast, monkeypatch
+):
+    _home, cache = isolated_cache
+    docs = [f"doc {i}" for i in range(40)]
+    # Populate stale 512-dim vectors so uncached() must reject them instead of skipping the card.
+    stale = np.ones(512, dtype=np.float32)
+    for d in docs:
+        cache.put(d, DEFAULT_EMBEDDING_MODEL, 4096, stale)
+
+    import torch
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda *a, **kw: True)
+    monkeypatch.setattr(memory_mod, "_release_device_memory", lambda: None)
+
+    base_mod.bind_owner_loop(asyncio.get_running_loop())
+    provider = _SpyProvider(device="cuda")
+    seen = {}
+
+    def bulk():
+        with provider.card_stint("index rebuild", docs) as where:
+            seen["where"] = where
+            seen["holding"] = holding()
+            provider.embed_batch(docs[:4])
+
+    await asyncio.wait_for(asyncio.to_thread(bulk), BOUND)
+    lease = card_lease.lease_named(f"embedder:{DEFAULT_EMBEDDING_MODEL}")
+    assert lease is not None
+    assert seen["where"] == "cuda"
+    assert seen["holding"] == [f"embedder:{DEFAULT_EMBEDDING_MODEL}"]
+    assert provider.load_calls == 1
+    assert provider._model.moves == ["cuda", "cpu"]
+    assert provider._model.encoded_on == ["cuda"]
+    await nothing_left()
