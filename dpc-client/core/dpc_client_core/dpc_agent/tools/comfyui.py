@@ -628,6 +628,9 @@ def _register_comfyui_turn(ctx: ToolContext, coordinator: Any, job: Any) -> None
     _, _, turn_id = _turn_context(ctx)
     if not turn_id:
         return
+    finished = getattr(ctx, "_comfyui_finished_turns", None)
+    if isinstance(finished, dict) and turn_id in finished:
+        return
     agent_id = getattr(job, "agent_id", "") or _turn_context(ctx)[0]
     _ctx_dict(ctx, "_comfyui_turns")[turn_id] = agent_id
     if getattr(ctx, "_comfyui_managed_turn", False):
@@ -636,12 +639,21 @@ def _register_comfyui_turn(ctx: ToolContext, coordinator: Any, job: Any) -> None
 
 def finish_comfyui_turn(ctx: Optional[ToolContext], turn_id: str) -> None:
     """Release turn-level ComfyUI batch guard when `turn_id` ends in `run_llm_loop`."""
-    turns = getattr(ctx, "_comfyui_turns", None) if ctx is not None else None
-    if not turn_id or not isinstance(turns, dict) or turn_id not in turns:
+    if not turn_id:
         return
-    from ...managers.comfyui_card import get_comfyui_coordinator
+    from ...managers import comfyui_card as _cc
 
-    get_comfyui_coordinator().finish_turn(turn_id)
+    if ctx is not None:
+        finished = _ctx_dict(ctx, "_comfyui_finished_turns")
+        finished.pop(turn_id, None)
+        finished[turn_id] = True
+        while len(finished) > _cc._MAX_FINISHED_TURNS:
+            finished.pop(next(iter(finished)), None)
+    turns = getattr(ctx, "_comfyui_turns", None) if ctx is not None else None
+    if isinstance(turns, dict) and turn_id in turns:
+        _cc.get_comfyui_coordinator().finish_turn(turn_id)
+    elif _cc._coordinator is not None:
+        _cc._coordinator.finish_turn(turn_id)
 
 
 def comfyui_check_back_delay_s(job: "ComfyUIJob") -> int:

@@ -8411,3 +8411,227 @@ async def test_wake50_r1_same_turn_read_only_b_via_check_then_exactly_one_wake_a
     finally:
         await coord.shutdown()
         await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("free_outcome", ["could_not_let_go", "refused"])
+async def test_wake51_s1_observing_failed_a_clears_vram_pause_and_runs_queued_b(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, free_outcome: str
+):
+    """S1: if failed local job A is read inline (`mark_job_observed(A)`), queued job B must
+    immediately unblock and run (both with and without an in-flight /free check, at vram_retry_s=60s)."""
+    from dpc_client_core.managers.comfyui_card import _wake_key
+
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt([{"filename": "s1_b.png", "subfolder": ""}])
+    free_entered = asyncio.Event()
+    free_release = asyncio.Event()
+
+    async def wake_handler(_ev: ComfyUIWakeEvent):
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / f"s1_{free_outcome}.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda a, _p: a == "agent-local",
+        vram_retry_s=60.0,
+        wake_handoff_timeout_s=0.05,
+    )
+
+    async def scripted_free(*, while_stopping: bool, why: str, target_urls=None):
+        free_entered.set()
+        await free_release.wait()
+        return free_outcome
+
+    monkeypatch.setattr(coord, "_free_warm_urls", scripted_free)
+    try:
+        # Part A (exact S1 repro with in-flight /free)
+        a_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-s1-a",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        a_job.state = "failed"
+        a_job.error = "oom"
+        coord._jobs_by_id[a_job.job_id] = a_job
+
+        b_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-s1-a",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        key = _wake_key(a_job)
+        assert key is not None
+        coord._pending_vram_wake_keys[key] = "job_failed"
+        coord._record_warm_url(cf.DEFAULT_API_URL)
+        await coord.enqueue(b_job)
+        assert key in coord._pending_vram_wake_keys
+
+        eval_task = asyncio.create_task(coord._evaluate_wake_for_key(key))
+        await asyncio.wait_for(free_entered.wait(), BOUND)
+
+        # Agent reads failed A inline during /free; only queued B remains -> _collect_wake_batch hits `if not terminal`.
+        assert coord.mark_job_observed(
+            a_job.job_id, agent_id="agent-local", conversation_id="conv-s1-a"
+        )
+        free_release.set()
+        assert await eval_task is False
+        assert key not in coord._pending_vram_wake_keys
+        await until(lambda: b_job.state == "done")
+        coord.mark_job_observed(b_job.job_id, agent_id="agent-local", conversation_id="conv-s1-a")
+
+        # Part B (no in-flight /free + direct _collect_wake_batch check on queued-only chat)
+        a2 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-s1-b",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        a2.state = "failed"
+        a2.error = "oom"
+        coord._jobs_by_id[a2.job_id] = a2
+
+        b2 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-s1-b",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        key2 = _wake_key(a2)
+        assert key2 is not None
+        coord._pending_vram_wake_keys[key2] = "job_failed"
+        await coord.enqueue(b2)
+        assert key2 in coord._pending_vram_wake_keys
+
+        assert coord.mark_job_observed(
+            a2.job_id, agent_id="agent-local", conversation_id="conv-s1-b"
+        )
+        assert key2 not in coord._pending_vram_wake_keys
+        await until(lambda: b2.state == "done")
+
+        # Also assert `_collect_wake_batch` clears stale pause when `terminal == []` directly.
+        b3 = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-local",
+            conversation_id="conv-s1-c",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        coord._jobs_by_id[b3.job_id] = b3
+        key3 = _wake_key(b3)
+        assert key3 is not None
+        coord._pending_vram_wake_keys[key3] = "job_failed"
+        assert coord._collect_wake_batch(key3) is None
+        assert key3 not in coord._pending_vram_wake_keys
+    finally:
+        free_release.set()
+        await coord.shutdown()
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wake52_late_mark_turn_active_after_finish_turn_is_ignored_and_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Late mark_turn_active / _register_comfyui_turn after finish_turn must be ignored so a finished
+    turn cannot keep the chat blocked forever, and finished-turn tombstones remain bounded."""
+    from dpc_client_core.managers.comfyui_card import _MAX_FINISHED_TURNS, _wake_key
+
+    loop = asyncio.get_running_loop()
+    server = FakeComfyServer()
+    woken: List[ComfyUIWakeEvent] = []
+
+    async def wake_handler(ev: ComfyUIWakeEvent):
+        woken.append(ev)
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / "late_turn.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda _a, _p: False,
+        vram_retry_s=60.0,
+    )
+    try:
+        # Part A: direct coordinator finish_turn -> late mark_turn_active -> ignored, pending A wakes;
+        # finished turns tombstone cache is bounded at _MAX_FINISHED_TURNS.
+        a_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-late",
+            conversation_id="conv-late-a",
+            message_source="ui",
+            wake_requested=True,
+        )
+        a_job.state = "done"
+        a_job.outputs = ["late_a.png"]
+        coord._jobs_by_id[a_job.job_id] = a_job
+        key = _wake_key(a_job)
+        assert key is not None
+
+        coord.finish_turn("turn-late")
+        coord.mark_turn_active("turn-late", key)
+        assert "turn-late" not in coord._active_turns
+        assert "turn-late" not in coord._active_turn_keys
+
+        assert coord._schedule_wake_eval(key)
+        await until(lambda: a_job.wake_state == "notified" and len(woken) == 1)
+
+        for i in range(_MAX_FINISHED_TURNS + 20):
+            coord.finish_turn(f"turn-fill-{i}")
+        assert len(coord._finished_turns) == _MAX_FINISHED_TURNS
+
+        # Part B: timed-out comfyui_submit path (finish_comfyui_turn called BEFORE _register_comfyui_turn).
+        b_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-late",
+            conversation_id="conv-late-b",
+            message_source="ui",
+            wake_requested=True,
+        )
+        b_job.state = "done"
+        b_job.outputs = ["late_b.png"]
+        coord._jobs_by_id[b_job.job_id] = b_job
+        key_b = _wake_key(b_job)
+        assert key_b is not None
+
+        ctx = _make_ctx(
+            tmp_path,
+            agent_id="agent-late",
+            conversation_id="conv-late-b",
+            turn_id="turn-slow-submit",
+            loop=loop,
+        )
+        ctx._comfyui_managed_turn = True
+
+        cf.finish_comfyui_turn(ctx, "turn-slow-submit")
+        cf._register_comfyui_turn(ctx, coord, b_job)
+        assert "turn-slow-submit" not in coord._active_turns
+        assert "turn-slow-submit" not in coord._active_turn_keys
+        assert "turn-slow-submit" not in (getattr(ctx, "_comfyui_turns", None) or {})
+
+        assert coord._schedule_wake_eval(key_b)
+        await until(lambda: b_job.wake_state == "notified" and len(woken) == 2)
+    finally:
+        await coord.shutdown()
+        await client.aclose()

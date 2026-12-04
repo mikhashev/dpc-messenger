@@ -66,6 +66,7 @@ MAX_PERSISTED_NOTE_LEN = 240
 MAX_WAKE_PROMPT_LEN = 4000
 
 _MAX_RETAINED_JOBS = 200
+_MAX_FINISHED_TURNS = 256
 _TERMINAL_STATES = frozenset({"done", "failed", "cancelled"})
 _VALID_STATES = frozenset({"queued", "running", "done", "failed", "cancelled"})
 _VALID_WAKE_STATES = frozenset({"none", "pending", "dispatching", "notified"})
@@ -913,6 +914,7 @@ class ComfyUICardCoordinator:
         self._idle_epoch: int = 0
         self._active_turns: Set[str] = set()
         self._active_turn_keys: Dict[str, Set[WakeKey]] = {}
+        self._finished_turns: Dict[str, None] = {}
         self._pending_vram_wake_keys: Dict[WakeKey, str] = {}
         self._vram_blocked_since: Dict[WakeKey, float] = {}
         self._vram_blocked_notified: Set[WakeKey] = set()
@@ -996,6 +998,10 @@ class ComfyUICardCoordinator:
         """Record that turn `turn_id` is still executing (and optionally its chat `key`) so batch completion waits."""
         if not turn_id:
             return
+        finished = self.__dict__.get("_finished_turns")
+        if isinstance(finished, dict) and turn_id in finished:
+            logger.debug("ComfyUI: ignoring late mark_turn_active for already-finished turn %s", turn_id)
+            return
         self._active_turns.add(turn_id)
         if key is not None:
             turn_keys = self.__dict__.setdefault("_active_turn_keys", {})
@@ -1008,6 +1014,11 @@ class ComfyUICardCoordinator:
         self._active_turns.discard(turn_id)
         turn_keys = self.__dict__.get("_active_turn_keys")
         remembered = turn_keys.pop(turn_id, None) if isinstance(turn_keys, dict) else None
+        finished = self.__dict__.setdefault("_finished_turns", {})
+        finished.pop(turn_id, None)
+        finished[turn_id] = None
+        while len(finished) > _MAX_FINISHED_TURNS:
+            finished.pop(next(iter(finished)), None)
         if self._shutting_down or self._effective_wake_handler() is None:
             return
         keys: Set[WakeKey] = set()
@@ -1107,13 +1118,16 @@ class ComfyUICardCoordinator:
             self._save_state()
         key = _wake_key(job)
         self._clear_stale_urgent_mark(key)
-        if (
-            key is not None
-            and not self._shutting_down
-            and not self._has_active_waiters_for_key(key)
-            and self._has_unobserved_pending_terminal(key)
-        ):
-            self._schedule_wake_eval(key)
+        if key is not None:
+            has_pending = self._has_unobserved_pending_terminal(key)
+            if not has_pending:
+                # S1: unblock any queued clips paused waiting on this now-observed terminal job.
+                self._clear_vram_pause_timers(key)
+            elif (
+                not self._shutting_down
+                and not self._has_active_waiters_for_key(key)
+            ):
+                self._schedule_wake_eval(key)
         return True
 
     def enter_waiter(
@@ -1774,6 +1788,8 @@ class ComfyUICardCoordinator:
         unfinished = [j for j in jobs if j.state in ("queued", "running")]
         terminal = [j for j in jobs if j.state in _TERMINAL_STATES]
         if not terminal:
+            self._clear_vram_pause_timers(key)
+            self._pending_wake_retries.pop(key, None)
             return None
 
         urgent_failed = [j for j in terminal if j.state == "failed"]
