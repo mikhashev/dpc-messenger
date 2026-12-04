@@ -183,6 +183,23 @@ _VOICE_MEMORY_PACKAGE: Dict[str, str] = {
     "openai/whisper-large-v3-turbo": "transformers",
 }
 
+_HF_EMBEDDING_IGNORE_PATTERNS = (
+    "onnx/*",
+    "*.onnx",
+    "*.onnx_data",
+    "openvino/*",
+    "*.msgpack",
+    "*.h5",
+    "*.ot",
+    "*.tflite",
+    "flax_model*",
+    "tf_model*",
+    "rust_model*",
+    "imgs/*",
+    "colbert_linear.pt",
+    "sparse_linear.pt",
+)
+
 VOICE_MEMORY_COMMAND = "uv sync --extra voice-memory --inexact"
 
 _VOICE_MEMORY_MISSING = (
@@ -648,13 +665,20 @@ class ModelDownloadService:
 
         def _download():
             os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "true")
-            try:
-                from sentence_transformers import SentenceTransformer
-            except ImportError as e:
-                raise ImportError(f"{model_name} {_VOICE_MEMORY_MISSING} ({e})") from e
-            # On the CPU and dropped at once: this call is for the files, and
-            # the same loader fetches exactly the set the size table measured.
-            SentenceTransformer(model_name, device="cpu", local_files_only=False)
+            package = self._missing_package(model_name)
+            if package is not None:
+                raise ImportError(f"{model_name} {_VOICE_MEMORY_MISSING} ({package})")
+            from huggingface_hub import snapshot_download
+            cache_dir = hf_cache_path()
+            os.makedirs(cache_dir, exist_ok=True)
+            # Fetch model files only — never instantiate SentenceTransformer or
+            # allocate weights into RAM/VRAM just to populate the cache (ADR-055 S0.3).
+            snapshot_download(
+                repo_id=model_name,
+                cache_dir=cache_dir,
+                local_files_only=False,
+                ignore_patterns=list(_HF_EMBEDDING_IGNORE_PATTERNS),
+            )
 
         try:
             async with self.hf_progress(model_name):

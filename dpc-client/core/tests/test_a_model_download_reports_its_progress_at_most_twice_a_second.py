@@ -202,13 +202,13 @@ def _grow(cache, model_name, steps=3, chunk=1000, pause=0.08):
 
 
 def test_the_embedding_download_reports_the_bytes_reaching_its_cache(tmp_path, hf_cache, monkeypatch):
-    import sentence_transformers
+    import huggingface_hub
 
-    class _FakeST:
-        def __init__(self, name, **kwargs):
-            _grow(hf_cache, name)
+    def _fake_snapshot(repo_id, **kwargs):
+        _grow(hf_cache, repo_id)
+        return str(hf_cache)
 
-    monkeypatch.setattr(sentence_transformers, "SentenceTransformer", _FakeST)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _fake_snapshot)
     service = _service(tmp_path)
 
     result = asyncio.run(service.download_model("BAAI/bge-m3"))

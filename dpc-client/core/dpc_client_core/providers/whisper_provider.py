@@ -590,6 +590,22 @@ def _say_compile_skipped_once(reason: str) -> None:
         "promised or measured. This is said once per process.", reason)
 
 
+_WHISPER_DOWNLOAD_IGNORE_PATTERNS = (
+    "*.msgpack",
+    "*.h5",
+    "*.ot",
+    "*.onnx",
+    "*.onnx_data",
+    "onnx/*",
+    "openvino/*",
+    "flax_model*",
+    "tf_model*",
+    "rust_model*",
+    "pytorch_model*.bin",
+)
+_WHISPER_WEIGHT_SUFFIXES = (".safetensors", ".bin")
+
+
 class LocalWhisperProvider(AIProvider):
     """
     Local Whisper transcription provider with multi-platform GPU support.
@@ -1910,9 +1926,17 @@ class LocalWhisperProvider(AIProvider):
             await progress_callback("Preparing download", 0.0)
 
         def _download():
+            import importlib.util
+            if importlib.util.find_spec("transformers") is None or importlib.util.find_spec("torch") is None:
+                logger.error("%s", _VOICE_MEMORY_HINT)
+                return {
+                    "success": False,
+                    "message": f"Download failed: {_VOICE_MEMORY_HINT}",
+                    "model_name": self.model_name,
+                    "cache_path": None,
+                }
             try:
-                import torch
-                from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+                from huggingface_hub import snapshot_download
             except ImportError as e:
                 logger.error("%s (%s)", _VOICE_MEMORY_HINT, e)
                 return {
@@ -1927,50 +1951,45 @@ class LocalWhisperProvider(AIProvider):
             os.makedirs(cache_dir, exist_ok=True)
 
             try:
-                if self.device == "auto":
-                    device = self._detect_device()
-                else:
-                    device = self.device
-
-                torch_dtype = torch.float16 if device in ("cuda", "mps") else torch.float32
-
-                logger.info(f"Downloading model from HuggingFace: {self.model_name}")
-
-                model = AutoModelForSpeechSeq2Seq.from_pretrained(
-                    self.model_name,
-                    torch_dtype=torch_dtype,
-                    low_cpu_mem_usage=True,
-                    use_safetensors=True,
-                    cache_dir=cache_dir
+                logger.info("Downloading Whisper model files from HuggingFace (file-only): %s", self.model_name)
+                local_dir = snapshot_download(
+                    repo_id=self.model_name,
+                    cache_dir=cache_dir,
+                    local_files_only=False,
+                    ignore_patterns=list(_WHISPER_DOWNLOAD_IGNORE_PATTERNS),
                 )
+                if local_dir and os.path.isdir(local_dir):
+                    has_weights = any(
+                        fname.endswith(_WHISPER_WEIGHT_SUFFIXES)
+                        for fname in os.listdir(local_dir)
+                    )
+                    if not has_weights:
+                        snapshot_download(
+                            repo_id=self.model_name,
+                            cache_dir=cache_dir,
+                            local_files_only=False,
+                            ignore_patterns=[
+                                p for p in _WHISPER_DOWNLOAD_IGNORE_PATTERNS
+                                if p != "pytorch_model*.bin"
+                            ],
+                        )
 
-                logger.info(f"Downloading processor config from HuggingFace: {self.model_name}")
-
-                processor = AutoProcessor.from_pretrained(
-                    self.model_name,
-                    cache_dir=cache_dir
-                )
-
-                logger.info(f"Model and processor downloaded successfully to {cache_dir}")
-
-                del model
-                del processor
-                gc.collect()
+                logger.info("Whisper model files downloaded successfully to %s", cache_dir)
 
                 return {
                     "success": True,
                     "message": f"Model '{self.model_name}' downloaded successfully",
                     "model_name": self.model_name,
-                    "cache_path": cache_dir
+                    "cache_path": cache_dir,
                 }
 
             except Exception as e:
-                logger.error(f"Failed to download Whisper model: {e}", exc_info=True)
+                logger.error("Failed to download Whisper model: %s", e, exc_info=True)
                 return {
                     "success": False,
                     "message": f"Download failed: {str(e)}",
                     "model_name": self.model_name,
-                    "cache_path": cache_dir
+                    "cache_path": cache_dir,
                 }
 
         if progress_callback:
