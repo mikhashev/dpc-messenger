@@ -737,8 +737,20 @@ class DpcAgentManager:
                                     old_hashes, removed_files, self.agent_id,
                                 )
                             if to_embed:
-                                actual_dims = provider.dimensions
-                                embed_device = provider.device
+                                actual_dims = (
+                                    provider.known_dimensions()
+                                    if hasattr(provider, "known_dimensions")
+                                    else None
+                                )
+                                if actual_dims is None:
+                                    actual_dims = provider.dimensions
+                                embed_device = (
+                                    provider.device
+                                    if getattr(provider, "_model", None) is not None
+                                    or not hasattr(provider, "uncached")
+                                    or provider.uncached([t for _, t, _ in to_embed]) > 0
+                                    else (getattr(provider, "_device", None) or "cache")
+                                )
                                 if not needs_full_rebuild and backend.vector.needs_rebuild(
                                     _actual_model,
                                     max_tokens=int(provider.max_tokens),

@@ -955,12 +955,20 @@ class EmbeddingProvider:
         `what` names the use in the card queue and never carries chat content. Yields the device the
         batch starts on."""
         with self._using():
+            uncached = self.uncached(texts)
+            if uncached == 0:
+                if self._card is not None:
+                    yield self._card.device
+                else:
+                    dev = getattr(self, "_device", None)
+                    yield "cpu" if dev in (None, "auto", "cuda") else dev
+                return
             card = self._card_client()
             if card is None:
                 yield self.device
                 return
             self._load_model()
-            with card.stint(what, self.uncached(texts)) as device:
+            with card.stint(what, uncached) as device:
                 yield device
 
     @contextlib.contextmanager
@@ -1065,6 +1073,27 @@ class EmbeddingProvider:
             return None
         return dim if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0 else None
 
+    def known_dimensions(self) -> Optional[int]:
+        """Vector dimension without loading the model when known, else None.
+
+        Reads from the already-loaded model first (so a loaded model with a
+        different width always wins), otherwise consults `KNOWN_EMBEDDING_DIMENSIONS`
+        without triggering `_load_model()`.
+        """
+        model = getattr(self, "_model", None)
+        if model is not None:
+            dim = getattr(model, "get_embedding_dimension", None) \
+                or getattr(model, "get_sentence_embedding_dimension", None)
+            if callable(dim):
+                try:
+                    val = dim()
+                except Exception:
+                    return None
+                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                    return val
+            return None
+        return KNOWN_EMBEDDING_DIMENSIONS.get(self.model_name)
+
     def _counted_on_the_cpu(self, device: Optional[str] = None):
         """The compute call as CPU work for the card lease's contention reading (ADR-052 L12 point 3):
         counted while it runs, and only when it runs on the CPU (`device`, else where it would now)."""
@@ -1073,14 +1102,18 @@ class EmbeddingProvider:
 
     def embed(self, text: str) -> List[float]:
         with self._using():
-            import numpy as np
-            self._load_model()
             cache = _get_disk_cache()
             # Read once: the instance is shared and another caller may restate the window.
             window = int(self.max_tokens)
-            cached = cache.get(text, self.model_name, window, self._loaded_dimensions())
+            dims = (self._loaded_dimensions() if self._model is not None
+                    else KNOWN_EMBEDDING_DIMENSIONS.get(self.model_name))
+            if dims is None:
+                self._load_model()
+                dims = self._loaded_dimensions()
+            cached = cache.get(text, self.model_name, window, dims)
             if cached is not None:
                 return cached.tolist()
+            import numpy as np
             with self._compute(1) as device, self._counted_on_the_cpu(device):
                 vector = np.asarray(self._model.encode(text, normalize_embeddings=True), dtype=np.float32)
             cache.put(text, self.model_name, window, vector)
@@ -1116,12 +1149,16 @@ class EmbeddingProvider:
         `counters`, when the caller hands one in, leaves this call's real cache hits and misses
         on the caller's object; the debug line below keeps saying nothing about an all-miss
         batch, which is why the pass summary reads the counters, not the log."""
+        if not texts:
+            return []
         with self._using():
-            self._load_model()
-            import numpy as np
             cache = _get_disk_cache()
             window = int(self.max_tokens)
-            dimensions = self._loaded_dimensions()
+            dimensions = (self._loaded_dimensions() if self._model is not None
+                          else KNOWN_EMBEDDING_DIMENSIONS.get(self.model_name))
+            if dimensions is None:
+                self._load_model()
+                dimensions = self._loaded_dimensions()
             results: List[Optional[List[float]]] = [None] * len(texts)
             misses: List[tuple] = []
             for i, text in enumerate(texts):
@@ -1131,6 +1168,7 @@ class EmbeddingProvider:
                 else:
                     misses.append((i, text))
             if misses:
+                import numpy as np
                 miss_texts = [t for _, t in misses]
                 with self._compute(len(miss_texts)) as device, self._counted_on_the_cpu(device):
                     vectors = self._encode_within_memory(miss_texts)

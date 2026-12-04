@@ -1228,12 +1228,15 @@ def memory_search(ctx: ToolContext, query: str, top_k: int = 5) -> str:
             vector_skipped = "search failed"
             try:
                 provider = get_embedding_provider(local_files_only=True)
+                dims = provider.known_dimensions() if hasattr(provider, "known_dimensions") else None
+                if dims is None:
+                    dims = provider.dimensions
                 # The check recall makes: vectors written by another model, window or
                 # width would rank by noise, so only the word channel answers.
                 vector_stale = backend.vector.needs_rebuild(
                     provider.model_name,
                     max_tokens=int(provider.max_tokens),
-                    dimensions=provider.dimensions,
+                    dimensions=dims,
                 )
                 if vector_stale:
                     vector_skipped = "stale index"

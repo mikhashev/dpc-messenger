@@ -123,17 +123,18 @@ def make_backend_for_agent(
     # Only pass through retrieval_* keys; everything else is unrelated.
     retrieval_cfg = {k: v for k, v in cfg.items() if k.startswith("retrieval_")}
 
+    index_dir = agent_root / "state" / "memory_index"
+
     # Only derive when caller didn't supply dimensions — `model_name` is
     # an optional Schema-node identifier and stays "" when not given (matches
     # NativeVectorIndex semantics; GrafeoVectorIndex skips Schema write on
     # empty model_name). Deriving model_name unconditionally would force
     # an embedding-provider load in tests that pass dimensions explicitly.
     if dimensions is None:
-        derived_model, dimensions = _derive_embedding_metadata(cfg)
+        derived_model, dimensions = _derive_embedding_metadata(cfg, index_dir=index_dir)
         if not model_name:
             model_name = derived_model
 
-    index_dir = agent_root / "state" / "memory_index"
     return build_retrieval_backend(
         index_dir,
         config=retrieval_cfg,
@@ -142,25 +143,38 @@ def make_backend_for_agent(
     )
 
 
-def _derive_embedding_metadata(agent_config: dict) -> tuple[str, int]:
-    """Look up the agent's embedding model + its vector dimension.
+def _derive_embedding_metadata(
+    agent_config: dict,
+    index_dir: Optional[pathlib.Path] = None,
+) -> tuple[str, int]:
+    """Look up the agent's embedding model + its vector dimension without loading weights when known.
 
     Reads `MemoryConfig` from the agent's effective config (with global
-    defaults). Asks the embedding-provider singleton for the model's
-    dimension count. Singleton means the model is loaded at most once per
-    process — agent_manager's startup pass already covers it, so this
-    helper is an instant lookup in production.
-
-    Lazy imports keep `factory.py` free of memory/sentence-transformer
-    dependencies in the unit-test path that supplies `dimensions` explicitly.
+    defaults). Prefers persisted dimensions in `<index_dir>/index_meta.json` or
+    `KNOWN_EMBEDDING_DIMENSIONS` so cheap calls (`forget`, cached queries)
+    never load `bge-m3`. Falls back to `provider.dimensions` only for uncached/unlisted models.
     """
+    from ..index_meta import read_meta
     from ..memory import KNOWN_EMBEDDING_DIMENSIONS, get_embedding_provider
     from ..memory_config import get_memory_config
     from ...providers.base import ModelNotCachedError
 
     mem_cfg = get_memory_config(agent_config)
+    model_name = mem_cfg.embedding_model
+
+    if index_dir is not None:
+        hdr = read_meta(index_dir / "index_meta.json").get("header") or {}
+        stored_dim = int(hdr.get("dimensions") or 0)
+        stored_model = hdr.get("model_name") or ""
+        if stored_dim > 0 and (not stored_model or stored_model == model_name):
+            return model_name, stored_dim
+
+    known_dim = KNOWN_EMBEDDING_DIMENSIONS.get(model_name)
+    if known_dim is not None:
+        return model_name, known_dim
+
     provider = get_embedding_provider(
-        model_name=mem_cfg.embedding_model,
+        model_name=model_name,
         local_files_only=True,
     )
     try:
@@ -170,9 +184,9 @@ def _derive_embedding_metadata(agent_config: dict) -> tuple[str, int]:
         # width; a real load (once the model is downloaded) rebuilds it.
         log.info(
             "Retrieval backend: embedding model %s not cached, using known width",
-            mem_cfg.embedding_model,
+            model_name,
         )
-        return mem_cfg.embedding_model, KNOWN_EMBEDDING_DIMENSIONS.get(mem_cfg.embedding_model, 384)
+        return model_name, KNOWN_EMBEDDING_DIMENSIONS.get(model_name, 384)
 
 
 def _grafeo_path(index_dir: pathlib.Path) -> pathlib.Path:

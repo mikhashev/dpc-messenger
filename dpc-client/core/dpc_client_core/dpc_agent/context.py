@@ -251,10 +251,16 @@ def _recall_candidates(
                 from .memory import get_embedding_provider
                 embedding_provider = get_embedding_provider(local_files_only=True)
                 log.info("Active Recall: created fallback EmbeddingProvider (local_files_only)")
+            dims = None
+            if loaded:
+                dims = (embedding_provider.known_dimensions()
+                        if hasattr(embedding_provider, "known_dimensions") else None)
+                if dims is None:
+                    dims = embedding_provider.dimensions
             stale = loaded and backend.vector.needs_rebuild(
                 embedding_provider.model_name,
                 max_tokens=int(embedding_provider.max_tokens),
-                dimensions=embedding_provider.dimensions,
+                dimensions=dims,
             )
         if stale:
             log.info("Active Recall: vector index needs rebuild "
