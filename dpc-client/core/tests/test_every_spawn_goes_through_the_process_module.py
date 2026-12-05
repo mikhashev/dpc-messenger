@@ -91,6 +91,23 @@ ALLOWED: Dict[Tuple[str, str], Dict[str, Optional[str]]] = {
         "reason": "the same hand-run probe: two taskkill calls end the child it started "
                   "itself and any it left behind",
     },
+    ("dpc_client_core/model_child/supervisor.py", "ModelChild._start_locked"): {
+        "reason": "long-lived background model child communicating over private length-prefixed "
+                  "stdin/stdout pipes with its own CommandJob / session and idle-unload lifecycle; "
+                  "checks process_registry.check_open() before spawn, registers itself with "
+                  "handle=proc, and reports its end (ADR-046 point 5, ADR-055 D3/D6)",
+    },
+    ("dpc_client_core/model_child/supervisor.py", "_kill_process_tree"): {
+        "reason": "Windows tree-kill fallback (taskkill /PID ... /T /F, CREATE_NO_WINDOW, 5 s "
+                  "timeout) used when CommandJob is unavailable or leaves the child alive, "
+                  "including during backend_stop when ProcessRegistry refuses new run_probe "
+                  "spawns (ADR-046 point 5, ADR-055 D6)",
+    },
+    ("dpc_client_core/model_child/fake_handler.py", "handle"): {
+        "reason": "test-only fake model child handler running inside the child worker process "
+                  "(not the backend) to spawn a sleeping grandchild for tree-kill tests; "
+                  "model_child must not import dpc_agent (ADR-055 D1/D6)",
+    },
 }
 
 # Directories the walk does not enter, besides hidden ones and virtual environments.

@@ -60,6 +60,7 @@ SENTINELS: Dict[str, Tuple[bool, str]] = {
     "strata_status": (False, "asks the Strata launcher for /metrics"),
     "stop_local_engine": (False, "drains a local engine's running generation"),
     "stop_local_engine_with_live_saved": (False, "drains a local engine's running generation and saves its live conversation"),
+    "ModelChild.acall": (True, "a background model child RPC"),
     # (c) a peer's answer, or a connect
     "P2PManager.connect_directly": (False, "a TLS connect and HELLO"),
     "P2PManager.connect_via_node_id": (False, "a connect found through the DHT"),
@@ -530,6 +531,10 @@ UNREAD_FORMS_KNOWN: Dict[str, str] = {
         "on is the engine call the walk meets elsewhere"
     ),
     "asyncio.wrap_future@dpc_agent/index_writer.py": "`write_index_async`, a sentinel above",
+    "asyncio.wrap_future@model_child/supervisor.py": (
+        "`ModelChild.acall`: bridges the shared reader thread's concurrent.futures.Future "
+        "under `asyncio.wait_for` (a sentinel above) and `ModelChild.acall` is itself a sentinel"
+    ),
 }
 
 

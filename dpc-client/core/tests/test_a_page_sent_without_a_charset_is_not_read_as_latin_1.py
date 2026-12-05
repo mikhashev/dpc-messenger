@@ -104,7 +104,9 @@ class TestRequestsBranch:
     def test_returned_dict_shape_is_unchanged(self, monkeypatch):
         body = _page('<meta charset="utf-8">').encode("utf-8")
         result = _fetch_url_ok(monkeypatch, body, "text/html")
-        assert set(result) == {"success", "content", "status_code", "content_type"}
+        # `head_bytes` carries the raw prefix so callers (browse_page) can sniff magic bytes
+        # such as inline %PDF- served with a misleading text/html Content-Type before parsing HTML.
+        assert set(result) == {"success", "content", "status_code", "content_type", "head_bytes"}
         assert result["status_code"] == 200
         assert result["content_type"] == "text/html"
 
