@@ -75,8 +75,13 @@ def handle(op: str, params: Dict[str, Any], payload: bytes) -> Tuple[Dict[str, A
     if op == "check_imports":
         forbidden = [
             name for name in sorted(sys.modules)
-            if name == "torch"
-            or name == "transformers"
+            if name in {
+                "torch",
+                "transformers",
+                "dpc_client_core.model_child.supervisor",
+                "dpc_client_core.process_registry",
+                "dpc_client_core.job_object",
+            }
             or name.startswith(("torch.", "transformers.", "dpc_client_core.providers", "dpc_client_core.dpc_agent"))
         ]
         return {"forbidden": forbidden}, b""

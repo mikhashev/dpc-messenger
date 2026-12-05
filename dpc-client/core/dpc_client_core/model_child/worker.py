@@ -216,9 +216,41 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _extract_log_args(argv: Sequence[str]) -> Tuple[Optional[str], int]:
+    """Scan raw argv for `--log-file` and `--max-log-bytes` before stdio redirect."""
+    log_file: Optional[str] = None
+    max_log_bytes = 10 * 1024 * 1024
+    idx = 0
+    n = len(argv)
+    while idx < n:
+        tok = argv[idx]
+        if tok == "--log-file" and idx + 1 < n:
+            log_file = argv[idx + 1] or None
+            idx += 2
+            continue
+        if tok.startswith("--log-file="):
+            log_file = tok.split("=", 1)[1] or None
+        elif tok == "--max-log-bytes" and idx + 1 < n:
+            try:
+                max_log_bytes = int(argv[idx + 1])
+            except ValueError:
+                pass
+            idx += 2
+            continue
+        elif tok.startswith("--max-log-bytes="):
+            try:
+                max_log_bytes = int(tok.split("=", 1)[1])
+            except ValueError:
+                pass
+        idx += 1
+    return log_file, max_log_bytes
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = _build_parser().parse_args(list(argv) if argv is not None else None)
-    proto_in, proto_out = redirect_stdio_to_log(args.log_file or None, args.max_log_bytes)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    log_file, max_log_bytes = _extract_log_args(raw)
+    proto_in, proto_out = redirect_stdio_to_log(log_file, max_log_bytes)
+    args = _build_parser().parse_args(raw)
     handler = resolve_handler(args.handler)
     return serve(
         proto_in,

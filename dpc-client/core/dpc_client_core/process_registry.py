@@ -33,7 +33,7 @@ the walk the memory ceiling makes) and keeps peaks, never a series:
   For descendants these are a lower bound: one that exits between two samples loses
   what it used since the last sample that saw it, at most one interval's worth. On
   Windows the root's own figures are exact (read through its handle at the end).
-- `peak_vram_mib`: engines only (`ENGINES`), summed over the tree. Windows: the PDH
+- `peak_vram_mib`: engines and model children (`VRAM_SUBSYSTEMS`), summed over the tree. Windows: the PDH
   counter `\\GPU Process Memory(*)\\Dedicated Usage` through ctypes, a commitment
   that can exceed what the card holds; Linux: NVML through ctypes when it loads;
   macOS: None. The sampler never spawns a process (no `nvidia-smi`).
@@ -2553,10 +2553,6 @@ class ResourceSampler:
 def _same_start(create_time: Optional[float], start_time: Optional[float]) -> bool:
     return (create_time is not None and start_time is not None
             and abs(create_time - start_time) <= START_TIME_TOLERANCE_S)
-
-
-def _is_engine(entry: ProcessEntry) -> bool:
-    return entry.launcher_kind == "subsystem" and entry.launcher in ENGINES
 
 
 def _samples_vram(entry: ProcessEntry) -> bool:

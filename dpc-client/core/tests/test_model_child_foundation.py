@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -237,7 +238,7 @@ def test_kill_and_cancel_terminate_entire_process_tree_and_record_registry(tmp_p
 
         t = threading.Thread(target=_blocked_hang)
         t.start()
-        time.sleep(0.1)
+        _wait_until(lambda: child._active is not None)
         child.cancel()
         t.join(timeout=5.0)
         assert len(errs) == 1 and isinstance(errs[0], ChildCancelledError)
@@ -296,8 +297,7 @@ def test_closed_pipe_exits_child_process_and_wakes_waiters(tmp_path):
 
         t = threading.Thread(target=_waiter)
         t.start()
-        _wait_until(lambda: child.is_running)
-        time.sleep(0.08)
+        _wait_until(lambda: child.is_running and child._active is not None)
         raw_proc = child._state.proc
         raw_proc.kill()
         t.join(timeout=5.0)
@@ -376,7 +376,7 @@ def test_closed_error_classes_propagate_and_keep_worker_alive(tmp_path, code, ex
         child.shutdown()
 
 
-def test_circuit_breaker_opens_on_three_deaths_in_ten_minutes_and_resets_after_cooldown(tmp_path):
+def test_circuit_breaker_opens_on_three_deaths_in_ten_minutes_and_resets_after_cooldown(tmp_path, caplog):
     now = [1000.0]
     circuit_events = []
     child = _child(
@@ -398,11 +398,17 @@ def test_circuit_breaker_opens_on_three_deaths_in_ten_minutes_and_resets_after_c
 
         # 3rd crash within 10 minutes trips circuit breaker
         now[0] += 10.0
-        with pytest.raises(ChildDiedError):
-            child.call("crash", {"code": 2, "marker": "CRASH_2"})
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(ChildDiedError):
+                child.call("crash", {"code": 2, "marker": "CRASH_2"})
         assert child.circuit_open
         assert len(circuit_events) == 1
         assert circuit_events[0][0] == "flaky_model" and circuit_events[0][1] == 3
+        assert any(
+            "paused 600s after 3 deaths" in r.message
+            for r in caplog.records
+            if r.levelno == logging.WARNING
+        )
 
         # Adjacent: calls during cooldown fail fast without spawning any process
         with pytest.raises(ChildCircuitOpenError) as exc_info:
@@ -484,3 +490,360 @@ def test_process_registry_records_and_samples_vram_for_model_child():
     [entry] = registry.open_entries()
     assert entry.peak_vram_mib == 768.0
     registry.end(7_900_001, 0)
+
+
+def test_send_serialization_or_limit_failure_does_not_jam_child_or_reader(tmp_path):
+    now = [100.0]
+    child = _child(
+        tmp_path,
+        name="bad_send",
+        idle_timeout_s=30.0,
+        max_payload_bytes=64,
+        clock=lambda: now[0],
+    )
+    try:
+        pid1 = child.call("ping")[0]["pid"]
+
+        # Unserializable params raise ProtocolError without occupying _active or killing child
+        with pytest.raises(ProtocolError):
+            child.call("echo", {"x": object()})
+        assert child._active is None
+        assert child.call("ping")[0]["pid"] == pid1
+
+        # Adjacent: oversized payload raises ProtocolError without breaking subsequent requests
+        with pytest.raises(ProtocolError):
+            child.call("echo", {"ok": True}, payload=b"x" * 200)
+        assert child._active is None
+        assert child.call("ping")[0]["pid"] == pid1
+
+        # Queued bad request dispatched by reader thread must not kill reader or next queued valid op
+        hold_done = []
+        bad_err = []
+        after_done = []
+
+        t_hold = threading.Thread(
+            target=lambda: hold_done.append(child.call("sleep_and_echo", {"seconds": 0.2, "tag": "hold"}))
+        )
+        t_hold.start()
+        _wait_until(lambda: child._active is not None)
+
+        def _bad_queued():
+            try:
+                child.call("echo", {"bad": object()}, priority=5)
+            except BaseException as exc:
+                bad_err.append(exc)
+
+        t_bad = threading.Thread(target=_bad_queued)
+        t_bad.start()
+        _wait_until(lambda: len(child._queue) == 1)
+
+        t_ok = threading.Thread(
+            target=lambda: after_done.append(child.call("echo", {"ok": True}, priority=10))
+        )
+        t_ok.start()
+
+        for t in (t_hold, t_bad, t_ok):
+            t.join(timeout=5.0)
+        assert hold_done[0][0]["tag"] == "hold"
+        assert len(bad_err) == 1 and isinstance(bad_err[0], ProtocolError)
+        assert after_done[0][0]["echo"] == {"ok": True}
+        assert child.call("ping")[0]["pid"] == pid1
+
+        # Idle exit still fires after send errors
+        now[0] += 31.0
+        assert child.check_idle() is True and not child.is_running
+    finally:
+        child.shutdown()
+
+
+def test_stop_if_idle_rechecks_under_lock_and_enqueue_during_stop_raises_closed_error(tmp_path):
+    child = _child(tmp_path, name="stop_races")
+    try:
+        child.call("ping")
+        errs = []
+        t_hang = threading.Thread(
+            target=lambda: errs.append(
+                _capture_exc(lambda: child.call("hang", {"seconds": 2.0}, timeout=10.0))
+            )
+        )
+        t_hang.start()
+        _wait_until(lambda: child._active is not None)
+
+        # Atomic idle recheck under lock refuses while active work exists
+        assert child._stop_impl(stop_kind="idle_unload", only_if_idle=True) is False
+        assert child._stop_impl(stop_kind="swap", only_if_idle=True) is False
+
+        t_stop = threading.Thread(target=lambda: child.stop(stop_kind=None, backend_stop=True))
+        t_stop.start()
+        _wait_until(
+            lambda: (
+                child._state is not None
+                and child._state.stopping
+                and child._state.proc.stdin is not None
+                and child._state.proc.stdin.closed
+                and child._state.proc.poll() is None
+            ),
+            timeout=5.0,
+        )
+        # Enqueue during the stopping window must raise closed ChildDiedError, never ValueError
+        with pytest.raises(ChildDiedError):
+            child.call("ping", timeout=3.0)
+
+        t_stop.join(timeout=10.0)
+        t_hang.join(timeout=5.0)
+        assert len(errs) == 1 and isinstance(errs[0], ChildDiedError)
+    finally:
+        child.shutdown()
+
+
+def _capture_exc(fn):
+    try:
+        fn()
+        return None
+    except BaseException as exc:
+        return exc
+
+
+def test_old_generation_death_does_not_fail_replacement_request(tmp_path, monkeypatch):
+    from dpc_client_core.model_child import supervisor as sup
+
+    entered = threading.Event()
+    orig_close = ModelChild._close_streams
+    orig_tail = sup._read_log_tail
+
+    def _slow_close(proc):
+        entered.set()
+        time.sleep(0.4)
+        orig_close(proc)
+
+    def _slow_tail(*args, **kwargs):
+        time.sleep(0.25)
+        return orig_tail(*args, **kwargs)
+
+    monkeypatch.setattr(ModelChild, "_close_streams", staticmethod(_slow_close))
+    monkeypatch.setattr(sup, "_read_log_tail", _slow_tail)
+
+    child = _child(tmp_path, name="gen_race")
+    try:
+        assert child.call("ping")[0]["pong"] is True
+        st1 = child._state
+        st1.proc.kill()
+        st1.proc.wait()
+        assert entered.wait(2.0)
+
+        res, _ = child.call("sleep_and_echo", {"seconds": 0.6, "tag": "raced"}, timeout=8.0)
+        assert res["tag"] == "raced"
+    finally:
+        monkeypatch.setattr(ModelChild, "_close_streams", staticmethod(orig_close))
+        monkeypatch.setattr(sup, "_read_log_tail", orig_tail)
+        child.shutdown()
+
+
+def test_registry_check_open_before_popen_and_kill_on_refusal(tmp_path, monkeypatch, _fresh_registry):
+    # 1. Closed registry before spawn refuses without invoking Popen
+    _fresh_registry.begin_shutdown()
+    popen_calls = []
+    orig_popen = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: popen_calls.append(a))
+    refused_child = _child(tmp_path, name="refused_pre_spawn")
+    with pytest.raises(ChildDiedError):
+        refused_child.call("ping")
+    assert popen_calls == []
+    monkeypatch.setattr(subprocess, "Popen", orig_popen)
+
+    # 2. If register() raises ProcessRegistryClosed after Popen, spawned child is killed cleanly
+    reg2 = ProcessRegistry()
+    procreg.set_registry(reg2)
+    spawned_pids = []
+    monkeypatch.setattr(reg2, "check_open", lambda *a, **kw: None)
+
+    def _reject_register(pid, **kwargs):
+        spawned_pids.append(pid)
+        raise procreg.ProcessRegistryClosed("closing now")
+
+    monkeypatch.setattr(reg2, "register", _reject_register)
+    raced_child = _child(tmp_path, name="refused_post_spawn")
+    with pytest.raises(ChildDiedError):
+        raced_child.call("ping")
+    assert len(spawned_pids) == 1
+    _wait_until(lambda: not psutil.pid_exists(spawned_pids[0]), timeout=5.0)
+    assert reg2.open_entries() == []
+
+    # 3. Normal start stores Popen handle in registry._live
+    reg3 = ProcessRegistry()
+    procreg.set_registry(reg3)
+    normal_child = _child(tmp_path, name="registered_handle")
+    try:
+        normal_child.call("ping")
+        reg_pid = normal_child.pid
+        assert reg_pid is not None
+        assert reg3._live[reg_pid].handle is normal_child._state.proc
+    finally:
+        normal_child.shutdown()
+
+
+def test_queued_timeout_cancels_request_before_dispatch(tmp_path):
+    child = _child(tmp_path, name="queued_timeout")
+    try:
+        worker_pid = child.call("ping")[0]["pid"]
+        hold_done = []
+        t_hold = threading.Thread(
+            target=lambda: hold_done.append(child.call("sleep_and_echo", {"seconds": 0.35, "tag": "ok"}))
+        )
+        t_hold.start()
+        _wait_until(lambda: child._active is not None)
+
+        with pytest.raises(ChildTimeoutError):
+            child.call("crash", {"code": 9}, timeout=0.05)
+
+        t_hold.join(timeout=5.0)
+        assert hold_done[0][0]["tag"] == "ok"
+        assert child.call("ping")[0]["pid"] == worker_pid
+    finally:
+        child.shutdown()
+
+
+def test_corrupt_reply_kills_hung_child_process(tmp_path, monkeypatch):
+    from dpc_client_core.model_child import supervisor as sup
+
+    orig_read_frame = sup.read_frame
+    orig_write_frame = sup.write_frame
+    hang_sent = threading.Event()
+    read_calls = 0
+
+    def _wrapped_write(stream, msg, *args, **kwargs):
+        res = orig_write_frame(stream, msg, *args, **kwargs)
+        if msg.get("op") == "hang":
+            hang_sent.set()
+        return res
+
+    def _wrapped_read(stream, *args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        if read_calls == 1:
+            return orig_read_frame(stream, *args, **kwargs)
+        hang_sent.wait(5.0)
+        raise ProtocolError("corrupt wire frame")
+
+    monkeypatch.setattr(sup, "write_frame", _wrapped_write)
+    monkeypatch.setattr(sup, "read_frame", _wrapped_read)
+
+    child = _child(tmp_path, name="corrupt_reply")
+    try:
+        worker_pid1 = child.call("ping")[0]["pid"]
+        with pytest.raises(ChildDiedError):
+            child.call("hang", {"seconds": 60.0}, timeout=10.0)
+        _wait_until(lambda: not psutil.pid_exists(worker_pid1), timeout=5.0)
+        assert not child.is_running
+    finally:
+        monkeypatch.setattr(sup, "write_frame", orig_write_frame)
+        monkeypatch.setattr(sup, "read_frame", orig_read_frame)
+    try:
+        worker_pid2 = child.call("ping")[0]["pid"]
+        assert worker_pid2 != worker_pid1
+    finally:
+        child.shutdown()
+
+
+def test_graceful_stop_kills_descendants_cross_platform(tmp_path):
+    child = _child(tmp_path, name="graceful_tree")
+    try:
+        spawned, _ = child.call("spawn_grandchild", {"seconds": 60.0})
+        reg_pid = child.pid
+        worker_pid = spawned["pid"]
+        grand_pid = spawned["grandchild_pid"]
+        assert psutil.pid_exists(worker_pid) and psutil.pid_exists(grand_pid)
+
+        child.stop(stop_kind="ui_stop", force=False)
+        _wait_until(
+            lambda: (
+                not psutil.pid_exists(reg_pid)
+                and not psutil.pid_exists(worker_pid)
+                and not psutil.pid_exists(grand_pid)
+            ),
+            timeout=5.0,
+        )
+    finally:
+        child.shutdown()
+
+
+def test_kill_process_tree_platform_branches(monkeypatch):
+    from dpc_client_core.model_child import supervisor as sup
+
+    # 1. Windows branch with job present + fallback when job is None
+    monkeypatch.setattr(sys, "platform", "win32")
+    events = []
+
+    class _FakeJob:
+        def kill(self):
+            events.append("job_kill")
+
+        def close(self):
+            events.append("job_close")
+
+    exited_proc = SimpleNamespace(pid=4321, poll=lambda: 0, kill=lambda: events.append("proc_kill"))
+    sup._kill_process_tree(exited_proc, _FakeJob())
+    assert events == ["job_kill", "job_close"]
+
+    events.clear()
+    taskkill_cmds = []
+    monkeypatch.setattr(
+        sup.subprocess,
+        "run",
+        lambda cmd, **kw: taskkill_cmds.append(cmd),
+    )
+    live_proc = SimpleNamespace(pid=5432, poll=lambda: None, kill=lambda: events.append("proc_kill"))
+    desc = SimpleNamespace(pid=5433, kill=lambda: events.append("desc_kill"))
+    sup._kill_process_tree(live_proc, None, descendants=[desc])
+    assert taskkill_cmds == [["taskkill", "/PID", "5432", "/T", "/F"]]
+    assert "proc_kill" in events
+
+    events.clear()
+    sup._kill_process_tree(exited_proc, None, descendants=[desc])
+    assert events == ["desc_kill"]
+
+    # 2. POSIX branch calls os.killpg even after leader exited cleanly (unless pgid == own pgrp)
+    monkeypatch.setattr(sys, "platform", "linux")
+    killpg_calls = []
+    posix_events = []
+    monkeypatch.setattr(os, "getpgrp", lambda: 1000, raising=False)
+    monkeypatch.setattr(os, "getpgid", lambda pid: 7777, raising=False)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: killpg_calls.append((pgid, sig)), raising=False)
+    sup._kill_process_tree(
+        SimpleNamespace(pid=7777, poll=lambda: 0, kill=lambda: posix_events.append("proc_kill")),
+        None,
+        pgid=7777,
+        descendants=[SimpleNamespace(pid=7778, kill=lambda: posix_events.append("desc_kill"))],
+    )
+    assert len(killpg_calls) == 1 and killpg_calls[0][0] == 7777
+    assert posix_events == ["desc_kill"]
+
+    killpg_calls.clear()
+    sup._kill_process_tree(
+        SimpleNamespace(pid=1000, poll=lambda: 0, kill=lambda: None),
+        None,
+        pgid=1000,
+    )
+    assert killpg_calls == []
+
+
+def test_bad_cli_args_logged_before_pipe_clean(tmp_path):
+    err_log = tmp_path / "argparse_err.log"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "dpc_client_core.model_child.worker",
+            "--log-file",
+            str(err_log),
+            "--max-json-bytes",
+            "notanint",
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert proc.stdout == b""
+    assert err_log.is_file()
+    assert "invalid int" in err_log.read_text(encoding="utf-8", errors="replace").lower()

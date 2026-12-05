@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from dpc_protocol.paths import dpc_home
 
@@ -73,6 +73,7 @@ class _PendingRequest:
     payload: bytes
     priority: int
     seq: int
+    generation: int
     future: concurrent.futures.Future
 
     def __lt__(self, other: "_PendingRequest") -> bool:
@@ -86,6 +87,7 @@ class _ChildProcess:
     pid: int
     job: Any
     log_path: Path
+    pgid: Optional[int] = None
     reader_thread: Optional[threading.Thread] = None
     stopping: bool = False
     stop_reason: str = "stopped"
@@ -114,7 +116,22 @@ def _read_log_tail(log_path: Path, max_lines: int, max_bytes: int) -> str:
         return ""
 
 
-def _kill_process_tree(proc: subprocess.Popen, job: Any = None) -> None:
+def _snapshot_descendants(pid: int) -> List[Any]:
+    """Capture live descendant process handles before a graceful stop exits the root."""
+    try:
+        import psutil
+        return psutil.Process(pid).children(recursive=True)
+    except Exception:
+        return []
+
+
+def _kill_process_tree(
+    proc: subprocess.Popen,
+    job: Any = None,
+    *,
+    pgid: Optional[int] = None,
+    descendants: Sequence[Any] = (),
+) -> None:
     """Terminate the child and every descendant across Windows, Linux, and macOS."""
     pid = proc.pid
     if sys.platform == "win32":
@@ -139,6 +156,12 @@ def _kill_process_tree(proc: subprocess.Popen, job: Any = None) -> None:
                 )
             except Exception:
                 pass
+        elif job is None:
+            for child in reversed(list(descendants)):
+                try:
+                    child.kill()
+                except Exception:
+                    pass
         if proc.poll() is None:
             try:
                 proc.kill()
@@ -146,20 +169,33 @@ def _kill_process_tree(proc: subprocess.Popen, job: Any = None) -> None:
                 pass
         return
 
-    # POSIX: gather descendants first in case intermediate parents die before killpg.
-    descendants = []
-    try:
-        import psutil
-        descendants = psutil.Process(pid).children(recursive=True)
-    except Exception:
-        descendants = []
-    try:
-        pgid = os.getpgid(pid)
-        if pgid != os.getpgrp():
-            os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        pass
-    for child in reversed(descendants):
+    # POSIX: merge pre-snapshotted and live descendants in case root already exited.
+    live_descendants: List[Any] = []
+    if proc.poll() is None:
+        live_descendants = _snapshot_descendants(pid)
+    all_descendants: List[Any] = []
+    seen_pids = set()
+    for item in (*descendants, *live_descendants):
+        item_pid = getattr(item, "pid", None)
+        key = item_pid if item_pid is not None else id(item)
+        if key in seen_pids:
+            continue
+        seen_pids.add(key)
+        all_descendants.append(item)
+
+    target_pgid = pgid
+    if target_pgid is None:
+        try:
+            target_pgid = os.getpgid(pid)
+        except OSError:
+            target_pgid = None
+    if target_pgid is not None:
+        try:
+            if target_pgid != os.getpgrp():
+                os.killpg(target_pgid, getattr(signal, "SIGKILL", 9))
+        except OSError:
+            pass
+    for child in reversed(all_descendants):
         try:
             child.kill()
         except Exception:
@@ -194,6 +230,7 @@ class ModelChild:
             return (
                 self._state is not None
                 and not self._state.ended
+                and not self._state.stopping
                 and self._state.proc.poll() is None
             )
 
@@ -258,27 +295,15 @@ class ModelChild:
 
     def yield_if_idle(self) -> bool:
         """Exit immediately with `swap` when idle and the card is requested; False if busy."""
-        with self._lock:
-            if self._state is None or self._state.ended:
-                return False
-            if self._active is not None or self._queue:
-                return False
-        self.stop(stop_kind="swap")
-        return True
+        return self._stop_impl(stop_kind="swap", only_if_idle=True)
 
     def check_idle(self) -> bool:
         """Stop with `idle_unload` when idle timeout has elapsed (supports manual clocks)."""
-        with self._lock:
-            if self.config.idle_timeout_s <= 0:
-                return False
-            if self._state is None or self._state.ended:
-                return False
-            if self._active is not None or self._queue:
-                return False
-            if self._clock() - self._last_active_at < self.config.idle_timeout_s:
-                return False
-        self.stop(stop_kind="idle_unload")
-        return True
+        return self._stop_impl(
+            stop_kind="idle_unload",
+            only_if_idle=True,
+            require_idle_timeout=True,
+        )
 
     def cancel(self) -> None:
         """Cancel running/queued calls immediately by killing the child tree (ADR-055 D2/D6)."""
@@ -296,11 +321,31 @@ class ModelChild:
         backend_stop: bool = False,
     ) -> None:
         """Ask the child to exit cleanly, wait up to `stop_grace_s`, then kill the tree."""
+        self._stop_impl(stop_kind, force=force, backend_stop=backend_stop)
+
+    def _stop_impl(
+        self,
+        stop_kind: Optional[str],
+        *,
+        force: bool = False,
+        backend_stop: bool = False,
+        only_if_idle: bool = False,
+        require_idle_timeout: bool = False,
+    ) -> bool:
+        pre_descendants: List[Any] = []
         with self._lock:
-            self._cancel_idle_timer_locked()
             state = self._state
-            if state is None:
-                return
+            if state is None or state.ended:
+                return False
+            if only_if_idle and (state.stopping or self._active is not None or self._queue):
+                return False
+            if require_idle_timeout and (
+                self.config.idle_timeout_s <= 0
+                or self._clock() - self._last_active_at < self.config.idle_timeout_s
+            ):
+                return False
+
+            self._cancel_idle_timer_locked()
             state.stopping = True
             state.stop_reason = "backend_stop" if backend_stop else "stopped"
             state.stop_kind = None if backend_stop else stop_kind
@@ -309,9 +354,12 @@ class ModelChild:
             err: ChildError = (
                 ChildCancelledError(f"model_child {self.config.model_name} cancelled")
                 if stop_kind == "cancelled"
-                else ChildDiedError(f"model_child {self.config.model_name} stopped ({state.stop_kind or state.stop_reason})")
+                else ChildDiedError(
+                    f"model_child {self.config.model_name} stopped ({state.stop_kind or state.stop_reason})"
+                )
             )
-            self._fail_pending_locked(err)
+            self._fail_pending_locked(err, generation=state.generation)
+            pre_descendants = _snapshot_descendants(state.pid)
 
             if not force and state.proc.poll() is None and state.proc.stdin is not None:
                 try:
@@ -321,11 +369,11 @@ class ModelChild:
                         max_json_bytes=self.config.max_json_bytes,
                         max_payload_bytes=self.config.max_payload_bytes,
                     )
-                except OSError:
+                except (OSError, ValueError, ProtocolError):
                     pass
                 try:
                     state.proc.stdin.close()
-                except OSError:
+                except (OSError, ValueError):
                     pass
 
         if not force and state.proc.poll() is None:
@@ -334,16 +382,18 @@ class ModelChild:
             except subprocess.TimeoutExpired:
                 pass
 
-        if state.proc.poll() is None or force:
-            _kill_process_tree(state.proc, state.job)
+        # Reap any lingering descendants even when the worker itself exited cleanly.
+        _kill_process_tree(
+            state.proc,
+            state.job,
+            pgid=state.pgid,
+            descendants=pre_descendants,
+        )
+        state.job = None
+        if state.proc.poll() is None:
             try:
                 state.proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
-                pass
-        elif state.job is not None:
-            try:
-                state.job.close()
-            except Exception:
                 pass
 
         reader = state.reader_thread
@@ -357,6 +407,7 @@ class ModelChild:
             if self._state is state:
                 self._state = None
             self._last_active_at = self._clock()
+        return True
 
     def _enqueue_request(
         self,
@@ -382,9 +433,27 @@ class ModelChild:
                 self._circuit_open_until = None
                 self._deaths.clear()
 
+            if self._state is not None and self._state.stopping:
+                if self._state.stop_kind == "cancelled":
+                    raise ChildCancelledError(
+                        f"model_child {self.config.model_name} is stopping (cancelled)"
+                    )
+                raise ChildDiedError(
+                    f"model_child {self.config.model_name} is stopping ({self._state.stop_kind or self._state.stop_reason})"
+                )
+
             if self._state is None or self._state.ended or self._state.proc.poll() is not None:
+                if self._state is not None:
+                    stale = self._state
+                    self._fail_pending_locked(
+                        ChildDiedError(f"model_child {self.config.model_name} died before dispatch"),
+                        generation=stale.generation,
+                    )
+                    self._finish_registry_locked(stale)
+                    self._state = None
                 self._start_locked()
 
+            assert self._state is not None
             self._seq += 1
             fut: concurrent.futures.Future = concurrent.futures.Future()
             req = _PendingRequest(
@@ -394,11 +463,21 @@ class ModelChild:
                 payload=payload,
                 priority=priority,
                 seq=self._seq,
+                generation=self._state.generation,
                 future=fut,
             )
             if self._active is None:
                 self._active = req
-                self._send_request_locked(self._state, req)
+                if not self._send_request_locked(self._state, req):
+                    if (
+                        self._active is None
+                        and not self._queue
+                        and self._state is not None
+                        and not self._state.stopping
+                        and not self._state.ended
+                    ):
+                        self._last_active_at = self._clock()
+                        self._arm_idle_timer_locked()
             else:
                 heapq.heappush(self._queue, req)
             return req, eff_timeout
@@ -425,6 +504,14 @@ class ModelChild:
         return env
 
     def _start_locked(self) -> None:
+        registry = _procreg.get_registry()
+        try:
+            registry.check_open("model_child", "subsystem")
+        except _procreg.ProcessRegistryClosed as exc:
+            raise ChildDiedError(
+                f"model_child {self.config.model_name} cannot start: {exc}"
+            ) from None
+
         self._generation += 1
         gen = self._generation
         log_path = self.log_path
@@ -446,44 +533,74 @@ class ModelChild:
 
         proc = subprocess.Popen(cmd, **popen_kwargs)
         job = None
-        if sys.platform == "win32":
-            try:
-                job = _job_obj.create_command_job()
-                if job is not None:
-                    job.enter(proc)
-            except Exception:
-                logger.debug("could not assign model_child pid %s to CommandJob", proc.pid, exc_info=True)
-                if job is not None:
-                    job.close()
-                    job = None
-
+        pgid: Optional[int] = None
         try:
-            _procreg.get_registry().register(
+            if sys.platform == "win32":
+                try:
+                    job = _job_obj.create_command_job()
+                    if job is not None:
+                        job.enter(proc)
+                except Exception:
+                    logger.debug("could not assign model_child pid %s to CommandJob", proc.pid, exc_info=True)
+                    if job is not None:
+                        job.close()
+                        job = None
+            else:
+                try:
+                    pgid = os.getpgid(proc.pid)
+                except OSError:
+                    pgid = proc.pid
+
+            registry.register(
                 proc.pid,
                 launcher="model_child",
                 launcher_kind="subsystem",
                 command=f"model_child:{self.config.model_name}",
+                handle=proc,
+                log=logger,
                 log_paths=(log_path,),
             )
-        except Exception:
-            logger.debug("registry registration failed for model_child pid %s", proc.pid, exc_info=True)
 
-        state = _ChildProcess(generation=gen, proc=proc, pid=proc.pid, job=job, log_path=log_path)
-        reader = threading.Thread(
-            target=self._reader_loop,
-            args=(state,),
-            name=f"model-child-reader-{self.config.model_name}-{gen}",
-            daemon=True,
-        )
-        state.reader_thread = reader
-        self._state = state
-        self._last_active_at = self._clock()
-        reader.start()
+            state = _ChildProcess(
+                generation=gen,
+                proc=proc,
+                pid=proc.pid,
+                job=job,
+                log_path=log_path,
+                pgid=pgid,
+            )
+            reader = threading.Thread(
+                target=self._reader_loop,
+                args=(state,),
+                name=f"model-child-reader-{self.config.model_name}-{gen}",
+                daemon=True,
+            )
+            state.reader_thread = reader
+            self._state = state
+            self._last_active_at = self._clock()
+            reader.start()
+        except _procreg.ProcessRegistryClosed as exc:
+            _kill_process_tree(proc, job, pgid=pgid)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            self._close_streams(proc)
+            raise ChildDiedError(
+                f"model_child {self.config.model_name} refused by process registry: {exc}"
+            ) from None
+        except BaseException:
+            _kill_process_tree(proc, job, pgid=pgid)
+            self._close_streams(proc)
+            raise
 
-    def _send_request_locked(self, state: Optional[_ChildProcess], req: _PendingRequest) -> None:
-        if state is None or state.proc.stdin is None:
-            req.future.set_exception(ChildDiedError("model_child pipe is not open"))
-            return
+    def _send_request_locked(self, state: Optional[_ChildProcess], req: _PendingRequest) -> bool:
+        if state is None or state.proc.stdin is None or state.proc.stdin.closed:
+            if self._active is req:
+                self._active = None
+            if not req.future.done():
+                req.future.set_exception(ChildDiedError("model_child pipe is not open"))
+            return False
         try:
             write_frame(
                 state.proc.stdin,
@@ -492,9 +609,19 @@ class ModelChild:
                 max_json_bytes=self.config.max_json_bytes,
                 max_payload_bytes=self.config.max_payload_bytes,
             )
-        except OSError as exc:
-            self._active = None
-            req.future.set_exception(ChildDiedError(f"failed writing request to model_child: {exc}"))
+            return True
+        except ProtocolError as exc:
+            if self._active is req:
+                self._active = None
+            if not req.future.done():
+                req.future.set_exception(exc)
+            return False
+        except (OSError, ValueError) as exc:
+            if self._active is req:
+                self._active = None
+            if not req.future.done():
+                req.future.set_exception(ChildDiedError(f"failed writing request to model_child: {exc}"))
+            return False
 
     def _reader_loop(self, state: _ChildProcess) -> None:
         stdout = state.proc.stdout
@@ -516,7 +643,11 @@ class ModelChild:
 
             with self._lock:
                 active = self._active
-                if active is not None and msg.get("id") == active.req_id:
+                if (
+                    active is not None
+                    and active.generation == state.generation
+                    and msg.get("id") == active.req_id
+                ):
                     self._active = None
                     if msg.get("ok"):
                         if not active.future.done():
@@ -539,24 +670,43 @@ class ModelChild:
             return
         while self._queue:
             nxt = heapq.heappop(self._queue)
-            if nxt.future.done():
+            if nxt.future.done() or nxt.generation != state.generation:
                 continue
             self._active = nxt
-            self._send_request_locked(state, nxt)
-            return
+            if self._send_request_locked(state, nxt):
+                return
+            if state.proc.stdin is None or state.proc.stdin.closed or state.proc.poll() is not None:
+                return
         self._last_active_at = self._clock()
         self._arm_idle_timer_locked()
 
     def _on_pipe_closed(self, state: _ChildProcess, cause: Optional[Exception]) -> None:
-        try:
-            state.proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            pass
-        if state.job is not None:
-            try:
-                state.job.close()
-            except Exception:
-                pass
+        if not state.stopping:
+            if isinstance(cause, ProtocolError):
+                _kill_process_tree(state.proc, state.job, pgid=state.pgid)
+                state.job = None
+                try:
+                    state.proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                try:
+                    state.proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                if state.proc.poll() is None:
+                    _kill_process_tree(state.proc, state.job, pgid=state.pgid)
+                    state.job = None
+                    try:
+                        state.proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                elif state.job is not None:
+                    try:
+                        state.job.close()
+                    except Exception:
+                        pass
+                    state.job = None
         self._close_streams(state.proc)
 
         died_cb = None
@@ -565,9 +715,10 @@ class ModelChild:
         circuit_args: Optional[Tuple[str, int, float, str]] = None
 
         with self._lock:
-            self._cancel_idle_timer_locked()
             self._finish_registry_locked(state)
-            if self._state is state:
+            is_current = self._state is state
+            if is_current:
+                self._cancel_idle_timer_locked()
                 self._state = None
 
             if state.stopping:
@@ -576,7 +727,9 @@ class ModelChild:
                     if state.stop_kind == "cancelled"
                     else ChildDiedError(f"model_child {self.config.model_name} stopped")
                 )
-                self._fail_pending_locked(err)
+                self._fail_pending_locked(err, generation=state.generation)
+                if not is_current and self._state is not None and self._active is None and self._queue:
+                    self._dispatch_next_locked(self._state)
                 return
 
             rc = _procreg.exit_code_of(state.proc.poll())
@@ -598,6 +751,13 @@ class ModelChild:
             self._deaths.append(now)
             if len(self._deaths) >= self.config.max_deaths:
                 self._circuit_open_until = now + self.config.circuit_cooldown_s
+                logger.warning(
+                    "model_child %s paused %ds after %d deaths in %ds",
+                    self.config.model_name,
+                    int(round(self.config.circuit_cooldown_s)),
+                    len(self._deaths),
+                    int(round(self.config.death_window_s)),
+                )
                 circuit_cb = self.config.on_circuit_open
                 circuit_args = (self.config.model_name, len(self._deaths), self.config.circuit_cooldown_s, tail)
             died_cb = self.config.on_child_died
@@ -608,8 +768,11 @@ class ModelChild:
                     f"model_child {self.config.model_name} died (exit={rc}){detail}",
                     exit_code=rc,
                     log_tail=tail,
-                )
+                ),
+                generation=state.generation,
             )
+            if not is_current and self._state is not None and self._active is None and self._queue:
+                self._dispatch_next_locked(self._state)
 
         if died_cb is not None and death_args is not None:
             try:
@@ -626,9 +789,12 @@ class ModelChild:
         state_to_kill: Optional[_ChildProcess] = None
         with self._lock:
             if self._active is not req:
+                req.future.cancel()
+                self._queue = [item for item in self._queue if item is not req]
+                heapq.heapify(self._queue)
                 return
             state = self._state
-            if state is not None and not state.ended:
+            if state is not None and state.generation == req.generation and not state.ended:
                 state.stopping = True
                 state.stop_reason = "timeout"
                 state.stop_kind = None
@@ -638,10 +804,12 @@ class ModelChild:
                 ChildTimeoutError(
                     f"model_child {self.config.model_name} timed out after {eff_timeout:.2f}s",
                     timeout_s=eff_timeout,
-                )
+                ),
+                generation=req.generation,
             )
         if state_to_kill is not None:
-            _kill_process_tree(state_to_kill.proc, state_to_kill.job)
+            _kill_process_tree(state_to_kill.proc, state_to_kill.job, pgid=state_to_kill.pgid)
+            state_to_kill.job = None
             try:
                 state_to_kill.proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
@@ -675,15 +843,22 @@ class ModelChild:
         except Exception:
             pass
 
-    def _fail_pending_locked(self, exc: ChildError) -> None:
-        if self._active is not None:
+    def _fail_pending_locked(self, exc: ChildError, *, generation: Optional[int] = None) -> None:
+        if self._active is not None and (generation is None or self._active.generation == generation):
             if not self._active.future.done():
                 self._active.future.set_exception(exc)
             self._active = None
+        kept: List[_PendingRequest] = []
         while self._queue:
             queued = heapq.heappop(self._queue)
-            if not queued.future.done():
-                queued.future.set_exception(exc)
+            if generation is None or queued.generation == generation:
+                if not queued.future.done():
+                    queued.future.set_exception(exc)
+            else:
+                kept.append(queued)
+        if kept:
+            self._queue = kept
+            heapq.heapify(self._queue)
 
     def _arm_idle_timer_locked(self) -> None:
         self._cancel_idle_timer_locked()

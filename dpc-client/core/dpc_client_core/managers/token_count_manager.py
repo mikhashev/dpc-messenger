@@ -3,7 +3,7 @@ Token Count Manager - Token Counting and Context Window Validation
 
 Manages token counting and context window overflow prevention:
 - Accurate tokenization for all AI providers (OpenAI, Anthropic, Ollama)
-- HuggingFace transformers for Ollama models
+- HuggingFace tokenizers (tokenizer.json) for Ollama models
 - tiktoken for OpenAI/Anthropic models
 - Character estimation fallback
 - Pre-query validation with response buffer
@@ -92,7 +92,7 @@ class TokenCountManager:
 
         Uses appropriate tokenizer based on model:
         - tiktoken for OpenAI/Anthropic (accurate BPE)
-        - HuggingFace transformers for Ollama (accurate model-specific)
+        - HuggingFace tokenizers for Ollama (accurate model-specific)
         - Character estimation fallback (4 chars ≈ 1 token)
 
         Args:
@@ -117,7 +117,7 @@ class TokenCountManager:
             except Exception as e:
                 logger.warning("tiktoken failed for '%s': %s", model, e)
 
-            # Try HuggingFace tokenizer for Ollama models
+        # Try HuggingFace tokenizer for Ollama models
         if ":" in model:  # Ollama models use "model:tag" format
             tokenizer = self._get_tokenizer_for_ollama(model)
             if tokenizer:
