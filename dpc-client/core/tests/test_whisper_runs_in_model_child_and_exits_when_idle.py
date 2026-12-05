@@ -18,6 +18,7 @@ from dpc_client_core import process_registry, resource_snapshot
 from dpc_client_core.managers import card_lease
 from dpc_client_core.model_child import whisper_handler
 from dpc_client_core.model_child.errors import (
+    ChildCancelledError,
     ChildInvalidRequestError,
     ChildLoadError,
     ChildMissingExtraError,
@@ -103,29 +104,36 @@ class TestIsolationAndConfiguration:
         )
         assert proc.stdout.strip() == "[]"
 
-    def test_background_models_defaults_seed_and_docs_match(self, tmp_path):
-        assert _SEEDED_KEYS[("background_models", "model_child")][0] == "true"
+    def test_background_models_defaults_seed_and_docs_match(self, tmp_path, caplog):
+        assert _SEEDED_KEYS[("background_models", "model_child")][0] == "false"
         assert _SEEDED_KEYS[("background_models", "whisper_idle_s")][0] == "30"
 
         s_fresh = Settings(tmp_path / "fresh")
-        assert s_fresh.get_background_models_model_child() is True
+        assert s_fresh.get_background_models_model_child() is False
         assert s_fresh.get_background_models_whisper_idle_s() == 30.0
 
         parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
         parser.read(tmp_path / "fresh" / "config.ini", encoding="utf-8")
-        assert parser["background_models"]["model_child"] == "true"
+        assert parser["background_models"]["model_child"] == "false"
         assert parser["background_models"]["whisper_idle_s"] == "30"
 
         old_dir = tmp_path / "old"
         old_dir.mkdir()
         (old_dir / "config.ini").write_text("[hub]\nurl = http://localhost:8000\n", encoding="utf-8")
         s_old = Settings(old_dir)
-        assert s_old.get_background_models_model_child() is True
-        assert s_old.get_background_models_whisper_idle_s() == 30.0
-        s_old.set("background_models", "model_child", "false")
-        s_old.set("background_models", "whisper_idle_s", "0")
         assert s_old.get_background_models_model_child() is False
+        assert s_old.get_background_models_whisper_idle_s() == 30.0
+        s_old.set("background_models", "model_child", "true")
+        s_old.set("background_models", "whisper_idle_s", "0")
+        assert s_old.get_background_models_model_child() is True
         assert s_old.get_background_models_whisper_idle_s() == 0.0
+
+        s_old.set("background_models", "model_child", "not-a-bool")
+        assert s_old.get_background_models_model_child() is False
+
+        cfg_doc = (REPO_ROOT / "docs" / "CONFIGURATION.md").read_text(encoding="utf-8")
+        assert "transcribe_timeout_s" in cfg_doc
+        assert "CPU twin" in cfg_doc
 
         sys.path.insert(0, str(REPO_ROOT / "tools"))
         try:
@@ -139,6 +147,64 @@ class TestIsolationAndConfiguration:
                 sys.argv = monkeypatch_argv
         finally:
             sys.path.pop(0)
+
+    @pytest.mark.asyncio
+    async def test_model_child_default_false_from_settings_and_throwing_source(self, tmp_path, monkeypatch, caplog):
+        settings = Settings(tmp_path / "home")
+        monkeypatch.setattr(whisper_provider, "_model_child_source", settings.get_background_models_model_child)
+        calls: List[str] = []
+
+        p = LocalWhisperProvider(
+            "inproc",
+            {
+                "type": "local_whisper",
+                "device": "cpu",
+                "model": "m",
+                "idle_unload_s": 0.0,
+            },
+        )
+        monkeypatch.setattr(p, "_load_model", lambda: (calls.append("inproc_load") or True, None, False))
+
+        async def _fake_inproc_transcribe(*_a, **_kw):
+            calls.append("inproc_transcribe")
+            return {"text": "ok-inproc", "language": "en", "duration": 1.0, "provider": "local_whisper", "segments": []}
+
+        monkeypatch.setattr(p, "_transcribe_loaded", _fake_inproc_transcribe)
+        p._settle_finished_load = lambda: None  # keep test focused on routing without side timers
+        res = await p.transcribe(str(tmp_path / "a.wav"), audio_s=1.0)
+        assert res["text"] == "ok-inproc"
+        assert p._child is None
+        assert calls == ["inproc_transcribe"] or calls == ["inproc_load", "inproc_transcribe"]
+
+        # Adjacent: turning model_child=true in Settings switches new load onto child process
+        settings.set_background_model_settings(model_child=True)
+        assert settings.get_background_models_model_child() is True
+        p_child = LocalWhisperProvider(
+            "child_on",
+            {
+                "type": "local_whisper",
+                "device": "cpu",
+                "model": "m",
+                "idle_unload_s": 0.0,
+                "_child_handler": HANDLER_SPEC,
+                "_child_log_dir": tmp_path / "logs",
+            },
+        )
+        try:
+            res_child = await p_child.transcribe(str(tmp_path / "b.wav"), audio_s=1.0)
+            assert res_child["text"].startswith("child[")
+            assert p_child._child is not None and p_child._child.is_running
+        finally:
+            await p_child.shutdown_unload()
+
+        # Third default place: throwing _model_child_source falls back to False
+        def _boom():
+            raise RuntimeError("settings gone")
+
+        monkeypatch.setattr(whisper_provider, "_model_child_source", _boom)
+        with caplog.at_level("WARNING"):
+            assert p_child._use_model_child() is False
+        assert any("using False" in rec.message for rec in caplog.records)
 
     def test_core_service_init_registers_model_child_sources(self):
         source = inspect.getsource(CoreService.__init__)
@@ -240,7 +306,7 @@ class TestChildLifecycleAndLease:
             assert p._card_lease is not None and p._card_lease.granted
 
             with pytest.raises(RuntimeError, match="died"):
-                await p.transcribe(str(tmp_path / "MODE:crash_on_transcribe.wav"), audio_s=3.0)
+                await p.transcribe(str(tmp_path / "MODE__crash_on_transcribe.wav"), audio_s=3.0)
 
             assert not p.is_model_loaded()
             assert not p._card_lease.granted
@@ -250,7 +316,7 @@ class TestChildLifecycleAndLease:
     @pytest.mark.asyncio
     async def test_cancel_transcribe_kills_child_and_releases_lease(self, tmp_path):
         p = _make_provider(tmp_path, device="cuda", idle_unload_s=60.0)
-        marker = tmp_path / "MODE:slow_sleep.wav"
+        marker = tmp_path / "MODE__slow_sleep.wav"
         try:
             task = asyncio.create_task(p.transcribe(str(marker), audio_s=5.0))
             for _ in range(100):
@@ -268,9 +334,66 @@ class TestChildLifecycleAndLease:
 
             assert not _pid_exists(pid)
             assert not p.is_model_loaded()
+            assert p._child is None and p._child_config_key is None
             assert p._card_lease is not None and not p._card_lease.granted
             reg_entries = [e for e in process_registry.get_registry().entries() if e.pid == sup_pid]
             assert any(e.stop_kind == "cancelled" for e in reg_entries)
+        finally:
+            await p.shutdown_unload()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_transcribe_cancel_keeps_sibling_alive(self, tmp_path):
+        p = _make_provider(tmp_path, device="cpu", idle_unload_s=60.0)
+        marker1 = tmp_path / "MODE__short_sleep_1.wav"
+        marker2 = tmp_path / "MODE__short_sleep_2.wav"
+        try:
+            # 1. Cancel queued call while active call runs -> active call finishes cleanly on same child
+            task_a = asyncio.create_task(p.transcribe(str(marker1), audio_s=3.0))
+            for _ in range(100):
+                if marker1.exists():
+                    break
+                await asyncio.sleep(0.03)
+            assert marker1.exists()
+            sup_pid = p._child.pid
+            task_b = asyncio.create_task(p.transcribe(str(tmp_path / "queued_b.wav"), audio_s=2.0))
+            for _ in range(100):
+                if len(p._child._queue) == 1:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(p._child._queue) == 1
+
+            task_b.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task_b
+            res_a = await task_a
+            assert res_a["text"].endswith(":MODE__short_sleep_1.wav")
+            assert p._child is not None and p._child.is_running and p._child.pid == sup_pid
+            assert p.is_model_loaded()
+
+            # 2. Cancel active call while sibling is queued -> sibling still completes without CancelledError
+            task_c = asyncio.create_task(p.transcribe(str(marker2), audio_s=3.0))
+            for _ in range(100):
+                if marker2.exists():
+                    break
+                await asyncio.sleep(0.03)
+            assert marker2.exists()
+            task_d = asyncio.create_task(p.transcribe(str(tmp_path / "sibling_d.wav"), audio_s=2.0))
+            for _ in range(100):
+                if len(p._child._queue) == 1:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(p._child._queue) == 1
+
+            task_c.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task_c
+            res_d = await task_d
+            assert res_d["text"].endswith(":sibling_d.wav")
+            assert p._child is not None and p._child.is_running and p._child.pid == sup_pid
+
+            # 3. Translated ChildCancelledError maps to RuntimeError (never asyncio.CancelledError)
+            mapped = p._translate_child_error(ChildCancelledError("killed externally"), stage="transcribe")
+            assert isinstance(mapped, RuntimeError) and not isinstance(mapped, asyncio.CancelledError)
         finally:
             await p.shutdown_unload()
 
@@ -302,19 +425,33 @@ class TestChildLifecycleAndLease:
 class TestErrorsReloadAndObservability:
     @pytest.mark.asyncio
     async def test_closed_error_mapping_and_circuit_breaker(self, tmp_path):
-        # 1. Not cached -> ModelNotCachedError
-        p_nc = _make_provider(tmp_path, model="MODE:not_cached/whisper")
+        # 1. Not cached -> ModelNotCachedError, AND child exits with state/lease cleared
+        p_nc = _make_provider(tmp_path, device="cuda", model="MODE__not_cached/whisper")
         try:
+            spawned_pids: List[int] = []
+            orig_ensure = p_nc._ensure_child
+
+            def _track_ensure(*a, **kw):
+                c = orig_ensure(*a, **kw)
+                return c
+
             with pytest.raises(ModelNotCachedError):
                 await p_nc.transcribe(str(tmp_path / "a.wav"), audio_s=2.0)
+            assert p_nc._child is None and p_nc._child_config_key is None
+            assert not p_nc.is_model_loaded()
+            assert p_nc._card_lease is not None and not p_nc._card_lease.granted
+            # Verify no live child process remains attached to this alias in registry
+            open_cmds = [e.command for e in process_registry.get_registry().open_entries()]
+            assert f"model_child:whisper:{p_nc.alias}" not in open_cmds
         finally:
             await p_nc.shutdown_unload()
 
-        # 2. Missing extra -> ImportError
-        p_ex = _make_provider(tmp_path, model="MODE:missing_extra/whisper")
+        # 2. Missing extra -> ImportError, child stopped
+        p_ex = _make_provider(tmp_path, model="MODE__missing_extra/whisper")
         try:
             with pytest.raises(ImportError, match="voice-memory"):
                 await p_ex.transcribe(str(tmp_path / "a.wav"), audio_s=2.0)
+            assert p_ex._child is None and not p_ex.is_model_loaded()
         finally:
             await p_ex.shutdown_unload()
 
@@ -322,20 +459,21 @@ class TestErrorsReloadAndObservability:
         p_oom = _make_provider(tmp_path, model="openai/whisper-large-v3-turbo")
         try:
             with pytest.raises(RuntimeError, match="GPU VRAM"):
-                await p_oom.transcribe(str(tmp_path / "MODE:oom_transcribe.wav"), audio_s=42.0)
+                await p_oom.transcribe(str(tmp_path / "MODE__oom_transcribe.wav"), audio_s=42.0)
         finally:
             await p_oom.shutdown_unload()
 
-        # 4. CPU twin load failure -> TwinDidNotLoad
-        p_gpu = _make_provider(tmp_path, device="cuda", model="MODE:load_failed/whisper")
+        # 4. CPU twin load failure -> TwinDidNotLoad, child stopped
+        p_gpu = _make_provider(tmp_path, device="cuda", model="MODE__load_failed/whisper")
         try:
             twin = p_gpu._the_cpu_twin()
             with pytest.raises(TwinDidNotLoad):
                 await twin.transcribe(str(tmp_path / "a.wav"), audio_s=2.0)
+            assert twin._child is None and not twin.is_model_loaded()
         finally:
             await p_gpu.shutdown_unload()
 
-        # 5. Repeated crashes open circuit breaker and notify listener
+        # 5. Repeated crashes open circuit breaker across state resets and notify listener
         notices: List[tuple] = []
         orig_cb = whisper_provider._circuit_open_listener
         whisper_provider.set_circuit_open_listener(
@@ -343,7 +481,7 @@ class TestErrorsReloadAndObservability:
         )
         p_crash = _make_provider(
             tmp_path,
-            model="MODE:crash_on_load/whisper",
+            model="MODE__crash_on_load/whisper",
             _child_max_deaths=3,
             _child_death_window_s=60.0,
             _child_circuit_cooldown_s=60.0,
@@ -361,10 +499,64 @@ class TestErrorsReloadAndObservability:
             await p_crash.shutdown_unload()
 
     @pytest.mark.asyncio
+    async def test_failed_load_stops_child_and_next_valid_reload_succeeds(self, tmp_path):
+        p_fail = _make_provider(tmp_path, alias="w_retry", device="cuda", model="MODE__oom_load/whisper")
+        try:
+            with pytest.raises(RuntimeError, match="CUDA out of memory"):
+                await p_fail.transcribe(str(tmp_path / "a.wav"), audio_s=2.0)
+            assert p_fail._child is None and p_fail._child_config_key is None
+            assert not p_fail.is_model_loaded()
+            assert p_fail._card_lease is not None and not p_fail._card_lease.granted
+            assert "model_child:whisper:w_retry" not in [
+                e.command for e in process_registry.get_registry().open_entries()
+            ]
+
+            p_ok = _make_provider(tmp_path, alias="w_retry", device="cuda", model="openai/whisper-large-v3-turbo")
+            p_fail.hand_over_to(p_ok)
+            try:
+                res = await p_ok.transcribe(str(tmp_path / "ok.wav"), audio_s=2.0)
+                assert res["text"].endswith(":ok.wav")
+                assert p_ok.is_model_loaded() and p_ok._child is not None
+            finally:
+                await p_ok.shutdown_unload()
+        finally:
+            await p_fail.shutdown_unload()
+
+    @pytest.mark.asyncio
+    async def test_transcribe_timeout_resets_state_releases_lease_and_respawns(self, tmp_path):
+        p = _make_provider(
+            tmp_path,
+            alias="w_timeout",
+            device="cuda",
+            idle_unload_s=60.0,
+            transcribe_timeout_s=1.0,
+        )
+        marker = tmp_path / "MODE__slow_sleep.wav"
+        try:
+            await p.transcribe(str(tmp_path / "warm.wav"), audio_s=2.0)
+            pid1 = p._child.pid
+            assert p.is_model_loaded() and p._card_lease.granted
+
+            with pytest.raises(RuntimeError, match="timed out"):
+                await p.transcribe(str(marker), audio_s=2.0)
+
+            assert not _pid_exists(pid1)
+            assert p._child is None and p._child_config_key is None
+            assert not p.is_model_loaded() and p._loaded_device is None
+            assert not p._card_lease.granted
+
+            # Subsequent call must reload cleanly instead of failing with "model not loaded"
+            res = await p.transcribe(str(tmp_path / "recovered.wav"), audio_s=2.0)
+            assert res["text"].endswith(":recovered.wav")
+            assert p.is_model_loaded() and p._child is not None and p._child.pid != pid1
+        finally:
+            await p.shutdown_unload()
+
+    @pytest.mark.asyncio
     async def test_hand_over_keeps_child_when_unchanged_and_swaps_when_changed(self, tmp_path):
-        old = _make_provider(tmp_path, alias="w", model="m1", idle_unload_s=0.0)
-        same = _make_provider(tmp_path, alias="w", model="m1", idle_unload_s=0.0)
-        changed = _make_provider(tmp_path, alias="w", model="m2", idle_unload_s=0.0)
+        old = _make_provider(tmp_path, alias="w_swap", device="cuda", model="m1", idle_unload_s=0.0)
+        same = _make_provider(tmp_path, alias="w_swap", device="cuda", model="m1", idle_unload_s=0.0)
+        changed = _make_provider(tmp_path, alias="w_swap", device="cuda", model="m2", idle_unload_s=0.0)
         try:
             await old.transcribe(str(tmp_path / "one.wav"), audio_s=2.0)
             pid = old._child.pid
@@ -382,14 +574,80 @@ class TestErrorsReloadAndObservability:
             assert not changed.is_model_loaded()
             assert changed._child is None
             for _ in range(100):
-                if not _pid_exists(pid):
+                if not _pid_exists(pid) and changed._card_lease is not None and not changed._card_lease.granted:
                     break
                 await asyncio.sleep(0.05)
             assert not _pid_exists(pid)
+            assert changed._card_lease is not None and not changed._card_lease.granted
+
+            # Loading the replacement works cleanly after old child has stopped
+            res2 = await changed.transcribe(str(tmp_path / "three.wav"), audio_s=2.0)
+            assert res2["text"].endswith(":three.wav")
+            assert changed._child is not None and changed._child.pid != pid
         finally:
             await old.shutdown_unload()
             await same.shutdown_unload()
             await changed.shutdown_unload()
+
+    @pytest.mark.asyncio
+    async def test_retire_and_failed_load_never_transfers_wrong_child(self, tmp_path):
+        # 1. retire() stops GPU child and releases lease
+        p_gpu = _make_provider(tmp_path, alias="w_retire", device="cuda", idle_unload_s=60.0)
+        try:
+            await p_gpu.transcribe(str(tmp_path / "one.wav"), audio_s=2.0)
+            pid = p_gpu._child.pid
+            lease = p_gpu._card_lease
+            assert _pid_exists(pid) and lease is not None and lease.granted
+            p_gpu.retire()
+            for _ in range(100):
+                if not _pid_exists(pid) and not lease.granted:
+                    break
+                await asyncio.sleep(0.05)
+            assert not _pid_exists(pid)
+            assert not lease.granted
+            assert p_gpu._child is None and p_gpu._child_config_key is None
+        finally:
+            await p_gpu.shutdown_unload()
+
+        # 2. Failed load on device=cpu does not leave a transferable child for device=cuda reload
+        p_cpu_fail = _make_provider(tmp_path, alias="w_nocross", device="cpu", model="MODE__not_cached/whisper")
+        p_cuda_ok = _make_provider(tmp_path, alias="w_nocross", device="cuda", model="MODE__not_cached/whisper")
+        try:
+            with pytest.raises(ModelNotCachedError):
+                await p_cpu_fail.transcribe(str(tmp_path / "a.wav"), audio_s=2.0)
+            p_cpu_fail.hand_over_to(p_cuda_ok)
+            assert p_cuda_ok._child is None and p_cuda_ok._child_config_key is None
+            child_cuda = p_cuda_ok._ensure_child(resolved_device="cuda")
+            assert child_cuda.config.cpu_only is False
+        finally:
+            await p_cpu_fail.shutdown_unload()
+            await p_cuda_ok.shutdown_unload()
+
+    @pytest.mark.asyncio
+    async def test_shutdown_unload_stops_cpu_twin_even_when_primary_times_out(self, tmp_path, monkeypatch):
+        from tests._whisper_lease_helpers import host_ram
+
+        host_ram(monkeypatch, 16000.0)
+        p = _make_provider(tmp_path, alias="w_shut_twin", device="cuda", idle_unload_s=60.0)
+        try:
+            twin = p._the_cpu_twin()
+            await twin.transcribe(str(tmp_path / "twin.wav"), audio_s=2.0)
+            twin_pid = twin._child.pid
+            assert twin_pid is not None and _pid_exists(twin_pid)
+
+            p.model_loaded = True
+
+            async def _hang_unload(*_a, **_kw):
+                await asyncio.sleep(2.0)
+                p.model_loaded = False
+                return True
+
+            monkeypatch.setattr(p, "_unload_locked", _hang_unload)
+            await p.shutdown_unload(timeout=0.2)
+            assert not _pid_exists(twin_pid)
+            assert not twin.is_model_loaded()
+        finally:
+            await p.shutdown_unload()
 
     @pytest.mark.asyncio
     async def test_loaded_whisper_models_and_resource_snapshot_list_child_once(self, tmp_path):

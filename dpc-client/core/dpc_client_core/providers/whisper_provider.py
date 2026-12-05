@@ -8,7 +8,7 @@ import logging
 import threading
 import time
 import weakref
-from typing import Awaitable, Callable, Dict, Any, Optional, List
+from typing import Awaitable, Callable, Dict, Any, Optional, List, Set, Tuple
 
 from ..model_child.whisper_handler import (
     open_segment_end as _handler_open_segment_end,
@@ -195,6 +195,7 @@ _cpu_route_source: Optional[Callable[[], Dict[str, Any]]] = None
 _CPU_RUNS: Dict[int, str] = {}
 _LIVE_PROVIDERS: "weakref.WeakSet[LocalWhisperProvider]" = weakref.WeakSet()
 _LIVE_PROVIDERS_LOCK = threading.Lock()
+_DETACHED_CHILD_TASKS: Set[asyncio.Task] = set()
 
 
 def loaded_whisper_models() -> List[Dict[str, Any]]:
@@ -770,6 +771,8 @@ class LocalWhisperProvider(AIProvider):
         # ADR-055 S2: optional out-of-process model_child supervisor and config fingerprint.
         self._child: Optional[Any] = None
         self._child_config_key: Optional[tuple] = None
+        self._saved_child_breaker: Optional[Tuple[List[float], Optional[float]]] = None
+        self._pending_child_stop: Optional[asyncio.Task] = None
         with _LIVE_PROVIDERS_LOCK:
             _LIVE_PROVIDERS.add(self)
 
@@ -1020,8 +1023,8 @@ class LocalWhisperProvider(AIProvider):
         try:
             return bool(source())
         except Exception:
-            logger.warning("Whisper '%s': [background_models] model_child unreadable; using True", self.alias, exc_info=True)
-            return True
+            logger.warning("Whisper '%s': [background_models] model_child unreadable; using False", self.alias, exc_info=True)
+            return False
 
     def _child_fingerprint(self) -> tuple:
         """Config snapshot that determines whether an existing child can be kept across reloads."""
@@ -1042,6 +1045,45 @@ class LocalWhisperProvider(AIProvider):
             self.condition_on_prev_tokens,
         )
 
+    def _can_reuse_child_for(self, new: "LocalWhisperProvider") -> bool:
+        """Whether `self`'s active child matches `new`'s config key and child mode."""
+        return bool(
+            new._use_model_child()
+            and self._child_config_key is not None
+            and new._child_fingerprint() == self._child_config_key
+        )
+
+    def _reset_child_state(
+        self,
+        *,
+        expected_child: Any = None,
+        release_lease_reason: Optional[str] = None,
+        notify_reason: Optional[str] = None,
+    ) -> Any:
+        """Single reset for child supervisor, config key, loaded flag, device, lease, and listeners."""
+        owner = self._current_owner()
+        child = getattr(owner, "_child", None)
+        if expected_child is not None and child is not expected_child:
+            return None
+        was_active = bool(owner.model_loaded or child is not None)
+        if child is not None and hasattr(child, "breaker_state"):
+            try:
+                owner._saved_child_breaker = child.breaker_state()
+            except Exception:
+                pass
+        owner._child = None
+        owner._child_config_key = None
+        owner.pipeline = None
+        owner.model_loaded = False
+        owner._loaded_device = None
+        if release_lease_reason is not None:
+            lease = owner._card_lease
+            if lease is not None:
+                lease.release(release_lease_reason)
+        if notify_reason is not None and was_active:
+            owner._notify_unloaded(notify_reason)
+        return child
+
     def _ensure_child(self, resolved_device: Optional[str] = None) -> Any:
         """Return (and lazily build) the `ModelChild` supervisor for this alias or CPU twin."""
         if self._child is None:
@@ -1049,12 +1091,15 @@ class LocalWhisperProvider(AIProvider):
 
             handler = self.config.get("_child_handler", "dpc_client_core.model_child.whisper_handler:handle")
             cpu_only = bool(self.is_cpu_twin or self.device == "cpu" or resolved_device == "cpu")
+            child_box: List[Any] = []
             cfg_kwargs: Dict[str, Any] = {
                 "model_name": f"whisper:{self.alias}",
                 "handler": str(handler),
                 "idle_timeout_s": 0.0,  # idle lifecycle & card release managed by LocalWhisperProvider
                 "cpu_only": cpu_only,
-                "on_child_died": self._on_child_died_callback,
+                "on_child_died": lambda name, rc, tail, _b=child_box: self._on_child_died_callback(
+                    name, rc, tail, expected_child=(_b[0] if _b else None)
+                ),
                 "on_circuit_open": self._on_child_circuit_open_callback,
             }
             opt_map = {
@@ -1068,18 +1113,27 @@ class LocalWhisperProvider(AIProvider):
             for src_key, dst_key in opt_map.items():
                 if src_key in self.config and self.config[src_key] is not None:
                     cfg_kwargs[dst_key] = self.config[src_key]
-            self._child = ModelChild(ChildConfig(**cfg_kwargs))
+            child = ModelChild(ChildConfig(**cfg_kwargs))
+            child_box.append(child)
+            if self._saved_child_breaker is not None:
+                child.restore_breaker_state(*self._saved_child_breaker)
+            self._child = child
         return self._child
 
-    def _on_child_died_callback(self, model_name: str, exit_code: Optional[int], _log_tail: str) -> None:
+    def _on_child_died_callback(
+        self,
+        model_name: str,
+        exit_code: Optional[int],
+        _log_tail: str,
+        *,
+        expected_child: Any = None,
+    ) -> None:
         """Reader-thread notification when the child exits unexpectedly (ADR-055 D5 / ADR-052 L8)."""
-        owner = self._current_owner()
-        owner.model_loaded = False
-        owner._loaded_device = None
-        lease = owner._card_lease
-        if lease is not None:
-            lease.release(f"model_child died (exit={exit_code})")
-        owner._notify_unloaded("child_died")
+        self._reset_child_state(
+            expected_child=expected_child,
+            release_lease_reason=f"model_child died (exit={exit_code})",
+            notify_reason="child_died",
+        )
 
     def _on_child_circuit_open_callback(
         self, model_name: str, death_count: int, cooldown_s: float, log_tail: str
@@ -1132,14 +1186,13 @@ class LocalWhisperProvider(AIProvider):
                 )
             return RuntimeError(f"CUDA out of memory during Whisper {stage}: {exc.message}")
         if isinstance(exc, ChildCancelledError):
-            return asyncio.CancelledError()
+            # Never turn an external/sibling cancel into asyncio.CancelledError for another caller.
+            return RuntimeError(f"Whisper model child was cancelled during {stage}: {exc.message}")
         if isinstance(exc, ChildDiedError):
-            owner = self._current_owner()
-            owner.model_loaded = False
-            owner._loaded_device = None
-            lease = owner._card_lease
-            if lease is not None:
-                lease.release("model_child died")
+            self._reset_child_state(
+                release_lease_reason="model_child died",
+                notify_reason="child_died",
+            )
             return RuntimeError(f"Whisper model child died during {stage}: {exc.message}")
         if isinstance(exc, (ChildCircuitOpenError, ChildTimeoutError, ChildInvalidRequestError)):
             return RuntimeError(exc.message)
@@ -1152,32 +1205,53 @@ class LocalWhisperProvider(AIProvider):
     def _unload_child(self, reason: str = "requested") -> bool:
         """Stop the supervised child process and wait for exit (never moves model to CPU)."""
         child = getattr(self, "_child", None)
-        self.pipeline = None
-        self.model_loaded = False
-        self._loaded_device = None
         if child is None:
+            self._reset_child_state()
             return True
         backend_stop = reason == "shutdown"
         if backend_stop:
             stop_kind: Optional[str] = None
         elif reason in ("card_yield", "alias replaced", "swap"):
             stop_kind = "swap"
-        elif reason == "cancelled":
-            stop_kind = "cancelled"
         else:
             stop_kind = "idle_unload"
-        child.stop(stop_kind=stop_kind, backend_stop=backend_stop)
+        try:
+            child.stop(stop_kind=stop_kind, backend_stop=backend_stop)
+        finally:
+            self._reset_child_state(expected_child=child)
         return True
 
     @staticmethod
-    async def _cancel_child_async(child: Any) -> None:
-        """Kill a running model child on coroutine cancellation without leaving an orphan."""
-        stop_task = asyncio.ensure_future(asyncio.to_thread(child.cancel))
+    async def _stop_child_async(
+        child: Any,
+        *,
+        stop_kind: Optional[str] = "idle_unload",
+        force: bool = False,
+    ) -> None:
+        """Stop a model child in a worker thread without letting coroutine cancellation orphan it."""
+        stop_task = asyncio.ensure_future(
+            asyncio.to_thread(child.stop, stop_kind, force=force)
+        )
         while not stop_task.done():
             try:
                 await asyncio.shield(stop_task)
             except asyncio.CancelledError:
                 pass
+
+    @staticmethod
+    async def _cancel_child_async(child: Any) -> None:
+        """Kill a running model child on coroutine cancellation without leaving an orphan."""
+        await LocalWhisperProvider._stop_child_async(child, stop_kind="cancelled", force=True)
+
+    async def _await_pending_child_stop(self) -> bool:
+        """Wait for any detached child stop handed over from a reloaded provider."""
+        pending = getattr(self, "_pending_child_stop", None)
+        if pending is None:
+            return False
+        self._pending_child_stop = None
+        if not pending.done():
+            await pending
+        return True
 
     # -- the speed figures (ADR-052 S3a: the producer of `expected_s`) --
 
@@ -1704,12 +1778,16 @@ class LocalWhisperProvider(AIProvider):
         try:
             reply, _ = await child.acall("load", load_params, timeout=load_timeout_s)
         except asyncio.CancelledError:
-            await self._cancel_child_async(child)
-            self.model_loaded = False
-            self._loaded_device = None
+            if child.is_running:
+                await self._cancel_child_async(child)
+            if not child.is_running:
+                self._reset_child_state(expected_child=child)
             return None, None, True
         except Exception as exc:
+            if child.is_running:
+                await self._stop_child_async(child, stop_kind="idle_unload")
             translated = self._translate_child_error(exc, stage="load", cache_dir=cache_dir)
+            self._reset_child_state(expected_child=child)
             if isinstance(translated, asyncio.CancelledError):
                 return None, None, True
             return None, translated, False
@@ -1739,6 +1817,7 @@ class LocalWhisperProvider(AIProvider):
             self._card_load.update(since=time.monotonic(), device=device)
             lease.mark_starting()
         try:
+            await self._await_pending_child_stop()
             if self._use_model_child() and "_load_model" not in self.__dict__:
                 outcome = await self._load_via_child(device)
             else:
@@ -1763,8 +1842,12 @@ class LocalWhisperProvider(AIProvider):
         if owner is not self:
             return await owner.yield_card(why)
         async with self._load_lock:
+            waited_pending = await self._await_pending_child_stop()
             child_running = getattr(self, "_child", None) is not None and self._child.is_running
             if not self.model_loaded and not child_running:
+                if waited_pending:
+                    self._let_go_of_an_empty_grant(f"yield: {why}")
+                    return "let_go"
                 return "nothing_to_give"
             if self._active_transcriptions > 0:
                 return "refused"
@@ -2044,6 +2127,7 @@ class LocalWhisperProvider(AIProvider):
 
         async def unload_under_lock():
             async with self._load_lock:
+                await self._await_pending_child_stop()
                 child = getattr(self, "_child", None)
                 if self.model_loaded or (child is not None and child.is_running):
                     await self._unload_locked("shutdown")
@@ -2069,12 +2153,12 @@ class LocalWhisperProvider(AIProvider):
                 job.cancel()
             logger.error("Whisper '%s': not unloaded within the %g s shutdown bound; "
                          "the model is left loaded at exit", self.alias, timeout)
-            return
-        if self.model_loaded:
-            logger.error("Whisper '%s': the model is still loaded at exit", self.alias)
-        self._let_go_of_an_empty_grant("shutdown")
+        else:
+            if self.model_loaded:
+                logger.error("Whisper '%s': the model is still loaded at exit", self.alias)
+            self._let_go_of_an_empty_grant("shutdown")
         if twin is not None:
-            await twin.shutdown_unload(timeout=max(0.1, deadline - loop.time()))
+            await twin.shutdown_unload(timeout=max(0.5, deadline - loop.time()))
 
     # -- idle self-unload ------------------------------------------------------------------
 
@@ -2202,18 +2286,18 @@ class LocalWhisperProvider(AIProvider):
             self._carry_figures_to(new, fresh_load=True)
             child = getattr(self, "_child", None)
             if child is not None:
-                same_cfg = new._use_model_child() and (
-                    self._child_config_key is None or new._child_fingerprint() == self._child_config_key
-                )
+                same_cfg = self._can_reuse_child_for(new)
                 if same_cfg:
                     new._child = child
                     new._child_config_key = self._child_config_key
                     self._child = None
+                    self._child_config_key = None
                     new.model_loaded = bool(child.is_running)
                     new._detected_device = self._detected_device
                     new._loaded_device = self._loaded_device
                     new._calls_since_load = self._calls_since_load
                     self.model_loaded = False
+                    self._loaded_device = None
                 return
             new.pipeline = self.pipeline
             new.model_loaded = True
@@ -2228,24 +2312,49 @@ class LocalWhisperProvider(AIProvider):
         *,
         stop_kind: str = "swap",
         wait_event: Optional[asyncio.Event] = None,
-    ) -> None:
+        after_task: Optional[asyncio.Task] = None,
+        on_stopped: Optional[Callable[[], None]] = None,
+    ) -> Optional[asyncio.Task]:
         """Stop a detached `ModelChild` asynchronously when a loop runs, or synchronously otherwise."""
         if child is None:
-            return
+            if on_stopped is not None:
+                on_stopped()
+            return None
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            if child.is_running:
-                child.stop(stop_kind=stop_kind)
-            return
+            try:
+                if child.is_running:
+                    child.stop(stop_kind=stop_kind)
+            finally:
+                if on_stopped is not None:
+                    on_stopped()
+            return None
 
         async def _stop_task() -> None:
-            if wait_event is not None:
-                await wait_event.wait()
-            if child.is_running:
-                await asyncio.to_thread(child.stop, stop_kind)
+            try:
+                if after_task is not None and not after_task.done():
+                    await after_task
+                if wait_event is not None:
+                    await wait_event.wait()
+                if child.is_running:
+                    await asyncio.to_thread(child.stop, stop_kind)
+            finally:
+                if on_stopped is not None:
+                    on_stopped()
 
-        loop.create_task(_stop_task())
+        task = loop.create_task(_stop_task())
+        _DETACHED_CHILD_TASKS.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            _DETACHED_CHILD_TASKS.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.warning("Detached Whisper child stop failed: %s", exc)
+
+        task.add_done_callback(_done)
+        return task
 
     def _settle_finished_load(self) -> None:
         """A load just finished under the lock. When a reload replaced this object meanwhile,
@@ -2282,28 +2391,40 @@ class LocalWhisperProvider(AIProvider):
         self._card_load.update(new._card_load)
         new._card_load = self._card_load
         self._carry_figures_to(new, fresh_load=False)
+        if new.model_name == self.model_name and self._saved_child_breaker is not None:
+            new._saved_child_breaker = self._saved_child_breaker
+        if self._pending_child_stop is not None and not self._pending_child_stop.done():
+            new._pending_child_stop = self._pending_child_stop
+            self._pending_child_stop = None
         child = getattr(self, "_child", None)
         if child is not None:
-            same_cfg = new._use_model_child() and (
-                self._child_config_key is None or new._child_fingerprint() == self._child_config_key
-            )
+            same_cfg = self._can_reuse_child_for(new)
+            key = self._child_config_key
+            old_loaded = self.model_loaded
+            old_device = self._loaded_device
             self._child = None
+            self._child_config_key = None
+            self.model_loaded = False
+            self._loaded_device = None
             if same_cfg:
                 new._child = child
-                new._child_config_key = self._child_config_key
-                if self.model_loaded and child.is_running:
+                new._child_config_key = key
+                if old_loaded and child.is_running:
                     new.model_loaded = True
                     new._detected_device = self._detected_device
-                    new._loaded_device = self._loaded_device
+                    new._loaded_device = old_device
                     new._calls_since_load = self._calls_since_load
-                self.model_loaded = False
             else:
                 new.model_loaded = False
-                self.model_loaded = False
-                self._stop_detached_child(
+                new._child = None
+                new._child_config_key = None
+                new._loaded_device = None
+                new._pending_child_stop = self._stop_detached_child(
                     child,
                     stop_kind="swap",
                     wait_event=(new._drained if new._active_transcriptions > 0 else None),
+                    after_task=new._pending_child_stop,
+                    on_stopped=lambda: new._let_go_of_an_empty_grant("alias config changed"),
                 )
         else:
             if new.model_name == self.model_name:
@@ -2326,10 +2447,18 @@ class LocalWhisperProvider(AIProvider):
             child = getattr(self, "_child", None)
             if child is not None:
                 self._child = None
+                self._child_config_key = None
                 self.model_loaded = False
                 self._loaded_device = None
                 if child.is_running:
-                    self._stop_detached_child(child, stop_kind="swap")
+                    self._pending_child_stop = self._stop_detached_child(
+                        child,
+                        stop_kind="swap",
+                        after_task=self._pending_child_stop,
+                        on_stopped=lambda: self._let_go_of_an_empty_grant("alias retired"),
+                    )
+                else:
+                    self._let_go_of_an_empty_grant("alias retired")
         self._hand_the_twin_to(None)
 
     async def shutdown(self) -> None:
@@ -2636,7 +2765,7 @@ class LocalWhisperProvider(AIProvider):
             raise RuntimeError(f"Whisper model child for '{self.alias}' is not running")
         timeout_cfg = self.config.get("transcribe_timeout_s")
         transcribe_timeout_s = (
-            float(timeout_cfg)
+            max(1.0, float(timeout_cfg))
             if timeout_cfg is not None
             else max(600.0, (_a_positive(audio_s) or 0.0) * 6.0 + 300.0)
         )
@@ -2648,18 +2777,36 @@ class LocalWhisperProvider(AIProvider):
             "with_detail": bool(with_detail),
         }
         start = time.monotonic()
+        pid_before = child.pid
         try:
             reply, _ = await child.acall("transcribe", params, timeout=transcribe_timeout_s)
         except asyncio.CancelledError:
-            await self._cancel_child_async(child)
-            self.model_loaded = False
-            self._loaded_device = None
-            self._notify_unloaded("cancelled")
+            if not child.is_running:
+                self._reset_child_state(
+                    expected_child=child,
+                    release_lease_reason="transcription cancelled",
+                    notify_reason="cancelled",
+                )
             raise
         except Exception as exc:
+            from ..model_child.errors import ChildDiedError, ChildTimeoutError
+
+            if isinstance(exc, ChildTimeoutError):
+                if not child.is_running or child.pid != pid_before:
+                    if child.is_running:
+                        await self._stop_child_async(child, stop_kind="idle_unload")
+                    self._reset_child_state(
+                        expected_child=child,
+                        release_lease_reason="transcription timeout",
+                        notify_reason="timeout",
+                    )
+            elif isinstance(exc, ChildDiedError):
+                self._reset_child_state(
+                    expected_child=child,
+                    release_lease_reason="model_child died",
+                    notify_reason="child_died",
+                )
             translated = self._translate_child_error(exc, stage="transcribe")
-            if isinstance(translated, asyncio.CancelledError):
-                raise translated from exc
             raise translated from exc
 
         duration = float(reply.get("duration") or 0.0)

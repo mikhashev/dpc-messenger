@@ -135,21 +135,7 @@ class BackgroundModelsService:
         self.local_api = local_api
 
     async def get_background_model_config(self) -> Dict[str, Any]:
-        """
-        Get the background model configuration (the three node-level keys) and where
-        the embedding model runs right now.
-
-        UI Integration: Called when user opens the background models form. The getter
-        answers what the readers would resolve now; see the settings docstring for
-        when a written value is in force (per key, and said so in the form).
-        `embedding_device_in_use` is the loaded provider's device, or None before the
-        first use in this backend run — read off the loaded provider only
-        (`memory.loaded_embedding_device`), never by resolving "auto", which would
-        import torch; an attribute read keeps this command cheap.
-
-        Returns:
-            Dict with the background model settings
-        """
+        """Get the node-level background model configuration and active embedding device."""
         try:
             config = self.settings.get_background_model_settings()
             return {"status": "success",
@@ -179,7 +165,7 @@ class BackgroundModelsService:
         Returns:
             Dict with status and message
         """
-        known = {"embedding_device", "gliner_device", "backend"}
+        known = {"embedding_device", "gliner_device", "backend", "model_child", "whisper_idle_s"}
         try:
             unknown = set(config) - known - {"status"}
             if unknown:

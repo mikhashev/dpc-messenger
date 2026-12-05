@@ -25,3 +25,46 @@ export function allowedValue(text: unknown, allowed: readonly string[], fallback
     const value = typeof text === 'string' ? text.trim().toLowerCase() : '';
     return allowed.includes(value) ? value : fallback;
 }
+
+/** Format `[background_models] whisper_idle_s` for the text input, falling back cleanly. */
+export function formatWhisperIdleSeconds(value: unknown, fallback = '30'): string {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+        return Number.isInteger(value) ? String(value) : String(value);
+    }
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (trimmed) {
+            const parsed = Number(trimmed);
+            if (Number.isFinite(parsed) && parsed >= 0) {
+                return Number.isInteger(parsed) ? String(parsed) : String(parsed);
+            }
+        }
+    }
+    return fallback;
+}
+
+/** Validate `[background_models] whisper_idle_s` before sending to the backend. */
+export function parseWhisperIdleSeconds(
+    raw: unknown
+): { ok: true; value: number } | { ok: false; error: string } {
+    if (typeof raw === 'number') {
+        if (Number.isFinite(raw) && raw >= 0) {
+            return { ok: true, value: raw };
+        }
+        return { ok: false, error: 'whisper_idle_s must be a non-negative number (0 = never).' };
+    }
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!trimmed) {
+            return {
+                ok: false,
+                error: 'whisper_idle_s cannot be empty (enter 0 or a positive number of seconds).',
+            };
+        }
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+            return { ok: true, value: parsed };
+        }
+    }
+    return { ok: false, error: 'whisper_idle_s must be a non-negative number (0 = never).' };
+}

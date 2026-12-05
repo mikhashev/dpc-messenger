@@ -252,6 +252,19 @@ class ModelChild:
         with self._lock:
             return self._circuit_open_until is not None and self._clock() < self._circuit_open_until
 
+    def breaker_state(self) -> Tuple[List[float], Optional[float]]:
+        """Return a snapshot of recent death timestamps and cooldown deadline under the lock."""
+        with self._lock:
+            return (list(self._deaths), self._circuit_open_until)
+
+    def restore_breaker_state(
+        self, deaths: Sequence[float], circuit_open_until: Optional[float]
+    ) -> None:
+        """Restore circuit-breaker history onto a replacement supervisor (caller holds policy)."""
+        with self._lock:
+            self._deaths = list(deaths)
+            self._circuit_open_until = circuit_open_until
+
     def call(
         self,
         op: str,
@@ -282,9 +295,21 @@ class ModelChild:
         timeout: Optional[float] = None,
     ) -> Tuple[Dict[str, Any], bytes]:
         """Non-blocking RPC from asyncio coroutines using the same shared reader thread."""
-        req, eff_timeout = await asyncio.to_thread(
-            self._enqueue_request, op, params or {}, payload, priority, timeout
+        enq_task = asyncio.ensure_future(
+            asyncio.to_thread(self._enqueue_request, op, params or {}, payload, priority, timeout)
         )
+        cancelled_during_enqueue = False
+        while not enq_task.done():
+            try:
+                await asyncio.shield(enq_task)
+            except asyncio.CancelledError:
+                cancelled_during_enqueue = True
+        if cancelled_during_enqueue:
+            if not enq_task.cancelled() and enq_task.exception() is None:
+                req, _ = enq_task.result()
+                await self._acancel_request(req)
+            raise asyncio.CancelledError
+        req, eff_timeout = enq_task.result()
         afut = asyncio.wrap_future(req.future)
         try:
             return await asyncio.wait_for(asyncio.shield(afut), timeout=eff_timeout)
@@ -295,10 +320,67 @@ class ModelChild:
                 f"model_child {self.config.model_name} timed out after {eff_timeout:.2f}s on op {op!r}",
                 timeout_s=eff_timeout,
             ) from exc
+        except asyncio.CancelledError:
+            afut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+            await self._acancel_request(req)
+            raise
         except BaseException:
             # Consume late ChildCancelledError / ChildDiedError if cancelled externally.
             afut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
             raise
+
+    async def _acancel_request(self, req: _PendingRequest) -> bool:
+        """Run `_handle_cancel` without letting repeated coroutine cancels orphan it."""
+        task = asyncio.ensure_future(asyncio.to_thread(self._handle_cancel, req))
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                pass
+        return bool(task.result())
+
+    def _handle_cancel(self, req: _PendingRequest) -> bool:
+        """Cancel only `req`; kill the child only when active is orphaned and no queue remains."""
+        state_to_kill: Optional[_ChildProcess] = None
+        with self._lock:
+            req.future.cancel()
+            self._queue = [
+                item for item in self._queue if item is not req and not item.future.done()
+            ]
+            heapq.heapify(self._queue)
+            active_orphaned = self._active is not None and (
+                self._active is req or self._active.future.cancelled()
+            )
+            if not active_orphaned or self._queue:
+                return False
+            active_req = self._active
+            self._active = None
+            state = self._state
+            if (
+                state is not None
+                and active_req is not None
+                and state.generation == active_req.generation
+                and not state.ended
+                and not state.stopping
+            ):
+                self._cancel_idle_timer_locked()
+                state.stopping = True
+                state.stop_reason = "stopped"
+                state.stop_kind = "cancelled"
+                self._announce_stop_locked(state, "stopped", "cancelled")
+                state_to_kill = state
+        if state_to_kill is None:
+            return False
+        try:
+            self._terminate_killed_state(state_to_kill)
+            with self._lock:
+                self._finish_registry_locked(state_to_kill)
+                if self._state is state_to_kill:
+                    self._state = None
+                self._last_active_at = self._clock()
+        finally:
+            state_to_kill.done_event.set()
+        return True
 
     def yield_if_idle(self) -> bool:
         """Exit immediately with `swap` when idle and the card is requested; False if busy."""
@@ -859,23 +941,7 @@ class ModelChild:
                 state_to_kill = state
         if state_to_kill is not None:
             try:
-                pre_descendants = _snapshot_descendants(state_to_kill.pid)
-                _kill_process_tree(
-                    state_to_kill.proc,
-                    state_to_kill.job,
-                    pgid=state_to_kill.pgid,
-                    descendants=pre_descendants,
-                )
-                state_to_kill.job = None
-                try:
-                    state_to_kill.proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    pass
-                reader = state_to_kill.reader_thread
-                if reader is not None and reader is not threading.current_thread():
-                    reader.join(timeout=2.0)
-                if reader is None or not reader.is_alive():
-                    self._close_streams(state_to_kill.proc)
+                self._terminate_killed_state(state_to_kill)
                 with self._lock:
                     self._finish_registry_locked(state_to_kill)
                     if self._state is state_to_kill:
@@ -905,6 +971,27 @@ class ModelChild:
                                 self._dispatch_next_locked(self._state)
             finally:
                 state_to_kill.done_event.set()
+
+    def _terminate_killed_state(self, state: _ChildProcess) -> None:
+        """Kill a stopping child tree, wait briefly, and join/close reader streams."""
+        pre_descendants = _snapshot_descendants(state.pid)
+        _kill_process_tree(
+            state.proc,
+            state.job,
+            pgid=state.pgid,
+            descendants=pre_descendants,
+        )
+        state.job = None
+        if state.proc.poll() is None:
+            try:
+                state.proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        reader = state.reader_thread
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=2.0)
+        if reader is None or not reader.is_alive():
+            self._close_streams(state.proc)
 
     def _rebind_queue_locked(self, target_state: _ChildProcess) -> None:
         """Bind any surviving queued requests from older generations to `target_state`."""

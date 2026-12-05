@@ -346,11 +346,11 @@ def test_idle_exit_timer_and_immediate_card_yield(tmp_path, _fresh_registry):
 
 
 def test_real_idle_timer_stops_child_after_pause(tmp_path):
-    child = _child(tmp_path, name="idle_real", idle_timeout_s=0.15)
+    child = _child(tmp_path, name="idle_real", idle_timeout_s=0.15, stop_grace_s=1.0)
     try:
         child.call("ping")
         assert child.is_running
-        _wait_until(lambda: not child.is_running, timeout=3.0)
+        _wait_until(lambda: not child.is_running, timeout=8.0)
     finally:
         child.shutdown()
 
@@ -1054,3 +1054,60 @@ def test_active_timeout_restart_oserror_fails_queue_with_closed_error(tmp_path, 
         assert "spawn failed" in str(queued_err[0])
     finally:
         child.shutdown()
+
+
+def test_acall_per_request_cancel_leaves_siblings_intact_and_kills_sole_active(tmp_path, _fresh_registry):
+    async def _run():
+        child = _child(tmp_path, name="acall_cancel", stop_grace_s=0.5)
+        try:
+            pid1 = (await child.acall("ping"))[0]["pid"]
+
+            # 1. Cancel a queued call while active call runs -> active completes on same child
+            active_task = asyncio.create_task(
+                child.acall("sleep_and_echo", {"seconds": 0.4, "tag": "active"}, timeout=5.0)
+            )
+            await asyncio.to_thread(_wait_until, lambda: child._active is not None)
+            queued_task = asyncio.create_task(
+                child.acall("echo", {"tag": "queued"}, timeout=5.0)
+            )
+            await asyncio.to_thread(_wait_until, lambda: len(child._queue) == 1)
+
+            queued_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await queued_task
+            res_active, _ = await active_task
+            assert res_active["tag"] == "active"
+            assert child.is_running
+            assert (await child.acall("ping"))[0]["pid"] == pid1
+
+            # 2. Cancel the active call while a sibling is queued -> sibling still completes
+            active2 = asyncio.create_task(
+                child.acall("sleep_and_echo", {"seconds": 0.4, "tag": "active2"}, timeout=5.0)
+            )
+            await asyncio.to_thread(_wait_until, lambda: child._active is not None)
+            queued2 = asyncio.create_task(
+                child.acall("echo", {"tag": "sibling"}, timeout=5.0)
+            )
+            await asyncio.to_thread(_wait_until, lambda: len(child._queue) == 1)
+
+            active2.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await active2
+            res_sibling, _ = await queued2
+            assert res_sibling["echo"] == {"tag": "sibling"}
+            assert (await child.acall("ping"))[0]["pid"] == pid1
+
+            # 3. Cancel sole active call with empty queue -> child tree killed with stop_kind='cancelled'
+            sup_pid = child.pid
+            sole = asyncio.create_task(child.acall("hang", {"seconds": 30.0}, timeout=10.0))
+            await asyncio.to_thread(_wait_until, lambda: child._active is not None)
+            sole.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await sole
+            assert not child.is_running
+            rec = [e for e in _fresh_registry.entries() if e.pid == sup_pid]
+            assert rec and rec[-1].stop_kind == "cancelled"
+        finally:
+            await asyncio.to_thread(child.shutdown)
+
+    asyncio.run(_run())

@@ -27,19 +27,20 @@ def _mode_for(audio_or_model: str) -> str:
     """Test behavior is signaled cleanly via marker prefix in model/audio path or env var."""
     text = str(audio_or_model or "")
     for prefix in (
-        "MODE:not_cached",
-        "MODE:missing_extra",
-        "MODE:oom_load",
-        "MODE:oom_transcribe",
-        "MODE:load_failed",
-        "MODE:crash_on_load",
-        "MODE:crash_on_transcribe",
-        "MODE:slow_sleep",
-        "MODE:word_fallback",
-        "MODE:with_words",
+        "MODE__not_cached",
+        "MODE__missing_extra",
+        "MODE__oom_load",
+        "MODE__oom_transcribe",
+        "MODE__load_failed",
+        "MODE__crash_on_load",
+        "MODE__crash_on_transcribe",
+        "MODE__slow_sleep",
+        "MODE__short_sleep",
+        "MODE__word_fallback",
+        "MODE__with_words",
     ):
         if prefix in text:
-            return prefix.split(":", 1)[1]
+            return prefix.split("__", 1)[1]
     return os.environ.get("DPC_FAKE_WHISPER_MODE", "normal")
 
 
@@ -109,6 +110,10 @@ def handle(op: str, params: Dict[str, Any], payload: bytes) -> Tuple[Dict[str, A
             marker = Path(audio_path)
             marker.write_text(f"{os.getpid()}|{os.environ.get('CUDA_VISIBLE_DEVICES', '')}", encoding="utf-8")
             time.sleep(30.0)
+        if mode == "short_sleep":
+            marker = Path(audio_path)
+            marker.write_text(f"{os.getpid()}|{os.environ.get('CUDA_VISIBLE_DEVICES', '')}", encoding="utf-8")
+            time.sleep(0.5)
 
         audio_s = float(params.get("audio_s") or 5.0)
         with_detail = bool(params.get("with_detail", False))

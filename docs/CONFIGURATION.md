@@ -771,8 +771,8 @@ An empty default means the key is written blank and the feature stays off until 
 
 | Key | Default | Notes |
 |---|---|---|
-| `model_child` | `true` | Run background models (Whisper; later GLiNER and bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false keeps the in-process path |
-| `whisper_idle_s` | `30` | Exit an idle Whisper model child after this many seconds without calls (ADR-055 D2); 0 = never |
+| `model_child` | `false` | Run background models (Whisper; later GLiNER and bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false by default until S4 keeps the in-process path |
+| `whisper_idle_s` | `30` | Exit an idle Whisper model child (and its CPU twin unless cpu_idle_unload_s is set) after this many seconds without calls (ADR-055 D2); 0 = never |
 
 #### `[comfyui]`
 
@@ -1107,6 +1107,15 @@ is set (`0` or positive seconds), local Whisper checks audio duration (falling b
 `[voice_messages] max_size_mb` (10 MB by default) still applies on the remote/OpenAI path
 (`openai` / `openai_compatible`, including fallback). When `max_duration_seconds` is empty,
 `[voice_messages] max_size_mb` bounds the voice transcription request before provider routing.
+
+**Background model child (`[background_models]` and per-provider `local_whisper` timeouts):**
+`[background_models] model_child` defaults to `false` until ADR-055 S4 (keep the in-process
+path unless enabled in `config.ini` or Sidebar -> Background Models). When enabled,
+`[background_models] whisper_idle_s` (`30` s by default, `0` = never) controls idle child
+exit for both the Whisper alias child and its CPU twin unless `cpu_idle_unload_s` is set on
+the provider entry in `providers.json`. Per-provider child RPC timeouts can be overridden
+on a `local_whisper` entry with `load_timeout_s` (default `300` s, minimum `1` s) and
+`transcribe_timeout_s` (default `max(600.0, audio_s * 6.0 + 300.0)` s, minimum `1` s).
 
 *Anything written between the markers above is replaced by
 `tools/config_reference.py`, which builds the tables from the inline comments in

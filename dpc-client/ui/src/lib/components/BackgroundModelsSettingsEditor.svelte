@@ -10,7 +10,14 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
   import { sendCommand } from '$lib/coreService';
-  import { allowedValue, EMBEDDING_DEVICES, GLINER_DEVICES, KG_BACKENDS } from '$lib/utils/backgroundModels';
+  import {
+    allowedValue,
+    EMBEDDING_DEVICES,
+    formatWhisperIdleSeconds,
+    GLINER_DEVICES,
+    KG_BACKENDS,
+    parseWhisperIdleSeconds,
+  } from '$lib/utils/backgroundModels';
   import { hfStateOf } from '$lib/utils/featureKeys';
 
   export let open: boolean = false;
@@ -20,7 +27,13 @@
   // The drafts hold one of their select's options; a load normalises whatever the
   // command answered into one (the getters fall back on an unknown stored value,
   // so the answer is one already — this guards the error paths).
-  let bmDraft = { embedding_device: 'auto', gliner_device: 'auto', backend: 'sqlite' };
+  let bmDraft = {
+    embedding_device: 'auto',
+    gliner_device: 'auto',
+    backend: 'sqlite',
+    model_child: false,
+    whisper_idle_s: '30',
+  };
 
   // Where the embedding model runs right now: the loaded provider's device, or
   // null before the first use in this backend run (the backend reads it off the
@@ -56,6 +69,8 @@
           embedding_device: allowedValue(bm.embedding_device, EMBEDDING_DEVICES, 'auto'),
           gliner_device: allowedValue(bm.gliner_device, GLINER_DEVICES, 'auto'),
           backend: allowedValue(bm.backend, KG_BACKENDS, 'sqlite'),
+          model_child: Boolean(bm.model_child),
+          whisper_idle_s: formatWhisperIdleSeconds(bm.whisper_idle_s, '30'),
         };
         embeddingDeviceInUse = typeof bm.embedding_device_in_use === 'string'
           ? bm.embedding_device_in_use
@@ -89,6 +104,12 @@
   }
 
   async function saveBackgroundModels() {
+    const parsedIdle = parseWhisperIdleSeconds(bmDraft.whisper_idle_s);
+    if (!parsedIdle.ok) {
+      bmError = parsedIdle.error;
+      bmSaved = false;
+      return;
+    }
     bmBusy = true;
     bmError = '';
     try {
@@ -97,6 +118,8 @@
           embedding_device: bmDraft.embedding_device,
           gliner_device: bmDraft.gliner_device,
           backend: bmDraft.backend,
+          model_child: bmDraft.model_child,
+          whisper_idle_s: parsedIdle.value,
         },
       });
       if (r?.status === 'success') {
@@ -200,6 +223,36 @@
               The agent graph store: sqlite is the stable default, grafeo the migration
               target (ADR-024). An agent's own kg_backend override still wins. Takes effect
               the next time a knowledge graph opens.
+            </span>
+          </div>
+          <div class="form-row">
+            <label for="bm-model-child">Background models in a separate process (model child)</label>
+            <input
+              id="bm-model-child"
+              type="checkbox"
+              bind:checked={bmDraft.model_child}
+              disabled={bmBusy}
+            />
+            <span class="field-hint">
+              Runs local Whisper in an isolated child process that exits when idle to return memory
+              (ADR-055; off by default until S4). Takes effect on the next Whisper model load —
+              an already-loaded model keeps its current mode until it unloads or the backend restarts.
+            </span>
+          </div>
+          <div class="form-row">
+            <label for="bm-whisper-idle-s">Whisper: exit after N s idle (0 = never)</label>
+            <input
+              id="bm-whisper-idle-s"
+              type="text"
+              inputmode="decimal"
+              bind:value={bmDraft.whisper_idle_s}
+              disabled={bmBusy}
+              placeholder="30"
+            />
+            <span class="field-hint">
+              Seconds after a transcription before an idle Whisper model child (and its CPU twin,
+              unless cpu_idle_unload_s is set) exits; 0 = never. Takes effect immediately for the
+              next idle timer scheduled after a transcription finishes — no restart needed.
             </span>
           </div>
           <button class="btn-save" on:click={saveBackgroundModels} disabled={bmBusy || loading}>
@@ -368,7 +421,8 @@
     color: #555;
   }
 
-  .form-row select {
+  .form-row select,
+  .form-row input[type="text"] {
     grid-column: 2;
     padding: 0.45rem;
     border: 1px solid #ddd;
@@ -376,7 +430,16 @@
     font-size: 0.95rem;
   }
 
-  .form-row select:focus {
+  .form-row input[type="checkbox"] {
+    grid-column: 2;
+    justify-self: start;
+    width: 1.1rem;
+    height: 1.1rem;
+    cursor: pointer;
+  }
+
+  .form-row select:focus,
+  .form-row input[type="text"]:focus {
     outline: none;
     border-color: #1976d2;
     box-shadow: 0 0 0 3px rgba(25, 118, 210, 0.1);
@@ -414,6 +477,8 @@
     }
 
     .form-row select,
+    .form-row input[type="text"],
+    .form-row input[type="checkbox"],
     .form-row .field-hint,
     .form-row .field-status {
       grid-column: 1;

@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { allowedValue, EMBEDDING_DEVICES, GLINER_DEVICES, KG_BACKENDS } from './backgroundModels';
+import {
+    allowedValue,
+    EMBEDDING_DEVICES,
+    formatWhisperIdleSeconds,
+    GLINER_DEVICES,
+    KG_BACKENDS,
+    parseWhisperIdleSeconds,
+} from './backgroundModels';
 
 describe('the option lists', () => {
     it('are the backend readers own sets — the embedding model knows mps, GLiNER does not', () => {
@@ -26,5 +33,35 @@ describe('allowedValue', () => {
         expect(allowedValue(5, EMBEDDING_DEVICES, 'auto')).toBe('auto');
         expect(allowedValue(null, KG_BACKENDS, 'sqlite')).toBe('sqlite');
         expect(allowedValue(undefined, EMBEDDING_DEVICES, 'auto')).toBe('auto');
+    });
+});
+
+describe('whisper_idle_s helpers', () => {
+    it('formats valid finite numbers and falls back cleanly', () => {
+        expect(formatWhisperIdleSeconds(30)).toBe('30');
+        expect(formatWhisperIdleSeconds(0)).toBe('0');
+        expect(formatWhisperIdleSeconds(12.5)).toBe('12.5');
+        expect(formatWhisperIdleSeconds(' 45 ')).toBe('45');
+        expect(formatWhisperIdleSeconds('')).toBe('30');
+        expect(formatWhisperIdleSeconds(-5)).toBe('30');
+        expect(formatWhisperIdleSeconds('bad')).toBe('30');
+        expect(formatWhisperIdleSeconds(null)).toBe('30');
+    });
+
+    it('accepts non-negative numbers and refuses empty, non-numeric, or negative values', () => {
+        expect(parseWhisperIdleSeconds('30')).toEqual({ ok: true, value: 30 });
+        expect(parseWhisperIdleSeconds('0')).toEqual({ ok: true, value: 0 });
+        expect(parseWhisperIdleSeconds(' 12.5 ')).toEqual({ ok: true, value: 12.5 });
+        expect(parseWhisperIdleSeconds(45)).toEqual({ ok: true, value: 45 });
+
+        expect(parseWhisperIdleSeconds('')).toEqual({
+            ok: false,
+            error: 'whisper_idle_s cannot be empty (enter 0 or a positive number of seconds).',
+        });
+        expect(parseWhisperIdleSeconds('   ').ok).toBe(false);
+        expect(parseWhisperIdleSeconds('abc').ok).toBe(false);
+        expect(parseWhisperIdleSeconds('-1').ok).toBe(false);
+        expect(parseWhisperIdleSeconds(Number.NaN).ok).toBe(false);
+        expect(parseWhisperIdleSeconds(Number.POSITIVE_INFINITY).ok).toBe(false);
     });
 });

@@ -38,6 +38,8 @@ BACKGROUND_MODELS_FORM = {
     "embedding_device": "cuda",
     "gliner_device": "cpu",
     "backend": "grafeo",
+    "model_child": True,
+    "whisper_idle_s": 45,
 }
 
 
@@ -83,6 +85,8 @@ class TestTheCommands:
         assert config["embedding_device"] == "auto"
         assert config["gliner_device"] == "auto"
         assert config["backend"] == "sqlite"
+        assert config["model_child"] is False
+        assert config["whisper_idle_s"] == 30.0
 
 
 class TestABackgroundModelSave:
@@ -96,6 +100,8 @@ class TestABackgroundModelSave:
         assert file.get("memory", "embedding_device") == "cuda"
         assert file.get("knowledge_graph", "gliner_device") == "cpu"
         assert file.get("knowledge_graph", "backend") == "grafeo"
+        assert file.get("background_models", "model_child") == "true"
+        assert file.get("background_models", "whisper_idle_s") == "45"
 
     @pytest.mark.asyncio
     async def test_the_readers_getters_answer_the_new_value(self, home, host):
@@ -107,6 +113,11 @@ class TestABackgroundModelSave:
         assert file.get_embedding_device() == "cuda"
         assert file.get_gliner_device() == "cpu"
         assert file.get_kg_backend() == "grafeo"
+        assert file.get_background_models_model_child() is True
+        assert file.get_background_models_whisper_idle_s() == 45.0
+
+        await CoreService.save_background_model_config(host, config={"whisper_idle_s": 0})
+        assert Settings(home).get_background_models_whisper_idle_s() == 0.0
 
     @pytest.mark.asyncio
     async def test_a_key_left_out_keeps_its_stored_value(self, home, host):
@@ -114,6 +125,8 @@ class TestABackgroundModelSave:
         assert Settings(home).get("memory", "embedding_device") == "auto", "untouched"
         assert Settings(home).get("knowledge_graph", "gliner_device") == "cpu"
         assert Settings(home).get("knowledge_graph", "backend") == "sqlite", "untouched"
+        assert Settings(home).get("background_models", "model_child") == "false", "untouched"
+        assert Settings(home).get("background_models", "whisper_idle_s") == "30", "untouched"
 
     @pytest.mark.asyncio
     async def test_an_invalid_device_is_refused_and_the_valid_neighbour_still_passes(
@@ -121,10 +134,15 @@ class TestABackgroundModelSave:
         Settings(home)  # the seeds are written here, before the snapshot
         before = (home / "config.ini").read_bytes()
         out = await CoreService.save_background_model_config(
-            host, config={"gliner_device": "mps", "backend": "grafeo"})
+            host, config={"gliner_device": "mps", "backend": "grafeo", "whisper_idle_s": 12})
         assert out["status"] == "error" and "gliner_device" in out["message"]
         assert (home / "config.ini").read_bytes() == before, \
             "the valid neighbouring key was not written either"
+        # Bad whisper_idle_s beside valid model_child writes nothing either.
+        out_bad_idle = await CoreService.save_background_model_config(
+            host, config={"model_child": True, "whisper_idle_s": ""})
+        assert out_bad_idle["status"] == "error" and "whisper_idle_s" in out_bad_idle["message"]
+        assert (home / "config.ini").read_bytes() == before
         # The neighbour alone passes, and the refused key still holds its stored value.
         out = await CoreService.save_background_model_config(host, config={"backend": "grafeo"})
         assert out["status"] == "success"
@@ -142,11 +160,24 @@ class TestABackgroundModelSave:
         ({"gliner_device": True}, "gliner_device"),
         ({"backend": "postgres"}, "backend"),
         ({"backend": ""}, "backend"),
+        ({"model_child": "true"}, "model_child"),
+        ({"model_child": 1}, "model_child"),
+        ({"model_child": ""}, "model_child"),
+        ({"model_child": None}, "model_child"),
+        ({"whisper_idle_s": ""}, "whisper_idle_s"),
+        ({"whisper_idle_s": "   "}, "whisper_idle_s"),
+        ({"whisper_idle_s": "abc"}, "whisper_idle_s"),
+        ({"whisper_idle_s": -1}, "whisper_idle_s"),
+        ({"whisper_idle_s": True}, "whisper_idle_s"),
+        ({"whisper_idle_s": None}, "whisper_idle_s"),
     ])
     async def test_values_of_the_wrong_kind_are_refused_with_their_key(
             self, home, host, config, key):
+        Settings(home)
+        before = (home / "config.ini").read_bytes()
         out = await CoreService.save_background_model_config(host, config=config)
         assert out["status"] == "error" and key in out["message"]
+        assert (home / "config.ini").read_bytes() == before
 
     @pytest.mark.asyncio
     async def test_an_unknown_key_is_refused(self, home, host):
@@ -162,3 +193,4 @@ class TestABackgroundModelSave:
         assert name == "background_model_config_updated"
         assert payload["gliner_device"] == "cpu" and payload["embedding_device"] == "auto"
         assert payload["backend"] == "sqlite"
+        assert payload["model_child"] is False and payload["whisper_idle_s"] == 30.0
