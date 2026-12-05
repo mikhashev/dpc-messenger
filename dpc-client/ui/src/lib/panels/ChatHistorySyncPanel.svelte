@@ -9,7 +9,7 @@
   import { mapBackendMessage, dedupeMessagesById, formatDedupeDrop } from '$lib/utils/messageMapper';
   import { mergeBackfillWithLive, unconfirmedUserBubbles } from '$lib/utils/liveMessageIdentity';
   import { isAIChatId, legacyImportPending } from '$lib/utils/aiChatStore';
-  import { HISTORY_PAGE_LIMIT, historyPagers, setPager, pageFacts, oldestRecordId, prependOlderPage, stopPagerUntilReopen, forgetPagerOnReopen, placeholdersOnly } from '$lib/utils/historyPaging';
+  import { HISTORY_PAGE_LIMIT, historyPagers, setPager, pageFacts, unloadedOlderCount, storedMessageCount, oldestRecordId, prependOlderPage, stopPagerUntilReopen, forgetPagerOnReopen, placeholdersOnly } from '$lib/utils/historyPaging';
   import { onMount, untrack } from 'svelte';
   import { get } from 'svelte/store';
   import type { Message } from '$lib/types.js';
@@ -157,7 +157,13 @@
       const facts = pageFacts(result);
       // Nothing new and yet more to come would repeat the same cursor for ever.
       const stuck = facts.hasOlder && added === 0;
-      setPager(chatId, { ...facts, loading: false, stopped: stuck });
+      const loadedStored = storedMessageCount(get(chatHistories).get(chatId) || []);
+      setPager(chatId, {
+        ...facts,
+        unloadedCount: unloadedOlderCount(facts, loadedStored),
+        loading: false,
+        stopped: stuck,
+      });
       console.log(`[ChatHistory] Older page for ${chatId.slice(0,20)}: +${added}, has_older=${facts.hasOlder}`);
       return added;
     } catch (e) {
@@ -227,9 +233,11 @@
               console.log(`[ChatHistory] Loaded ${result.message_count} messages from backend`);
 
               // Convert backend format to frontend format (v0.15.3: use backend metadata)
+              let pageCount = 0;
               chatHistories.update(map => {
                 const newMap = new Map(map);
                 const dedupedLoadedMessages = mapLoadedPage(result.messages, reqChatId);
+                pageCount = dedupedLoadedMessages.length;
                 const agentMsgs = dedupedLoadedMessages.filter((m: any) => m.isAgent);
                 const withTools = dedupedLoadedMessages.filter((m: any) => m.tool_calls?.length > 0);
                 console.log(`[ChatHistory] DIAG mapped: total=${dedupedLoadedMessages.length}, agents=${agentMsgs.length}, withToolCalls=${withTools.length}, firstAgent:`, agentMsgs[0] ? {sender: agentMsgs[0].sender, isAgent: agentMsgs[0].isAgent, tool_calls_len: agentMsgs[0].tool_calls?.length, msg_index: agentMsgs[0].msg_index} : 'none');
@@ -250,7 +258,13 @@
                 return newMap;
               });
               loadedHistory.add(reqChatId);
-              setPager(reqChatId, { ...pageFacts(result), stopped: false, loading: false });
+              const facts = pageFacts(result);
+              setPager(reqChatId, {
+                ...facts,
+                unloadedCount: unloadedOlderCount(facts, pageCount),
+                stopped: false,
+                loading: false,
+              });
 
               // Update token counter with restored history token counts
               // 0 is the backend saying nobody knows the window, as on token_usage_updated.
@@ -293,7 +307,13 @@
               loadedHistory.add(reqChatId);
               // An empty live history right after a reset still has a boundary to show.
               if (result.status === 'success') {
-                setPager(reqChatId, { ...pageFacts(result), stopped: false, loading: false });
+                const facts = pageFacts(result);
+                setPager(reqChatId, {
+                  ...facts,
+                  unloadedCount: unloadedOlderCount(facts, 0),
+                  stopped: false,
+                  loading: false,
+                });
               }
 
               // Remove from loading AFTER chatHistories update completes
@@ -325,7 +345,14 @@
             const result = await sendCommand('get_conversation_history', { conversation_id: reqChatId, limit: 1 });
             if (result?.status === 'success') {
               const { liveCount } = pageFacts(result);
-              if (liveCount !== null) setPager(reqChatId, { liveCount });
+              if (liveCount !== null) {
+                const existing = get(historyPagers).get(reqChatId);
+                const loadedStored = storedMessageCount(get(chatHistories).get(reqChatId) || []);
+                const unloadedCount = existing && !existing.hasOlder
+                  ? 0
+                  : Math.max(0, liveCount - loadedStored);
+                setPager(reqChatId, { liveCount, unloadedCount });
+              }
             }
             if (result.tokens_used !== undefined && result.token_limit !== undefined) {
               onUpdateTokenUsage(reqChatId, {

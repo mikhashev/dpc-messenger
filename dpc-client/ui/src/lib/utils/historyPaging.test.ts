@@ -6,6 +6,9 @@ import {
     setPager,
     resetPager,
     pageFacts,
+    unloadedOlderCount,
+    storedMessageCount,
+    liveTotalFor,
     recordPageReload,
     loadedCountText,
     oldestRecordId,
@@ -24,7 +27,7 @@ import {
 } from './historyPaging';
 
 const m = (id: string, timestamp: number, extra: Record<string, unknown> = {}) => ({ id, timestamp, ...extra });
-const open: HistoryPager = { hasOlder: true, boundary: null, liveCount: null, stopped: false, loading: false };
+const open: HistoryPager = { hasOlder: true, boundary: null, liveCount: null, unloadedCount: null, stopped: false, loading: false };
 
 describe('the page size', () => {
     it('is the backend default, so every caller asks for the same page', () => {
@@ -55,7 +58,7 @@ describe('setPager', () => {
         setPager('chat-b', { boundary: 'x' });
         setPager('chat-a', { loading: true });
         const map = get(historyPagers);
-        expect(map.get('chat-a')).toEqual({ hasOlder: true, boundary: null, liveCount: null, stopped: false, loading: true });
+        expect(map.get('chat-a')).toEqual({ hasOlder: true, boundary: null, liveCount: null, unloadedCount: null, stopped: false, loading: true });
         expect(map.get('chat-b')?.boundary).toBe('x');
     });
 });
@@ -78,26 +81,75 @@ describe('loadedCountText', () => {
     });
 });
 
+describe('liveTotalFor and unloadedOlderCount', () => {
+    it('tracks unloaded older messages so live messages in a paged chat raise both N and M', () => {
+        const facts = pageFacts({ has_older: true, message_count: 200 });
+        setPager('paged-live', { ...facts, unloadedCount: unloadedOlderCount(facts, 48) });
+        let pager = get(historyPagers).get('paged-live');
+        expect(loadedCountText(48, liveTotalFor(48, pager))).toBe('48 of 200');
+
+        // 3 new live messages arrive (e.g. user/agent/peer) while older 152 remain unloaded
+        expect(loadedCountText(51, liveTotalFor(51, pager))).toBe('51 of 203');
+
+        // Backfill kept 2 live in-flight messages alongside 48 stored -> 50 loaded out of 202
+        expect(loadedCountText(50, liveTotalFor(50, pager))).toBe('50 of 202');
+
+        // Scrolling up loads another page (say 100 more stored, now 148 stored on screen, still hasOlder)
+        setPager('paged-live', { unloadedCount: unloadedOlderCount(facts, 148) });
+        pager = get(historyPagers).get('paged-live');
+        expect(loadedCountText(151, liveTotalFor(151, pager))).toBe('151 of 203');
+
+        // Reaching the top sets has_older=false -> unloadedCount becomes 0
+        const topFacts = pageFacts({ has_older: false, message_count: 200 });
+        setPager('paged-live', { ...topFacts, unloadedCount: unloadedOlderCount(topFacts, 200) });
+        pager = get(historyPagers).get('paged-live');
+        expect(pager?.unloadedCount).toBe(0);
+        expect(loadedCountText(203, liveTotalFor(203, pager))).toBe('203 of 203');
+    });
+
+    it('keeps M equal to N when the full chat was loaded and new live messages arrive', () => {
+        const facts = pageFacts({ has_older: false, message_count: 48 });
+        setPager('full-live', { ...facts, unloadedCount: unloadedOlderCount(facts, 48) });
+        const pager = get(historyPagers).get('full-live');
+        expect(loadedCountText(48, liveTotalFor(48, pager))).toBe('48 of 48');
+        expect(loadedCountText(51, liveTotalFor(51, pager))).toBe('51 of 51');
+    });
+
+    it('drops live total when pager is reset', () => {
+        setPager('cleared-live', { hasOlder: true, liveCount: 200, unloadedCount: 152 });
+        resetPager('cleared-live');
+        expect(liveTotalFor(0, get(historyPagers).get('cleared-live'))).toBeNull();
+    });
+});
+
+describe('storedMessageCount', () => {
+    it('excludes transient command/pending placeholders', () => {
+        expect(storedMessageCount([m('a', 1), m('p', 2, { commandId: 'c1' }), m('q', 3, { pending: true }), m('b', 4)])).toBe(2);
+    });
+});
+
 describe('recordPageReload', () => {
-    it('initializes pager with facts when absent', () => {
+    it('initializes pager with facts and unloadedCount when absent', () => {
         resetPager('reload-new');
-        recordPageReload('reload-new', { has_older: true, live_history_boundary: '2026-10-27T17:31:25+00:00', message_count: 180 });
+        recordPageReload('reload-new', { has_older: true, live_history_boundary: '2026-10-27T17:31:25+00:00', message_count: 180 }, 40);
         expect(get(historyPagers).get('reload-new')).toEqual({
             hasOlder: true,
             boundary: '2026-10-27T17:31:25+00:00',
             liveCount: 180,
+            unloadedCount: 140,
             stopped: false,
             loading: false,
         });
     });
 
-    it('preserves existing hasOlder and stopped flags while updating liveCount and boundary', () => {
-        setPager('reload-existing', { hasOlder: false, boundary: null, liveCount: 100, stopped: true, loading: false });
-        recordPageReload('reload-existing', { has_older: true, live_history_boundary: '2026-11-01T00:00:00+00:00', message_count: 220 });
+    it('preserves existing hasOlder and stopped flags while refreshing liveCount, unloadedCount and boundary', () => {
+        setPager('reload-existing', { hasOlder: false, boundary: null, liveCount: 100, unloadedCount: 0, stopped: true, loading: false });
+        recordPageReload('reload-existing', { has_older: true, live_history_boundary: '2026-11-01T00:00:00+00:00', message_count: 220 }, 220);
         expect(get(historyPagers).get('reload-existing')).toEqual({
             hasOlder: false,
             boundary: '2026-11-01T00:00:00+00:00',
             liveCount: 220,
+            unloadedCount: 0,
             stopped: true,
             loading: false,
         });

@@ -31,6 +31,8 @@ export interface HistoryPager {
     boundary: string | null;
     /** Total messages in the chat's live history since last reset (`message_count` from `get_conversation_history`, excluding archive), null until answered. */
     liveCount: number | null;
+    /** Older live messages on the backend not yet loaded on screen (`0` when `!hasOlder`), so live messages keep `N + unloadedCount` exact. */
+    unloadedCount: number | null;
     /** An error answered a page request; no further requests for this chat. */
     stopped: boolean;
     /** A page request is in flight — the per-chat lock. */
@@ -43,7 +45,7 @@ export const historyPagers = writable<Map<string, HistoryPager>>(new Map());
 export function setPager(chatId: string, patch: Partial<HistoryPager>): void {
     historyPagers.update((map) => {
         const next = new Map(map);
-        const current = next.get(chatId) ?? { hasOlder: false, boundary: null, liveCount: null, stopped: false, loading: false };
+        const current = next.get(chatId) ?? { hasOlder: false, boundary: null, liveCount: null, unloadedCount: null, stopped: false, loading: false };
         next.set(chatId, { ...current, ...patch });
         return next;
     });
@@ -113,22 +115,72 @@ export function pageFacts(result: any): { hasOlder: boolean; boundary: string | 
     };
 }
 
+/** Count messages that represent stored backend records (excluding transient placeholders). */
+export function storedMessageCount<T extends PagedMessage>(messages: T[]): number {
+    let count = 0;
+    for (const m of messages) {
+        if (!m.commandId && !m.pending) count += 1;
+    }
+    return count;
+}
+
+/** Older live messages on the backend not yet loaded on screen (`0` when `!hasOlder`), else `null`. */
+export function unloadedOlderCount(
+    facts: { hasOlder: boolean; liveCount: number | null },
+    loadedStored: number,
+): number | null {
+    if (facts.liveCount === null) return null;
+    if (!facts.hasOlder) return 0;
+    return Math.max(0, facts.liveCount - Math.max(0, Math.trunc(loadedStored)));
+}
+
+/**
+ * Total live history count for display alongside `loaded` messages on screen.
+ * Adding `pager.unloadedCount` keeps `M` accurate as new live messages arrive on screen.
+ */
+export function liveTotalFor(loaded: number, pager: HistoryPager | undefined): number | null {
+    if (!pager) return null;
+    const n = Math.max(0, Math.trunc(Number.isFinite(loaded) ? loaded : 0));
+    if (typeof pager.unloadedCount === 'number' && Number.isFinite(pager.unloadedCount) && pager.unloadedCount >= 0) {
+        return n + Math.trunc(pager.unloadedCount);
+    }
+    if (typeof pager.liveCount === 'number' && Number.isFinite(pager.liveCount) && pager.liveCount >= 0) {
+        return Math.max(n, Math.trunc(pager.liveCount));
+    }
+    return null;
+}
+
 /**
  * Record metadata from a newest-page reload without clobbering existing scroll-back state
  * (`hasOlder`, `stopped`, `loading`) if the pager is already initialized.
  */
-export function recordPageReload(chatId: string, result: any): void {
+export function recordPageReload(chatId: string, result: any, loadedStored?: number): void {
     const facts = pageFacts(result);
+    const fallbackLoaded = loadedStored !== undefined
+        ? loadedStored
+        : (Array.isArray(result?.messages) ? result.messages.length : 0);
     historyPagers.update((map) => {
         const next = new Map(map);
         const current = next.get(chatId);
         if (!current) {
-            next.set(chatId, { ...facts, stopped: false, loading: false });
+            next.set(chatId, {
+                ...facts,
+                unloadedCount: unloadedOlderCount(facts, fallbackLoaded),
+                stopped: false,
+                loading: false,
+            });
         } else {
+            const nextLive = facts.liveCount ?? current.liveCount;
+            const nextUnloaded = loadedStored !== undefined
+                ? (current.hasOlder
+                    ? unloadedOlderCount({ hasOlder: true, liveCount: nextLive }, loadedStored)
+                    : 0)
+                : current.unloadedCount;
             next.set(chatId, {
                 ...current,
                 boundary: facts.boundary ?? current.boundary,
-                liveCount: facts.liveCount ?? current.liveCount,
+                liveCount: nextLive,
+                unloadedCount: nextUnloaded,
             });
         }
         return next;

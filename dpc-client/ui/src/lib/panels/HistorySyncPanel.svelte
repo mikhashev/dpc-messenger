@@ -9,7 +9,7 @@
   import { untrack } from 'svelte';
   import { consumeEvent } from '$lib/utils/consumeEvent';
   import { mapBackendMessage, dedupeMessagesById, formatDedupeDrop } from '$lib/utils/messageMapper';
-  import { HISTORY_PAGE_LIMIT, readerIsAtBottom, recordPageReload } from '$lib/utils/historyPaging';
+  import { HISTORY_PAGE_LIMIT, readerIsAtBottom, recordPageReload, storedMessageCount } from '$lib/utils/historyPaging';
   import {
     historyRestored,
     groupHistorySynced,
@@ -151,9 +151,6 @@
         try {
           // The newest page; messages already on screen and not in it are kept below.
           const response = await sendCommand('get_conversation_history', { conversation_id: syncedGroupId, limit: HISTORY_PAGE_LIMIT });
-          if (response?.status === 'success') {
-            recordPageReload(syncedGroupId, response);
-          }
           if (response.status === 'success' && response.messages?.length > 0) {
             console.log(`[GroupHistorySync] Loaded ${response.messages.length} messages from backend`);
             const wasAtBottom = readerIsAtBottom(chatWindow);
@@ -199,6 +196,8 @@
               return newMap;
             });
 
+            recordPageReload(syncedGroupId, response, storedMessageCount(get(chatHistories).get(syncedGroupId) || []));
+
             if (isActive) {
               onAgentToast(`✓ Group history synced: ${response.messages.length} messages`, 'info');
 
@@ -208,6 +207,8 @@
                 }, 100);
               }
             }
+          } else if (response?.status === 'success') {
+            recordPageReload(syncedGroupId, response, storedMessageCount(get(chatHistories).get(syncedGroupId) || []));
           }
         } catch (err: any) {
           console.error('[GroupHistorySync] Error loading synced history:', err);

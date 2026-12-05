@@ -15,7 +15,7 @@
     mayDropLiveTextOnCompletion,
   } from '$lib/utils/liveTextHandover';
   import { showNotificationIfBackground } from '$lib/notificationService';
-  import { HISTORY_PAGE_LIMIT, olderThanPage, readerIsAtBottom, setPager, pageFacts } from '$lib/utils/historyPaging';
+  import { HISTORY_PAGE_LIMIT, olderThanPage, readerIsAtBottom, setPager, pageFacts, unloadedOlderCount } from '$lib/utils/historyPaging';
   import {
     agentProgress,
     agentProgressClear,
@@ -177,9 +177,7 @@
           try {
             // The newest page only; older ones load when the reader scrolls up.
             const histResult = await sendCommand('get_conversation_history', { conversation_id: conv_id, limit: HISTORY_PAGE_LIMIT });
-            if (histResult?.status === 'success') {
-              setPager(conv_id, { ...pageFacts(histResult), stopped: false, loading: false });
-            }
+            let pageLen = 0;
             if (histResult?.status === 'success' && histResult.messages?.length > 0) {
               chatHistories.update(map => {
                 const newMap = new Map(map);
@@ -214,10 +212,20 @@
                 if (droppedCount > 0) {
                   console.warn(`[Agents] Dropped ${formatDedupeDrop(droppedCount, conflictCount)} in history for ${conv_id}`);
                 }
+                pageLen = dedupedMsgs.length;
                 newMap.set(conv_id, dedupedMsgs);
                 return newMap;
               });
               console.log(`[Agents] Restored ${histResult.message_count} messages for ${conv_id}`);
+            }
+            if (histResult?.status === 'success') {
+              const facts = pageFacts(histResult);
+              setPager(conv_id, {
+                ...facts,
+                unloadedCount: unloadedOlderCount(facts, pageLen),
+                stopped: false,
+                loading: false,
+              });
             }
           } catch (err) {
             console.warn(`[Agents] Failed to load history for ${conv_id}:`, err);

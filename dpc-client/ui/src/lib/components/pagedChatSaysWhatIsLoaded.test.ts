@@ -33,8 +33,8 @@ describe("SessionControls' message count", () => {
         expect(sessionControls).not.toMatch(/title="Number of messages in current conversation"/);
     });
 
-    it("receives liveMessageCount from historyPagers and resets pager on conversation clear", () => {
-        expect(page).toContain("liveMessageCount={$historyPagers.get(activeChatId)?.liveCount ?? null}");
+    it("receives liveTotalFor from historyPagers and resets pager on conversation clear", () => {
+        expect(page).toContain("liveMessageCount={liveTotalFor($chatHistories.get(activeChatId)?.length ?? 0, $historyPagers.get(activeChatId))}");
         expect(page).toContain("resetPager(convId)");
     });
 });

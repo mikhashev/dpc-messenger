@@ -6,7 +6,7 @@
   import { providerToRemember } from '$lib/utils/rememberedProvider';
   import { DEFAULT_AI_CHAT_NAME, DEFAULT_CHAT_INSTRUCTION_SET } from '$lib/utils/aiChatStore';
   import { voteStatusAppliesTo } from '$lib/utils/voteStatusIdentity';
-  import { writable } from "svelte/store";
+  import { writable, get } from "svelte/store";
   import { voiceMemoryNote } from "$lib/utils/voiceMemoryExtra";
   import { connectionStatus, nodeStatus, sendCommand, resetReconnection, connectToCoreService, knowledgeCommitProposal, knowledgeVoteStatus, personalContext, tokenWarning, extractionFailure, extractionFallback, availableProviders, peerProviders, unreadMessageCounts, resetUnreadCount, setActiveChat, newSessionProposal, proposeNewSession, voteNewSession, defaultProviders, providersList, groupChats, listAgents, agentsList, sleepStateChanged, sleepProgress, sleepAgentStates, tokenUsageUpdated, setGroupReasoningEffort, updateAgentConfig, blockedNodeIds, loadGroups, noticeToast } from "$lib/coreService";
   import ComfyUIFailureToast from "$lib/components/ComfyUIFailureToast.svelte";
@@ -16,7 +16,7 @@
   import { cancelOutcome, requestExtraction, type ConsentDecision } from "$lib/extractionConsent";
   import ExtractionConsentDialog from "$lib/components/ExtractionConsentDialog.svelte";
   import { mapBackendMessage, dedupeMessagesById, formatDedupeDrop } from "$lib/utils/messageMapper";
-  import { HISTORY_PAGE_LIMIT, olderThanPage, historyPagers, recordPageReload, resetPager } from "$lib/utils/historyPaging";
+  import { HISTORY_PAGE_LIMIT, olderThanPage, historyPagers, recordPageReload, resetPager, liveTotalFor, storedMessageCount } from "$lib/utils/historyPaging";
   import KnowledgeCommitDialog from "$lib/components/KnowledgeCommitDialog.svelte";
   import NewSessionDialog from "$lib/components/NewSessionDialog.svelte";
   import VoteResultDialog from "$lib/components/VoteResultDialog.svelte";
@@ -327,9 +327,6 @@
       if (state.status === 'awake') {
         const cmd = sendCommand('get_conversation_history', { conversation_id: state.agent_id, limit: HISTORY_PAGE_LIMIT });
         if (cmd && typeof cmd === 'object' && 'then' in cmd) (cmd as Promise<any>).then((result: any) => {
-          if (result?.status === 'success') {
-            recordPageReload(state.agent_id, result);
-          }
           if (result?.status === 'success' && result.messages?.length > 0) {
             chatHistories.update(map => {
               const newMap = new Map(map);
@@ -354,6 +351,9 @@
               newMap.set(state.agent_id, [...olderKept, ...dedupedMsgs]);
               return newMap;
             });
+          }
+          if (result?.status === 'success') {
+            recordPageReload(state.agent_id, result, storedMessageCount(get(chatHistories).get(state.agent_id) || []));
           }
         });
       }
@@ -456,9 +456,6 @@
       const reqAgentId = activeChatId;
       // sendCommand returns `boolean | Promise<any>`; connected branch is always Promise.
       (sendCommand('get_conversation_history', { conversation_id: reqAgentId, limit: HISTORY_PAGE_LIMIT }) as Promise<any>).then((result: any) => {
-        if (result?.status === 'success') {
-          recordPageReload(reqAgentId, result);
-        }
         if (result?.status === 'success' && result.messages?.length > 0) {
           const agentName = $agentsList?.find((a: any) => a.agent_id === activeChatId)?.name || activeChatId;
           chatHistories.update(map => {
@@ -486,6 +483,9 @@
             newMap.set(activeChatId, [...olderThanPage(localHistory, dedupedMsgs), ...dedupedMsgs]);
             return newMap;
           });
+        }
+        if (result?.status === 'success') {
+          recordPageReload(reqAgentId, result, storedMessageCount(get(chatHistories).get(reqAgentId) || []));
         }
       }).catch(() => {});
     }
@@ -1335,7 +1335,7 @@
             contextAgent={effectiveTokenUsage.contextAgent ?? ''}
             contextAgents={effectiveTokenUsage.contextAgents ?? null}
             messageCount={$chatHistories.get(activeChatId)?.length ?? 0}
-            liveMessageCount={$historyPagers.get(activeChatId)?.liveCount ?? null}
+            liveMessageCount={liveTotalFor($chatHistories.get(activeChatId)?.length ?? 0, $historyPagers.get(activeChatId))}
             bind:enableMarkdown
             isExtracting={extractingChats.has(activeChatId)}
             {isSleeping}
