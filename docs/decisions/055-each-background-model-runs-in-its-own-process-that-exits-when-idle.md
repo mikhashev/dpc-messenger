@@ -233,6 +233,7 @@ transcription can be cancelled. Each model's memory is visible on its own.
 3. **The same design on Windows, Linux and macOS.** The gain outside Windows is measured when a
    node is free.
 4. **A model child exits after 30 s without calls**, at once if the card is asked for.
+5. **The switch** is `[background_models] model_child = true` (Mike's call, 2026-12-05).
 
 ## Not verified
 

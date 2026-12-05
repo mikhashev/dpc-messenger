@@ -212,13 +212,13 @@ _OLD_STOP_FIELD = "stop_reason"  # read from an older file, never written
 # the owner's open choice of who unloads an idle engine; `swap` is the stop of a local
 # engine that held the card another start needed (`_stop_for_the_swap`), made with no
 # person's press.
-STOP_VALUES = ("idle_unload", "ui_stop", "engine_died", "failed_start", "browser_closed", "swap")
+STOP_VALUES = ("idle_unload", "ui_stop", "engine_died", "failed_start", "browser_closed", "swap", "cancelled")
 LAUNCHER_KINDS = ("tool", "subsystem")
 # A subsystem's launcher is one of these words; a tool's is the tool's name.
 # `acestep_server` and `yue2_server` are the music engines DPC supervises (ADR-051 D30, D35;
 # `music/acestep.py`, `music/yue2.py`).
 SUBSYSTEMS = ("strata", "llamacpp_server", "browser", "device_probe", "git_helper", "acestep_server",
-              "yue2_server")
+              "yue2_server", "model_child")
 # What the backend's stop still lets be born (ADR-046 point 7), and only when its
 # caller says so (`while_stopping`): the stop itself runs one device probe,
 # Strata's VRAM check after its engine. A device probe only reads the machine, is
@@ -279,6 +279,8 @@ PEAK_WRITE_MIN_INTERVAL_S = 10.0
 # The subsystems whose VRAM is read: the two local engines (provider types) and the
 # music engines (`acestep_server`, `yue2_server`).
 ENGINES = ("strata", "llamacpp_server", "acestep_server", "yue2_server")
+# Subsystems whose VRAM is sampled by ResourceSampler (ADR-055 D6 adds `model_child`).
+VRAM_SUBSYSTEMS = ENGINES + ("model_child",)
 _MB = 1024 * 1024
 # The peaks whose rise rewrites the state file, each with its floor.
 _PEAK_FLOORS = (
@@ -2347,7 +2349,7 @@ class ResourceSampler:
             return
         self._check_psutil()
         vram: Optional[Dict[int, float]] = None
-        if any(_is_engine(entry) for entry, _ in targets):
+        if any(_samples_vram(entry) for entry, _ in targets):
             vram = self._safely("vram", self._read_vram)
         results = []
         for entry, log_paths in targets:
@@ -2357,7 +2359,7 @@ class ResourceSampler:
                 if tree is not None and not _same_start(tree.root_create_time, entry.start_time):
                     tree = None  # the pid changed hands between the probe and the walk
             vram_mib = None
-            if tree is not None and vram is not None and _is_engine(entry):
+            if tree is not None and vram is not None and _samples_vram(entry):
                 vram_mib = sum(vram.get(p.pid, 0.0) for p in tree.processes)
             mtime = self._safely("log_mtime", lambda: self._newest_mtime(log_paths)) if log_paths else None
             results.append((entry, tree, vram_mib, mtime))
@@ -2555,6 +2557,10 @@ def _same_start(create_time: Optional[float], start_time: Optional[float]) -> bo
 
 def _is_engine(entry: ProcessEntry) -> bool:
     return entry.launcher_kind == "subsystem" and entry.launcher in ENGINES
+
+
+def _samples_vram(entry: ProcessEntry) -> bool:
+    return entry.launcher_kind == "subsystem" and entry.launcher in VRAM_SUBSYSTEMS
 
 
 def _peak_rose(entry: ProcessEntry, written: Dict[str, Optional[float]]) -> bool:

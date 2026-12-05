@@ -1,5 +1,10 @@
 # dpc-client/core/run_service.py
 
+import sys as _sys
+if "--dpc-model-child" in _sys.argv[1:]:
+    from dpc_client_core.model_child.worker import maybe_run_model_child
+    maybe_run_model_child(_sys.argv[1:])
+
 import asyncio
 import logging
 from logging.handlers import RotatingFileHandler
