@@ -847,3 +847,108 @@ def test_bad_cli_args_logged_before_pipe_clean(tmp_path):
     assert proc.stdout == b""
     assert err_log.is_file()
     assert "invalid int" in err_log.read_text(encoding="utf-8", errors="replace").lower()
+
+
+def test_call_during_idle_stop_waits_and_restarts_child(tmp_path, monkeypatch):
+    from dpc_client_core.model_child import supervisor as sup
+
+    child = _child(tmp_path, name="n1_restart")
+    orig_snap = sup._snapshot_descendants
+    stop_paused = threading.Event()
+    release_stop = threading.Event()
+    gate_armed = [False]
+
+    def _gated_snap(pid):
+        if gate_armed[0]:
+            stop_paused.set()
+            assert release_stop.wait(5.0)
+        return orig_snap(pid)
+
+    monkeypatch.setattr(sup, "_snapshot_descendants", _gated_snap)
+    try:
+        pid1 = child.call("ping")[0]["pid"]
+        gate_armed[0] = True
+        t_stop = threading.Thread(target=lambda: child.stop(stop_kind="idle_unload", force=False))
+        t_stop.start()
+        assert stop_paused.wait(5.0)
+
+        call_out = []
+        t_call = threading.Thread(
+            target=lambda: call_out.append(child.call("ping", timeout=5.0))
+        )
+        t_call.start()
+        # Let call thread enter done_event.wait while stop is paused
+        time.sleep(0.05)
+        release_stop.set()
+
+        t_stop.join(timeout=5.0)
+        t_call.join(timeout=5.0)
+        assert len(call_out) == 1
+        assert call_out[0][0]["pong"] is True
+        assert call_out[0][0]["pid"] != pid1
+    finally:
+        release_stop.set()
+        monkeypatch.setattr(sup, "_snapshot_descendants", orig_snap)
+        child.shutdown()
+
+
+def test_stop_snapshots_descendants_outside_lock(tmp_path, monkeypatch):
+    from dpc_client_core.model_child import supervisor as sup
+
+    child = _child(tmp_path, name="n2_unlock")
+    orig_snap = sup._snapshot_descendants
+    lock_free_observed = []
+
+    def _checking_snap(pid):
+        res = []
+        def _probe_lock():
+            got = child._lock.acquire(timeout=1.0)
+            res.append(got)
+            if got:
+                child._lock.release()
+        t = threading.Thread(target=_probe_lock)
+        t.start()
+        t.join(timeout=2.0)
+        lock_free_observed.append(res == [True])
+        return orig_snap(pid)
+
+    monkeypatch.setattr(sup, "_snapshot_descendants", _checking_snap)
+    try:
+        child.call("ping")
+        child.stop(stop_kind="ui_stop", force=False)
+        assert lock_free_observed == [True]
+    finally:
+        monkeypatch.setattr(sup, "_snapshot_descendants", orig_snap)
+        child.shutdown()
+
+
+def test_active_timeout_preserves_and_dispatches_queued_request_to_new_child(tmp_path):
+    child = _child(tmp_path, name="n3_queue_preserve")
+    try:
+        pid1 = child.call("ping")[0]["pid"]
+        hang_err = []
+        queued_res = []
+
+        t_hang = threading.Thread(
+            target=lambda: hang_err.append(
+                _capture_exc(lambda: child.call("hang", {"seconds": 60.0}, timeout=0.15))
+            )
+        )
+        t_hang.start()
+        _wait_until(lambda: child._active is not None)
+
+        t_queued = threading.Thread(
+            target=lambda: queued_res.append(
+                child.call("echo", {"kept": True}, timeout=5.0)
+            )
+        )
+        t_queued.start()
+        _wait_until(lambda: len(child._queue) == 1)
+
+        t_hang.join(timeout=5.0)
+        t_queued.join(timeout=6.0)
+        assert len(hang_err) == 1 and isinstance(hang_err[0], ChildTimeoutError)
+        assert len(queued_res) == 1 and queued_res[0][0]["echo"] == {"kept": True}
+        assert child.call("ping")[0]["pid"] != pid1
+    finally:
+        child.shutdown()
