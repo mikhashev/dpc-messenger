@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 # Bound here rather than imported inside the callee: the route gate resolves
 # a host per request, and that is the hot path.
-from urllib.parse import urlparse as _urlparse
+from urllib.parse import unquote as _unquote, urlparse as _urlparse
 
 from .registry import ToolEntry, ToolContext
 from dpc_client_core.camoufox_binary import CamoufoxBinaryMissing
@@ -158,15 +158,21 @@ def _fetch_url(url: str, timeout: int = 30) -> Dict[str, Any]:
             response = requests.get(url, headers=headers, timeout=timeout)
             response.raise_for_status()
             content_type = response.headers.get("Content-Type", "")
-            # Not response.text: it assumes ISO-8859-1 when the header has no charset.
-            content = _decode_body(
-                response.content, content_type, lambda: response.apparent_encoding
-            )
+            raw = response.content
+            head_bytes = raw[:512]
+            if _detect_non_html(content_type, head_bytes):
+                content = ""
+            else:
+                # Not response.text: it assumes ISO-8859-1 when the header has no charset.
+                content = _decode_body(
+                    raw, content_type, lambda: response.apparent_encoding
+                )
             return {
                 "success": True,
                 "content": content,
                 "status_code": response.status_code,
                 "content_type": content_type,
+                "head_bytes": head_bytes,
             }
         else:
             req = urllib.request.Request(url, headers=headers)
@@ -174,12 +180,18 @@ def _fetch_url(url: str, timeout: int = 30) -> Dict[str, Any]:
             ssl_context = ssl.create_default_context()
             with urllib.request.urlopen(req, timeout=timeout, context=ssl_context) as response:
                 content_type = response.headers.get("Content-Type", "")
-                content = _decode_body(response.read(), content_type)
+                raw = response.read()
+                head_bytes = raw[:512]
+                if _detect_non_html(content_type, head_bytes):
+                    content = ""
+                else:
+                    content = _decode_body(raw, content_type)
                 return {
                     "success": True,
                     "content": content,
                     "status_code": 200,
                     "content_type": content_type,
+                    "head_bytes": head_bytes,
                 }
 
     except Exception as e:
@@ -538,6 +550,14 @@ def _browse_sync(url: str) -> Dict[str, Any]:
 
     content = result["content"]
     content_type = result.get("content_type", "")
+    non_html = _detect_non_html(content_type, result.get("head_bytes") or b"", content)
+    if non_html:
+        result["non_html_type"] = non_html
+        result["text"] = ""
+        result["signals"] = {}
+        result["needs_js"] = False
+        return result
+
     is_clean_text = any(ct in content_type for ct in ("text/markdown", "text/plain"))
 
     if is_clean_text:
@@ -610,6 +630,7 @@ def _camoufox_launch_kwargs() -> Dict[str, Any]:
         "humanize": True,
         "firefox_user_prefs": {
             "privacy.bounceTrackingProtection.mode": 0,
+            "pdfjs.disabled": True,
         },
     }
     cam_os = _CAMOUFOX_OS_MAP.get(platform.system())
@@ -790,19 +811,24 @@ def _browse_with_camoufox(url: str, agent_id: str = "<anonymous>") -> Optional[s
         with Camoufox(headless=True, **_camoufox_launch_kwargs()) as browser:
             page = browser.new_page()
             _attach_page_diagnostics(page, agent_id=agent_id)
-            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            try:
+                response = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            except Exception as exc:
+                if _is_download_starting_error(exc):
+                    raise NonHtmlContentError(url, _guess_file_type_from_url(url) or "binary", "") from exc
+                raise
+            ct = _response_content_type(response)
+            non_html = _detect_non_html(ct)
+            if non_html:
+                raise NonHtmlContentError(url, non_html, ct)
             html = page.content()
+            non_html = _detect_non_html(ct, b"", html)
+            if non_html:
+                raise NonHtmlContentError(url, non_html, ct)
 
-        import trafilatura
-        text = trafilatura.extract(
-            html,
-            output_format="markdown",
-            include_formatting=True,
-            include_links=True,
-            include_tables=True,
-            favor_recall=True,
-        )
-        return text
+        return _html_to_markdown(html) or None
+    except NonHtmlContentError:
+        raise
     except Exception as e:
         log.warning(f"Camoufox fallback failed for {url}: {e}")
         return None
@@ -2461,6 +2487,198 @@ def _type_contradicts_extension(detected: str, name: str) -> bool:
     return ext not in allowed
 
 
+class NonHtmlContentError(Exception):
+    """Raised when a page fetch or browser navigation yields a non-HTML resource (e.g. PDF)."""
+
+    def __init__(self, url: str, file_type: str, content_type: str = "") -> None:
+        self.url = url
+        self.file_type = file_type
+        self.content_type = content_type
+        super().__init__(f"Non-HTML content ({file_type}) at {url}")
+
+
+_BINARY_EXTRA_SIGNATURES: Tuple[Tuple[bytes, str], ...] = (
+    (b"\x89PNG\r\n\x1a\n", "png"),
+    (b"\xff\xd8\xff", "jpeg"),
+    (b"GIF87a", "gif"),
+    (b"GIF89a", "gif"),
+    (b"PK\x05\x06", "zip container"),
+    (b"BZh", "bzip2"),
+    (b"\xfd7zXZ\x00", "xz"),
+    (b"\x28\xb5\x2f\xfd", "zstd"),
+    (b"\x00asm", "wasm"),
+    (b"\x7fELF", "elf"),
+)
+
+_NON_HTML_MEDIA_TYPE_MAP: Dict[str, str] = {
+    "application/pdf": "pdf",
+    "application/zip": "zip container",
+    "application/x-zip-compressed": "zip container",
+    "application/epub+zip": "zip container",
+    "application/gzip": "gzip",
+    "application/x-gzip": "gzip",
+    "application/octet-stream": "binary",
+}
+
+_READABLE_APP_MEDIA_TYPES = frozenset({
+    "application/xhtml+xml",
+    "application/xml",
+    "application/json",
+    "application/ld+json",
+    "application/javascript",
+    "application/ecmascript",
+    "application/rss+xml",
+    "application/atom+xml",
+})
+
+_ARXIV_PDF_OR_ABS_RE = re.compile(
+    r"https?://(?:[^/]*\.)?arxiv\.org/(?:pdf|abs)/([^/?#]+?)(?:\.pdf)?(?:[?#]|$)",
+    re.IGNORECASE,
+)
+
+_CD_FILENAME_STAR_RE = re.compile(r"filename\*\s*=\s*(?:[^']*''|)([^;\r\n]+)", re.IGNORECASE)
+_CD_FILENAME_RE = re.compile(r'filename\s*=\s*(?:"([^"]*)"|([^;\r\n]+))', re.IGNORECASE)
+
+
+def _is_non_html_media_type(content_type: str) -> Optional[str]:
+    """Return a file-type label when `content_type` is not HTML/text, else None."""
+    media_type = (content_type or "").split(";", 1)[0].strip().lower()
+    if not media_type or media_type.startswith("text/"):
+        return None
+    if media_type in _READABLE_APP_MEDIA_TYPES or media_type.endswith(("+json", "+xml")):
+        return None
+    return _NON_HTML_MEDIA_TYPE_MAP.get(media_type, media_type)
+
+
+def _detect_non_html(
+    content_type: str = "",
+    head_bytes: bytes = b"",
+    body_text: str = "",
+) -> Optional[str]:
+    """Detect binary/PDF responses before feeding them to an HTML parser.
+
+    Magic bytes are checked first so a PDF served as `application/octet-stream`
+    or mislabelled `text/html` is still caught.
+    """
+    raw = head_bytes if head_bytes else (
+        body_text[:512].encode("latin-1", errors="ignore") if body_text else b""
+    )
+    if raw:
+        stripped = raw.lstrip(b" \t\r\n\xef\xbb\xbf")
+        if stripped.startswith(b"%PDF"):
+            return "pdf"
+        for magic, family in _FILE_SIGNATURES:
+            if raw.startswith(magic):
+                return family
+        for magic, family in _BINARY_EXTRA_SIGNATURES:
+            if raw.startswith(magic):
+                return family
+        if not raw.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")) and b"\x00" in raw[:512]:
+            return "binary"
+
+    by_ct = _is_non_html_media_type(content_type)
+    if by_ct:
+        return by_ct
+
+    if body_text and len(body_text) < 4096 and re.search(
+        r"<embed\b[^>]*application/pdf", body_text, re.IGNORECASE
+    ):
+        return "pdf"
+    return None
+
+
+def _guess_file_type_from_url(url: str) -> Optional[str]:
+    """Best-effort file family hint from URL path when Playwright triggers a download."""
+    path = (_urlparse(url or "").path or "").lower()
+    if path.endswith(".pdf") or "/pdf/" in path:
+        return "pdf"
+    if path.endswith((".zip", ".epub", ".docx", ".xlsx", ".pptx")):
+        return "zip container"
+    if path.endswith((".gz", ".tgz")):
+        return "gzip"
+    return None
+
+
+def _arxiv_html_url(url: str) -> Optional[str]:
+    """Return the arXiv HTML URL for an arXiv PDF/abs URL, if recognized."""
+    match = _ARXIV_PDF_OR_ABS_RE.search(url or "")
+    if not match:
+        return None
+    return f"https://arxiv.org/html/{match.group(1)}"
+
+
+def _non_html_refusal(url: str, file_type: str, content_type: str = "") -> str:
+    """Clear refusal returned by `browse_page` for PDFs and other binary files."""
+    type_desc = file_type or "binary"
+    if content_type:
+        ct_clean = content_type.split(";", 1)[0].strip()
+        if ct_clean and ct_clean.lower() != type_desc.lower():
+            type_desc = f"{type_desc} ({ct_clean})"
+    lines = [
+        f"⚠️ Cannot extract page text: {url} returned a non-HTML file ({type_desc}), not an HTML page.",
+        "`browse_page` and `save_to` only handle HTML/markdown/text. To save this file to disk, open the page in a browser session and use `browser_download`.",
+    ]
+    arxiv_html = _arxiv_html_url(url)
+    if arxiv_html:
+        lines.append(f"For arXiv papers, an HTML version is available at {arxiv_html} (readable with `browse_page`).")
+    elif file_type == "pdf":
+        lines.append("For arXiv papers, an HTML version is often available at https://arxiv.org/html/<id>.")
+    return "\n".join(lines)
+
+
+def _response_content_type(response: Any) -> str:
+    """Read Content-Type header safely from a Playwright Response (or None)."""
+    if response is None:
+        return ""
+    try:
+        headers = getattr(response, "headers", None)
+        if callable(headers):
+            headers = headers()
+        if isinstance(headers, dict):
+            for key, val in headers.items():
+                if str(key).lower() == "content-type":
+                    return str(val or "")
+        all_headers = getattr(response, "all_headers", None)
+        if callable(all_headers):
+            hdrs = all_headers()
+            if isinstance(hdrs, dict):
+                for key, val in hdrs.items():
+                    if str(key).lower() == "content-type":
+                        return str(val or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _is_download_starting_error(exc: BaseException) -> bool:
+    """True when Playwright aborted `page.goto()` because a direct download started."""
+    return "download is starting" in str(exc).lower()
+
+
+def _filename_from_response(url: str, content_disposition: str, content_type: str) -> str:
+    """Derive a safe candidate filename for an inline downloaded response."""
+    cd = content_disposition or ""
+    candidate = ""
+    star = _CD_FILENAME_STAR_RE.search(cd)
+    if star:
+        candidate = _unquote(star.group(1).strip().strip('"'))
+    else:
+        plain = _CD_FILENAME_RE.search(cd)
+        if plain:
+            candidate = (plain.group(1) if plain.group(1) is not None else plain.group(2) or "").strip()
+    if not candidate:
+        path = _urlparse(url or "").path or ""
+        segment = path.rstrip("/").rsplit("/", 1)[-1]
+        candidate = _unquote(segment) if segment else ""
+    media_type = (content_type or "").split(";", 1)[0].strip().lower()
+    if media_type == "application/pdf":
+        if not candidate:
+            candidate = "document.pdf"
+        elif not candidate.lower().endswith(".pdf"):
+            candidate = f"{candidate}.pdf"
+    return candidate or "download"
+
+
 # ─────────────────────────────────────────────────────────────
 # Selecting one option of a native <select>
 # ─────────────────────────────────────────────────────────────
@@ -2650,6 +2868,7 @@ class AuthBrowser:
         self._download_claimed = False
         self._unclaimed_downloads = 0
         self._download_watched_pages: set[int] = set()
+        self._last_response_content_type: str = ""
 
     def _get_executor(self) -> "_PinnedThread":
         """Lazy single-thread runner pinned to this AuthBrowser.
@@ -3713,6 +3932,7 @@ class AuthBrowser:
             )
             raise
         status = response.status if response is not None else None
+        self._last_response_content_type = _response_content_type(response)
         self._last_known_url = url
         self._wait_for_content_stable()
         snapshot_text = ""
@@ -3751,9 +3971,22 @@ class AuthBrowser:
         step in the call (it has its own 25 s budget)."""
         self._require_open()
         self._check_domain(url)
-        self._page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        try:
+            response = self._page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        except Exception as exc:
+            if _is_download_starting_error(exc):
+                raise NonHtmlContentError(url, _guess_file_type_from_url(url) or "binary", "") from exc
+            raise
+        ct = _response_content_type(response)
+        self._last_response_content_type = ct
+        non_html = _detect_non_html(ct)
+        if non_html:
+            raise NonHtmlContentError(url, non_html, ct)
         self._wait_for_content_stable()
         html = self._page.content()
+        non_html = _detect_non_html(ct, b"", html)
+        if non_html:
+            raise NonHtmlContentError(url, non_html, ct)
         self._audit_action("fetch_html", url, "ok", html_size=len(html))
         return html
 
@@ -4091,6 +4324,58 @@ class AuthBrowser:
             })
         return links
 
+    @staticmethod
+    def _header_value(headers: Any, name: str) -> str:
+        if callable(headers):
+            try:
+                headers = headers()
+            except Exception:
+                return ""
+        if not isinstance(headers, dict):
+            return ""
+        target = name.lower()
+        for k, v in headers.items():
+            if str(k).lower() == target:
+                return str(v or "")
+        return ""
+
+    def _fetch_inline_doc_bytes(
+        self, inline_entry: tuple, cap: int,
+    ) -> Tuple[Optional[bytes], Optional[int], str, str, str]:
+        """Extract bytes for a non-HTML navigation response (e.g. inline PDF).
+
+        Returns `(body_bytes, too_large_size, doc_url, content_type, disposition)`.
+        """
+        resp, doc_url, ct, disposition = inline_entry
+        raw_cl = self._header_value(getattr(resp, "headers", None), "content-length")
+        if raw_cl.isdigit() and int(raw_cl) > cap:
+            return None, int(raw_cl), doc_url, ct, disposition
+        data = b""
+        try:
+            body_fn = getattr(resp, "body", None)
+            if callable(body_fn):
+                data = body_fn() or b""
+        except Exception as exc:
+            log.debug("inline response body() failed (%s): %s", doc_url, exc)
+        if not data:
+            try:
+                req_ctx = getattr(self._page, "request", None)
+                if req_ctx is not None and callable(getattr(req_ctx, "get", None)):
+                    api_resp = req_ctx.get(doc_url)
+                    if api_resp is not None and getattr(api_resp, "ok", True):
+                        api_ct = self._header_value(getattr(api_resp, "headers", None), "content-type")
+                        api_cd = self._header_value(getattr(api_resp, "headers", None), "content-disposition")
+                        if api_ct:
+                            ct = api_ct
+                        if api_cd:
+                            disposition = api_cd
+                        data = api_resp.body() or b""
+            except Exception as exc:
+                log.debug("page.request.get fallback failed (%s): %s", doc_url, exc)
+        if data and len(data) > cap:
+            return None, len(data), doc_url, ct, disposition
+        return (data or None), None, doc_url, ct, disposition
+
     def download(
         self,
         ref_or_selector: str,
@@ -4121,6 +4406,44 @@ class AuthBrowser:
         probes: Optional[List[str]] = None
         started_by = ""
         starved = False
+        inline_docs: List[tuple] = []
+        watched_pages: List[Any] = []
+
+        def _on_response(resp: Any) -> None:
+            try:
+                req = getattr(resp, "request", None)
+                is_nav = req.is_navigation_request() if req is not None and callable(
+                    getattr(req, "is_navigation_request", None)
+                ) else False
+                status_code = getattr(resp, "status", 200)
+                if not is_nav or (isinstance(status_code, int) and status_code >= 400):
+                    return
+                ct = _response_content_type(resp)
+                if _is_non_html_media_type(ct):
+                    cd = self._header_value(getattr(resp, "headers", None), "content-disposition")
+                    inline_docs.append((resp, getattr(resp, "url", "") or "", ct, cd))
+            except Exception:
+                pass
+
+        def _watch_page(pg: Any) -> None:
+            if pg is None or not callable(getattr(pg, "on", None)):
+                return
+            try:
+                pg.on("response", _on_response)
+                watched_pages.append(pg)
+            except Exception:
+                pass
+
+        _watch_page(self._page)
+        ctx_obj = getattr(self, "_context", None)
+        ctx_watching = False
+        if ctx_obj is not None and callable(getattr(ctx_obj, "on", None)):
+            try:
+                ctx_obj.on("page", _watch_page)
+                ctx_watching = True
+            except Exception:
+                ctx_watching = False
+
         self._download_claimed = True
         try:
             try:
@@ -4148,13 +4471,27 @@ class AuthBrowser:
                         )
                     except Exception as probe_exc:
                         log.debug("click probes unavailable: %s", probe_exc)
+                if download is None and inline_docs:
+                    data, too_large_size, doc_url, ct, disposition = self._fetch_inline_doc_bytes(
+                        inline_docs[-1], cap
+                    )
+                    suggested = _filename_from_response(doc_url, disposition, ct)
+                    if too_large_size is not None:
+                        self._audit_action(
+                            "download", doc_url or url, "denied",
+                            selector=ref_or_selector, byte_size=too_large_size, max_bytes=cap,
+                        )
+                        return {
+                            "status": "too_large", "size": too_large_size,
+                            "max_bytes": cap, "suggested": suggested,
+                            "source_url": doc_url,
+                        }
+                    if data is not None:
+                        return self._save_download_bytes(
+                            data, suggested, doc_url, ref_or_selector,
+                            target_dir, cap, url, title, probes, started_by, starved,
+                        )
                 if download is None:
-                    # An ordinary link, an element that never moved, and a
-                    # network that was down for the minute all arrive here as
-                    # one timeout, so nothing here says which: what goes back
-                    # is where the page was, where it is, and how many tabs
-                    # there are — a site that opens the file in a new tab is
-                    # the other reading of a silent click.
                     now = self._page.url
                     try:
                         tab_count = len(self._context.pages)
@@ -4167,9 +4504,6 @@ class AuthBrowser:
                         timeout=timeout, page_url=now, url_before=url,
                         tab_count=tab_count, error=type(exc).__name__,
                         probes=probes,
-                        # The count, not the hrefs: the row is a ledger of
-                        # what the tool did, and the links themselves are in
-                        # the answer.
                         cross_host_links=None if links is None else len(links),
                     )
                     return {
@@ -4184,37 +4518,29 @@ class AuthBrowser:
                 probes, started_by, starved,
             )
         finally:
+            if ctx_watching and callable(getattr(ctx_obj, "remove_listener", None)):
+                try:
+                    ctx_obj.remove_listener("page", _watch_page)
+                except Exception:
+                    pass
+            for pg in watched_pages:
+                rem = getattr(pg, "remove_listener", None)
+                if callable(rem):
+                    try:
+                        rem("response", _on_response)
+                    except Exception:
+                        pass
             self._download_claimed = False
 
-    def _save_download(
-        self, download, ref_or_selector: str, target_dir: Path, cap: int,
+    def _finalize_download_temp(
+        self, temp_path: Path, target_dir: Path, cap: int,
+        suggested: str, source_url: str, ref_or_selector: str,
         url: str, title: str, probes: Optional[List[str]] = None,
         started_by: str = "", starved: bool = False,
     ) -> dict:
-        """Copy the bytes out of Playwright's temp folder and say what they
-        are. Split from `download()` so the file a probe started is saved by
-        the same path as the one the click started."""
-        suggested = download.suggested_filename or ""
-        try:
-            source_url = download.url or ""
-        except Exception:
-            source_url = ""
-        failure = download.failure()
-        if failure:
-            self._audit_action(
-                "download", source_url or url, "failed",
-                selector=ref_or_selector, reason=_one_line(failure),
-            )
-            return {
-                "status": "failed", "reason": failure,
-                "suggested": suggested, "source_url": source_url,
-            }
-
-        target_dir.mkdir(parents=True, exist_ok=True)
-        temp_path = target_dir / f".dpc-download-{uuid.uuid4().hex}.part"
+        """Size-check, atomically rename, hash, sniff, and audit a staged download."""
         final_path: Optional[Path] = None
         try:
-            download.save_as(str(temp_path))
             size = temp_path.stat().st_size
             if size > cap:
                 temp_path.unlink(missing_ok=True)
@@ -4232,7 +4558,6 @@ class AuthBrowser:
             )
             os.replace(temp_path, final_path)
         except Exception:
-            # No partial file left behind, under either name.
             temp_path.unlink(missing_ok=True)
             if final_path is not None:
                 final_path.unlink(missing_ok=True)
@@ -4267,6 +4592,61 @@ class AuthBrowser:
             "started_by": started_by,
             "window_not_painted": starved,
         }
+
+    def _save_download_bytes(
+        self, data: bytes, suggested: str, source_url: str,
+        ref_or_selector: str, target_dir: Path, cap: int,
+        url: str, title: str, probes: Optional[List[str]] = None,
+        started_by: str = "", starved: bool = False,
+    ) -> dict:
+        """Stage bytes from an inline navigation response and save via the shared pipeline."""
+        target_dir.mkdir(parents=True, exist_ok=True)
+        temp_path = target_dir / f".dpc-download-{uuid.uuid4().hex}.part"
+        try:
+            temp_path.write_bytes(data)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+        return self._finalize_download_temp(
+            temp_path, target_dir, cap, suggested, source_url,
+            ref_or_selector, url, title, probes, started_by, starved,
+        )
+
+    def _save_download(
+        self, download, ref_or_selector: str, target_dir: Path, cap: int,
+        url: str, title: str, probes: Optional[List[str]] = None,
+        started_by: str = "", starved: bool = False,
+    ) -> dict:
+        """Copy the bytes out of Playwright's temp folder and say what they
+        are. Split from `download()` so the file a probe started is saved by
+        the same path as the one the click started."""
+        suggested = download.suggested_filename or ""
+        try:
+            source_url = download.url or ""
+        except Exception:
+            source_url = ""
+        failure = download.failure()
+        if failure:
+            self._audit_action(
+                "download", source_url or url, "failed",
+                selector=ref_or_selector, reason=_one_line(failure),
+            )
+            return {
+                "status": "failed", "reason": failure,
+                "suggested": suggested, "source_url": source_url,
+            }
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        temp_path = target_dir / f".dpc-download-{uuid.uuid4().hex}.part"
+        try:
+            download.save_as(str(temp_path))
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+        return self._finalize_download_temp(
+            temp_path, target_dir, cap, suggested, source_url,
+            ref_or_selector, url, title, probes, started_by, starved,
+        )
 
     def _watch_for_unclaimed_downloads(self, page) -> None:
         """Keep the files this session starts without being asked.
@@ -5520,8 +5900,8 @@ async def _fetch_js_text(url: str, agent_id: Optional[str]) -> Optional[str]:
             session = await _get_or_create_fetch_session(agent_id)
             html = await _run_in_session(session, "fetch_html", url)
             return _html_to_markdown(html)
-        except CamoufoxBinaryMissing:
-            # The one-shot browser needs the same binary.
+        except (CamoufoxBinaryMissing, NonHtmlContentError):
+            # Re-raise binary-missing and non-HTML refusals directly.
             raise
         except Exception as exc:
             log.warning(
@@ -5539,16 +5919,23 @@ async def _fetch_js_text(url: str, agent_id: Optional[str]) -> Optional[str]:
 def _html_to_markdown(html: str) -> str:
     """Trafilatura HTML→markdown conversion. Extracted so AuthBrowser and
     the T9 popup-fallback path share one conversion pipeline."""
+    non_html = _detect_non_html("", b"", html or "")
+    if non_html:
+        raise NonHtmlContentError("", non_html, "")
     import trafilatura
 
-    return trafilatura.extract(
-        html,
-        output_format="markdown",
-        include_formatting=True,
-        include_links=True,
-        include_tables=True,
-        favor_recall=True,
-    ) or ""
+    try:
+        return trafilatura.extract(
+            html,
+            output_format="markdown",
+            include_formatting=True,
+            include_links=True,
+            include_tables=True,
+            favor_recall=True,
+        ) or ""
+    except AssertionError as exc:
+        log.warning("HTML parser rejected non-HTML or malformed payload: %s", exc)
+        return ""
 
 
 def _auth_browse_html(
@@ -5556,8 +5943,23 @@ def _auth_browse_html(
 ) -> str:
     """Sync helper returning RAW HTML."""
     with AuthBrowser(agent_id=agent_id, domain=domain, headed=headed) as ab:
-        ab.goto(url)
-        return ab.get_page_html()
+        try:
+            ab.goto(url)
+        except Exception as exc:
+            if _is_download_starting_error(exc):
+                raise NonHtmlContentError(
+                    url, _guess_file_type_from_url(url) or "binary", ""
+                ) from exc
+            raise
+        ct = getattr(ab, "_last_response_content_type", "")
+        non_html = _detect_non_html(ct)
+        if non_html:
+            raise NonHtmlContentError(url, non_html, ct)
+        html = ab.get_page_html()
+        non_html = _detect_non_html(ct, b"", html)
+        if non_html:
+            raise NonHtmlContentError(url, non_html, ct)
+        return html
 
 
 def _auth_browse(
@@ -5816,6 +6218,11 @@ async def browse_page(
                 html = await asyncio.to_thread(
                     _auth_browse_html, agent_id, use_auth, url, False
                 )
+        except NonHtmlContentError as e:
+            _web_auth_mod.audit_append(
+                agent_id, use_auth, url, status=f"non_html:{e.file_type}",
+            )
+            return _non_html_refusal(e.url or url, e.file_type, e.content_type)
         except AuthRequiredError as e:
             _web_auth_mod.audit_append(
                 agent_id, use_auth, url, status="auth_required"
@@ -5843,6 +6250,12 @@ async def browse_page(
                 "`uv sync --extra browser --inexact` in dpc-client/core to enable."
             )
         except (RuntimeError, OSError) as e:
+            if _is_download_starting_error(e):
+                ftype = _guess_file_type_from_url(url) or "binary"
+                _web_auth_mod.audit_append(
+                    agent_id, use_auth, url, status=f"non_html:{ftype}",
+                )
+                return _non_html_refusal(url, ftype, "")
             # Camoufox launch / browser-binary failure / page load timeout
             # — surface to the agent as a single warning rather than a raw
             # stack trace. Common cases: missing browser binary, network
@@ -5852,7 +6265,20 @@ async def browse_page(
             )
             return f"⚠️ Camoufox browser failed: {e}"
 
-        text = _html_to_markdown(html)
+        ct = getattr(session, "_last_response_content_type", "") if keep_open else ""
+        non_html = _detect_non_html(ct, b"", html)
+        if non_html:
+            _web_auth_mod.audit_append(
+                agent_id, use_auth, url, status=f"non_html:{non_html}",
+            )
+            return _non_html_refusal(url, non_html, ct)
+        try:
+            text = _html_to_markdown(html)
+        except NonHtmlContentError as e:
+            _web_auth_mod.audit_append(
+                agent_id, use_auth, url, status=f"non_html:{e.file_type}",
+            )
+            return _non_html_refusal(e.url or url, e.file_type, e.content_type)
         # Success path — record byte size for cost / quota tracking.
         _web_auth_mod.audit_append(
             agent_id, use_auth, url, status=200, bytes_size=len(text)
@@ -5915,9 +6341,20 @@ async def browse_page(
                 )
         except CamoufoxBinaryMissing as e:
             return await _camoufox_binary_refusal(ctx, e)
+        except NonHtmlContentError as e:
+            return _non_html_refusal(e.url or url, e.file_type, e.content_type)
         except Exception as e:
+            if _is_download_starting_error(e):
+                return _non_html_refusal(url, _guess_file_type_from_url(url) or "binary", "")
             return f"⚠️ Camoufox browser failed: {e}"
-        text = _html_to_markdown(html)
+        ct = getattr(session, "_last_response_content_type", "")
+        non_html = _detect_non_html(ct, b"", html)
+        if non_html:
+            return _non_html_refusal(url, non_html, ct)
+        try:
+            text = _html_to_markdown(html)
+        except NonHtmlContentError as e:
+            return _non_html_refusal(e.url or url, e.file_type, e.content_type)
         saved_to, save_warning = _save_page_markdown(ctx, save_to, text)
         answer = _rendered_page_answer(
             url, html, text, size,
@@ -5943,6 +6380,10 @@ async def browse_page(
 
     if not result.get("success", False) and "error" in result:
         return f"⚠️ Failed to fetch page: {result['error']}"
+    if result.get("non_html_type"):
+        return _non_html_refusal(
+            url, result["non_html_type"], result.get("content_type", "")
+        )
 
     text = result.get("text", "")
     sig = result.get("signals", {})
@@ -5954,6 +6395,8 @@ async def browse_page(
     if result.get("needs_js") or verify:
         try:
             js_text = await _fetch_js_text(url, agent_id)
+        except NonHtmlContentError as e:
+            return _non_html_refusal(e.url or url, e.file_type, e.content_type)
         except CamoufoxBinaryMissing as e:
             # The static text is still an answer; say why it was not rendered.
             js_text = None
