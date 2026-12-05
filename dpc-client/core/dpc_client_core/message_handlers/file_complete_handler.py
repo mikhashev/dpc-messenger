@@ -190,10 +190,18 @@ class FileCompleteHandler(MessageHandler):
                     if own_description:
                         # The record carries the id the description names, the one
                         # the broadcast above carried too.
-                        conversation_monitor.add_message("user", message_content, [attachment],
-                                                         message_id=message_id)
+                        conversation_monitor.add_message(
+                            "user", message_content, [attachment],
+                            timestamp=datetime.now(timezone.utc).isoformat(),
+                            sender_node_id=self.service.p2p_manager.node_id,
+                            message_id=message_id,
+                        )
                     else:
-                        conversation_monitor.add_message("user", message_content, [attachment])
+                        conversation_monitor.add_message(
+                            "user", message_content, [attachment],
+                            timestamp=datetime.now(timezone.utc).isoformat(),
+                            sender_node_id=self.service.p2p_manager.node_id,
+                        )
                     self.logger.debug(f"Added sent {file_type} to conversation history: {transfer.filename}")
 
             # Auto-transcribe if sender_transcribes enabled (v0.13.2+)

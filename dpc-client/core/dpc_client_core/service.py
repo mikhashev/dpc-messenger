@@ -10932,7 +10932,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 shutil.move(str(tmp_path), str(target))
                 attachment["filename"] = target.name
                 attachment["file_path"] = str(target)
-            monitor.add_message("user", query, attachments=[attachment])
+            monitor.add_message(
+                "user", query, attachments=[attachment],
+                sender_node_id=getattr(getattr(self, "p2p_manager", None), "node_id", None),
+            )
             model = response_metadata.get("model")
             monitor.add_message(
                 "assistant", response_metadata.get("response", ""),
@@ -12311,7 +12314,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         history_before_this_turn = monitor.get_message_history()
 
         # Add user prompt to conversation history (the record, not the prompt)
-        monitor.add_message('user', prompt)
+        monitor.add_message(
+            'user', prompt,
+            sender_node_id=getattr(getattr(self, "p2p_manager", None), "node_id", None),
+        )
 
         # The record with this turn's message in it: the token estimate below counts it
         message_history = monitor.get_message_history()
@@ -13537,7 +13543,12 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     monitor = mgr._get_or_create_agent_monitor(agent_id) if mgr else None
                     if monitor:
                         from datetime import datetime, timezone
-                        monitor.add_message("assistant", chat_text, sender_name=agent_id, timestamp=datetime.now(timezone.utc).isoformat())
+                        monitor.add_message(
+                            "assistant", chat_text,
+                            sender_node_id=agent_id,
+                            sender_name=agent_id,
+                            timestamp=datetime.now(timezone.utc).isoformat(),
+                        )
                         monitor.save_history()
                         brief["consumed"] = True
                         brief_path = _dpc_home() / "conversations" / agent_id / "morning_brief.json"
