@@ -323,6 +323,10 @@
           try {
             // Only the token fields are read, and they describe the whole chat.
             const result = await sendCommand('get_conversation_history', { conversation_id: reqChatId, limit: 1 });
+            if (result?.status === 'success') {
+              const { liveCount } = pageFacts(result);
+              if (liveCount !== null) setPager(reqChatId, { liveCount });
+            }
             if (result.tokens_used !== undefined && result.token_limit !== undefined) {
               onUpdateTokenUsage(reqChatId, {
                 used: result.tokens_used,

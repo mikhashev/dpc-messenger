@@ -12,6 +12,7 @@
 import { describe, it, expect } from "vitest";
 import chatList from "./ChatMessageList.svelte?raw";
 import sessionControls from "./SessionControls.svelte?raw";
+import page from "../../routes/+page.svelte?raw";
 
 describe("the chat window's top line", () => {
     it("comes from the pager through startLineText, the one line for both ends", () => {
@@ -23,9 +24,17 @@ describe("the chat window's top line", () => {
 });
 
 describe("SessionControls' message count", () => {
-    it("is labelled as loaded", () => {
-        const row = sessionControls.match(/<div class="token-row[^"]*"[^>]*>\s*<span class="token-label">([^<]*)<\/span>\s*<span class="token-value">\{messageCount\}<\/span>/);
-        expect(row?.[1]).toBe("Loaded");
+    it("is labelled as loaded and formats N of M with live history tooltip", () => {
+        const row = sessionControls.match(/<div\s+class="token-row[^"]*"\s+title="([^"]*)"[^>]*>\s*<span class="token-label">([^<]*)<\/span>\s*<span class="token-value">([^<]*)<\/span>/);
+        expect(row?.[1]).toContain("live history since the last reset");
+        expect(row?.[1]).toContain("excluding archived sessions");
+        expect(row?.[2]).toBe("Loaded");
+        expect(row?.[3]).toBe("{loadedCountText(messageCount, liveMessageCount)}");
         expect(sessionControls).not.toMatch(/title="Number of messages in current conversation"/);
+    });
+
+    it("receives liveMessageCount from historyPagers and resets pager on conversation clear", () => {
+        expect(page).toContain("liveMessageCount={$historyPagers.get(activeChatId)?.liveCount ?? null}");
+        expect(page).toContain("resetPager(convId)");
     });
 });

@@ -4,7 +4,10 @@ import {
     HISTORY_PAGE_LIMIT,
     historyPagers,
     setPager,
+    resetPager,
     pageFacts,
+    recordPageReload,
+    loadedCountText,
     oldestRecordId,
     prependOlderPage,
     olderThanPage,
@@ -21,7 +24,7 @@ import {
 } from './historyPaging';
 
 const m = (id: string, timestamp: number, extra: Record<string, unknown> = {}) => ({ id, timestamp, ...extra });
-const open: HistoryPager = { hasOlder: true, boundary: null, stopped: false, loading: false };
+const open: HistoryPager = { hasOlder: true, boundary: null, liveCount: null, stopped: false, loading: false };
 
 describe('the page size', () => {
     it('is the backend default, so every caller asks for the same page', () => {
@@ -30,15 +33,19 @@ describe('the page size', () => {
 });
 
 describe('pageFacts', () => {
-    it('reads has_older and the boundary', () => {
-        expect(pageFacts({ has_older: true, live_history_boundary: '2026-10-27T17:31:25+00:00' }))
-            .toEqual({ hasOlder: true, boundary: '2026-10-27T17:31:25+00:00' });
+    it('reads has_older, boundary, and liveCount', () => {
+        expect(pageFacts({ has_older: true, live_history_boundary: '2026-10-27T17:31:25+00:00', message_count: 250 }))
+            .toEqual({ hasOlder: true, boundary: '2026-10-27T17:31:25+00:00', liveCount: 250 });
+        expect(pageFacts({ has_older: false, message_count: 0 }))
+            .toEqual({ hasOlder: false, boundary: null, liveCount: 0 });
     });
 
-    it('treats an older backend that sends neither as "nothing older"', () => {
-        expect(pageFacts({ messages: [] })).toEqual({ hasOlder: false, boundary: null });
-        expect(pageFacts(undefined)).toEqual({ hasOlder: false, boundary: null });
-        expect(pageFacts({ has_older: 'yes', live_history_boundary: '' })).toEqual({ hasOlder: false, boundary: null });
+    it('treats an older backend or invalid message_count cleanly', () => {
+        expect(pageFacts({ messages: [] })).toEqual({ hasOlder: false, boundary: null, liveCount: null });
+        expect(pageFacts(undefined)).toEqual({ hasOlder: false, boundary: null, liveCount: null });
+        expect(pageFacts({ has_older: 'yes', live_history_boundary: '', message_count: -1 })).toEqual({ hasOlder: false, boundary: null, liveCount: null });
+        expect(pageFacts({ message_count: 12.5 })).toEqual({ hasOlder: false, boundary: null, liveCount: null });
+        expect(pageFacts({ message_count: '42' })).toEqual({ hasOlder: false, boundary: null, liveCount: null });
     });
 });
 
@@ -48,8 +55,62 @@ describe('setPager', () => {
         setPager('chat-b', { boundary: 'x' });
         setPager('chat-a', { loading: true });
         const map = get(historyPagers);
-        expect(map.get('chat-a')).toEqual({ hasOlder: true, boundary: null, stopped: false, loading: true });
+        expect(map.get('chat-a')).toEqual({ hasOlder: true, boundary: null, liveCount: null, stopped: false, loading: true });
         expect(map.get('chat-b')?.boundary).toBe('x');
+    });
+});
+
+describe('loadedCountText', () => {
+    it('formats N of M when live total is known', () => {
+        expect(loadedCountText(100, 250)).toBe('100 of 250');
+        expect(loadedCountText(42, 42)).toBe('42 of 42');
+        expect(loadedCountText(0, 0)).toBe('0 of 0');
+    });
+
+    it('clamps M >= N when live messages arrive after history fetch', () => {
+        expect(loadedCountText(45, 42)).toBe('45 of 45');
+    });
+
+    it('returns N alone when live total is unknown or invalid', () => {
+        expect(loadedCountText(42, null)).toBe('42');
+        expect(loadedCountText(42, undefined)).toBe('42');
+        expect(loadedCountText(42, -5)).toBe('42');
+    });
+});
+
+describe('recordPageReload', () => {
+    it('initializes pager with facts when absent', () => {
+        resetPager('reload-new');
+        recordPageReload('reload-new', { has_older: true, live_history_boundary: '2026-10-27T17:31:25+00:00', message_count: 180 });
+        expect(get(historyPagers).get('reload-new')).toEqual({
+            hasOlder: true,
+            boundary: '2026-10-27T17:31:25+00:00',
+            liveCount: 180,
+            stopped: false,
+            loading: false,
+        });
+    });
+
+    it('preserves existing hasOlder and stopped flags while updating liveCount and boundary', () => {
+        setPager('reload-existing', { hasOlder: false, boundary: null, liveCount: 100, stopped: true, loading: false });
+        recordPageReload('reload-existing', { has_older: true, live_history_boundary: '2026-11-01T00:00:00+00:00', message_count: 220 });
+        expect(get(historyPagers).get('reload-existing')).toEqual({
+            hasOlder: false,
+            boundary: '2026-11-01T00:00:00+00:00',
+            liveCount: 220,
+            stopped: true,
+            loading: false,
+        });
+    });
+});
+
+describe('resetPager', () => {
+    it('deletes the target chat pager and leaves other chats intact', () => {
+        setPager('reset-target', { hasOlder: true, liveCount: 50 });
+        setPager('reset-keep', { hasOlder: false, liveCount: 10 });
+        resetPager('reset-target');
+        expect(get(historyPagers).has('reset-target')).toBe(false);
+        expect(get(historyPagers).get('reset-keep')?.liveCount).toBe(10);
     });
 });
 

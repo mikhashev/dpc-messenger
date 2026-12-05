@@ -16,7 +16,7 @@
   import { cancelOutcome, requestExtraction, type ConsentDecision } from "$lib/extractionConsent";
   import ExtractionConsentDialog from "$lib/components/ExtractionConsentDialog.svelte";
   import { mapBackendMessage, dedupeMessagesById, formatDedupeDrop } from "$lib/utils/messageMapper";
-  import { HISTORY_PAGE_LIMIT, olderThanPage } from "$lib/utils/historyPaging";
+  import { HISTORY_PAGE_LIMIT, olderThanPage, historyPagers, recordPageReload, resetPager } from "$lib/utils/historyPaging";
   import KnowledgeCommitDialog from "$lib/components/KnowledgeCommitDialog.svelte";
   import NewSessionDialog from "$lib/components/NewSessionDialog.svelte";
   import VoteResultDialog from "$lib/components/VoteResultDialog.svelte";
@@ -327,6 +327,9 @@
       if (state.status === 'awake') {
         const cmd = sendCommand('get_conversation_history', { conversation_id: state.agent_id, limit: HISTORY_PAGE_LIMIT });
         if (cmd && typeof cmd === 'object' && 'then' in cmd) (cmd as Promise<any>).then((result: any) => {
+          if (result?.status === 'success') {
+            recordPageReload(state.agent_id, result);
+          }
           if (result?.status === 'success' && result.messages?.length > 0) {
             chatHistories.update(map => {
               const newMap = new Map(map);
@@ -450,8 +453,12 @@
       sendCommand('activate_group_chat', { group_id: activeChatId });
     }
     if (activeChatId.startsWith('agent_') && $connectionStatus === 'connected') {
+      const reqAgentId = activeChatId;
       // sendCommand returns `boolean | Promise<any>`; connected branch is always Promise.
-      (sendCommand('get_conversation_history', { conversation_id: activeChatId, limit: HISTORY_PAGE_LIMIT }) as Promise<any>).then((result: any) => {
+      (sendCommand('get_conversation_history', { conversation_id: reqAgentId, limit: HISTORY_PAGE_LIMIT }) as Promise<any>).then((result: any) => {
+        if (result?.status === 'success') {
+          recordPageReload(reqAgentId, result);
+        }
         if (result?.status === 'success' && result.messages?.length > 0) {
           const agentName = $agentsList?.find((a: any) => a.agent_id === activeChatId)?.name || activeChatId;
           chatHistories.update(map => {
@@ -1328,6 +1335,7 @@
             contextAgent={effectiveTokenUsage.contextAgent ?? ''}
             contextAgents={effectiveTokenUsage.contextAgents ?? null}
             messageCount={$chatHistories.get(activeChatId)?.length ?? 0}
+            liveMessageCount={$historyPagers.get(activeChatId)?.liveCount ?? null}
             bind:enableMarkdown
             isExtracting={extractingChats.has(activeChatId)}
             {isSleeping}
@@ -1901,6 +1909,7 @@
     clear();
   }}
   onClearStateForConversation={(convId) => {
+    resetPager(convId);
     tokenUsageMap = new Map(tokenUsageMap);
     tokenUsageMap.delete(convId);
     lastSentContextHash = new Map(lastSentContextHash);

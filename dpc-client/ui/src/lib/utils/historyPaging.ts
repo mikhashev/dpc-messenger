@@ -29,6 +29,8 @@ export interface HistoryPager {
     hasOlder: boolean;
     /** The chat's live_history_boundary (ISO moment), null when it was never reset. */
     boundary: string | null;
+    /** Total messages in the chat's live history since last reset (`message_count` from `get_conversation_history`, excluding archive), null until answered. */
+    liveCount: number | null;
     /** An error answered a page request; no further requests for this chat. */
     stopped: boolean;
     /** A page request is in flight — the per-chat lock. */
@@ -41,8 +43,18 @@ export const historyPagers = writable<Map<string, HistoryPager>>(new Map());
 export function setPager(chatId: string, patch: Partial<HistoryPager>): void {
     historyPagers.update((map) => {
         const next = new Map(map);
-        const current = next.get(chatId) ?? { hasOlder: false, boundary: null, stopped: false, loading: false };
+        const current = next.get(chatId) ?? { hasOlder: false, boundary: null, liveCount: null, stopped: false, loading: false };
         next.set(chatId, { ...current, ...patch });
+        return next;
+    });
+}
+
+/** Clear a chat's pager state (for example on session reset) so stale live counts and flags do not linger. */
+export function resetPager(chatId: string): void {
+    historyPagers.update((map) => {
+        if (!map.has(chatId)) return map;
+        const next = new Map(map);
+        next.delete(chatId);
         return next;
     });
 }
@@ -87,12 +99,50 @@ export function placeholdersOnly<T extends PagedMessage>(messages: T[]): T[] {
 }
 
 /** What a page answer says about what is left; unknown or missing means nothing. */
-export function pageFacts(result: any): { hasOlder: boolean; boundary: string | null } {
+export function pageFacts(result: any): { hasOlder: boolean; boundary: string | null; liveCount: number | null } {
     const boundary = result?.live_history_boundary;
+    const rawCount = result?.message_count;
+    const liveCount =
+        typeof rawCount === 'number' && Number.isInteger(rawCount) && rawCount >= 0
+            ? rawCount
+            : null;
     return {
         hasOlder: result?.has_older === true,
         boundary: typeof boundary === 'string' && boundary ? boundary : null,
+        liveCount,
     };
+}
+
+/**
+ * Record metadata from a newest-page reload without clobbering existing scroll-back state
+ * (`hasOlder`, `stopped`, `loading`) if the pager is already initialized.
+ */
+export function recordPageReload(chatId: string, result: any): void {
+    const facts = pageFacts(result);
+    historyPagers.update((map) => {
+        const next = new Map(map);
+        const current = next.get(chatId);
+        if (!current) {
+            next.set(chatId, { ...facts, stopped: false, loading: false });
+        } else {
+            next.set(chatId, {
+                ...current,
+                boundary: facts.boundary ?? current.boundary,
+                liveCount: facts.liveCount ?? current.liveCount,
+            });
+        }
+        return next;
+    });
+}
+
+/** Format loaded message count against total live history count (`N of M`), or `N` when live total is unknown. */
+export function loadedCountText(loaded: number, liveTotal: number | null | undefined): string {
+    const n = Math.max(0, Math.trunc(Number.isFinite(loaded) ? loaded : 0));
+    if (typeof liveTotal !== 'number' || !Number.isFinite(liveTotal) || liveTotal < 0) {
+        return String(n);
+    }
+    const m = Math.max(n, Math.trunc(liveTotal));
+    return `${n} of ${m}`;
 }
 
 interface PagedMessage {

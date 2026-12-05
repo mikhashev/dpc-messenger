@@ -4,6 +4,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import { nonDialogTokens, hasComponentBreakdown, nonDialogLabel } from '$lib/utils/nonDialogTokens';
+  import { loadedCountText } from '$lib/utils/historyPaging';
 
   // Props (Svelte 5 runes mode)
   let {
@@ -25,6 +26,7 @@
     contextAgents = null,
     contextBreakdown = null,
     messageCount = 0,
+    liveMessageCount = null,
     enableMarkdown = $bindable(true),
     isExtracting = false,
     isSleeping = false,
@@ -59,6 +61,7 @@
     contextAgents?: Array<{name: string, tokens: number, limit: number, percent: number}> | null;
     contextBreakdown?: Array<{name: string, tokens: number}> | null;
     messageCount?: number;
+    liveMessageCount?: number | null;
     enableMarkdown?: boolean;
     isExtracting?: boolean;
     isSleeping?: boolean;
@@ -173,10 +176,13 @@
         <span class="token-value">≈{staticMemory.toLocaleString()}</span>
         <span class="token-percentage"></span>
       </div>
-      <!-- The messages on screen, not the whole live history: older pages load on scroll-up (historyPaging.ts). -->
-      <div class="token-row token-row--muted" title="Number of messages loaded in current conversation">
+      <!-- Loaded messages on screen vs. total live history since last reset (archive excluded; older pages load on scroll-up via historyPaging.ts). -->
+      <div
+        class="token-row token-row--muted"
+        title="Messages loaded on screen out of the chat's live history since the last reset (excluding archived sessions). Scroll up to load older pages."
+      >
         <span class="token-label">Loaded</span>
-        <span class="token-value">{messageCount}</span>
+        <span class="token-value">{loadedCountText(messageCount, liveMessageCount)}</span>
         <span class="token-percentage"></span>
       </div>
     {:else}

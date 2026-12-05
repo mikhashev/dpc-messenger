@@ -15,7 +15,7 @@
     mayDropLiveTextOnCompletion,
   } from '$lib/utils/liveTextHandover';
   import { showNotificationIfBackground } from '$lib/notificationService';
-  import { HISTORY_PAGE_LIMIT, olderThanPage, readerIsAtBottom } from '$lib/utils/historyPaging';
+  import { HISTORY_PAGE_LIMIT, olderThanPage, readerIsAtBottom, setPager, pageFacts } from '$lib/utils/historyPaging';
   import {
     agentProgress,
     agentProgressClear,
@@ -177,6 +177,9 @@
           try {
             // The newest page only; older ones load when the reader scrolls up.
             const histResult = await sendCommand('get_conversation_history', { conversation_id: conv_id, limit: HISTORY_PAGE_LIMIT });
+            if (histResult?.status === 'success') {
+              setPager(conv_id, { ...pageFacts(histResult), stopped: false, loading: false });
+            }
             if (histResult?.status === 'success' && histResult.messages?.length > 0) {
               chatHistories.update(map => {
                 const newMap = new Map(map);
