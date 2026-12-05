@@ -68,7 +68,7 @@ def _fresh_registry():
 
 
 def _child(tmp_path: Path, name: str = "fake_model", **overrides) -> ModelChild:
-    kwargs = {"model_name": name, "log_dir": tmp_path / "logs", "idle_timeout_s": 0.0}
+    kwargs = {"model_name": name, "handler": "fake", "log_dir": tmp_path / "logs", "idle_timeout_s": 0.0}
     kwargs.update(overrides)
     return ModelChild(ChildConfig(**kwargs))
 
@@ -190,7 +190,9 @@ def test_flooded_log_tail_and_unwritable_log_fallback(tmp_path, caplog):
     # 2. Unwritable log path (log_dir/model_child_unwritable.log is a directory): falls back to devnull
     unwritable_dir = tmp_path / "unwritable_logs"
     (unwritable_dir / "model_child_unwritable.log").mkdir(parents=True)
-    fallback_child = ModelChild(ChildConfig(model_name="unwritable", log_dir=unwritable_dir, idle_timeout_s=0.0))
+    fallback_child = ModelChild(
+        ChildConfig(model_name="unwritable", handler="fake", log_dir=unwritable_dir, idle_timeout_s=0.0)
+    )
     try:
         res, got = fallback_child.call("noisy", payload=b"still-ok")
         assert res == {"clean": True} and got == b"still-ok"
@@ -867,6 +869,15 @@ def test_call_during_idle_stop_waits_and_restarts_child(tmp_path, monkeypatch):
     monkeypatch.setattr(sup, "_snapshot_descendants", _gated_snap)
     try:
         pid1 = child.call("ping")[0]["pid"]
+        state1 = child._state
+        waiting_on_done = threading.Event()
+        orig_wait = state1.done_event.wait
+
+        def _spied_wait(timeout=None):
+            waiting_on_done.set()
+            return orig_wait(timeout=timeout)
+
+        state1.done_event.wait = _spied_wait
         gate_armed[0] = True
         t_stop = threading.Thread(target=lambda: child.stop(stop_kind="idle_unload", force=False))
         t_stop.start()
@@ -877,8 +888,7 @@ def test_call_during_idle_stop_waits_and_restarts_child(tmp_path, monkeypatch):
             target=lambda: call_out.append(child.call("ping", timeout=5.0))
         )
         t_call.start()
-        # Let call thread enter done_event.wait while stop is paused
-        time.sleep(0.05)
+        assert waiting_on_done.wait(5.0)
         release_stop.set()
 
         t_stop.join(timeout=5.0)
@@ -950,5 +960,97 @@ def test_active_timeout_preserves_and_dispatches_queued_request_to_new_child(tmp
         assert len(hang_err) == 1 and isinstance(hang_err[0], ChildTimeoutError)
         assert len(queued_res) == 1 and queued_res[0][0]["echo"] == {"kept": True}
         assert child.call("ping")[0]["pid"] != pid1
+    finally:
+        child.shutdown()
+
+
+def test_child_config_requires_explicit_handler():
+    with pytest.raises(TypeError):
+        ChildConfig(model_name="missing_handler")  # type: ignore[call-arg]
+
+
+def test_active_timeout_with_gap_call_rebinds_and_serves_queued_request(tmp_path, monkeypatch):
+    timeout_in_gap = threading.Event()
+    release_timeout = threading.Event()
+    orig_close = ModelChild._close_streams
+    child = _child(tmp_path, name="n3_gap")
+
+    def _gated_close(proc):
+        orig_close(proc)
+        # Reader closes streams before clearing _state; timeout thread calls _close_streams after _state is None
+        if child._state is None and not timeout_in_gap.is_set():
+            timeout_in_gap.set()
+            assert release_timeout.wait(5.0)
+
+    monkeypatch.setattr(ModelChild, "_close_streams", staticmethod(_gated_close))
+    try:
+        pid1 = child.call("ping")[0]["pid"]
+        hang_err = []
+        queued_res = []
+
+        t_hang = threading.Thread(
+            target=lambda: hang_err.append(
+                _capture_exc(lambda: child.call("hang", {"seconds": 60.0}, timeout=0.15))
+            )
+        )
+        t_hang.start()
+        _wait_until(lambda: child._active is not None)
+
+        t_queued = threading.Thread(
+            target=lambda: queued_res.append(
+                child.call("echo", {"kept": "across_gap"}, timeout=5.0)
+            )
+        )
+        t_queued.start()
+        _wait_until(lambda: len(child._queue) == 1)
+
+        assert timeout_in_gap.wait(5.0)
+        gap_res = child.call("ping", timeout=5.0)
+        assert gap_res[0]["pong"] is True and gap_res[0]["pid"] != pid1
+        release_timeout.set()
+
+        t_hang.join(timeout=5.0)
+        t_queued.join(timeout=6.0)
+        assert len(hang_err) == 1 and isinstance(hang_err[0], ChildTimeoutError)
+        assert len(queued_res) == 1 and queued_res[0][0]["echo"] == {"kept": "across_gap"}
+    finally:
+        release_timeout.set()
+        monkeypatch.setattr(ModelChild, "_close_streams", staticmethod(orig_close))
+        child.shutdown()
+
+
+def test_active_timeout_restart_oserror_fails_queue_with_closed_error(tmp_path, monkeypatch):
+    child = _child(tmp_path, name="n3_restart_err")
+    try:
+        child.call("ping")
+        hang_err = []
+        queued_err = []
+
+        t_hang = threading.Thread(
+            target=lambda: hang_err.append(
+                _capture_exc(lambda: child.call("hang", {"seconds": 60.0}, timeout=0.15))
+            )
+        )
+        t_hang.start()
+        _wait_until(lambda: child._active is not None)
+
+        t_queued = threading.Thread(
+            target=lambda: queued_err.append(
+                _capture_exc(lambda: child.call("echo", {"x": 1}, timeout=5.0))
+            )
+        )
+        t_queued.start()
+        _wait_until(lambda: len(child._queue) == 1)
+
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            lambda *a, **kw: (_ for _ in ()).throw(OSError("spawn failed")),
+        )
+        t_hang.join(timeout=5.0)
+        t_queued.join(timeout=2.0)
+        assert len(hang_err) == 1 and isinstance(hang_err[0], ChildTimeoutError)
+        assert len(queued_err) == 1 and isinstance(queued_err[0], ChildDiedError)
+        assert "spawn failed" in str(queued_err[0])
     finally:
         child.shutdown()

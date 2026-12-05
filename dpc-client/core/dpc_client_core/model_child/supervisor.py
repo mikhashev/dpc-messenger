@@ -44,7 +44,7 @@ class ChildConfig:
     """Configuration for one supervised background model child (ADR-055 D1–D6)."""
 
     model_name: str
-    handler: str = "fake"
+    handler: str
     idle_timeout_s: float = 30.0
     default_timeout_s: float = 60.0
     stop_grace_s: float = 5.0
@@ -467,6 +467,9 @@ class ModelChild:
                             self._state = None
                             stale.done_event.set()
                         self._start_locked()
+                        assert self._state is not None
+                        if self._queue:
+                            self._rebind_queue_locked(self._state)
 
                     assert self._state is not None
                     self._seq += 1
@@ -693,8 +696,13 @@ class ModelChild:
             return
         while self._queue:
             nxt = heapq.heappop(self._queue)
-            if nxt.future.done() or nxt.generation != state.generation:
+            if nxt.future.done():
                 continue
+            if nxt.generation > state.generation:
+                heapq.heappush(self._queue, nxt)
+                return
+            if nxt.generation < state.generation:
+                nxt.generation = state.generation
             self._active = nxt
             if self._send_request_locked(state, nxt):
                 return
@@ -755,8 +763,16 @@ class ModelChild:
                     generation=state.generation,
                     include_queue=(state.stop_reason != "timeout"),
                 )
-                if not is_current and self._state is not None and self._active is None and self._queue:
-                    self._dispatch_next_locked(self._state)
+                if (
+                    not is_current
+                    and self._state is not None
+                    and not self._state.stopping
+                    and not self._state.ended
+                ):
+                    if state.stop_reason == "timeout" and self._queue:
+                        self._rebind_queue_locked(self._state)
+                    if self._active is None and self._queue:
+                        self._dispatch_next_locked(self._state)
                 return
 
             rc = _procreg.exit_code_of(state.proc.poll())
@@ -861,18 +877,41 @@ class ModelChild:
                         self._state = None
                     self._queue = [item for item in self._queue if not item.future.done()]
                     heapq.heapify(self._queue)
-                    if self._queue and self._state is None:
-                        try:
-                            self._start_locked()
-                            assert self._state is not None
-                            for queued in self._queue:
-                                if queued.generation == state_to_kill.generation:
-                                    queued.generation = self._state.generation
-                            self._dispatch_next_locked(self._state)
-                        except ChildError as exc:
-                            self._fail_pending_locked(exc, generation=state_to_kill.generation)
+                    if self._queue:
+                        if self._state is None:
+                            try:
+                                self._start_locked()
+                            except Exception as exc:
+                                err: ChildError = (
+                                    exc
+                                    if isinstance(exc, ChildError)
+                                    else ChildDiedError(
+                                        f"model_child {self.config.model_name} failed to restart: {exc}"
+                                    )
+                                )
+                                self._fail_pending_locked(err, generation=state_to_kill.generation)
+                        if (
+                            self._state is not None
+                            and not self._state.stopping
+                            and not self._state.ended
+                        ):
+                            self._rebind_queue_locked(self._state)
+                            if self._active is None and self._queue:
+                                self._dispatch_next_locked(self._state)
             finally:
                 state_to_kill.done_event.set()
+
+    def _rebind_queue_locked(self, target_state: _ChildProcess) -> None:
+        """Bind any surviving queued requests from older generations to `target_state`."""
+        kept: List[_PendingRequest] = []
+        for item in self._queue:
+            if item.future.done():
+                continue
+            if item.generation < target_state.generation:
+                item.generation = target_state.generation
+            kept.append(item)
+        self._queue = kept
+        heapq.heapify(self._queue)
 
     def _announce_stop_locked(self, state: _ChildProcess, reason: str, stop_kind: Optional[str]) -> None:
         if state.announced:
