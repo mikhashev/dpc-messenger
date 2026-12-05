@@ -374,6 +374,90 @@ def test_browser_download_saves_inline_pdf_via_response_fallback(tmp_path, monke
     assert no_dl["status"] == "no_download"
 
 
+def test_browser_download_inline_fallback_refuses_off_domain_request(tmp_path, monkeypatch):
+    from dpc_client_core import web_auth
+
+    rows = []
+    monkeypatch.setattr(web_auth, "log_browser_action", lambda **f: rows.append(f))
+
+    class _EmptyBodyResp:
+        def __init__(self, url: str):
+            self.url = url
+            self.status = 200
+            self.headers = {"Content-Type": "application/pdf"}
+            self.request = SimpleNamespace(is_navigation_request=lambda: True)
+
+        def body(self):
+            raise RuntimeError("response body evicted")
+
+    class _TimeoutPending:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            raise TimeoutError("Download did not start")
+
+    class _ScopedPage:
+        url = "https://arxiv.org/abs/2501.12345"
+
+        def __init__(self, req_get):
+            self._listeners = {}
+            self.request = SimpleNamespace(get=req_get)
+
+        def on(self, event, fn):
+            self._listeners.setdefault(event, []).append(fn)
+
+        def remove_listener(self, event, fn):
+            if event in self._listeners and fn in self._listeners[event]:
+                self._listeners[event].remove(fn)
+
+        def title(self):
+            return "Paper"
+
+        def expect_download(self, **_kw):
+            return _TimeoutPending()
+
+    request_calls = []
+
+    def _req_get(target_url: str):
+        request_calls.append(target_url)
+        if "evil.example" in target_url:
+            raise AssertionError("page.request.get must not be called for an off-domain URL")
+        return SimpleNamespace(
+            ok=True,
+            headers={"Content-Type": "application/pdf"},
+            body=lambda: _PDF_BYTES,
+        )
+
+    ab = AuthBrowser(agent_id="agent_pdf_scope", domain="arxiv.org", headed=False)
+    fake_page = _ScopedPage(_req_get)
+    ab._page = fake_page
+    ab._context = SimpleNamespace(pages=[fake_page])
+    ab._cross_host_links = lambda: []
+
+    clicked_url = {"url": "https://evil.example/secret.pdf"}
+
+    def _fake_click(self_inner, ref_or_selector, **_kw):
+        resp = _EmptyBodyResp(clicked_url["url"])
+        for fn in list(fake_page._listeners.get("response", [])):
+            fn(resp)
+        return {"starved": False}
+
+    monkeypatch.setattr(AuthBrowser, "click", _fake_click)
+
+    with pytest.raises(ValueError, match="outside auth domains"):
+        ab.download("#view-pdf", str(tmp_path / "dl_off"), timeout=500)
+    assert request_calls == []
+    assert any(r.get("result") == "denied" for r in rows)
+
+    clicked_url["url"] = "https://arxiv.org/pdf/2501.12345"
+    ok_res = ab.download("#view-pdf", str(tmp_path / "dl_ok"), timeout=500)
+    assert ok_res["status"] == "ok"
+    assert ok_res["detected_type"] == "pdf"
+    assert request_calls == ["https://arxiv.org/pdf/2501.12345"]
+    assert Path(ok_res["path"]).read_bytes() == _PDF_BYTES
+
+
 def test_real_chromium_browser_download_saves_direct_inline_pdf_link(tmp_path, monkeypatch):
     try:
         from playwright.sync_api import sync_playwright

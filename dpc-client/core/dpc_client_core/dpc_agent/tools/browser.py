@@ -4357,7 +4357,12 @@ class AuthBrowser:
                 data = body_fn() or b""
         except Exception as exc:
             log.debug("inline response body() failed (%s): %s", doc_url, exc)
-        if not data:
+        if not data and doc_url:
+            try:
+                self._check_domain(doc_url)
+            except ValueError as exc:
+                self._audit_action("download", doc_url, "denied", error=str(exc))
+                raise
             try:
                 req_ctx = getattr(self._page, "request", None)
                 if req_ctx is not None and callable(getattr(req_ctx, "get", None)):
@@ -4492,6 +4497,12 @@ class AuthBrowser:
                             target_dir, cap, url, title, probes, started_by, starved,
                         )
                 if download is None:
+                    # An ordinary link, an element that never moved, and a
+                    # network that was down for the minute all arrive here as
+                    # one timeout, so nothing here says which: what goes back
+                    # is where the page was, where it is, and how many tabs
+                    # there are — a site that opens the file in a new tab is
+                    # the other reading of a silent click.
                     now = self._page.url
                     try:
                         tab_count = len(self._context.pages)
@@ -4504,6 +4515,9 @@ class AuthBrowser:
                         timeout=timeout, page_url=now, url_before=url,
                         tab_count=tab_count, error=type(exc).__name__,
                         probes=probes,
+                        # The count, not the hrefs: the row is a ledger of
+                        # what the tool did, and the links themselves are in
+                        # the answer.
                         cross_host_links=None if links is None else len(links),
                     )
                     return {
@@ -4558,6 +4572,7 @@ class AuthBrowser:
             )
             os.replace(temp_path, final_path)
         except Exception:
+            # No partial file left behind, under either name.
             temp_path.unlink(missing_ok=True)
             if final_path is not None:
                 final_path.unlink(missing_ok=True)
