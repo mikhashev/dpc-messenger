@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **33 sections, 167 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 170 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -766,6 +766,13 @@ An empty default means the key is written blank and the feature stays off until 
 |---|---|---|
 | `port` | `9999` |  |
 | `host` | `127.0.0.1` |  |
+
+#### `[background_models]`
+
+| Key | Default | Notes |
+|---|---|---|
+| `model_child` | `true` | Run background models (Whisper; later GLiNER and bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false keeps the in-process path |
+| `whisper_idle_s` | `30` | Exit an idle Whisper model child after this many seconds without calls (ADR-055 D2); 0 = never |
 
 #### `[comfyui]`
 

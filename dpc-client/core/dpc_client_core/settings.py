@@ -149,6 +149,12 @@ def _check_model_files_dir(raw: str) -> Path:
 # touched (the firewall's `_seed_missing_tools_into_rules` does the same for privacy_rules.json).
 # ADR-052, item 7's carrier (Mike, 2026-11-23). {(section, key): (default, comment)}
 _SEEDED_KEYS: Dict[tuple, tuple] = {
+    ('background_models', 'model_child'): (
+        'true', 'Run background models (Whisper; later GLiNER and bge-m3) in an isolated child process '
+                'that exits when idle to return memory (ADR-055); false keeps the in-process path'),
+    ('background_models', 'whisper_idle_s'): (
+        '30', 'Exit an idle Whisper model child after this many seconds without calls (ADR-055 D2); '
+              '0 = never'),
     ('memory', 'idle_unload_s'): (
         '300', 'Unload the embedding model (frees RAM/VRAM) after this many idle seconds; 0 = never'),
     ('knowledge_graph', 'gliner_idle_unload_s'): (
@@ -602,6 +608,11 @@ class Settings:
             # refuses rather than reaching for the text default, which is a paid
             # API and would send the transcript off the machine unasked.
             'cold_fallback_provider': ''
+        }
+
+        self._config['background_models'] = {
+            'model_child': _SEEDED_KEYS[('background_models', 'model_child')][0],  # Run background models (Whisper; later GLiNER and bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false keeps the in-process path
+            'whisper_idle_s': _SEEDED_KEYS[('background_models', 'whisper_idle_s')][0]  # Exit an idle Whisper model child after this many seconds without calls (ADR-055 D2); 0 = never
         }
 
         # Background models and where they run. Each keeps its own device key, so
@@ -2115,6 +2126,33 @@ class Settings:
                 raise ValueError(raw)
         except (TypeError, ValueError):
             logger.warning("[knowledge_graph] gliner_idle_unload_s is unreadable (%r); using %s", raw, default)
+            return float(default)
+        return value if value > 0 else 0.0
+
+    def get_background_models_model_child(self) -> bool:
+        """`[background_models] model_child`: ADR-055 switch to run background models in isolated
+        child processes (`true` by default; `false` keeps the in-process path)."""
+        default = _SEEDED_KEYS[('background_models', 'model_child')][0]
+        raw = self.get('background_models', 'model_child', default)
+        text = str(raw).strip().lower()
+        if text in ('true', '1', 'yes', 'on'):
+            return True
+        if text in ('false', '0', 'no', 'off'):
+            return False
+        logger.warning("[background_models] model_child is unreadable (%r); using %s", raw, default)
+        return default.lower() in ('true', '1', 'yes', 'on')
+
+    def get_background_models_whisper_idle_s(self) -> float:
+        """`[background_models] whisper_idle_s`: seconds after the last transcription before an
+        idle Whisper model child exits (`30` by default, 0 = never; ADR-055 D2)."""
+        default = _SEEDED_KEYS[('background_models', 'whisper_idle_s')][0]
+        raw = self.get('background_models', 'whisper_idle_s', default)
+        try:
+            value = float(str(raw).strip())
+            if not math.isfinite(value):
+                raise ValueError(raw)
+        except (TypeError, ValueError):
+            logger.warning("[background_models] whisper_idle_s is unreadable (%r); using %s", raw, default)
             return float(default)
         return value if value > 0 else 0.0
 

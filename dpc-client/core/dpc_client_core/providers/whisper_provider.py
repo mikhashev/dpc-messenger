@@ -10,6 +10,12 @@ import time
 import weakref
 from typing import Awaitable, Callable, Dict, Any, Optional, List
 
+from ..model_child.whisper_handler import (
+    open_segment_end as _handler_open_segment_end,
+    segments_from_chunks as _handler_segments_from_chunks,
+    segments_from_mlx as _handler_segments_from_mlx,
+    words_from_chunks as _handler_words_from_chunks,
+)
 from ..resource_snapshot import async_log_operation_resources, module_tensor_mb as _module_tensor_mb
 from .base import AIProvider, ModelNotCachedError
 from .model_sizes import model_size_bytes
@@ -27,6 +33,8 @@ _VOICE_MEMORY_HINT = (
 
 
 DEFAULT_IDLE_UNLOAD_S = 300.0
+# ADR-055 D2: a model child exits after 30 s without calls by default.
+MODEL_CHILD_DEFAULT_IDLE_UNLOAD_S = 30.0
 # How long shutdown waits for running transcriptions before it unloads anyway.
 SHUTDOWN_DRAIN_S = 10.0
 
@@ -190,13 +198,41 @@ _LIVE_PROVIDERS_LOCK = threading.Lock()
 
 
 def loaded_whisper_models() -> List[Dict[str, Any]]:
-    """Read-only snapshot of loaded in-process Whisper models (never loads or queries CUDA)."""
+    """Read-only snapshot of loaded Whisper models (in-process or model_child; never loads CUDA)."""
     with _LIVE_PROVIDERS_LOCK:
         providers = list(_LIVE_PROVIDERS)
-    pid = os.getpid()
+    own_pid = os.getpid()
     models: List[Dict[str, Any]] = []
     for provider in providers:
         if getattr(provider, "_successor", None) is not None:
+            continue
+        child = getattr(provider, "_child", None)
+        child_running = child is not None and getattr(child, "is_running", False)
+        if child_running:
+            child_pid = getattr(child, "pid", None)
+            if child_pid is None:
+                continue
+            device = provider._device_in_use()
+            dev_str = str(device) if device is not None else ""
+            if dev_str.startswith("cuda"):
+                location = "vram"
+            elif device in ("mps", "mlx"):
+                location = "unified"
+            else:
+                location = "ram"
+            models.append(
+                {
+                    "kind": "whisper",
+                    "name": provider.alias,
+                    "model": provider.model_name,
+                    "location": location,
+                    "device": device,
+                    "in_process": False,
+                    "ram_mb": None,
+                    "vram_mib": None,
+                    "pid": child_pid,
+                }
+            )
             continue
         if not (getattr(provider, "model_loaded", False) or getattr(provider, "pipeline", None) is not None):
             continue
@@ -224,7 +260,7 @@ def loaded_whisper_models() -> List[Dict[str, Any]]:
                 "in_process": True,
                 "ram_mb": tensor_mb if location != "vram" else None,
                 "vram_mib": tensor_mb if location == "vram" else None,
-                "pid": pid,
+                "pid": own_pid,
             }
         )
     return models
@@ -546,6 +582,35 @@ def set_unloaded_listener(listener: Optional[Callable[[str, str, str], None]]) -
     _unloaded_listener = listener
 
 
+_model_child_source: Optional[Callable[[], bool]] = None
+
+
+def set_model_child_source(source: Optional[Callable[[], bool]]) -> None:
+    """Where providers read `[background_models] model_child` (ADR-055)."""
+    global _model_child_source
+    _model_child_source = source
+
+
+_whisper_child_idle_source: Optional[Callable[[], float]] = None
+
+
+def set_whisper_child_idle_source(source: Optional[Callable[[], float]]) -> None:
+    """Where model-child Whisper providers read `[background_models] whisper_idle_s` (ADR-055 D2)."""
+    global _whisper_child_idle_source
+    _whisper_child_idle_source = source
+
+
+_circuit_open_listener: Optional[Callable[[str, int, float, str], None]] = None
+
+
+def set_circuit_open_listener(
+    listener: Optional[Callable[[str, int, float, str], None]]
+) -> None:
+    """Called when a Whisper model child crashes repeatedly and pauses starts (ADR-055 D4)."""
+    global _circuit_open_listener
+    _circuit_open_listener = listener
+
+
 _COMPILE_BLOCKER: Optional[str] = None
 _COMPILE_BLOCKER_KNOWN = False
 _COMPILE_SKIP_SAID = False
@@ -702,6 +767,9 @@ class LocalWhisperProvider(AIProvider):
         self.is_cpu_twin = bool(config.get("_cpu_twin_of"))
         self._cpu_twin: Optional["LocalWhisperProvider"] = None
         self.last_route: Optional[Dict[str, Any]] = None
+        # ADR-055 S2: optional out-of-process model_child supervisor and config fingerprint.
+        self._child: Optional[Any] = None
+        self._child_config_key: Optional[tuple] = None
         with _LIVE_PROVIDERS_LOCK:
             _LIVE_PROVIDERS.add(self)
 
@@ -932,7 +1000,184 @@ class LocalWhisperProvider(AIProvider):
             raise RuntimeError(f"Failed to load local Whisper model: {e}") from e
 
     def is_model_loaded(self) -> bool:
+        child = getattr(self, "_child", None)
+        if child is not None:
+            return bool(self.model_loaded and child.is_running)
         return self.model_loaded
+
+    # -- ADR-055 S2: model_child helpers -----------------------------------------------------
+
+    def _use_model_child(self) -> bool:
+        """Whether this Whisper alias runs its model in an isolated child process."""
+        if "model_child" in self.config:
+            value = self.config.get("model_child")
+            if isinstance(value, str):
+                return value.strip().lower() in ("true", "1", "yes", "on")
+            return bool(value)
+        source = _model_child_source
+        if source is None:
+            return False
+        try:
+            return bool(source())
+        except Exception:
+            logger.warning("Whisper '%s': [background_models] model_child unreadable; using True", self.alias, exc_info=True)
+            return True
+
+    def _child_fingerprint(self) -> tuple:
+        """Config snapshot that determines whether an existing child can be kept across reloads."""
+        return (
+            self.model_name,
+            self.device,
+            self.compile_model,
+            self.use_flash_attention,
+            self.chunk_length_s,
+            self.batch_size,
+            self.language,
+            self.task,
+            self.temperature,
+            self.temperature_fallback,
+            self.compression_ratio_threshold,
+            self.logprob_threshold,
+            self.no_speech_threshold,
+            self.condition_on_prev_tokens,
+        )
+
+    def _ensure_child(self, resolved_device: Optional[str] = None) -> Any:
+        """Return (and lazily build) the `ModelChild` supervisor for this alias or CPU twin."""
+        if self._child is None:
+            from ..model_child.supervisor import ChildConfig, ModelChild
+
+            handler = self.config.get("_child_handler", "dpc_client_core.model_child.whisper_handler:handle")
+            cpu_only = bool(self.is_cpu_twin or self.device == "cpu" or resolved_device == "cpu")
+            cfg_kwargs: Dict[str, Any] = {
+                "model_name": f"whisper:{self.alias}",
+                "handler": str(handler),
+                "idle_timeout_s": 0.0,  # idle lifecycle & card release managed by LocalWhisperProvider
+                "cpu_only": cpu_only,
+                "on_child_died": self._on_child_died_callback,
+                "on_circuit_open": self._on_child_circuit_open_callback,
+            }
+            opt_map = {
+                "_child_log_dir": "log_dir",
+                "_child_death_window_s": "death_window_s",
+                "_child_max_deaths": "max_deaths",
+                "_child_circuit_cooldown_s": "circuit_cooldown_s",
+                "_child_stop_grace_s": "stop_grace_s",
+                "_child_clock": "clock",
+            }
+            for src_key, dst_key in opt_map.items():
+                if src_key in self.config and self.config[src_key] is not None:
+                    cfg_kwargs[dst_key] = self.config[src_key]
+            self._child = ModelChild(ChildConfig(**cfg_kwargs))
+        return self._child
+
+    def _on_child_died_callback(self, model_name: str, exit_code: Optional[int], _log_tail: str) -> None:
+        """Reader-thread notification when the child exits unexpectedly (ADR-055 D5 / ADR-052 L8)."""
+        owner = self._current_owner()
+        owner.model_loaded = False
+        owner._loaded_device = None
+        lease = owner._card_lease
+        if lease is not None:
+            lease.release(f"model_child died (exit={exit_code})")
+        owner._notify_unloaded("child_died")
+
+    def _on_child_circuit_open_callback(
+        self, model_name: str, death_count: int, cooldown_s: float, log_tail: str
+    ) -> None:
+        listener = _circuit_open_listener
+        if listener is not None:
+            try:
+                listener(model_name, death_count, cooldown_s, log_tail)
+            except Exception:
+                logger.debug("whisper circuit_open listener failed", exc_info=True)
+
+    def _translate_child_error(
+        self, exc: Exception, *, stage: str, cache_dir: Optional[str] = None
+    ) -> BaseException:
+        """Map closed `ChildError` taxonomy back to the exceptions callers expect (ADR-055 D4)."""
+        from ..model_child.errors import (
+            ChildCancelledError,
+            ChildCircuitOpenError,
+            ChildDiedError,
+            ChildInvalidRequestError,
+            ChildLoadError,
+            ChildMissingExtraError,
+            ChildNotCachedError,
+            ChildOomError,
+            ChildTimeoutError,
+        )
+
+        if isinstance(exc, ChildNotCachedError):
+            from .model_sizes import hf_cache_path
+
+            resolved_cache = cache_dir or exc.details.get("cache_path") or hf_cache_path()
+            revision = WHISPER_MODEL_REVISION if self.model_name == "openai/whisper-large-v3-turbo" else None
+            size_bytes, size_source = model_size_bytes(self.model_name, revision)
+            return ModelNotCachedError(
+                model_name=self.model_name,
+                cache_path=resolved_cache,
+                revision=revision,
+                size_bytes=size_bytes,
+                size_source=size_source,
+            )
+        if isinstance(exc, ChildMissingExtraError):
+            return ImportError(exc.message)
+        if isinstance(exc, ChildOomError):
+            dur = exc.details.get("duration_seconds")
+            if dur is not None:
+                return RuntimeError(
+                    f"Voice message too long for available GPU VRAM ({float(dur):.0f}s). "
+                    f"Try: 1) Use 'openai/whisper-large-v3-turbo' model (less VRAM), "
+                    f"2) Send shorter voice messages, or 3) Close other GPU applications"
+                )
+            return RuntimeError(f"CUDA out of memory during Whisper {stage}: {exc.message}")
+        if isinstance(exc, ChildCancelledError):
+            return asyncio.CancelledError()
+        if isinstance(exc, ChildDiedError):
+            owner = self._current_owner()
+            owner.model_loaded = False
+            owner._loaded_device = None
+            lease = owner._card_lease
+            if lease is not None:
+                lease.release("model_child died")
+            return RuntimeError(f"Whisper model child died during {stage}: {exc.message}")
+        if isinstance(exc, (ChildCircuitOpenError, ChildTimeoutError, ChildInvalidRequestError)):
+            return RuntimeError(exc.message)
+        if isinstance(exc, ChildLoadError):
+            if stage == "load":
+                return RuntimeError(f"Failed to load local Whisper model: {exc.message}")
+            return RuntimeError(f"Local Whisper transcription failed: {exc.message}")
+        return RuntimeError(str(exc))
+
+    def _unload_child(self, reason: str = "requested") -> bool:
+        """Stop the supervised child process and wait for exit (never moves model to CPU)."""
+        child = getattr(self, "_child", None)
+        self.pipeline = None
+        self.model_loaded = False
+        self._loaded_device = None
+        if child is None:
+            return True
+        backend_stop = reason == "shutdown"
+        if backend_stop:
+            stop_kind: Optional[str] = None
+        elif reason in ("card_yield", "alias replaced", "swap"):
+            stop_kind = "swap"
+        elif reason == "cancelled":
+            stop_kind = "cancelled"
+        else:
+            stop_kind = "idle_unload"
+        child.stop(stop_kind=stop_kind, backend_stop=backend_stop)
+        return True
+
+    @staticmethod
+    async def _cancel_child_async(child: Any) -> None:
+        """Kill a running model child on coroutine cancellation without leaving an orphan."""
+        stop_task = asyncio.ensure_future(asyncio.to_thread(child.cancel))
+        while not stop_task.done():
+            try:
+                await asyncio.shield(stop_task)
+            except asyncio.CancelledError:
+                pass
 
     # -- the speed figures (ADR-052 S3a: the producer of `expected_s`) --
 
@@ -943,7 +1188,9 @@ class LocalWhisperProvider(AIProvider):
         first after a load."""
         self._loaded_device = device
         self._calls_since_load = 0
-        if (device, self.model_name) in _LOADED_WEIGHTS:
+        if self._use_model_child():
+            key = "load_first_s"
+        elif (device, self.model_name) in _LOADED_WEIGHTS:
             key = "load_reload_s"
         else:
             key = "load_imported_s" if imports_paid else "load_first_s"
@@ -1025,13 +1272,16 @@ class LocalWhisperProvider(AIProvider):
             key: {**start.get(key, {}), **measured.get(key, {})} for key in ("warm", "penalty_s")}
         for key in ("load_first_s", "load_reload_s"):
             figures[key] = measured.get(key, start.get(key))
-        loaded = (device, self.model_name) in _LOADED_WEIGHTS
-        if loaded:
-            figures["load_s"] = figures["load_reload_s"]
+        if self._use_model_child():
+            figures["load_s"] = figures["load_first_s"]
         else:
-            imported = measured.get("load_imported_s", _LOAD_IMPORTED_S.get(device))
-            figures["load_s"] = (imported if imports_are_paid() and imported is not None
-                                 else figures["load_first_s"])
+            loaded = (device, self.model_name) in _LOADED_WEIGHTS
+            if loaded:
+                figures["load_s"] = figures["load_reload_s"]
+            else:
+                imported = measured.get("load_imported_s", _LOAD_IMPORTED_S.get(device))
+                figures["load_s"] = (imported if imports_are_paid() and imported is not None
+                                     else figures["load_first_s"])
         return figures
 
     @staticmethod
@@ -1164,14 +1414,17 @@ class LocalWhisperProvider(AIProvider):
     def _the_cpu_twin(self) -> "LocalWhisperProvider":
         """This GPU alias's CPU twin, built once (ADR-052 3.1, "The CPU route"): a `local_whisper`
         provider `<alias>@cpu`, the same model and settings on `device: cpu`, its own load lock, idle
-        timer (`TWIN_IDLE_UNLOAD_S`, or the GPU alias's `cpu_idle_unload_s`) and speed figures, no
+        timer (`TWIN_IDLE_UNLOAD_S`, or 30s model-child idle / `cpu_idle_unload_s`) and speed figures, no
         lease. Not in the providers manager's list, so nothing reads it as a configured alias."""
         if self._cpu_twin is None:
             config = {key: value for key, value in self.config.items()
                       if key not in ("idle_unload_s", "let_peers_use_cpu_twin", "cpu_idle_unload_s")}
             config.update(alias=f"{self.alias}{CPU_TWIN_SUFFIX}", device="cpu", compile_model=False,
-                          _cpu_twin_of=self.alias,
-                          idle_unload_s=self.config.get("cpu_idle_unload_s", TWIN_IDLE_UNLOAD_S))
+                          _cpu_twin_of=self.alias)
+            if "cpu_idle_unload_s" in self.config:
+                config["idle_unload_s"] = self.config["cpu_idle_unload_s"]
+            elif not self._use_model_child():
+                config["idle_unload_s"] = TWIN_IDLE_UNLOAD_S
             self._cpu_twin = LocalWhisperProvider(config["alias"], config)
         return self._cpu_twin
 
@@ -1415,9 +1668,66 @@ class LocalWhisperProvider(AIProvider):
             logger.warning("Whisper '%s': the load fell back to the CPU; the card is let go", self.alias)
             lease.release("the load fell back to the CPU")
 
+    async def _load_via_child(self, device: Optional[str]) -> tuple:
+        """Start/load the Whisper model inside its supervised child process (ADR-055 S2)."""
+        from .model_sizes import hf_cache_path
+
+        if self.is_cpu_twin:
+            room, words = cpu_ram_check()
+            if not room:
+                return None, RuntimeError(f"the CPU twin '{self.alias}' does not load: {words}"), False
+
+        allow_cpu_fallback, cpu_ram_reason = cpu_ram_check()
+        cache_dir = hf_cache_path()
+        requested_device = device if device is not None else self.device
+        gen_kwargs = self._build_generate_kwargs()
+        if isinstance(gen_kwargs.get("temperature"), tuple):
+            gen_kwargs["temperature"] = list(gen_kwargs["temperature"])
+
+        child = self._ensure_child(resolved_device=requested_device)
+        load_timeout_s = max(1.0, float(self.config.get("load_timeout_s", 300.0)))
+        load_params: Dict[str, Any] = {
+            "model_name": self.model_name,
+            "device": requested_device,
+            "cache_dir": cache_dir,
+            "compile_model": bool(self.compile_model),
+            "use_flash_attention": bool(self.use_flash_attention),
+            "chunk_length_s": int(self.chunk_length_s),
+            "batch_size": int(self.batch_size),
+            "language": self.language,
+            "task": self.task,
+            "generate_kwargs": gen_kwargs,
+            "allow_cpu_fallback": bool(allow_cpu_fallback),
+            "cpu_ram_reason": cpu_ram_reason,
+        }
+        start = time.monotonic()
+        try:
+            reply, _ = await child.acall("load", load_params, timeout=load_timeout_s)
+        except asyncio.CancelledError:
+            await self._cancel_child_async(child)
+            self.model_loaded = False
+            self._loaded_device = None
+            return None, None, True
+        except Exception as exc:
+            translated = self._translate_child_error(exc, stage="load", cache_dir=cache_dir)
+            if isinstance(translated, asyncio.CancelledError):
+                return None, None, True
+            return None, translated, False
+
+        actual_device = str(reply.get("device") or requested_device or "cpu")
+        elapsed = _a_positive(reply.get("load_s"))
+        if elapsed is None:
+            elapsed = max(0.0, time.monotonic() - start)
+        self.model_loaded = True
+        self._detected_device = actual_device
+        self._child_config_key = self._child_fingerprint()
+        self._note_load(actual_device, elapsed, imports_paid=False)
+        logger.info("Whisper '%s' model loaded in child in %.1f s (device=%s)", self.alias, elapsed, actual_device)
+        return True, None, False
+
     async def _load_under_the_lease(self, lease: Optional[Any], device: Optional[str] = None):
-        """`_load_model` in its thread, the lease marked `starting` meanwhile. The caller holds
-        `_load_lock`. Returns `_finish_thread`'s triple.
+        """`_load_model` in its thread (or `model_child`), the lease marked `starting` meanwhile.
+        The caller holds `_load_lock`. Returns `_finish_thread`'s triple.
 
         `device` is the route's (`_route_for_the_card`), the one L12 estimated on: the load's ETA
         reads its figures, and nothing here detects a device on the loop (Forge #48-4, Ark #49-2;
@@ -1429,7 +1739,10 @@ class LocalWhisperProvider(AIProvider):
             self._card_load.update(since=time.monotonic(), device=device)
             lease.mark_starting()
         try:
-            outcome = await self._finish_thread(self._load_model)
+            if self._use_model_child() and "_load_model" not in self.__dict__:
+                outcome = await self._load_via_child(device)
+            else:
+                outcome = await self._finish_thread(self._load_model)
         finally:
             if lease is not None:
                 self._card_load.clear()
@@ -1450,7 +1763,8 @@ class LocalWhisperProvider(AIProvider):
         if owner is not self:
             return await owner.yield_card(why)
         async with self._load_lock:
-            if not self.model_loaded:
+            child_running = getattr(self, "_child", None) is not None and self._child.is_running
+            if not self.model_loaded and not child_running:
                 return "nothing_to_give"
             if self._active_transcriptions > 0:
                 return "refused"
@@ -1462,7 +1776,8 @@ class LocalWhisperProvider(AIProvider):
             except Exception as exc:
                 logger.warning("Whisper '%s': the unload for the card did not run (%s); the model "
                                "and the card are kept", self.alias, exc)
-            return "could_not_let_go" if self.model_loaded else "let_go"
+            still_running = getattr(self, "_child", None) is not None and self._child.is_running
+            return "could_not_let_go" if (self.model_loaded or still_running) else "let_go"
 
     async def ensure_model_loaded(self) -> None:
         """The preload. On a GPU device it asks for the card as a background call (ADR-052 3.1,
@@ -1503,6 +1818,8 @@ class LocalWhisperProvider(AIProvider):
 
     def _unload_model(self) -> Optional[bool]:
         """Free the model. False when the release raised (the reference is dropped anyway)."""
+        if getattr(self, "_child", None) is not None:
+            return self._unload_child("requested")
         if not self.model_loaded:
             logger.info("Whisper model already unloaded")
             return
@@ -1592,10 +1909,14 @@ class LocalWhisperProvider(AIProvider):
     async def _unload_locked(self, reason: str, detail: str = "") -> bool:
         """Unload now. The caller holds `_load_lock`. Logs success or failure distinctly
         and tells the listener; True when the model is no longer loaded."""
-        was_loaded = self.model_loaded
+        child = getattr(self, "_child", None)
+        was_loaded = self.model_loaded or (child is not None and child.is_running)
         self._unloading = True
         try:
-            released, error, cancelled = await self._finish_thread(self._unload_model)
+            if child is not None and "_unload_model" not in self.__dict__:
+                released, error, cancelled = await self._finish_thread(lambda: self._unload_child(reason))
+            else:
+                released, error, cancelled = await self._finish_thread(self._unload_model)
         finally:
             self._unloading = False
             # ADR-052 3.1: the card is let go on every unload that ran, read from state, not from the
@@ -1616,7 +1937,8 @@ class LocalWhisperProvider(AIProvider):
         self._notify_unloaded(reason)
         if cancelled:
             raise asyncio.CancelledError
-        return not self.model_loaded
+        still_running = child is not None and child.is_running
+        return not self.model_loaded and not still_running
 
     @staticmethod
     async def _finish_thread(fn):
@@ -1673,7 +1995,8 @@ class LocalWhisperProvider(AIProvider):
         if owner is not self:
             return await owner.unload_if_idle(reason)
         async with self._load_lock:
-            if not self.model_loaded:
+            child_running = getattr(self, "_child", None) is not None and self._child.is_running
+            if not self.model_loaded and not child_running:
                 return False
             if self._active_transcriptions > 0:
                 logger.info("Whisper model '%s' kept loaded: %d transcription(s) still running",
@@ -1689,7 +2012,8 @@ class LocalWhisperProvider(AIProvider):
         if owner is not self:
             return await owner.unload_model_async(reason)
         async with self._load_lock:
-            if not self.model_loaded:
+            child_running = getattr(self, "_child", None) is not None and self._child.is_running
+            if not self.model_loaded and not child_running:
                 logger.debug("Whisper model not loaded, skipping unload")
                 self._unload_when_idle = False
                 return
@@ -1705,20 +2029,23 @@ class LocalWhisperProvider(AIProvider):
 
     async def shutdown_unload(self, timeout: float = SHUTDOWN_DRAIN_S) -> None:
         """Shutdown path, `timeout` s in total: running transcriptions get 80% of it to
-        finish, then the model is unloaded (logged) so the card is free before the process
-        exits. A transcription still running at that point is unloaded under, as logged."""
+        finish, then the model (and any CPU twin child) is unloaded so the card and memory are
+        free before the process exits."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
+        twin = self._cpu_twin
+        self._cpu_twin = None
         try:
             await asyncio.wait_for(self._drained.wait(), timeout * 0.8)
         except asyncio.TimeoutError:
             logger.warning("Whisper '%s': %d transcription(s) still running after %g s at shutdown; "
                            "unloading anyway", self.alias, self._active_transcriptions, timeout * 0.8)
-        self.retire()
+        self.retire(detach_child=False)
 
         async def unload_under_lock():
             async with self._load_lock:
-                if self.model_loaded:
+                child = getattr(self, "_child", None)
+                if self.model_loaded or (child is not None and child.is_running):
                     await self._unload_locked("shutdown")
 
         job = asyncio.ensure_future(unload_under_lock())
@@ -1746,13 +2073,18 @@ class LocalWhisperProvider(AIProvider):
         if self.model_loaded:
             logger.error("Whisper '%s': the model is still loaded at exit", self.alias)
         self._let_go_of_an_empty_grant("shutdown")
+        if twin is not None:
+            await twin.shutdown_unload(timeout=max(0.1, deadline - loop.time()))
 
     # -- idle self-unload ------------------------------------------------------------------
 
     def _idle_unload_s(self) -> float:
-        """Seconds of idleness before the unload; 0 = never. The provider's own
-        `idle_unload_s` wins, then the registered settings source; with neither (a
-        provider built outside the service) the timer is off."""
+        """Seconds of idleness before unload / child exit; 0 = never.
+
+        When `model_child` is enabled, defaults to `MODEL_CHILD_DEFAULT_IDLE_UNLOAD_S` (30 s) or
+        `[background_models] whisper_idle_s`. Otherwise uses the registered in-process source
+        or 0.0 outside the service. Explicit `idle_unload_s` on the provider config wins.
+        """
         raw = self.config.get("idle_unload_s")
         if raw is not None:
             try:
@@ -1760,6 +2092,16 @@ class LocalWhisperProvider(AIProvider):
             except (TypeError, ValueError):
                 logger.warning("Whisper '%s': idle_unload_s %r is not a number; using the setting",
                                self.alias, raw)
+        if self._use_model_child():
+            source = _whisper_child_idle_source
+            if source is None:
+                return MODEL_CHILD_DEFAULT_IDLE_UNLOAD_S
+            try:
+                return max(0.0, float(source()))
+            except Exception:
+                logger.warning("Whisper '%s': [background_models] whisper_idle_s is unreadable; using %g s",
+                               self.alias, MODEL_CHILD_DEFAULT_IDLE_UNLOAD_S)
+                return MODEL_CHILD_DEFAULT_IDLE_UNLOAD_S
         if _idle_unload_source is None:
             return 0.0
         try:
@@ -1858,12 +2200,52 @@ class LocalWhisperProvider(AIProvider):
         if not new.model_loaded and self.model_loaded:
             # Zcode #22-2: a load that finished here after the hand-over measured its time here.
             self._carry_figures_to(new, fresh_load=True)
+            child = getattr(self, "_child", None)
+            if child is not None:
+                same_cfg = new._use_model_child() and (
+                    self._child_config_key is None or new._child_fingerprint() == self._child_config_key
+                )
+                if same_cfg:
+                    new._child = child
+                    new._child_config_key = self._child_config_key
+                    self._child = None
+                    new.model_loaded = bool(child.is_running)
+                    new._detected_device = self._detected_device
+                    new._loaded_device = self._loaded_device
+                    new._calls_since_load = self._calls_since_load
+                    self.model_loaded = False
+                return
             new.pipeline = self.pipeline
             new.model_loaded = True
             new._detected_device = self._detected_device
             new._loaded_device = self._loaded_device
             new._calls_since_load = self._calls_since_load
             self.model_loaded = False  # one owner of the shared pipeline: `new`
+
+    @staticmethod
+    def _stop_detached_child(
+        child: Any,
+        *,
+        stop_kind: str = "swap",
+        wait_event: Optional[asyncio.Event] = None,
+    ) -> None:
+        """Stop a detached `ModelChild` asynchronously when a loop runs, or synchronously otherwise."""
+        if child is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if child.is_running:
+                child.stop(stop_kind=stop_kind)
+            return
+
+        async def _stop_task() -> None:
+            if wait_event is not None:
+                await wait_event.wait()
+            if child.is_running:
+                await asyncio.to_thread(child.stop, stop_kind)
+
+        loop.create_task(_stop_task())
 
     def _settle_finished_load(self) -> None:
         """A load just finished under the lock. When a reload replaced this object meanwhile,
@@ -1900,22 +2282,54 @@ class LocalWhisperProvider(AIProvider):
         self._card_load.update(new._card_load)
         new._card_load = self._card_load
         self._carry_figures_to(new, fresh_load=False)
-        if new.model_name == self.model_name:
-            if new.model_loaded and self.model_loaded and new._loaded_device is None:
-                new._loaded_device = self._loaded_device
-                new._calls_since_load = self._calls_since_load
-        if new.model_loaded:
-            self.model_loaded = False  # one owner of the shared pipeline: `new`
+        child = getattr(self, "_child", None)
+        if child is not None:
+            same_cfg = new._use_model_child() and (
+                self._child_config_key is None or new._child_fingerprint() == self._child_config_key
+            )
+            self._child = None
+            if same_cfg:
+                new._child = child
+                new._child_config_key = self._child_config_key
+                if self.model_loaded and child.is_running:
+                    new.model_loaded = True
+                    new._detected_device = self._detected_device
+                    new._loaded_device = self._loaded_device
+                    new._calls_since_load = self._calls_since_load
+                self.model_loaded = False
+            else:
+                new.model_loaded = False
+                self.model_loaded = False
+                self._stop_detached_child(
+                    child,
+                    stop_kind="swap",
+                    wait_event=(new._drained if new._active_transcriptions > 0 else None),
+                )
+        else:
+            if new.model_name == self.model_name:
+                if new.model_loaded and self.model_loaded and new._loaded_device is None:
+                    new._loaded_device = self._loaded_device
+                    new._calls_since_load = self._calls_since_load
+            if new.model_loaded:
+                self.model_loaded = False  # one owner of the shared pipeline: `new`
         self._hand_the_twin_to(new)
         self._successor = new
         self.retire()
 
-    def retire(self) -> None:
+    def retire(self, *, detach_child: bool = True) -> None:
         """This object is replaced (providers reload hands its model to the new one) or
-        shut down: stop its timer and never schedule another. A CPU twin still here (no hand-over
-        took it) is retired and unloaded."""
+        shut down: stop its timer and never schedule another. A CPU twin or child still here
+        (no hand-over took it) is retired and stopped."""
         self._retired = True
         self._cancel_idle_task()
+        if detach_child and self._successor is None:
+            child = getattr(self, "_child", None)
+            if child is not None:
+                self._child = None
+                self.model_loaded = False
+                self._loaded_device = None
+                if child.is_running:
+                    self._stop_detached_child(child, stop_kind="swap")
         self._hand_the_twin_to(None)
 
     async def shutdown(self) -> None:
@@ -2014,114 +2428,24 @@ class LocalWhisperProvider(AIProvider):
     @staticmethod
     def _segments_from_chunks(chunks: Any, duration_seconds: float,
                               bounded_last: bool = False) -> List[Dict[str, Any]]:
-        """Normalise HF pipeline chunks into {start, end, text} segments.
-
-        The pipeline hands back ``{"timestamp": (start, end), "text": ...}`` per
-        chunk and leaves ``end`` as None on the last one; that chunk runs to the
-        end of the audio, so it gets the measured duration. With `bounded_last` (the music
-        path's `with_detail` fallback only) it gets a length estimated from its words instead,
-        see `_open_segment_end`: dictation keeps the end of the audio.
-        """
-        segments: List[Dict[str, Any]] = []
-        if not chunks:
-            return segments
-        for chunk in chunks:
-            if not isinstance(chunk, dict):
-                continue
-            timestamp = chunk.get("timestamp") or (None, None)
-            try:
-                start, end = timestamp[0], timestamp[1]
-            except (TypeError, IndexError):
-                start, end = None, None
-            if start is None:
-                start = segments[-1]["end"] if segments else 0.0
-            text = (chunk.get("text") or "").strip()
-            if not text:
-                continue
-            if end is None:
-                end = (LocalWhisperProvider._open_segment_end(float(start), text, duration_seconds)
-                       if bounded_last else duration_seconds)
-            segments.append({"start": float(start), "end": float(end), "text": text})
-        return segments
+        """Normalise HF pipeline chunks into {start, end, text} segments (shared with whisper_handler)."""
+        return _handler_segments_from_chunks(chunks, duration_seconds, bounded_last=bounded_last)
 
     @staticmethod
     def _open_segment_end(start: float, text: str, duration_seconds: float) -> float:
-        """An end for a last segment the pipeline left open: `OPEN_SEGMENT_PER_WORD_S` per word held
-        to `OPEN_SEGMENT_MIN_S`..`OPEN_SEGMENT_MAX_S`, never past the end of the audio and never
-        before the start. An estimate, not an alignment."""
-        length = min(max(OPEN_SEGMENT_PER_WORD_S * len(text.split()), OPEN_SEGMENT_MIN_S), OPEN_SEGMENT_MAX_S)
-        return max(start, min(start + length, duration_seconds))
+        """An end for a last segment the pipeline left open (shared with whisper_handler)."""
+        return _handler_open_segment_end(start, text, duration_seconds)
 
     @staticmethod
     def _words_from_chunks(chunks: Any, duration_seconds: float) -> List[Dict[str, Any]]:
-        """HF pipeline word chunks (`return_timestamps="word"`) as `{word, start, end}`. A missing end
-        (the last word) is NOT the end of the audio: a song with an outro would hold its last word,
-        and so its line, for the whole outro. It is the start plus the median length of the words
-        that did get an end, held to `OPEN_WORD_MIN_S`..`OPEN_WORD_MAX_S` (`OPEN_WORD_DEFAULT_S`
-        when none did), and never past the end of the audio. An estimate, not an alignment."""
-        parsed: List[tuple] = []
-        for chunk in chunks or []:
-            if not isinstance(chunk, dict):
-                continue
-            text = (chunk.get("text") or "").strip()
-            timestamp = chunk.get("timestamp") or (None, None)
-            try:
-                start, end = timestamp[0], timestamp[1]
-            except (TypeError, IndexError):
-                start, end = None, None
-            if not text or start is None:
-                continue
-            parsed.append((text, float(start), None if end is None else float(end)))
-        known = sorted(end - start for _, start, end in parsed if end is not None and end > start)
-        if known:
-            middle = len(known) // 2
-            median = known[middle] if len(known) % 2 else (known[middle - 1] + known[middle]) / 2
-            open_s = min(max(median, OPEN_WORD_MIN_S), OPEN_WORD_MAX_S)
-        else:
-            open_s = OPEN_WORD_DEFAULT_S
-        words: List[Dict[str, Any]] = []
-        for text, start, end in parsed:
-            if end is None:
-                end = max(start, min(start + open_s, duration_seconds))
-            words.append({"word": text, "start": start, "end": end})
-        return words
+        """HF pipeline word chunks (`return_timestamps='word'`) as `{word, start, end}`."""
+        return _handler_words_from_chunks(chunks, duration_seconds)
 
     @staticmethod
     def _segments_from_mlx(raw_segments: Any, duration_seconds: float,
                            detail: bool = False) -> List[Dict[str, Any]]:
-        """Normalise mlx_whisper segments into the same {start, end, text} shape. With `detail`
-        each segment also keeps `no_speech_prob`, `avg_logprob`, `compression_ratio` and `words`."""
-        segments: List[Dict[str, Any]] = []
-        if not raw_segments:
-            return segments
-        for segment in raw_segments:
-            if not isinstance(segment, dict):
-                continue
-            text = (segment.get("text") or "").strip()
-            if not text:
-                continue
-            start = segment.get("start")
-            end = segment.get("end")
-            if start is None:
-                start = segments[-1]["end"] if segments else 0.0
-            if end is None:
-                end = duration_seconds
-            item: Dict[str, Any] = {"start": float(start), "end": float(end), "text": text}
-            if detail:
-                for key in ("no_speech_prob", "avg_logprob", "compression_ratio"):
-                    figure = segment.get(key)
-                    if isinstance(figure, (int, float)) and not isinstance(figure, bool):
-                        item[key] = float(figure)
-                words = []
-                for w in segment.get("words") or []:
-                    if isinstance(w, dict) and isinstance(w.get("start"), (int, float)) \
-                            and isinstance(w.get("end"), (int, float)) and str(w.get("word") or "").strip():
-                        words.append({"word": str(w["word"]).strip(), "start": float(w["start"]),
-                                      "end": float(w["end"])})
-                if words:
-                    item["words"] = words
-            segments.append(item)
-        return segments
+        """Normalise mlx_whisper segments into `{start, end, text}`."""
+        return _handler_segments_from_mlx(raw_segments, duration_seconds, detail=detail)
 
     async def transcribe(self, audio_path: str, release_if_loaded_here: bool = False,
                          language: Optional[str] = None, task: Optional[str] = None, *,
@@ -2298,9 +2622,88 @@ class LocalWhisperProvider(AIProvider):
         owner._note_run(owner._device_in_use(), audio_s, elapsed, first=owner._calls_since_load == 0)
         owner._calls_since_load += 1
 
+    async def _transcribe_via_child(
+        self,
+        audio_path: str,
+        language: Optional[str] = None,
+        task: Optional[str] = None,
+        audio_s: Optional[float] = None,
+        with_detail: bool = False,
+    ) -> Dict[str, Any]:
+        """Run `transcribe` in the supervised child process and cancel/translate errors (ADR-055 S2)."""
+        child = self._child
+        if child is None:
+            raise RuntimeError(f"Whisper model child for '{self.alias}' is not running")
+        timeout_cfg = self.config.get("transcribe_timeout_s")
+        transcribe_timeout_s = (
+            float(timeout_cfg)
+            if timeout_cfg is not None
+            else max(600.0, (_a_positive(audio_s) or 0.0) * 6.0 + 300.0)
+        )
+        params: Dict[str, Any] = {
+            "audio_path": audio_path,
+            "language": language,
+            "task": task,
+            "audio_s": audio_s,
+            "with_detail": bool(with_detail),
+        }
+        start = time.monotonic()
+        try:
+            reply, _ = await child.acall("transcribe", params, timeout=transcribe_timeout_s)
+        except asyncio.CancelledError:
+            await self._cancel_child_async(child)
+            self.model_loaded = False
+            self._loaded_device = None
+            self._notify_unloaded("cancelled")
+            raise
+        except Exception as exc:
+            translated = self._translate_child_error(exc, stage="transcribe")
+            if isinstance(translated, asyncio.CancelledError):
+                raise translated from exc
+            raise translated from exc
+
+        duration = float(reply.get("duration") or 0.0)
+        elapsed_s = _a_positive(reply.get("elapsed_s"))
+        if elapsed_s is None:
+            elapsed_s = max(0.0, time.monotonic() - start)
+        self._note_length_mismatch(audio_s, duration)
+        self._record_run(duration, elapsed_s)
+
+        text = str(reply.get("text") or "").strip()
+        provider_name = str(reply.get("provider") or "local_whisper")
+        logger.info(
+            "Whisper '%s' child transcription completed in %.1fs (%s real-time): %d chars",
+            self.alias,
+            elapsed_s,
+            self._realtime_ratio(duration, elapsed_s),
+            len(text),
+        )
+        answer: Dict[str, Any] = {
+            "text": text,
+            "language": reply.get("language", "unknown"),
+            "duration": duration,
+            "provider": provider_name,
+            "segments": list(reply.get("segments") or []),
+        }
+        if "words" in reply:
+            answer["words"] = list(reply["words"] or [])
+        if reply.get("words_unavailable"):
+            answer["words_unavailable"] = True
+        return answer
+
     async def _transcribe_loaded(self, audio_path: str, language: Optional[str] = None,
                                  task: Optional[str] = None, audio_s: Optional[float] = None,
                                  with_detail: bool = False) -> Dict[str, Any]:
+        child_owner = self._current_owner()
+        if (
+            child_owner._use_model_child()
+            and child_owner._child is not None
+            and "_transcribe_loaded" not in self.__dict__
+            and "_transcribe_loaded" not in child_owner.__dict__
+        ):
+            return await child_owner._transcribe_via_child(
+                audio_path, language=language, task=task, audio_s=audio_s, with_detail=with_detail
+            )
         # Per-call values, resolved once: the MLX thread and the HF generate call both use
         # these locals, never `self.language` / `self.task`, which another call may change.
         call_language = self.language if language is None else language

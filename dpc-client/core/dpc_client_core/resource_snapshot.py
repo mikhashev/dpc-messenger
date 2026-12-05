@@ -502,6 +502,24 @@ def read_loaded_models(
     }
     matched_pids = set()
 
+    for entry in models:
+        if entry.get("in_process"):
+            continue
+        pid = entry.get("pid")
+        if pid is None:
+            continue
+        matched_pids.add(pid)
+        proc_info = proc_by_pid.get(pid)
+        if proc_info is not None:
+            vram_mib = proc_info.get("vram_mib")
+            rss_mb = proc_info.get("rss_mb")
+            if entry.get("ram_mb") is None and rss_mb is not None:
+                entry["ram_mb"] = rss_mb
+            if entry.get("vram_mib") is None and vram_mib is not None:
+                entry["vram_mib"] = vram_mib
+            if vram_mib is not None and vram_mib > 0:
+                entry["location"] = "vram"
+
     sup_mod = sys.modules.get("dpc_client_core.managers.llama_server_supervisor")
     if sup_mod is not None:
         try:
@@ -549,10 +567,11 @@ def read_loaded_models(
             engines = process_registry.ENGINES
         except Exception:
             engines = ("strata", "llamacpp_server", "acestep_server", "yue2_server")
+        tracked = set(engines) | {"model_child"}
         for proc in dpc_processes:
             name = proc.get("name")
             pid = proc.get("pid")
-            if name in engines and pid not in matched_pids:
+            if name in tracked and pid not in matched_pids:
                 vram_mib = proc.get("vram_mib")
                 location = "vram" if (vram_mib is not None and vram_mib > 0) else "ram"
                 models.append(

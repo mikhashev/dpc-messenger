@@ -249,6 +249,9 @@ def _the_hosts_ram_is_unknown_unless_a_test_says(monkeypatch):
 
     monkeypatch.setattr(whisper_provider, "available_ram_mib", lambda: None)
     monkeypatch.setattr(whisper_provider, "_cpu_route_source", None)
+    monkeypatch.setattr(whisper_provider, "_model_child_source", None)
+    monkeypatch.setattr(whisper_provider, "_whisper_child_idle_source", None)
+    monkeypatch.setattr(whisper_provider, "_circuit_open_listener", None)
 
 
 @pytest.fixture(autouse=True)

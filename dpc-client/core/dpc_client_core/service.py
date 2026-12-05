@@ -1141,11 +1141,20 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         from .dpc_agent.knowledge_graph import set_gliner_idle_unload_source
         set_gliner_idle_unload_source(self.settings.get_gliner_idle_unload_s)
         self.llm_manager = LLMManager(home / PROVIDERS_CONFIG)
-        from .providers.whisper_provider import (set_cpu_route_source, set_idle_unload_source,
-                                                 set_unloaded_listener)
+        from .providers.whisper_provider import (
+            set_circuit_open_listener,
+            set_cpu_route_source,
+            set_idle_unload_source,
+            set_model_child_source,
+            set_unloaded_listener,
+            set_whisper_child_idle_source,
+        )
         set_idle_unload_source(self.settings.get_local_transcription_idle_unload_s)
+        set_model_child_source(self.settings.get_background_models_model_child)
+        set_whisper_child_idle_source(self.settings.get_background_models_whisper_idle_s)
         set_cpu_route_source(self.settings.get_local_transcription_cpu_route)
         set_unloaded_listener(self._on_whisper_unloaded)
+        set_circuit_open_listener(self._on_model_child_circuit_open)
         from .managers.comfyui_card import (
             set_comfyui_idle_unload_source,
             set_comfyui_job_failed_listener,
@@ -1917,7 +1926,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         from .managers.llama_server_supervisor import (
             bind_local_engine_settings, bind_model_download_service, bind_owner_loop,
         )
-        bind_owner_loop(asyncio.get_running_loop())
+        running_loop = asyncio.get_running_loop()
+        self._owner_event_loop = running_loop
+        bind_owner_loop(running_loop)
         bind_model_download_service(self.model_download_service)
         # The idle swap reads its two settings at each start, so a change needs no restart.
         bind_local_engine_settings(self.settings)
@@ -2338,11 +2349,23 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.info("Stopping Discord bot...")
             await self.discord_service.stop()
 
-        # Unload Whisper model if loaded (free VRAM before shutdown)
+        # Unload Whisper model (and any child / CPU twin child) before shutdown
         try:
             for alias, provider in self.llm_manager.providers.items():
                 if provider.config.get('type') == 'local_whisper':
-                    if hasattr(provider, 'is_model_loaded') and provider.is_model_loaded():
+                    twin = getattr(provider, '_cpu_twin', None)
+                    twin_loaded = bool(
+                        twin is not None
+                        and (
+                            (hasattr(twin, 'is_model_loaded') and twin.is_model_loaded())
+                            or getattr(twin, '_child', None) is not None
+                        )
+                    )
+                    if (
+                        (hasattr(provider, 'is_model_loaded') and provider.is_model_loaded())
+                        or getattr(provider, '_child', None) is not None
+                        or twin_loaded
+                    ):
                         logger.info(f"Unloading Whisper model during shutdown: {alias}")
                         if hasattr(provider, 'shutdown_unload'):
                             await provider.shutdown_unload()
@@ -2382,6 +2405,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 bind_local_engine_settings, bind_model_download_service, bind_owner_loop,
             )
             self._stop_card_lease_state()
+            self._owner_event_loop = None
             bind_owner_loop(None)
             bind_model_download_service(None)
             bind_local_engine_settings(None)
@@ -3990,20 +4014,57 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "message": str(e)
             }
 
-    def _on_whisper_unloaded(self, alias: str, model_name: str, reason: str) -> None:
-        """Tell the UI about every Whisper unload; it keeps showing a warm model otherwise."""
+    def _schedule_ui_broadcast(
+        self, event_name: str, payload: Dict[str, Any], *, bucket: str = "_whisper_event_tasks"
+    ) -> None:
+        """Broadcast a UI event safely from the event loop or a background reader thread."""
         api = getattr(self, "local_api", None)
         if api is None:
             return
+
+        def _spawn_on(target_loop: asyncio.AbstractEventLoop) -> None:
+            if target_loop.is_closed():
+                return
+            task = target_loop.create_task(api.broadcast_event(event_name, payload))
+            tasks = self.__dict__.setdefault(bucket, set())
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+
         try:
             loop = asyncio.get_running_loop()
-        except RuntimeError:
+            _spawn_on(loop)
             return
-        task = loop.create_task(api.broadcast_event("whisper_model_unloaded", {
-            "provider": alias, "model_name": model_name, "reason": reason}))
-        tasks = self.__dict__.setdefault("_whisper_event_tasks", set())
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
+        except RuntimeError:
+            pass
+        owner_loop = getattr(self, "_owner_event_loop", None)
+        if owner_loop is not None and not owner_loop.is_closed() and owner_loop.is_running():
+            try:
+                owner_loop.call_soon_threadsafe(_spawn_on, owner_loop)
+            except RuntimeError:
+                pass
+
+    def _on_whisper_unloaded(self, alias: str, model_name: str, reason: str) -> None:
+        """Tell the UI about every Whisper unload; it keeps showing a warm model otherwise."""
+        self._schedule_ui_broadcast(
+            "whisper_model_unloaded",
+            {"provider": alias, "model_name": model_name, "reason": reason},
+        )
+
+    def _on_model_child_circuit_open(
+        self, model_name: str, death_count: int, cooldown_s: float, _log_tail: str
+    ) -> None:
+        """Notify connected UI clients when a Whisper model child crashes repeatedly (ADR-055 D4)."""
+        self._schedule_ui_broadcast(
+            "notice_toast",
+            {
+                "title": "Voice Transcription Paused",
+                "message": (
+                    f"{model_name} restarted {death_count} times and is paused for "
+                    f"{int(round(cooldown_s))}s. Check the model child log for details."
+                ),
+                "duration": 10000,
+            },
+        )
 
     def _on_comfyui_job_failed(self, job: Any) -> None:
         """Broadcast unexpected local ComfyUI job failures to connected UI clients."""

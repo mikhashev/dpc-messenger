@@ -289,11 +289,16 @@ class ModelChild:
         try:
             return await asyncio.wait_for(asyncio.shield(afut), timeout=eff_timeout)
         except asyncio.TimeoutError as exc:
+            afut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
             await asyncio.to_thread(self._handle_timeout, req, eff_timeout)
             raise ChildTimeoutError(
                 f"model_child {self.config.model_name} timed out after {eff_timeout:.2f}s on op {op!r}",
                 timeout_s=eff_timeout,
             ) from exc
+        except BaseException:
+            # Consume late ChildCancelledError / ChildDiedError if cancelled externally.
+            afut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+            raise
 
     def yield_if_idle(self) -> bool:
         """Exit immediately with `swap` when idle and the card is requested; False if busy."""

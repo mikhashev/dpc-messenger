@@ -627,6 +627,8 @@ class LLMManager:
                        if provider.config.get('type') == 'local_whisper'}
         whisper_state = {}
         for alias, provider in old_whisper.items():
+            if getattr(provider, '_child', None) is not None:
+                continue
             if (hasattr(provider, 'is_model_loaded') and provider.is_model_loaded()
                     and not getattr(provider, '_unloading', False)):
                 whisper_state[alias] = {
