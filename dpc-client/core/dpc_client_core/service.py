@@ -16,7 +16,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -293,6 +293,19 @@ CROSS_NODE_MENTION_DEPTH_LIMIT = 1
 CODE_BLOCK_RE = re.compile(r'```[\s\S]*?```|`[^`\n]+`')
 
 
+def mentions_in_order(text) -> List[str]:
+    """The unique lower-cased @names in `text` in order of first appearance, code removed first."""
+    plain_text = CODE_BLOCK_RE.sub('', text or "")
+    seen: Set[str] = set()
+    ordered: List[str] = []
+    for match in re.findall(r'@(\w+)\b', plain_text, re.IGNORECASE):
+        lowered = match.lower()
+        if lowered not in seen:
+            seen.add(lowered)
+            ordered.append(lowered)
+    return ordered
+
+
 def mentions_in(text) -> Set[str]:
     """The lower-cased @names in `text`, code removed first.
 
@@ -300,8 +313,101 @@ def mentions_in(text) -> Set[str]:
     so a name in backticks was safe while the message stayed local and woke
     the agent once the same message arrived from a peer.
     """
-    plain_text = CODE_BLOCK_RE.sub('', text or "")
-    return {m.lower() for m in re.findall(r'@(\w+)\b', plain_text, re.IGNORECASE)}
+    return set(mentions_in_order(text))
+
+
+def order_group_agents_to_wake(
+    candidates: Sequence[Tuple[str, str, str]],
+    *,
+    mention_all: bool,
+    ordered_mentions: Sequence[str],
+    model_key_of: Callable[[str], Tuple[bool, str, str]],
+) -> List[Tuple[str, str, str]]:
+    """Order matched embedded agents before queueing at the group RunGate.
+
+    On `@all`, agents whose local model is already loaded run first, followed by
+    unloaded agents grouped by `(compute_host, provider_alias)` so each model
+    loads at most once per round. Explicit `@name` lists keep their written order.
+    """
+    if mention_all:
+        def _all_key(item: Tuple[str, str, str]) -> Tuple[int, str, str, str]:
+            is_loaded, compute_host, alias = model_key_of(item[0])
+            return (0 if is_loaded else 1, compute_host, alias, item[0])
+
+        return sorted(candidates, key=_all_key)
+
+    pos_map = {name: idx for idx, name in enumerate(ordered_mentions)}
+    fallback_pos = len(ordered_mentions)
+
+    def _explicit_key(item: Tuple[str, str, str]) -> Tuple[int, str]:
+        aid, aname, _matched = item
+        pos = min(pos_map.get(aname, fallback_pos), pos_map.get(aid.lower(), fallback_pos))
+        return (pos, aid)
+
+    return sorted(candidates, key=_explicit_key)
+
+
+def _loaded_local_provider_aliases(service: Any) -> Set[str]:
+    """Return lower-cased aliases of local inference engines that currently hold a live process."""
+    loaded: Set[str] = set()
+    sup_mod = sys.modules.get("dpc_client_core.managers.llama_server_supervisor")
+    if sup_mod is not None:
+        try:
+            for row in sup_mod.card_holders():
+                if row.get("kind") == "inference" and row.get("alias"):
+                    loaded.add(str(row["alias"]).lower())
+        except Exception:
+            logger.debug("card_holders check failed in _loaded_local_provider_aliases", exc_info=True)
+
+    providers = getattr(getattr(service, "llm_manager", None), "providers", None)
+    if isinstance(providers, dict):
+        for alias, prov in providers.items():
+            try:
+                sup = getattr(prov, "supervisor", None)
+                proc = getattr(sup, "_proc", None) if sup is not None else None
+                if proc is not None and getattr(proc, "returncode", None) is None:
+                    loaded.add(str(alias).lower())
+            except Exception:
+                continue
+    return loaded
+
+
+def _agent_wake_model_key(service: Any, agent_id: str, loaded_aliases: Set[str]) -> Tuple[bool, str, str]:
+    """Return `(is_loaded_locally, compute_host_lower, provider_alias_lower)` for an agent."""
+    mgr_cfg: Dict[str, Any] = {}
+    llm_mgr = getattr(service, "llm_manager", None)
+    try:
+        providers = getattr(llm_mgr, "providers", None)
+        dpc_provider = providers.get("dpc_agent") if isinstance(providers, dict) else None
+        managers = getattr(dpc_provider, "_managers", None)
+        if isinstance(managers, dict) and agent_id in managers:
+            cfg = getattr(managers[agent_id], "config", None)
+            if isinstance(cfg, dict):
+                mgr_cfg = cfg
+    except Exception:
+        mgr_cfg = {}
+
+    file_cfg: Dict[str, Any] = {}
+    try:
+        from .dpc_agent.utils import load_agent_config
+        file_cfg = load_agent_config(agent_id) or {}
+    except Exception:
+        file_cfg = {}
+
+    compute_host = str(mgr_cfg.get("compute_host") or file_cfg.get("compute_host") or "").strip()
+    provider_alias = str(mgr_cfg.get("provider_alias") or file_cfg.get("provider_alias") or "").strip()
+    if (not provider_alias or provider_alias == "default") and llm_mgr is not None:
+        fallback = (
+            getattr(llm_mgr, "agent_provider", None)
+            or getattr(llm_mgr, "default_provider", None)
+            or ""
+        )
+        provider_alias = str(fallback).strip()
+
+    alias_lower = provider_alias.lower()
+    host_lower = compute_host.lower()
+    is_loaded = (not host_lower) and bool(alias_lower) and (alias_lower in loaded_aliases)
+    return is_loaded, host_lower, alias_lower
 
 
 def external_agents_to_wake(allowed_agents, mention_names, cc_display_name,
@@ -8588,7 +8694,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                           is_owner=True, verified=True)
         elif is_agent_sender:
             asker = asker.relayed_by(sender_name)
-        mentions = mentions_in(text)
+        mentions_list = mentions_in_order(text)
+        mentions = set(mentions_list)
         logger.debug("_handle_group_agent_mentions: mentions=%s in group %s (agent_sender=%s)",
                       mentions, group_id, is_agent_sender)
 
@@ -8600,21 +8707,32 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         # @all expands to all agents + CC — but only when a human sends the message
         mention_all = "all" in mentions and not is_agent_sender
 
-        # Check if any mention matches an allowed agent's name or id
+        # Collect matching embedded agents, then order by loaded model (on @all) or written order.
         sender_lower = sender_name.lower() if sender_name else ""
+        matched_agents: List[Tuple[str, str, str]] = []
         for aid in allowed_agents:
             if aid.startswith(EXTERNAL_AGENT_PREFIX):
                 continue
             aname = self._get_agent_display_name(aid).lower()
             if aname == sender_lower:
                 continue
-            if mention_all or aname in mentions or aid in mentions:
-                matched = "all" if mention_all else (aname if aname in mentions else aid)
-                logger.info("Group @%s mention detected from %s — invoking agent %s in group %s",
-                            matched, sender_words, aid, group_id)
-                asyncio.ensure_future(self._invoke_agent_in_group_serialized(
-                    group_id, text, sender_name, aid, trigger_message_id,
-                    mention_depth=mention_depth, asker=asker))
+            if mention_all or aname in mentions or aid.lower() in mentions:
+                matched = "all" if mention_all else (aname if aname in mentions else aid.lower())
+                matched_agents.append((aid, aname, matched))
+
+        loaded_aliases = _loaded_local_provider_aliases(self) if mention_all else set()
+        ordered_agents = order_group_agents_to_wake(
+            matched_agents,
+            mention_all=mention_all,
+            ordered_mentions=mentions_list,
+            model_key_of=lambda aid: _agent_wake_model_key(self, aid, loaded_aliases),
+        )
+        for aid, _aname, matched in ordered_agents:
+            logger.info("Group @%s mention detected from %s — invoking agent %s in group %s",
+                        matched, sender_words, aid, group_id)
+            asyncio.ensure_future(self._invoke_agent_in_group_serialized(
+                group_id, text, sender_name, aid, trigger_message_id,
+                mention_depth=mention_depth, asker=asker))
 
         woken, warn = external_agents_to_wake(
             allowed_agents, mentions, self.get_cc_display_name(),
