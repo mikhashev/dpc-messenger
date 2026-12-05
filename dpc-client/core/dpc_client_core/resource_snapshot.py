@@ -835,10 +835,8 @@ def log_operation_resources(op: str, target: str = ""):
 
 @contextlib.asynccontextmanager
 async def async_log_operation_resources(op: str, target: str = ""):
-    """Log before/after host and DPC resource snapshots off the event loop around an async op."""
-    import asyncio
-
-    before, t0 = await asyncio.to_thread(_log_before, op, target)
+    """Log before/after host and DPC resource snapshots around an async operation."""
+    before, t0 = _log_before(op, target)
     outcome = "ok"
     try:
         yield
@@ -846,4 +844,4 @@ async def async_log_operation_resources(op: str, target: str = ""):
         outcome = f"error:{type(exc).__name__}"
         raise
     finally:
-        await asyncio.to_thread(_log_after, op, target, before, t0, outcome)
+        _log_after(op, target, before, t0, outcome)
