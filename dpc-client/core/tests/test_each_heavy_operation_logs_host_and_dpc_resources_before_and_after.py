@@ -8,6 +8,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -1136,3 +1137,97 @@ def test_resource_line_survives_per_core_failure(monkeypatch, caplog):
     assert len(recs_all_fail) == 2
     assert "cpu=?% cores=?/?" in recs_all_fail[0].getMessage()
     assert "phase=after" in recs_all_fail[1].getMessage() and "outcome=ok" in recs_all_fail[1].getMessage()
+
+
+def test_async_resource_snapshot_does_not_block_event_loop_and_sync_worker_works(monkeypatch, caplog):
+    import psutil
+
+    monkeypatch.setattr(psutil, "swap_memory", lambda: SimpleNamespace(used=0, total=1024 << 20))
+    monkeypatch.setattr(psutil, "cpu_count", lambda logical=True: 2)
+    monkeypatch.setattr(rs, "read_card_vram_mib", lambda: (None, None))
+    monkeypatch.setattr(rs, "read_per_pid_vram_mib", lambda: None)
+
+    in_window = threading.Event()
+    release_window = threading.Event()
+    use_gate = [True]
+
+    def _blocked_window_cpu_percent(interval=None, percpu=False):
+        assert interval == rs.CPU_SAMPLE_WINDOW_S and percpu is True
+        if use_gate[0]:
+            in_window.set()
+            assert release_window.wait(2.0), "sibling coroutine never ran on event loop during snapshot"
+            in_window.clear()
+            release_window.clear()
+        return [80.0, 20.0]  # 1 busy core / 2 total
+
+    monkeypatch.setattr(psutil, "cpu_percent", _blocked_window_cpu_percent)
+
+    async def _run_async():
+        ticks = 0
+        done = False
+
+        async def _ticker():
+            nonlocal ticks
+            while not done:
+                if in_window.is_set():
+                    ticks += 1
+                    release_window.set()
+                await asyncio.sleep(0.01)
+
+        ticker_task = asyncio.create_task(_ticker())
+        try:
+            async with rs.async_log_operation_resources("async_offload", "loop"):
+                await asyncio.sleep(0.02)
+        finally:
+            done = True
+            await ticker_task
+        return ticks
+
+    with caplog.at_level(logging.INFO, logger=rs.logger.name):
+        ticks = asyncio.run(_run_async())
+
+    assert ticks >= 2  # Loop ticked freely during BOTH before and after snapshots
+    recs = _resource_records(caplog, "async_offload")
+    assert len(recs) == 2
+    assert "cores=1/2" in recs[0].getMessage()
+    assert "cores=1/2" in recs[1].getMessage() and "outcome=ok" in recs[1].getMessage()
+
+    # Adjacent 1: external task.cancel() inside async_log_operation_resources still logs outcome=error:CancelledError
+    use_gate[0] = False
+    caplog.clear()
+
+    async def _cancel_external():
+        started = asyncio.Event()
+
+        async def _target():
+            async with rs.async_log_operation_resources("async_cancel_ext", "loop"):
+                started.set()
+                await asyncio.sleep(5.0)
+
+        t = asyncio.create_task(_target())
+        await started.wait()
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+
+    with caplog.at_level(logging.INFO, logger=rs.logger.name):
+        asyncio.run(_cancel_external())
+    cancel_recs = _resource_records(caplog, "async_cancel_ext")
+    assert len(cancel_recs) == 2
+    assert "outcome=error:CancelledError" in cancel_recs[1].getMessage()
+
+    # Adjacent 2: synchronous log_operation_resources inside a plain worker thread
+    caplog.clear()
+
+    def _sync_worker():
+        with rs.log_operation_resources("sync_worker_op", "thread"):
+            pass
+
+    wt = threading.Thread(target=_sync_worker)
+    with caplog.at_level(logging.INFO, logger=rs.logger.name):
+        wt.start()
+        wt.join(timeout=5.0)
+    sync_recs = _resource_records(caplog, "sync_worker_op")
+    assert len(sync_recs) == 2
+    assert "cores=1/2" in sync_recs[0].getMessage()
+    assert "procs=[" in sync_recs[1].getMessage() and "cpu=" in sync_recs[1].getMessage()
