@@ -138,7 +138,8 @@ async def test_a_folder_scan_of_the_generated_folder_never_sees_a_part_or_a_wav(
         rig.runner.wake()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 60
-        while rig.store.get_job(job["id"])["state"] not in DONE and loop.time() < deadline:
+        while (rig.store.get_job(job["id"])["state"] not in DONE
+               or rig.runner.current_job_id == job["id"]) and loop.time() < deadline:
             seen.update(Path(e["path"]).name for e in rig.library.list_entries() if e.get("path"))
             await asyncio.sleep(0.005)
         assert rig.store.get_job(job["id"])["state"] == js.REVIEW

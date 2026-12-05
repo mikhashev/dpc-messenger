@@ -10,6 +10,7 @@ import struct
 import sys
 from pathlib import Path
 
+from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music.capabilities import MusicCapabilities
 from dpc_client_core.music.engines import MusicEngines
 from dpc_client_core.music.identity import MediaTools
@@ -142,10 +143,13 @@ class DualRig:
     async def wait_for(self, job_id, states, timeout=60.0):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
+        terminal = (js.REVIEW, js.FAILED, js.CANCELLED, js.UNSUPPORTED)
         while True:
             job = self.store.get_job(job_id)
             if job["state"] in states:
-                return job
+                if job["state"] not in terminal or self.runner.current_job_id != job_id:
+                    await asyncio.sleep(0)
+                    return self.store.get_job(job_id)
             if loop.time() > deadline:
                 raise AssertionError(f"job {job_id} is {job['state']} ({job.get('state_reason')}), not {states}")
             await asyncio.sleep(0.02)

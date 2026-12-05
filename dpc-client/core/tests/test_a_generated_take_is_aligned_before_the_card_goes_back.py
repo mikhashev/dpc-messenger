@@ -106,7 +106,11 @@ class _Setup:
 
     async def an_llm_queues_during(self, job_id: str, gate: asyncio.Event):
         """A llama-server start asked while the job holds the card; returns its task."""
-        await wait_until(lambda: self.rig.runner.current_engine == self.name and self.engine.alive())
+        await wait_until(
+            lambda: (self.rig.runner.current_job_id == job_id
+                     and self.rig.runner.current_engine == self.name
+                     and self.engine.alive())
+        )
         llm = _llama()
         start = asyncio.create_task(llm.ensure_running())
         await wait_until(lambda: any(row["alias"] == "qwen27" for row in base_mod.card_queue()))
@@ -279,7 +283,7 @@ async def test_a_queued_job_with_nobody_else_waiting_takes_the_takes_along(tmp_p
     async with _Setup(tmp_path, monkeypatch) as s:
         gate = s.hold_before_review()
         first = s.job(seed=1)
-        await wait_until(lambda: s.engine.alive())
+        await wait_until(lambda: s.rig.runner.current_job_id == first and s.engine.alive())
         pid = s.engine._proc.pid
         pids_at_review = []
         second = s.job(seed=2)
@@ -305,6 +309,7 @@ async def test_a_queued_job_does_not_put_the_align_off_while_another_client_wait
         gate = s.hold_before_review()
         entered, release = s.gate_whisper()
         first = s.job(seed=1)
+        await wait_until(lambda: s.rig.runner.current_job_id == first and s.engine.alive())
         second = s.job(seed=2, lyrics=None)
         llm_start = await s.an_llm_queues_during(first, gate)
 

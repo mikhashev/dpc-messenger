@@ -19,6 +19,7 @@ from dpc_client_core.music.library import MusicLibrary
 from dpc_client_core.music.runner import MusicJobRunner, pcm_md5_and_sha256, read_wav_info
 
 FAKE_SERVER = Path(__file__).with_name("_fake_acestep_server.py")
+_TERMINAL_STATES = frozenset((js.REVIEW, js.FAILED, js.CANCELLED, js.UNSUPPORTED))
 
 
 class FakeAceStepServer(AceStepServer):
@@ -115,7 +116,9 @@ class Rig:
         while True:
             job = self.store.get_job(job_id)
             if job["state"] in states:
-                return job
+                if job["state"] not in _TERMINAL_STATES or self.runner.current_job_id != job_id:
+                    await asyncio.sleep(0)
+                    return self.store.get_job(job_id)
             if loop.time() > deadline:
                 raise AssertionError(f"job {job_id} is {job['state']} ({job.get('state_reason')}), not {states}")
             await asyncio.sleep(0.02)
