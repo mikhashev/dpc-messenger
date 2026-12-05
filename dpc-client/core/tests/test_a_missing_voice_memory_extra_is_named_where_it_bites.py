@@ -93,7 +93,7 @@ def test_faiss_index_names_the_extra_when_faiss_is_missing(monkeypatch):
 
 
 def test_ollama_token_count_logs_the_command_once_without_transformers(monkeypatch, caplog):
-    monkeypatch.setitem(sys.modules, "transformers", None)
+    monkeypatch.setitem(sys.modules, "tokenizers", None)
     mgr = TokenCountManager.__new__(TokenCountManager)
     mgr._tokenizer_cache = {}
     mgr._hf_tokenizer_cache = {}
