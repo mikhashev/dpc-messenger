@@ -27,7 +27,8 @@ _NVML_LOCK = threading.Lock()
 _NVML_LIBRARIES: Dict[str, Any] = {}
 
 _CPU_LOCK = threading.Lock()
-_cpu_primed = False
+CPU_SAMPLE_WINDOW_S = 0.1
+CORE_BUSY_THRESHOLD_PCT = 50.0
 
 
 def _sanitize_token(value: Any) -> str:
@@ -156,20 +157,50 @@ def read_per_pid_vram_mib() -> Optional[Dict[int, float]]:
     return None
 
 
-def _read_cpu_percent() -> Optional[float]:
-    """Return system CPU utilization %, returning None on the first unprimed call."""
-    global _cpu_primed
+def _read_cpu_cores_with_status(
+    window_s: float = CPU_SAMPLE_WINDOW_S,
+) -> Tuple[Tuple[Optional[float], Optional[int], Optional[int]], bool]:
+    """Read `(cpu_percent, cores_busy, cores_total)` over a short window and whether psutil waited."""
     try:
         import psutil
-
-        with _CPU_LOCK:
-            pct = psutil.cpu_percent(interval=None)
-            if not _cpu_primed:
-                _cpu_primed = True
-                return None
-            return round(float(pct), 1)
     except Exception:
-        return None
+        return (None, None, None), False
+
+    cores_total: Optional[int] = None
+    with _CPU_LOCK:
+        try:
+            per_cpu = psutil.cpu_percent(interval=window_s, percpu=True)
+            if isinstance(per_cpu, (list, tuple)) and per_cpu:
+                vals = [float(v) for v in per_cpu]
+                cores_total = len(vals)
+                cores_busy = sum(1 for v in vals if v >= CORE_BUSY_THRESHOLD_PCT)
+                cpu_percent = round(sum(vals) / cores_total, 1)
+                return (cpu_percent, cores_busy, cores_total), True
+        except Exception:
+            pass
+
+        try:
+            raw_count = psutil.cpu_count(logical=True)
+            cores_total = int(raw_count) if raw_count else None
+        except Exception:
+            cores_total = None
+
+        try:
+            pct = psutil.cpu_percent(interval=window_s)
+            if pct is not None:
+                return (round(float(pct), 1), None, cores_total), True
+        except Exception:
+            pass
+
+    return (None, None, cores_total), False
+
+
+def _read_cpu_cores(
+    window_s: float = CPU_SAMPLE_WINDOW_S,
+) -> Tuple[Optional[float], Optional[int], Optional[int]]:
+    """Return `(cpu_percent, cores_busy, cores_total)` over `window_s`."""
+    readings, _ = _read_cpu_cores_with_status(window_s=window_s)
+    return readings
 
 
 def _read_swap_mib() -> Tuple[Optional[int], Optional[int]]:
@@ -182,10 +213,12 @@ def _read_swap_mib() -> Tuple[Optional[int], Optional[int]]:
         return None, None
 
 
-def read_host_resources(
+def _read_host_resources_internal(
     card_vram_reader: Optional[Callable[[], Tuple[Optional[int], Optional[int]]]] = None,
-) -> Dict[str, Any]:
-    """Read host RAM, Windows commit, swap, CPU load, loadavg, active CPU jobs, and card VRAM."""
+    *,
+    cpu_window_s: float = CPU_SAMPLE_WINDOW_S,
+) -> Tuple[Dict[str, Any], bool]:
+    """Read host resources plus whether `_read_cpu_cores_with_status` waited out `cpu_window_s`."""
     ram_free_mib = ram_total_mib = commit_free_mib = commit_total_mib = None
     try:
         from .managers.commit_memory import read_free_commit_or_physical
@@ -200,7 +233,9 @@ def read_host_resources(
         pass
 
     swap_used_mib, swap_total_mib = _read_swap_mib()
-    cpu_percent = _read_cpu_percent()
+    (cpu_percent, cores_busy, cores_total), window_slept = _read_cpu_cores_with_status(
+        window_s=cpu_window_s
+    )
 
     load_avg_1m: Optional[float] = None
     if os.name != "nt" and hasattr(os, "getloadavg"):
@@ -232,11 +267,23 @@ def read_host_resources(
         "swap_used_mib": swap_used_mib,
         "swap_total_mib": swap_total_mib,
         "cpu_percent": cpu_percent,
+        "cores_busy": cores_busy,
+        "cores_total": cores_total,
         "load_avg_1m": load_avg_1m,
         "cpu_jobs": cpu_jobs,
         "vram_free_mib": vram_free_mib,
         "vram_total_mib": vram_total_mib,
-    }
+    }, window_slept
+
+
+def read_host_resources(
+    card_vram_reader: Optional[Callable[[], Tuple[Optional[int], Optional[int]]]] = None,
+    *,
+    cpu_window_s: float = CPU_SAMPLE_WINDOW_S,
+) -> Dict[str, Any]:
+    """Read host RAM, Windows commit, swap, CPU cores/load, loadavg, active CPU jobs, and card VRAM."""
+    host, _ = _read_host_resources_internal(card_vram_reader, cpu_window_s=cpu_window_s)
+    return host
 
 
 def _read_proc_mem(proc: Any) -> Tuple[Optional[int], Optional[int]]:
@@ -255,33 +302,54 @@ def _sum_optional(items: Sequence[Dict[str, Any]], key: str) -> Optional[float]:
     return round(sum(values), 1)
 
 
-def read_dpc_processes(
+def _prime_proc_cpu(proc: Any) -> bool:
+    """Prime `proc.cpu_percent(interval=None)` for delta measurement; return True if readable."""
+    try:
+        proc.cpu_percent(interval=None)
+        return True
+    except Exception:
+        return False
+
+
+def _collect_and_prime_dpc_processes(
     per_pid_vram_reader: Optional[Callable[[], Optional[Dict[int, float]]]] = None,
-) -> Tuple[List[Dict[str, Any]], Dict[str, Optional[float]]]:
-    """Read live RSS, commit, and VRAM for the backend process and open ProcessRegistry entries."""
+) -> Tuple[List[Tuple[Dict[str, Any], List[Any]]], int, bool]:
+    """Collect live DPC process entries and prime each handle's CPU% baseline."""
     per_pid_vram: Optional[Dict[int, float]] = None
     try:
         per_pid_vram = (per_pid_vram_reader or read_per_pid_vram_mib)()
     except Exception:
         per_pid_vram = None
 
-    processes: List[Dict[str, Any]] = []
     own_pid = os.getpid()
-
     try:
         import psutil
     except Exception:
-        return processes, {"rss_mb": None, "commit_mb": None, "vram_mib": None}
+        return [], max(1, os.cpu_count() or 1), False
+
+    try:
+        raw_cores = psutil.cpu_count(logical=True)
+        logical_cores = max(1, int(raw_cores)) if raw_cores else max(1, os.cpu_count() or 1)
+    except Exception:
+        logical_cores = max(1, os.cpu_count() or 1)
+
+    collected: List[Tuple[Dict[str, Any], List[Any]]] = []
+    primed_any = False
 
     # Backend's own process only (never its children, so registry entries are not double-counted).
     own_rss_mb: Optional[float] = None
     own_commit_mb: Optional[float] = None
+    own_cpu_procs: List[Any] = []
     try:
-        rss_b, priv_b = _read_proc_mem(psutil.Process(own_pid))
+        own_proc = psutil.Process(own_pid)
+        rss_b, priv_b = _read_proc_mem(own_proc)
         if rss_b is not None:
             own_rss_mb = round(rss_b / _MB, 1)
         if priv_b is not None:
             own_commit_mb = round(priv_b / _MB, 1)
+        if _prime_proc_cpu(own_proc):
+            own_cpu_procs.append(own_proc)
+            primed_any = True
     except Exception:
         pass
     own_vram = (
@@ -289,15 +357,19 @@ def read_dpc_processes(
         if per_pid_vram and own_pid in per_pid_vram
         else None
     )
-    processes.append(
-        {
-            "pid": own_pid,
-            "name": "backend",
-            "kind": "backend",
-            "rss_mb": own_rss_mb,
-            "commit_mb": own_commit_mb,
-            "vram_mib": own_vram,
-        }
+    collected.append(
+        (
+            {
+                "pid": own_pid,
+                "name": "backend",
+                "kind": "backend",
+                "rss_mb": own_rss_mb,
+                "commit_mb": own_commit_mb,
+                "vram_mib": own_vram,
+                "cpu_percent": None,
+            },
+            own_cpu_procs,
+        )
     )
 
     try:
@@ -322,6 +394,7 @@ def read_dpc_processes(
 
         seen_pids = set()
         tree_pids: List[int] = []
+        tree_cpu_procs: List[Any] = []
         total_rss = 0
         total_commit = 0
         saw_rss = False
@@ -340,6 +413,9 @@ def read_dpc_processes(
                 if priv_b is not None:
                     total_commit += priv_b
                     saw_commit = True
+                if _prime_proc_cpu(proc):
+                    tree_cpu_procs.append(proc)
+                    primed_any = True
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
             except Exception:
@@ -353,16 +429,50 @@ def read_dpc_processes(
             if per_pid_vram is not None
             else None
         )
-        processes.append(
-            {
-                "pid": entry.pid,
-                "name": entry.launcher,
-                "kind": entry.launcher_kind,
-                "rss_mb": round(total_rss / _MB, 1) if saw_rss else None,
-                "commit_mb": round(total_commit / _MB, 1) if saw_commit else None,
-                "vram_mib": entry_vram,
-            }
+        collected.append(
+            (
+                {
+                    "pid": entry.pid,
+                    "name": entry.launcher,
+                    "kind": entry.launcher_kind,
+                    "rss_mb": round(total_rss / _MB, 1) if saw_rss else None,
+                    "commit_mb": round(total_commit / _MB, 1) if saw_commit else None,
+                    "vram_mib": entry_vram,
+                    "cpu_percent": None,
+                },
+                tree_cpu_procs,
+            )
         )
+
+    return collected, logical_cores, primed_any
+
+
+def _finish_dpc_processes(
+    collected: List[Tuple[Dict[str, Any], List[Any]]],
+    logical_cores: int,
+    primed_any: bool,
+    *,
+    sleep_s: float,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Optional[float]]]:
+    """Complete per-process CPU% delta reads after `sleep_s` and compute totals."""
+    if sleep_s > 0 and primed_any:
+        time.sleep(sleep_s)
+
+    processes: List[Dict[str, Any]] = []
+    divisor = max(1, logical_cores)
+    for proc_dict, cpu_procs in collected:
+        raw_cpu = 0.0
+        saw_cpu = False
+        for proc in cpu_procs:
+            try:
+                pct = proc.cpu_percent(interval=None)
+                if pct is not None:
+                    raw_cpu += float(pct)
+                    saw_cpu = True
+            except Exception:
+                continue
+        proc_dict["cpu_percent"] = round(raw_cpu / divisor, 1) if saw_cpu else None
+        processes.append(proc_dict)
 
     dpc_totals = {
         "rss_mb": _sum_optional(processes, "rss_mb"),
@@ -370,6 +480,16 @@ def read_dpc_processes(
         "vram_mib": _sum_optional(processes, "vram_mib"),
     }
     return processes, dpc_totals
+
+
+def read_dpc_processes(
+    per_pid_vram_reader: Optional[Callable[[], Optional[Dict[int, float]]]] = None,
+    *,
+    cpu_window_s: float = CPU_SAMPLE_WINDOW_S,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Optional[float]]]:
+    """Read live RSS, commit, VRAM, and normalized CPU% for backend and open registry entries."""
+    collected, logical_cores, primed_any = _collect_and_prime_dpc_processes(per_pid_vram_reader)
+    return _finish_dpc_processes(collected, logical_cores, primed_any, sleep_s=cpu_window_s)
 
 
 def _collect_in_process_models() -> List[Dict[str, Any]]:
@@ -483,14 +603,39 @@ def take_resource_snapshot(
     models_reader: Optional[Callable[[Optional[Sequence[Dict[str, Any]]]], List[Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """Capture a complete host + DPC process + loaded model snapshot. Never raises."""
-    try:
-        host = (host_reader or read_host_resources)()
-    except Exception:
-        host = {}
-    try:
-        processes, dpc_totals = (processes_reader or read_dpc_processes)()
-    except Exception:
-        processes, dpc_totals = [], {}
+    if host_reader is None and processes_reader is None:
+        collected: List[Tuple[Dict[str, Any], List[Any]]] = []
+        logical_cores = 1
+        primed_any = False
+        try:
+            collected, logical_cores, primed_any = _collect_and_prime_dpc_processes()
+        except Exception:
+            collected, logical_cores, primed_any = [], 1, False
+
+        window_slept = False
+        try:
+            host, window_slept = _read_host_resources_internal()
+        except Exception:
+            host, window_slept = {}, False
+
+        try:
+            processes, dpc_totals = _finish_dpc_processes(
+                collected,
+                logical_cores,
+                primed_any,
+                sleep_s=0.0 if window_slept else CPU_SAMPLE_WINDOW_S,
+            )
+        except Exception:
+            processes, dpc_totals = [], {}
+    else:
+        try:
+            host = (host_reader or read_host_resources)()
+        except Exception:
+            host = {}
+        try:
+            processes, dpc_totals = (processes_reader or read_dpc_processes)()
+        except Exception:
+            processes, dpc_totals = [], {}
     try:
         models = (models_reader or read_loaded_models)(processes)
     except Exception:
@@ -584,6 +729,7 @@ def format_resource_line(
         f"swap_used={_fmt_num(host.get('swap_used_mib'))}/{_fmt_num(host.get('swap_total_mib'))}MiB"
     )
     parts.append(f"cpu={_fmt_num(host.get('cpu_percent'), digits=1)}%")
+    parts.append(f"cores={_fmt_num(host.get('cores_busy'))}/{_fmt_num(host.get('cores_total'))}")
     if host.get("load_avg_1m") is not None:
         parts.append(f"load1m={_fmt_num(host.get('load_avg_1m'), digits=2)}")
 
@@ -606,7 +752,8 @@ def format_resource_line(
             f"{_sanitize_token(p.get('name', '?'))}({p.get('pid', '?')}):"
             f"rss={_fmt_num(p.get('rss_mb'), digits=1)}MB,"
             f"commit={_fmt_num(p.get('commit_mb'), digits=1)}MB,"
-            f"vram={_fmt_num(p.get('vram_mib'), digits=1)}MiB"
+            f"vram={_fmt_num(p.get('vram_mib'), digits=1)}MiB,"
+            f"cpu={_fmt_num(p.get('cpu_percent'), digits=1)}%"
         )
     parts.append(f"procs=[{'; '.join(proc_items)}]")
 

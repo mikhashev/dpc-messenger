@@ -58,9 +58,8 @@ def test_host_resources_windows_nvml_cpu_priming_and_zero_probes(monkeypatch):
     registry = pr.ProcessRegistry(path=None)
     monkeypatch.setattr(pr, "get_registry", lambda: registry)
 
-    # Reset NVML cache and CPU priming state
+    # Reset NVML cache
     monkeypatch.setattr(rs, "_NVML_LIBRARIES", {})
-    monkeypatch.setattr(rs, "_cpu_primed", False)
 
     # Fake commit_memory
     from dpc_client_core.managers import commit_memory as cm
@@ -82,7 +81,7 @@ def test_host_resources_windows_nvml_cpu_priming_and_zero_probes(monkeypatch):
         lambda *a, **kw: pytest.fail("read_vram_mib must never be called (spawns nvidia-smi)"),
     )
 
-    # Fake psutil swap & cpu_percent
+    # Fake psutil swap & short-window per-core cpu_percent
     import psutil
 
     monkeypatch.setattr(
@@ -90,8 +89,13 @@ def test_host_resources_windows_nvml_cpu_priming_and_zero_probes(monkeypatch):
         "swap_memory",
         lambda: SimpleNamespace(used=512 << 20, total=4096 << 20),
     )
-    cpu_readings = iter([99.9, 42.34])
-    monkeypatch.setattr(psutil, "cpu_percent", lambda interval=None: next(cpu_readings))
+    cpu_calls = []
+
+    def _fake_cpu_percent(interval=None, percpu=False):
+        cpu_calls.append((interval, percpu))
+        return [90.0, 75.0, 10.0, 5.0] if percpu else 45.0
+
+    monkeypatch.setattr(psutil, "cpu_percent", _fake_cpu_percent)
 
     # Fake Windows NVML via ctypes.CDLL
     monkeypatch.setattr(sys, "platform", "win32")
@@ -131,8 +135,11 @@ def test_host_resources_windows_nvml_cpu_priming_and_zero_probes(monkeypatch):
     assert first["commit_total_mib"] == 40000
     assert first["swap_used_mib"] == 512
     assert first["swap_total_mib"] == 4096
-    assert first["cpu_percent"] is None  # honest unprimed first reading
-    assert second["cpu_percent"] == 42.3
+    assert cpu_calls == [(rs.CPU_SAMPLE_WINDOW_S, True), (rs.CPU_SAMPLE_WINDOW_S, True)]
+    assert first["cpu_percent"] == 45.0
+    assert first["cores_busy"] == 2
+    assert first["cores_total"] == 4
+    assert second["cpu_percent"] == 45.0
     assert first["load_avg_1m"] is None
     assert first["cpu_jobs"] == ["gliner"]
     assert first["vram_free_mib"] == 20000
@@ -143,7 +150,6 @@ def test_host_resources_windows_nvml_cpu_priming_and_zero_probes(monkeypatch):
 
 def test_host_resources_posix_and_cached_vram_fallback_never_spawns(monkeypatch):
     monkeypatch.setattr(rs, "_NVML_LIBRARIES", {})
-    monkeypatch.setattr(rs, "_cpu_primed", True)
 
     from dpc_client_core.managers import commit_memory as cm
 
@@ -180,12 +186,19 @@ def test_host_resources_posix_and_cached_vram_fallback_never_spawns(monkeypatch)
     monkeypatch.setattr(
         psutil, "swap_memory", lambda: SimpleNamespace(used=128 << 20, total=2048 << 20)
     )
-    monkeypatch.setattr(psutil, "cpu_percent", lambda interval=None: 15.0)
+    monkeypatch.setattr(
+        psutil,
+        "cpu_percent",
+        lambda interval=None, percpu=False: [20.0, 10.0] if percpu else 15.0,
+    )
 
     host = rs.read_host_resources()
     assert host["commit_free_mib"] is None
     assert host["commit_total_mib"] is None
     assert host["ram_free_mib"] == 8000
+    assert host["cpu_percent"] == 15.0
+    assert host["cores_busy"] == 0
+    assert host["cores_total"] == 2
     assert host["load_avg_1m"] == 1.26
     assert host["vram_free_mib"] == 6100
     assert host["vram_total_mib"] == 8192
@@ -267,13 +280,26 @@ def test_read_dpc_processes_live_tree_and_no_double_counting(monkeypatch):
                 return _FakeMem(50 * MB, 75 * MB)
             raise AssertionError(f"Unexpected pid {self.pid}")
 
+        def cpu_percent(self, interval=None):
+            if self.pid == own_pid:
+                return 40.0
+            if self.pid == child_pid:
+                return 120.0
+            if self.pid == grandchild_pid:
+                return 80.0
+            raise AssertionError(f"Unexpected pid {self.pid}")
+
     import psutil
 
     monkeypatch.setattr(psutil, "Process", _FakeProc)
+    monkeypatch.setattr(psutil, "cpu_count", lambda logical=True: 4)
+    sleep_calls = []
+    monkeypatch.setattr(rs.time, "sleep", lambda s: sleep_calls.append(s))
 
     vram_map = {own_pid: 0.0, child_pid: 4096.4, grandchild_pid: 512.2}
     procs, totals = rs.read_dpc_processes(per_pid_vram_reader=lambda: vram_map)
 
+    assert sleep_calls == [rs.CPU_SAMPLE_WINDOW_S]
     assert len(procs) == 2
     assert procs[0] == {
         "pid": own_pid,
@@ -282,6 +308,7 @@ def test_read_dpc_processes_live_tree_and_no_double_counting(monkeypatch):
         "rss_mb": 100.0,
         "commit_mb": 150.0,
         "vram_mib": 0.0,
+        "cpu_percent": 10.0,
     }
     assert procs[1] == {
         "pid": child_pid,
@@ -290,6 +317,7 @@ def test_read_dpc_processes_live_tree_and_no_double_counting(monkeypatch):
         "rss_mb": 250.0,
         "commit_mb": 325.0,
         "vram_mib": 4608.6,
+        "cpu_percent": 50.0,
     }
     assert totals == {"rss_mb": 350.0, "commit_mb": 475.0, "vram_mib": 4608.6}
 
@@ -323,10 +351,11 @@ def test_read_dpc_processes_keeps_none_totals_when_all_entries_none(monkeypatch)
     import psutil
 
     monkeypatch.setattr(psutil, "Process", _FakeProc)
-    procs, totals = rs.read_dpc_processes(per_pid_vram_reader=lambda: None)
+    procs, totals = rs.read_dpc_processes(per_pid_vram_reader=lambda: None, cpu_window_s=0.0)
     assert len(procs) == 1
     assert procs[0]["commit_mb"] is None
     assert procs[0]["vram_mib"] is None
+    assert procs[0]["cpu_percent"] is None
     assert totals == {"rss_mb": 64.0, "commit_mb": None, "vram_mib": None}
 
 
@@ -339,7 +368,12 @@ def test_resilience_failing_readers_never_abort_wrapped_operation(monkeypatch, c
     import psutil
 
     monkeypatch.setattr(psutil, "swap_memory", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
-    monkeypatch.setattr(psutil, "cpu_percent", lambda interval=None: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(
+        psutil,
+        "cpu_percent",
+        lambda interval=None, percpu=False: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    monkeypatch.setattr(psutil, "cpu_count", lambda logical=True: (_ for _ in ()).throw(RuntimeError("boom")))
     monkeypatch.setattr(psutil, "Process", lambda pid: (_ for _ in ()).throw(RuntimeError("boom")))
     monkeypatch.setattr(rs, "read_card_vram_mib", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     monkeypatch.setattr(rs, "read_per_pid_vram_mib", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
@@ -569,13 +603,23 @@ def test_format_resource_line_and_deltas_and_exception_propagation(caplog):
                     "swap_used_mib": 100,
                     "swap_total_mib": 4096,
                     "cpu_percent": 12.5,
+                    "cores_busy": 2,
+                    "cores_total": 8,
                     "load_avg_1m": None,
                     "cpu_jobs": [],
                     "vram_free_mib": 20000,
                     "vram_total_mib": 24576,
                 },
                 "processes": [
-                    {"pid": 1, "name": "backend", "kind": "backend", "rss_mb": 100.0, "commit_mb": 120.0, "vram_mib": 0.0}
+                    {
+                        "pid": 1,
+                        "name": "backend",
+                        "kind": "backend",
+                        "rss_mb": 100.0,
+                        "commit_mb": 120.0,
+                        "vram_mib": 0.0,
+                        "cpu_percent": 12.5,
+                    }
                 ],
                 "dpc_totals": {"rss_mb": 100.0, "commit_mb": 120.0, "vram_mib": 0.0},
                 "models": [],
@@ -589,13 +633,23 @@ def test_format_resource_line_and_deltas_and_exception_propagation(caplog):
                     "swap_used_mib": 150,
                     "swap_total_mib": 4096,
                     "cpu_percent": 30.0,
+                    "cores_busy": 3,
+                    "cores_total": 8,
                     "load_avg_1m": None,
                     "cpu_jobs": ["gliner"],
                     "vram_free_mib": 16000,
                     "vram_total_mib": 24576,
                 },
                 "processes": [
-                    {"pid": 1, "name": "backend", "kind": "backend", "rss_mb": 150.5, "commit_mb": 180.0, "vram_mib": 4000.0}
+                    {
+                        "pid": 1,
+                        "name": "backend",
+                        "kind": "backend",
+                        "rss_mb": 150.5,
+                        "commit_mb": 180.0,
+                        "vram_mib": 4000.0,
+                        "cpu_percent": 25.0,
+                    }
                 ],
                 "dpc_totals": {"rss_mb": 150.5, "commit_mb": 180.0, "vram_mib": 4000.0},
                 "models": [
@@ -622,6 +676,8 @@ def test_format_resource_line_and_deltas_and_exception_propagation(caplog):
     assert "\n" not in before_msg and "\n" not in after_msg
     assert "op=gliner_pass phase=before target=10 texts" in before_msg
     assert "ram_free=10000/32000MiB" in before_msg
+    assert "cpu=12.5% cores=2/8" in before_msg
+    assert "backend(1):rss=100.0MB,commit=120.0MB,vram=0.0MiB,cpu=12.5%" in before_msg
     assert "op=gliner_pass phase=after target=10 texts outcome=error:ValueError" in after_msg
     assert "delta=(ram_free=-500MiB commit_free=-600MiB swap_used=+50MiB vram_free=-4000MiB dpc_rss=+50.5MB dpc_commit=+60.0MB dpc_vram=+4000.0MiB)" in after_msg
 
@@ -941,3 +997,142 @@ def test_wiring_music_job_and_noop(monkeypatch, caplog, tmp_path):
     recs = _resource_records(caplog, "music_job")
     assert len(recs) == 2
     assert "target=job-1:edit" in recs[0].getMessage()
+
+
+def test_resource_line_logs_short_window_busy_cores_and_per_process_cpu(monkeypatch, caplog):
+    import psutil
+    from dpc_client_core.managers import commit_memory as cm
+
+    own_pid = os.getpid()
+    engine_pid = own_pid + 20001
+    engine_child_pid = own_pid + 20002
+
+    registry = pr.ProcessRegistry(path=None)
+    entry = SimpleNamespace(
+        pid=engine_pid,
+        start_time=555.0,
+        launcher="llamacpp_server",
+        launcher_kind="subsystem",
+    )
+    monkeypatch.setattr(registry, "open_entries", lambda: [entry])
+    monkeypatch.setattr(pr, "get_registry", lambda: registry)
+    monkeypatch.setattr(pr, "probe_identity", lambda pid, st: "same" if pid == engine_pid else "reused")
+    monkeypatch.setattr(
+        cm,
+        "read_free_commit_or_physical",
+        lambda: {
+            "avail_phys_mib": 16000,
+            "total_phys_mib": 32768,
+            "avail_page_file_mib": 24000,
+            "total_page_file_mib": 40000,
+        },
+    )
+    monkeypatch.setattr(psutil, "swap_memory", lambda: SimpleNamespace(used=64 << 20, total=1024 << 20))
+    monkeypatch.setattr(psutil, "cpu_count", lambda logical=True: 8)
+    monkeypatch.setattr(rs, "read_card_vram_mib", lambda: (18000, 24576))
+    monkeypatch.setattr(rs, "read_per_pid_vram_mib", lambda: {own_pid: 0.0, engine_pid: 4000.0})
+
+    cpu_calls = []
+
+    def _frozen_cpu_percent(interval=None, percpu=False):
+        cpu_calls.append((interval, percpu))
+        assert percpu is True and interval == rs.CPU_SAMPLE_WINDOW_S
+        # Three cores >= 50%: 85.0, 60.0, 50.0; mean = 300.0 / 8 = 37.5
+        return [85.0, 60.0, 50.0, 49.9, 10.0, 5.0, 0.0, 40.1]
+
+    monkeypatch.setattr(psutil, "cpu_percent", _frozen_cpu_percent)
+
+    class _FrozenProc:
+        def __init__(self, pid):
+            self.pid = pid
+            self._calls = 0
+
+        def oneshot(self):
+            class _CM:
+                def __enter__(self_inner):
+                    return self_inner
+
+                def __exit__(self_inner, *a):
+                    return False
+
+            return _CM()
+
+        def children(self, recursive=True):
+            return [_FrozenProc(engine_child_pid)] if self.pid == engine_pid else []
+
+        def memory_info(self):
+            return SimpleNamespace(rss=128 * 1024 * 1024, private=256 * 1024 * 1024)
+
+        def cpu_percent(self, interval=None):
+            assert interval is None
+            self._calls += 1
+            if self._calls == 1:
+                return 0.0  # priming baseline
+            if self.pid == own_pid:
+                return 80.0  # 80 / 8 = 10.0%
+            if self.pid == engine_pid:
+                return 160.0  # (160 + 40) / 8 = 25.0%
+            if self.pid == engine_child_pid:
+                return 40.0
+            raise AssertionError(f"Unexpected pid {self.pid}")
+
+    monkeypatch.setattr(psutil, "Process", _FrozenProc)
+    sleep_calls = []
+    monkeypatch.setattr(rs.time, "sleep", lambda s: sleep_calls.append(s))
+
+    with caplog.at_level(logging.INFO, logger=rs.logger.name):
+        with rs.log_operation_resources("embed", "batch"):
+            pass
+
+    assert sleep_calls == []  # Coordinated window relies on psutil's per-core window once
+    assert len(cpu_calls) == 2
+    recs = _resource_records(caplog, "embed")
+    assert len(recs) == 2
+    msg = recs[0].getMessage()
+    assert "cpu=37.5% cores=3/8" in msg
+    assert f"backend({own_pid}):rss=128.0MB,commit=256.0MB,vram=0.0MiB,cpu=10.0%" in msg
+    assert f"llamacpp_server({engine_pid}):rss=256.0MB,commit=512.0MB,vram=4000.0MiB,cpu=25.0%" in msg
+
+
+def test_resource_line_survives_per_core_failure(monkeypatch, caplog):
+    import psutil
+
+    monkeypatch.setattr(psutil, "swap_memory", lambda: SimpleNamespace(used=0, total=1024 << 20))
+    monkeypatch.setattr(psutil, "cpu_count", lambda logical=True: 8)
+    monkeypatch.setattr(rs, "read_card_vram_mib", lambda: (None, None))
+    monkeypatch.setattr(rs, "read_per_pid_vram_mib", lambda: None)
+
+    def _failing_percpu(interval=None, percpu=False):
+        if percpu:
+            raise RuntimeError("percpu unsupported")
+        return 22.5
+
+    monkeypatch.setattr(psutil, "cpu_percent", _failing_percpu)
+
+    with caplog.at_level(logging.INFO, logger=rs.logger.name):
+        with rs.log_operation_resources("percpu_fallback", "t1"):
+            pass
+
+    recs = _resource_records(caplog, "percpu_fallback")
+    assert len(recs) == 2
+    assert "cpu=22.5% cores=?/8" in recs[0].getMessage()
+    assert "cpu=22.5% cores=?/8" in recs[1].getMessage()
+
+    # Adjacent: both percpu=True and scalar cpu_percent raise, and cpu_count fails
+    caplog.clear()
+    monkeypatch.setattr(
+        psutil,
+        "cpu_percent",
+        lambda interval=None, percpu=False: (_ for _ in ()).throw(RuntimeError("all cpu failed")),
+    )
+    monkeypatch.setattr(psutil, "cpu_count", lambda logical=True: (_ for _ in ()).throw(RuntimeError("no count")))
+    monkeypatch.setattr(rs.time, "sleep", lambda s: None)
+
+    with caplog.at_level(logging.INFO, logger=rs.logger.name):
+        with rs.log_operation_resources("percpu_total_fail", "t2"):
+            pass
+
+    recs_all_fail = _resource_records(caplog, "percpu_total_fail")
+    assert len(recs_all_fail) == 2
+    assert "cpu=?% cores=?/?" in recs_all_fail[0].getMessage()
+    assert "phase=after" in recs_all_fail[1].getMessage() and "outcome=ok" in recs_all_fail[1].getMessage()
