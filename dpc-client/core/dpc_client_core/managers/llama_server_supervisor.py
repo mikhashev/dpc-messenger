@@ -41,6 +41,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, NoReturn, Opt
 
 from .. import process_registry as _procreg
 from ..resource_snapshot import async_log_operation_resources
+from . import engine_prestart
 from . import kv_snapshots as _kv
 from . import llama_server_fetcher as _fetcher
 from .llama_server_fetcher import (
@@ -193,6 +194,7 @@ def bind_local_engine_settings(settings: Optional[Any]) -> None:
     """Make `settings` the one the idle swap is read from; None unbinds."""
     global _LOCAL_ENGINE_SETTINGS
     _LOCAL_ENGINE_SETTINGS = settings
+    engine_prestart.bind_settings(settings)
 
 
 def swap_policy() -> Tuple[bool, int]:
@@ -389,6 +391,10 @@ class SlotQueueRefusal(CardQueueRefusal):
 class EngineDrainingError(LlamaServerError):
     """A new call or start met a supervisor that is draining. Its own class so that the peer door
     reads it as `provider_unavailable` (rule 15) and not as a failure mid-call."""
+
+
+class InsufficientHostResourcesError(LlamaServerError):
+    """Host RAM, Windows free commit, or free CPU cores fell below the pre-start threshold."""
 
 
 class PinNotInstalledError(LlamaServerError):
@@ -3583,6 +3589,7 @@ class LlamaServerSupervisor:
                 # Before the ladder: its free-VRAM refusal would otherwise name the
                 # model's size instead of the engine that holds the card.
                 await self._free_the_card(request)
+                await self._check_host_resources_before_start()
                 self._claim_card()
                 if request is not None:
                     request.passes()  # in the stretch of the claim: the next place reads it as busy
@@ -3652,6 +3659,14 @@ class LlamaServerSupervisor:
         except Exception:
             logger.warning("could not offer the %s download", fetcher.DOWNLOAD_NAME, exc_info=True)
 
+    async def _check_host_resources_before_start(self) -> None:
+        engine = f"{self.ENGINE}[{self.alias}]"
+        result = await engine_prestart.check_engine_prestart_resources(engine)
+        if result is not None and not result.allowed:
+            raise InsufficientHostResourcesError(
+                engine_prestart.format_refusal_message(engine, result)
+            )
+
     def _fault_is_oom(self, error: BaseException) -> bool:
         return _looks_like_oom(getattr(error, "log_lines", None) or [])
 
@@ -3661,7 +3676,7 @@ class LlamaServerSupervisor:
         error, out of memory, a cancellation (not an Exception) or a drain."""
         if not getattr(error, "_build_fault", False):
             return False
-        if isinstance(error, (CardHeldError, PinNotInstalledError)):
+        if isinstance(error, (CardHeldError, PinNotInstalledError, InsufficientHostResourcesError)):
             return False
         return not self._fault_is_oom(error) and not self._draining
 

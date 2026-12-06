@@ -1970,6 +1970,7 @@ class StrataSupervisor(LlamaServerSupervisor):
                 await self._within(request, self._clear_unfinished_start())
                 await self._within(request, self._await_predecessor())
                 await self._free_the_card(request)
+                await self._check_host_resources_before_start()
                 self._claim_card()
                 if request is not None:
                     request.passes()  # in the stretch of the claim: the next place reads it as busy

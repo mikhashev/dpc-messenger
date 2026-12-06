@@ -185,6 +185,12 @@ _SEEDED_KEYS: Dict[tuple, tuple] = {
         'yue2', 'Default music generation engine for new jobs (yue2 or acestep)'),
     ('comfyui', 'idle_unload_s'): (
         '300', 'Unload ComfyUI models via POST /free (frees VRAM) after this many idle seconds; 0 = never'),
+    ('local_engines', 'min_free_ram_mib'): (
+        '2048', 'Minimum free physical RAM in MiB required before starting a local engine; 0 = disabled'),
+    ('local_engines', 'min_free_commit_mib'): (
+        '4096', 'Minimum Windows free commit in MiB (GlobalMemoryStatusEx) required before starting a local engine; 0 = disabled, ignored off Windows'),
+    ('local_engines', 'min_free_cpu_cores'): (
+        '1', 'Minimum free logical CPU cores (<50% load over a primed start window) required before starting a local engine; 0 = disabled'),
 }
 
 
@@ -497,7 +503,10 @@ class Settings:
             'model_files_dir': '',  # Empty = ~/.dpc/models. Set from the Providers editor ("Model files folder"); must be an absolute path to a writable folder
             'swap_when_idle': 'false',  # Off until the card queue is live-checked: an idle-by-call holder was swapped out mid agent loop (ADR-044 amendment 2026-11-02)
             'swap_wait_s': '300',  # How long a swap waits for a busy holder before refusing; 0 = do not wait
-            'caller_idle_s': '120'  # A peer or gateway client counts as busy this long after its last call; 0 = no window
+            'caller_idle_s': '120',  # A peer or gateway client counts as busy this long after its last call; 0 = no window
+            'min_free_ram_mib': _SEEDED_KEYS[('local_engines', 'min_free_ram_mib')][0],
+            'min_free_commit_mib': _SEEDED_KEYS[('local_engines', 'min_free_commit_mib')][0],
+            'min_free_cpu_cores': _SEEDED_KEYS[('local_engines', 'min_free_cpu_cores')][0],
         }
 
         # A fresh config ships with no TURN relay at all: empty here means the same
@@ -1456,6 +1465,34 @@ class Settings:
             logger.warning("[local_engines] caller_idle_s %r is not a whole number >= 0; using the default", raw)
             return 120
         return value
+
+    def _local_engine_non_negative_int(self, key: str) -> int:
+        default = _SEEDED_KEYS[('local_engines', key)][0]
+        try:
+            raw = self.get('local_engines', key, default).strip()
+        except configparser.Error as e:
+            logger.warning("[local_engines] %s is unreadable (%s); using %s", key, e, default)
+            return int(default)
+        try:
+            value = int(raw)
+        except ValueError:
+            value = -1
+        if value < 0:
+            logger.warning("[local_engines] %s %r is not a whole number >= 0; using %s", key, raw, default)
+            return int(default)
+        return value
+
+    def get_local_engine_min_free_ram_mib(self) -> int:
+        """Minimum free physical RAM in MiB before starting a local engine; 0 = disabled."""
+        return self._local_engine_non_negative_int('min_free_ram_mib')
+
+    def get_local_engine_min_free_commit_mib(self) -> int:
+        """Minimum Windows free commit in MiB before starting a local engine; 0 = disabled."""
+        return self._local_engine_non_negative_int('min_free_commit_mib')
+
+    def get_local_engine_min_free_cpu_cores(self) -> int:
+        """Minimum free logical CPU cores before starting a local engine; 0 = disabled."""
+        return self._local_engine_non_negative_int('min_free_cpu_cores')
 
     def set_local_engine_swap(self, enabled: bool, wait_s: int, caller_idle_s: Optional[int] = None) -> None:
         """Write `[local_engines] swap_when_idle`, `swap_wait_s` and, when given, `caller_idle_s`.

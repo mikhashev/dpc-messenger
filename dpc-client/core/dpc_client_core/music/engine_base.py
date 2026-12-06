@@ -67,6 +67,7 @@ from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional, 
 
 from .. import process_registry as _procreg
 from ..resource_snapshot import async_log_operation_resources
+from ..managers import engine_prestart
 from ..managers.card_lease import CardLease, LeaseRefusal
 from .capabilities import EngineStatus
 from .engine_build import read_engine_build
@@ -588,6 +589,15 @@ class SupervisedEngine:
                     self._let_go_of_the_card("failed_start")
                 raise
 
+    async def _check_host_resources_before_start(self) -> None:
+        engine = f"{self.PROCESS_LAUNCHER}[{self.DISPLAY}]"
+        result = await engine_prestart.check_engine_prestart_resources(engine)
+        if result is not None and not result.allowed:
+            raise MusicEngineError(
+                "insufficient_resources",
+                engine_prestart.format_refusal_message(engine, result),
+            )
+
     async def _start_locked(self) -> None:
         self.reload_config()
         problem = self.installed_problem()
@@ -603,6 +613,7 @@ class SupervisedEngine:
             _procreg.get_registry().check_open()
         except _procreg.ProcessRegistryClosed as exc:
             raise MusicEngineError("backend_stopping", str(exc)) from None
+        await self._check_host_resources_before_start()
         self._port = port
         cmd = self.build_command(port)
         self._open_log(cmd)

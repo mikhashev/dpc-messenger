@@ -1,0 +1,417 @@
+"""Pre-start checks of host physical RAM, Windows free commit, and primed CPU cores."""
+
+import asyncio
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from dpc_client_core import gateway, p2p_coordinator, resource_snapshot
+from dpc_client_core.managers import engine_prestart
+from dpc_client_core.managers.llama_server_supervisor import (
+    InsufficientHostResourcesError,
+    LlamaServerSupervisor,
+    bind_local_engine_settings,
+)
+from dpc_client_core.managers.strata_supervisor import StrataSupervisor
+from dpc_client_core.music.engine_base import MusicEngineError
+from dpc_client_core.settings import Settings
+from tests._acestep_helpers import free_env, install_fake_engine, make_engine
+from tests._yue2_helpers import install_fake_yue2, make_yue2, yue2_env
+
+
+def _win_mem(ram_free=8192, ram_total=32768, commit_free=16384, commit_total=65536):
+    return {
+        "avail_phys_mib": ram_free,
+        "total_phys_mib": ram_total,
+        "avail_page_file_mib": commit_free,
+        "total_page_file_mib": commit_total,
+        "source": "GlobalMemoryStatusEx",
+    }
+
+
+def _posix_mem(ram_free=8192, ram_total=32768):
+    return {
+        "avail_phys_mib": ram_free,
+        "total_phys_mib": ram_total,
+        "avail_page_file_mib": None,
+        "total_page_file_mib": None,
+        "source": "psutil",
+    }
+
+
+def _cpu_ok(free=4, busy=4, total=8, pct=35.0, win=0.2):
+    return {
+        "ok": True,
+        "cores_free": free,
+        "cores_busy": busy,
+        "cores_total": total,
+        "cpu_percent": pct,
+        "window_s": win,
+    }
+
+
+class _SeqPsutil:
+    """Fake psutil returning queued percpu readings across prime and measure calls."""
+
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.calls = []
+
+    def cpu_percent(self, interval=None, percpu=False):
+        self.calls.append((interval, percpu))
+        item = self._responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+@pytest.mark.asyncio
+async def test_primed_cpu_window_discards_stale_prestart_spike(monkeypatch):
+    monkeypatch.setattr(resource_snapshot, "_cpu_primed", False)
+    monkeypatch.setattr(resource_snapshot, "_last_cpu_sample_at", None)
+    sleep_calls = []
+
+    async def fake_sleep(seconds):
+        sleep_calls.append(seconds)
+
+    # First call primes away an earlier 99% spike; only the post-window reading counts.
+    ps = _SeqPsutil([
+        [99.0] * 8,
+        [10.0, 10.0, 75.0, 5.0, 20.0, 15.0, 10.0, 0.0],
+    ])
+    cpu = await engine_prestart.sample_primed_cpu_cores(
+        window_s=0.25, sleep=fake_sleep, psutil_module=ps
+    )
+    assert sleep_calls == [0.25]
+    assert ps.calls == [(None, True), (None, True)]
+    assert cpu["ok"] is True
+    assert cpu["cores_total"] == 8
+    assert cpu["cores_busy"] == 1
+    assert cpu["cores_free"] == 7
+    assert cpu["cpu_percent"] == 18.1
+    assert resource_snapshot._cpu_primed is True
+    assert resource_snapshot._last_cpu_sample_at is not None
+
+    thresholds = engine_prestart.PrestartThresholds(2048, 4096, 1)
+    res = engine_prestart.evaluate_prestart_resources(
+        "strata[test]", _win_mem(), cpu, thresholds
+    )
+    assert res.allowed is True
+    assert "cores=7/8_free(busy=1,cpu=18.1%,window=primed(" in res.log_line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_readings",
+    [
+        [RuntimeError("psutil broken")],
+        [[]],
+        [[10.0, 20.0], RuntimeError("second read failed")],
+        [[10.0, 20.0], [float("nan"), 10.0]],
+        [[10.0, 20.0], []],
+    ],
+)
+async def test_failed_per_core_read_logs_cores_question_and_allows_when_memory_passes(
+    monkeypatch, caplog, bad_readings
+):
+    monkeypatch.setattr(engine_prestart, "_BYPASS_FOR_TESTS", False)
+    ps = _SeqPsutil(bad_readings)
+    sleep = AsyncMock()
+    cpu = await engine_prestart.sample_primed_cpu_cores(
+        window_s=0.1, sleep=sleep, psutil_module=ps
+    )
+    assert cpu["ok"] is False
+    assert cpu["cores_free"] is None
+
+    async def fake_sampler():
+        return cpu
+
+    with caplog.at_level(logging.INFO, logger=engine_prestart.logger.name):
+        res = await engine_prestart.check_engine_prestart_resources(
+            "llama-server[test]",
+            thresholds=engine_prestart.PrestartThresholds(2048, 4096, 2),
+            mem_reader=lambda: _win_mem(ram_free=4096, commit_free=8192),
+            cpu_sampler=fake_sampler,
+        )
+    assert res is not None
+    assert res.allowed is True
+    assert " cores=? " in f" {res.log_line} "
+    assert any(" cores=? " in f" {rec.getMessage()} " for rec in caplog.records)
+
+
+def test_ram_and_commit_and_cpu_thresholds_and_neighbors():
+    t = engine_prestart.PrestartThresholds(2048, 4096, 2)
+
+    # Just below vs equal for physical RAM
+    low_ram = engine_prestart.evaluate_prestart_resources(
+        "strata[a]", _win_mem(ram_free=2047, commit_free=8192), _cpu_ok(free=4), t
+    )
+    assert not low_ram.allowed
+    assert "free physical RAM 2047 of 32768 MiB < minimum 2048 MiB" in low_ram.reasons
+    assert (
+        engine_prestart.evaluate_prestart_resources(
+            "strata[a]", _win_mem(ram_free=2048, commit_free=8192), _cpu_ok(free=4), t
+        ).allowed
+        is True
+    )
+
+    # Linux/macOS (commit=None) passes when RAM & CPU pass
+    assert (
+        engine_prestart.evaluate_prestart_resources(
+            "strata[a]", _posix_mem(ram_free=2048), _cpu_ok(free=2), t
+        ).allowed
+        is True
+    )
+
+    # Windows free commit: just below vs equal
+    low_commit = engine_prestart.evaluate_prestart_resources(
+        "strata[a]", _win_mem(ram_free=8192, commit_free=4095), _cpu_ok(free=4), t
+    )
+    assert not low_commit.allowed
+    assert (
+        "Windows free commit 4095 of 65536 MiB < minimum 4096 MiB"
+        in low_commit.reasons
+    )
+    assert (
+        engine_prestart.evaluate_prestart_resources(
+            "strata[a]", _win_mem(ram_free=8192, commit_free=4096), _cpu_ok(free=4), t
+        ).allowed
+        is True
+    )
+
+    # Free CPU cores: just below vs equal
+    low_cpu = engine_prestart.evaluate_prestart_resources(
+        "strata[a]", _win_mem(), _cpu_ok(free=1, busy=7, total=8, pct=88.0), t
+    )
+    assert not low_cpu.allowed
+    assert any("free CPU cores 1/8" in r and "< minimum 2" in r for r in low_cpu.reasons)
+    assert (
+        engine_prestart.evaluate_prestart_resources(
+            "strata[a]", _win_mem(), _cpu_ok(free=2, busy=6, total=8, pct=75.0), t
+        ).allowed
+        is True
+    )
+
+    # Multiple failures at once are all reported; 0 disables all three gates
+    multi = engine_prestart.evaluate_prestart_resources(
+        "strata[a]",
+        _win_mem(ram_free=512, commit_free=1024),
+        _cpu_ok(free=0, busy=8, total=8, pct=99.0),
+        t,
+    )
+    assert len(multi.reasons) == 3
+    disabled = engine_prestart.PrestartThresholds(0, 0, 0)
+    assert (
+        engine_prestart.evaluate_prestart_resources(
+            "strata[a]",
+            _win_mem(ram_free=512, commit_free=1024),
+            _cpu_ok(free=0, busy=8, total=8, pct=99.0),
+            disabled,
+        ).allowed
+        is True
+    )
+
+
+def test_settings_defaults_custom_zero_and_invalid_values(tmp_path):
+    cfg = tmp_path / "config.ini"
+    s = Settings(tmp_path)
+    assert s.get_local_engine_min_free_ram_mib() == 2048
+    assert s.get_local_engine_min_free_commit_mib() == 4096
+    assert s.get_local_engine_min_free_cpu_cores() == 1
+
+    bind_local_engine_settings(s)
+    th = engine_prestart.current_thresholds()
+    assert th == engine_prestart.PrestartThresholds(2048, 4096, 1)
+
+    text = cfg.read_text(encoding="utf-8")
+    text = text.replace("min_free_ram_mib = 2048", "min_free_ram_mib = 0")
+    text = text.replace("min_free_commit_mib = 4096", "min_free_commit_mib = 8192")
+    text = text.replace("min_free_cpu_cores = 1", "min_free_cpu_cores = -3")
+    cfg.write_text(text, encoding="utf-8")
+    s.reload()
+    th2 = engine_prestart.current_thresholds()
+    assert th2.min_free_ram_mib == 0
+    assert th2.min_free_commit_mib == 8192
+    assert th2.min_free_cpu_cores == 1  # negative falls back to default
+
+
+def test_llama_server_start_refuses_after_free_card_before_spawn_without_rollback(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(engine_prestart, "_BYPASS_FOR_TESTS", False)
+    monkeypatch.setattr(engine_prestart.asyncio, "sleep", AsyncMock())
+
+    sup = LlamaServerSupervisor("test-llama", {"model": "m", "gguf_path": "m.gguf"})
+    call_order = []
+
+    monkeypatch.setattr(
+        "dpc_client_core.managers.llama_server_supervisor.resolve_binary",
+        lambda cfg: Path("llama-server"),
+    )
+    monkeypatch.setattr(sup, "_clear_unfinished_start", AsyncMock())
+    monkeypatch.setattr(sup, "_await_predecessor", AsyncMock())
+
+    async def fake_free(req):
+        call_order.append("free_the_card")
+
+    def fake_claim():
+        call_order.append("claim_card")
+
+    launch_mock = AsyncMock(return_value={"started": True})
+    monkeypatch.setattr(sup, "_free_the_card", fake_free)
+    monkeypatch.setattr(sup, "_claim_card", fake_claim)
+    monkeypatch.setattr(sup, "_launch_auto_kv", launch_mock)
+    monkeypatch.setattr(sup, "_launch_pin", lambda launch, fb: launch())
+    monkeypatch.setattr(sup, "_launch_unless_left_alone", lambda coro: coro)
+    monkeypatch.setattr(
+        "dpc_client_core.managers.llama_server_supervisor._free_port", lambda: 18080
+    )
+
+    monkeypatch.setattr(
+        engine_prestart,
+        "read_free_commit_or_physical",
+        lambda: _win_mem(ram_free=500, commit_free=10000),
+    )
+    monkeypatch.setattr(
+        engine_prestart,
+        "sample_primed_cpu_cores",
+        AsyncMock(return_value=_cpu_ok(free=4)),
+    )
+
+    with pytest.raises(InsufficientHostResourcesError) as exc_info:
+        asyncio.run(sup._start_if_needed(None))
+
+    assert call_order == ["free_the_card"]
+    assert launch_mock.await_count == 0
+    assert sup._rollback_due(exc_info.value) is False
+
+    # Neighbor: failed CPU core reading logs cores=? and proceeds when RAM/commit pass.
+    monkeypatch.setattr(
+        engine_prestart,
+        "read_free_commit_or_physical",
+        lambda: _win_mem(ram_free=8000, commit_free=10000),
+    )
+    monkeypatch.setattr(
+        engine_prestart,
+        "sample_primed_cpu_cores",
+        AsyncMock(return_value=engine_prestart._cpu_read_failed()),
+    )
+    with caplog.at_level(logging.INFO, logger=engine_prestart.logger.name):
+        res = asyncio.run(sup._start_if_needed(None))
+    assert res == {"started": True}
+    assert call_order == ["free_the_card", "free_the_card", "claim_card"]
+    assert any(" cores=? " in f" {rec.getMessage()} " for rec in caplog.records)
+
+
+def test_strata_start_refuses_without_latching_failure_and_recovers(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(engine_prestart, "_BYPASS_FOR_TESTS", False)
+    sup = StrataSupervisor(
+        "test-strata", {"model": "strata", "strata_install_dir": str(tmp_path)}
+    )
+    order = []
+    monkeypatch.setattr(sup, "install_is_the_pin", lambda: False)
+    monkeypatch.setattr(sup, "_clear_unfinished_start", AsyncMock())
+    monkeypatch.setattr(sup, "_await_predecessor", AsyncMock())
+    monkeypatch.setattr(
+        sup, "_free_the_card", AsyncMock(side_effect=lambda *_: order.append("free"))
+    )
+    monkeypatch.setattr(sup, "_claim_card", lambda: order.append("claim"))
+    monkeypatch.setattr(sup, "python_path", lambda: tmp_path / "python.exe")
+    monkeypatch.setattr(sup, "server_script", lambda: tmp_path / "server.py")
+    (tmp_path / "python.exe").write_text("", encoding="utf-8")
+    (tmp_path / "server.py").write_text("", encoding="utf-8")
+    launch_mock = AsyncMock(return_value={"strata": True})
+    monkeypatch.setattr(sup, "_launch", launch_mock)
+    monkeypatch.setattr(sup, "_launch_pin", lambda launch, fb: launch())
+    monkeypatch.setattr(sup, "_launch_unless_left_alone", lambda coro: coro)
+    monkeypatch.setattr(
+        "dpc_client_core.managers.strata_supervisor._free_port", lambda: 18081
+    )
+
+    monkeypatch.setattr(
+        engine_prestart,
+        "read_free_commit_or_physical",
+        lambda: _win_mem(ram_free=8000, commit_free=2000),
+    )
+    monkeypatch.setattr(
+        engine_prestart,
+        "sample_primed_cpu_cores",
+        AsyncMock(return_value=_cpu_ok(free=4)),
+    )
+
+    with pytest.raises(InsufficientHostResourcesError, match="Windows free commit"):
+        asyncio.run(sup._start_if_needed(None))
+
+    assert order == ["free"]
+    assert launch_mock.await_count == 0
+    assert sup.failure is None
+
+    # Recover memory -> next start succeeds cleanly.
+    monkeypatch.setattr(
+        engine_prestart,
+        "read_free_commit_or_physical",
+        lambda: _win_mem(ram_free=8000, commit_free=10000),
+    )
+    res = asyncio.run(sup._start_if_needed(None))
+    assert res == {"strata": True}
+    assert order == ["free", "free", "claim"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["acestep", "yue2"])
+async def test_music_engines_refuse_low_resources_without_spawn_and_release_card(
+    monkeypatch, tmp_path, kind
+):
+    monkeypatch.setattr(engine_prestart, "_BYPASS_FOR_TESTS", False)
+    home = tmp_path / "dpc"
+    if kind == "acestep":
+        free_env(monkeypatch)
+        install_fake_engine(home)
+        eng = make_engine(home)
+    else:
+        yue2_env(monkeypatch)
+        install_fake_yue2(home)
+        eng = make_yue2(home)
+
+    spawn_mock = AsyncMock()
+    monkeypatch.setattr(eng, "_spawn", spawn_mock)
+    monkeypatch.setattr(
+        engine_prestart,
+        "read_free_commit_or_physical",
+        lambda: _win_mem(ram_free=8000, commit_free=10000),
+    )
+    monkeypatch.setattr(
+        engine_prestart,
+        "sample_primed_cpu_cores",
+        AsyncMock(return_value=_cpu_ok(free=0, busy=8, total=8, pct=95.0)),
+    )
+
+    with pytest.raises(MusicEngineError) as exc_info:
+        await eng.start()
+
+    assert exc_info.value.code == "insufficient_resources"
+    assert "free CPU cores 0/8" in exc_info.value.message
+    assert spawn_mock.await_count == 0
+    assert eng.card_lease.granted is False
+    assert eng.status().state == "stopped"
+
+
+def test_doors_map_insufficient_host_resources_to_unavailable():
+    err = InsufficientHostResourcesError("low resources")
+    assert p2p_coordinator._engine_unavailable_cause(err, strata=False) is True
+    wrapped = RuntimeError("outer")
+    wrapped.__cause__ = err
+    assert p2p_coordinator._engine_unavailable_cause(wrapped, strata=True) is True
+
+    gw = object.__new__(gateway.Gateway)
+    sup = SimpleNamespace(ensure_running=AsyncMock(side_effect=err))
+    prov = SimpleNamespace(supervisor=sup)
+    with pytest.raises(gateway.GatewayError) as exc_info:
+        asyncio.run(gw._wait_for_the_card("strata-local", prov))
+    assert exc_info.value.status == 503
+    assert exc_info.value.code == "provider_unavailable"

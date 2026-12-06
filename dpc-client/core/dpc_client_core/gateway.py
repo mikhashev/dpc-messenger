@@ -130,6 +130,7 @@ from .guest_vendor_quota import guest_vendor_quota_refusal
 from .llm_manager import accepts_reasoning_effort, entry_point_for, flatten_messages
 from .managers.llama_server_supervisor import (
     CardQueueRefusal,
+    InsufficientHostResourcesError,
     card_held_for,
     card_queue_refusal_in,
     in_the_slot_queue,
@@ -1145,7 +1146,7 @@ class Gateway:
         503 of a state that ends by itself (rule 15), not an upstream failure."""
         try:
             await provider.supervisor.ensure_running()
-        except CardQueueRefusal as e:
+        except (CardQueueRefusal, InsufficientHostResourcesError) as e:
             raise self._provider_unavailable(alias, e)
         except Exception as e:
             logger.warning("Gateway start of '%s' failed: %s", alias, e)

@@ -255,6 +255,17 @@ def _the_hosts_ram_is_unknown_unless_a_test_says(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _engine_prestart_resources_ok_unless_a_test_says(monkeypatch):
+    """Keep host RAM/commit/CPU load out of unrelated engine start unit tests."""
+    from dpc_client_core.managers import engine_prestart
+
+    monkeypatch.setattr(engine_prestart, "_BYPASS_FOR_TESTS", True)
+    engine_prestart.bind_settings(None)
+    yield
+    engine_prestart.bind_settings(None)
+
+
+@pytest.fixture(autouse=True)
 def _the_cards_vram_is_unknown_unless_a_test_says(monkeypatch):
     """ADR-052 L11 (S3e): the one shared cell reads the card's free and total VRAM, and no reading is
     `unknown`, never "fits". This machine's real card would decide a test's fit (and spawn nvidia-smi),

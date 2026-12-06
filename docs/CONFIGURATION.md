@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 170 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 173 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -922,6 +922,9 @@ An empty default means the key is written blank and the feature stays off until 
 | `swap_when_idle` | `false` | Off until the card queue is live-checked: an idle-by-call holder was swapped out mid agent loop (ADR-044 amendment 2026-11-02) |
 | `swap_wait_s` | `300` | How long a swap waits for a busy holder before refusing; 0 = do not wait |
 | `caller_idle_s` | `120` | A peer or gateway client counts as busy this long after its last call; 0 = no window |
+| `min_free_ram_mib` | `2048` | Minimum free physical RAM in MiB required before starting a local engine; 0 = disabled |
+| `min_free_commit_mib` | `4096` | Minimum Windows free commit in MiB (GlobalMemoryStatusEx) required before starting a local engine; 0 = disabled, ignored off Windows |
+| `min_free_cpu_cores` | `1` | Minimum free logical CPU cores (<50% load over a primed start window) required before starting a local engine; 0 = disabled |
 
 #### `[local_transcription]`
 
