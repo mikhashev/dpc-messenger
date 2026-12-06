@@ -106,6 +106,14 @@ def _insufficient_host_resources_cause(error: BaseException) -> Optional[BaseExc
     return insufficient_host_resources_in(error)
 
 
+def _taken_out_by_owner_cause(error: BaseException) -> bool:
+    """Whether `error` was caused by the node owner taking the request out of the card queue."""
+    from .managers.llama_server_supervisor import TakenOutOfTheCardQueue, engine_refusal_in
+
+    refusal = engine_refusal_in(error)
+    return isinstance(refusal, TakenOutOfTheCardQueue) and bool(getattr(refusal, "by_owner_in_map", False))
+
+
 class _PeerLeft(Exception):
     """A peer's transcription whose guest disconnected before the card was its (ADR-052 L13
     point 3): nothing is loaded and no answer is sent."""
@@ -1304,6 +1312,15 @@ class P2PCoordinator:
                     code=REFUSAL_INSUFFICIENT_HOST_RESOURCES,
                 )
                 return
+            if _taken_out_by_owner_cause(e):
+                logger.info("Peer inference for %s taken out of GPU card queue by owner", peer_id)
+                await self._send_engine_unavailable(
+                    peer_id,
+                    request_id,
+                    "This node's owner took the request out of the GPU card queue; try again later.",
+                    code=REFUSAL_PROVIDER_UNAVAILABLE,
+                )
+                return
             if _engine_unavailable_cause(e, strata=self._serves_from_strata(serving_alias)):
                 # The other engine holds the card (any local alias), or Strata
                 # refused the peer, went down or answered 503 under the call:
@@ -1481,8 +1498,15 @@ class P2PCoordinator:
             logger.info("Transcription answer dropped, request gone: %s left before the card was its "
                         "(%d dropped so far)", peer_id, self.transcription_answers_dropped)
         except Exception as e:
-            logger.error("Transcription failed for %s: %s", peer_id, e, exc_info=True)
-            error_response = create_remote_transcription_response(request_id=request_id, error=str(e))
+            if _taken_out_by_owner_cause(e):
+                logger.info("Peer transcription for %s taken out of GPU card queue by owner", peer_id)
+                error_response = create_remote_transcription_response(
+                    request_id=request_id,
+                    error="This node's owner took the request out of the GPU card queue; try again later.",
+                )
+            else:
+                logger.error("Transcription failed for %s: %s", peer_id, e, exc_info=True)
+                error_response = create_remote_transcription_response(request_id=request_id, error=str(e))
             try:
                 await self.p2p_manager.send_message_to_peer(peer_id, error_response)
             except Exception as send_err:

@@ -3168,6 +3168,13 @@ async def run_llm_loop(
                             f"another conversation was using the model, so no model call was made.",
                             accumulated_usage, llm_trace,
                         ))
+                    if getattr(engine_refusal, "by_owner_in_map", False):
+                        log.info("Agent turn taken out of card queue by owner, round %d", round_idx)
+                        return _with_the_words((
+                            f"⚠️ Removed from the GPU card queue by the owner in round {round_idx} "
+                            f"(no model call was made).",
+                            accumulated_usage, llm_trace,
+                        ))
                     log.info("Agent stopped by user in the queue for the card, round %d", round_idx)
                     return _with_the_words((
                         f"⚠️ Stopped by user: taken out of the queue for the card in round {round_idx} "

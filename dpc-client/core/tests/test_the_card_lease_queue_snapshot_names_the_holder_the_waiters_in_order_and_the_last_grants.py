@@ -222,7 +222,8 @@ class TestSupervisorsAndPlacesBesideTheLeaseLine:
         holder = snap["holder"]
         assert (holder["client"], holder["kind"], holder["engine"], holder["state"]) == (
             "qwen27", "inference", llama.ENGINE, "running")
-        assert (holder["busy"], holder["purpose"], holder["since"]) == (False, "idle", None)
+        assert (holder["busy"], holder["purpose"]) == (False, "idle")
+        assert isinstance(holder["since"], float) and holder["since"] > 0
         assert snap["waiters"][0]["client"] == "music:yue2"
         assert snap["waiters"][0]["waits_for"] == [f"{llama.ENGINE} 'qwen27'"]
         contender.cancel()

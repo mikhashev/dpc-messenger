@@ -32,6 +32,27 @@ class CardLeaseCommandsMixin:
             logger.error("get_card_lease_status failed: %s", exc, exc_info=True)
             return {"status": "error", "message": f"The card queue could not be read: {exc}"}
 
+    async def take_out_of_card_queue(
+        self, where: str = "", client: str = "", arrival: Any = None,
+    ) -> Dict[str, Any]:
+        """Take one waiting item out of the card queue or lease line by `(where, client, arrival)`."""
+        from .managers import card_lease
+
+        if not where or not isinstance(where, str):
+            return {"status": "error", "message": "where required"}
+        if not client or not isinstance(client, str):
+            return {"status": "error", "message": "client required"}
+        if isinstance(arrival, bool) or not isinstance(arrival, int):
+            return {"status": "error", "message": "arrival integer required"}
+        try:
+            result = await card_lease.take_out_of_card_queue(where, client, arrival)
+            return {"status": "success", **result, "snapshot": card_lease.queue_snapshot()}
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+        except Exception as exc:
+            logger.error("take_out_of_card_queue failed: %s", exc, exc_info=True)
+            return {"status": "error", "message": f"Could not take waiter out of card queue: {exc}"}
+
     def _start_card_lease_state(self) -> None:
         """Begin writing the queue file and pushing the queue to the UI, on the running loop. A
         failure is logged and leaves the backend starting."""

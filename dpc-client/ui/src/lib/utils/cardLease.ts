@@ -18,7 +18,8 @@ export interface CardHolder {
     purpose: string | null;
     agent_id: string | null;
     conversation_id: string | null;
-    /** Epoch seconds the grant was made; null for a supervised engine (it keeps no such time). */
+    peer_id?: string | null;
+    /** Epoch seconds the grant was made; null when unavailable. */
     since: number | null;
     eta_s: number | null;
     beside: string | null;
@@ -32,6 +33,9 @@ export interface CardWaiter {
     purpose: string | null;
     agent_id: string | null;
     conversation_id: string | null;
+    peer_id?: string | null;
+    /** Shared card-clock arrival for `(where, client, arrival)` key; null when absent. */
+    arrival?: number | null;
     /** Epoch seconds the request took its place. */
     since: number;
     give_up_at: number | null;
@@ -51,6 +55,9 @@ export interface CardRecent {
     client: string;
     display: string;
     purpose: string | null;
+    agent_id?: string | null;
+    conversation_id?: string | null;
+    peer_id?: string | null;
     why?: string;
     held_s?: number;
     waited_s?: number;
@@ -92,6 +99,20 @@ export function clockOfSeconds(seconds: number | null | undefined): string {
     return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/** Local timestamp for Earlier rows: `14:02` today, `YYYY-MM-DD 14:02` on earlier dates. */
+export function recentTimeOfSeconds(seconds: number | null | undefined, nowMs: number): string {
+    if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return '—';
+    const d = new Date(seconds * 1000);
+    const n = new Date(nowMs);
+    const sameDay =
+        d.getFullYear() === n.getFullYear()
+        && d.getMonth() === n.getMonth()
+        && d.getDate() === n.getDate();
+    const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    if (sameDay) return hm;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+}
+
 /** A wait the lease estimated: `about 20 s`, `at most 2 min 0 s` (a declared bound), else `unknown`. */
 export function estimateWords(w: Pick<CardWaiter, 'wait_s' | 'wait_known' | 'wait_upper_bound'>): string {
     if (!w.wait_known || typeof w.wait_s !== 'number' || !Number.isFinite(w.wait_s)) return 'unknown';
@@ -100,18 +121,31 @@ export function estimateWords(w: Pick<CardWaiter, 'wait_s' | 'wait_known' | 'wai
 
 export interface CardHolderLine {
     key: string;
+    client: string;
+    kind: string;
     name: string;
-    /** What it is doing, with the agent it runs for: `dictation · for Ark`, or `idle`. */
+    /** What it is doing, with who and which chat: `dictation · for Ark · in DPC Project`, or `idle`. */
     purpose: string;
     /** `since 14:02 · 1 min 8 s`; empty when the holder keeps no grant time. */
     since: string;
-    /** `running`, `starting`, `draining`...; `idle` / `busy` follows from the holder. */
+    /** Raw state (`running`, `starting`, `draining`...); `idle` / `busy` for display is `stateLabel`. */
     state: string;
+    /** Plain-English status without `idle` + `running` side-by-side. */
+    stateLabel: string;
     busy: boolean;
+    stopLabel: string;
+    stopCommand: 'stop_local_engine' | 'stop_music_engine';
+    musicEngine: string | null;
+    /** Show a warning before stopping a busy holder or external render that may keep VRAM. */
+    warnMemory: boolean;
 }
 
 export interface CardWaiterLine {
     key: string;
+    where: string;
+    client: string;
+    arrival: number | null;
+    canTakeOut: boolean;
     position: number;
     name: string;
     purpose: string;
@@ -154,47 +188,87 @@ export function cardStaleWords(freshAtMs: number | null | undefined, nowMs: numb
 }
 
 type AgentName = (agentId: string) => string;
+type ChatName = (conversationId: string) => string;
 
-function forAgent(row: { agent_id: string | null }, agentName: AgentName): string {
-    return row.agent_id ? `for ${agentName(row.agent_id)}` : '';
+function attributionParts(
+    row: { agent_id?: string | null; conversation_id?: string | null; peer_id?: string | null; purpose?: string | null },
+    agentName: AgentName,
+    chatName: ChatName,
+): string[] {
+    const out: string[] = [];
+    if (row.agent_id) out.push(`for ${agentName(row.agent_id)}`);
+    if (row.peer_id && !(row.purpose && row.purpose.includes(`peer ${row.peer_id}`))) {
+        out.push(`peer ${row.peer_id}`);
+    }
+    if (row.conversation_id) out.push(`in ${chatName(row.conversation_id)}`);
+    return out;
+}
+
+function holderStateLabel(h: Pick<CardHolder, 'state' | 'busy'>): string {
+    if (h.state === 'running') return h.busy ? 'busy' : 'idle';
+    return h.state || (h.busy ? 'busy' : 'idle');
 }
 
 const join = (...parts: Array<string | null | undefined>) => parts.filter(Boolean).join(' · ');
 
-/** The block's lines from a snapshot. `agentName` turns an agent id into the name the map shows. */
+/** The block's lines from a snapshot. `agentName` turns an agent id into the name the map shows,
+ *  and `chatName` resolves a conversation id. */
 export function cardLeaseView(snap: CardLeaseSnapshot | null, nowMs: number,
                               agentName: AgentName = (id) => id,
-                              freshAtMs: number | null = null): CardView | null {
+                              freshAtMs: number | null = null,
+                              chatName: ChatName = (id) => id): CardView | null {
     if (!snap) return null;
     const secondsSince = (at: number) => (nowMs - at * 1000) / 1000;
-    const holders = snap.holders.map((h): CardHolderLine => ({
-        key: h.client,
-        name: h.display || h.client,
-        purpose: join(h.purpose || (h.busy ? 'busy' : 'idle'), forAgent(h, agentName),
-                      h.beside ? `beside ${h.beside}` : ''),
-        since: typeof h.since === 'number' ? join(`since ${clockOfSeconds(h.since)}`, formatWait(secondsSince(h.since))) : '',
-        state: h.state,
-        busy: h.busy,
-    }));
-    const waiters = snap.waiters.map((w, i): CardWaiterLine => ({
-        key: `${w.client}#${i}`,
-        position: w.position,
-        name: w.display || w.client,
-        purpose: join(w.purpose || '', forAgent(w, agentName)),
-        waited: `waiting ${formatWait(secondsSince(w.since))}`,
-        estimate: estimateWords(w),
-        waitsFor: w.waits_for.length ? `waits for ${w.waits_for.join(', ')}` : '',
-        note: join(w.until_cancelled ? 'until cancelled' : '', w.for_a_peer ? "a peer's request" : ''),
-    }));
+    const holders = snap.holders.map((h): CardHolderLine => {
+        const name = h.display || h.client;
+        const isMusic = h.kind === 'music';
+        return {
+            key: h.client,
+            client: h.client,
+            kind: h.kind,
+            name,
+            purpose: join(
+                h.purpose || (h.busy ? 'busy' : 'idle'),
+                ...attributionParts(h, agentName, chatName),
+                h.beside ? `beside ${h.beside}` : '',
+            ),
+            since: typeof h.since === 'number' ? join(`since ${clockOfSeconds(h.since)}`, formatWait(secondsSince(h.since))) : '',
+            state: h.state,
+            stateLabel: holderStateLabel(h),
+            busy: h.busy,
+            stopLabel: h.kind === 'inference' ? 'Stop engine' : `Stop ${name}`,
+            stopCommand: isMusic ? 'stop_music_engine' : 'stop_local_engine',
+            musicEngine: isMusic ? h.client.replace(/^music:/, '') : null,
+            warnMemory: h.busy || h.kind === 'external',
+        };
+    });
+    const waiters = snap.waiters.map((w, i): CardWaiterLine => {
+        const arrival = typeof w.arrival === 'number' && Number.isFinite(w.arrival) ? w.arrival : null;
+        return {
+            key: arrival !== null ? `${w.where}:${w.client}:${arrival}#${i}` : `${w.client}#${i}`,
+            where: w.where,
+            client: w.client,
+            arrival,
+            canTakeOut: arrival !== null,
+            position: w.position,
+            name: w.display || w.client,
+            purpose: join(w.purpose || '', ...attributionParts(w, agentName, chatName)),
+            waited: `waiting ${formatWait(secondsSince(w.since))}`,
+            estimate: estimateWords(w),
+            waitsFor: w.waits_for.length ? `waits for ${w.waits_for.join(', ')}` : '',
+            note: join(w.until_cancelled ? 'until cancelled' : '', w.for_a_peer ? "a peer's request" : ''),
+        };
+    });
     const recent = snap.recent.slice().reverse().map((r, i): CardRecentLine => {
         const verb = r.event === 'granted' ? 'got the card' : r.event === 'released' ? 'let go'
             : r.event === 'left_the_line' ? 'left the line' : r.event;
         const extra = join(
+            ...attributionParts(r, agentName, chatName),
             typeof r.waited_s === 'number' ? `waited ${formatWait(r.waited_s)}` : '',
             typeof r.held_s === 'number' ? `held ${formatWait(r.held_s)}` : '',
             r.why ?? '',
         );
-        return { key: `${r.at}#${i}`, at: clockOfSeconds(r.at),
+        return { key: `${r.at}#${i}`, at: recentTimeOfSeconds(r.at, nowMs),
                  text: `${r.display || r.client}${r.purpose ? ` (${r.purpose})` : ''} ${verb}${extra ? ` · ${extra}` : ''}` };
     });
     const headline = join(

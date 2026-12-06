@@ -367,8 +367,19 @@ class CardQueueRefusal(CardHeldError):
 
 
 class TakenOutOfTheCardQueue(CardQueueRefusal):
-    """A person's Stop took this request out of the line (rule 12): a stopped turn, not a
-    failed one."""
+    """A person's Stop or owner queue removal took this request out of the line (rule 12):
+    a stopped turn, not a failed one."""
+
+    def __init__(
+        self,
+        message: str,
+        holder_alias: str = "",
+        holder_engine: str = "",
+        *,
+        by_owner_in_map: bool = False,
+    ):
+        super().__init__(message, holder_alias, holder_engine)
+        self.by_owner_in_map = bool(by_owner_in_map)
 
 
 class TakenOutOfTheSlotQueue(TakenOutOfTheCardQueue):
@@ -678,7 +689,7 @@ def _live_claims() -> List[Tuple["LlamaServerSupervisor", str]]:
     for sup, mark in list(_CARD_CLAIMS.items()):
         proc = sup._proc
         if proc is not None and proc.returncode is not None:
-            _CARD_CLAIMS.pop(sup, None)
+            sup._release_card_claim("exited")
             continue
         if mark == "stopping":
             state = "stopping"
@@ -703,6 +714,8 @@ _LEASE_HOLDERS: Callable[[], List[Tuple[Any, str]]] = lambda: []
 _LEASE_WAITERS: Callable[[], List[Tuple[int, Any, bool]]] = lambda: []
 _LEASE_QUEUE_ROWS: Callable[[], List[Dict[str, Any]]] = lambda: []
 _LEASE_CHAT_LEAVES: Callable[[str], int] = lambda _conversation_id: 0
+_LEASE_ENGINE_EVENT: Callable[..., None] = lambda *a, **kw: None
+_LEASE_NOTE_CHANGED: Callable[[], None] = lambda: None
 
 
 def _live_holders() -> List[Tuple[Any, str]]:
@@ -1369,6 +1382,51 @@ def take_card_queue_place(alias: str) -> None:
                 alias, "",
             )
             request.leaves()
+
+
+@on_the_owner_loop
+async def take_request_out_of_card_queue(alias: str, arrival: int) -> Optional[Dict[str, Any]]:
+    """Take one waiting `_QueuedRequest` out of `_CARD_QUEUE` by `(alias, hold.arrival)`."""
+    for place in list(_CARD_QUEUE):
+        if place.alias != alias:
+            continue
+        for request in list(place.requests):
+            hold = request.hold
+            if hold is None or hold.arrival != arrival:
+                continue
+            hold.taken_out = True
+            request.out = TakenOutOfTheCardQueue(
+                f"'{alias}': the owner took this request out of the queue for the card",
+                alias, "", by_owner_in_map=True,
+            )
+            request.leaves()
+            agent_id = getattr(hold, "agent_id", None) or None
+            conversation_id = getattr(hold, "conversation_id", None) or None
+            who = [f"agent {agent_id}"] if agent_id else []
+            if conversation_id:
+                who.append(f"chat {conversation_id}")
+            _LEASE_ENGINE_EVENT(
+                "left_the_line",
+                alias,
+                display=alias,
+                purpose=" in ".join(who) or "a model call",
+                why="taken out by owner",
+                waited_s=max(0.0, time.time() - request.queued_at),
+                agent_id=agent_id,
+                conversation_id=conversation_id,
+                peer_id=None,
+            )
+            _LEASE_NOTE_CHANGED()
+            return {
+                "where": "card_queue",
+                "client": alias,
+                "arrival": arrival,
+                "agent_id": agent_id,
+                "conversation_id": conversation_id,
+                "peer_id": None,
+                "for_a_peer": False,
+            }
+    return None
 
 
 # --- the slot queue (ADR-044, amendment 2026-11-17) ----------------------------------------------
@@ -2625,6 +2683,8 @@ class LlamaServerSupervisor:
         self._kv_restored_after_sent: Optional[Tuple[int, str]] = None
         # The cache types the child was launched with (auto picks a rung per launch).
         self._kv_cache_types: Dict[str, str] = {}
+        self._card_claimed_at: Optional[float] = None
+        self._card_claimed_by: Tuple[Optional[str], Optional[str], Optional[str]] = (None, None, None)
         _SUPERVISORS.add(self)
 
     # --- command assembly, pure and table-testable -------------------------
@@ -2731,7 +2791,61 @@ class LlamaServerSupervisor:
         held = self._card_held_error()
         if held is not None:
             raise held
+        was_claimed = self in _CARD_CLAIMS
         _CARD_CLAIMS[self] = "claimed"
+        if not was_claimed:
+            hold = _CARD_HOLD.get()
+            peer = _PEER_CALL.get()
+            agent_id = (getattr(hold, "agent_id", None) or None) if hold is not None else None
+            conversation_id = (getattr(hold, "conversation_id", None) or None) if hold is not None else None
+            caller = (getattr(hold, "caller", None) or None) if hold is not None else None
+            self._card_claimed_at = time.time()
+            self._card_claimed_by = (agent_id, conversation_id, peer)
+            parts = [f"agent {agent_id}"] if agent_id else []
+            if conversation_id:
+                parts.append(f"chat {conversation_id}")
+            elif caller:
+                parts.append(f"caller {caller}")
+            elif peer:
+                parts.append(f"peer {peer}")
+            _LEASE_ENGINE_EVENT(
+                "granted",
+                self.alias,
+                display=f"{self.ENGINE} '{self.alias}'",
+                purpose=" in ".join(parts) or None,
+                agent_id=agent_id,
+                conversation_id=conversation_id,
+                peer_id=peer,
+            )
+            _LEASE_NOTE_CHANGED()
+
+    def _release_card_claim(self, why: str = "stopped") -> None:
+        """Drop this supervisor's card claim and record its release in card history."""
+        had_claim = _CARD_CLAIMS.pop(self, None) is not None
+        if not had_claim:
+            return
+        claimed_at = getattr(self, "_card_claimed_at", None)
+        held_s = max(0.0, time.time() - claimed_at) if claimed_at is not None else None
+        agent_id, conversation_id, peer_id = getattr(self, "_card_claimed_by", (None, None, None))
+        self._card_claimed_at = None
+        self._card_claimed_by = (None, None, None)
+        parts = [f"agent {agent_id}"] if agent_id else []
+        if conversation_id:
+            parts.append(f"chat {conversation_id}")
+        elif peer_id:
+            parts.append(f"peer {peer_id}")
+        _LEASE_ENGINE_EVENT(
+            "released",
+            self.alias,
+            display=f"{self.ENGINE} '{self.alias}'",
+            purpose=" in ".join(parts) or None,
+            why=why,
+            held_s=held_s,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            peer_id=peer_id,
+        )
+        _LEASE_NOTE_CHANGED()
 
     def _blocking_holders(self) -> List[Tuple[Any, str]]:
         """(holder, state) of everything on the card that excludes this one: the live claims and
@@ -3501,7 +3615,7 @@ class LlamaServerSupervisor:
         if self._detached_start is not None:
             return
         if self._proc is None or self._proc.returncode is not None:
-            _CARD_CLAIMS.pop(self, None)
+            self._release_card_claim("failed_start")
 
     def reopen(self) -> None:
         """Accept calls again after a manual stop: the alias is still configured,
@@ -5789,10 +5903,12 @@ class LlamaServerSupervisor:
             self._detached_start.cancel()  # kept for a request, and this stop outranks it
         if self in _CARD_CLAIMS:
             _CARD_CLAIMS[self] = "stopping"
+            _LEASE_NOTE_CHANGED()
         self._kv_engine_fresh = False
         self._kv_restored_after_sent = None
         proc = self._proc
         live = proc is not None and proc.returncode is None
+        stop_why = self._stop_why or "stopped"
         began = time.monotonic()
         try:
             if live:
@@ -5808,8 +5924,9 @@ class LlamaServerSupervisor:
         finally:
             if self._proc is not None and self._proc.returncode is None:
                 _CARD_CLAIMS[self] = "claimed"  # `_kill_or_keep` could not stop it: it still holds the card
+                _LEASE_NOTE_CHANGED()
             else:
-                _CARD_CLAIMS.pop(self, None)
+                self._release_card_claim(stop_why)
 
     async def _stop_child(self) -> None:
         """Ask the child to stop with a signal that lets it flush, then wait.

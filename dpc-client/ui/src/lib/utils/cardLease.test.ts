@@ -8,6 +8,7 @@ import {
     clockOfSeconds,
     estimateWords,
     newerSnapshot,
+    recentTimeOfSeconds,
     type CardHolder,
     type CardLeaseSnapshot,
     type CardWaiter,
@@ -227,5 +228,91 @@ describe('a stale card block (follow-up 14, Zcode #176)', () => {
         expect(get(cardLeaseFreshAt)).toBe(NOW);
         forgetCardLease();
         expect(get(cardLeaseFreshAt)).toBeNull();
+    });
+});
+
+describe('CARD QUEUE controls, plain status, peer/chat attribution, and Earlier date (p. 4)', () => {
+    it('shows plain stateLabel without idle + running together and resolves chat + peer names across sections', () => {
+        const engine = holder({
+            client: 'qwen27', display: "llama-server 'qwen27'", kind: 'inference', state: 'running', busy: false,
+            purpose: 'idle', agent_id: 'agent_ark', conversation_id: 'group-1', peer_id: 'peer-42', since: NOW_S - 12,
+        });
+        const waitingPeer = waiter({
+            client: 'whisper:turbo', display: 'Whisper (turbo)', kind: 'transcription', purpose: 'peer transcription',
+            agent_id: 'agent_ark', conversation_id: 'group-1', peer_id: 'peer-42', arrival: 77, where: 'lease_line',
+            for_a_peer: true,
+        });
+        const oldAt = NOW_S - 2 * 86400;
+        const view = cardLeaseView(
+            snap({
+                holders: [engine],
+                waiters: [waitingPeer],
+                recent: [
+                    {
+                        at: oldAt, event: 'released', client: 'qwen27', display: "llama-server 'qwen27'",
+                        purpose: 'chat turn', agent_id: 'agent_ark', conversation_id: 'group-1',
+                        peer_id: 'peer-42', why: 'ui_stop', held_s: 45,
+                    },
+                ],
+            }),
+            NOW,
+            (id) => (id === 'agent_ark' ? 'Ark' : id),
+            null,
+            (id) => (id === 'group-1' ? 'DPC Project' : id),
+        )!;
+
+        expect(view.holders[0]).toMatchObject({
+            stateLabel: 'idle',
+            stopLabel: 'Stop engine',
+            stopCommand: 'stop_local_engine',
+        });
+        expect(view.holders[0].purpose).toContain('for Ark');
+        expect(view.holders[0].purpose).toContain('in DPC Project');
+        expect(view.holders[0].purpose).toContain('peer peer-42');
+
+        expect(view.waiters[0]).toMatchObject({
+            where: 'lease_line',
+            client: 'whisper:turbo',
+            arrival: 77,
+            canTakeOut: true,
+        });
+        expect(view.waiters[0].purpose).toContain('for Ark');
+        expect(view.waiters[0].purpose).toContain('in DPC Project');
+        expect(view.waiters[0].purpose).toContain('peer peer-42');
+
+        expect(view.recent[0].at).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+        expect(view.recent[0].at).toBe(recentTimeOfSeconds(oldAt, NOW));
+        expect(view.recent[0].text).toContain('for Ark');
+        expect(view.recent[0].text).toContain('in DPC Project');
+        expect(view.recent[0].text).toContain('peer peer-42');
+    });
+
+    it('routes music holders to stop_music_engine and disables Take out when arrival is absent', () => {
+        const musicHolder = holder({
+            client: 'music:yue2', display: 'yue2.cpp', kind: 'music', engine: 'yue2.cpp', busy: true,
+        });
+        const unkeyed = waiter({
+            client: 'qwen27', display: 'qwen27', kind: 'inference', where: 'card_queue', arrival: null,
+        });
+        const view = cardLeaseView(snap({ holders: [musicHolder], waiters: [unkeyed] }), NOW)!;
+        expect(view.holders[0]).toMatchObject({
+            stopLabel: 'Stop yue2.cpp',
+            stopCommand: 'stop_music_engine',
+            musicEngine: 'yue2',
+            warnMemory: true,
+        });
+        expect(view.waiters[0].canTakeOut).toBe(false);
+    });
+
+    it('wires AgentMap.svelte CARD QUEUE heading, Now/Waiting/Earlier blocks, controls, and logAction', () => {
+        expect(mapSrc).toContain('CARD QUEUE');
+        expect(mapSrc).toContain('Now');
+        expect(mapSrc).toContain('Waiting');
+        expect(mapSrc).toContain('Earlier:');
+        expect(mapSrc).toContain("sendCommand('stop_local_engine'");
+        expect(mapSrc).toContain("sendCommand('stop_music_engine'");
+        expect(mapSrc).toContain("sendCommand('take_out_of_card_queue'");
+        expect(mapSrc).toContain("logAction('card_stop_holder'");
+        expect(mapSrc).toContain("logAction('card_take_out'");
     });
 });

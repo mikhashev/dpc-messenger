@@ -147,7 +147,19 @@ class LeaseSkipped(LeaseRefusal):
 
 
 class LeaseTakenOut(LeaseRefusal, _sup.TakenOutOfTheCardQueue):
-    """A person's Stop took this waiter out of the lease line (`leave_card_queue`, rule 12)."""
+    """A person's Stop or owner queue removal took this waiter out of the lease line (`leave_card_queue`, rule 12)."""
+
+    def __init__(
+        self,
+        message: str,
+        holder_alias: str = "",
+        holder_engine: str = "",
+        wait: Optional[Dict[str, Any]] = None,
+        *,
+        by_owner_in_map: bool = False,
+    ):
+        super().__init__(message, holder_alias, holder_engine, wait=wait)
+        self.by_owner_in_map = bool(by_owner_in_map)
 
 
 class LeaseRefusedForPeer(LeaseRefusal):
@@ -254,13 +266,14 @@ class _Use:
     """One open use of a granted lease: what it is for, since when (wall clock), its arrival on the
     card's one clock, and the `_CARD_HOLD` it was opened under (None outside a request)."""
 
-    __slots__ = ("what", "since", "arrival", "hold")
+    __slots__ = ("what", "since", "arrival", "hold", "peer_id")
 
-    def __init__(self, what: str, arrival: int, hold: Any):
+    def __init__(self, what: str, arrival: int, hold: Any, peer_id: Optional[str] = None):
         self.what = what
         self.since = time.time()
         self.arrival = arrival
         self.hold = hold
+        self.peer_id = peer_id
 
 
 class _Ticket:
@@ -347,6 +360,9 @@ class CardLease:
         self._uses: List[_Use] = []
         self._yield_task: Optional[asyncio.Task] = None
         self._grant_unloaded_holder: bool = False
+        self._grant_agent_id: Optional[str] = None
+        self._grant_conversation_id: Optional[str] = None
+        self._grant_peer_id: Optional[str] = None
         _CARD_LEASES[holder] = self
 
     def __repr__(self) -> str:
@@ -538,7 +554,15 @@ class CardLease:
 
     # -- grant, use, release --
 
-    def _grant(self, what: str, waited_s: Optional[float] = None) -> None:
+    def _grant(
+        self,
+        what: str,
+        waited_s: Optional[float] = None,
+        *,
+        agent_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        peer_id: Optional[str] = None,
+    ) -> None:
         self._granted = True
         self._grant_no += 1
         self._granted_at = _clock()
@@ -548,13 +572,32 @@ class CardLease:
         self._beside = None
         self._beside_peak = None
         self._grant_unloaded_holder = False
+        self._grant_agent_id = agent_id
+        self._grant_conversation_id = conversation_id
+        self._grant_peer_id = peer_id
         _the_card_changed()
         logger.info("card: %s granted (%s)", self.display, what)
-        _remember("granted", self, what, waited_s=waited_s)
+        _remember(
+            "granted",
+            self,
+            what,
+            waited_s=waited_s,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            peer_id=peer_id,
+        )
         _note_changed()
 
-    def _open(self, what: str, arrival: int, hold: Any) -> _Use:
-        use = _Use(what, arrival, hold)
+    def _open(self, what: str, arrival: int, hold: Any, peer_id: Optional[str] = None) -> _Use:
+        active_peer = peer_id or _sup.peer_being_served()
+        agent_id, conversation_id = _hold_ids(hold)
+        if self._grant_agent_id is None and agent_id:
+            self._grant_agent_id = agent_id
+        if self._grant_conversation_id is None and conversation_id:
+            self._grant_conversation_id = conversation_id
+        if self._grant_peer_id is None and active_peer:
+            self._grant_peer_id = active_peer
+        use = _Use(what, arrival, hold, peer_id=active_peer)
         self._uses.append(use)
         _note_changed()
         return use
@@ -569,6 +612,9 @@ class CardLease:
         if not self._granted:
             return
         held = _clock() - (self._granted_at if self._granted_at is not None else _clock())
+        agent_id = self._grant_agent_id
+        conversation_id = self._grant_conversation_id
+        peer_id = self._grant_peer_id
         self._granted = False
         self._starting = False
         self._draining = False
@@ -576,9 +622,21 @@ class CardLease:
         self._beside = None
         self._beside_peak = None
         self._grant_unloaded_holder = False
+        self._grant_agent_id = None
+        self._grant_conversation_id = None
+        self._grant_peer_id = None
         _the_card_changed()
         logger.info("card: %s let go (%s), held %.0f s", self.display, why, held)
-        _remember("released", self, self._grant_what, why=why, held_s=held)
+        _remember(
+            "released",
+            self,
+            self._grant_what,
+            why=why,
+            held_s=held,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            peer_id=peer_id,
+        )
         _note_changed()
         # The next waiter is granted in this same stretch (L5a point 2).
         _settle()
@@ -836,7 +894,7 @@ class _LeaseWaiter:
     ordered alike. Its deadline is fixed here (L4). `hold` is the `_CARD_HOLD` it was asked under,
     `for_a_peer` whether it serves a peer (`serving_a_peer`)."""
 
-    __slots__ = ("lease", "what", "arrival", "queued_at", "give_up_at", "wait_s", "for_a_peer", "hold",
+    __slots__ = ("lease", "what", "arrival", "queued_at", "give_up_at", "wait_s", "for_a_peer", "peer_id", "hold",
                  "opens_a_use", "expected_s", "event", "granted", "use", "made_the_grant", "grant_no",
                  "out", "asks", "said", "ticket", "vram_mib", "fitted_for", "beside",
                  "unloaded_holder", "swapped_supervisors")
@@ -852,7 +910,8 @@ class _LeaseWaiter:
         # change of who holds it, not every poll.
         self.fitted_for: Optional[Tuple[int, ...]] = None
         self.queued_at = time.time()
-        self.for_a_peer = _sup.peer_being_served() is not None
+        self.peer_id: Optional[str] = _sup.peer_being_served()
+        self.for_a_peer = self.peer_id is not None
         # `ask_beside`: the holder this request is the work of, whose place in the order it takes.
         host = None if self.for_a_peer else asked_beside()
         self.beside: Optional[CardLease] = None if host is lease else host
@@ -957,9 +1016,16 @@ def _mark_waiter_unloaded(waiter: _LeaseWaiter) -> None:
 def _proceed(waiter: _LeaseWaiter) -> None:
     """Grant `waiter`, in the stretch of the check that found nothing in its way."""
     lease = waiter.lease
+    agent_id, conversation_id = _hold_ids(waiter.hold)
     if not lease._granted:
         waited = time.time() - waiter.queued_at
-        lease._grant(waiter.what, waited_s=waited if waited >= 0.05 else None)
+        lease._grant(
+            waiter.what,
+            waited_s=waited if waited >= 0.05 else None,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            peer_id=waiter.peer_id,
+        )
         waiter.made_the_grant = True
         if not waiter.unloaded_holder and any(h not in _sup._CARD_CLAIMS for h in waiter.swapped_supervisors):
             waiter.unloaded_holder = True
@@ -969,7 +1035,7 @@ def _proceed(waiter: _LeaseWaiter) -> None:
         lease._beside_peak = max(lease._beside_peak or 0, waiter.vram_mib or 0) or None
     waiter.grant_no = lease._grant_no
     if waiter.opens_a_use:
-        waiter.use = lease._open(waiter.what, waiter.arrival, waiter.hold)
+        waiter.use = lease._open(waiter.what, waiter.arrival, waiter.hold, peer_id=waiter.peer_id)
         if waiter.ticket is not None:
             waiter.ticket.use = waiter.use
     waiter.granted = True
@@ -1005,6 +1071,8 @@ def _why_it_left(error: Optional[BaseException]) -> str:
     refusal's class and words) or failed."""
     if error is None:
         return "left the line"
+    if getattr(error, "by_owner_in_map", False):
+        return "taken out by owner"
     if isinstance(error, LeaseRefusal):
         return f"{type(error).__name__}: {str(error)[:160]}"
     if isinstance(error, asyncio.CancelledError):
@@ -1019,8 +1087,17 @@ def _leaves(waiter: _LeaseWaiter, error: Optional[BaseException] = None) -> None
     if waiter in _LEASE_LINE:
         _LEASE_LINE.remove(waiter)
     if not waiter.granted:
-        _remember("left_the_line", waiter.lease, waiter.what, why=_why_it_left(error),
-                  waited_s=time.time() - waiter.queued_at)
+        agent_id, conversation_id = _hold_ids(waiter.hold)
+        _remember(
+            "left_the_line",
+            waiter.lease,
+            waiter.what,
+            why=_why_it_left(error),
+            waited_s=time.time() - waiter.queued_at,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            peer_id=waiter.peer_id,
+        )
     _note_changed()
     if waiter.granted:
         lease = waiter.lease
@@ -1785,25 +1862,101 @@ def _hold_ids(hold: Any) -> Tuple[Optional[str], Optional[str]]:
     return getattr(hold, "agent_id", None) or None, getattr(hold, "conversation_id", None) or None
 
 
-def _remember(event: str, lease: CardLease, purpose: str, *, why: Optional[str] = None,
-              held_s: Optional[float] = None, waited_s: Optional[float] = None) -> None:
-    """One line of the record the snapshot ends with: `granted`, `released` or `left_the_line`."""
-    entry: Dict[str, Any] = {"at": time.time(), "event": event, "client": lease.alias,
-                             "display": lease.display, "purpose": purpose or None}
+def _remember_entry(
+    event: str,
+    client: str,
+    display: str,
+    purpose: Optional[str],
+    *,
+    why: Optional[str] = None,
+    held_s: Optional[float] = None,
+    waited_s: Optional[float] = None,
+    agent_id: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    peer_id: Optional[str] = None,
+) -> None:
+    """Append one entry to `_RECENT`: `granted`, `released`, or `left_the_line`."""
+    entry: Dict[str, Any] = {
+        "at": time.time(),
+        "event": event,
+        "client": client,
+        "display": display,
+        "purpose": purpose or None,
+    }
     if why is not None:
         entry["why"] = why
     if held_s is not None:
         entry["held_s"] = round(held_s, 1)
     if waited_s is not None:
         entry["waited_s"] = round(waited_s, 1)
+    if agent_id:
+        entry["agent_id"] = agent_id
+    if conversation_id:
+        entry["conversation_id"] = conversation_id
+    if peer_id:
+        entry["peer_id"] = peer_id
     with _SNAPSHOT_LOCK:
         _RECENT.append(entry)
 
 
-def _supervisor_purpose(holder: Any) -> Tuple[str, Optional[str], Optional[str]]:
-    """(purpose, agent_id, conversation_id) of a supervised engine on the card: whom its alias is
-    held for (`_CARD_HOLDS`), else idle."""
-    agent_id = conversation_id = None
+def _remember(
+    event: str,
+    lease: CardLease,
+    purpose: str,
+    *,
+    why: Optional[str] = None,
+    held_s: Optional[float] = None,
+    waited_s: Optional[float] = None,
+    agent_id: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    peer_id: Optional[str] = None,
+) -> None:
+    """One line of the record the snapshot ends with: `granted`, `released` or `left_the_line`."""
+    _remember_entry(
+        event,
+        lease.alias,
+        lease.display,
+        purpose or None,
+        why=why,
+        held_s=held_s,
+        waited_s=waited_s,
+        agent_id=agent_id,
+        conversation_id=conversation_id,
+        peer_id=peer_id,
+    )
+
+
+def record_engine_event(
+    event: str,
+    client: str,
+    *,
+    display: Optional[str] = None,
+    purpose: Optional[str] = None,
+    why: Optional[str] = None,
+    held_s: Optional[float] = None,
+    waited_s: Optional[float] = None,
+    agent_id: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    peer_id: Optional[str] = None,
+) -> None:
+    """Record a supervised engine or card-queue event in `_RECENT`."""
+    _remember_entry(
+        event,
+        client,
+        display or client,
+        purpose,
+        why=why,
+        held_s=held_s,
+        waited_s=waited_s,
+        agent_id=agent_id,
+        conversation_id=conversation_id,
+        peer_id=peer_id,
+    )
+
+
+def _supervisor_purpose(holder: Any) -> Tuple[str, Optional[str], Optional[str], Optional[str]]:
+    """(purpose, agent_id, conversation_id, peer_id) of a supervised engine on the card."""
+    agent_id = conversation_id = peer_id = None
     words: List[str] = []
     for hold in list(_sup._CARD_HOLDS.get(holder.alias, [])):
         if not getattr(hold, "live", True):
@@ -1817,30 +1970,63 @@ def _supervisor_purpose(holder: Any) -> Tuple[str, Optional[str], Optional[str]]
             who.append(f"caller {hold.caller}")
         if who:
             words.append(" in ".join(who))
-    return ("; ".join(words) if words else "idle"), agent_id, conversation_id
+    slot = _sup._SLOT_QUEUE.get(holder.alias)
+    if slot is not None:
+        for place in (getattr(slot, "holder", None), getattr(slot, "between", None)):
+            if place is None:
+                continue
+            p_peer = getattr(place, "peer_id", None) or None
+            if p_peer and not peer_id:
+                peer_id = p_peer
+            if getattr(place, "kind", None) == "peer" and p_peer:
+                words.append(f"peer {p_peer}")
+            elif getattr(place, "hold", None) is not None and not agent_id and not conversation_id:
+                a_id, c_id = _hold_ids(place.hold)
+                agent_id = agent_id or a_id
+                conversation_id = conversation_id or c_id
+    if not words and not peer_id:
+        claimed_agent, claimed_chat, claimed_peer = getattr(
+            holder, "_card_claimed_by", (None, None, None)
+        )
+        if getattr(holder, "_in_flight", 0) > 0 or getattr(holder, "_proc", None) is None or not holder.props:
+            agent_id = agent_id or claimed_agent
+            conversation_id = conversation_id or claimed_chat
+            peer_id = peer_id or claimed_peer
+            if peer_id:
+                words.append(f"peer {peer_id}")
+    return ("; ".join(words) if words else "idle"), agent_id, conversation_id, peer_id
 
 
 def _holder_row(holder: Any, state: str) -> Dict[str, Any]:
     if _a_lease(holder):
         uses = [use.what for use in holder._uses]
-        agent_id = conversation_id = None
+        agent_id = conversation_id = peer_id = None
         for use in holder._uses:
-            agent_id, conversation_id = _hold_ids(use.hold)
-            if agent_id or conversation_id:
+            u_agent, u_conv = _hold_ids(use.hold)
+            u_peer = getattr(use, "peer_id", None) or None
+            if u_agent or u_conv or u_peer:
+                agent_id = agent_id or u_agent
+                conversation_id = conversation_id or u_conv
+                peer_id = peer_id or u_peer
                 break
+        agent_id = agent_id or holder._grant_agent_id
+        conversation_id = conversation_id or holder._grant_conversation_id
+        peer_id = peer_id or holder._grant_peer_id
         return {
             "client": holder.alias, "display": holder.display, "kind": holder.kind,
             "engine": holder.ENGINE, "state": state, "busy": holder._busy_for_the_card(state),
             "purpose": ", ".join(uses) or holder._grant_what or None, "uses": uses,
-            "agent_id": agent_id, "conversation_id": conversation_id, "since": holder._since,
-            "eta_s": holder._eta(), "beside": holder.beside, "vram_mib": holder.vram_mib,
+            "agent_id": agent_id, "conversation_id": conversation_id, "peer_id": peer_id,
+            "since": holder._since, "eta_s": holder._eta(), "beside": holder.beside,
+            "vram_mib": holder.vram_mib,
         }
-    purpose, agent_id, conversation_id = _supervisor_purpose(holder)
+    purpose, agent_id, conversation_id, peer_id = _supervisor_purpose(holder)
     return {
         "client": holder.alias, "display": f"{holder.ENGINE} '{holder.alias}'", "kind": "inference",
         "engine": holder.ENGINE, "state": state, "busy": holder._busy_for_the_card(state),
         "purpose": purpose, "uses": [], "agent_id": agent_id, "conversation_id": conversation_id,
-        "since": None, "eta_s": None, "beside": None, "vram_mib": None,
+        "peer_id": peer_id, "since": getattr(holder, "_card_claimed_at", None), "eta_s": None,
+        "beside": None, "vram_mib": None,
     }
 
 
@@ -1859,13 +2045,15 @@ def _waiter_rows(holders: List[Tuple[Any, str]], now: float, clock: float) -> Li
                      for h, _state in holders if h.alias != place.alias]
         for order, request in enumerate(list(place.requests)):
             agent_id, conversation_id = _hold_ids(request.hold)
+            req_arrival = request.hold.arrival if request.hold is not None else None
             who = [f"agent {agent_id}"] if agent_id else []
             if conversation_id:
                 who.append(f"chat {conversation_id}")
             keyed.append(((False, place.arrival, order), {
                 "client": place.alias, "display": place.alias, "kind": "inference",
                 "purpose": " in ".join(who) or "a model call", "agent_id": agent_id,
-                "conversation_id": conversation_id, "since": request.queued_at,
+                "conversation_id": conversation_id, "peer_id": None,
+                "arrival": req_arrival, "since": request.queued_at,
                 "give_up_at": _bound_at(request.give_up_at, now, clock),
                 "until_cancelled": False, "wait_s": None, "wait_known": False,
                 "wait_upper_bound": False, "waits_for": waits_for, "where": "card_queue",
@@ -1883,7 +2071,8 @@ def _waiter_rows(holders: List[Tuple[Any, str]], now: float, clock: float) -> Li
         keyed.append((_line_key(waiter) + (0,), {
             "client": waiter.lease.alias, "display": waiter.lease.display, "kind": waiter.lease.kind,
             "purpose": waiter.what, "agent_id": agent_id, "conversation_id": conversation_id,
-            "since": waiter.queued_at, "give_up_at": _bound_at(waiter.give_up_at, now, clock),
+            "peer_id": waiter.peer_id, "arrival": waiter.arrival, "since": waiter.queued_at,
+            "give_up_at": _bound_at(waiter.give_up_at, now, clock),
             "until_cancelled": math.isinf(waiter.give_up_at), "wait_s": estimate["wait_s"],
             "wait_known": bool(estimate["known"]), "wait_upper_bound": bool(estimate.get("upper_bound")),
             "waits_for": list(estimate["behind"]), "where": estimate["where"],
@@ -1891,6 +2080,71 @@ def _waiter_rows(holders: List[Tuple[Any, str]], now: float, clock: float) -> Li
         }))
     keyed.sort(key=lambda pair: pair[0])
     return [{"position": position, **row} for position, (_key, row) in enumerate(keyed, start=1)]
+
+
+@_sup.on_the_owner_loop
+async def take_out_of_card_queue(where: str, client: str, arrival: int) -> Dict[str, Any]:
+    """Take one waiting item out of the card queue or lease line by `(where, client, arrival)`."""
+    if where not in ("card_queue", "lease_line", "busy_holder", "yielding"):
+        raise ValueError(f"unsupported queue location {where!r}")
+    if not client or not isinstance(client, str):
+        raise ValueError(f"client must be a non-empty string, got {client!r}")
+    if isinstance(arrival, bool) or not isinstance(arrival, int):
+        raise ValueError(f"arrival must be an integer, got {arrival!r}")
+
+    if where == "card_queue":
+        found = await _sup.take_request_out_of_card_queue(client, arrival)
+        if found is not None:
+            return {"taken": True, **found}
+
+    for waiter in sorted(_LEASE_LINE, key=_line_key):
+        if waiter.granted or waiter.out is not None:
+            continue
+        if waiter.lease.alias != client or waiter.arrival != arrival:
+            continue
+        if waiter.hold is not None:
+            waiter.hold.taken_out = True
+        agent_id, conversation_id = _hold_ids(waiter.hold)
+        msg = (
+            "This node's owner took the request out of the GPU card queue; try again later."
+            if waiter.for_a_peer
+            else f"{waiter.lease.display}: the owner took this request ({waiter.what}) out of the line for the card"
+        )
+        waiter.out = LeaseTakenOut(
+            msg,
+            waiter.lease.alias,
+            waiter.lease.ENGINE,
+            by_owner_in_map=True,
+        )
+        _LEASE_LINE.remove(waiter)
+        if waiter.event is not None:
+            waiter.event.set()
+        else:
+            _remember(
+                "left_the_line",
+                waiter.lease,
+                waiter.what,
+                why="taken out by owner",
+                waited_s=max(0.0, time.time() - waiter.queued_at),
+                agent_id=agent_id,
+                conversation_id=conversation_id,
+                peer_id=waiter.peer_id,
+            )
+        _note_changed()
+        _settle()
+        _wake()
+        return {
+            "taken": True,
+            "where": where,
+            "client": client,
+            "arrival": arrival,
+            "for_a_peer": waiter.for_a_peer,
+            "peer_id": waiter.peer_id,
+            "agent_id": agent_id,
+            "conversation_id": conversation_id,
+        }
+
+    return {"taken": False, "where": where, "client": client, "arrival": arrival}
 
 
 def queue_snapshot() -> Dict[str, Any]:
@@ -1960,6 +2214,8 @@ def _install_hooks() -> None:
     _sup._LEASE_WAITERS = _lease_waiters
     _sup._LEASE_QUEUE_ROWS = _lease_queue_rows
     _sup._LEASE_CHAT_LEAVES = _chat_leaves_the_lease_line
+    _sup._LEASE_ENGINE_EVENT = record_engine_event
+    _sup._LEASE_NOTE_CHANGED = _note_changed
 
 
 _install_hooks()

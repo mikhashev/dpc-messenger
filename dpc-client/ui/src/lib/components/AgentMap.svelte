@@ -24,7 +24,12 @@
   import { sendCommand, groupChats, nodeStatus } from '$lib/coreService';
   import { agentTurns, agentsList } from '$lib/services/agents';
   import { cardLease, cardLeaseFreshAt, onCardLeaseUpdated } from '$lib/services/cardLease';
-  import { cardLeaseView } from '$lib/utils/cardLease';
+  import {
+    cardLeaseView,
+    type CardHolderLine,
+    type CardWaiterLine,
+  } from '$lib/utils/cardLease';
+  import { logAction } from '$lib/utils/actionLog';
   import {
     PROCESS_POLL_MS,
     SYSTEM_OPEN_BY_DEFAULT,
@@ -230,13 +235,93 @@
     nowMs: now,
     card: $cardLease,
   }));
+  function resolveAgentName(id: string): string {
+    return (($agentsList ?? []) as any[]).find(a => a.agent_id === id)?.name || id;
+  }
+
+  function resolveChatName(id: string): string {
+    const group = $groupChats instanceof Map ? $groupChats.get(id) : undefined;
+    if (group?.name) return group.name;
+    const peer = (($nodeStatus as any)?.peer_info ?? []).find((p: any) => p.node_id === id);
+    if (peer?.name) return peer.name;
+    if (id.startsWith('agent_')) return resolveAgentName(id);
+    return id;
+  }
+
   let card = $derived(cardLeaseView(
     $cardLease,
     now,
-    (id: string) => (($agentsList ?? []) as any[]).find(a => a.agent_id === id)?.name || id,
+    resolveAgentName,
     $cardLeaseFreshAt,
+    resolveChatName,
   ));
   let selected = $derived(map.agents.find(a => a.agent_id === pickSelected(map, selectedId)) ?? null);
+
+  // CARD QUEUE control state: pending IPC key, armed warning for busy/external holder, and inline error.
+  let cardBusyKey = $state<string | null>(null);
+  let cardStopArmed = $state<string | null>(null);
+  let cardActionError = $state('');
+
+  async function runStopHolder(h: CardHolderLine, event?: Event) {
+    if (cardBusyKey) return;
+    if (h.warnMemory && cardStopArmed !== h.client) {
+      logAction('card_stop_holder', h.client, event, h.busy ? 'arm_busy' : 'arm_external');
+      cardStopArmed = h.client;
+      cardActionError = '';
+      return;
+    }
+    logAction('card_stop_holder', h.client, event, h.stopCommand);
+    cardStopArmed = null;
+    cardActionError = '';
+    cardBusyKey = `holder:${h.client}`;
+    try {
+      const r: any = h.stopCommand === 'stop_music_engine'
+        ? await sendCommand('stop_music_engine', h.musicEngine ? { engine: h.musicEngine, force: h.busy } : { force: h.busy })
+        : await sendCommand('stop_local_engine', { alias: h.client });
+      if (r && typeof r === 'object' && r.status === 'error') {
+        cardActionError = r.message || `${h.stopLabel} failed`;
+      } else if (r === false) {
+        cardActionError = `${h.stopLabel} failed: not connected to backend.`;
+      }
+      await refreshCard();
+    } catch (e: any) {
+      cardActionError = e?.message || `${h.stopLabel} failed`;
+    } finally {
+      cardBusyKey = null;
+    }
+  }
+
+  function cancelStopHolder(h: CardHolderLine, event?: Event) {
+    logAction('card_stop_holder_cancel', h.client, event);
+    if (cardStopArmed === h.client) cardStopArmed = null;
+  }
+
+  async function takeOutWaiter(w: CardWaiterLine, event?: Event) {
+    if (cardBusyKey || w.arrival === null) return;
+    logAction('card_take_out', `${w.where}:${w.client}:${w.arrival}`, event);
+    cardActionError = '';
+    cardBusyKey = w.key;
+    try {
+      const r: any = await sendCommand('take_out_of_card_queue', {
+        where: w.where,
+        client: w.client,
+        arrival: w.arrival,
+      });
+      if (r?.status === 'success') {
+        if (r.snapshot) onCardLeaseUpdated(r.snapshot);
+        else await refreshCard();
+        if (r.taken === false) {
+          cardActionError = `${w.name} already left the queue.`;
+        }
+      } else {
+        cardActionError = r?.message || (r === false ? 'Not connected to backend.' : 'Could not take waiter out of card queue.');
+      }
+    } catch (e: any) {
+      cardActionError = e?.message || 'Could not take waiter out of card queue.';
+    } finally {
+      cardBusyKey = null;
+    }
+  }
 
   // The memory limit per command: the line, and its inline edit (a number, Save / Cancel).
   let limit = $derived(memoryLimitView(listing));
@@ -451,9 +536,9 @@
       {/if}
 
       {#if card}
-        <div class="card-block" aria-label="GPU card">
+        <div class="card-block" aria-label="GPU card queue">
           <div class="card-head">
-            <span class="section-label">CARD</span>
+            <span class="section-label">CARD QUEUE</span>
             <span class="card-headline" class:free={card.free}>{card.headline}</span>
             {#if card.stale}
               <span class="card-stale" title="No update of the card's queue came from the backend lately: what is shown may be out of date.">{card.stale}</span>
@@ -462,16 +547,55 @@
           {#if card.closed}
             <span class="muted small">The backend is stopping ({card.closed}): the card is not handed out.</span>
           {/if}
-          {#each card.holders as h (h.key)}
-            <div class="card-row">
-              <span class="dot {h.busy ? 'working' : 'idle'}"></span>
-              <span class="card-name">{h.name}</span>
-              <span>{h.purpose}</span>
-              <span class="muted small">{h.state}{#if h.since} · {h.since}{/if}</span>
-            </div>
-          {/each}
+          {#if card.holders.length > 0}
+            <span class="muted small">Now</span>
+            {#each card.holders as h (h.key)}
+              <div class="card-row">
+                <span class="dot {h.busy ? 'working' : 'idle'}"></span>
+                <span class="card-name">{h.name}</span>
+                <span>{h.purpose}</span>
+                {#if (h.stateLabel && h.stateLabel !== h.purpose) || h.since}
+                  <span class="muted small">
+                    {#if h.stateLabel && h.stateLabel !== h.purpose}{h.stateLabel}{/if}{#if h.stateLabel && h.stateLabel !== h.purpose && h.since} · {/if}{#if h.since}{h.since}{/if}
+                  </span>
+                {/if}
+                {#if cardStopArmed === h.client}
+                  <button
+                    type="button"
+                    class="limit-button card-action-warn"
+                    disabled={cardBusyKey !== null}
+                    onclick={(e) => runStopHolder(h, e)}
+                  >
+                    {cardBusyKey === `holder:${h.client}` ? 'Stopping…' : `Confirm ${h.stopLabel}`}
+                  </button>
+                  <button
+                    type="button"
+                    class="limit-button"
+                    disabled={cardBusyKey !== null}
+                    onclick={(e) => cancelStopHolder(h, e)}
+                  >
+                    Cancel
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="limit-button"
+                    disabled={cardBusyKey !== null}
+                    onclick={(e) => runStopHolder(h, e)}
+                  >
+                    {cardBusyKey === `holder:${h.client}` ? 'Stopping…' : h.stopLabel}
+                  </button>
+                {/if}
+              </div>
+              {#if cardStopArmed === h.client}
+                <div class="limit-warning small">
+                  A running render or job may still hold GPU memory until it stops or finishes (and busy music jobs will be cancelled).
+                </div>
+              {/if}
+            {/each}
+          {/if}
           {#if card.waiters.length > 0}
-            <span class="muted small">Waiting for the card, first served first</span>
+            <span class="muted small">Waiting · first served first</span>
             {#each card.waiters as w (w.key)}
               <div class="card-row">
                 <span class="card-position">{w.position}.</span>
@@ -479,12 +603,25 @@
                 {#if w.purpose}<span>{w.purpose}</span>{/if}
                 <span class="muted small">{w.waited} · wait {w.estimate}{#if w.note} · {w.note}{/if}</span>
                 {#if w.waitsFor}<span class="muted small">{w.waitsFor}</span>{/if}
+                {#if w.canTakeOut}
+                  <button
+                    type="button"
+                    class="limit-button"
+                    disabled={cardBusyKey !== null}
+                    onclick={(e) => takeOutWaiter(w, e)}
+                  >
+                    {cardBusyKey === w.key ? 'Removing…' : 'Take out'}
+                  </button>
+                {/if}
               </div>
             {/each}
           {/if}
+          {#if cardActionError}
+            <div class="limit-error small">{cardActionError}</div>
+          {/if}
           {#if card.recent.length > 0}
             <details class="card-recent">
-              <summary class="muted small">Recent: {card.recent.length}</summary>
+              <summary class="muted small">Earlier: {card.recent.length}</summary>
               {#each card.recent as r (r.key)}
                 <div class="muted small"><span class="card-time">{r.at}</span> {r.text}</div>
               {/each}
@@ -887,6 +1024,7 @@
     cursor: pointer;
   }
   .limit-button:disabled { opacity: 0.5; cursor: default; }
+  .card-action-warn { border-color: #d29922; color: #f0c674; }
   .limit-warning { color: #d29922; }
   .limit-error { color: #f5a5a5; }
 

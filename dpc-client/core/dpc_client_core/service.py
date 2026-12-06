@@ -13582,10 +13582,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         Slow: the drain lets a running generation finish first. `live_saved` is what the
         drain's own save outcome (`outcome`, `bytes`, `ms`, `reason`, the shape of
         `last_swap.live_saved`), or null when nothing live was saved or saving is off."""
+        from dpc_client_core.managers.llama_server_supervisor import CardHeldError
         from dpc_client_core.providers.llamacpp_server_provider import stop_local_engine_with_live_saved
         if not alias:
             return {"status": "error", "message": "alias required"}
-        stopped, live_saved = await stop_local_engine_with_live_saved(alias)
+        try:
+            stopped, live_saved = await stop_local_engine_with_live_saved(alias)
+        except CardHeldError as exc:
+            logger.info("stop_local_engine refused for alias=%s: %s", alias, exc)
+            return {"status": "error", "message": str(exc)}
         logger.info("stop_local_engine: alias=%s stopped=%s", alias, stopped)
         if not stopped:
             return {"status": "error", "message": f"no local engine child for alias '{alias}'"}
