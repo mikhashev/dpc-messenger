@@ -445,6 +445,8 @@ STATUS_FOR = {
     "provider_unavailable": 503,
     # The host's engine is loading its model (DPTP v1.9): the same 503.
     "provider_loading": 503,
+    # Host pre-start RAM/commit/CPU threshold refusal: 503 without Retry-After.
+    "insufficient_host_resources": 503,
 }
 OPENAI_TYPE_FOR = {400: "invalid_request_error", 403: "permission_error",
                    404: "invalid_request_error", 429: "insufficient_quota",
@@ -538,7 +540,9 @@ async def test_a_host_only_its_owner_can_repair_is_a_503_and_not_a_429(tmp_path,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", ["provider_loading", "provider_unavailable"])
+@pytest.mark.parametrize(
+    "code", ["provider_loading", "provider_unavailable", "insufficient_host_resources"]
+)
 async def test_a_host_loading_its_model_is_a_503_without_retry_after(tmp_path, code):
     """`provider_loading` (DPTP v1.9) is answered like `provider_unavailable`:
     503 with the host's own word, and no `Retry-After`, because the host does

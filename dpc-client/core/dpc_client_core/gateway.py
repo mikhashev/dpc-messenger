@@ -134,6 +134,7 @@ from .managers.llama_server_supervisor import (
     card_held_for,
     card_queue_refusal_in,
     in_the_slot_queue,
+    insufficient_host_resources_in,
     note_caller_call,
     runs_on_a_local_engine,
     swap_policy,
@@ -1146,7 +1147,9 @@ class Gateway:
         503 of a state that ends by itself (rule 15), not an upstream failure."""
         try:
             await provider.supervisor.ensure_running()
-        except (CardQueueRefusal, InsufficientHostResourcesError) as e:
+        except InsufficientHostResourcesError as e:
+            raise self._insufficient_host_resources(alias, e)
+        except CardQueueRefusal as e:
             raise self._provider_unavailable(alias, e)
         except Exception as e:
             logger.warning("Gateway start of '%s' failed: %s", alias, e)
@@ -1164,6 +1167,10 @@ class Gateway:
     @staticmethod
     def _provider_unavailable(alias: str, refusal: CardQueueRefusal) -> GatewayError:
         return GatewayError(503, f"model '{alias}' is refused: {refusal}", "provider_unavailable")
+
+    @staticmethod
+    def _insufficient_host_resources(alias: str, refusal: InsufficientHostResourcesError) -> GatewayError:
+        return GatewayError(503, f"model '{alias}' is refused: {refusal}", "insufficient_host_resources")
 
     def _refuse_an_unpriced_vendor_alias(self, alias: str, provider: Any) -> str:
         """The currency a vendor alias's ceiling is counted in; an alias this
@@ -1394,6 +1401,9 @@ class Gateway:
             raise
         except Exception as e:
             logger.warning("Gateway call on '%s' failed: %s", alias, e)
+            host_res = insufficient_host_resources_in(e)
+            if host_res is not None:
+                raise self._insufficient_host_resources(alias, host_res)
             refusal = card_queue_refusal_in(e)
             if refusal is not None:
                 # The child went away while the client sat on the semaphore (rule 15).
@@ -1672,6 +1682,9 @@ class Gateway:
                 # when the load ends. A guest agent waits it out; this route
                 # does not.
                 "provider_loading": 503,
+                # Host RAM, Windows commit, or primed CPU cores fell below the
+                # host owner's `[local_engines]` pre-start threshold; do not retry.
+                "insufficient_host_resources": 503,
             }.get(e.code)
             if status is None:
                 raise GatewayError(502, f"peer {peer_id} refused: {e}", "peer_refused")

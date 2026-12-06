@@ -35,6 +35,7 @@ _CPU_SAMPLE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio
 )
 _cpu_primed = False
 _last_cpu_sample_at: Optional[float] = None
+_cpu_sample_seq = 0
 CORE_BUSY_THRESHOLD_PCT = 50.0
 
 _PROC_CPU_LOCK = threading.Lock()
@@ -169,7 +170,7 @@ def read_per_pid_vram_mib() -> Optional[Dict[int, float]]:
 
 def _read_cpu_cores() -> Tuple[Optional[float], Optional[int], Optional[int], Optional[float]]:
     """Return `(cpu_percent, cores_busy, cores_total, cpu_window_s)` without blocking."""
-    global _cpu_primed, _last_cpu_sample_at
+    global _cpu_primed, _last_cpu_sample_at, _cpu_sample_seq
     try:
         import psutil
     except Exception:
@@ -188,6 +189,7 @@ def _read_cpu_cores() -> Tuple[Optional[float], Optional[int], Optional[int], Op
             if isinstance(per_cpu, (list, tuple)) and per_cpu:
                 cores_total = len(per_cpu)
                 _last_cpu_sample_at = now
+                _cpu_sample_seq += 1
                 if not _cpu_primed:
                     _cpu_primed = True
                     return None, None, cores_total, None
@@ -208,6 +210,7 @@ def _read_cpu_cores() -> Tuple[Optional[float], Optional[int], Optional[int], Op
             pct = psutil.cpu_percent(interval=None)
             if pct is not None:
                 _last_cpu_sample_at = now
+                _cpu_sample_seq += 1
                 if not _cpu_primed:
                     _cpu_primed = True
                     return None, None, cores_total, None
@@ -239,7 +242,7 @@ async def sample_primed_cpu_cores(
     psutil_module: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Prime per-CPU counters and sample free/busy cores over a serialized async window."""
-    global _cpu_primed, _last_cpu_sample_at
+    global _cpu_primed, _last_cpu_sample_at, _cpu_sample_seq
     failed = {
         "ok": False,
         "cpu_percent": None,
@@ -265,38 +268,53 @@ async def sample_primed_cpu_cores(
 
     async with sample_lock:
         try:
-            with _CPU_LOCK:
-                primed = ps.cpu_percent(interval=None, percpu=True)
-                if _extract_finite_per_cpu(primed) is None:
-                    return failed
-                t0 = time.monotonic()
-                _cpu_primed = True
-                _last_cpu_sample_at = t0
+            # Retry once if an uncoordinated `[RESOURCE]` `_read_cpu_cores()` snapshot resets
+            # psutil's baseline mid-sleep; if interrupted again, report the actual elapsed span.
+            for attempt in range(2):
+                with _CPU_LOCK:
+                    primed = ps.cpu_percent(interval=None, percpu=True)
+                    if _extract_finite_per_cpu(primed) is None:
+                        return failed
+                    t0 = time.monotonic()
+                    _cpu_primed = True
+                    _last_cpu_sample_at = t0
+                    _cpu_sample_seq += 1
+                    seq0 = _cpu_sample_seq
 
-            if window_s > 0:
-                await (sleep or asyncio.sleep)(window_s)
+                if window_s > 0:
+                    await (sleep or asyncio.sleep)(window_s)
 
-            with _CPU_LOCK:
-                measured = ps.cpu_percent(interval=None, percpu=True)
-                vals = _extract_finite_per_cpu(measured)
-                if vals is None:
-                    return failed
-                t1 = time.monotonic()
-                _cpu_primed = True
-                _last_cpu_sample_at = t1
+                with _CPU_LOCK:
+                    interrupted = (_cpu_sample_seq != seq0) or (_last_cpu_sample_at != t0)
+                    if interrupted and attempt == 0 and window_s > 0:
+                        continue
+                    baseline = (
+                        _last_cpu_sample_at
+                        if (interrupted and _last_cpu_sample_at is not None)
+                        else t0
+                    )
+                    measured = ps.cpu_percent(interval=None, percpu=True)
+                    vals = _extract_finite_per_cpu(measured)
+                    if vals is None:
+                        return failed
+                    t1 = time.monotonic()
+                    _cpu_primed = True
+                    _last_cpu_sample_at = t1
+                    _cpu_sample_seq += 1
 
-            cores_total = len(vals)
-            cores_busy = sum(1 for v in vals if v >= CORE_BUSY_THRESHOLD_PCT)
-            return {
-                "ok": True,
-                "cpu_percent": round(sum(vals) / cores_total, 1),
-                "cores_busy": cores_busy,
-                "cores_free": cores_total - cores_busy,
-                "cores_total": cores_total,
-                "window_s": round(max(0.0, t1 - t0), 2),
-            }
+                cores_total = len(vals)
+                cores_busy = sum(1 for v in vals if v >= CORE_BUSY_THRESHOLD_PCT)
+                return {
+                    "ok": True,
+                    "cpu_percent": round(sum(vals) / cores_total, 1),
+                    "cores_busy": cores_busy,
+                    "cores_free": cores_total - cores_busy,
+                    "cores_total": cores_total,
+                    "window_s": round(max(0.0, t1 - baseline), 2),
+                }
         except Exception:
             return failed
+    return failed
 
 
 def _read_swap_mib() -> Tuple[Optional[int], Optional[int]]:

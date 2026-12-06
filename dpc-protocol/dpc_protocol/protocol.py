@@ -101,6 +101,11 @@ REFUSAL_PROVIDER_UNAVAILABLE = "provider_unavailable"
 # waiting, where every `provider_unavailable` is told once and not retried.
 # 503 at the guest's gateway, like `provider_unavailable`.
 REFUSAL_PROVIDER_LOADING = "provider_loading"
+# Host free RAM, Windows commit, or primed CPU cores fell below the host owner's
+# `[local_engines]` pre-start threshold before loading/starting the engine. Unlike
+# `provider_unavailable` / `provider_loading`, this is a host threshold setting
+# that retrying will not clear on its own. 503 without `Retry-After` at gateway.
+REFUSAL_INSUFFICIENT_HOST_RESOURCES = "insufficient_host_resources"
 
 #: The words a host may send today. A receiver reads it to recognise, never to
 #: refuse: a newer host may name a reason this one has no word for, and an
@@ -117,6 +122,7 @@ REFUSAL_CODES = frozenset({
     REFUSAL_MISCONFIGURED,
     REFUSAL_PROVIDER_UNAVAILABLE,
     REFUSAL_PROVIDER_LOADING,
+    REFUSAL_INSUFFICIENT_HOST_RESOURCES,
 })
 
 

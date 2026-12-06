@@ -137,7 +137,13 @@ class MusicEngines:
                 if other.alive():
                     logger.info("music: stopping the idle %s so %s can have the card", other.DISPLAY, engine.DISPLAY)
                     await other.stop("swap")
-            yield engine
+                    if hasattr(engine, "_note_previous_unloaded"):
+                        engine._note_previous_unloaded()
+            try:
+                yield engine
+            finally:
+                if hasattr(engine, "_previous_unloaded_for_start"):
+                    engine._previous_unloaded_for_start = False
 
     async def shutdown(self) -> None:
         """Stop every engine; never raises."""

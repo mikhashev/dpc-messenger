@@ -1726,6 +1726,11 @@ def card_queue_refusal_in(error: Optional[BaseException]) -> Optional[CardQueueR
     return _first_cause_of(error, CardQueueRefusal)
 
 
+def insufficient_host_resources_in(error: Optional[BaseException]) -> Optional[InsufficientHostResourcesError]:
+    """The host pre-start resource threshold refusal behind `error`, or None."""
+    return _first_cause_of(error, InsufficientHostResourcesError)
+
+
 def engine_refusal_in(error: Optional[BaseException]) -> Optional[LlamaServerError]:
     """A local engine's refusal behind `error`, or None: the queue's, the `CardHeldError` of the
     swap off, or `EngineDrainingError`. No model was asked, so its own text says what happened,
@@ -1816,7 +1821,8 @@ def _say_swap(holder: Any, to_alias: str, to_engine: str, *, gave_up: bool = Fal
 
 
 def swap_out_for_a_lease(holder: "LlamaServerSupervisor", lease: Any,
-                         stop_bound: Optional[float]) -> Optional[asyncio.Task]:
+                         stop_bound: Optional[float],
+                         on_unloaded: Optional[Callable[[], None]] = None) -> Optional[asyncio.Task]:
     """A card lease swaps an idle supervisor out by the owner-start rule (ADR-052 section 2.2 item
     12; Mike #70 for music: "if the queue is empty and the server just idles, unload it and take the
     card"). The conditions are `_free_the_card`'s: the swap on, the holder idle by rule 1 and not
@@ -1839,16 +1845,21 @@ def swap_out_for_a_lease(holder: "LlamaServerSupervisor", lease: Any,
     logger.info("%s[%s]: idle; stopping it to free the card for %s ('%s')",
                 holder.ENGINE, holder.alias, getattr(lease, "display", lease.alias), lease.alias)
     # A fresh context: the stop is the holder's, not the request the lease waits for.
-    task = asyncio.get_running_loop().create_task(_stop_for_a_lease(holder, lease, stop_bound),
-                                                  context=contextvars.Context())
+    task = asyncio.get_running_loop().create_task(
+        _stop_for_a_lease(holder, lease, stop_bound, on_unloaded=on_unloaded),
+        context=contextvars.Context(),
+    )
     _SWAP_STOPS.add(task)
     task.add_done_callback(_SWAP_STOPS.discard)
     task.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
     return task
 
 
-async def _stop_for_a_lease(holder: "LlamaServerSupervisor", lease: Any, stop_bound: Optional[float]) -> None:
+async def _stop_for_a_lease(holder: "LlamaServerSupervisor", lease: Any, stop_bound: Optional[float],
+                            on_unloaded: Optional[Callable[[], None]] = None) -> None:
     parked, live_saved = await _stop_holder_for_a_swap(holder, stop_bound)
+    if on_unloaded is not None:
+        on_unloaded()
     _say_swap(holder, lease.alias, lease.ENGINE, gave_up=lease.state == "free", parked=parked,
               live_saved=live_saved)
 
@@ -3295,21 +3306,16 @@ class LlamaServerSupervisor:
             logger.warning("%s[%s]: the load kept for another request failed: %s",
                            self.ENGINE, self.alias, task.exception())
 
-    async def _free_the_card(self, request: Optional[_QueuedRequest]) -> None:
+    async def _free_the_card(self, request: Optional[_QueuedRequest]) -> bool:
         """This alias's start, first in line, with an excluding holder on the card: stop the
         holder once it is no longer busy, within the request's one deadline (ADR-044, amendments
         of 2026-11-02: the idle swap, and the card queue's rules 1, 2, 5, 9 and 13). A busy
-        holder is not marked and not stopped: it serves what it has. Returns when no excluding
-        holder is left, or when the rules say no swap (the caller's `_claim_card` then raises
-        today's refusal); raises the busy refusal when the deadline passes.
-
-        Called right before `_claim_card`. The last holder check, the busy test and the
-        drain mark are one synchronous stretch, and so are the last check and the
-        return: nothing awaits between this method's end and the claim, and nothing can come
-        ahead of this request in line in that stretch, because places only join at the back."""
+        holder is not marked and not stopped: it serves what it has. Returns True if this
+        call directly unloaded or swapped out an excluding holder; False otherwise."""
         if request is None:
-            return
+            return False
         rounds = 0
+        unloaded = False
         # A card lease asked to let go answers; one that refused or could not is asked again after
         # `_LEASE_ASK_AGAIN_S`, at most `_MAX_SWAP_ROUNDS` times, and is then waited for like a busy
         # holder (ADR-052 L6). Such an ask is not one of the rounds: nothing was swapped out.
@@ -3321,7 +3327,7 @@ class LlamaServerSupervisor:
                 if self._draining:
                     raise self._draining_error()  # retired while it waited: no child nobody holds
                 if not swap_policy()[0] and not request.way_back and not request.for_leases:
-                    return  # the switch was thrown during the wait: the claim says today's refusal
+                    return unloaded  # the switch was thrown during the wait: the claim says today's refusal
                 if request.borrows_from is not None and not request.hold.live:
                     raise self._ended_request_refusal()
                 ahead_lease = None if request.for_a_peer else self._earlier_lease_waiter(request)
@@ -3341,11 +3347,11 @@ class LlamaServerSupervisor:
                     continue
                 found = self._blocking_holder()
                 if found is None:
-                    return  # freed, by us or by someone else's stop: not this swap's doing
+                    return unloaded  # freed, by us or by someone else's stop: not this swap's doing
                 holder, state = found
                 lease = _a_lease(holder)
                 if not swap_policy()[0] and not request.way_back and not lease:
-                    return  # with the swap off no engine is stopped: the claim says today's refusal
+                    return unloaded  # with the swap off no engine is stopped: the claim says today's refusal
                 now = _swap_clock()
                 ask_count, ask_again_at = asks.get(holder, (0, 0.0))
                 askable = not lease or (ask_count < _MAX_SWAP_ROUNDS and now >= ask_again_at)
@@ -3375,9 +3381,9 @@ class LlamaServerSupervisor:
                 else:
                     stands_there = _this_request_holds(holder.alias)
                     if stands_there and not request.may_stop_its_own_stand_on(holder.alias):
-                        return  # rule 9: it would wait on itself
+                        return unloaded  # rule 9: it would wait on itself
                     if not stands_there and self._description_may_not_stop(holder):
-                        return  # it took the card while this waited: the claim refuses
+                        return unloaded  # it took the card while this waited: the claim refuses
                     busy = (holder._busy_for_the_card(state, but_for=request.hold) if stands_there
                             else holder._busy_for_the_card(state))
                 # A holder stopping for another reason is waited for like a busy one (decision 1).
@@ -3413,6 +3419,8 @@ class LlamaServerSupervisor:
             outcome = await self._wait_for_the_stop(holder, request)
             if not lease or outcome in ("let_go", "nothing_to_give"):
                 rounds += 1
+            if not lease or outcome == "let_go":
+                unloaded = True
         if self._blocking_holder() is not None:
             # Out of rounds: `_claim_card` names whoever holds the card now. FIFO is what closes
             # the ping-pong, so reaching this means a holder keeps coming back past the line.
@@ -3421,6 +3429,7 @@ class LlamaServerSupervisor:
                 "'%s' holds the card now", self.ENGINE, self.alias, _MAX_SWAP_ROUNDS,
                 self._blocking_holder()[0].alias,
             )
+        return unloaded
 
     async def _wait_for_the_stop(self, holder: Any, request: _QueuedRequest) -> Optional[str]:
         """The stop of a marked holder, as its own task, and this request's wait for it, bounded
@@ -3590,12 +3599,7 @@ class LlamaServerSupervisor:
                 # model's size instead of the engine that holds the card.
                 # Run after `_free_the_card`: unloading an idle holder frees host RAM/commit/CPU first so
                 # the threshold does not false-refuse; if it still fails, neither engine stays loaded.
-                prev_claims = set(_CARD_CLAIMS.keys())
-                prev_swap = _LAST_SWAP
-                await self._free_the_card(request)
-                previous_unloaded = (_LAST_SWAP is not prev_swap) or bool(
-                    prev_claims - set(_CARD_CLAIMS.keys())
-                )
+                previous_unloaded = bool(await self._free_the_card(request))
                 await self._check_host_resources_before_start(previous_unloaded=previous_unloaded)
                 self._claim_card()
                 if request is not None:

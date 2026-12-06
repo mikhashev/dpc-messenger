@@ -347,6 +347,7 @@ class SupervisedEngine:
         self._last_used = time.monotonic()
         self._watch_task: Optional[asyncio.Task] = None
         self._idle_task: Optional[asyncio.Task] = None
+        self._previous_unloaded_for_start: bool = False
         self._hashes = HashCache(music_dir_of(self.dpc_home) / self.IDENTITY_CACHE)
         # One standing on the card per engine (ADR-052 section 3.2): a job, a start by hand and a
         # contender's yield all go through it.
@@ -525,7 +526,7 @@ class SupervisedEngine:
         await self._card_for_a_start()
         await self._start_child()
 
-    async def _card_for_a_start(self, what: Optional[str] = None, *, yields_idle: bool = False) -> None:
+    async def _card_for_a_start(self, what: Optional[str] = None, *, yields_idle: bool = False) -> bool:
         """The grant a start needs, asked for with `wait_s=0` when this engine holds none: granted at
         once on a free card, else `MusicEngineError("card_busy")` naming what holds it. With
         `yields_idle` (a start by hand) idle holders with no queue behind them are let go of first,
@@ -534,7 +535,7 @@ class SupervisedEngine:
         estimate, until the grant or the refusal. Never under a client lock: callers run it before
         `_the_lock` (yue2.cpp before its own start lock too)."""
         if self.card_lease.granted:
-            return
+            return bool(self.card_lease._grant_unloaded_holder)
         try:
             await self.card_lease.acquire(what or f"start of {self.DISPLAY}", wait_s=0, yields_idle=yields_idle,
                                           on_wait=self._show_card_wait if yields_idle else None)
@@ -543,6 +544,7 @@ class SupervisedEngine:
         finally:
             if yields_idle:
                 self._set_card_wait(None)
+        return bool(self.card_lease._grant_unloaded_holder)
 
     def _show_card_wait(self, estimate: Dict[str, Any]) -> None:
         """A start by hand's `on_wait`: what it waits for on the card, in the status the UI shows."""
@@ -563,8 +565,17 @@ class SupervisedEngine:
             except Exception:
                 logger.exception("%s: the state listener failed", self.DISPLAY)
 
+    def _note_previous_unloaded(self) -> None:
+        self._previous_unloaded_for_start = True
+
+    def _consume_previous_unloaded(self) -> bool:
+        unloaded = self._previous_unloaded_for_start or self.card_lease.consume_grant_unloaded_holder()
+        self._previous_unloaded_for_start = False
+        return bool(unloaded)
+
     def _let_go_of_the_card(self, why: str) -> None:
         """The child is gone, or never came: nothing of it is on the card (ADR-052 L8)."""
+        self._previous_unloaded_for_start = False
         self.card_lease.release(why)
 
     async def _start_child(self, *, previous_unloaded: bool = False) -> None:
@@ -583,7 +594,9 @@ class SupervisedEngine:
                 async with async_log_operation_resources(
                     "engine_start", f"{self.PROCESS_LAUNCHER}[{self.DISPLAY}]"
                 ):
-                    await self._start_locked(previous_unloaded=previous_unloaded)
+                    await self._start_locked(
+                        previous_unloaded=previous_unloaded or self._consume_previous_unloaded()
+                    )
             except BaseException:
                 if not self.alive():
                     self._let_go_of_the_card("failed_start")

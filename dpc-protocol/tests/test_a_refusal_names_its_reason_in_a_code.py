@@ -43,7 +43,7 @@ def test_a_served_answer_never_wears_a_code():
     assert payload["status"] == "success" and "code" not in payload
 
 
-def test_the_vocabulary_is_exactly_these_eleven_words():
+def test_the_vocabulary_is_exactly_these_twelve_words():
     """Written out rather than counted, so that adding a word to the frozenset
     is a change somebody has to make here too — and so that the three
     money-shaped refusals are visibly three words and not one (DPTP §3.4,
@@ -63,6 +63,8 @@ def test_the_vocabulary_is_exactly_these_eleven_words():
         "provider_unavailable",
         # DPTP v1.10: the same engine, loading - a wait ends it.
         "provider_loading",
+        # Host pre-start RAM/commit/CPU threshold refusal: do not auto-retry.
+        "insufficient_host_resources",
     }
 
 

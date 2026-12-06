@@ -286,6 +286,7 @@ def test_llama_server_start_refuses_after_free_card_before_spawn_without_rollbac
     assert call_order == ["free_the_card"]
     assert launch_mock.await_count == 0
     assert sup._rollback_due(exc_info.value) is False
+    assert "previously loaded engine was already unloaded" not in str(exc_info.value)
 
     # Neighbor: failed CPU core reading logs cores=? and proceeds when RAM/commit pass.
     monkeypatch.setattr(
@@ -343,9 +344,10 @@ def test_strata_start_refuses_without_latching_failure_and_recovers(
         AsyncMock(return_value=_cpu_ok(free=4)),
     )
 
-    with pytest.raises(InsufficientHostResourcesError, match="Windows free commit"):
+    with pytest.raises(InsufficientHostResourcesError, match="Windows free commit") as strata_exc:
         asyncio.run(sup._start_if_needed(None))
 
+    assert "previously loaded engine was already unloaded" not in str(strata_exc.value)
     assert order == ["free"]
     assert launch_mock.await_count == 0
     assert sup.failure is None
@@ -395,17 +397,18 @@ async def test_music_engines_refuse_low_resources_without_spawn_and_release_card
 
     assert exc_info.value.code == "insufficient_resources"
     assert "free CPU cores 0/8" in exc_info.value.message
+    assert "previously loaded engine was already unloaded" not in exc_info.value.message
     assert spawn_mock.await_count == 0
     assert eng.card_lease.granted is False
     assert eng.status().state == "stopped"
 
 
-def test_doors_map_insufficient_host_resources_to_unavailable():
+def test_doors_map_insufficient_host_resources_to_dedicated_code():
     err = InsufficientHostResourcesError("low resources")
-    assert p2p_coordinator._engine_unavailable_cause(err, strata=False) is True
+    assert p2p_coordinator._insufficient_host_resources_cause(err) is err
     wrapped = RuntimeError("outer")
     wrapped.__cause__ = err
-    assert p2p_coordinator._engine_unavailable_cause(wrapped, strata=True) is True
+    assert p2p_coordinator._insufficient_host_resources_cause(wrapped) is err
 
     gw = object.__new__(gateway.Gateway)
     sup = SimpleNamespace(ensure_running=AsyncMock(side_effect=err))
@@ -413,7 +416,25 @@ def test_doors_map_insufficient_host_resources_to_unavailable():
     with pytest.raises(gateway.GatewayError) as exc_info:
         asyncio.run(gw._wait_for_the_card("strata-local", prov))
     assert exc_info.value.status == 503
-    assert exc_info.value.code == "provider_unavailable"
+    assert exc_info.value.code == "insufficient_host_resources"
+
+    # `_call` unwraps `InsufficientHostResourcesError` from provider wrappers too.
+    gw._core = SimpleNamespace(
+        llm_manager=SimpleNamespace(query=AsyncMock(side_effect=wrapped)),
+    )
+    with pytest.raises(gateway.GatewayError) as call_exc:
+        asyncio.run(
+            gw._call(
+                "strata-local",
+                "owner",
+                SimpleNamespace(),
+                "hi",
+                "caller",
+                None,
+            )
+        )
+    assert call_exc.value.status == 503
+    assert call_exc.value.code == "insufficient_host_resources"
 
 
 @pytest.mark.asyncio
@@ -472,6 +493,7 @@ def test_post_eviction_order_and_machine_threshold_message(monkeypatch):
 
     async def fake_free_evicting(req):
         lss._CARD_CLAIMS.pop("other-alias", None)
+        return True
 
     monkeypatch.setattr(sup, "_free_the_card", fake_free_evicting)
     monkeypatch.setattr(
@@ -530,3 +552,241 @@ async def test_yue2_swap_notes_previous_unloaded_on_prestart_refusal(monkeypatch
     assert stop_calls == [("swap", True)]
     assert exc_info.value.code == "insufficient_resources"
     assert "previously loaded engine was already unloaded" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_p2p_coordinator_sanitizes_host_resource_refusal_and_logs_details(caplog):
+    from tests.test_p2p_coordinator import make_coordinator
+
+    coord, svc = make_coordinator()
+    svc.firewall.can_request_inference.return_value = True
+    svc.llm_manager.providers = {"local_qwen": SimpleNamespace(config={"type": "llamacpp_server"})}
+    detailed = InsufficientHostResourcesError(
+        "Cannot start llama-server[local_qwen]: Windows free commit 1234 of 65536 MiB < minimum 4096 MiB. "
+        "Lower `[local_engines]` min_free_commit_mib (host-machine threshold setting)."
+    )
+    wrapped = RuntimeError("outer")
+    wrapped.__cause__ = detailed
+    svc.llm_manager.query = AsyncMock(side_effect=wrapped)
+
+    with caplog.at_level(logging.WARNING, logger=p2p_coordinator.logger.name):
+        await coord.handle_inference_request("peer-1", "req-host-1", "ping")
+
+    payload = svc.p2p_manager.send_message_to_peer.call_args[0][1]["payload"]
+    assert payload["status"] == "error"
+    assert payload["code"] == "insufficient_host_resources"
+    peer_text = payload["error"]
+    assert "enough free host resources" in peer_text
+    assert "retrying will not resolve it" in peer_text
+    for secret in ("1234", "65536", "4096", "[local_engines]", "min_free_commit_mib"):
+        assert secret not in peer_text
+    assert any("1234" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_primed_cpu_window_handles_intervening_resource_snapshot(monkeypatch):
+    # First interruption mid-sleep triggers one clean retry so the second window is uncorrupted.
+    ps_calls = []
+
+    class _FakePsutil:
+        def cpu_percent(self, interval=None, percpu=True):
+            ps_calls.append(len(ps_calls))
+            return [20.0, 80.0]
+
+    clock = {"now": 100.0}
+    monkeypatch.setattr(resource_snapshot.time, "monotonic", lambda: clock["now"])
+
+    sleeps = {"count": 0}
+
+    async def sleep_interrupted_once(sec):
+        sleeps["count"] += 1
+        clock["now"] += sec * 0.5
+        if sleeps["count"] == 1:
+            # Simulates a background [RESOURCE] snapshot resetting psutil's baseline mid-sleep.
+            import sys
+            monkeypatch.setitem(sys.modules, "psutil", _FakePsutil())
+            resource_snapshot._read_cpu_cores()
+        clock["now"] += sec * 0.5
+
+    res_retry = await resource_snapshot.sample_primed_cpu_cores(
+        window_s=0.2, sleep=sleep_interrupted_once, psutil_module=_FakePsutil()
+    )
+    assert res_retry["ok"] is True
+    assert sleeps["count"] == 2
+    assert res_retry["window_s"] == 0.2
+
+    # Repeated interruption in both sleeps reports the actual shortened span since the [RESOURCE] read.
+    sleeps2 = {"count": 0}
+
+    async def sleep_always_interrupted(sec):
+        sleeps2["count"] += 1
+        clock["now"] += 0.17
+        import sys
+        monkeypatch.setitem(sys.modules, "psutil", _FakePsutil())
+        resource_snapshot._read_cpu_cores()
+        clock["now"] += 0.03
+
+    res_short = await resource_snapshot.sample_primed_cpu_cores(
+        window_s=0.2, sleep=sleep_always_interrupted, psutil_module=_FakePsutil()
+    )
+    assert res_short["ok"] is True
+    assert sleeps2["count"] == 2
+    assert res_short["window_s"] == 0.03
+
+
+@pytest.mark.asyncio
+async def test_free_the_card_ignores_foreign_swap_or_claim_drop(monkeypatch):
+    from dpc_client_core.managers import llama_server_supervisor as lss
+
+    monkeypatch.setattr(engine_prestart, "_BYPASS_FOR_TESTS", False)
+    sup = LlamaServerSupervisor("test-llama", {"model": "m", "gguf_path": "m.gguf"})
+    monkeypatch.setattr(
+        "dpc_client_core.managers.llama_server_supervisor.resolve_binary",
+        lambda cfg: Path("llama-server"),
+    )
+    monkeypatch.setattr(sup, "_clear_unfinished_start", AsyncMock())
+    monkeypatch.setattr(sup, "_await_predecessor", AsyncMock())
+    monkeypatch.setattr(sup, "_claim_card", lambda: None)
+    monkeypatch.setattr(
+        engine_prestart,
+        "read_free_commit_or_physical",
+        lambda: _win_mem(ram_free=512, commit_free=10000),
+    )
+    monkeypatch.setattr(
+        engine_prestart,
+        "sample_primed_cpu_cores",
+        AsyncMock(return_value=_cpu_ok(free=4)),
+    )
+
+    # Foreign swap mutates global _LAST_SWAP & _CARD_CLAIMS without this start's _free_the_card unloading anything.
+    saved_claims = dict(lss._CARD_CLAIMS)
+    saved_swap = lss._LAST_SWAP
+    try:
+        lss._CARD_CLAIMS.clear()
+        foreign = LlamaServerSupervisor("foreign", {"model": "f", "gguf_path": "f.gguf"})
+        lss._CARD_CLAIMS[foreign] = "running"
+
+        async def foreign_free(req):
+            lss._CARD_CLAIMS.pop(foreign, None)
+            lss._LAST_SWAP = {"from": "foreign", "to": "other"}
+            return False
+
+        monkeypatch.setattr(sup, "_free_the_card", foreign_free)
+        with pytest.raises(InsufficientHostResourcesError) as exc_info:
+            await sup._start_if_needed(None)
+        assert "previously loaded engine was already unloaded" not in str(exc_info.value)
+
+        # Now verify real `_free_the_card`: stops a blocking holder -> returns True; no holder -> False.
+        blocker = LlamaServerSupervisor("other", {"model": "o", "gguf_path": "o.gguf"})
+        monkeypatch.setattr(blocker, "_busy_for_the_card", lambda *a, **kw: False)
+        monkeypatch.setattr(blocker, "_begin_swap_drain", lambda _new: None)
+        req = SimpleNamespace(
+            check_still_in_line=lambda: None,
+            way_back=False,
+            for_leases=False,
+            borrows_from=None,
+            for_a_peer=False,
+            may_stop_its_own_stand_on=lambda _a: False,
+            gives_up_its_stand=lambda: None,
+            says_it_waits=lambda: None,
+            give_up_at=float("inf"),
+            came_late=False,
+            place=SimpleNamespace(arrival=1),
+            hold=SimpleNamespace(live=True),
+        )
+        monkeypatch.setattr(lss, "swap_policy", lambda: (True, 10.0))
+        monkeypatch.setattr(sup, "_earlier_lease_waiter", lambda _r: None)
+        monkeypatch.setattr(sup, "_description_may_not_stop", lambda _h: False)
+
+        # Case A: no holder on card -> False.
+        monkeypatch.setattr(sup, "_blocking_holder", lambda: None)
+        assert await LlamaServerSupervisor._free_the_card(sup, req) is False
+
+        # Case B: stops an idle supervisor holder -> True.
+        holders = [(blocker, "running"), None]
+        monkeypatch.setattr(sup, "_blocking_holder", lambda: holders.pop(0) if holders else None)
+        monkeypatch.setattr(sup, "_wait_for_the_stop", AsyncMock(return_value=None))
+        assert await LlamaServerSupervisor._free_the_card(sup, req) is True
+    finally:
+        lss._CARD_CLAIMS.clear()
+        lss._CARD_CLAIMS.update(saved_claims)
+        lss._LAST_SWAP = saved_swap
+
+
+@pytest.mark.asyncio
+async def test_music_card_lease_yield_and_exclusive_note_previous_unloaded(monkeypatch, tmp_path):
+    from dpc_client_core.managers.card_lease import CardLease, _CARD_LEASES
+    from dpc_client_core.music.engines import MusicEngines
+
+    monkeypatch.setattr(engine_prestart, "_BYPASS_FOR_TESTS", False)
+    home = tmp_path / "dpc"
+    free_env(monkeypatch)
+    install_fake_engine(home)
+    eng = make_engine(home)
+
+    monkeypatch.setattr(
+        engine_prestart,
+        "read_free_commit_or_physical",
+        lambda: _win_mem(ram_free=512, commit_free=10000),
+    )
+    monkeypatch.setattr(
+        engine_prestart,
+        "sample_primed_cpu_cores",
+        AsyncMock(return_value=_cpu_ok(free=4)),
+    )
+
+    # 1. Idle lease holder yields ("let_go") during `_card_for_a_start(yields_idle=True)`.
+    async def yield_ok(_why):
+        return "let_go"
+
+    idle_lease = CardLease(
+        "whisper:test-idle", kind="whisper", engine="whisper", display="Whisper test",
+        vram_mib=1024, yield_cost="cheap", on_yield=yield_ok,
+    )
+    idle_lease._grant("warm")
+    try:
+        unloaded = await eng._card_for_a_start("start by hand", yields_idle=True)
+        assert unloaded is True
+        with pytest.raises(MusicEngineError) as exc_info:
+            await eng.start()
+        assert exc_info.value.code == "insufficient_resources"
+        assert "previously loaded engine was already unloaded" in exc_info.value.message
+    finally:
+        eng._let_go_of_the_card("test cleanup")
+        idle_lease.release("test cleanup")
+        _CARD_LEASES.pop("whisper:test-idle", None)
+
+    # 2. Free card -> start() refusal does NOT say an engine was unloaded.
+    unloaded_free = await eng._card_for_a_start("start by hand", yields_idle=True)
+    assert unloaded_free is False
+    try:
+        with pytest.raises(MusicEngineError) as exc_info2:
+            await eng.start()
+        assert exc_info2.value.code == "insufficient_resources"
+        assert "previously loaded engine was already unloaded" not in exc_info2.value.message
+    finally:
+        eng._let_go_of_the_card("test cleanup")
+
+    # 3. `engines.exclusive()` stops an idle sibling music engine -> start() notes unloaded.
+    yue2_env(monkeypatch)
+    install_fake_yue2(home, backbones=("stock",))
+    sibling = make_yue2(home)
+    sibling._proc = SimpleNamespace(pid=999, returncode=None)
+    sibling._state = "running"
+
+    async def sibling_stop(why="swap", **_kw):
+        sibling._proc = None
+        sibling._state = "stopped"
+        return True
+
+    monkeypatch.setattr(sibling, "stop", sibling_stop)
+    pool = MusicEngines({"acestep": eng, "yue2": sibling})
+    await eng._card_for_a_start()
+    try:
+        async with pool.exclusive("acestep", wait=False):
+            with pytest.raises(MusicEngineError) as exc_info3:
+                await eng.start()
+            assert exc_info3.value.code == "insufficient_resources"
+            assert "previously loaded engine was already unloaded" in exc_info3.value.message
+    finally:
+        eng._let_go_of_the_card("test cleanup")

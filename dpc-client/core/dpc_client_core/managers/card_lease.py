@@ -346,6 +346,7 @@ class CardLease:
         self._swap_for: Optional[str] = None
         self._uses: List[_Use] = []
         self._yield_task: Optional[asyncio.Task] = None
+        self._grant_unloaded_holder: bool = False
         _CARD_LEASES[holder] = self
 
     def __repr__(self) -> str:
@@ -483,22 +484,25 @@ class CardLease:
             return await shielded
         return await asyncio.wait_for(shielded, max(0.0, bound - _clock()))
 
-    def _ask_to_let_go(self, contender: str) -> None:
+    def _ask_to_let_go(self, contender: str, *, on_let_go: Optional[Callable[[], None]] = None) -> None:
         """Mark this idle lease for `contender` and start its yield, in one synchronous stretch."""
         self._mark(contender)
         logger.info("card: asked %s to let go for %s", self.display, contender)
-        self._spawn_yield(contender)
+        self._spawn_yield(contender, on_let_go=on_let_go)
 
-    def _spawn_yield(self, contender: str) -> asyncio.Task:
+    def _spawn_yield(self, contender: str, *, on_let_go: Optional[Callable[[], None]] = None) -> asyncio.Task:
         # A fresh context: the yield is the holder's own work, not the contender's request, so it
         # carries neither the contender's card hold nor its peer mark.
-        task = asyncio.get_running_loop().create_task(self._run_yield(contender), context=contextvars.Context())
+        task = asyncio.get_running_loop().create_task(
+            self._run_yield(contender, on_let_go=on_let_go),
+            context=contextvars.Context(),
+        )
         self._yield_task = task
         _YIELDS.add(task)
         task.add_done_callback(_YIELDS.discard)
         return task
 
-    async def _run_yield(self, contender: str) -> YieldOutcome:
+    async def _run_yield(self, contender: str, *, on_let_go: Optional[Callable[[], None]] = None) -> YieldOutcome:
         grant_no = self._grant_no
         why = f"yield for {contender}"
         outcome: Optional[str] = None
@@ -526,6 +530,8 @@ class CardLease:
                 logger.warning("card: %s did not let go for %s: its memory is still held", self.display, contender)
             elif outcome == "refused":
                 logger.info("card: %s refused to let go for %s: in use", self.display, contender)
+            if outcome == "let_go" and on_let_go is not None:
+                on_let_go()
             _settle()
             _wake()
         return outcome  # type: ignore[return-value]
@@ -541,6 +547,7 @@ class CardLease:
         self._starting = False
         self._beside = None
         self._beside_peak = None
+        self._grant_unloaded_holder = False
         _the_card_changed()
         logger.info("card: %s granted (%s)", self.display, what)
         _remember("granted", self, what, waited_s=waited_s)
@@ -568,11 +575,18 @@ class CardLease:
         self._swap_for = None
         self._beside = None
         self._beside_peak = None
+        self._grant_unloaded_holder = False
         _the_card_changed()
         logger.info("card: %s let go (%s), held %.0f s", self.display, why, held)
         _remember("released", self, self._grant_what, why=why, held_s=held)
         _note_changed()
         # The next waiter is granted in this same stretch (L5a point 2).
+
+    def consume_grant_unloaded_holder(self) -> bool:
+        """Return and clear whether acquiring this grant directly unloaded a prior holder."""
+        unloaded = self._grant_unloaded_holder
+        self._grant_unloaded_holder = False
+        return unloaded
         _settle()
         _wake()
 
@@ -824,7 +838,8 @@ class _LeaseWaiter:
 
     __slots__ = ("lease", "what", "arrival", "queued_at", "give_up_at", "wait_s", "for_a_peer", "hold",
                  "opens_a_use", "expected_s", "event", "granted", "use", "made_the_grant", "grant_no",
-                 "out", "asks", "said", "ticket", "vram_mib", "fitted_for", "beside")
+                 "out", "asks", "said", "ticket", "vram_mib", "fitted_for", "beside",
+                 "unloaded_holder", "swapped_supervisors")
 
     def __init__(self, lease: CardLease, what: str, wait_s: Optional[float], opens_a_use: bool,
                  expected_s: Optional[float], ticket: Optional[_Ticket] = None,
@@ -867,6 +882,8 @@ class _LeaseWaiter:
         self.asks: Dict[CardLease, Tuple[int, float]] = {}
         self.said: Optional[Tuple[Any, ...]] = None
         self.ticket = ticket
+        self.unloaded_holder = False
+        self.swapped_supervisors: set = set()
 
     def bound_words(self) -> str:
         return "until cancelled" if math.isinf(self.give_up_at) else f"up to {self.wait_s:g} s"
@@ -931,6 +948,12 @@ def _blockers(waiter: _LeaseWaiter) -> List[Tuple[str, Any, Optional[str]]]:
     return found
 
 
+def _mark_waiter_unloaded(waiter: _LeaseWaiter) -> None:
+    waiter.unloaded_holder = True
+    if waiter.granted and waiter.made_the_grant and waiter.lease._grant_no == waiter.grant_no:
+        waiter.lease._grant_unloaded_holder = True
+
+
 def _proceed(waiter: _LeaseWaiter) -> None:
     """Grant `waiter`, in the stretch of the check that found nothing in its way."""
     lease = waiter.lease
@@ -938,6 +961,9 @@ def _proceed(waiter: _LeaseWaiter) -> None:
         waited = time.time() - waiter.queued_at
         lease._grant(waiter.what, waited_s=waited if waited >= 0.05 else None)
         waiter.made_the_grant = True
+        if not waiter.unloaded_holder and any(h not in _sup._CARD_CLAIMS for h in waiter.swapped_supervisors):
+            waiter.unloaded_holder = True
+        lease._grant_unloaded_holder = bool(waiter.unloaded_holder)
     if waiter.beside is not None and waiter.beside._granted:
         lease._beside = waiter.beside
         lease._beside_peak = max(lease._beside_peak or 0, waiter.vram_mib or 0) or None
@@ -1476,7 +1502,7 @@ def _ask_idle_holders(waiter: _LeaseWaiter, blockers: List[Tuple[str, Any, Optio
         if asks >= _sup._MAX_SWAP_ROUNDS or now < next_at:
             continue
         waiter.asks[holder] = (asks + 1, now + _sup._LEASE_ASK_AGAIN_S)
-        holder._ask_to_let_go(waiter.lease.alias)
+        holder._ask_to_let_go(waiter.lease.alias, on_let_go=lambda w=waiter: _mark_waiter_unloaded(w))
 
 
 def _idle_holders_may_be_let_go(waiter: _LeaseWaiter, blockers: List[Tuple[str, Any, Optional[str]]]) -> bool:
@@ -1528,8 +1554,11 @@ def _swap_idle_engines(waiter: _LeaseWaiter, blockers: List[Tuple[str, Any, Opti
         asks, next_at = waiter.asks.get(holder, (0, 0.0))
         if asks >= _sup._MAX_SWAP_ROUNDS or now < next_at:
             continue
-        if _sup.swap_out_for_a_lease(holder, waiter.lease, stop_bound) is not None:
+        if _sup.swap_out_for_a_lease(
+            holder, waiter.lease, stop_bound, on_unloaded=lambda w=waiter: _mark_waiter_unloaded(w)
+        ) is not None:
             waiter.asks[holder] = (asks + 1, now + _sup._LEASE_ASK_AGAIN_S)
+            waiter.swapped_supervisors.add(holder)
 
 
 def _tell(waiter: _LeaseWaiter, blockers: List[Tuple[str, Any, Optional[str]]],

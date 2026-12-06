@@ -1971,12 +1971,7 @@ class StrataSupervisor(LlamaServerSupervisor):
                 await self._within(request, self._await_predecessor())
                 # Run after `_free_the_card`: unloading an idle holder frees host RAM/commit/CPU first;
                 # if the threshold still refuses, neither engine remains loaded.
-                prev_claims = set(_base._CARD_CLAIMS.keys())
-                prev_swap = _base._LAST_SWAP
-                await self._free_the_card(request)
-                previous_unloaded = (_base._LAST_SWAP is not prev_swap) or bool(
-                    prev_claims - set(_base._CARD_CLAIMS.keys())
-                )
+                previous_unloaded = bool(await self._free_the_card(request))
                 await self._check_host_resources_before_start(previous_unloaded=previous_unloaded)
                 self._claim_card()
                 if request is not None:

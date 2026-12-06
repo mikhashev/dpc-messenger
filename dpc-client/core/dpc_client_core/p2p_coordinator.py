@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 import websockets
 from dpc_protocol.protocol import (
     REFUSAL_IDENTITY_UNPROVED,
+    REFUSAL_INSUFFICIENT_HOST_RESOURCES,
     REFUSAL_PROVIDER_LOADING,
     REFUSAL_PROVIDER_UNAVAILABLE,
     PeerRefused,
@@ -96,6 +97,13 @@ def _engine_unavailable_cause(error: BaseException, strata: bool) -> bool:
                 return True
         seen = seen.__cause__
     return False
+
+
+def _insufficient_host_resources_cause(error: BaseException) -> Optional[BaseException]:
+    """Return the pre-start `InsufficientHostResourcesError` behind `error`, or None."""
+    from .managers.llama_server_supervisor import insufficient_host_resources_in
+
+    return insufficient_host_resources_in(error)
 
 
 class _PeerLeft(Exception):
@@ -1282,6 +1290,20 @@ class P2PCoordinator:
             logger.log(level, "Peer inference refused for %s: %s", peer_id, e)
             await self._send_engine_unavailable(peer_id, request_id, str(e), code=e.code)
         except Exception as e:
+            host_res = _insufficient_host_resources_cause(e)
+            if host_res is not None:
+                # Host RAM/commit/CPU threshold refusal: keep exact MiB and threshold
+                # names in the host owner's log only, and give the peer a machine-readable
+                # non-retryable code with a generic explanation.
+                logger.warning("Peer inference for %s refused by host pre-start resource threshold: %s", peer_id, host_res)
+                await self._send_engine_unavailable(
+                    peer_id,
+                    request_id,
+                    f"This node does not currently have enough free host resources to start '{serving_alias}' "
+                    "(host owner threshold setting; retrying will not resolve it).",
+                    code=REFUSAL_INSUFFICIENT_HOST_RESOURCES,
+                )
+                return
             if _engine_unavailable_cause(e, strata=self._serves_from_strata(serving_alias)):
                 # The other engine holds the card (any local alias), or Strata
                 # refused the peer, went down or answered 503 under the call:
