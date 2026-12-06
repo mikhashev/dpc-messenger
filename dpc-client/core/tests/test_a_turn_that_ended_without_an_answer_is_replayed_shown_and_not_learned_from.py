@@ -170,3 +170,69 @@ async def test_the_live_response_carries_the_records_mark(tmp_path, text, trace,
         assert "turn_end" not in payload
     else:
         assert payload["turn_end"] == on_disk[1]["turn_end"] == expected
+
+
+def _ai_chat_service():
+    from tests.test_an_unknown_window_is_reported_as_unknown_and_never_as_a_number import (
+        _ask,
+        _query_service,
+    )
+
+    service = _query_service({}, limit=50000, count=10)
+    service.send_ai_query = AsyncMock(return_value={
+        "response": "ok", "model": "m", "provider": "p", "compute_host": "dpc-node-a",
+        "tokens_used": 2, "prompt_tokens": 1, "response_tokens": 1, "model_max_tokens": None,
+        "thinking": None, "thinking_tokens": None,
+    })
+    return service, _ask
+
+
+@pytest.mark.asyncio
+async def test_execute_ai_query_returns_ok_without_message_id_when_monitor_has_no_history():
+    service, _ask = _ai_chat_service()
+    assert not hasattr(service.monitor, "message_history")
+    service.monitor.get_message_history = lambda: []
+
+    responses = await _ask(service, compute_host="dpc-node-a", provider="p")
+    assert responses[-1]["status"] == "OK"
+    assert responses[-1]["payload"]["content"] == "ok"
+    assert "message_id" not in responses[-1]["payload"]
+
+
+@pytest.mark.asyncio
+async def test_execute_ai_query_keeps_ok_response_when_reading_message_id_raises():
+    service, _ask = _ai_chat_service()
+    assistant_added = False
+    orig_add = service.monitor.add_message
+
+    def _add(role, content, **fields):
+        nonlocal assistant_added
+        orig_add(role, content, **fields)
+        if role == "assistant":
+            assistant_added = True
+
+    def _flaky_history():
+        if assistant_added:
+            raise RuntimeError("history locked")
+        return list(service.monitor.history)
+
+    service.monitor.add_message = _add
+    service.monitor.get_message_history = _flaky_history
+
+    responses = await _ask(service, compute_host="dpc-node-a", provider="p")
+    assert assistant_added is True
+    assert responses[-1]["status"] == "OK"
+    assert responses[-1]["payload"]["content"] == "ok"
+    assert "message_id" not in responses[-1]["payload"]
+
+
+@pytest.mark.asyncio
+async def test_execute_ai_query_includes_assistant_message_id_when_recorded():
+    service, _ask = _ai_chat_service()
+    service.monitor.add_message = lambda role, content, **fields: service.monitor.history.append(
+        {"id": "ai-msg-42" if role == "assistant" else "u-1", "role": role, "content": content}
+    )
+
+    responses = await _ask(service, compute_host="dpc-node-a", provider="p")
+    assert responses[-1]["status"] == "OK"
+    assert responses[-1]["payload"]["message_id"] == "ai-msg-42"

@@ -12596,10 +12596,18 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 thinking=result.get("thinking"),
                 sender_name=f"AI ({result['model']})" if result.get("model") else None,
             )
-            if monitor.message_history and monitor.message_history[-1].get("role") == "assistant":
-                assistant_id = monitor.message_history[-1].get("id")
-                if assistant_id:
-                    response_payload["message_id"] = assistant_id
+            try:
+                history = (
+                    monitor.get_message_history()
+                    if hasattr(monitor, "get_message_history")
+                    else getattr(monitor, "message_history", None)
+                )
+                if history and isinstance(history[-1], dict) and history[-1].get("role") == "assistant":
+                    assistant_id = history[-1].get("id")
+                    if assistant_id:
+                        response_payload["message_id"] = assistant_id
+            except Exception:
+                logger.debug("Could not read assistant message_id from monitor", exc_info=True)
             logger.debug("AI response added to conversation history (total messages: %d)", len(message_history) + 1)
 
             # Update conversation monitor with inference settings used (for knowledge extraction)
