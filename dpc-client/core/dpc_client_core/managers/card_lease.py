@@ -1954,7 +1954,7 @@ def record_engine_event(
     )
 
 
-def _supervisor_purpose(holder: Any) -> Tuple[str, Optional[str], Optional[str], Optional[str]]:
+def _supervisor_purpose(holder: Any, state: str = "running") -> Tuple[str, Optional[str], Optional[str], Optional[str]]:
     """(purpose, agent_id, conversation_id, peer_id) of a supervised engine on the card."""
     agent_id = conversation_id = peer_id = None
     words: List[str] = []
@@ -1988,7 +1988,7 @@ def _supervisor_purpose(holder: Any) -> Tuple[str, Optional[str], Optional[str],
         claimed_agent, claimed_chat, claimed_peer = getattr(
             holder, "_card_claimed_by", (None, None, None)
         )
-        if getattr(holder, "_in_flight", 0) > 0 or getattr(holder, "_proc", None) is None or not holder.props:
+        if state == "starting" or getattr(holder, "_in_flight", 0) > 0:
             agent_id = agent_id or claimed_agent
             conversation_id = conversation_id or claimed_chat
             peer_id = peer_id or claimed_peer
@@ -2020,7 +2020,7 @@ def _holder_row(holder: Any, state: str) -> Dict[str, Any]:
             "since": holder._since, "eta_s": holder._eta(), "beside": holder.beside,
             "vram_mib": holder.vram_mib,
         }
-    purpose, agent_id, conversation_id, peer_id = _supervisor_purpose(holder)
+    purpose, agent_id, conversation_id, peer_id = _supervisor_purpose(holder, state)
     return {
         "client": holder.alias, "display": f"{holder.ENGINE} '{holder.alias}'", "kind": "inference",
         "engine": holder.ENGINE, "state": state, "busy": holder._busy_for_the_card(state),
@@ -2153,8 +2153,9 @@ def queue_snapshot() -> Dict[str, Any]:
     `free` when nobody does), who waits in order (`waiters`, with `position`, the lease's own wait
     estimate `wait_s` / `wait_known` / `wait_upper_bound`, and `waits_for`), and the last
     `RECENT_MAX` grants, releases and leavings (`recent`, oldest first). A wait that nobody can
-    estimate says `wait_known: false` and `wait_s: null`, never 0 (L10). Read-only: nothing is
-    asked and no number is drawn. It names the owner's chats and agents, so it is for the owner's
+    estimate says `wait_known: false` and `wait_s: null`, never 0 (L10). Nothing is asked and no
+    number is drawn (sweeping an exited supervised child in `_live_claims` may record a 'released'
+    entry and notify listeners). It names the owner's chats and agents, so it is for the owner's
     UI and the owner's own files only. No secrets are in it: aliases, ids, words and times."""
     with _SNAPSHOT_LOCK:
         now, clock = time.time(), _clock()

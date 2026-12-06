@@ -80,7 +80,7 @@ describe('cardLeaseView', () => {
         });
     });
 
-    it('calls an idle holder idle and a supervised engine (no grant time) without a since', () => {
+    it('calls an idle holder idle and omits since when grant time is null', () => {
         const engine = holder({ client: 'qwen27', display: "llama-server 'qwen27'", kind: 'inference',
             busy: false, purpose: 'idle', since: null });
         const view = cardLeaseView(snap({ holders: [engine] }), NOW)!;

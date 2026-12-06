@@ -6240,7 +6240,10 @@ async def test_wake21c_handoff_uses_real_queue_snapshot_client_field_ignores_sel
         await sup_pre.ensure_running()
         _ACTIVE_SUPERVISORS[sup_pre.alias] = sup_pre
         snap_pre = queue_snapshot()
-        assert any(r.get("client") == "local-qwen" and r.get("since") is None for r in snap_pre["holders"])
+        assert any(
+            r.get("client") == "local-qwen" and isinstance(r.get("since"), float) and r["since"] > 0
+            for r in snap_pre["holders"]
+        )
         coord._arm_handoff("agent-1", "local-qwen")
         assert coord._other_card_activity_present() is False
 
