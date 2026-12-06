@@ -3588,8 +3588,15 @@ class LlamaServerSupervisor:
                 await self._within(request, self._await_predecessor())
                 # Before the ladder: its free-VRAM refusal would otherwise name the
                 # model's size instead of the engine that holds the card.
+                # Run after `_free_the_card`: unloading an idle holder frees host RAM/commit/CPU first so
+                # the threshold does not false-refuse; if it still fails, neither engine stays loaded.
+                prev_claims = set(_CARD_CLAIMS.keys())
+                prev_swap = _LAST_SWAP
                 await self._free_the_card(request)
-                await self._check_host_resources_before_start()
+                previous_unloaded = (_LAST_SWAP is not prev_swap) or bool(
+                    prev_claims - set(_CARD_CLAIMS.keys())
+                )
+                await self._check_host_resources_before_start(previous_unloaded=previous_unloaded)
                 self._claim_card()
                 if request is not None:
                     request.passes()  # in the stretch of the claim: the next place reads it as busy
@@ -3659,12 +3666,14 @@ class LlamaServerSupervisor:
         except Exception:
             logger.warning("could not offer the %s download", fetcher.DOWNLOAD_NAME, exc_info=True)
 
-    async def _check_host_resources_before_start(self) -> None:
+    async def _check_host_resources_before_start(self, *, previous_unloaded: bool = False) -> None:
         engine = f"{self.ENGINE}[{self.alias}]"
         result = await engine_prestart.check_engine_prestart_resources(engine)
         if result is not None and not result.allowed:
             raise InsufficientHostResourcesError(
-                engine_prestart.format_refusal_message(engine, result)
+                engine_prestart.format_refusal_message(
+                    engine, result, previous_unloaded=previous_unloaded
+                )
             )
 
     def _fault_is_oom(self, error: BaseException) -> bool:

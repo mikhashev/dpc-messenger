@@ -48,7 +48,9 @@ from .loop_clients import LoopClients
 from ..managers import kv_snapshots
 from ..managers import llama_server_supervisor as _llama_server_supervisor_module
 from ..managers.llama_server_supervisor import DEFAULTS as SUPERVISOR_DEFAULTS
-from ..managers.llama_server_supervisor import CardHeldError, LlamaServerSupervisor, PinNotInstalledError, card_holders
+from ..managers.llama_server_supervisor import (
+    CardHeldError, InsufficientHostResourcesError, LlamaServerSupervisor, PinNotInstalledError, card_holders,
+)
 from ..managers.llama_server_supervisor import current_card_hold, peer_being_served
 from ..managers.llama_server_supervisor import gguf_effort_dictionary, gguf_integer_keys
 from ..managers.llama_server_supervisor import on_the_owner_loop, stop_by_hand, take_card_queue_place
@@ -1095,7 +1097,10 @@ class LlamaServerProvider(DeepSeekProvider):
         stays held until a person acts (ADR-044 point 4), and so is a pin that
         is not installed: only the owner's download brings it. A second generation
         after a stream broke would write its text behind the first's."""
-        if isinstance(error, (CardHeldError, PinNotInstalledError, _StreamBrokenAfterADelta)):
+        if isinstance(
+            error,
+            (CardHeldError, InsufficientHostResourcesError, PinNotInstalledError, _StreamBrokenAfterADelta),
+        ):
             return False
         if isinstance(error, _StreamBrokenBeforeADelta):
             return True

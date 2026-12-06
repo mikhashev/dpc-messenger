@@ -11,13 +11,16 @@ loaded lazily when read). Every reader is defensive and never raises or spawns
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
+import math
 import os
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+import weakref
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +30,9 @@ _NVML_LOCK = threading.Lock()
 _NVML_LIBRARIES: Dict[str, Any] = {}
 
 _CPU_LOCK = threading.Lock()
+_CPU_SAMPLE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
 _cpu_primed = False
 _last_cpu_sample_at: Optional[float] = None
 CORE_BUSY_THRESHOLD_PCT = 50.0
@@ -210,6 +216,87 @@ def _read_cpu_cores() -> Tuple[Optional[float], Optional[int], Optional[int], Op
             pass
 
     return None, None, cores_total, None
+
+
+def _extract_finite_per_cpu(raw: Any) -> Optional[Tuple[float, ...]]:
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    vals = []
+    for item in raw:
+        if isinstance(item, bool):
+            return None
+        num = float(item)
+        if not math.isfinite(num):
+            return None
+        vals.append(num)
+    return tuple(vals)
+
+
+async def sample_primed_cpu_cores(
+    *,
+    window_s: float = 0.2,
+    sleep: Optional[Callable[[float], Awaitable[None]]] = None,
+    psutil_module: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Prime per-CPU counters and sample free/busy cores over a serialized async window."""
+    global _cpu_primed, _last_cpu_sample_at
+    failed = {
+        "ok": False,
+        "cpu_percent": None,
+        "cores_busy": None,
+        "cores_free": None,
+        "cores_total": None,
+        "window_s": None,
+    }
+    ps = psutil_module
+    if ps is None:
+        try:
+            import psutil as _psutil
+
+            ps = _psutil
+        except Exception:
+            return failed
+
+    loop = asyncio.get_running_loop()
+    sample_lock = _CPU_SAMPLE_LOCKS.get(loop)
+    if sample_lock is None:
+        sample_lock = asyncio.Lock()
+        _CPU_SAMPLE_LOCKS[loop] = sample_lock
+
+    async with sample_lock:
+        try:
+            with _CPU_LOCK:
+                primed = ps.cpu_percent(interval=None, percpu=True)
+                if _extract_finite_per_cpu(primed) is None:
+                    return failed
+                t0 = time.monotonic()
+                _cpu_primed = True
+                _last_cpu_sample_at = t0
+
+            if window_s > 0:
+                await (sleep or asyncio.sleep)(window_s)
+
+            with _CPU_LOCK:
+                measured = ps.cpu_percent(interval=None, percpu=True)
+                vals = _extract_finite_per_cpu(measured)
+                if vals is None:
+                    return failed
+                t1 = time.monotonic()
+                _cpu_primed = True
+                _last_cpu_sample_at = t1
+
+            cores_total = len(vals)
+            cores_busy = sum(1 for v in vals if v >= CORE_BUSY_THRESHOLD_PCT)
+            return {
+                "ok": True,
+                "cpu_percent": round(sum(vals) / cores_total, 1),
+                "cores_busy": cores_busy,
+                "cores_free": cores_total - cores_busy,
+                "cores_total": cores_total,
+                "window_s": round(max(0.0, t1 - t0), 2),
+            }
+        except Exception:
+            return failed
 
 
 def _read_swap_mib() -> Tuple[Optional[int], Optional[int]]:

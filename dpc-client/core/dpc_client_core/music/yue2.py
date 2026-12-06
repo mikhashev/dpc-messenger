@@ -915,6 +915,7 @@ class Yue2Server(SupervisedEngine):
             as_wanted = self.alive() and self._state == "running" and self._backbone == want                 and set(needed) <= set(self._served_adapters)
             if as_wanted:
                 return
+            swapped_previous = False
             try:
                 if self.alive():
                     why = (f"the {want} backbone (running {self._backbone})" if self._backbone != want
@@ -924,13 +925,15 @@ class Yue2Server(SupervisedEngine):
                     # no contender takes it between them.
                     self.card_lease.mark_starting()
                     await self.stop("swap", keep_the_card=True)
-                # After the stop: on Windows a split the old child still holds open cannot be replaced.
+                    swapped_previous = True
+                # After the stop: on Windows a split the old child still holds open cannot be replaced,
+                # and stopping frees host memory before `_start_child` runs the pre-start threshold check.
                 await asyncio.to_thread(self.prepare_adapters)
                 problem = self.installed_problem(want)
                 if problem:
                     raise MusicEngineError("not_installed", problem)
                 self._next_backbone = want
-                await self._start_child()
+                await self._start_child(previous_unloaded=swapped_previous)
             except BaseException:
                 if not self.alive():
                     self._let_go_of_the_card("failed_start")

@@ -567,7 +567,7 @@ class SupervisedEngine:
         """The child is gone, or never came: nothing of it is on the card (ADR-052 L8)."""
         self.card_lease.release(why)
 
-    async def _start_child(self) -> None:
+    async def _start_child(self, *, previous_unloaded: bool = False) -> None:
         """The start itself, under `_the_lock`, on a grant this engine already holds. A start that
         ends with no child alive lets the card go. A failed start never leaves its child counted as
         alive, a second cancel during its stop included (`_stop_proc`, Zcode #87-4), so the release
@@ -583,22 +583,24 @@ class SupervisedEngine:
                 async with async_log_operation_resources(
                     "engine_start", f"{self.PROCESS_LAUNCHER}[{self.DISPLAY}]"
                 ):
-                    await self._start_locked()
+                    await self._start_locked(previous_unloaded=previous_unloaded)
             except BaseException:
                 if not self.alive():
                     self._let_go_of_the_card("failed_start")
                 raise
 
-    async def _check_host_resources_before_start(self) -> None:
+    async def _check_host_resources_before_start(self, *, previous_unloaded: bool = False) -> None:
         engine = f"{self.PROCESS_LAUNCHER}[{self.DISPLAY}]"
         result = await engine_prestart.check_engine_prestart_resources(engine)
         if result is not None and not result.allowed:
             raise MusicEngineError(
                 "insufficient_resources",
-                engine_prestart.format_refusal_message(engine, result),
+                engine_prestart.format_refusal_message(
+                    engine, result, previous_unloaded=previous_unloaded
+                ),
             )
 
-    async def _start_locked(self) -> None:
+    async def _start_locked(self, *, previous_unloaded: bool = False) -> None:
         self.reload_config()
         problem = self.installed_problem()
         if problem:
@@ -613,7 +615,7 @@ class SupervisedEngine:
             _procreg.get_registry().check_open()
         except _procreg.ProcessRegistryClosed as exc:
             raise MusicEngineError("backend_stopping", str(exc)) from None
-        await self._check_host_resources_before_start()
+        await self._check_host_resources_before_start(previous_unloaded=previous_unloaded)
         self._port = port
         cmd = self.build_command(port)
         self._open_log(cmd)

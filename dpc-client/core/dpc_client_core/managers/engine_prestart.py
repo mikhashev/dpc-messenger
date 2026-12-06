@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import math
-import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, Optional, Sequence, Tuple
 
@@ -111,74 +108,16 @@ def _cpu_read_failed() -> Dict[str, Any]:
     }
 
 
-def _extract_finite_per_cpu(raw: Any) -> Optional[Tuple[float, ...]]:
-    if not isinstance(raw, (list, tuple)) or not raw:
-        return None
-    vals = []
-    for item in raw:
-        if isinstance(item, bool):
-            return None
-        num = float(item)
-        if not math.isfinite(num):
-            return None
-        vals.append(num)
-    return tuple(vals)
-
-
 async def sample_primed_cpu_cores(
     *,
     window_s: float = DEFAULT_CPU_WINDOW_S,
     sleep: Optional[Callable[[float], Awaitable[None]]] = None,
     psutil_module: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Prime psutil's per-CPU delta counter at start and measure load after window_s."""
-    ps = psutil_module
-    if ps is None:
-        try:
-            import psutil as _psutil
-
-            ps = _psutil
-        except Exception:
-            return _cpu_read_failed()
-
-    try:
-        with resource_snapshot._CPU_LOCK:
-            primed = ps.cpu_percent(interval=None, percpu=True)
-            if _extract_finite_per_cpu(primed) is None:
-                return _cpu_read_failed()
-            t0 = time.monotonic()
-            resource_snapshot._cpu_primed = True
-            resource_snapshot._last_cpu_sample_at = t0
-
-        if window_s > 0:
-            await (sleep or asyncio.sleep)(window_s)
-
-        with resource_snapshot._CPU_LOCK:
-            measured = ps.cpu_percent(interval=None, percpu=True)
-            vals = _extract_finite_per_cpu(measured)
-            if vals is None:
-                return _cpu_read_failed()
-            t1 = time.monotonic()
-            resource_snapshot._cpu_primed = True
-            resource_snapshot._last_cpu_sample_at = t1
-
-        cores_total = len(vals)
-        cores_busy = sum(
-            1 for v in vals if v >= resource_snapshot.CORE_BUSY_THRESHOLD_PCT
-        )
-        cores_free = cores_total - cores_busy
-        cpu_percent = round(sum(vals) / cores_total, 1)
-        actual_window_s = round(max(0.0, t1 - t0), 2)
-        return {
-            "ok": True,
-            "cpu_percent": cpu_percent,
-            "cores_busy": cores_busy,
-            "cores_free": cores_free,
-            "cores_total": cores_total,
-            "window_s": actual_window_s,
-        }
-    except Exception:
-        return _cpu_read_failed()
+    """Delegate primed per-CPU sampling to the public resource_snapshot API."""
+    return await resource_snapshot.sample_primed_cpu_cores(
+        window_s=window_s, sleep=sleep, psutil_module=psutil_module
+    )
 
 
 def _fmt_num(value: Optional[int]) -> str:
@@ -348,10 +287,21 @@ async def check_engine_prestart_resources(
     return result
 
 
-def format_refusal_message(engine: str, result: PrestartCheckResult) -> str:
-    """Format a user-facing refusal message for InsufficientHostResourcesError / MusicEngineError."""
+def format_refusal_message(
+    engine: str,
+    result: PrestartCheckResult,
+    *,
+    previous_unloaded: bool = False,
+) -> str:
+    """Format a refusal message naming host thresholds (not transient queue busyness)."""
     reasons_text = "; ".join(result.reasons)
+    unloaded_note = (
+        " The previously loaded engine was already unloaded to free resources before this check."
+        if previous_unloaded
+        else ""
+    )
     return (
-        f"{engine} start refused due to low host resources: {reasons_text} "
-        f"(tune [local_engines] min_free_ram_mib / min_free_commit_mib / min_free_cpu_cores, 0 = off)"
+        f"{engine} start refused by host-machine threshold setting "
+        f"([local_engines] min_free_ram_mib / min_free_commit_mib / min_free_cpu_cores, 0 = off): "
+        f"{reasons_text}.{unloaded_note}"
     )

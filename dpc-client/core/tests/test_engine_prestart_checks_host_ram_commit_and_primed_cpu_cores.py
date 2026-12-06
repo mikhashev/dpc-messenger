@@ -242,7 +242,6 @@ def test_llama_server_start_refuses_after_free_card_before_spawn_without_rollbac
     monkeypatch, caplog
 ):
     monkeypatch.setattr(engine_prestart, "_BYPASS_FOR_TESTS", False)
-    monkeypatch.setattr(engine_prestart.asyncio, "sleep", AsyncMock())
 
     sup = LlamaServerSupervisor("test-llama", {"model": "m", "gguf_path": "m.gguf"})
     call_order = []
@@ -415,3 +414,119 @@ def test_doors_map_insufficient_host_resources_to_unavailable():
         asyncio.run(gw._wait_for_the_card("strata-local", prov))
     assert exc_info.value.status == 503
     assert exc_info.value.code == "provider_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_primed_cpu_windows_are_serialized_and_public_api_used():
+    import inspect
+    from dpc_client_core.providers.llamacpp_server_provider import LlamaServerProvider
+
+    src = inspect.getsource(engine_prestart)
+    for priv in ("_CPU_LOCK", "_cpu_primed", "_last_cpu_sample_at"):
+        assert priv not in src
+
+    err = InsufficientHostResourcesError("low host commit")
+    assert LlamaServerProvider._is_retryable(err) is False
+
+    timeline = []
+    ps = _SeqPsutil([[10.0, 10.0], [20.0, 60.0], [10.0, 10.0], [15.0, 25.0]])
+
+    async def tracked_sleep(sec):
+        timeline.append(("sleep_start", sec))
+        await asyncio.sleep(0)
+        timeline.append(("sleep_end", sec))
+
+    r1, r2 = await asyncio.gather(
+        resource_snapshot.sample_primed_cpu_cores(window_s=0.2, sleep=tracked_sleep, psutil_module=ps),
+        resource_snapshot.sample_primed_cpu_cores(window_s=0.2, sleep=tracked_sleep, psutil_module=ps),
+    )
+    assert timeline == [
+        ("sleep_start", 0.2),
+        ("sleep_end", 0.2),
+        ("sleep_start", 0.2),
+        ("sleep_end", 0.2),
+    ]
+    assert r1["cores_free"] == 1 and r2["cores_free"] == 2
+
+
+def test_post_eviction_order_and_machine_threshold_message(monkeypatch):
+    from dpc_client_core.managers import llama_server_supervisor as lss
+
+    monkeypatch.setattr(engine_prestart, "_BYPASS_FOR_TESTS", False)
+    sup = LlamaServerSupervisor("test-llama", {"model": "m", "gguf_path": "m.gguf"})
+    monkeypatch.setattr(
+        "dpc_client_core.managers.llama_server_supervisor.resolve_binary",
+        lambda cfg: Path("llama-server"),
+    )
+    monkeypatch.setattr(sup, "_clear_unfinished_start", AsyncMock())
+    monkeypatch.setattr(sup, "_await_predecessor", AsyncMock())
+    monkeypatch.setattr(sup, "_claim_card", lambda: None)
+    monkeypatch.setattr(sup, "_launch_auto_kv", AsyncMock(return_value={"started": True}))
+    monkeypatch.setattr(sup, "_launch_pin", lambda launch, fb: launch())
+    monkeypatch.setattr(sup, "_launch_unless_left_alone", lambda coro: coro)
+    monkeypatch.setattr(
+        "dpc_client_core.managers.llama_server_supervisor._free_port", lambda: 18080
+    )
+
+    lss._CARD_CLAIMS["other-alias"] = "llama-server"
+
+    async def fake_free_evicting(req):
+        lss._CARD_CLAIMS.pop("other-alias", None)
+
+    monkeypatch.setattr(sup, "_free_the_card", fake_free_evicting)
+    monkeypatch.setattr(
+        engine_prestart,
+        "read_free_commit_or_physical",
+        lambda: _win_mem(ram_free=512, commit_free=10000),
+    )
+    monkeypatch.setattr(
+        engine_prestart,
+        "sample_primed_cpu_cores",
+        AsyncMock(return_value=_cpu_ok(free=4)),
+    )
+
+    with pytest.raises(InsufficientHostResourcesError) as exc_info:
+        asyncio.run(sup._start_if_needed(None))
+    msg = str(exc_info.value)
+    assert "host-machine threshold setting" in msg
+    assert "previously loaded engine was already unloaded" in msg
+    assert "other-alias" not in lss._CARD_CLAIMS
+
+
+@pytest.mark.asyncio
+async def test_yue2_swap_notes_previous_unloaded_on_prestart_refusal(monkeypatch, tmp_path):
+    monkeypatch.setattr(engine_prestart, "_BYPASS_FOR_TESTS", False)
+    home = tmp_path / "dpc"
+    yue2_env(monkeypatch)
+    install_fake_yue2(home, backbones=("stock", "rs-tw"))
+    eng = make_yue2(home)
+    eng.card_lease._granted = True
+    eng._proc = SimpleNamespace(pid=4321, returncode=None)
+    eng._state = "running"
+    eng._backbone = "stock"
+
+    stop_calls = []
+
+    async def fake_stop(why="stop", *, keep_the_card=False):
+        stop_calls.append((why, keep_the_card))
+        eng._proc = None
+        eng._state = "stopped"
+        return True
+
+    monkeypatch.setattr(eng, "stop", fake_stop)
+    monkeypatch.setattr(
+        engine_prestart,
+        "read_free_commit_or_physical",
+        lambda: _win_mem(ram_free=512, commit_free=10000),
+    )
+    monkeypatch.setattr(
+        engine_prestart,
+        "sample_primed_cpu_cores",
+        AsyncMock(return_value=_cpu_ok(free=4)),
+    )
+
+    with pytest.raises(MusicEngineError) as exc_info:
+        await eng.start(backbone="rs-tw")
+    assert stop_calls == [("swap", True)]
+    assert exc_info.value.code == "insufficient_resources"
+    assert "previously loaded engine was already unloaded" in exc_info.value.message
