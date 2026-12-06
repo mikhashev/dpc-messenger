@@ -5,6 +5,7 @@ import panel from '../components/AgentProgressCollapsible.svelte?raw';
 import list from '../components/ChatMessageList.svelte?raw';
 import core from '../coreService.ts?raw';
 import router from '../panels/MessageRouterPanel.svelte?raw';
+import aiQueryResponse from './aiQueryResponse.ts?raw';
 import page from '../../routes/+page.svelte?raw';
 
 const pressed = {
@@ -141,7 +142,9 @@ describe('the finished message draws them', () => {
 
     it('the 1:1 live answer and the reload both carry them onto the row', () => {
         expect(router).toContain('stopNotesOf(message.payload.stop_notes)');
-        expect(router).toContain('stop_notes: stopNotes ?? m.stop_notes');
+        expect(router).toContain('applyAiQueryResponse(hist,');
+        expect(router).toContain('stopNotes,');
+        expect(aiQueryResponse).toContain('stop_notes: stopNotes ?? m.stop_notes');
         expect(page).toContain('stop_notes: local.stop_notes');
     });
 });

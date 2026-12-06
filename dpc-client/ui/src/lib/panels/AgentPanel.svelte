@@ -15,7 +15,7 @@
     mayDropLiveTextOnCompletion,
   } from '$lib/utils/liveTextHandover';
   import { showNotificationIfBackground } from '$lib/notificationService';
-  import { HISTORY_PAGE_LIMIT, olderThanPage, readerIsAtBottom, setPager, pageFacts, unloadedOlderCount } from '$lib/utils/historyPaging';
+  import { HISTORY_PAGE_LIMIT, mergeReloadedPage, olderThanPage, readerIsAtBottom, setPager, pageFacts, unloadedOlderCount } from '$lib/utils/historyPaging';
   import {
     agentProgress,
     agentProgressClear,
@@ -213,7 +213,7 @@
                   console.warn(`[Agents] Dropped ${formatDedupeDrop(droppedCount, conflictCount)} in history for ${conv_id}`);
                 }
                 pageLen = dedupedMsgs.length;
-                newMap.set(conv_id, dedupedMsgs);
+                newMap.set(conv_id, mergeReloadedPage(localHistory, dedupedMsgs));
                 return newMap;
               });
               console.log(`[Agents] Restored ${histResult.message_count} messages for ${conv_id}`);

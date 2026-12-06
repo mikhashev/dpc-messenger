@@ -16,7 +16,7 @@
   import { cancelOutcome, requestExtraction, type ConsentDecision } from "$lib/extractionConsent";
   import ExtractionConsentDialog from "$lib/components/ExtractionConsentDialog.svelte";
   import { mapBackendMessage, dedupeMessagesById, formatDedupeDrop } from "$lib/utils/messageMapper";
-  import { HISTORY_PAGE_LIMIT, olderThanPage, historyPagers, recordPageReload, resetPager, liveTotalFor, storedMessageCount } from "$lib/utils/historyPaging";
+  import { HISTORY_PAGE_LIMIT, olderThanPage, mergeReloadedPage, historyPagers, recordPageReload, resetPager, liveTotalFor, storedMessageCount } from "$lib/utils/historyPaging";
   import KnowledgeCommitDialog from "$lib/components/KnowledgeCommitDialog.svelte";
   import NewSessionDialog from "$lib/components/NewSessionDialog.svelte";
   import VoteResultDialog from "$lib/components/VoteResultDialog.svelte";
@@ -347,9 +347,8 @@
               if (droppedCount > 0) {
                 console.warn(`[AgentWake] Dropped ${formatDedupeDrop(droppedCount, conflictCount)} in reloaded history for ${state.agent_id}`);
               }
-              // The newest page: older pages the reader scrolled through stay.
-              const olderKept = olderThanPage(newMap.get(state.agent_id) || [], dedupedMsgs);
-              newMap.set(state.agent_id, [...olderKept, ...dedupedMsgs]);
+              // The newest page: older pages and pending placeholders stay.
+              newMap.set(state.agent_id, mergeReloadedPage(newMap.get(state.agent_id) || [], dedupedMsgs));
               return newMap;
             });
           }
@@ -458,10 +457,10 @@
       // sendCommand returns `boolean | Promise<any>`; connected branch is always Promise.
       (sendCommand('get_conversation_history', { conversation_id: reqAgentId, limit: HISTORY_PAGE_LIMIT }) as Promise<any>).then((result: any) => {
         if (result?.status === 'success' && result.messages?.length > 0) {
-          const agentName = $agentsList?.find((a: any) => a.agent_id === activeChatId)?.name || activeChatId;
+          const agentName = $agentsList?.find((a: any) => a.agent_id === reqAgentId)?.name || reqAgentId;
           chatHistories.update(map => {
             const newMap = new Map(map);
-            const localHistory: any[] = newMap.get(activeChatId) || [];
+            const localHistory: any[] = newMap.get(reqAgentId) || [];
             const localById = new Map(localHistory.map((m: any) => [m.id, m]));
             let previousTimestamp: number | undefined;
             const msgs: Message[] = result.messages.map((msg: any, index: number) => {
@@ -469,7 +468,7 @@
               const mapped = mapBackendMessage(msg, {
                 index,
                 totalCount: result.messages.length,
-                identity: { agentSelfId: activeChatId, agentSelfName: agentName, selfNodeId: $nodeStatus?.node_id || '' },
+                identity: { agentSelfId: reqAgentId, agentSelfName: agentName, selfNodeId: $nodeStatus?.node_id || '' },
                 local: local ? { thinking: local.thinking, streamingRaw: local.streamingRaw, tool_calls: local.tool_calls, speed_summary: local.speed_summary, stop_notes: local.stop_notes } : undefined,
                 previousTimestamp,
               });
@@ -478,10 +477,10 @@
             });
             const { kept: dedupedMsgs, droppedCount, conflictCount } = dedupeMessagesById(msgs);
             if (droppedCount > 0) {
-              console.warn(`[ActiveChat] Dropped ${formatDedupeDrop(droppedCount, conflictCount)} in reloaded history for ${activeChatId}`);
+              console.warn(`[ActiveChat] Dropped ${formatDedupeDrop(droppedCount, conflictCount)} in reloaded history for ${reqAgentId}`);
             }
-            // The newest page: older pages the reader scrolled through stay.
-            newMap.set(activeChatId, [...olderThanPage(localHistory, dedupedMsgs), ...dedupedMsgs]);
+            // The newest page: older pages and pending placeholders stay.
+            newMap.set(reqAgentId, mergeReloadedPage(localHistory, dedupedMsgs));
             return newMap;
           });
         }

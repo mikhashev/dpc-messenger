@@ -21,6 +21,7 @@
     fileRequestStatus,
   } from '$lib/coreService';
   import { patchAttachmentsById } from '$lib/utils/attachmentRequest';
+  import { applyAiQueryResponse } from '$lib/utils/aiQueryResponse';
   import { get } from 'svelte/store';
   import { showNotificationIfBackground } from '$lib/notificationService';
 
@@ -420,40 +421,37 @@
 
             // MSG-CHAIN-LIVE-LEAK (S111 full scope): backend now echoes
             // msg_index for both the user prompt and the assistant response.
-            // Frontend added the user message optimistically before the
-            // round-trip, so apply user_msg_index to the user msg immediately
-            // preceding the placeholder.
             const userMsgIndex = message.status === 'OK' ? (message.payload.user_msg_index || 0) : 0;
             const assistantMsgIndex = message.status === 'OK' ? (message.payload.assistant_msg_index || 0) : 0;
-            const placeholderIdx = hist.findIndex((m: any) => m.commandId === responseCommandId);
+            const assistantMessageId =
+              message.status === 'OK' && typeof message.payload.message_id === 'string' && message.payload.message_id
+                ? message.payload.message_id
+                : undefined;
 
-            const next = hist.map((m: any, idx: number) => {
-              if (m.commandId === responseCommandId) {
-                return {
-                  ...m,
-                  sender: newSender,
-                  senderName: agentSenderName,
-                  text: newText,
-                  model: modelName,
-                  msg_index: assistantMsgIndex || m.msg_index || 0,
-                  thinking: thinkingContent,
-                  thinkingTokens: thinkingTokenCount,
-                  thinkingSource,
-                  tool_calls: toolCallsData.length > 0 ? toolCallsData : undefined,
-                  streamingRaw: capturedStreamingText || undefined,
-                  turnEnd,
-                  speed_summary: speedSummary ?? m.speed_summary,
-                  stop_notes: stopNotes ?? m.stop_notes,
-                  commandId: undefined,
-                };
-              }
-              // Tag the optimistic user message that triggered this round
-              if (placeholderIdx > 0 && idx === placeholderIdx - 1 && m.sender === 'user' && !m.msg_index && userMsgIndex) {
-                return { ...m, msg_index: userMsgIndex };
-              }
-              return m;
+            const applied = applyAiQueryResponse(hist, {
+              responseCommandId,
+              sender: newSender,
+              senderName: agentSenderName,
+              text: newText,
+              model: modelName,
+              messageId: assistantMessageId,
+              userMsgIndex,
+              assistantMsgIndex,
+              thinking: thinkingContent,
+              thinkingTokens: thinkingTokenCount,
+              thinkingSource,
+              toolCalls: toolCallsData,
+              streamingRaw: capturedStreamingText || undefined,
+              turnEnd,
+              speedSummary,
+              stopNotes,
             });
-            newMap.set(chatId, next);
+            if (applied.matchedExisting) {
+              console.log(`[execute_ai_query] Enriched existing record for chatId=${chatId}`);
+            } else if (applied.appended) {
+              console.log(`[execute_ai_query] Appended response without placeholder for chatId=${chatId}`);
+            }
+            newMap.set(chatId, applied.messages);
             return newMap;
           });
 

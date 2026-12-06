@@ -14,6 +14,7 @@ import {
     oldestRecordId,
     prependOlderPage,
     olderThanPage,
+    mergeReloadedPage,
     shouldLoadOlder,
     pickAnchorIndex,
     scrollTopKeepingAnchor,
@@ -277,6 +278,37 @@ describe('olderThanPage', () => {
         const existing = [m('a', 1), m('b', 2)];
         expect(olderThanPage(existing, [m('a', 1), m('b', 2)])).toEqual([]);
         expect(olderThanPage(existing, [])).toEqual([]);
+    });
+});
+
+describe('mergeReloadedPage', () => {
+    it('keeps scrolled older pages, the reloaded newest page, and pending placeholders', () => {
+        const existing = [
+            m('a', 1),
+            m('b', 2),
+            m('ph-1', 3, { commandId: 'cmd-1' }),
+            m('ph-img', 4, { pending: true }),
+        ];
+        const page = [m('b', 2), m('c', 2.5)];
+        expect(mergeReloadedPage(existing, page).map((x) => x.id)).toEqual([
+            'a',
+            'b',
+            'c',
+            'ph-1',
+            'ph-img',
+        ]);
+    });
+
+    it('drops a placeholder when the reloaded page already carries that id', () => {
+        const existing = [
+            m('a', 1),
+            m('msg-done', 2, { commandId: 'cmd-1' }),
+        ];
+        const page = [m('a', 1), m('msg-done', 2)];
+        expect(mergeReloadedPage(existing, page).map((x) => x.id)).toEqual([
+            'a',
+            'msg-done',
+        ]);
     });
 });
 

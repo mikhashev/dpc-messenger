@@ -11823,6 +11823,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             # uses these to update the optimistic user message and tag the
             # assistant response with the "#N" badge on first render.
             assistant_msg_index = 0
+            assistant_id = None
             user_msg_index = 0
             # Read off the record, as the index is: the live bubble then says
             # what a reload will say.
@@ -11832,6 +11833,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if monitor and monitor.message_history:
                 if monitor.message_history[-1].get("role") == "assistant":
                     assistant_msg_index = monitor.message_history[-1].get("msg_index", 0)
+                    assistant_id = monitor.message_history[-1].get("id")
                     turn_end = monitor.message_history[-1].get("turn_end")
                     speed_summary = monitor.message_history[-1].get("speed_summary")
                     stop_notes = monitor.message_history[-1].get("stop_notes")
@@ -11859,6 +11861,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     "tool_calls": clip_tool_calls(tool_calls_for_response) if tool_calls_for_response else [],
                     "user_msg_index": user_msg_index,
                     "assistant_msg_index": assistant_msg_index,
+                    **({"message_id": assistant_id} if assistant_id else {}),
                     "context_breakdown": session_state.get("context_breakdown"),
                     **({"turn_end": turn_end} if turn_end else {}),
                     **({"speed_summary": speed_summary} if speed_summary else {}),
@@ -12593,6 +12596,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 thinking=result.get("thinking"),
                 sender_name=f"AI ({result['model']})" if result.get("model") else None,
             )
+            if monitor.message_history and monitor.message_history[-1].get("role") == "assistant":
+                assistant_id = monitor.message_history[-1].get("id")
+                if assistant_id:
+                    response_payload["message_id"] = assistant_id
             logger.debug("AI response added to conversation history (total messages: %d)", len(message_history) + 1)
 
             # Update conversation monitor with inference settings used (for knowledge extraction)

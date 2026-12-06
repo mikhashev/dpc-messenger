@@ -245,6 +245,17 @@ export function olderThanPage<T extends PagedMessage>(existing: T[], page: T[]):
         && typeof m.timestamp === 'number' && m.timestamp < first);
 }
 
+/**
+ * Merge a freshly reloaded newest page into what is on screen: keep scrolled
+ * older pages, place the reloaded page after them, and keep any in-flight
+ * placeholders (`commandId` / `pending`) that the stored page does not cover yet.
+ */
+export function mergeReloadedPage<T extends PagedMessage>(existing: T[], page: T[]): T[] {
+    const pageIds = new Set(page.map((m) => m.id).filter(Boolean));
+    const pending = placeholdersOnly(existing).filter((m) => !m.id || !pageIds.has(m.id));
+    return [...olderThanPage(existing, page), ...page, ...pending];
+}
+
 /** Whether a scroll should ask for the next older page. */
 export function shouldLoadOlder(args: {
     pager: HistoryPager | undefined;

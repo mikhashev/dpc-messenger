@@ -165,6 +165,7 @@ async def test_the_live_response_carries_the_records_mark(tmp_path, text, trace,
     assert payload["content"] == text
     assert payload["user_msg_index"] == on_disk[0]["msg_index"] == 1
     assert payload["assistant_msg_index"] == on_disk[1]["msg_index"] == 2
+    assert payload["message_id"] == on_disk[1]["id"]
     if expected is None:
         assert "turn_end" not in payload
     else:
