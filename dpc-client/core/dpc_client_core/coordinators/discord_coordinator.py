@@ -277,7 +277,10 @@ class DiscordCoordinator:
                 # The manager caches the config name as `_agent_display_name`;
                 # `display_name` never existed on it, so this always sent the id.
                 agent_name = getattr(manager, '_agent_display_name', None) or agent_id
-                await self._echo_response_to_mirror(response, agent_name)
+                last_agent = getattr(manager, "_last_used_agent", None)
+                trace = getattr(last_agent, "_last_trace", None) or {}
+                turn_end = trace.get("turn_end") if isinstance(trace, dict) else None
+                await self._echo_response_to_mirror(response, agent_name, turn_end=turn_end)
                 self._trim_conversation(discord_user_id)
         except Exception as e:
             logger.exception("Discord agent routing error")
@@ -333,14 +336,27 @@ class DiscordCoordinator:
         except Exception as e:
             logger.warning("Failed to mirror Discord message: %s", e)
 
-    async def _echo_response_to_mirror(self, text: str, agent_name: str) -> None:
+    async def _echo_response_to_mirror(
+        self,
+        text: str,
+        agent_name: str,
+        *,
+        turn_end: Optional[str] = None,
+        stopped_by: Optional[str] = None,
+    ) -> None:
         """Echo agent response to the DPC mirror group so the team sees both sides."""
         settings = getattr(self.service, 'settings', None)
         mirror_group_id = settings.get("discord", "mirror_group_id", fallback=None) if settings else None
         if not mirror_group_id:
             return
         try:
-            await self.service.send_group_agent_message(mirror_group_id, agent_name, text)
+            await self.service.send_group_agent_message(
+                mirror_group_id,
+                agent_name,
+                text,
+                turn_end=turn_end,
+                stopped_by=stopped_by,
+            )
         except Exception as e:
             logger.debug("Failed to echo agent response to mirror: %s", e)
 

@@ -10,6 +10,7 @@ import {
     killButtonLabel,
     killButtonTitle,
     killButtonDisabled,
+    shouldResetStopStateOnRoundChange,
 } from './stopButton';
 
 describe('stop and separate kill button state machine', () => {
@@ -55,5 +56,13 @@ describe('stop and separate kill button state machine', () => {
         expect(stopPressDecision('miss', 1000, 2100, 'pointer')).toBe('stop');
         expect(stopPressDecision('error', null, 2100, 'keyboard')).toBe('stop');
         expect(stopButtonTitle('idle', '')).toBe('Stop agent');
+    });
+
+    it('resets stopping/killing when a new run drops the round number, keeps stopping as rounds advance', () => {
+        expect(shouldResetStopStateOnRoundChange(3, 1, 'stopping')).toBe(true);
+        expect(shouldResetStopStateOnRoundChange(2, 0, 'killing')).toBe(true);
+        expect(shouldResetStopStateOnRoundChange(1, 2, 'stopping')).toBe(false);
+        expect(shouldResetStopStateOnRoundChange(1, 2, 'miss')).toBe(true);
+        expect(shouldResetStopStateOnRoundChange(1, 2, 'error')).toBe(true);
     });
 });

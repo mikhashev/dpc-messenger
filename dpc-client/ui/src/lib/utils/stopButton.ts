@@ -11,6 +11,16 @@ export const KILL_TITLE =
 export type StopDecision = 'stop' | 'ignore_repeat' | 'ignore_debounce' | 'ignore';
 export type KillDecision = 'kill' | 'ignore_repeat' | 'ignore_debounce' | 'ignore';
 
+/** Whether a round change should reset the Stop/Kill button state back to idle. */
+export function shouldResetStopStateOnRoundChange(
+    prevRound: number,
+    nextRound: number,
+    state: StopState,
+): boolean {
+    if (nextRound < prevRound) return true;
+    return nextRound !== prevRound && (state === 'miss' || state === 'error');
+}
+
 /** Whether the separate Kill button should be shown beside Stop. */
 export function showKillButton(state: StopState): boolean {
     return state === 'stopping' || state === 'killing';

@@ -26,6 +26,7 @@
         killButtonLabel,
         killButtonTitle,
         killButtonDisabled,
+        shouldResetStopStateOnRoundChange,
         type StopState,
     } from '$lib/utils/stopButton';
 
@@ -139,8 +140,9 @@
             return;
         }
         if (r !== lastRoundSeen) {
+            const prev = lastRoundSeen;
             lastRoundSeen = r;
-            if (stopState === 'miss' || stopState === 'error') {
+            if (shouldResetStopStateOnRoundChange(prev, r, stopState)) {
                 clearKillArmTimer();
                 killArmed = false;
                 stopPressedAt = null;

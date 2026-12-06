@@ -947,62 +947,52 @@ USER_KILLED_MARK = "[The user pressed Stop, then Kill: this turn was ended at on
 # (loop.py `group_stop_post_text`). Text that opens so says the Stop itself.
 STOPPED_TEXT_OPENING = "⚠️ Stopped by"
 COPIED_STOP_NOTICE_FALLBACK = (
-    "No answer this time: the model echoed a stop notice from history (no stop was pressed)."
-)
-_GROUP_STOP_SUMMARY_RE = re.compile(
-    r"^⚠️ Stopped by [^\n]+ — summary of where it stopped:[ \t]*(?:\n\n|\n)?"
+    "No answer this time: the model's reply began with a stop notice and was withheld."
 )
 
 
 def _with_the_stop_mark(record: Dict[str, Any], body: str) -> str:
-    """Replay stopped/killed turns using only the stop mark without any `⚠️ Stopped by` notice."""
+    """Replay stopped/killed turns with the stop mark and any trailing body (without the opening `⚠️ Stopped by` line)."""
     turn_end = record.get("turn_end")
     stripped = body.lstrip()
     if turn_end == "killed":
+        if stripped.startswith(STOPPED_TEXT_OPENING):
+            _, _, tail = stripped.partition("\n")
+            rest = tail.strip()
+            return f"{USER_KILLED_MARK}\n{rest}" if rest else USER_KILLED_MARK
         return USER_KILLED_MARK
     if turn_end == "stopped":
         if not body.strip():
             return USER_STOPPED_MARK
         if stripped.startswith(STOPPED_TEXT_OPENING):
-            match = _GROUP_STOP_SUMMARY_RE.match(stripped)
-            if match:
-                rest = stripped[match.end():].strip()
-                return f"{USER_STOPPED_MARK}\n{rest}" if rest else USER_STOPPED_MARK
-            return USER_STOPPED_MARK
+            _, _, tail = stripped.partition("\n")
+            rest = tail.strip()
+            return f"{USER_STOPPED_MARK}\n{rest}" if rest else USER_STOPPED_MARK
         return f"{USER_STOPPED_MARK}\n{body}"
     if (
         turn_end is None
         and (record.get("role") == "assistant" or record.get("sender_type") == "agent")
         and stripped.startswith(STOPPED_TEXT_OPENING)
     ):
-        match = _GROUP_STOP_SUMMARY_RE.match(stripped)
-        if match:
-            rest = stripped[match.end():].strip()
-            return f"{USER_STOPPED_MARK}\n{rest}" if rest else USER_STOPPED_MARK
-        first_line = stripped.splitlines()[0].lower()
-        return USER_KILLED_MARK if "killed" in first_line else USER_STOPPED_MARK
+        first_line, _, tail = stripped.partition("\n")
+        rest = tail.strip()
+        mark = USER_KILLED_MARK if "killed" in first_line.lower() else USER_STOPPED_MARK
+        return f"{mark}\n{rest}" if rest else mark
     return body
 
 
 def history_body(record: Dict[str, Any]) -> str:
     """The text a history record is replayed with — a function of the record
-    alone, so the same record renders the same bytes on every later turn.
-
-    A record whose turn ended with `turn_end` "failed" holds a provider's or the
-    loop's error, whose body can be a page of HTML or a traceback: only its
-    first line goes back, capped. Every other record is replayed whole, the
-    notice of a stopped, killed, refused or guard-ended turn included — it is
-    the assistant turn that keeps two user turns from standing in a row. A
-    stopped or killed turn carries one line that says the user pressed Stop
-    (`_with_the_stop_mark`)."""
+    alone, so the same record renders the same bytes on every later turn."""
     content = record.get("content", "") or ""
     if record.get("turn_end") == "failed":
         lines = content.strip().splitlines()
         return lines[0][:FAILED_TURN_REPLAY_CHARS] if lines else ""
+    body = _with_the_stop_mark(record, content)
     markers = image_attachment_markers(record) + file_attachment_markers(record)
     if markers:
-        content = (content + "\n\n" if content else "") + "\n".join(markers)
-    return _with_the_stop_mark(record, content)
+        body = (body + "\n\n" if body else "") + "\n".join(markers)
+    return body
 
 
 _MARKER_NAME_CHARS = 80
