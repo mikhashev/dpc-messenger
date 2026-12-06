@@ -914,6 +914,7 @@ class Yue2Server(SupervisedEngine):
         async with self._start_lock():
             as_wanted = self.alive() and self._state == "running" and self._backbone == want                 and set(needed) <= set(self._served_adapters)
             if as_wanted:
+                self._consume_previous_unloaded()
                 return
             swapped_previous = False
             try:

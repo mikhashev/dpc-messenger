@@ -569,9 +569,10 @@ class SupervisedEngine:
         self._previous_unloaded_for_start = True
 
     def _consume_previous_unloaded(self) -> bool:
-        unloaded = self._previous_unloaded_for_start or self.card_lease.consume_grant_unloaded_holder()
+        note_unloaded = self._previous_unloaded_for_start
         self._previous_unloaded_for_start = False
-        return bool(unloaded)
+        lease_unloaded = self.card_lease.consume_grant_unloaded_holder()
+        return bool(note_unloaded or lease_unloaded)
 
     def _let_go_of_the_card(self, why: str) -> None:
         """The child is gone, or never came: nothing of it is on the card (ADR-052 L8)."""
@@ -585,6 +586,7 @@ class SupervisedEngine:
         below runs on every failure that spawned a child."""
         async with self._the_lock():
             if self._running_as_wanted():
+                self._consume_previous_unloaded()
                 return
             if not self.card_lease.granted:
                 # Let go between the card step and the lock (a person's Stop): never load without it.
@@ -594,8 +596,9 @@ class SupervisedEngine:
                 async with async_log_operation_resources(
                     "engine_start", f"{self.PROCESS_LAUNCHER}[{self.DISPLAY}]"
                 ):
+                    consumed_unloaded = self._consume_previous_unloaded()
                     await self._start_locked(
-                        previous_unloaded=previous_unloaded or self._consume_previous_unloaded()
+                        previous_unloaded=previous_unloaded or consumed_unloaded
                     )
             except BaseException:
                 if not self.alive():

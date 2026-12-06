@@ -20,6 +20,7 @@ import pytest
 from dpc_client_core.conversation_monitor import ConversationMonitor
 from dpc_client_core.dpc_agent.context import (
     FAILED_TURN_REPLAY_CHARS,
+    USER_STOPPED_MARK,
     build_llm_messages,
     history_body,
 )
@@ -81,7 +82,8 @@ def test_a_marked_record_is_the_assistants_turn_and_no_two_user_turns_stand_toge
     roles = [t["role"] for t in turns]
     assert roles == ["user", "assistant"] * 3 + ["user"]
     assert all(a != b or a != "user" for a, b in zip(roles, roles[1:]))
-    assert turns[3]["content"].endswith("⚠️ Stopped by user after 2 rounds.")
+    assert turns[3]["content"].endswith(USER_STOPPED_MARK)
+    assert "⚠️ Stopped by" not in turns[3]["content"]
     assert turns[5]["content"].endswith("did not take the request (busy).")
 
 
@@ -92,7 +94,7 @@ def test_a_failed_turn_goes_back_as_its_first_line_capped(tmp_path):
         + ERROR_BODY.splitlines()[0][:FAILED_TURN_REPLAY_CHARS]
     assert "<html>" not in failed and "Traceback" not in failed
     assert history_body(HISTORY[1]) == ERROR_BODY.splitlines()[0][:200]
-    assert history_body(HISTORY[3]) == HISTORY[3]["content"]
+    assert history_body(HISTORY[3]) == USER_STOPPED_MARK
     assert history_body(_rec(7, "assistant", "Ark", "an answer\nover two lines")) \
         == "an answer\nover two lines"
 

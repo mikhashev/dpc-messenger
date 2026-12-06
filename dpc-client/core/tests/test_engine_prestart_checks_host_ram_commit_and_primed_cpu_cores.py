@@ -403,8 +403,11 @@ async def test_music_engines_refuse_low_resources_without_spawn_and_release_card
     assert eng.status().state == "stopped"
 
 
-def test_doors_map_insufficient_host_resources_to_dedicated_code():
-    err = InsufficientHostResourcesError("low resources")
+def test_doors_map_insufficient_host_resources_to_dedicated_code(caplog):
+    err = InsufficientHostResourcesError(
+        "Cannot start strata[strata-local]: Windows free commit 1234 of 65536 MiB < minimum 4096 MiB. "
+        "Lower `[local_engines]` min_free_commit_mib."
+    )
     assert p2p_coordinator._insufficient_host_resources_cause(err) is err
     wrapped = RuntimeError("outer")
     wrapped.__cause__ = err
@@ -413,10 +416,15 @@ def test_doors_map_insufficient_host_resources_to_dedicated_code():
     gw = object.__new__(gateway.Gateway)
     sup = SimpleNamespace(ensure_running=AsyncMock(side_effect=err))
     prov = SimpleNamespace(supervisor=sup)
-    with pytest.raises(gateway.GatewayError) as exc_info:
-        asyncio.run(gw._wait_for_the_card("strata-local", prov))
+    with caplog.at_level(logging.WARNING, logger=gateway.logger.name):
+        with pytest.raises(gateway.GatewayError) as exc_info:
+            asyncio.run(gw._wait_for_the_card("strata-local", prov))
     assert exc_info.value.status == 503
     assert exc_info.value.code == "insufficient_host_resources"
+    for secret in ("1234", "65536", "4096", "[local_engines]", "min_free_commit_mib"):
+        assert secret not in str(exc_info.value)
+    assert "enough free resources" in str(exc_info.value)
+    assert any("1234" in rec.getMessage() for rec in caplog.records)
 
     # `_call` unwraps `InsufficientHostResourcesError` from provider wrappers too.
     gw._core = SimpleNamespace(
@@ -435,6 +443,8 @@ def test_doors_map_insufficient_host_resources_to_dedicated_code():
         )
     assert call_exc.value.status == 503
     assert call_exc.value.code == "insufficient_host_resources"
+    for secret in ("1234", "65536", "4096", "[local_engines]", "min_free_commit_mib"):
+        assert secret not in str(call_exc.value)
 
 
 @pytest.mark.asyncio
@@ -788,5 +798,80 @@ async def test_music_card_lease_yield_and_exclusive_note_previous_unloaded(monke
                 await eng.start()
             assert exc_info3.value.code == "insufficient_resources"
             assert "previously loaded engine was already unloaded" in exc_info3.value.message
+    finally:
+        eng._let_go_of_the_card("test cleanup")
+
+
+@pytest.mark.asyncio
+async def test_card_lease_release_immediately_grants_waiting_contender(monkeypatch):
+    from dpc_client_core.managers import card_lease as cl
+
+    monkeypatch.setattr(cl, "_LEASE_POLL_S", 10.0)
+    monkeypatch.setattr(cl._sup, "_OWNER_LOOP", asyncio.get_running_loop())
+
+    async def refuse_yield(_why):
+        return "refused"
+
+    lease_a = cl.CardLease(
+        "whisper:holder-a", kind="whisper", engine="whisper", display="Holder A",
+        vram_mib=1024, yield_cost="cheap", on_yield=refuse_yield,
+    )
+    lease_b = cl.CardLease(
+        "music:contender-b", kind="music", engine="acestep.cpp", display="Contender B",
+        vram_mib=1024, yield_cost="engine", on_yield=refuse_yield,
+    )
+    lease_a._grant("busy")
+    lease_a.mark_starting()
+    try:
+        acquire_task = asyncio.create_task(lease_b.acquire("contend", wait_s=3.0))
+        # Let contender enter `_LEASE_LINE` and block on its event (10s poll).
+        for _ in range(20):
+            if lease_b._waiters():
+                break
+            await asyncio.sleep(0)
+        assert lease_b._waiters()
+
+        lease_a.release("holder done")
+        # Must settle and wake immediately instead of waiting for `_LEASE_POLL_S` (10s).
+        await asyncio.wait_for(acquire_task, timeout=0.5)
+        assert lease_b.granted is True
+    finally:
+        lease_b.release("test cleanup")
+        lease_a.release("test cleanup")
+        cl._CARD_LEASES.pop("whisper:holder-a", None)
+        cl._CARD_LEASES.pop("music:contender-b", None)
+
+
+@pytest.mark.asyncio
+async def test_music_early_return_clears_previous_unloaded_flag(monkeypatch, tmp_path):
+    monkeypatch.setattr(engine_prestart, "_BYPASS_FOR_TESTS", False)
+    home = tmp_path / "dpc"
+    free_env(monkeypatch)
+    install_fake_engine(home)
+    eng = make_engine(home)
+
+    eng.card_lease._granted = True
+    eng.card_lease._grant_unloaded_holder = True
+    eng._note_previous_unloaded()
+    monkeypatch.setattr(eng, "_running_as_wanted", lambda: True)
+    try:
+        await eng._start_child()
+        assert eng._previous_unloaded_for_start is False
+        assert eng.card_lease._grant_unloaded_holder is False
+
+        monkeypatch.setattr(eng, "_running_as_wanted", lambda: False)
+        monkeypatch.setattr(
+            engine_prestart,
+            "read_free_commit_or_physical",
+            lambda: _win_mem(ram_free=512, commit_free=10000),
+        )
+        monkeypatch.setattr(
+            engine_prestart,
+            "sample_primed_cpu_cores",
+            AsyncMock(return_value=_cpu_ok(free=4)),
+        )
+        with pytest.raises(MusicEngineError) as exc_info:
+            await eng._start_child()
+        assert "previously loaded engine was already unloaded" not in exc_info.value.message
     finally:
         eng._let_go_of_the_card("test cleanup")

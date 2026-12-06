@@ -581,14 +581,14 @@ class CardLease:
         _remember("released", self, self._grant_what, why=why, held_s=held)
         _note_changed()
         # The next waiter is granted in this same stretch (L5a point 2).
+        _settle()
+        _wake()
 
     def consume_grant_unloaded_holder(self) -> bool:
         """Return and clear whether acquiring this grant directly unloaded a prior holder."""
         unloaded = self._grant_unloaded_holder
         self._grant_unloaded_holder = False
         return unloaded
-        _settle()
-        _wake()
 
     @_sup.on_the_owner_loop
     async def acquire(self, what: str, *, wait_s: Optional[float], background: bool = False,

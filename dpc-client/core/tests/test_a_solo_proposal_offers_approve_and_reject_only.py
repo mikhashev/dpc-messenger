@@ -33,6 +33,6 @@ def test_no_telegram_keyboard_offers_request_changes():
 
 def test_the_dialog_hides_request_changes_on_a_solo_proposal():
     text = DIALOG.read_text(encoding="utf-8")
-    button = text.index("handleVote('request_changes')")
+    button = text.index("handleVote('request_changes'")
     guard = text.rfind("{#if !canEdit}", 0, button)
     assert guard != -1 and "{/if}" not in text[guard:button]

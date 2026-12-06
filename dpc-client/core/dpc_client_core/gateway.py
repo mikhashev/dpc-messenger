@@ -1170,7 +1170,13 @@ class Gateway:
 
     @staticmethod
     def _insufficient_host_resources(alias: str, refusal: InsufficientHostResourcesError) -> GatewayError:
-        return GatewayError(503, f"model '{alias}' is refused: {refusal}", "insufficient_host_resources")
+        logger.warning("Gateway start of '%s' refused by host pre-start resource threshold: %s", alias, refusal)
+        return GatewayError(
+            503,
+            f"model '{alias}' cannot start right now: this host does not currently have enough free resources "
+            "(host owner threshold setting; retrying will not resolve it)",
+            "insufficient_host_resources",
+        )
 
     def _refuse_an_unpriced_vendor_alias(self, alias: str, provider: Any) -> str:
         """The currency a vendor alias's ceiling is counted in; an alias this
