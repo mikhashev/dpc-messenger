@@ -264,7 +264,7 @@ async def test_1_to_1_check_back_reuses_kv_snapshot_and_agent_reasoning_effort(m
 
 @pytest.mark.asyncio
 async def test_group_check_back_reuses_kv_snapshot_with_all_stored_messages_and_read_only_monitor(
-    make_stack,
+    make_stack, monkeypatch
 ):
     mgr, sup, completions, folder, get_monitor = await make_stack(reasoning_effort="xhigh")
     grp_mon = get_monitor(GROUP)
@@ -290,6 +290,8 @@ async def test_group_check_back_reuses_kv_snapshot_with_all_stored_messages_and_
     history_len_before = len(grp_mon.get_message_history())
 
     sup._kv_engine_fresh = True
+    load_calls: list[bool] = []
+    monkeypatch.setattr(grp_mon, "load_history", lambda: load_calls.append(True))
     task = SimpleNamespace(
         id="task-group-wake-1",
         task_type="check_back",
@@ -302,6 +304,7 @@ async def test_group_check_back_reuses_kv_snapshot_with_all_stored_messages_and_
     )
     await mgr._agent._execute_task(task)
 
+    assert load_calls == []
     assert kv.status_of(ALIAS)["last_restore"]["outcome"] == kv.RESTORED
     assert [r["file"] for r in sup.restores] == [final_pre]
     assert final_pre in _snapshot_files(folder)
@@ -315,6 +318,44 @@ async def test_group_check_back_reuses_kv_snapshot_with_all_stored_messages_and_
     # Group monitor remained read-only (post went via send_group_agent_message only).
     reloaded = get_monitor(GROUP)
     assert len(reloaded.get_message_history()) == history_len_before
+    mgr.service.send_group_agent_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_group_check_back_uses_service_monitor_without_reloading_open_monitor(
+    make_stack, monkeypatch
+):
+    mgr, _sup, completions, _folder, get_monitor = await make_stack(reasoning_effort="xhigh")
+    grp_mon = get_monitor(GROUP)
+    grp_mon.add_message("user", "saved group msg", sender_node_id=NODE, sender_name="Mike", sender_type="human",
+                        message_id="g-saved")
+    grp_mon.save_history()
+
+    # Live incoming group message not yet flushed to disk must survive check_back.
+    grp_mon.add_message("user", "live incoming group msg not yet flushed", sender_node_id=NODE,
+                        sender_name="Mike", sender_type="human", message_id="g-live")
+
+    def _fail_reload():
+        raise AssertionError("check_back must not call load_history() on an already-open group monitor")
+
+    monkeypatch.setattr(grp_mon, "load_history", _fail_reload)
+    task = SimpleNamespace(
+        id="task-group-wake-live",
+        task_type="check_back",
+        data={
+            "text": "ComfyUI render finished while group chat kept talking",
+            "_reply_conversation_id": GROUP,
+            "_message_source": "group",
+            "_check_back_depth": 1,
+        },
+    )
+    await mgr._agent._execute_task(task)
+
+    wake_msgs = completions.bodies[-1]["messages"]
+    joined = "\n".join(str(m.get("content", "")) for m in wake_msgs)
+    assert "saved group msg" in joined
+    assert "live incoming group msg not yet flushed" in joined
+    assert GROUP not in mgr._agent_monitors
     mgr.service.send_group_agent_message.assert_awaited_once()
 
 

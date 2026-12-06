@@ -1934,32 +1934,15 @@ class DpcAgentManager:
                     record_to_monitor = None
                 await self._broadcast_history_to_ui(conversation_id)
             else:
+                # Reuse the group's live monitor from CoreService (same factory as
+                # ordinary group turns) without calling load_history() on it, so we
+                # never clobber concurrent incoming group messages or drift from
+                # the factory's participants/instruction_set/threshold.
                 try:
-                    service_monitors = getattr(self.service, "conversation_monitors", None)
-                    existing_mon = (
-                        self._agent_monitors.get(conversation_id)
-                        or (service_monitors.get(conversation_id) if isinstance(service_monitors, dict) else None)
-                    )
-                    if existing_mon is not None:
-                        monitor = existing_mon
-                        monitor.load_history()
-                    else:
-                        from dpc_protocol.paths import dpc_home
-                        if (dpc_home() / "conversations" / conversation_id / "history.json").exists():
-                            node_id = getattr(getattr(self.service, "p2p_manager", None), "node_id", "local-user")
-                            monitor = ConversationMonitor(
-                                conversation_id=conversation_id,
-                                participants=[{"node_id": node_id, "name": "User", "context": "local"}],
-                                llm_manager=getattr(self.service, "llm_manager", None),
-                                knowledge_threshold=0.7,
-                                settings=getattr(self.service, "settings", None),
-                                ai_query_func=getattr(self.service, "send_ai_query", None),
-                                auto_detect=False,
-                                instruction_set_name="general",
-                            )
-                            monitor.load_history()
+                    getter = getattr(self.service, "_get_or_create_conversation_monitor", None)
+                    monitor = getter(conversation_id) if callable(getter) else None
                 except Exception as e:
-                    log.warning("Task run in %s: group history not loaded: %s", conversation_id, e)
+                    log.warning("Task run in %s: group monitor unavailable: %s", conversation_id, e)
                     monitor = None
 
             try:
