@@ -1890,37 +1890,120 @@ class DpcAgentManager:
 
     @contextlib.asynccontextmanager
     async def _task_progress_scope(self, conversation_id: str, run: Optional[Dict[str, Any]] = None):
-        """Live activity for a scheduled task run, the way a chat turn has it.
+        """Live activity and full turn context for a scheduled chat or check_back run.
 
-        The agent's task executor enters this around a chat or check_back run:
-        the early thinking line goes up, the run gets progress and text-chunk
-        callbacks bound to the chat it answers in, and the line is cleared when
-        the run ends, whether it answered, failed or was stopped. Its Stop and
-        Kill events are registered as a chat run's are, so `interrupt` reaches it.
-
-        `run` carries the task's `prompt`, `task_type` and `message_source`, and the executor puts
-        the `answer` on it. Outside a group both are recorded in the chat as a
-        chat run's are, and an agent chat is pushed to the UI; a group's record
-        is the post (ADR-031 §3). No prompt means no record.
+        Binds progress, text chunks, Stop/Kill events, conversation history,
+        chat_context, reader_identity, session_state, trigger_message_id and
+        resolved reasoning_effort for process(). Group monitors stay read-only
+        per ADR-031 §3 (the post is the record).
         """
-        self._current_agent_display_name = (
-            self._agent_display_name or self.agent_id or "DPC Agent"
-        )
+        agent_display_name = self._agent_display_name or self.agent_id or "DPC Agent"
+        self._current_agent_display_name = agent_display_name
         self._emit_progress("thinking", conversation_id)
 
         run = run if run is not None else {}
+        is_group = isinstance(conversation_id, str) and conversation_id.startswith("group-")
+        task_type = run.get("task_type") or "chat"
         monitor = None
-        if run.get("prompt") and not conversation_id.startswith("group-"):
-            # A record that cannot be written must not cost the run its answer.
+        record_to_monitor = None
+        recorded_prompt_id = None
+        chat_context = None
+        if run.get("prompt"):
+            if not is_group:
+                # A record that cannot be written must not cost the run its answer.
+                try:
+                    monitor = self._get_or_create_agent_monitor(conversation_id)
+                    self._record_prompt(
+                        monitor, run["prompt"], f"Scheduled {task_type}",
+                        task_type=task_type, message_source=run.get("message_source"),
+                    )
+                    record_to_monitor = monitor
+                    try:
+                        history = (
+                            monitor.get_message_history()
+                            if hasattr(monitor, "get_message_history")
+                            else getattr(monitor, "message_history", None)
+                        )
+                        if history and isinstance(history[-1], dict):
+                            recorded_prompt_id = history[-1].get("id")
+                    except Exception:
+                        recorded_prompt_id = None
+                except Exception as e:
+                    log.warning("Task run in %s: prompt not recorded: %s", conversation_id, e)
+                    monitor = None
+                    record_to_monitor = None
+                await self._broadcast_history_to_ui(conversation_id)
+            else:
+                try:
+                    service_monitors = getattr(self.service, "conversation_monitors", None)
+                    existing_mon = (
+                        self._agent_monitors.get(conversation_id)
+                        or (service_monitors.get(conversation_id) if isinstance(service_monitors, dict) else None)
+                    )
+                    if existing_mon is not None:
+                        monitor = existing_mon
+                        monitor.load_history()
+                    else:
+                        from dpc_protocol.paths import dpc_home
+                        if (dpc_home() / "conversations" / conversation_id / "history.json").exists():
+                            node_id = getattr(getattr(self.service, "p2p_manager", None), "node_id", "local-user")
+                            monitor = ConversationMonitor(
+                                conversation_id=conversation_id,
+                                participants=[{"node_id": node_id, "name": "User", "context": "local"}],
+                                llm_manager=getattr(self.service, "llm_manager", None),
+                                knowledge_threshold=0.7,
+                                settings=getattr(self.service, "settings", None),
+                                ai_query_func=getattr(self.service, "send_ai_query", None),
+                                auto_detect=False,
+                                instruction_set_name="general",
+                            )
+                            monitor.load_history()
+                except Exception as e:
+                    log.warning("Task run in %s: group history not loaded: %s", conversation_id, e)
+                    monitor = None
+
             try:
-                monitor = self._get_or_create_agent_monitor(conversation_id)
-                task_type = run.get("task_type") or "chat"
-                self._record_prompt(monitor, run["prompt"], f"Scheduled {task_type}", task_type=task_type,
-                                    message_source=run.get("message_source"))
+                if is_group:
+                    builder = getattr(self.service, "_group_chat_context", None)
+                    chat_context = builder(conversation_id) if callable(builder) else None
+                else:
+                    asker = run.get("asker")
+                    sender_name = (asker.get("name") if isinstance(asker, dict) else None) or "User"
+                    chat_context = self._one_to_one_chat_context(
+                        conversation_id,
+                        run.get("message_source"),
+                        sender_name,
+                        agent_display_name,
+                        run.get("reply_telegram_chat_id"),
+                    )
             except Exception as e:
-                log.warning("Task run in %s: prompt not recorded: %s", conversation_id, e)
-                monitor = None
-            await self._broadcast_history_to_ui(conversation_id)
+                log.debug("Task run in %s: chat_context unavailable: %s", conversation_id, e)
+                chat_context = None
+
+        reader_identity = {
+            "agent_id": self.agent_id or "",
+            "display_name": agent_display_name,
+            "node_id": getattr(getattr(self.service, "p2p_manager", None), "node_id", "") or "",
+        }
+        try:
+            session_state = self.get_session_state(conversation_id)
+        except Exception as e:
+            log.debug("Task run in %s: session_state unavailable: %s", conversation_id, e)
+            session_state = None
+
+        reasoning_effort, effort_source = self._resolve_reasoning_effort(conversation_id)
+        log.info(
+            "Reasoning effort for %s: %s (source=%s, agent_id=%s)",
+            conversation_id, reasoning_effort or "unresolved",
+            effort_source, self.agent_id or "unset",
+        )
+
+        if not is_group and recorded_prompt_id:
+            trigger_message_id = recorded_prompt_id
+        elif is_group and run.get("task_id"):
+            trigger_message_id = run.get("task_id")
+        else:
+            trigger_message_id = None
 
         def emit_progress_with_context(msg: str, tool: str = None, round: int = None, tool_calls=None, speed=None,
                                        stop_note: str = None):
@@ -1938,17 +2021,28 @@ class DpcAgentManager:
         self._kill_events[conversation_id] = kill_ev
         self._open_stop_notes(conversation_id)
         try:
-            yield {
+            live_kwargs: Dict[str, Any] = {
                 "emit_progress": emit_progress_with_context,
                 "on_stream_chunk": emit_stream_chunk,
                 "stop_event": interrupt_ev,
                 "kill_event": kill_ev,
+                "reasoning_effort": reasoning_effort,
+                "reader_identity": reader_identity,
             }
+            if monitor is not None:
+                live_kwargs["conversation_monitor"] = monitor
+            if session_state is not None:
+                live_kwargs["session_state"] = session_state
+            if chat_context is not None:
+                live_kwargs["chat_context"] = chat_context
+            if trigger_message_id is not None:
+                live_kwargs["trigger_message_id"] = trigger_message_id
+            yield live_kwargs
             # The agent object that ran it: a per-alias agent holds its own trace.
             ran_on = run.get("agent") or self._agent
-            if monitor is not None and "answer" in run and ran_on is not None:
+            if record_to_monitor is not None and "answer" in run and ran_on is not None:
                 try:
-                    self._record_answer(monitor, conversation_id, ran_on, run["answer"], streamed,
+                    self._record_answer(record_to_monitor, conversation_id, ran_on, run["answer"], streamed,
                                         message_source=run.get("message_source"),
                                         attachments=self._take_posted_attachments(ran_on, conversation_id))
                 except Exception as e:

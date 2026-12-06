@@ -1872,9 +1872,15 @@ class DpcAgent:
             run: Dict[str, Any] = {}
             if data.get("_reply_conversation_id"):
                 prompt = data.get("text") or self._convert_task_data_to_prompt(data)
-                run = {"prompt": prompt, "task_type": task.task_type,
-                       "message_source": data.get("_message_source"),
-                       "agent": self}  # whose trace the record reads: a per-alias agent's own
+                run = {
+                    "prompt": prompt,
+                    "task_type": task.task_type,
+                    "task_id": task.id,
+                    "message_source": data.get("_message_source"),
+                    "reply_telegram_chat_id": data.get("_reply_telegram_chat_id"),
+                    "asker": data.get("_asker"),
+                    "agent": self,  # whose trace the record reads: a per-alias agent's own
+                }
             async with scope(conversation_id, run) as live:
                 run["answer"] = await self._execute_task_guarded(task, live)
                 return run["answer"]
