@@ -5,6 +5,7 @@
   import type { Snippet } from 'svelte';
   import { nonDialogTokens, hasComponentBreakdown, nonDialogLabel } from '$lib/utils/nonDialogTokens';
   import { loadedCountText } from '$lib/utils/historyPaging';
+  import { logAction } from '$lib/utils/actionLog';
 
   // Props (Svelte 5 runes mode)
   let {
@@ -216,13 +217,16 @@
 
 <div class="chat-actions">
   {@render leadingActions?.()}
-  <button class="btn-new-chat" onclick={() => onNewSession(showForChatId)} title="Start fresh conversation (current history archived)">
+  <button class="btn-new-chat" onclick={(e) => { logAction('start_session', showForChatId, e); onNewSession(showForChatId); }} title="Start fresh conversation (current history archived)">
     New Session
   </button>
   <button
     class="btn-end-session"
     class:extracting={isExtracting}
-    onclick={() => isExtracting ? onCancelExtraction?.(showForChatId) : onEndSession(showForChatId)}
+    onclick={(e) => {
+      logAction(isExtracting ? 'cancel_extraction' : 'end_session', showForChatId, e);
+      isExtracting ? onCancelExtraction?.(showForChatId) : onEndSession(showForChatId);
+    }}
     disabled={endSessionButtonDisabled}
     title={isExtracting ? "Stop the extraction before the vote starts" : endSessionTitle}
   >

@@ -43,6 +43,7 @@
   import Sidebar from "$lib/components/Sidebar.svelte";
   import NewGroupDialog from "$lib/components/NewGroupDialog.svelte";
   import GroupSettingsDialog from "$lib/components/GroupSettingsDialog.svelte";
+  import { logAction } from "$lib/utils/actionLog";
   import ShellApprovalDialog from "$lib/components/ShellApprovalDialog.svelte";
   import ChatPanel from "$lib/panels/ChatPanel.svelte";
   import AgentPanel from "$lib/panels/AgentPanel.svelte";
@@ -1360,14 +1361,14 @@
                     type="button"
                     class="peer-block-btn"
                     title="Unblock this peer: it may connect again, but groups and firewall rules it was removed from are not restored"
-                    onclick={() => handleUnblockPeer(activeChatId)}
+                    onclick={(e) => { logAction('unblock', activeChatId, e); handleUnblockPeer(activeChatId); }}
                   >Unblock</button>
                 {:else}
                   <button
                     type="button"
                     class="peer-block-btn"
                     title="Block this peer: ends the connection, removes it from groups and deletes the firewall rules that name it"
-                    onclick={() => handleBlockPeer(activeChatId)}
+                    onclick={(e) => { logAction('block', activeChatId, e); handleBlockPeer(activeChatId); }}
                   >Block</button>
                 {/if}
               {/if}
@@ -1771,10 +1772,10 @@
         ? 'Start new session? Current history will be cleared and not saved.'
         : 'Start new session? Current history will be archived.'}</p>
       <div class="confirm-actions">
-        <button class="btn-confirm-yes" onclick={confirmNewSession}>
+        <button class="btn-confirm-yes" onclick={(e) => { logAction('confirm_start_session', pendingNewSessionChatId, e); confirmNewSession(); }}>
           Yes, new session
         </button>
-        <button class="btn-confirm-no" onclick={cancelNewSession}>
+        <button class="btn-confirm-no" onclick={(e) => { logAction('cancel_start_session', pendingNewSessionChatId, e); cancelNewSession(); }}>
           Cancel
         </button>
       </div>

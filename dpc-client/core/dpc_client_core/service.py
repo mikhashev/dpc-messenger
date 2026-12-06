@@ -82,7 +82,11 @@ from .token_cache import TokenCache
 from .connection_status import ConnectionStatus, OperationMode
 from .consensus_manager import ConsensusManager
 from .conversation_monitor import TURN_END_VALUES, ConversationMonitor, Message as ConvMessage
-from .dpc_agent.context import FAILED_TURN_NOTICE
+from .dpc_agent.context import (
+    COPIED_STOP_NOTICE_FALLBACK,
+    FAILED_TURN_NOTICE,
+    STOPPED_TEXT_OPENING,
+)
 from .dpc_agent.loop import group_stop_post_text
 from .conversation_monitor import history_status_for as conversation_monitor_history_status_for
 from .conversation_monitor import live_history_boundary_in
@@ -9215,6 +9219,12 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             # Part of the signed text, as the room's own sign that this is a stop and not an
             # answer. The signed format and DPTP are untouched: it is only text.
             text = group_stop_post_text(text, turn_end, stopped_by or "")
+        elif isinstance(text, str) and text.lstrip().startswith(STOPPED_TEXT_OPENING):
+            logger.warning(
+                "send_group_agent_message: suppressed copied stop notice from %s in %s (turn_end=%r)",
+                agent_name, group_id, turn_end,
+            )
+            text = COPIED_STOP_NOTICE_FALLBACK
 
         import uuid
         message_id = uuid.uuid4().hex[:16]

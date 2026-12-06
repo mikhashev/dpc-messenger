@@ -2,6 +2,7 @@
   import { createEventDispatcher } from 'svelte';
   import { spaceVerdict } from '$lib/utils/downloadSpace';
   import { modelTableSizeText, modelTableSpaceText, strataModelExtrasLine } from '$lib/utils/strataModelDownload';
+  import { logAction } from '$lib/utils/actionLog';
 
   // Props — generic across any download (Whisper, bge-m3, the Camoufox
   // browser binary, ...), so no text below names one source. No numeric
@@ -60,17 +61,20 @@
     freeBytes != null ? `${gb(freeBytes)} GB free on ${volume}` : 'free space not checked'
   ].filter(Boolean).join(', ');
 
-  function handleDownload() {
+  function handleDownload(event?: Event) {
+    logAction('approve', modelName || 'model_download', event);
     dispatch('download', {
       provider_alias: providerAlias
     });
   }
 
-  function handleNotNow() {
+  function handleNotNow(event?: Event) {
+    logAction('reject', modelName || 'model_download', event, 'not_now');
     dispatch('decline', { remember: false });
   }
 
-  function handleDontRemind() {
+  function handleDontRemind(event?: Event) {
+    logAction('reject', modelName || 'model_download', event, 'dont_remind');
     dispatch('decline', { remember: true });
   }
 

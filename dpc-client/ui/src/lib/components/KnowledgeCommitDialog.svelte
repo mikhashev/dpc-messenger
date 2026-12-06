@@ -5,6 +5,7 @@
   import { createEventDispatcher } from 'svelte';
   import type { KnowledgeCommitProposal, KnowledgeEntry } from '$lib/types.js';
   import { getKnowledgeExtractionConfig, saveKnowledgeExtractionConfig } from '$lib/coreService';
+  import { logAction } from '$lib/utils/actionLog';
 
   // Props
   export let proposal: KnowledgeCommitProposal | null = null;
@@ -101,7 +102,8 @@
     } as KnowledgeEntry];
   }
 
-  function handleVote(vote: 'approve' | 'reject' | 'request_changes') {
+  function handleVote(vote: 'approve' | 'reject' | 'request_changes', event?: Event) {
+    logAction('vote', `${proposal?.proposal_id ?? 'proposal'}:${vote}`, event);
     dispatch('vote', {
       proposal_id: proposal?.proposal_id,
       vote,
@@ -384,17 +386,17 @@
       {/if}
 
       <div class="modal-footer">
-        <button class="btn btn-approve" on:click={() => handleVote('approve')}>
+        <button class="btn btn-approve" on:click={(e) => handleVote('approve', e)}>
           Approve
         </button>
         <!-- A solo proposal is fixed with Edit; Request Changes there ended in
              revision_needed with nobody to revise. Mike's call, 2026-11-16. -->
         {#if !canEdit}
-          <button class="btn btn-changes" on:click={() => handleVote('request_changes')}>
+          <button class="btn btn-changes" on:click={(e) => handleVote('request_changes', e)}>
             Request Changes
           </button>
         {/if}
-        <button class="btn btn-reject" on:click={() => handleVote('reject')}>
+        <button class="btn btn-reject" on:click={(e) => handleVote('reject', e)}>
           Reject
         </button>
       </div>

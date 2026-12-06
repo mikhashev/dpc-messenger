@@ -11,6 +11,7 @@
   import { voiceSendButton } from '$lib/utils/groupRecording';
   import { getVisionConfig, saveVisionConfig } from '$lib/coreService';
   import { imageMbOr } from '$lib/utils/featureKeys';
+  import { logAction } from '$lib/utils/actionLog';
 
   // Props (Svelte 5 runes mode)
   let {
@@ -418,8 +419,8 @@
         </label>
       {/if}
       <div class="modal-buttons">
-        <button class="accept-button" onclick={() => onAcceptFile(question ? rememberSender : false)}>Accept</button>
-        <button class="reject-button" onclick={onRejectFile}>Reject</button>
+        <button class="accept-button" onclick={(e) => { logAction('approve', currentFileOffer?.transfer_id || 'file_offer', e); onAcceptFile(question ? rememberSender : false); }}>Accept</button>
+        <button class="reject-button" onclick={(e) => { logAction('reject', currentFileOffer?.transfer_id || 'file_offer', e); onRejectFile(); }}>Reject</button>
       </div>
     </div>
   </div>

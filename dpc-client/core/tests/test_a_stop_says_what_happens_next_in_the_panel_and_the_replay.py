@@ -314,14 +314,14 @@ def test_a_stopped_turns_summary_is_replayed_with_the_line_that_the_user_stopped
 def test_a_killed_turn_is_replayed_as_a_kill_with_no_summary():
     rec = _rec(2, "assistant", "⚠️ Stopped by user after 3 rounds.", turn_end="killed")
 
-    assert history_body(rec) == f"{USER_KILLED_MARK}\n⚠️ Stopped by user after 3 rounds."
+    assert history_body(rec) == USER_KILLED_MARK
     assert USER_KILLED_MARK == \
         "[The user pressed Stop, then Kill: this turn was ended at once, with no summary.]"
 
 
 def test_a_stop_text_that_already_says_so_gets_no_second_line():
     text = "⚠️ Stopped by user after 2 rounds."
-    assert history_body(_rec(2, "assistant", text, turn_end="stopped")) == text
+    assert history_body(_rec(2, "assistant", text, turn_end="stopped")) == USER_STOPPED_MARK
 
 
 def test_an_answer_and_the_other_ends_are_replayed_as_before():
@@ -383,8 +383,9 @@ def test_nothing_else_is_touched_and_a_text_is_never_marked_twice():
 
 def test_the_replay_adds_no_second_mark_to_the_new_first_line():
     text = group_stop_post_text(SUMMARY, "stopped", "Mike")
-    assert history_body(_rec(2, "assistant", text, turn_end="stopped")) == text
-    assert USER_STOPPED_MARK not in history_body(_rec(2, "assistant", text, turn_end="stopped"))
+    replayed = history_body(_rec(2, "assistant", text, turn_end="stopped"))
+    assert replayed == f"{USER_STOPPED_MARK}\n{SUMMARY}"
+    assert "⚠️ Stopped by" not in replayed
     # and a summary without it still gets the mark, as before
     assert history_body(_rec(2, "assistant", SUMMARY, turn_end="stopped")).startswith(USER_STOPPED_MARK)
 

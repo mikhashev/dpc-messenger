@@ -9,11 +9,13 @@
     import { pendingShellApprovals, shellExecutionResults } from "$lib/services/shellApproval";
     import { sendCommand } from "$lib/coreService";
     import { askerLine } from "$lib/utils/scheduleApprovalText";
+    import { logAction } from "$lib/utils/actionLog";
 
     const MAX_VISIBLE_CARDS = 3;
     const RESULT_DISPLAY_MS = 8000;
 
-    async function approve(requestId: string, addToWhitelist = false) {
+    async function approve(requestId: string, addToWhitelist = false, event?: Event) {
+        logAction(addToWhitelist ? 'approve_whitelist' : 'approve', requestId, event);
         pendingShellApprovals.update(list => list.filter(r => r.request_id !== requestId));
         await sendCommand("shell_approve_command", {
             request_id: requestId,
@@ -21,7 +23,8 @@
         });
     }
 
-    async function reject(requestId: string) {
+    async function reject(requestId: string, event?: Event) {
+        logAction('reject', requestId, event);
         pendingShellApprovals.update(list => list.filter(r => r.request_id !== requestId));
         await sendCommand("shell_reject_command", {
             request_id: requestId,
@@ -105,7 +108,7 @@
                 <div class="approval-actions">
                     <button
                         class="btn-approve"
-                        on:click={() => approve(request.request_id)}
+                        on:click={(e) => approve(request.request_id, false, e)}
                     >
                         ✓ Approve
                     </button>
@@ -113,14 +116,14 @@
                         <!-- A stranger's request does not widen what runs unasked. -->
                         <button
                             class="btn-whitelist"
-                            on:click={() => approve(request.request_id, true)}
+                            on:click={(e) => approve(request.request_id, true, e)}
                         >
                             ✓ Approve + Whitelist
                         </button>
                     {/if}
                     <button
                         class="btn-reject"
-                        on:click={() => reject(request.request_id)}
+                        on:click={(e) => reject(request.request_id, e)}
                     >
                         ✕ Reject
                     </button>

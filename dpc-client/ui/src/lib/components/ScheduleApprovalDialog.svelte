@@ -6,6 +6,7 @@
 <script lang="ts">
   import { pendingScheduleApprovals, respondToScheduleRequest } from '$lib/services/scheduleApproval';
   import { approvalView } from '$lib/utils/scheduleApprovalText';
+  import { logAction } from '$lib/utils/actionLog';
 
   // Only the oldest is shown: two of these stacked is a decision no one reads.
   $: request = $pendingScheduleApprovals[0] ?? null;
@@ -31,10 +32,10 @@
     </dl>
 
     <div class="actions">
-      <button class="allow" on:click={() => respondToScheduleRequest(request.request_id, true)}>
+      <button class="allow" on:click={(e) => { logAction('approve', request.request_id, e); respondToScheduleRequest(request.request_id, true); }}>
         {view.approveLabel}
       </button>
-      <button class="deny" on:click={() => respondToScheduleRequest(request.request_id, false)}>
+      <button class="deny" on:click={(e) => { logAction('reject', request.request_id, e); respondToScheduleRequest(request.request_id, false); }}>
         {view.refuseLabel}
       </button>
     </div>

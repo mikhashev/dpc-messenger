@@ -1,6 +1,8 @@
 <!-- ExtractionConsentDialog.svelte - the question Extract Knowledge asks before a conversation
      leaves this machine, with the "Don't ask again" box (pattern of FileTransferUI's offer dialog). -->
 <script lang="ts">
+  import { logAction } from '$lib/utils/actionLog';
+
   let {
     question = null,
     onAnswer,
@@ -18,7 +20,7 @@
 </script>
 
 {#if question}
-  <div class="modal-overlay" role="presentation" onkeydown={(e) => e.key === 'Escape' && onAnswer(false, false)}>
+  <div class="modal-overlay" role="presentation" onkeydown={(e) => { if (e.key === 'Escape') { logAction('reject', 'extraction_consent', e); onAnswer(false, false); } }}>
     <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="extraction-consent-title" tabindex="-1">
       <h3 id="extraction-consent-title">Extract Knowledge</h3>
       <p class="question">{question.text}</p>
@@ -27,8 +29,8 @@
         {question.rememberLabel}
       </label>
       <div class="modal-buttons">
-        <button class="accept-button" onclick={() => onAnswer(true, remember)}>Continue</button>
-        <button class="reject-button" onclick={() => onAnswer(false, false)}>Cancel</button>
+        <button class="accept-button" onclick={(e) => { logAction('approve', 'extraction_consent', e); onAnswer(true, remember); }}>Continue</button>
+        <button class="reject-button" onclick={(e) => { logAction('reject', 'extraction_consent', e); onAnswer(false, false); }}>Cancel</button>
       </div>
     </div>
   </div>

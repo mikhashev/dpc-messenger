@@ -9,6 +9,7 @@
   import { createEventDispatcher } from 'svelte';
   import { getConversationSettings, nodeStatus, setConversationPersistHistory, updateGroupTopic } from '$lib/coreService';
   import { voiceMemoryNote } from '$lib/utils/voiceMemoryExtra';
+  import { logAction } from '$lib/utils/actionLog';
   import {
     GROUP_SETTINGS_WINDOW,
     clampRect,
@@ -531,13 +532,13 @@
             <p class="danger-hint">
               Deleting the group removes its messages and data for every member.
             </p>
-            <button class="btn-danger" on:click={handleDeleteGroup}>Delete group</button>
+            <button class="btn-danger" on:click={(e) => { logAction('delete', group?.group_id, e); handleDeleteGroup(); }}>Delete group</button>
           {:else}
             <p class="danger-hint">
               Leaving deletes this group's history and received files from this device only.
               Other members keep theirs.
             </p>
-            <button class="btn-danger" on:click={handleLeaveGroup}>Leave group</button>
+            <button class="btn-danger" on:click={(e) => { logAction('leave_group', group?.group_id, e); handleLeaveGroup(); }}>Leave group</button>
           {/if}
         </div>
       </div>

@@ -32,7 +32,8 @@ from .utils import (
     load_agent_config,
 )
 from .context import (
-    STOPPED_TEXT_OPENING, CompactionState, apply_compaction, context_reserve_of,
+    COPIED_STOP_NOTICE_FALLBACK, STOPPED_TEXT_OPENING, USER_KILLED_MARK, USER_STOPPED_MARK,
+    CompactionState, apply_compaction, context_reserve_of,
     estimate_messages_tokens, text_of_messages,
 )
 from . import prompt_divergence
@@ -884,10 +885,34 @@ _LEADING_HISTORY_MARKERS = re.compile(rf"^(?:\s*{_HISTORY_MARKER})+\s*")
 _DANGLING_MARKER = re.compile(r"^\*{0,2}\[#\d*[^\]\n]*$")
 
 
+_LEADING_STOP_MARKS = (USER_STOPPED_MARK, USER_KILLED_MARK)
+
+
 def _without_history_markers(content: str) -> str:
     """The front markers removed. Silent — `_strip_history_markers` is the one
     that reports, and `_is_answerless` must be free to ask without narrating."""
-    return _LEADING_HISTORY_MARKERS.sub("", content or "", count=1)
+    text = content or ""
+    while True:
+        updated = _LEADING_HISTORY_MARKERS.sub("", text, count=1)
+        stripped_lead = updated.lstrip()
+        for mark in _LEADING_STOP_MARKS:
+            if stripped_lead.startswith(mark):
+                updated = stripped_lead[len(mark):].lstrip()
+                break
+        if updated == text:
+            return updated
+        text = updated
+
+
+def _suppress_copied_stop_notice(text: str) -> Tuple[str, bool]:
+    """Block ordinary answers echoing a `⚠️ Stopped by` notice from history."""
+    if isinstance(text, str) and text.lstrip().startswith(STOPPED_TEXT_OPENING):
+        log.warning(
+            "_suppress_copied_stop_notice: suppressed ordinary answer opening with %r",
+            STOPPED_TEXT_OPENING,
+        )
+        return COPIED_STOP_NOTICE_FALLBACK, True
+    return text, False
 
 
 def _is_answerless(content: str) -> bool:
@@ -3356,6 +3381,10 @@ async def run_llm_loop(
                         # The note stands in for the answer the turn never wrote.
                         llm_trace["turn_end"] = "guard"
                     clean_content = _strip_history_markers(_strip_role_boundaries(content))
+                    clean_content, _copied_stop = _suppress_copied_stop_notice(clean_content)
+                    if _copied_stop:
+                        llm_trace["turn_end"] = "guard"
+                        return clean_content, accumulated_usage, llm_trace
                     # Intermediate per-round text is shown per-round (round_text), not
                     # assembled into the final answer (Variant 2). Final = this last round.
                     llm_trace["assistant_notes"].append(clean_content.strip()[:320])

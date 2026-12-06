@@ -4,7 +4,7 @@
      * Renders from message.tool_calls (persisted) or live progress events.
      * Unified for 1:1 and group chats. Drift-style categories + human-readable labels.
      */
-    import { untrack } from 'svelte';
+    import { onDestroy, untrack } from 'svelte';
     import { getToolLabel, getToolArgPreview } from '$lib/utils/toolDisplay';
     import { liveToolArgPreview } from '$lib/utils/liveToolArg';
     import { occupancyFromSpeed, occupancyLabel, occupancyTitle } from '$lib/utils/contextOccupancy';
@@ -14,8 +14,19 @@
     import { firstRound, roundJumpLabel, roundJumpTitle } from '$lib/utils/roundJump';
     import { sendCommand, agentStopNotes } from '$lib/coreService';
     import type { StopNote } from '$lib/utils/stopNotes';
+    import { classifyActionEvent, logAction } from '$lib/utils/actionLog';
     import {
-        pressAction, stopButtonLabel, stopButtonTitle, stopButtonDisabled, type StopState,
+        STOP_DEBOUNCE_MS,
+        showKillButton,
+        stopPressDecision,
+        killPressDecision,
+        stopButtonLabel,
+        stopButtonTitle,
+        stopButtonDisabled,
+        killButtonLabel,
+        killButtonTitle,
+        killButtonDisabled,
+        type StopState,
     } from '$lib/utils/stopButton';
 
     interface ToolCall {
@@ -103,6 +114,21 @@
     // The handler answers {status: stopped | no_active_loop | error}.
     let stopState = $state<StopState>('idle');
     let stopNote = $state('');
+    let stopPressedAt = $state<number | null>(null);
+    let killArmed = $state(false);
+    let killArmTimer: ReturnType<typeof setTimeout> | null = null;
+
+    function clearKillArmTimer() {
+        if (killArmTimer !== null) {
+            clearTimeout(killArmTimer);
+            killArmTimer = null;
+        }
+    }
+
+    onDestroy(() => {
+        clearKillArmTimer();
+    });
+
     // A new round invalidates a stale 'miss' from the previous one: the loop
     // is demonstrably running again, so the button returns to a live Stop.
     let lastRoundSeen: number | undefined;
@@ -115,18 +141,24 @@
         if (r !== lastRoundSeen) {
             lastRoundSeen = r;
             if (stopState === 'miss' || stopState === 'error') {
+                clearKillArmTimer();
+                killArmed = false;
+                stopPressedAt = null;
                 stopState = 'idle';
                 stopNote = '';
             }
         }
     });
-    async function requestStop(e: Event) {
-        e.stopPropagation();
-        const action = pressAction(stopState);
-        if (action === 'ignore') return;
-        // Second press on a run that is already stopping: abort the model call now.
-        const force = action === 'kill';
-        stopState = force ? 'killing' : 'stopping';
+
+    function handleControlKeydown(control: 'stop' | 'kill', e: KeyboardEvent) {
+        if ((e.key === 'Enter' || e.key === ' ') && e.repeat) {
+            e.preventDefault();
+            e.stopPropagation();
+            logAction(control, conversationId || agentId, e, 'ignored');
+        }
+    }
+
+    async function _sendInterrupt(force: boolean) {
         try {
             const res: any = await sendCommand('interrupt_agent', {
                 agent_id: agentId, conversation_id: conversationId, force,
@@ -135,16 +167,60 @@
             if (st === 'stopped') {
                 stopNote = force ? 'killing…' : 'stopping…';
             } else if (st === 'no_active_loop') {
+                clearKillArmTimer();
+                killArmed = false;
                 stopState = 'miss';
                 stopNote = 'no active loop';
             } else {
+                clearKillArmTimer();
+                killArmed = false;
                 stopState = 'error';
                 stopNote = res?.message || 'error';
             }
         } catch (err: any) {
+            clearKillArmTimer();
+            killArmed = false;
             stopState = 'error';
             stopNote = err?.message || 'send failed';
         }
+    }
+
+    async function requestStop(e: Event) {
+        e.stopPropagation();
+        const kind = classifyActionEvent(e);
+        const now = Date.now();
+        const decision = stopPressDecision(stopState, stopPressedAt, now, kind);
+        const target = conversationId || agentId;
+        if (decision !== 'stop') {
+            logAction('stop', target, kind, decision);
+            return;
+        }
+        logAction('stop', target, kind);
+        stopPressedAt = now;
+        stopState = 'stopping';
+        killArmed = false;
+        clearKillArmTimer();
+        killArmTimer = setTimeout(() => {
+            if (stopState === 'stopping') killArmed = true;
+        }, STOP_DEBOUNCE_MS);
+        await _sendInterrupt(false);
+    }
+
+    async function requestKill(e: Event) {
+        e.stopPropagation();
+        const kind = classifyActionEvent(e);
+        const now = Date.now();
+        const decision = killPressDecision(stopState, stopPressedAt, now, kind);
+        const target = conversationId || agentId;
+        if (decision !== 'kill') {
+            logAction('kill', target, kind, decision);
+            return;
+        }
+        logAction('kill', target, kind);
+        clearKillArmTimer();
+        killArmed = false;
+        stopState = 'killing';
+        await _sendInterrupt(true);
     }
 
     // The occupancy half of the strip rides the same payload as the speed
@@ -246,8 +322,18 @@
                 class="stop-btn"
                 title={stopButtonTitle(stopState, stopNote)}
                 disabled={stopButtonDisabled(stopState)}
+                onkeydown={(e) => handleControlKeydown('stop', e)}
                 onclick={requestStop}
             >{stopButtonLabel(stopState)}</button>
+            {#if showKillButton(stopState)}
+                <button
+                    class="kill-btn"
+                    title={killButtonTitle(stopState, killArmed)}
+                    disabled={killButtonDisabled(stopState, killArmed)}
+                    onkeydown={(e) => handleControlKeydown('kill', e)}
+                    onclick={requestKill}
+                >{killButtonLabel(stopState)}</button>
+            {/if}
         {/if}
 
         {#if expanded}
@@ -326,8 +412,18 @@
                             class="stop-btn"
                             title={stopButtonTitle(stopState, stopNote)}
                             disabled={stopButtonDisabled(stopState)}
+                            onkeydown={(e) => handleControlKeydown('stop', e)}
                             onclick={requestStop}
                         >{stopButtonLabel(stopState)}</button>
+                        {#if showKillButton(stopState)}
+                            <button
+                                class="kill-btn"
+                                title={killButtonTitle(stopState, killArmed)}
+                                disabled={killButtonDisabled(stopState, killArmed)}
+                                onkeydown={(e) => handleControlKeydown('kill', e)}
+                                onclick={requestKill}
+                            >{killButtonLabel(stopState)}</button>
+                        {/if}
                         {#if stopState === 'error'}
                             <span class="stop-note error">{stopNote}</span>
                         {/if}
@@ -514,6 +610,23 @@
         margin-left: 8px;
     }
     .stop-btn:hover { background: #b91c1c; }
+    .stop-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+    .kill-btn {
+        background: #991b1b;
+        color: white;
+        border: 1px solid #f87171;
+        border-radius: 4px;
+        padding: 2px 8px;
+        font-size: 0.75rem;
+        cursor: pointer;
+        margin-left: 8px;
+    }
+    .kill-btn:hover:not(:disabled) { background: #7f1d1d; }
+    .kill-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .stop-footer .kill-btn {
+        font-size: 1em;
+        padding: 8px 20px;
+    }
 
     .spinner {
         display: inline-block;

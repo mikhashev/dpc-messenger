@@ -72,6 +72,7 @@
     removeTempFile,
     removeVoiceTempFile,
   } from '$lib/utils/voiceCleanup';
+  import { logAction } from '$lib/utils/actionLog';
 
   type AIChatMeta = {
     name: string;
@@ -591,7 +592,10 @@
   // ---------------------------------------------------------------------------
   // Send message
   // ---------------------------------------------------------------------------
-  async function handleSendMessage() {
+  async function handleSendMessage(event?: Event) {
+    if (pendingImage || pendingFile || currentInput.trim()) {
+      logAction('send', activeChatId, event);
+    }
     if (pendingImage) {
       await _sendImageMessage();
       return;
@@ -1248,8 +1252,9 @@
     voicePreview = { blob, duration, filePath };
   }
 
-  async function handleSendVoiceMessage() {
+  async function handleSendVoiceMessage(event?: Event) {
     if (!voicePreview) return;
+    logAction('send_voice', activeChatId, event);
     const preview = voicePreview;
     const blob = preview.blob;
     const duration = preview.duration;
@@ -1617,7 +1622,7 @@
         if (e.key === 'Enter' && !e.shiftKey) {
           e.preventDefault();
           if ((isPeerConnected || isTelegramChat || activeChatId === 'local_ai' || activeChatId.startsWith('ai_') || activeChatId.startsWith('agent_') || activeChatId === 'default') && !isSendingFile && composerHasContent(currentInput, !!(pendingImage || pendingFile))) {
-            handleSendMessage();
+            handleSendMessage(e);
           }
         }
       }}
@@ -1640,7 +1645,7 @@
 
     <button
       class="send-button"
-      onclick={handleSendMessage}
+      onclick={(e) => handleSendMessage(e)}
       disabled={$connectionStatus !== 'connected' || isLoading || isSendingFile || !composerHasContent(currentInput, !!(pendingImage || pendingFile)) || isContextWindowFull || (!isPeerConnected && !isTelegramChat && activeChatId !== 'local_ai' && !activeChatId.startsWith('ai_') && !activeChatId.startsWith('agent_') && activeChatId !== 'default')}
       title={!isPeerConnected && !isTelegramChat && activeChatId !== 'local_ai' && !activeChatId.startsWith('ai_') && !activeChatId.startsWith('agent_') && activeChatId !== 'default' ? 'Peer disconnected' : ''}
     >

@@ -23,6 +23,7 @@
   import { agentStatusLine, buttonSummary, chatNamer } from '$lib/utils/agentMap';
   import { musicButtonSummary } from '$lib/services/music';
   import MarqueeText from './MarqueeText.svelte';
+  import { logAction } from '$lib/utils/actionLog';
 
   // Account balance rows (one per DeepSeek/NeuralDeep/... account, 2026-09-28
   // — was a single hard-coded DeepSeek pill with no provider name). Level
@@ -1146,7 +1147,7 @@
                   <button
                     type="button"
                     class="disconnect-btn"
-                    onclick={(e) => { e.stopPropagation(); onDeleteAgent(agent.agent_id); }}
+                    onclick={(e) => { e.stopPropagation(); logAction('delete', agent.agent_id, e); onDeleteAgent(agent.agent_id); }}
                     title="Delete agent"
                   >
                     ×
@@ -1181,7 +1182,7 @@
                 <button
                   type="button"
                   class="disconnect-btn"
-                  onclick={(e) => { e.stopPropagation(); onDeleteAIChat(chatId); }}
+                  onclick={(e) => { e.stopPropagation(); logAction('delete', chatId, e); onDeleteAIChat(chatId); }}
                   title={chatInfo.provider === 'telegram' ? 'Delete Telegram chat' : 'Delete AI chat'}
                 >
                   ×
@@ -1235,7 +1236,7 @@
                       <button
                         type="button"
                         class="row-menu-item"
-                        onclick={(e) => { e.stopPropagation(); openPeerMenu = null; onBlockPeer(peerId); }}
+                        onclick={(e) => { e.stopPropagation(); openPeerMenu = null; logAction('block', peerId, e); onBlockPeer(peerId); }}
                         title="Block this peer: ends the connection and stops it from connecting again"
                       >
                         Block

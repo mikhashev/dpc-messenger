@@ -1,28 +1,59 @@
 import { describe, it, expect } from 'vitest';
-import { pressAction, stopButtonLabel, stopButtonTitle, stopButtonDisabled } from './stopButton';
+import {
+    STOP_DEBOUNCE_MS,
+    showKillButton,
+    stopPressDecision,
+    killPressDecision,
+    stopButtonLabel,
+    stopButtonTitle,
+    stopButtonDisabled,
+    killButtonLabel,
+    killButtonTitle,
+    killButtonDisabled,
+} from './stopButton';
 
-describe('stop button state machine', () => {
-    it('idle shows Stop and a press asks for a stop', () => {
+describe('stop and separate kill button state machine', () => {
+    it('idle shows Stop only; clicking asks for Stop without morphing to Kill', () => {
         expect(stopButtonLabel('idle')).toBe('Stop');
-        expect(pressAction('idle')).toBe('stop');
+        expect(stopButtonDisabled('idle')).toBe(false);
+        expect(showKillButton('idle')).toBe(false);
+        expect(stopPressDecision('idle', null, 5000, 'pointer')).toBe('stop');
     });
 
-    it('a second press on a stopping run is a kill, and the button reads Kill', () => {
-        expect(stopButtonLabel('stopping')).toBe('Kill');
-        expect(stopButtonDisabled('stopping')).toBe(false);
-        expect(pressAction('stopping')).toBe('kill');
-        expect(stopButtonTitle('stopping', 'stopping…')).toMatch(/the model call, every process this turn started and the agent's browser/);
+    it('once stopping, Stop disables and a separate Kill button appears after 1 s debounce', () => {
+        expect(stopButtonLabel('stopping')).toBe('Stopping…');
+        expect(stopButtonDisabled('stopping')).toBe(true);
+        expect(showKillButton('stopping')).toBe(true);
+        expect(killButtonLabel('stopping')).toBe('Kill');
+        expect(killButtonDisabled('stopping', false)).toBe(true);
+        expect(killButtonDisabled('stopping', true)).toBe(false);
+        expect(killButtonTitle('stopping', true)).toMatch(
+            /the model call, every process this turn started and the agent's browser/,
+        );
+
+        // Within STOP_DEBOUNCE_MS (e.g. 0.45 s), Kill must be ignored; past STOP_DEBOUNCE_MS it triggers kill.
+        expect(killPressDecision('stopping', 1000, 1450, 'pointer')).toBe('ignore_debounce');
+        expect(killPressDecision('stopping', 1000, 1000 + STOP_DEBOUNCE_MS - 1, 'keyboard')).toBe('ignore_debounce');
+        expect(killPressDecision('stopping', 1000, 1000 + STOP_DEBOUNCE_MS, 'pointer')).toBe('kill');
     });
 
-    it('once killing, further presses are ignored', () => {
-        expect(stopButtonLabel('killing')).toBe('Killing…');
-        expect(stopButtonDisabled('killing')).toBe(true);
-        expect(pressAction('killing')).toBe('ignore');
+    it('keyboard repeat is always ignored on both Stop and Kill', () => {
+        expect(stopPressDecision('idle', null, 5000, 'keyboard repeat')).toBe('ignore_repeat');
+        expect(killPressDecision('stopping', 1000, 3000, 'keyboard repeat')).toBe('ignore_repeat');
     });
 
-    it('a miss or an error can be pressed again as a plain stop', () => {
-        expect(pressAction('miss')).toBe('stop');
-        expect(pressAction('error')).toBe('stop');
+    it('once killing, Stop and Kill stay disabled and further presses are ignored', () => {
+        expect(stopButtonLabel('killing')).toBe('Stopping…');
+        expect(killButtonLabel('killing')).toBe('Killing…');
+        expect(killButtonDisabled('killing', true)).toBe(true);
+        expect(stopPressDecision('killing', 1000, 5000, 'pointer')).toBe('ignore');
+        expect(killPressDecision('killing', 1000, 5000, 'pointer')).toBe('ignore');
+    });
+
+    it('a miss or error allows pressing Stop again (subject to debounce)', () => {
+        expect(stopPressDecision('miss', 1000, 1500, 'pointer')).toBe('ignore_debounce');
+        expect(stopPressDecision('miss', 1000, 2100, 'pointer')).toBe('stop');
+        expect(stopPressDecision('error', null, 2100, 'keyboard')).toBe('stop');
         expect(stopButtonTitle('idle', '')).toBe('Stop agent');
     });
 });

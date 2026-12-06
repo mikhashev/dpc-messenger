@@ -170,3 +170,10 @@ export const log = {
         intercept('error', [`[${context}]`, ...args]);
     },
 };
+
+export {
+    logAction,
+    classifyActionEvent,
+    formatActionLine,
+    type ActionEventKind,
+} from './utils/actionLog';

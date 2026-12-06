@@ -946,18 +946,41 @@ USER_KILLED_MARK = "[The user pressed Stop, then Kill: this turn was ended at on
 # rounds." and the group post's "⚠️ Stopped by <who> — summary of where it stopped:"
 # (loop.py `group_stop_post_text`). Text that opens so says the Stop itself.
 STOPPED_TEXT_OPENING = "⚠️ Stopped by"
+COPIED_STOP_NOTICE_FALLBACK = (
+    "No answer this time: the model echoed a stop notice from history (no stop was pressed)."
+)
+_GROUP_STOP_SUMMARY_RE = re.compile(
+    r"^⚠️ Stopped by [^\n]+ — summary of where it stopped:[ \t]*(?:\n\n|\n)?"
+)
 
 
 def _with_the_stop_mark(record: Dict[str, Any], body: str) -> str:
-    """`body` with the one-line mark of a user's Stop above it, when the record is
-    that of a stopped or killed turn. A stopped turn whose text already opens with
-    a "Stopped by" notice (the loop's own, or the group post's first line) says so
-    itself and gets no second line."""
+    """Replay stopped/killed turns using only the stop mark without any `⚠️ Stopped by` notice."""
     turn_end = record.get("turn_end")
+    stripped = body.lstrip()
     if turn_end == "killed":
-        return f"{USER_KILLED_MARK}\n{body}" if body else USER_KILLED_MARK
-    if turn_end == "stopped" and not body.lstrip().startswith(STOPPED_TEXT_OPENING):
-        return f"{USER_STOPPED_MARK}\n{body}" if body else USER_STOPPED_MARK
+        return USER_KILLED_MARK
+    if turn_end == "stopped":
+        if not body.strip():
+            return USER_STOPPED_MARK
+        if stripped.startswith(STOPPED_TEXT_OPENING):
+            match = _GROUP_STOP_SUMMARY_RE.match(stripped)
+            if match:
+                rest = stripped[match.end():].strip()
+                return f"{USER_STOPPED_MARK}\n{rest}" if rest else USER_STOPPED_MARK
+            return USER_STOPPED_MARK
+        return f"{USER_STOPPED_MARK}\n{body}"
+    if (
+        turn_end is None
+        and (record.get("role") == "assistant" or record.get("sender_type") == "agent")
+        and stripped.startswith(STOPPED_TEXT_OPENING)
+    ):
+        match = _GROUP_STOP_SUMMARY_RE.match(stripped)
+        if match:
+            rest = stripped[match.end():].strip()
+            return f"{USER_STOPPED_MARK}\n{rest}" if rest else USER_STOPPED_MARK
+        first_line = stripped.splitlines()[0].lower()
+        return USER_KILLED_MARK if "killed" in first_line else USER_STOPPED_MARK
     return body
 
 
