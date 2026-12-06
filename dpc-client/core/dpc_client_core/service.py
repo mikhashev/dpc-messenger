@@ -1926,9 +1926,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         from .managers.llama_server_supervisor import (
             bind_local_engine_settings, bind_model_download_service, bind_owner_loop,
         )
-        running_loop = asyncio.get_running_loop()
-        self._owner_event_loop = running_loop
-        bind_owner_loop(running_loop)
+        self._owner_event_loop = asyncio.get_running_loop()
+        bind_owner_loop(asyncio.get_running_loop())
         bind_model_download_service(self.model_download_service)
         # The idle swap reads its two settings at each start, so a change needs no restart.
         bind_local_engine_settings(self.settings)
