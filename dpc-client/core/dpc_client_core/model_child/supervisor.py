@@ -860,6 +860,8 @@ class ModelChild:
                         self._rebind_queue_locked(self._state)
                     if self._active is None and self._queue:
                         self._dispatch_next_locked(self._state)
+                # Orderly, timeout, and cancelled stops intentionally skip on_child_died /
+                # on_circuit_open: the caller's unload/cancel path owns the single UI notification.
                 return
 
             rc = _procreg.exit_code_of(state.proc.poll())

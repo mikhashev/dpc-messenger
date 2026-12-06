@@ -8,9 +8,11 @@ import inspect
 import os
 import subprocess
 import sys
+import threading
 import types
 from pathlib import Path
 from typing import Any, Dict, List
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -689,6 +691,109 @@ class TestErrorsReloadAndObservability:
         p._note_load("cuda", 10.2)
         assert p.speed_figures("cuda")["load_s"] == 10.2
         assert "load_reload_s" not in p._measured["cuda"]
+
+    @pytest.mark.asyncio
+    async def test_reader_thread_death_and_circuit_open_broadcast_via_owner_event_loop(self, tmp_path):
+        loop = asyncio.get_running_loop()
+        broadcasts: List[tuple] = []
+
+        class _RecordingApi:
+            async def broadcast_event(self, event_name: str, payload: Dict[str, Any]) -> None:
+                broadcasts.append((event_name, payload))
+
+        svc = CoreService.__new__(CoreService)
+        svc.local_api = _RecordingApi()
+        svc._owner_event_loop = loop
+
+        orig_unloaded = whisper_provider._unloaded_listener
+        orig_circuit = whisper_provider._circuit_open_listener
+        whisper_provider.set_unloaded_listener(svc._on_whisper_unloaded)
+        whisper_provider.set_circuit_open_listener(svc._on_model_child_circuit_open)
+
+        p = _make_provider(
+            tmp_path,
+            alias="reader_evt",
+            device="cpu",
+            idle_unload_s=60.0,
+            _child_max_deaths=2,
+            _child_death_window_s=60.0,
+            _child_circuit_cooldown_s=60.0,
+        )
+        try:
+            # 1st external kill while idle -> ONLY the reader thread (no event loop) fires callback.
+            await p.transcribe(str(tmp_path / "one.wav"), audio_s=2.0)
+            proc1 = p._child._state.proc
+            proc1.kill()
+            for _ in range(100):
+                if any(ev == "whisper_model_unloaded" and pay.get("reason") == "child_died" for ev, pay in broadcasts):
+                    break
+                await asyncio.sleep(0.05)
+            assert any(
+                ev == "whisper_model_unloaded"
+                and pay == {"provider": "reader_evt", "model_name": p.model_name, "reason": "child_died"}
+                for ev, pay in broadcasts
+            )
+
+            # 2nd external kill reaches max_deaths=2 -> reader thread also emits notice_toast.
+            await p.transcribe(str(tmp_path / "two.wav"), audio_s=2.0)
+            proc2 = p._child._state.proc
+            proc2.kill()
+            for _ in range(100):
+                if any(ev == "notice_toast" and pay.get("title") == "Voice Transcription Paused" for ev, pay in broadcasts):
+                    break
+                await asyncio.sleep(0.05)
+            assert any(
+                ev == "notice_toast" and pay.get("title") == "Voice Transcription Paused"
+                for ev, pay in broadcasts
+            )
+
+            # Adjacent in-loop call prefers asyncio.get_running_loop() even when _owner_event_loop is None.
+            broadcasts.clear()
+            svc._owner_event_loop = None
+            svc._on_whisper_unloaded("in_loop", p.model_name, "idle")
+            pending = list(svc.__dict__.get("_whisper_event_tasks", ()))
+            if pending:
+                await asyncio.gather(*pending)
+            assert broadcasts == [
+                ("whisper_model_unloaded", {"provider": "in_loop", "model_name": p.model_name, "reason": "idle"})
+            ]
+        finally:
+            whisper_provider.set_unloaded_listener(orig_unloaded)
+            whisper_provider.set_circuit_open_listener(orig_circuit)
+            await p.shutdown_unload()
+
+    @pytest.mark.asyncio
+    async def test_shutdown_unbinds_owner_event_loop_and_reader_thread_broadcast_is_silent(self, monkeypatch):
+        from dpc_client_core.dpc_agent import index_writer
+
+        monkeypatch.setattr(index_writer, "begin_shutdown", lambda: None)
+        svc = CoreService.__new__(CoreService)
+        svc._background_tasks = set()
+        svc.conversation_monitors = {}
+        svc.llm_manager = types.SimpleNamespace(providers={}, shutdown=AsyncMock())
+        svc.p2p_manager, svc.local_api, svc.hub_client = AsyncMock(), AsyncMock(), AsyncMock()
+        svc.file_server = Mock()
+        svc.gateway = None
+        svc._owner_event_loop = asyncio.get_running_loop()
+
+        await svc.shutdown()
+        assert svc._owner_event_loop is None
+
+        errors: List[BaseException] = []
+
+        def _from_reader_thread() -> None:
+            try:
+                svc._on_whisper_unloaded("after_shutdown", "m", "child_died")
+                svc._on_model_child_circuit_open("whisper:after_shutdown", 3, 600.0, "")
+            except BaseException as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=_from_reader_thread)
+        t.start()
+        t.join(timeout=5.0)
+        await asyncio.sleep(0.05)
+        assert errors == []
+        svc.local_api.broadcast_event.assert_not_called()
 
 
 class TestWhisperHandlerDirect:
