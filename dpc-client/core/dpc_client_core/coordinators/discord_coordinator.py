@@ -25,9 +25,10 @@ if TYPE_CHECKING:
     from ..service import CoreService
 
 from dpc_protocol.paths import dpc_home, resolve_module_home
-from ..action_ledger import record_and_log
+from ..action_ledger import RepeatCollapser
 
 logger = logging.getLogger(__name__)
+
 
 _INITIAL_DPC_HOME = dpc_home()
 DPC_HOME = _INITIAL_DPC_HOME
@@ -47,7 +48,15 @@ class DiscordCoordinator:
         self._user_timestamps: Dict[str, List[float]] = defaultdict(list)
         self._global_timestamps: List[float] = []
         self._user_last_message: Dict[str, float] = {}
+        self._denial_collapser = RepeatCollapser()
         self._load_links()
+
+    def _get_denial_collapser(self) -> RepeatCollapser:
+        collapser = self.__dict__.get("_denial_collapser")
+        if collapser is None:
+            collapser = RepeatCollapser()
+            self._denial_collapser = collapser
+        return collapser
 
     def _links_path(self) -> Path:
         return _dpc_home() / "discord_conversation_links.json"
@@ -230,7 +239,7 @@ class DiscordCoordinator:
 
         rate_error = self._check_rate_limit(discord_user_id)
         if rate_error:
-            record_and_log(
+            self._get_denial_collapser().record_and_log(
                 logger,
                 level=logging.WARNING,
                 who=f"discord:{discord_user_id}",
@@ -247,14 +256,7 @@ class DiscordCoordinator:
 
         text, blocked_domains = self._filter_urls(text)
         if blocked_domains:
-            logger.warning(
-                "URL whitelist blocked %d domain(s) from discord:%s in channel %s: %s",
-                len(blocked_domains),
-                discord_user_id,
-                channel_id,
-                blocked_domains,
-            )
-            record_and_log(
+            url_row = self._get_denial_collapser().record_and_log(
                 logger,
                 level=logging.WARNING,
                 who=f"discord:{discord_user_id}",
@@ -265,6 +267,14 @@ class DiscordCoordinator:
                 reason="url_not_whitelisted",
                 meta={"blocked_count": len(blocked_domains)},
             )
+            if url_row is not None:
+                logger.warning(
+                    "URL whitelist blocked %d domain(s) from discord:%s in channel %s: %s",
+                    len(blocked_domains),
+                    discord_user_id,
+                    channel_id,
+                    blocked_domains,
+                )
 
         agent_id = self._get_agent_id()
         if not agent_id:

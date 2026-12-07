@@ -14,6 +14,7 @@ from dpc_client_core import firewall as firewall_mod
 from dpc_client_core.action_ledger import (
     FORBIDDEN_CONTENT_KEYS,
     ActionLedger,
+    RepeatCollapser,
     approval_caller,
 )
 from dpc_client_core.coordinators.discord_coordinator import DiscordCoordinator
@@ -408,21 +409,23 @@ async def test_telegram_bridge_records_unauthorized_calls_and_propagates_caller(
     )
     bridge._agent_manager = types.SimpleNamespace(service=svc, agent_id="agent_tg")
 
-    unauth_update = types.SimpleNamespace(
-        effective_chat=types.SimpleNamespace(id=999, type="private"),
-        effective_user=types.SimpleNamespace(id=999),
-        message=types.SimpleNamespace(text="hello", reply_text=AsyncMock()),
-    )
-    await bridge._handle_start_command(unauth_update, None)
-    await bridge._handle_help_command(unauth_update, None)
-    await bridge._handle_status_command(unauth_update, None)
-    await bridge._handle_newsession_command(unauth_update, None)
-    await bridge._handle_stop_command(unauth_update, None)
-    await bridge._handle_extract_knowledge_command(unauth_update, None)
-    await bridge._handle_sleep_command(unauth_update, None)
-    await bridge._handle_message(unauth_update, None)
-    await bridge._handle_voice_message(unauth_update, None)
-    await bridge._handle_photo_message(unauth_update, None)
+    def _unauth(uid: int):
+        return types.SimpleNamespace(
+            effective_chat=types.SimpleNamespace(id=uid, type="private"),
+            effective_user=types.SimpleNamespace(id=uid),
+            message=types.SimpleNamespace(text="hello", reply_text=AsyncMock()),
+        )
+
+    await bridge._handle_start_command(_unauth(901), None)
+    await bridge._handle_help_command(_unauth(902), None)
+    await bridge._handle_status_command(_unauth(903), None)
+    await bridge._handle_newsession_command(_unauth(904), None)
+    await bridge._handle_stop_command(_unauth(905), None)
+    await bridge._handle_extract_knowledge_command(_unauth(906), None)
+    await bridge._handle_sleep_command(_unauth(907), None)
+    await bridge._handle_message(_unauth(908), None)
+    await bridge._handle_voice_message(_unauth(909), None)
+    await bridge._handle_photo_message(_unauth(910), None)
 
     non_owner_query = types.SimpleNamespace(
         data="shell:r1:approve",
@@ -710,3 +713,226 @@ def test_read_file_and_registry_forbidden_extended_path_record_exactly_one_row(t
     assert rows_after[2]["action"] == "sandbox_violation"
     assert rows_after[2]["outcome"] == "denied"
     _assert_no_forbidden_keys(rows_after)
+
+
+def test_repeat_collapser_100_refusals_from_one_sender_yield_two_rows_and_second_sender_gets_own_row():
+    now = [100.0]
+    collapser = RepeatCollapser(window_seconds=60.0, clock=lambda: now[0])
+    test_log = logging.getLogger("test_repeat_collapser")
+
+    for i in range(100):
+        now[0] = 100.0 + (i * 0.5)
+        collapser.record_and_log(
+            test_log,
+            who="tg:999",
+            surface="telegram",
+            action="message_text",
+            target="chat:999",
+            outcome="denied",
+            reason="chat_not_allowed",
+        )
+        if i == 10:
+            now[0] = 110.0
+            collapser.record_and_log(
+                test_log,
+                who="tg:888",
+                surface="telegram",
+                action="message_text",
+                target="chat:888",
+                outcome="denied",
+                reason="chat_not_allowed",
+            )
+
+    rows_in_window = _rows()
+    assert len(rows_in_window) == 2
+    assert [r["who"] for r in rows_in_window] == ["tg:999", "tg:888"]
+
+    # Expire window at t=175.0: tg:999 had 99 repeats so gets 1 closing summary row;
+    # tg:888 had 0 repeats so emits no extra row.
+    now[0] = 175.0
+    flushed = collapser.flush_expired()
+    assert len(flushed) == 1
+
+    rows_after_flush = _rows()
+    sender_999 = [r for r in rows_after_flush if r["who"] == "tg:999"]
+    sender_888 = [r for r in rows_after_flush if r["who"] == "tg:888"]
+    assert len(sender_999) == 2
+    assert sender_999[1]["meta"]["repeats"] == 99
+    assert sender_999[1]["meta"]["window_seconds"] == 60
+    assert len(sender_888) == 1
+
+    # Subsequent event opens a fresh window.
+    now[0] = 180.0
+    opened = collapser.record_and_log(
+        test_log,
+        who="tg:999",
+        surface="telegram",
+        action="message_text",
+        target="chat:999",
+        outcome="denied",
+        reason="chat_not_allowed",
+    )
+    assert opened is not None
+    assert len([r for r in _rows() if r["who"] == "tg:999"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_telegram_bridge_collapses_100_stranger_messages_into_two_rows():
+    now = [1000.0]
+    bridge = AgentTelegramBridge(
+        bot_token="123:abc",
+        allowed_chat_ids=["111"],
+        owner_user_id="111",
+        agent_id="agent_tg",
+    )
+    bridge._denial_collapser = RepeatCollapser(window_seconds=60.0, clock=lambda: now[0])
+
+    stranger_msg = types.SimpleNamespace(
+        effective_chat=types.SimpleNamespace(id=999, type="private"),
+        effective_user=types.SimpleNamespace(id=999),
+        message=types.SimpleNamespace(text="spam", reply_text=AsyncMock()),
+    )
+    second_msg = types.SimpleNamespace(
+        effective_chat=types.SimpleNamespace(id=888, type="private"),
+        effective_user=types.SimpleNamespace(id=888),
+        message=types.SimpleNamespace(text="hi", reply_text=AsyncMock()),
+    )
+
+    for i in range(100):
+        now[0] = 1000.0 + i * 0.2
+        if i % 2 == 0:
+            await bridge._handle_message(stranger_msg, None)
+        else:
+            await bridge._handle_start_command(stranger_msg, None)
+
+    await bridge._handle_message(second_msg, None)
+
+    rows_mid = _rows()
+    assert len([r for r in rows_mid if r["who"] == "tg:999"]) == 1
+    assert len([r for r in rows_mid if r["who"] == "tg:888"]) == 1
+
+    await bridge.stop()
+
+    rows_end = _rows()
+    r999 = [r for r in rows_end if r["who"] == "tg:999"]
+    r888 = [r for r in rows_end if r["who"] == "tg:888"]
+    assert len(r999) == 2
+    assert r999[1]["meta"]["repeats"] == 99
+    assert r999[1]["meta"]["actions"] == ["command_start", "message_text"]
+    assert len(r888) == 1
+    _assert_no_forbidden_keys(rows_end)
+
+
+@pytest.mark.asyncio
+async def test_discord_manager_and_coordinator_collapse_repeated_refusals():
+    now = [2000.0]
+    bot_user = types.SimpleNamespace(id=1)
+    mgr = DiscordBotManager(
+        service=types.SimpleNamespace(),
+        config={"allowed_channel_ids": ["100"]},
+    )
+    mgr._client = types.SimpleNamespace(user=bot_user, is_closed=lambda: True)
+    mgr._denial_collapser = RepeatCollapser(window_seconds=60.0, clock=lambda: now[0])
+    mgr.send_message = AsyncMock(return_value=True)
+
+    spam_mention = types.SimpleNamespace(
+        author=types.SimpleNamespace(id=555, name="spam", display_name="spam"),
+        channel=types.SimpleNamespace(id=999),
+        guild=types.SimpleNamespace(id=777),
+        mentions=[bot_user],
+        content="<@1> spam",
+    )
+    other_mention = types.SimpleNamespace(
+        author=types.SimpleNamespace(id=556, name="other", display_name="other"),
+        channel=types.SimpleNamespace(id=999),
+        guild=types.SimpleNamespace(id=777),
+        mentions=[bot_user],
+        content="<@1> hi",
+    )
+    for i in range(100):
+        now[0] = 2000.0 + i * 0.2
+        await mgr._handle_incoming_message(spam_mention)
+    await mgr._handle_incoming_message(other_mention)
+    await mgr.stop()
+
+    coord = DiscordCoordinator(service=types.SimpleNamespace(), discord_manager=mgr)
+    coord._denial_collapser = RepeatCollapser(window_seconds=60.0, clock=lambda: now[0])
+    coord._check_rate_limit = lambda uid: "Rate limit exceeded"
+    rate_msg = types.SimpleNamespace(
+        content="<@1> ping",
+        mentions=[bot_user],
+        channel=types.SimpleNamespace(id=100),
+        author=types.SimpleNamespace(id=888, name="spammer", display_name="spammer"),
+    )
+    for i in range(100):
+        now[0] = 2000.0 + i * 0.2
+        await coord.handle_mention(rate_msg)
+    coord._get_denial_collapser().flush_all()
+
+    rows = _rows()
+    d555 = [r for r in rows if r["who"] == "discord:555"]
+    d556 = [r for r in rows if r["who"] == "discord:556"]
+    d888 = [r for r in rows if r["who"] == "discord:888"]
+    assert len(d555) == 2 and d555[1]["meta"]["repeats"] == 99
+    assert len(d556) == 1
+    assert len(d888) == 2 and d888[1]["meta"]["repeats"] == 99
+    _assert_no_forbidden_keys(rows)
+
+
+@pytest.mark.asyncio
+async def test_repeat_collapser_auto_flushes_on_asyncio_timer_and_bounds_max_keys():
+    import asyncio
+
+    timer_collapser = RepeatCollapser(window_seconds=0.05)
+    test_log = logging.getLogger("test_repeat_timer")
+    for _ in range(5):
+        timer_collapser.record_and_log(
+            test_log,
+            who="tg:777",
+            surface="telegram",
+            action="message_text",
+            target="chat:777",
+            outcome="denied",
+            reason="chat_not_allowed",
+        )
+    assert len([r for r in _rows() if r["who"] == "tg:777"]) == 1
+
+    await asyncio.sleep(0.18)
+    rows_777 = [r for r in _rows() if r["who"] == "tg:777"]
+    assert len(rows_777) == 2
+    assert rows_777[1]["meta"]["repeats"] == 4
+
+    now = [500.0]
+    bounded = RepeatCollapser(window_seconds=60.0, max_keys=2, clock=lambda: now[0])
+    for _ in range(3):
+        bounded.record_and_log(
+            test_log,
+            who="tg:k1",
+            surface="telegram",
+            action="message_text",
+            target="chat:k1",
+            outcome="denied",
+            reason="chat_not_allowed",
+        )
+    bounded.record_and_log(
+        test_log,
+        who="tg:k2",
+        surface="telegram",
+        action="message_text",
+        target="chat:k2",
+        outcome="denied",
+        reason="chat_not_allowed",
+    )
+    # Adding k3 when max_keys=2 evicts k1 and flushes its repeats=2 closing row.
+    bounded.record_and_log(
+        test_log,
+        who="tg:k3",
+        surface="telegram",
+        action="message_text",
+        target="chat:k3",
+        outcome="denied",
+        reason="chat_not_allowed",
+    )
+    k1_rows = [r for r in _rows() if r["who"] == "tg:k1"]
+    assert len(k1_rows) == 2
+    assert k1_rows[1]["meta"]["repeats"] == 2

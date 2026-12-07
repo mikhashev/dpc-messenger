@@ -14,16 +14,19 @@ the `.lock` sibling and `rows()` skips any unparsable line with a warning.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import re
 import threading
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Set, Tuple
 
 from . import node_ledger
 from .secret_redaction import redact_secrets, redact_secrets_in_text
@@ -425,3 +428,175 @@ def record_and_log(
             kwargs.get("outcome", ""),
         )
     return row
+
+
+DEFAULT_DENIAL_COLLAPSE_WINDOW_SECONDS: float = 60.0
+
+
+@dataclass
+class _RepeatBucket:
+    opened_at: float
+    logger_obj: logging.Logger
+    level: int
+    ledger: Optional[ActionLedger]
+    base_kwargs: Dict[str, Any]
+    repeats: int = 0
+    actions: Set[str] = field(default_factory=set)
+
+
+class RepeatCollapser:
+    """Collapse repeated refusal/denial rows per `(surface, who)` inside a sliding window.
+
+    The first event inside a window is written and logged immediately; subsequent events
+    for the same `(surface, who)` within `window_seconds` are counted in memory and
+    emitted as one closing row with `meta.repeats = N` when the window expires, is
+    evicted, or is flushed on bridge shutdown. Bounded by `max_keys` in memory.
+    """
+
+    def __init__(
+        self,
+        *,
+        window_seconds: float = DEFAULT_DENIAL_COLLAPSE_WINDOW_SECONDS,
+        max_keys: int = 4096,
+        clock: Optional[Callable[[], float]] = None,
+        schedule_loop_timer: bool = True,
+    ) -> None:
+        self.window_seconds = float(window_seconds)
+        self.max_keys = max(1, int(max_keys))
+        self._uses_custom_clock = clock is not None
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._schedule_loop_timer = bool(schedule_loop_timer and not self._uses_custom_clock)
+        self._lock = threading.Lock()
+        self._buckets: Dict[Tuple[str, str], _RepeatBucket] = {}
+        self._timer_handle: Optional[Any] = None
+
+    def _collect_expired_locked(self, now: float) -> List[_RepeatBucket]:
+        expired_keys = [
+            key
+            for key, bucket in self._buckets.items()
+            if (now - bucket.opened_at) >= self.window_seconds
+        ]
+        return [self._buckets.pop(key) for key in expired_keys]
+
+    def _ensure_timer_locked(self, now: float) -> None:
+        if not self._schedule_loop_timer:
+            return
+        if self._timer_handle is not None and not self._timer_handle.cancelled():
+            return
+        pending_ends = [
+            bucket.opened_at + self.window_seconds
+            for bucket in self._buckets.values()
+            if bucket.repeats > 0
+        ]
+        if not pending_ends:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay = max(0.05, min(pending_ends) - now)
+        self._timer_handle = loop.call_later(delay, self._on_timer)
+
+    def _on_timer(self) -> None:
+        with self._lock:
+            self._timer_handle = None
+        self.flush_expired()
+
+    def _emit_summary(self, bucket: _RepeatBucket) -> Optional[Dict[str, Any]]:
+        if bucket.repeats <= 0:
+            return None
+        meta = dict(bucket.base_kwargs.get("meta") or {})
+        meta["repeats"] = bucket.repeats
+        meta["window_seconds"] = int(round(self.window_seconds))
+        if len(bucket.actions) > 1:
+            meta["actions"] = sorted(bucket.actions)
+        summary_kwargs = dict(bucket.base_kwargs)
+        summary_kwargs["meta"] = meta
+        return record_and_log(
+            bucket.logger_obj,
+            level=bucket.level,
+            ledger=bucket.ledger,
+            **summary_kwargs,
+        )
+
+    def record_and_log(
+        self,
+        logger_obj: logging.Logger,
+        *,
+        level: int = logging.WARNING,
+        ledger: Optional[ActionLedger] = None,
+        **kwargs: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """Write opening row immediately, or fold repeat into the active `(surface, who)` window."""
+        if self.window_seconds <= 0:
+            return record_and_log(logger_obj, level=level, ledger=ledger, **kwargs)
+
+        now = self._clock()
+        key = (str(kwargs.get("surface") or ""), str(kwargs.get("who") or ""))
+        to_flush: List[_RepeatBucket] = []
+
+        with self._lock:
+            to_flush.extend(self._collect_expired_locked(now))
+            bucket = self._buckets.get(key)
+            if bucket is not None:
+                bucket.repeats += 1
+                action_name = kwargs.get("action")
+                if action_name:
+                    bucket.actions.add(str(action_name))
+                self._ensure_timer_locked(now)
+                write_opening = False
+            else:
+                while len(self._buckets) >= self.max_keys:
+                    oldest_key = next(iter(self._buckets))
+                    to_flush.append(self._buckets.pop(oldest_key))
+                base_copy = dict(kwargs)
+                if isinstance(base_copy.get("meta"), dict):
+                    base_copy["meta"] = dict(base_copy["meta"])
+                initial_actions: Set[str] = set()
+                if kwargs.get("action"):
+                    initial_actions.add(str(kwargs["action"]))
+                self._buckets[key] = _RepeatBucket(
+                    opened_at=now,
+                    logger_obj=logger_obj,
+                    level=level,
+                    ledger=ledger,
+                    base_kwargs=base_copy,
+                    repeats=0,
+                    actions=initial_actions,
+                )
+                write_opening = True
+
+        for expired in to_flush:
+            self._emit_summary(expired)
+
+        if write_opening:
+            return record_and_log(logger_obj, level=level, ledger=ledger, **kwargs)
+        return None
+
+    def flush_expired(self) -> List[Dict[str, Any]]:
+        """Close any expired windows that accumulated repeats and emit their summary rows."""
+        now = self._clock()
+        with self._lock:
+            expired = self._collect_expired_locked(now)
+            self._ensure_timer_locked(now)
+        emitted: List[Dict[str, Any]] = []
+        for bucket in expired:
+            row = self._emit_summary(bucket)
+            if row is not None:
+                emitted.append(row)
+        return emitted
+
+    def flush_all(self) -> List[Dict[str, Any]]:
+        """Flush every open bucket with repeats (used on bridge shutdown)."""
+        with self._lock:
+            if self._timer_handle is not None:
+                self._timer_handle.cancel()
+                self._timer_handle = None
+            buckets = list(self._buckets.values())
+            self._buckets.clear()
+        emitted: List[Dict[str, Any]] = []
+        for bucket in buckets:
+            row = self._emit_summary(bucket)
+            if row is not None:
+                emitted.append(row)
+        return emitted

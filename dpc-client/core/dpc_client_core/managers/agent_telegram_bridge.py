@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
 
-from ..action_ledger import approval_caller, record_and_log
+from ..action_ledger import RepeatCollapser, approval_caller
 from ..dpc_agent.agent import TELEGRAM_OWNER_MESSAGE_SOURCE
 from ..dpc_agent.events import AgentEvent, EventType
 from ..dpc_agent.run_gate import RunGate, StoppedWhileWaiting, turn_title
@@ -253,6 +253,7 @@ class AgentTelegramBridge:
         # Rate limiting state
         self._event_times: Dict[str, List[float]] = {}  # event_type -> list of timestamps
         self._last_event_time: Dict[str, float] = {}  # event_type -> last timestamp
+        self._denial_collapser = RepeatCollapser()
 
         # Message handler callback (set by agent_manager)
         self._message_handler: Optional[Callable] = None
@@ -550,6 +551,7 @@ class AgentTelegramBridge:
                 pass
             self._session = None
 
+        self._get_denial_collapser().flush_all()
         self._bot = None
         log.info("Agent Telegram bridge stopped")
 
@@ -1675,6 +1677,13 @@ Send a voice message and it will be transcribed and processed\\.
     def _tg_caller_who(user_id: Any, chat_id: str) -> str:
         return f"tg:{user_id}" if user_id is not None else f"tg_chat:{chat_id}"
 
+    def _get_denial_collapser(self) -> RepeatCollapser:
+        collapser = self.__dict__.get("_denial_collapser")
+        if collapser is None:
+            collapser = RepeatCollapser()
+            self._denial_collapser = collapser
+        return collapser
+
     def _record_denied(
         self,
         *,
@@ -1686,7 +1695,7 @@ Send a voice message and it will be transcribed and processed\\.
         meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Record an unauthorized Telegram bridge command, message, or button refusal."""
-        record_and_log(
+        self._get_denial_collapser().record_and_log(
             log,
             level=logging.WARNING,
             who=self._tg_caller_who(user_id, chat_id),

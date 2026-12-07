@@ -25,9 +25,10 @@ except ImportError:
 if TYPE_CHECKING:
     from ..service import CoreService
 
-from ..action_ledger import record_and_log
+from ..action_ledger import RepeatCollapser
 
 logger = logging.getLogger(__name__)
+
 
 DISCORD_MESSAGE_MAX_LENGTH = 2000
 
@@ -43,6 +44,14 @@ class DiscordBotManager:
         self._task: Optional[asyncio.Task] = None
         self._running = False
         self._on_message_callback: Optional[Callable] = None
+        self._denial_collapser = RepeatCollapser()
+
+    def _get_denial_collapser(self) -> RepeatCollapser:
+        collapser = self.__dict__.get("_denial_collapser")
+        if collapser is None:
+            collapser = RepeatCollapser()
+            self._denial_collapser = collapser
+        return collapser
 
     async def start(self) -> Optional[asyncio.Task]:
         if not HAS_DISCORD:
@@ -79,7 +88,7 @@ class DiscordBotManager:
             guild = getattr(message, "guild", None)
             is_dm = guild is None
             if is_dm or self.is_mention(message):
-                record_and_log(
+                self._get_denial_collapser().record_and_log(
                     logger,
                     level=logging.WARNING,
                     who=f"discord:{author_id}" if author_id is not None else "discord:unknown",
@@ -121,6 +130,7 @@ class DiscordBotManager:
             await self._client.close()
         if self._task and not self._task.done():
             self._task.cancel()
+        self._get_denial_collapser().flush_all()
         self._running = False
         logger.info("Discord bot stopped")
 
