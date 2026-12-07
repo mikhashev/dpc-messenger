@@ -31,7 +31,7 @@ has, grep before you coin.
 
 Every term, alphabetically; a leading underscore or backtick is ignored for the order.
 
-**A** — [accepted_request](#accepted_request) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
+**A** — [accepted_request](#accepted_request) · [action ledger](#action-ledger) · [action row](#action-row) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
 
 **B** — [background call](#background-call) · [`before_message_id`](#before_message_id) · [billing](#billing) · [Block / Unblock](#block--unblock) · [`block_peer` / `unblock_peer`](#block_peer--unblock_peer) · [`blocked_nodes`](#blocked_nodes) · [board / backlog](#board--backlog) · [bridge](#bridge) · [burst](#burst) · [bytes_per_second](#bytes_per_second)
 
@@ -823,6 +823,18 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Met in:** code, rules, wire
 - **Meaning:** One line of the node ledger: who called (`caller`, **caller_kind**), what ran (`alias`, `model`, **route**), what it took, whose counts those are (**counts_source**), and what it cost — priced once, at the moment of the call, by the node that made it, and never re-derived. The columns added through 2026-09-14/15 carry the rest: **served_by**, the host of a call this node only consumed; **peer_proved** with `peer_connection_type`, whether the far end's key was proved and over which tier; **output_includes_thinking** and **thinking_source**, what is inside the counts and where the split came from; **served_effort**, the rung the call actually ran at; `content_chars` and `tool_calls` (2026-10-06, the words of `eval/loop/round_metrics.py`), the stripped visible text's length and the number of tool calls in the response, null where the writer did not see that half; `finish_reason`, `max_tokens`, `prefilled_tokens`, `cached_tokens`, `prompt_ms` and `predicted_ms` (2026-10-19, `node_ledger.ENGINE_FIELDS`), the engine's own word on the round — why it stopped, the ceiling the request carried, the prompt tokens re-read and reused, and each phase's raw clock in the engine's own names, counters and milliseconds rather than a rate — null where the provider reported none; a vendor fills `finish_reason` and `max_tokens` where it records usage (2026-11-05; an OpenAI-compatible alias and GigaChat the word alone), and `cached_tokens` and `prefilled_tokens` from the prompt cache split it priced the call on — the hit (`prompt_cache_hit_tokens`, else `cache_read_input_tokens`) and the prompt read fresh, Anthropic's cache creation among it (2026-10-19, `node_ledger.prompt_cache_split`), and a vendor that reported no split leaves both null; and the **tariff** group (`tariff_in`, `tariff_out`, `tariff_currency`, `tariff_at`, `tariff_amount`), what the owner charged for it.
 - **Defined in:** [decisions/041 D3](decisions/041-openai-compatible-gateway-as-a-dpc-surface.md#d3--one-usage-row-per-model-call-on-the-node-that-ran-it-carrying-who-called)
+
+### action ledger
+
+- **Met in:** code, rules
+- **Meaning:** `~/.dpc/ledger/actions-YYYY-MM.jsonl`: the node's own record of structural actions across its surfaces (local API, local HTTP servers, UI, CLI bridges, agent tools and background runs, approvals, Telegram, Discord, P2P, firewall and system) — monthly files, append-only, never rotated, written beside the **node ledger** so action history outlives rotating debug logs without carrying message bodies or secrets.
+- **Defined in:** [`dpc_client_core/action_ledger.py`](../dpc-client/core/dpc_client_core/action_ledger.py)
+
+### action row
+
+- **Met in:** code, rules
+- **Meaning:** One line of the **action ledger**: seven core columns in order — UTC ISO-8601 `ts`, `who`, `surface`, `action`, `target`, `correlation_id`, `outcome` — plus optional `agent_id`, `asker`, `reason`, and structural `meta` (content keys forbidden, secrets redacted via `secret_redaction.py`). Its `surface` values are `local_api`, `http_gateway`, `http_file_server`, `http_music_stream`, `ui`, `cli_bridge`, `agent_tool`, `agent_background`, `approval`, `telegram`, `discord`, `p2p`, `firewall`, `system`; its `outcome` values are `ok`, `error`, `denied`, `approved`, `rejected`, `expired`, `cancelled`, `rate_limited`, `ignored`, `attempt`. Formatted for `INFO` logs as a single-line `[ACTION]` summary by `format_action_line`.
+- **Defined in:** [`dpc_client_core/action_ledger.py`](../dpc-client/core/dpc_client_core/action_ledger.py)
 
 ### caller_kind / route
 

@@ -1,10 +1,11 @@
-"""Append-only node action ledger tests (`audit-YYYY-MM.jsonl`).
+"""Append-only node action ledger tests (`actions-YYYY-MM.jsonl`).
 
 Covers schema enforcement, UTC monthly partitioning, no-content guard +
 unified secret redaction, crash-torn tail recovery, non-rotating >5 MB writes,
 O_BINARY byte identity, stale locks & concurrent appends, cross-month queries,
-coexistence with `NodeLedger`, `DPC_HOME`/tmp isolation, disk fault tolerance,
-and `_SecretRedactingFilter` compatibility of `format_audit_line`.
+coexistence with `NodeLedger`, `DPC_HOME`/tmp isolation, non-raising `record()`
+return contract on schema or disk failures, and `_SecretRedactingFilter`
+compatibility of `format_action_line`.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from dpc_client_core.action_ledger import (
     FORBIDDEN_CONTENT_KEYS,
     action_row,
     default_action_ledger,
-    format_audit_line,
+    format_action_line,
     record_action,
 )
 from dpc_client_core.node_ledger import NodeLedger, usage_row
@@ -77,9 +78,10 @@ def test_monthly_partitioning_and_utc_normalization(tmp_path):
         at=SEPTEMBER,
     )
 
+    assert r_aug is not None and r_aug_plus7 is not None and r_sep is not None
     assert [p.name for p in ledger.partitions()] == [
-        "audit-2026-08.jsonl",
-        "audit-2026-09.jsonl",
+        "actions-2026-08.jsonl",
+        "actions-2026-09.jsonl",
     ]
     assert r_aug_plus7["ts"] == "2026-08-31T19:00:00+00:00"
     assert r_aug["ts"] == "2026-08-31T23:59:59+00:00"
@@ -132,7 +134,6 @@ def test_column_order_and_schema_enforcement():
         correlation_id="cid-7",
         outcome="approved",
         at=SEPTEMBER,
-        actor_kind="owner",
         agent_id="agent_001",
         asker="cli:CC",
         reason="owner approved in UI",
@@ -146,7 +147,6 @@ def test_column_order_and_schema_enforcement():
         "target",
         "correlation_id",
         "outcome",
-        "actor_kind",
         "agent_id",
         "asker",
         "reason",
@@ -156,10 +156,9 @@ def test_column_order_and_schema_enforcement():
     for bad in (
         dict(who="", surface="local_api", action="x", outcome="ok"),
         dict(who="   ", surface="local_api", action="x", outcome="ok"),
-        dict(who="mike", surface="unknown_surface", action="x", outcome="ok"),
+        dict(who="mike", surface="nope", action="x", outcome="ok"),
         dict(who="mike", surface="local_api", action="", outcome="ok"),
         dict(who="mike", surface="local_api", action="x", outcome="bogus"),
-        dict(who="mike", surface="local_api", action="x", outcome="ok", actor_kind="alien"),
         dict(who="mike", surface="local_api", action="x", outcome="ok", target=123),
         dict(who="mike", surface="local_api", action="x", outcome="ok", correlation_id=["bad"]),
         dict(who="mike", surface="local_api", action="x", outcome="ok", agent_id=42),
@@ -231,6 +230,7 @@ def test_no_content_guard_and_unified_secret_redaction(tmp_path):
             "nested": [{"note": f"leaked {sk_secret} and {ws_tok}"}],
         },
     )
+    assert row is not None
     raw_disk = ledger.partition_for(row["ts"]).read_text(encoding="utf-8")
     for leak in (ws_tok, sk_secret, discord_o):
         assert leak not in raw_disk
@@ -299,7 +299,7 @@ def test_nothing_is_ever_renamed_or_deleted_past_5mb(tmp_path, monkeypatch):
     (partition,) = ledger.partitions()
     assert partition.stat().st_size > 5 * 1024 * 1024
     assert [r["correlation_id"] for r in ledger.rows()] == [f"big-{i}" for i in range(6)]
-    assert sorted(p.name for p in (tmp_path / "ledger").iterdir()) == ["audit-2026-09.jsonl"]
+    assert sorted(p.name for p in (tmp_path / "ledger").iterdir()) == ["actions-2026-09.jsonl"]
     assert [t for t in touched if t[1].endswith(".jsonl")] == []
 
 
@@ -392,10 +392,11 @@ def test_coexists_with_node_ledger_and_follows_dpc_home(tmp_path, monkeypatch):
         outcome="ok",
         at=SEPTEMBER,
     )
+    assert row is not None
     assert [r["action"] for r in default_action_ledger().rows()] == ["startup_check"]
     assert row["ts"] == "2026-09-01T00:00:01+00:00"
 
-    # Coexistence in the exact same ledger dir: usage-* vs audit-*.
+    # Coexistence in the exact same ledger dir: usage-* vs actions-*.
     shared = tmp_path / "shared-ledger"
     a_ledger = ActionLedger(shared)
     n_ledger = NodeLedger(shared)
@@ -418,42 +419,64 @@ def test_coexists_with_node_ledger_and_follows_dpc_home(tmp_path, monkeypatch):
             cost_amount=0.0,
         )
     )
-    assert [p.name for p in a_ledger.partitions()] == ["audit-2026-09.jsonl"]
+    assert [p.name for p in a_ledger.partitions()] == ["actions-2026-09.jsonl"]
     assert [p.name for p in n_ledger.partitions()] == ["usage-2026-09.jsonl"]
     assert len(list(a_ledger.rows())) == 1
     assert len(list(n_ledger.rows())) == 1
 
-    # With node_ledger.ledger_dir unpatched, audit_dir() respects DPC_HOME.
+    # With node_ledger.ledger_dir unpatched, action_ledger_dir() respects DPC_HOME.
     custom_home = tmp_path / "custom_dpc_home"
     monkeypatch.setenv("DPC_HOME", str(custom_home))
     monkeypatch.setattr(node_ledger, "ledger_dir", _LEDGER_DIR_UNPATCHED)
-    assert action_ledger.audit_dir() == custom_home / "ledger"
+    assert action_ledger.action_ledger_dir() == custom_home / "ledger"
 
 
-def test_disk_fault_tolerance_and_format_audit_line_through_backstop(tmp_path, caplog):
-    # Disk fault: directory points at a regular file -> mkdir/open fails, append logs ERROR & returns None.
+def test_record_never_raises_and_format_action_line_survives_backstop(tmp_path, caplog):
+    ledger = ActionLedger(tmp_path / "ledger")
+
+    # Schema violations via record() log ERROR and return None without raising.
+    with caplog.at_level(logging.ERROR, logger="dpc_client_core.action_ledger"):
+        bad_surface = ledger.record(
+            who="ui:mike", surface="nope", action="x", correlation_id="cid-bad-1", outcome="ok"
+        )
+        bad_meta = ledger.record(
+            who="ui:mike",
+            surface="local_api",
+            action="x",
+            correlation_id="cid-bad-2",
+            outcome="ok",
+            meta={"text": "private"},
+        )
+    assert bad_surface is None
+    assert bad_meta is None
+    assert ledger.partitions() == []
+    err_text = "\n".join(r.getMessage() for r in caplog.records if r.levelno == logging.ERROR)
+    assert "cid-bad-1" in err_text and "cid-bad-2" in err_text
+    caplog.clear()
+
+    # Strict action_row() still raises on invalid schema.
+    with pytest.raises(ValueError):
+        action_row(who="ui:mike", surface="nope", action="x", outcome="ok")
+
+    # Disk fault via both append() and record(): log ERROR and return None.
     blocking_file = tmp_path / "not-a-dir"
     blocking_file.write_text("x", encoding="utf-8")
-    ledger = ActionLedger(blocking_file / "ledger")
-
-    row = action_row(
-        who="ui:mike",
-        surface="local_api",
-        action="save_config",
-        target="config.ini",
-        correlation_id="cid-disk-err",
-        outcome="ok",
-        at=SEPTEMBER,
-        agent_id="agent_001",
-        asker="mike",
-        reason="settings updated",
-    )
+    broken_ledger = ActionLedger(blocking_file / "ledger")
     with caplog.at_level(logging.ERROR, logger="dpc_client_core.action_ledger"):
-        res = ledger.append(row)
-    assert res is None
+        assert (
+            broken_ledger.record(
+                who="ui:mike",
+                surface="local_api",
+                action="save_config",
+                correlation_id="cid-disk-err",
+                outcome="ok",
+                at=SEPTEMBER,
+            )
+            is None
+        )
     assert any("cid-disk-err" in r.getMessage() for r in caplog.records)
 
-    # format_audit_line produces a clean single-line string surviving _SecretRedactingFilter intact.
+    # format_action_line produces a clean single-line string surviving _SecretRedactingFilter intact.
     row_multiline = action_row(
         who="ui:mike",
         surface="approval",
@@ -466,7 +489,8 @@ def test_disk_fault_tolerance_and_format_audit_line_through_backstop(tmp_path, c
         asker="CC",
         reason="line1\nline2",
     )
-    line = format_audit_line(row_multiline)
+    line = format_action_line(row_multiline)
+    assert line.startswith("[ACTION] ")
     assert "\n" not in line and "\r" not in line
     rec = logging.LogRecord("dpc_client_core.action_ledger", logging.INFO, __file__, 1, "%s", (line,), None)
     assert run_service._SecretRedactingFilter().filter(rec) is True

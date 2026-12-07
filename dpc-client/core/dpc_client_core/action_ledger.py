@@ -2,8 +2,8 @@
 
 Rotating logs (`dpc-client.log`, `ui.log` at 60 MB local time; `tools.jsonl`,
 `events.jsonl` at 10 MB) overwrite history under active traffic and use mixed
-timezones. This module provides the long-lived, append-only `audit-YYYY-MM.jsonl`
-stream modelled on `node_ledger.py` (`<DPC_HOME>/ledger/audit-YYYY-MM.jsonl`),
+timezones. This module provides the long-lived, append-only `actions-YYYY-MM.jsonl`
+stream modelled on `node_ledger.py` (`<DPC_HOME>/ledger/actions-YYYY-MM.jsonl`),
 recording only structural metadata (`who`, `surface`, `action`, `target`,
 `correlation_id`, `outcome`, UTC `ts`) without message bodies or secrets.
 
@@ -67,17 +67,6 @@ OUTCOMES: Tuple[str, ...] = (
     "attempt",
 )
 
-ACTOR_KINDS: Tuple[str, ...] = (
-    "owner",
-    "person",
-    "agent",
-    "peer",
-    "cli_bridge",
-    "service",
-    "system",
-    "unknown",
-)
-
 FORBIDDEN_CONTENT_KEYS: FrozenSet[str] = frozenset(
     {
         "text",
@@ -101,8 +90,8 @@ _MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 _MAX_META_DEPTH = 8
 
 
-def audit_dir() -> Path:
-    """Where this node keeps its audit partitions; honours `DPC_HOME` and test sandboxes."""
+def action_ledger_dir() -> Path:
+    """Where this node keeps its action ledger partitions; honours `DPC_HOME` and test sandboxes."""
     return node_ledger.ledger_dir()
 
 
@@ -126,13 +115,13 @@ def _optional_str(name: str, value: Any) -> Optional[str]:
 def _validate_meta_structure(value: Any, depth: int = 0) -> None:
     """Reject forbidden content keys anywhere inside `meta` (depth-bounded)."""
     if depth > _MAX_META_DEPTH:
-        raise ValueError(f"audit meta exceeds maximum nesting depth of {_MAX_META_DEPTH}")
+        raise ValueError(f"action meta exceeds maximum nesting depth of {_MAX_META_DEPTH}")
     if isinstance(value, dict):
         for k, v in value.items():
             key_low = str(k).lower()
             if key_low in FORBIDDEN_CONTENT_KEYS:
                 raise ValueError(
-                    f"audit meta must not carry content field {k!r}; record structural metadata only"
+                    f"action meta must not carry content field {k!r}; record structural metadata only"
                 )
             _validate_meta_structure(v, depth + 1)
     elif isinstance(value, list):
@@ -150,7 +139,7 @@ def _clean_meta(meta: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     try:
         json.dumps(sanitized, ensure_ascii=False)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"audit meta is not JSON-serializable: {exc}") from exc
+        raise ValueError(f"action meta is not JSON-serializable: {exc}") from exc
     return sanitized if sanitized else None
 
 
@@ -163,13 +152,12 @@ def action_row(
     target: Optional[str] = None,
     correlation_id: Optional[str] = None,
     at: Optional[datetime] = None,
-    actor_kind: Optional[str] = None,
     agent_id: Optional[str] = None,
     asker: Optional[str] = None,
     reason: Optional[str] = None,
     meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build one validated, secret-free audit row in canonical column order."""
+    """Build one validated, secret-free action row in canonical column order."""
     clean_who = _require_non_empty_str("who", who)
     if surface not in SURFACES:
         raise ValueError(f"surface={surface!r} is not one of {SURFACES}")
@@ -181,14 +169,11 @@ def action_row(
         moment = datetime.now(timezone.utc)
     else:
         if not isinstance(at, datetime) or at.tzinfo is None:
-            raise ValueError("at must carry a timezone; audit rows are recorded in UTC")
+            raise ValueError("at must carry a timezone; action rows are recorded in UTC")
         moment = at.astimezone(timezone.utc)
 
     clean_target = _optional_str("target", target)
     clean_cid = _optional_str("correlation_id", correlation_id)
-
-    if actor_kind is not None and actor_kind not in ACTOR_KINDS:
-        raise ValueError(f"actor_kind={actor_kind!r} is not one of {ACTOR_KINDS}")
     clean_agent = _optional_str("agent_id", agent_id)
     clean_asker = _optional_str("asker", asker)
     clean_reason = _optional_str("reason", reason)
@@ -203,8 +188,6 @@ def action_row(
         "correlation_id": clean_cid,
         "outcome": outcome,
     }
-    if actor_kind is not None:
-        row["actor_kind"] = actor_kind
     if clean_agent is not None:
         row["agent_id"] = clean_agent
     if clean_asker is not None:
@@ -220,10 +203,10 @@ def _single_line(value: Any) -> str:
     return " ".join(str(value).splitlines())
 
 
-def format_audit_line(row: Dict[str, Any]) -> str:
-    """Format an audit row as a single compact INFO log line without secret-suffix traps."""
+def format_action_line(row: Dict[str, Any]) -> str:
+    """Format an action row as a single compact INFO log line without secret-suffix traps."""
     parts = [
-        "[AUDIT]",
+        "[ACTION]",
         f"surface={_single_line(row.get('surface', ''))}",
         f"action={_single_line(row.get('action', ''))}",
         f"who={_single_line(row.get('who', ''))}",
@@ -243,19 +226,19 @@ def format_audit_line(row: Dict[str, Any]) -> str:
 
 
 class ActionLedger:
-    """Append-only monthly audit store (`audit-YYYY-MM.jsonl`)."""
+    """Append-only monthly action ledger store (`actions-YYYY-MM.jsonl`)."""
 
     def __init__(self, directory: Optional[Path] = None):
-        self.directory = Path(directory) if directory is not None else audit_dir()
+        self.directory = Path(directory) if directory is not None else action_ledger_dir()
 
     def partition_for(self, ts: str) -> Path:
-        """`audit-YYYY-MM.jsonl` for an ISO-8601 `ts`."""
+        """`actions-YYYY-MM.jsonl` for an ISO-8601 `ts`."""
         if not isinstance(ts, str) or not _MONTH_RE.fullmatch(ts[:7]):
             raise ValueError(f"ts={ts!r} must start with YYYY-MM")
-        return self.directory / f"audit-{ts[:7]}.jsonl"
+        return self.directory / f"actions-{ts[:7]}.jsonl"
 
     def partitions(self) -> List[Path]:
-        return sorted(self.directory.glob("audit-????-??.jsonl"))
+        return sorted(self.directory.glob("actions-????-??.jsonl"))
 
     def append(self, row: Dict[str, Any]) -> Optional[Path]:
         """Append one row to its month's partition without ever truncating or raising."""
@@ -275,17 +258,33 @@ class ActionLedger:
             return path
         except Exception:
             log.error(
-                "Audit row action=%s cid=%s was not written to the action ledger",
+                "Action row action=%s cid=%s was not written to the action ledger",
                 row.get("action"),
                 row.get("correlation_id"),
                 exc_info=True,
             )
             return None
 
-    def record(self, **kwargs: Any) -> Dict[str, Any]:
-        """Validate `action_row(**kwargs)` (fail-fast on schema errors) and append it."""
-        row = action_row(**kwargs)
-        self.append(row)
+    def record(self, **kwargs: Any) -> Optional[Dict[str, Any]]:
+        """Validate `action_row(**kwargs)` and append it; never raises.
+
+        Returns the written row dict if appended to disk, or `None` if validation
+        or writing failed (both logged at ERROR). Callers needing strict validation
+        should call `action_row(...)` directly.
+        """
+        try:
+            row = action_row(**kwargs)
+        except Exception:
+            log.error(
+                "Invalid action row (surface=%r action=%r cid=%r) was not written to the action ledger",
+                kwargs.get("surface"),
+                kwargs.get("action"),
+                kwargs.get("correlation_id"),
+                exc_info=True,
+            )
+            return None
+        if self.append(row) is None:
+            return None
         return row
 
     def rows(self, month: Optional[str] = None) -> Iterator[Dict[str, Any]]:
@@ -293,7 +292,7 @@ class ActionLedger:
         if month is not None:
             if not isinstance(month, str) or not _MONTH_RE.fullmatch(month):
                 raise ValueError(f"month={month!r} must be YYYY-MM")
-            paths = [self.directory / f"audit-{month}.jsonl"]
+            paths = [self.directory / f"actions-{month}.jsonl"]
         else:
             paths = self.partitions()
         for path in paths:
@@ -305,7 +304,7 @@ class ActionLedger:
                         try:
                             row = json.loads(line)
                         except json.JSONDecodeError:
-                            log.warning("%s:%d is not an audit row and was skipped", path, number)
+                            log.warning("%s:%d is not an action row and was skipped", path, number)
                             continue
                         if isinstance(row, dict):
                             yield row
@@ -357,7 +356,7 @@ class ActionLedger:
         outcome: Optional[str] = None,
         agent_id: Optional[str] = None,
     ) -> Iterator[Dict[str, Any]]:
-        """Stream matching audit rows filtered by any combination of fields."""
+        """Stream matching action rows filtered by any combination of fields."""
         stream = self.rows_since(since, until=until) if since is not None else self.rows(month=month)
         filters = (
             ("who", who),
@@ -375,8 +374,8 @@ class ActionLedger:
 
 
 def default_action_ledger() -> ActionLedger:
-    return ActionLedger(audit_dir())
+    return ActionLedger(action_ledger_dir())
 
 
-def record_action(*, ledger: Optional[ActionLedger] = None, **kwargs: Any) -> Dict[str, Any]:
+def record_action(*, ledger: Optional[ActionLedger] = None, **kwargs: Any) -> Optional[Dict[str, Any]]:
     return (ledger or default_action_ledger()).record(**kwargs)
