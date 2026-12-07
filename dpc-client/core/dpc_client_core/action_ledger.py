@@ -1,0 +1,382 @@
+"""Append-only node action ledger: one structural UTC row per action.
+
+Rotating logs (`dpc-client.log`, `ui.log` at 60 MB local time; `tools.jsonl`,
+`events.jsonl` at 10 MB) overwrite history under active traffic and use mixed
+timezones. This module provides the long-lived, append-only `audit-YYYY-MM.jsonl`
+stream modelled on `node_ledger.py` (`<DPC_HOME>/ledger/audit-YYYY-MM.jsonl`),
+recording only structural metadata (`who`, `surface`, `action`, `target`,
+`correlation_id`, `outcome`, UTC `ts`) without message bodies or secrets.
+
+Append-only never truncates or renames a partition. A writer killed mid-line
+leaves at most one torn tail; the next append writes a leading newline under
+the `.lock` sibling and `rows()` skips any unparsable line with a warning.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Tuple
+
+from . import node_ledger
+from .secret_redaction import redact_secrets, redact_secrets_in_text
+
+log = logging.getLogger(__name__)
+
+CORE_FIELDS: Tuple[str, ...] = (
+    "ts",
+    "who",
+    "surface",
+    "action",
+    "target",
+    "correlation_id",
+    "outcome",
+)
+
+SURFACES: Tuple[str, ...] = (
+    "local_api",
+    "http_gateway",
+    "http_file_server",
+    "http_music_stream",
+    "ui",
+    "cli_bridge",
+    "agent_tool",
+    "agent_background",
+    "approval",
+    "telegram",
+    "discord",
+    "p2p",
+    "firewall",
+    "system",
+)
+
+OUTCOMES: Tuple[str, ...] = (
+    "ok",
+    "error",
+    "denied",
+    "approved",
+    "rejected",
+    "expired",
+    "cancelled",
+    "rate_limited",
+    "ignored",
+    "attempt",
+)
+
+ACTOR_KINDS: Tuple[str, ...] = (
+    "owner",
+    "person",
+    "agent",
+    "peer",
+    "cli_bridge",
+    "service",
+    "system",
+    "unknown",
+)
+
+FORBIDDEN_CONTENT_KEYS: FrozenSet[str] = frozenset(
+    {
+        "text",
+        "content",
+        "body",
+        "message",
+        "messages",
+        "prompt",
+        "reply",
+        "caption",
+        "transcript",
+        "transcription",
+        "stdout",
+        "stderr",
+        "html",
+        "payload",
+    }
+)
+
+_MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+_MAX_META_DEPTH = 8
+
+
+def audit_dir() -> Path:
+    """Where this node keeps its audit partitions; honours `DPC_HOME` and test sandboxes."""
+    return node_ledger.ledger_dir()
+
+
+def _require_non_empty_str(name: str, value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name}={value!r} must be a non-empty string")
+    return redact_secrets_in_text(value.strip())
+
+
+def _optional_str(name: str, value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name}={value!r} must be a string or None")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    return redact_secrets_in_text(cleaned)
+
+
+def _validate_meta_structure(value: Any, depth: int = 0) -> None:
+    """Reject forbidden content keys anywhere inside `meta` (depth-bounded)."""
+    if depth > _MAX_META_DEPTH:
+        raise ValueError(f"audit meta exceeds maximum nesting depth of {_MAX_META_DEPTH}")
+    if isinstance(value, dict):
+        for k, v in value.items():
+            key_low = str(k).lower()
+            if key_low in FORBIDDEN_CONTENT_KEYS:
+                raise ValueError(
+                    f"audit meta must not carry content field {k!r}; record structural metadata only"
+                )
+            _validate_meta_structure(v, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_meta_structure(item, depth + 1)
+
+
+def _clean_meta(meta: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if meta is None:
+        return None
+    if not isinstance(meta, dict):
+        raise ValueError(f"meta={meta!r} must be a dict or None")
+    _validate_meta_structure(meta, depth=0)
+    sanitized = redact_secrets(meta)
+    try:
+        json.dumps(sanitized, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"audit meta is not JSON-serializable: {exc}") from exc
+    return sanitized if sanitized else None
+
+
+def action_row(
+    *,
+    who: str,
+    surface: str,
+    action: str,
+    outcome: str,
+    target: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    at: Optional[datetime] = None,
+    actor_kind: Optional[str] = None,
+    agent_id: Optional[str] = None,
+    asker: Optional[str] = None,
+    reason: Optional[str] = None,
+    meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build one validated, secret-free audit row in canonical column order."""
+    clean_who = _require_non_empty_str("who", who)
+    if surface not in SURFACES:
+        raise ValueError(f"surface={surface!r} is not one of {SURFACES}")
+    clean_action = _require_non_empty_str("action", action)
+    if outcome not in OUTCOMES:
+        raise ValueError(f"outcome={outcome!r} is not one of {OUTCOMES}")
+
+    if at is None:
+        moment = datetime.now(timezone.utc)
+    else:
+        if not isinstance(at, datetime) or at.tzinfo is None:
+            raise ValueError("at must carry a timezone; audit rows are recorded in UTC")
+        moment = at.astimezone(timezone.utc)
+
+    clean_target = _optional_str("target", target)
+    clean_cid = _optional_str("correlation_id", correlation_id)
+
+    if actor_kind is not None and actor_kind not in ACTOR_KINDS:
+        raise ValueError(f"actor_kind={actor_kind!r} is not one of {ACTOR_KINDS}")
+    clean_agent = _optional_str("agent_id", agent_id)
+    clean_asker = _optional_str("asker", asker)
+    clean_reason = _optional_str("reason", reason)
+    clean_meta = _clean_meta(meta)
+
+    row: Dict[str, Any] = {
+        "ts": moment.isoformat(),
+        "who": clean_who,
+        "surface": surface,
+        "action": clean_action,
+        "target": clean_target,
+        "correlation_id": clean_cid,
+        "outcome": outcome,
+    }
+    if actor_kind is not None:
+        row["actor_kind"] = actor_kind
+    if clean_agent is not None:
+        row["agent_id"] = clean_agent
+    if clean_asker is not None:
+        row["asker"] = clean_asker
+    if clean_reason is not None:
+        row["reason"] = clean_reason
+    if clean_meta is not None:
+        row["meta"] = clean_meta
+    return row
+
+
+def _single_line(value: Any) -> str:
+    return " ".join(str(value).splitlines())
+
+
+def format_audit_line(row: Dict[str, Any]) -> str:
+    """Format an audit row as a single compact INFO log line without secret-suffix traps."""
+    parts = [
+        "[AUDIT]",
+        f"surface={_single_line(row.get('surface', ''))}",
+        f"action={_single_line(row.get('action', ''))}",
+        f"who={_single_line(row.get('who', ''))}",
+        f"outcome={_single_line(row.get('outcome', ''))}",
+    ]
+    for src_key, label in (
+        ("target", "target"),
+        ("correlation_id", "cid"),
+        ("agent_id", "agent"),
+        ("asker", "asker"),
+        ("reason", "reason"),
+    ):
+        val = row.get(src_key)
+        if val is not None:
+            parts.append(f"{label}={_single_line(val)}")
+    return " ".join(parts)
+
+
+class ActionLedger:
+    """Append-only monthly audit store (`audit-YYYY-MM.jsonl`)."""
+
+    def __init__(self, directory: Optional[Path] = None):
+        self.directory = Path(directory) if directory is not None else audit_dir()
+
+    def partition_for(self, ts: str) -> Path:
+        """`audit-YYYY-MM.jsonl` for an ISO-8601 `ts`."""
+        if not isinstance(ts, str) or not _MONTH_RE.fullmatch(ts[:7]):
+            raise ValueError(f"ts={ts!r} must start with YYYY-MM")
+        return self.directory / f"audit-{ts[:7]}.jsonl"
+
+    def partitions(self) -> List[Path]:
+        return sorted(self.directory.glob("audit-????-??.jsonl"))
+
+    def append(self, row: Dict[str, Any]) -> Optional[Path]:
+        """Append one row to its month's partition without ever truncating or raising."""
+        try:
+            path = self.partition_for(row["ts"])
+            self.directory.mkdir(parents=True, exist_ok=True)
+            data = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+            with node_ledger._partition_lock(path):
+                if node_ledger._ends_mid_line(path):
+                    data = b"\n" + data
+                flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+                fd = os.open(str(path), flags, 0o644)
+                try:
+                    os.write(fd, data)
+                finally:
+                    os.close(fd)
+            return path
+        except Exception:
+            log.error(
+                "Audit row action=%s cid=%s was not written to the action ledger",
+                row.get("action"),
+                row.get("correlation_id"),
+                exc_info=True,
+            )
+            return None
+
+    def record(self, **kwargs: Any) -> Dict[str, Any]:
+        """Validate `action_row(**kwargs)` (fail-fast on schema errors) and append it."""
+        row = action_row(**kwargs)
+        self.append(row)
+        return row
+
+    def rows(self, month: Optional[str] = None) -> Iterator[Dict[str, Any]]:
+        """Yield rows oldest partition first (`month` is `YYYY-MM` to read one)."""
+        if month is not None:
+            if not isinstance(month, str) or not _MONTH_RE.fullmatch(month):
+                raise ValueError(f"month={month!r} must be YYYY-MM")
+            paths = [self.directory / f"audit-{month}.jsonl"]
+        else:
+            paths = self.partitions()
+        for path in paths:
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as f:
+                    for number, line in enumerate(f, 1):
+                        if not line.strip():
+                            continue
+                        try:
+                            row = json.loads(line)
+                        except json.JSONDecodeError:
+                            log.warning("%s:%d is not an audit row and was skipped", path, number)
+                            continue
+                        if isinstance(row, dict):
+                            yield row
+            except FileNotFoundError:
+                continue
+
+    def rows_since(
+        self, since: datetime, *, until: Optional[datetime] = None
+    ) -> Iterator[Dict[str, Any]]:
+        """Yield rows whose `ts` falls in `[since, until]` across month partitions."""
+        if not isinstance(since, datetime) or since.tzinfo is None:
+            raise ValueError("since must carry a timezone")
+        if until is not None and (not isinstance(until, datetime) or until.tzinfo is None):
+            raise ValueError("until must carry a timezone")
+        since_utc = since.astimezone(timezone.utc)
+        until_utc = (until or datetime.now(timezone.utc)).astimezone(timezone.utc)
+
+        months: List[str] = []
+        cur = since_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        while cur <= until_utc:
+            months.append(cur.strftime("%Y-%m"))
+            cur = (cur.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+        for month in months:
+            for row in self.rows(month=month):
+                ts_val = row.get("ts")
+                if not ts_val:
+                    continue
+                try:
+                    row_dt = datetime.fromisoformat(str(ts_val).replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if row_dt.tzinfo is None:
+                    row_dt = row_dt.replace(tzinfo=timezone.utc)
+                if since_utc <= row_dt <= until_utc:
+                    yield row
+
+    def query(
+        self,
+        *,
+        month: Optional[str] = None,
+        since: Optional[datetime] = None,
+        until: Optional[datetime] = None,
+        who: Optional[str] = None,
+        surface: Optional[str] = None,
+        action: Optional[str] = None,
+        target: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+        outcome: Optional[str] = None,
+        agent_id: Optional[str] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """Stream matching audit rows filtered by any combination of fields."""
+        stream = self.rows_since(since, until=until) if since is not None else self.rows(month=month)
+        filters = (
+            ("who", who),
+            ("surface", surface),
+            ("action", action),
+            ("target", target),
+            ("correlation_id", correlation_id),
+            ("outcome", outcome),
+            ("agent_id", agent_id),
+        )
+        active = [(k, v) for k, v in filters if v is not None]
+        for row in stream:
+            if all(row.get(k) == v for k, v in active):
+                yield row
+
+
+def default_action_ledger() -> ActionLedger:
+    return ActionLedger(audit_dir())
+
+
+def record_action(*, ledger: Optional[ActionLedger] = None, **kwargs: Any) -> Dict[str, Any]:
+    return (ledger or default_action_ledger()).record(**kwargs)
