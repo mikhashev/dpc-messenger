@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from dpc_client_core import local_api, p2p_coordinator, secret_redaction
+import run_service
 from dpc_client_core.conversation_monitor import ConversationMonitor, _redact_archived_session_data
 from dpc_client_core.dpc_agent.loop import run_llm_loop
 from dpc_client_core.dpc_agent.tools import browser
@@ -127,6 +128,22 @@ async def test_falsifiers_run_shell_and_browser_fill_masked_in_logs_but_replay_i
                             "arguments": json.dumps({"ref_or_selector": "@e4", "text": "public query"}),
                         },
                     },
+                    {
+                        "id": "call_fill_opaque",
+                        "type": "function",
+                        "function": {
+                            "name": "browser_fill",
+                            "arguments": json.dumps({"ref_or_selector": "#field2", "text": "opaque_secret_val"}),
+                        },
+                    },
+                    {
+                        "id": "call_fill_stale",
+                        "type": "function",
+                        "function": {
+                            "name": "browser_fill",
+                            "arguments": json.dumps({"ref_or_selector": "@e99", "text": "stale_ref_secret"}),
+                        },
+                    },
                 ],
             },
             {
@@ -153,16 +170,34 @@ async def test_falsifiers_run_shell_and_browser_fill_masked_in_logs_but_replay_i
 
     assert text == "Completed both steps safely."
 
-    # Falsifier (a): passwords absent from tools.jsonl (both attempt and outcome) & agent_progress.
+    # Falsifier (a): passwords absent from tools.jsonl (both attempt and outcome) & agent_progress;
+    # browser_fill always logs text_length instead of text even for opaque CSS selectors or stale refs.
     tools_log = (agent_root / "logs" / "tools.jsonl").read_text(encoding="utf-8")
-    for secret in ("hunter2_pass", "hunter2_fill", "topsecret999"):
+    for secret in ("hunter2_pass", "hunter2_fill", "topsecret999", "opaque_secret_val", "stale_ref_secret", "public query"):
         assert secret not in tools_log
-    assert "public query" in tools_log
+
+    fill_entries = [
+        json.loads(line)
+        for line in tools_log.splitlines()
+        if line.strip() and json.loads(line).get("tool") == "browser_fill"
+    ]
+    expected_lengths = {
+        "@e3": len("hunter2_fill"),
+        "@e4": len("public query"),
+        "#field2": len("opaque_secret_val"),
+        "@e99": len("stale_ref_secret"),
+    }
+    assert {e.get("phase") for e in fill_entries} == {"attempt", "outcome"}
+    assert len(fill_entries) == 8
+    for entry in fill_entries:
+        args = entry["args"]
+        assert "text" not in args
+        assert args["text_length"] == expected_lengths[args["ref_or_selector"]]
 
     progress_text = "\n".join(str(m[0]) for m in progress_messages)
-    for secret in ("hunter2_pass", "hunter2_fill", "topsecret999"):
+    for secret in ("hunter2_pass", "hunter2_fill", "topsecret999", "opaque_secret_val", "stale_ref_secret", "public query"):
         assert secret not in progress_text
-    assert "public query" in progress_text
+    assert "text_length" in progress_text
 
     # Falsifier (b): agent replay mid-conversation STILL sees its exact unmasked shell output!
     round2_msgs = llm.seen_messages[1]
@@ -270,12 +305,14 @@ def test_unified_sanitizer_parity_suffixes_nested_short_shapes_and_runtime_token
     assert clean["set_key"] == "general"
     assert clean["max_tokens"] == 4096
 
-    # Short outputs (< 20 chars) & new secret shapes (Discord, Bearer, Cookie, URL creds).
+    # Short outputs (< 20 chars) & new secret shapes (Discord M/N/O, Bearer, Cookie, URL creds).
     assert sanitize_tool_result_for_log("password=short1") == "password=<redacted>"
     discord_tok = "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA1" + ".AbCdEf." + ("GhIj" * 8)
+    discord_tok_o = "OTAxMjM0NTY3ODkwMTIzNDU2" + ".AbCdEf." + ("GhIj" * 8)
     url_pw = "fake_url_" + "pw_val"
     for sample, secret in [
         (discord_tok, discord_tok),
+        (discord_tok_o, discord_tok_o),
         ("Authorization: Bearer abcdef123456_token", "abcdef123456_token"),
         ("Set-Cookie: sid=topsecretcookieval; HttpOnly", "topsecretcookieval"),
         (f"https://user_placeholder:{url_pw}" + "@host.invalid/x", url_pw),
@@ -283,6 +320,32 @@ def test_unified_sanitizer_parity_suffixes_nested_short_shapes_and_runtime_token
         out = sanitize_tool_result_for_log(sample)
         assert secret not in out
         assert local_api._redact_secrets_in_text(sample) == out
+    assert sanitize_tool_result_for_log(discord_tok_o) == "<redacted>"
+
+    # browser_fill direct sanitization logs text_length without mutating input dict.
+    fill_raw = {"ref_or_selector": "#field2", "text": "abc123"}
+    assert sanitize_tool_args_for_log("browser_fill", fill_raw) == {
+        "ref_or_selector": "#field2",
+        "text_length": 6,
+    }
+    assert fill_raw == {"ref_or_selector": "#field2", "text": "abc123"}
+
+    # idempotency_key stays intact while neighbouring secret *_key fields are redacted.
+    music_args = {
+        "idempotency_key": "turn:agent-a:turn-7:song",
+        "signing_key": "raw-signing-key",
+        "session_key": "raw-session-key",
+        "encryption_key": "raw-enc-key",
+        "api_key": "raw-api-key",
+        "idempotency_secret": "raw-idem-secret",
+    }
+    sanitized_music = sanitize_tool_args_for_log("music_propose_job", music_args)
+    assert sanitized_music["idempotency_key"] == "turn:agent-a:turn-7:song"
+    for secret_k in ("signing_key", "session_key", "encryption_key", "api_key", "idempotency_secret"):
+        assert sanitized_music[secret_k] == "<redacted>"
+    assert local_api._sanitize_payload_for_logging(music_args)["idempotency_key"] == "turn:agent-a:turn-7:song"
+    assert secret_redaction.redact_secrets_in_text('"idempotency_key": "song-1"') == '"idempotency_key": "song-1"'
+    assert secret_redaction.redact_secrets_in_text("idempotency_key=song-1") == "idempotency_key=song-1"
 
     # Runtime-registered unprefixed tokens (.ws_token, .gateway_key, MusicStreamServer.token).
     srv = MusicStreamServer(lambda _tid: None)
@@ -381,3 +444,36 @@ async def test_backend_info_and_debug_logs_drop_private_message_previews(caplog)
     _redact_archived_session_data(arch)
     assert arch["messages"][0]["content"] == "Normal reply stays"
     assert "myarchpw" not in json.dumps(arch)
+
+
+def test_backstop_preserves_hub_status_and_dht_key_id_after_rephrasing():
+    flt = run_service._SecretRedactingFilter()
+
+    def _fmt(msg, *args):
+        rec = logging.LogRecord("tests.rephrase", logging.INFO, __file__, 1, msg, args, None)
+        assert flt.filter(rec) is True
+        return logging.Formatter("%(message)s").format(rec)
+
+    assert _fmt("Token refresh failed, status %d", 401) == "Token refresh failed, status 401"
+    assert (
+        _fmt("Token refresh failed with error: %s", RuntimeError("connection reset"))
+        == "Token refresh failed with error: connection reset"
+    )
+    redacted_err = _fmt(
+        "Token refresh failed with error: %s",
+        RuntimeError("Authorization: Bearer secret_bearer_999"),
+    )
+    assert "secret_bearer_999" not in redacted_err
+    assert "<redacted>" in redacted_err
+
+    dht_key = "dpc-node-a1b2c3d4e5f6"
+    send_line = _fmt(
+        "DHT: Sending STORE to %s:%d (rpc_id=%s, key_id=%s, value=%s)",
+        "127.0.0.1", 7000, "rpc-1", dht_key, "127.0.0.1:8000",
+    )
+    assert f"key_id={dht_key}" in send_line
+    handle_line = _fmt(
+        "DHT: Handling STORE from %s (node_id=%s, rpc_id=%s, key_id=%s, value=%s)",
+        ("127.0.0.1", 7000), "node-1", "rpc-1", dht_key, "127.0.0.1:8000",
+    )
+    assert f"key_id={dht_key}" in handle_line

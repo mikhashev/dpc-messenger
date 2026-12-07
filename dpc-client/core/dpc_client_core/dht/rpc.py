@@ -311,7 +311,7 @@ class DHTRPCHandler:
             "timestamp": time.time(),
         }
 
-        logger.debug("DHT: Sending STORE to %s:%d (rpc_id=%s, key=%s, value=%s)",
+        logger.debug("DHT: Sending STORE to %s:%d (rpc_id=%s, key_id=%s, value=%s)",
                     ip, port, rpc["rpc_id"], key[:20] if len(key) > 20 else key, value)
 
         response = await self._send_rpc(ip, port, rpc)
@@ -540,7 +540,7 @@ class DHTRPCHandler:
         rpc_id = message.get("rpc_id")
         sender_id = message.get("node_id")
 
-        logger.debug("DHT: Handling STORE from %s (node_id=%s, rpc_id=%s, key=%s, value=%s)",
+        logger.debug("DHT: Handling STORE from %s (node_id=%s, rpc_id=%s, key_id=%s, value=%s)",
                    addr, sender_id[:20] if sender_id else None, rpc_id,
                    key[:20] if key and len(key) > 20 else key, value)
 

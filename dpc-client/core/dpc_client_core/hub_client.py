@@ -145,11 +145,11 @@ class HubClient:
                 logger.info("Access token refreshed successfully")
                 return True
             else:
-                logger.warning("Failed to refresh token: %d", response.status_code)
+                logger.warning("Token refresh failed, status %d", response.status_code)
                 return False
 
         except Exception as e:
-            logger.error("Error refreshing token: %s", e, exc_info=True)
+            logger.error("Token refresh failed with error: %s", e, exc_info=True)
             return False
 
     # --- Authentication Flow ---

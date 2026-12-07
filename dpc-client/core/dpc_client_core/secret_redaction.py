@@ -42,7 +42,7 @@ SECRET_FIELD_WORDS: Tuple[str, ...] = (
 )
 
 # Named like a secret, but an identifier logs legitimately need.
-NOT_SECRET_FIELDS: FrozenSet[str] = frozenset({"set_key"})
+NOT_SECRET_FIELDS: FrozenSet[str] = frozenset({"set_key", "idempotency_key"})
 
 # An sk- word in a text that is about a key (an error detail): short ones count.
 SK_VALUE_RE = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{4,}")
@@ -65,7 +65,7 @@ SECRET_VALUE_RES: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?P<p>:)(?<=\d{6}:)[A-Za-z0-9_\-]{30,}(?![A-Za-z0-9_\-])"),
     re.compile(r"(?P<p>)eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),  # JWT (Hub)
     # Discord bot token: base64(bot_id).timestamp.hmac
-    re.compile(r"(?P<p>)(?<![A-Za-z0-9_\-])[MN][A-Za-z0-9_\-]{23,28}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27,}(?![A-Za-z0-9_\-])"),
+    re.compile(r"(?P<p>)(?<![A-Za-z0-9_\-])[MNO][A-Za-z0-9_\-]{23,28}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27,}(?![A-Za-z0-9_\-])"),
     # HTTP Authorization / x-api-key / Cookie / Set-Cookie headers
     re.compile(
         r"(?P<p>(?:Authorization\s*:\s*(?:Bearer|Basic|Bot|Token)\s+|(?<![A-Za-z0-9_])Bearer\s+|x-api-key\s*:\s*))"

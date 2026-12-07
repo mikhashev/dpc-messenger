@@ -1269,7 +1269,18 @@ def sanitize_tool_args_for_log(
     secret_arg_keys: Optional[Iterable[str]] = None,
     extra_secrets: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
-    """Sanitize tool arguments for logging: redact secrets recursively, truncate large fields."""
+    """Sanitize tool arguments for logging: redact secrets recursively, truncate large fields.
+
+    For `browser_fill`, replaces `text` with `text_length` (matching `web_audit`) so
+    typed input values are never logged even for opaque CSS selectors or stale refs.
+    """
+    if fn_name == "browser_fill" and isinstance(args, dict) and "text" in args:
+        raw_text = args.get("text")
+        args = {k: v for k, v in args.items() if k != "text"}
+        args["text_length"] = (
+            len(raw_text) if isinstance(raw_text, str)
+            else (len(str(raw_text)) if raw_text is not None else 0)
+        )
     secret_key_set = frozenset(str(k).lower() for k in (secret_arg_keys or ()))
 
     def _sanitize_value(key: str, value: Any, depth: int) -> Any:

@@ -1667,18 +1667,12 @@ def _sanitize_tool_args_for_call(
     agent_id: str = "",
     extra_secrets: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Sanitize tool args, hiding `browser_fill.text` when the DOM target is a secret field."""
+    """Sanitize tool args for logs/progress (`browser_fill` records `text_length`, never `text`)."""
     if not isinstance(args, dict):
         return {}
-    secret_keys = None
-    if fn_name == "browser_fill":
-        from .tools.browser import is_secret_fill_target
-        if is_secret_fill_target(agent_id, str(args.get("ref_or_selector") or "")):
-            secret_keys = ("text",)
     return sanitize_tool_args_for_log(
         fn_name,
         args,
-        secret_arg_keys=secret_keys,
         extra_secrets=extra_secrets,
     )
 
