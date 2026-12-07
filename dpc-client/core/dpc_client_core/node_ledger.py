@@ -618,7 +618,9 @@ def _partition_lock(path: Path) -> Iterator[None]:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
+            # Windows raises PermissionError (Errno 13) when lock_path is delete-pending
+            # between os.close and unlink by another concurrent writer.
             try:
                 if time.time() - lock_path.stat().st_mtime > LOCK_STALE_S:
                     lock_path.unlink()

@@ -9,11 +9,12 @@ import secrets
 import stat
 import weakref
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 import websockets
 from websockets.server import WebSocketServerProtocol
 
 if TYPE_CHECKING:
+    from .action_ledger import ActionLedger
     from .service import CoreService
 
 logger = logging.getLogger(__name__)
@@ -384,6 +385,148 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "shell_add_to_whitelist",
 })
 
+# Commands that reveal credentials, API keys, or bearer tokens in their response:
+# kept out of READ_ONLY_COMMANDS so every read leaves an INFO/action-ledger record.
+SECRET_READ_COMMANDS: frozenset = frozenset({
+    "get_providers_config",
+    "get_gateway_client_lines",
+    "get_music_stream_info",
+})
+
+# Non-secret read-only queries exempt from action-ledger writes. Fail-closed:
+# any command not listed here (all mutations, all secret reads, and unknown
+# commands) is recorded.
+READ_ONLY_COMMANDS: frozenset = frozenset({
+    "get_status",
+    "test_port",
+    "list_providers",
+    "get_providers_list",
+    "get_default_providers",
+    "query_ollama_model_info",
+    "query_provider_models",
+    "query_remote_providers",
+    "get_provider_balance",
+    "get_provider_balances",
+    "strata_inspect_base_config",
+    "local_engine_status",
+    "get_card_lease_status",
+    "list_model_files",
+    "list_strata_models",
+    "list_music_folders",
+    "list_music_library",
+    "get_music_track",
+    "get_music_capabilities",
+    "get_music_engine_status",
+    "get_music_job",
+    "list_music_jobs",
+    "list_music_takes",
+    "get_music_job_qc",
+    "list_music_discard_reasons",
+    "list_music_playlists",
+    "get_music_lyrics",
+    "get_music_lyrics_transcript_raw",
+    "get_music_track_peaks",
+    "get_music_lineage",
+    "list_music_comments",
+    "prepare_music_lyrics",
+    "get_music_export_info",
+    "get_music_settings",
+    "list_processes",
+    "get_process_command",
+    "list_cached_peers",
+    "get_personal_context",
+    "get_instructions",
+    "get_available_templates",
+    "get_wizard_template",
+    "get_firewall_rules",
+    "get_usage_summary",
+    "get_inference_usage",
+    "validate_firewall_rules",
+    "get_gateway_state",
+    "get_peer_provider_menu",
+    "list_all_tools",
+    "get_cc_config",
+    "get_conversation_history",
+    "get_rejected_records",
+    "list_ai_chats",
+    "get_conversation_settings",
+    "get_model_download_status",
+    "get_voice_transcription_config",
+    "get_local_transcription_config",
+    "get_voice_messages_config",
+    "get_background_model_config",
+    "get_privacy_logging_config",
+    "get_telegram_discord_config",
+    "get_network_config",
+    "get_vision_config",
+    "get_knowledge_extraction_config",
+    "get_history_sync_config",
+    "get_hf_config",
+    "get_conversation_transcription",
+    "get_groups",
+    "get_group_chat_context",
+    "get_telegram_status",
+    "get_session_archive_info",
+    "list_agents",
+    "get_agent_config",
+    "list_agent_profiles",
+    "get_agent_permissions",
+    "get_graph_snapshot",
+    "get_corpus_stats",
+    "check_paths_exist",
+    "get_indexed_path_drift",
+    "get_agent_model_config",
+    "get_agent_tasks",
+    "get_agent_learning",
+    "get_agent_task_result",
+    "ui_log",
+    "web_auth_list_domains",
+})
+
+_TARGET_PAYLOAD_KEYS = (
+    "agent_id",
+    "group_id",
+    "conversation_id",
+    "node_id",
+    "peer_id",
+    "target_node_id",
+    "transfer_id",
+    "job_id",
+    "take_id",
+    "track_id",
+    "playlist_id",
+    "task_id",
+    "approval_id",
+    "request_id",
+    "proposal_id",
+    "commit_id",
+    "set_key",
+    "provider_alias",
+    "alias",
+    "model",
+    "domain",
+    "path",
+    "folder_path",
+    "chat_id",
+    "command_prefix",
+    "idempotency_key",
+)
+
+
+def is_recorded_command(command: str) -> bool:
+    """Whether `command` must leave an INFO/action-ledger record (fail-closed)."""
+    return command not in READ_ONLY_COMMANDS
+
+
+def _peer_addr_str(websocket: Any) -> str:
+    peer_addr = getattr(websocket, "remote_address", None)
+    if isinstance(peer_addr, (tuple, list)) and len(peer_addr) >= 2:
+        return f"{peer_addr[0]}:{peer_addr[1]}"
+    return "unknown"
+
+
+from .action_ledger import default_action_ledger, format_action_line
+
 
 from .secret_redaction import (
     ENV_VAR_NAME_RE,
@@ -444,12 +587,75 @@ def _log_error_under_ok(command: str, result, envelope: str = "OK") -> None:
     )
 
 
+def _normalize_client_name(raw: Any) -> str:
+    """Clean a client label declared in the WS auth frame (`ui`, `cli`, `group_bridge:Anti`, ...)."""
+    if not isinstance(raw, str):
+        return "unknown"
+    cleaned = " ".join(raw.split()).strip()
+    if not cleaned:
+        return "unknown"
+    return _redact_secrets_in_text(cleaned[:64])
+
+
+def _extract_command_metadata(
+    command: str, payload: Any, remote: str
+) -> Tuple[Optional[str], Optional[str], Dict[str, Any]]:
+    """Return `(target, agent_id, structural_meta)` for an incoming command; never copies values."""
+    if not isinstance(payload, dict):
+        meta: Dict[str, Any] = {"remote": remote, "payload_keys": []}
+        if command in SECRET_READ_COMMANDS:
+            meta["secret_read"] = True
+        return None, None, meta
+
+    target: Optional[str] = None
+    for key in _TARGET_PAYLOAD_KEYS:
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            target = _redact_secrets_in_text(val.strip()[:200])
+            break
+
+    raw_agent = payload.get("agent_id")
+    agent_id = _redact_secrets_in_text(raw_agent.strip()[:120]) if isinstance(raw_agent, str) and raw_agent.strip() else None
+
+    payload_keys = sorted(str(k) for k in payload.keys() if not str(k).startswith("_"))
+    meta = {"remote": remote, "payload_keys": payload_keys}
+    if command in SECRET_READ_COMMANDS:
+        meta["secret_read"] = True
+    if command == "send_group_agent_message":
+        as_name = payload.get("agent_name")
+        if isinstance(as_name, str) and as_name.strip():
+            meta["as_name"] = _redact_secrets_in_text(" ".join(as_name.split())[:64])
+    elif command == "send_cc_agent_response":
+        as_name = payload.get("sender_name")
+        if isinstance(as_name, str) and as_name.strip():
+            meta["as_name"] = _redact_secrets_in_text(" ".join(as_name.split())[:64])
+    return target, agent_id, meta
+
+
+def _outcome_and_reason_for_result(result: Any) -> Tuple[str, Optional[str]]:
+    if isinstance(result, dict):
+        inner = result.get("status")
+        if isinstance(inner, str) and inner.casefold() == "error":
+            detail = result.get("message") or result.get("error") or ""
+            cleaned = _redact_secrets_in_text(_SK_VALUE_RE.sub("sk-" + _REDACTED, str(detail))).strip()
+            return "error", (cleaned[:200] if cleaned else "handler_error")
+    return "ok", None
+
+
 class LocalApiServer:
-    def __init__(self, core_service: "CoreService", host: str = "127.0.0.1", port: int = 9999):
+    def __init__(
+        self,
+        core_service: "CoreService",
+        host: str = "127.0.0.1",
+        port: int = 9999,
+        *,
+        action_ledger: Optional["ActionLedger"] = None,
+    ):
         self.core_service = core_service
         self.host = host
         self.port = port
         self.server = None
+        self._action_ledger = action_ledger
         self._clients = set()
         # Per-client send lock — serializes concurrent client.send() calls
         # on the same WebSocket connection. Prevents WS frame interleaving
@@ -461,11 +667,40 @@ class LocalApiServer:
         # doesn't run) don't leak Lock objects — entries vanish as soon as
         # the WebSocketServerProtocol is garbage-collected.
         self._client_locks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+        self._client_names: Dict[Any, str] = {}
         # The loop the locks belong to. A send arriving from another loop
         # cannot take them, and until now that meant sending unlocked — see
         # _send_locked.
         self._owner_loop: Optional[asyncio.AbstractEventLoop] = None
         self._auth_token: str = ""
+
+    def _record_action_event(
+        self,
+        *,
+        who: str,
+        action: str,
+        outcome: str,
+        target: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        reason: Optional[str] = None,
+        meta: Optional[Dict[str, Any]] = None,
+        log_level: int = logging.INFO,
+    ) -> None:
+        ledger = self._action_ledger or default_action_ledger()
+        row = ledger.record(
+            who=who,
+            surface="local_api",
+            action=action,
+            target=target,
+            correlation_id=correlation_id,
+            outcome=outcome,
+            agent_id=agent_id,
+            reason=reason,
+            meta=meta,
+        )
+        if row is not None:
+            logger.log(log_level, "%s", format_action_line(row))
 
     def _generate_and_persist_auth_token(self) -> None:
         """Generate a fresh 256-bit auth token and write it to ~/.dpc/.ws_token.
@@ -500,12 +735,20 @@ class LocalApiServer:
         On failure: closes the connection with code 1008 (policy violation),
         logs the rejection with peer address, and returns False.
         """
-        peer_addr = websocket.remote_address
-        peer_addr_str = f"{peer_addr[0]}:{peer_addr[1]}" if peer_addr else "unknown"
+        peer_addr_str = _peer_addr_str(websocket)
         try:
             raw = await asyncio.wait_for(websocket.recv(), timeout=AUTH_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
             logger.warning("Local API auth timeout from %s", peer_addr_str)
+            self._record_action_event(
+                who=f"unauthenticated@{peer_addr_str}",
+                action="auth",
+                outcome="denied",
+                target=peer_addr_str,
+                reason="auth_timeout",
+                meta={"remote": peer_addr_str},
+                log_level=logging.WARNING,
+            )
             await websocket.close(code=1008, reason="auth timeout")
             return False
         except websockets.exceptions.ConnectionClosed:
@@ -516,38 +759,74 @@ class LocalApiServer:
             message = json.loads(raw)
         except (json.JSONDecodeError, TypeError):
             logger.warning("Local API auth: malformed first message from %s", peer_addr_str)
+            self._record_action_event(
+                who=f"unauthenticated@{peer_addr_str}",
+                action="auth",
+                outcome="denied",
+                target=peer_addr_str,
+                reason="malformed_auth",
+                meta={"remote": peer_addr_str},
+                log_level=logging.WARNING,
+            )
             await websocket.close(code=1008, reason="auth required")
             return False
 
-        if message.get("command") != "auth" or not isinstance(message.get("token"), str):
+        msg_id = message.get("id") if isinstance(message, dict) else None
+        cid = str(msg_id) if isinstance(msg_id, str) and msg_id.strip() else None
+
+        if not isinstance(message, dict) or message.get("command") != "auth" or not isinstance(message.get("token"), str):
             logger.warning("Local API auth: missing auth command from %s", peer_addr_str)
+            self._record_action_event(
+                who=f"unauthenticated@{peer_addr_str}",
+                action="auth",
+                outcome="denied",
+                target=peer_addr_str,
+                correlation_id=cid,
+                reason="auth_required",
+                meta={"remote": peer_addr_str},
+                log_level=logging.WARNING,
+            )
             await websocket.close(code=1008, reason="auth required")
             return False
 
+        client_hint = _normalize_client_name(message.get("client"))
         # Constant-time comparison to avoid timing attacks
         if not secrets.compare_digest(message["token"], self._auth_token):
-            logger.warning("Local API auth: invalid token from %s", peer_addr_str)
+            logger.warning("Local API auth: invalid token from %s (client=%s)", peer_addr_str, client_hint)
+            self._record_action_event(
+                who=f"unauthenticated@{peer_addr_str}" if client_hint == "unknown" else f"{client_hint}@{peer_addr_str}",
+                action="auth",
+                outcome="denied",
+                target=peer_addr_str,
+                correlation_id=cid,
+                reason="invalid_token",
+                meta={"remote": peer_addr_str, "declared_client": client_hint},
+                log_level=logging.WARNING,
+            )
             await websocket.close(code=1008, reason="invalid token")
             return False
 
+        self._client_names[websocket] = client_hint
         await websocket.send(json.dumps({
-            "id": message.get("id"),
+            "id": msg_id,
             "command": "auth",
             "status": "OK",
             "payload": {},
         }))
-        logger.info("Local API client authenticated from %s", peer_addr_str)
+        logger.info("Local API client '%s' authenticated from %s", client_hint, peer_addr_str)
         return True
 
     async def _register(self, websocket: WebSocketServerProtocol):
         self._clients.add(websocket)
         self._client_locks[websocket] = asyncio.Lock()
-        logger.info("UI client connected: %s", websocket.remote_address)
+        client_name = self._client_names.get(websocket, "unknown")
+        logger.info("Local API client '%s' connected: %s", client_name, websocket.remote_address)
 
     async def _unregister(self, websocket: WebSocketServerProtocol):
-        self._clients.remove(websocket)
+        self._clients.discard(websocket)
         self._client_locks.pop(websocket, None)
-        logger.info("UI client disconnected: %s", websocket.remote_address)
+        client_name = self._client_names.pop(websocket, "unknown")
+        logger.info("Local API client '%s' disconnected: %s", client_name, websocket.remote_address)
 
     async def _send_locked(self, client: WebSocketServerProtocol, message: str) -> None:
         """Send a message to a registered client under its per-client lock.
@@ -645,18 +924,50 @@ class LocalApiServer:
         command: str,
         handler_method,
         payload: dict,
+        client_name: str = "unknown",
+        remote: str = "unknown",
     ) -> None:
         """Await a slow handler off the read loop and answer when it returns.
 
         Same response and error shapes as the inline path, so a caller cannot
         tell which way its command was dispatched.
         """
+        target, agent_id, meta = _extract_command_metadata(command, payload, remote)
+        record_it = is_recorded_command(command)
         try:
             result = await handler_method(**payload)
             _log_error_under_ok(command, result)
+            if record_it:
+                outcome, reason = _outcome_and_reason_for_result(result)
+                self._record_action_event(
+                    who=client_name,
+                    action=command,
+                    outcome=outcome,
+                    target=target,
+                    correlation_id=str(command_id),
+                    agent_id=agent_id,
+                    reason=reason,
+                    meta=meta,
+                    log_level=logging.WARNING if outcome == "error" else logging.INFO,
+                )
             response = {"id": command_id, "command": command, "status": "OK", "payload": result}
         except Exception as e:
-            logger.error("Error processing command: %s", e, exc_info=True)
+            logger.error(
+                "Error processing command '%s' (id=%s, client=%s): %s",
+                command, command_id, client_name, e, exc_info=True,
+            )
+            if record_it:
+                self._record_action_event(
+                    who=client_name,
+                    action=command,
+                    outcome="error",
+                    target=target,
+                    correlation_id=str(command_id),
+                    agent_id=agent_id,
+                    reason=type(e).__name__,
+                    meta=meta,
+                    log_level=logging.WARNING,
+                )
             response = {
                 "id": command_id,
                 "command": command,
@@ -671,12 +982,64 @@ class LocalApiServer:
         except Exception:
             logger.debug("Client gone before '%s' (id=%s) could answer", command, command_id)
 
+    async def _run_own_response(
+        self,
+        command_id: str,
+        command: str,
+        handler_method,
+        payload: dict,
+        target: Optional[str],
+        agent_id: Optional[str],
+        meta: Dict[str, Any],
+        client_name: str,
+    ) -> None:
+        """Run a `@sends_own_response` handler and record its completion or failure."""
+        record_it = is_recorded_command(command)
+        try:
+            result = await handler_method(**payload)
+            if record_it:
+                outcome, reason = _outcome_and_reason_for_result(result)
+                self._record_action_event(
+                    who=client_name,
+                    action=command,
+                    outcome=outcome,
+                    target=target,
+                    correlation_id=str(command_id),
+                    agent_id=agent_id,
+                    reason=reason,
+                    meta=meta,
+                    log_level=logging.WARNING if outcome == "error" else logging.INFO,
+                )
+        except Exception as e:
+            logger.error(
+                "Error in own-response command '%s' (id=%s, client=%s): %s",
+                command, command_id, client_name, e, exc_info=True,
+            )
+            if record_it:
+                self._record_action_event(
+                    who=client_name,
+                    action=command,
+                    outcome="error",
+                    target=target,
+                    correlation_id=str(command_id),
+                    agent_id=agent_id,
+                    reason=type(e).__name__,
+                    meta=meta,
+                    log_level=logging.WARNING,
+                )
+
     async def _handler(self, websocket: WebSocketServerProtocol):
         if not await self._authenticate(websocket):
             return
         await self._register(websocket)
+        client_name = self._client_names.get(websocket, "unknown")
+        remote = _peer_addr_str(websocket)
         try:
             async for message_str in websocket:
+                command_id = None
+                command = None
+                payload = {}
+                recorded = False
                 try:
                     message = json.loads(message_str)
                     command_id = message.get("id")
@@ -687,7 +1050,23 @@ class LocalApiServer:
                         raise ValueError("'id' and 'command' are required fields.")
 
                     if command not in ALLOWED_COMMANDS:
-                        logger.warning("Rejected disallowed command: '%s'", command)
+                        logger.warning(
+                            "Rejected disallowed command '%s' from '%s' (%s)",
+                            command, client_name, remote,
+                        )
+                        target, agent_id, meta = _extract_command_metadata(str(command), payload, remote)
+                        self._record_action_event(
+                            who=client_name,
+                            action=str(command),
+                            outcome="denied",
+                            target=target,
+                            correlation_id=str(command_id),
+                            agent_id=agent_id,
+                            reason="disallowed_command",
+                            meta=meta,
+                            log_level=logging.WARNING,
+                        )
+                        recorded = True
                         raise ValueError(f"Unknown or non-async command: {command}")
 
                     # ui_log is handled directly here — never dispatched to CoreService
@@ -712,22 +1091,44 @@ class LocalApiServer:
                         # Special logging for image/voice commands
                         if command in ["send_image", "send_p2p_image", "send_voice_message", "transcribe_audio",
                                        "send_group_voice_message", "send_group_image"]:
-                            logger.debug("Executing command '%s' (payload contains media data)", command)
+                            logger.debug("Executing command '%s' from '%s' (payload contains media data)", command, client_name)
                         else:
-                            logger.debug("Executing command '%s' with payload: %s", command, sanitized_payload)
+                            logger.debug("Executing command '%s' from '%s' with payload: %s", command, client_name, sanitized_payload)
+
+                        target, agent_id, meta = _extract_command_metadata(command, payload, remote)
 
                         if getattr(handler_method, "dpc_sends_own_response", False):
                             payload['command_id'] = command_id
                             payload['_websocket'] = websocket
-                            asyncio.create_task(handler_method(**payload))
+                            recorded = True
+                            asyncio.create_task(self._run_own_response(
+                                command_id, command, handler_method, payload,
+                                target, agent_id, meta, client_name,
+                            ))
                         elif getattr(handler_method, "dpc_slow", False):
+                            recorded = True
                             asyncio.create_task(self._run_and_respond(
-                                websocket, command_id, command, handler_method, payload
+                                websocket, command_id, command, handler_method, payload,
+                                client_name=client_name, remote=remote,
                             ))
                         else:
                             # For short tasks, await the result and send it back
                             result = await handler_method(**payload)
                             _log_error_under_ok(command, result)
+                            if is_recorded_command(command):
+                                outcome, reason = _outcome_and_reason_for_result(result)
+                                self._record_action_event(
+                                    who=client_name,
+                                    action=command,
+                                    outcome=outcome,
+                                    target=target,
+                                    correlation_id=str(command_id),
+                                    agent_id=agent_id,
+                                    reason=reason,
+                                    meta=meta,
+                                    log_level=logging.WARNING if outcome == "error" else logging.INFO,
+                                )
+                            recorded = True
                             response = {"id": command_id, "command": command, "status": "OK", "payload": result}
                             message = json.dumps(response)
                             _warn_if_oversized(command, message)
@@ -749,10 +1150,28 @@ class LocalApiServer:
                     _log_closed(e)
                     break
                 except Exception as e:
-                    logger.error("Error processing command: %s", e, exc_info=True)
+                    cmd_label = command if isinstance(command, str) and command else "unknown"
+                    cid_label = str(command_id) if command_id is not None else None
+                    logger.error(
+                        "Error processing command '%s' (id=%s, client=%s): %s",
+                        cmd_label, cid_label, client_name, e, exc_info=True,
+                    )
+                    if isinstance(command, str) and command and not recorded and is_recorded_command(command):
+                        target, agent_id, meta = _extract_command_metadata(command, payload, remote)
+                        self._record_action_event(
+                            who=client_name,
+                            action=command,
+                            outcome="error",
+                            target=target,
+                            correlation_id=cid_label,
+                            agent_id=agent_id,
+                            reason=type(e).__name__,
+                            meta=meta,
+                            log_level=logging.WARNING,
+                        )
                     error_response = {
-                        "id": command_id if 'command_id' in locals() else None,
-                        "command": command if 'command' in locals() else 'unknown',
+                        "id": command_id,
+                        "command": cmd_label,
                         "status": "ERROR",
                         "payload": {"message": str(e)}
                     }

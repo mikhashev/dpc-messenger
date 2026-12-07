@@ -585,6 +585,7 @@ async def send_group_message(group_id: str, text: str, name: str = None,
                 "id": "group-bridge-auth",
                 "command": "auth",
                 "token": auth_token,
+                "client": f"group_bridge:{name}",
             }))
             try:
                 auth_resp = await asyncio.wait_for(ws.recv(), timeout=5)
@@ -622,7 +623,7 @@ async def _backend_commands(commands: list) -> list:
     auth_token = (_dpc_home() / ".ws_token").read_text(encoding="utf-8").strip()
     replies = []
     async with websockets.connect(_get_ws_url()) as ws:
-        await ws.send(json.dumps({"id": "group-bridge-auth", "command": "auth", "token": auth_token}))
+        await ws.send(json.dumps({"id": "group-bridge-auth", "command": "auth", "token": auth_token, "client": "group_bridge"}))
         auth_result = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
         if auth_result.get("status") != "OK":
             raise RuntimeError(f"auth rejected: {auth_result}")
@@ -800,6 +801,7 @@ async def listen_for_mentions(group_id: str, names: list, all_tags: bool = False
                     "id": "group-bridge-auth",
                     "command": "auth",
                     "token": auth_token,
+                    "client": f"group_bridge:{names[0]}" if names else "group_bridge",
                 }))
                 auth_result = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
                 if auth_result.get("status") != "OK":

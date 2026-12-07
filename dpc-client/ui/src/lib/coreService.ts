@@ -336,7 +336,7 @@ export async function connectToCoreService() {
             // Send auth as the FIRST message — synchronously, no awaits.
             // Without this the backend closes us with code 1008 after a 5s timeout.
             // See local_api.py:_authenticate.
-            socket!.send(JSON.stringify({ command: 'auth', token: authToken, id: 'auth-init' }));
+            socket!.send(JSON.stringify({ command: 'auth', token: authToken, id: 'auth-init', client: 'ui' }));
 
             // Nothing else goes out until the backend answers that auth. An open
             // socket used to count as connected and the whole startup batch left

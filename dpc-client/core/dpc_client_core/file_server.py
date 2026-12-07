@@ -9,6 +9,8 @@ import threading
 from urllib.parse import unquote
 import mimetypes
 
+from .action_ledger import default_action_ledger, format_action_line
+
 logger = logging.getLogger(__name__)
 
 
@@ -19,12 +21,34 @@ class FileServerHandler(SimpleHTTPRequestHandler):
         self.dpc_home_dir = dpc_home_dir
         super().__init__(*args, **kwargs)
 
+    def _remote_addr(self) -> str:
+        addr = getattr(self, "client_address", None)
+        if isinstance(addr, (tuple, list)) and len(addr) >= 2:
+            return f"{addr[0]}:{addr[1]}"
+        return str(self.address_string())
+
+    def _record_http_refusal(self, status: int, code: str, remote: str) -> None:
+        clean_path = str(getattr(self, "path", "")).split("?", 1)[0]
+        row = default_action_ledger().record(
+            who=f"http:{remote}",
+            surface="http_file_server",
+            action=f"{getattr(self, 'command', 'GET')} {clean_path}",
+            target=clean_path,
+            outcome="denied",
+            reason=f"{status} {code}",
+            meta={"status_code": status, "remote": remote},
+        )
+        if row is not None:
+            logger.warning("%s", format_action_line(row))
+
     def do_GET(self):
         """Handle GET requests for files."""
+        remote = self._remote_addr()
         # Parse path: /files/{peer_id}/{filename}
         path_parts = unquote(self.path).strip('/').split('/')
 
         if len(path_parts) != 3 or path_parts[0] != 'files':
+            logger.info("File server 404 (invalid path) from %s: %r", remote, self.path)
             self.send_error(404, "Invalid path format. Use /files/{peer_id}/{filename}")
             return
 
@@ -38,7 +62,8 @@ class FileServerHandler(SimpleHTTPRequestHandler):
         # open in a browser on this machine could ask.
         from .conversation_paths import is_safe_conversation_id
         if not is_safe_conversation_id(peer_id) or not is_safe_conversation_id(filename):
-            logger.warning("Refused file server path: %r", self.path)
+            logger.warning("Refused file server path from %s: %r", remote, self.path)
+            self._record_http_refusal(403, "unsafe_path", remote)
             self.send_error(403, "Access denied")
             return
 
@@ -50,17 +75,19 @@ class FileServerHandler(SimpleHTTPRequestHandler):
         try:
             file_path = file_path.resolve()
             if files_dir.resolve() not in file_path.parents:
-                logger.warning(f"Path traversal attempt blocked: {file_path}")
+                logger.warning("Path traversal attempt blocked from %s: %s", remote, file_path)
+                self._record_http_refusal(403, "path_traversal", remote)
                 self.send_error(403, "Access denied")
                 return
         except Exception as e:
-            logger.error(f"Path resolution error: {e}")
+            logger.error("Path resolution error from %s: %s", remote, e)
+            self._record_http_refusal(400, "path_resolution_error", remote)
             self.send_error(400, "Invalid path")
             return
 
         # Check if file exists
         if not file_path.exists():
-            logger.debug(f"File not found: {file_path}")
+            logger.info("File not found (404) for %s: %s/%s", remote, peer_id, filename)
             self.send_error(404, "File not found")
             return
 
@@ -84,7 +111,7 @@ class FileServerHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(content)
 
-            logger.debug(f"Served file: {filename} ({len(content)} bytes, {mime_type})")
+            logger.info("Served file to %s: %s/%s (%d bytes, %s)", remote, peer_id, filename, len(content), mime_type)
 
         except Exception as e:
             logger.error(f"Error serving file {file_path}: {e}")

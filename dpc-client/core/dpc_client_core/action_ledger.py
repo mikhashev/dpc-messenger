@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Tuple
@@ -88,6 +89,7 @@ FORBIDDEN_CONTENT_KEYS: FrozenSet[str] = frozenset(
 
 _MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 _MAX_META_DEPTH = 8
+_APPEND_LOCK = threading.Lock()
 
 
 def action_ledger_dir() -> Path:
@@ -246,15 +248,16 @@ class ActionLedger:
             path = self.partition_for(row["ts"])
             self.directory.mkdir(parents=True, exist_ok=True)
             data = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
-            with node_ledger._partition_lock(path):
-                if node_ledger._ends_mid_line(path):
-                    data = b"\n" + data
-                flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
-                fd = os.open(str(path), flags, 0o644)
-                try:
-                    os.write(fd, data)
-                finally:
-                    os.close(fd)
+            with _APPEND_LOCK:
+                with node_ledger._partition_lock(path):
+                    if node_ledger._ends_mid_line(path):
+                        data = b"\n" + data
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+                    fd = os.open(str(path), flags, 0o644)
+                    try:
+                        os.write(fd, data)
+                    finally:
+                        os.close(fd)
             return path
         except Exception:
             log.error(

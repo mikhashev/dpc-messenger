@@ -123,6 +123,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence,
 from aiohttp import web
 from dpc_protocol.protocol import PeerRefused
 
+from .action_ledger import ActionLedger, default_action_ledger, format_action_line
 from .dpc_agent.llm_adapter import DpcLlmAdapter
 from .dpc_agent.pricing import get_billing_model, price_call, vendor_ceiling_currency
 from .firewall import TRANSCRIPTION_ONLY_PROVIDER_TYPES, ServingLists
@@ -2447,6 +2448,46 @@ def _peer_row_extras(row: Dict[str, Any]) -> Dict[str, Any]:
     return extras
 
 
+def _request_remote(request: web.Request) -> str:
+    peername = getattr(getattr(request, "transport", None), "get_extra_info", lambda _k: None)("peername")
+    if isinstance(peername, (tuple, list)) and len(peername) >= 2:
+        return f"{peername[0]}:{peername[1]}"
+    return str(getattr(request, "remote", None) or "unknown")
+
+
+def _record_gateway_http_refusal(
+    request: web.Request,
+    status: int,
+    code: str,
+    *,
+    request_id: Optional[str] = None,
+    action_ledger: Optional[ActionLedger] = None,
+) -> None:
+    remote = _request_remote(request)
+    ua = " ".join(str(request.headers.get("User-Agent") or "").split())[:120]
+    if status in (400, 401, 403):
+        outcome = "denied"
+    elif status == 429:
+        outcome = "rate_limited"
+    else:
+        outcome = "error"
+    meta: Dict[str, Any] = {"status_code": status, "remote": remote}
+    if ua:
+        meta["user_agent"] = ua
+    row = (action_ledger or default_action_ledger()).record(
+        who=f"http:{remote}",
+        surface="http_gateway",
+        action=f"{request.method} {request.path}",
+        target=request.path,
+        correlation_id=request_id,
+        outcome=outcome,
+        reason=f"{status} {code}",
+        meta=meta,
+    )
+    if row is not None:
+        logger.log(logging.ERROR if status >= 500 else logging.WARNING, "%s", format_action_line(row))
+
+
 def _log_refusal(request: web.Request, e: GatewayError, request_id: Optional[str] = None) -> None:
     """One line per refusal, so the next one is diagnosable from this machine.
 
@@ -2455,12 +2496,16 @@ def _log_refusal(request: web.Request, e: GatewayError, request_id: Optional[str
     already words — and never the key, the prompt, a message or the system
     prompt, because this is a diagnostic line and not a transcript.
     """
+    remote = _request_remote(request)
     logger.log(
         logging.ERROR if e.status >= 500 else logging.WARNING,
-        "gateway refused %s %s: %s %s: %s%s",
+        "gateway refused %s %s: %s %s: %s%s [remote=%s]",
         request.method, request.path, e.status, e.code or "no_code", e.message,
         f" [request_id={request_id}]" if request_id else "",
+        remote,
     )
+    if 400 <= e.status <= 403 or e.status == 429:
+        _record_gateway_http_refusal(request, e.status, e.code or "no_code", request_id=request_id)
 
 
 class GatewayServer:
@@ -2622,10 +2667,12 @@ class GatewayServer:
         error = _anthropic_error if request.path.startswith(ANTHROPIC_PATHS) else _error
         host = request.headers.get("Host", "")
         if host not in self._accepted_hosts():
+            _record_gateway_http_refusal(request, 400, "invalid_host")
             accepted = " or ".join(self._accepted_hosts())
             return error(400, f"Host {host!r} is not this gateway: it answers to {accepted} only", "invalid_host")
         presented = self._presented_key(request)
         if not presented or not secrets.compare_digest(presented, self._key):
+            _record_gateway_http_refusal(request, 401, "invalid_api_key")
             return error(
                 401,
                 "no gateway key, or the wrong one: send 'x-api-key: <key>' or 'Authorization: Bearer <key>' "

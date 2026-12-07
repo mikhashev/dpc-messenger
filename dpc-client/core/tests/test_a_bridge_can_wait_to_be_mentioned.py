@@ -137,7 +137,7 @@ def test_listen_once_prints_one_mention_and_returns_0_without_reconnecting(bridg
     assert "reconnecting" not in err
     assert calls == ["ws://127.0.0.1:9999"]
     assert script == [_Closed("gone")] or isinstance(script[0], _Closed)   # never consumed
-    assert sent == [{"id": "group-bridge-auth", "command": "auth", "token": "tok"}]
+    assert sent == [{"id": "group-bridge-auth", "command": "auth", "token": "tok", "client": "group_bridge:CC_mike"}]
 
 
 def test_listen_skips_a_mention_for_another_tag(bridge, scripted, capsys):

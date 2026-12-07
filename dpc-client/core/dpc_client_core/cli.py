@@ -95,7 +95,7 @@ class Api:
         except Exception as e:  # a server that is up but is not the local API
             raise CliError(f"Could not open {url}: {e}")
         try:
-            await self._ws.send(json.dumps({"id": "cli-auth", "command": "auth", "token": token}))
+            await self._ws.send(json.dumps({"id": "cli-auth", "command": "auth", "token": token, "client": "cli"}))
             answer = json.loads(await asyncio.wait_for(self._ws.recv(), AUTH_TIMEOUT_S))
         except Exception:
             await self._close()

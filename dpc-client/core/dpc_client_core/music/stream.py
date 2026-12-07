@@ -80,6 +80,7 @@ from typing import Callable, Dict, Optional, Tuple, Union
 
 from aiohttp import web
 
+from ..action_ledger import default_action_ledger, format_action_line
 from .identity import AUDIO_EXTENSIONS, MIME_BY_EXTENSION
 
 logger = logging.getLogger(__name__)
@@ -216,31 +217,59 @@ class MusicStreamServer:
         return web.Response(status=status, text=text + "\n",
                             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
+    @staticmethod
+    def _request_remote(request: web.Request) -> str:
+        peername = getattr(getattr(request, "transport", None), "get_extra_info", lambda _k: None)("peername")
+        if isinstance(peername, (tuple, list)) and len(peername) >= 2:
+            return f"{peername[0]}:{peername[1]}"
+        return str(getattr(request, "remote", None) or "unknown")
+
+    @classmethod
+    def _record_stream_refusal(cls, request: web.Request, status: int, code: str) -> str:
+        remote = cls._request_remote(request)
+        row = default_action_ledger().record(
+            who=f"http:{remote}",
+            surface="http_music_stream",
+            action=f"{request.method} {request.path}",
+            target=request.path,
+            outcome="denied",
+            reason=f"{status} {code}",
+            meta={"status_code": status, "remote": remote},
+        )
+        if row is not None:
+            logger.warning("%s", format_action_line(row))
+        return remote
+
     @web.middleware
     async def _guard(self, request: web.Request, handler):
         """Host, then Origin, then the token, then the handler. Never logs the query,
         which carries the token."""
         host = request.headers.get("Host", "")
         if host.lower() not in self._accepted_hosts():
-            logger.warning("music stream: refused %s %s, Host %r is not this listener", request.method, request.path, host)
+            remote = self._record_stream_refusal(request, 403, "wrong_host")
+            logger.warning("music stream: refused %s %s from %s, Host %r is not this listener", request.method, request.path, remote, host)
             return self._refuse(403, "wrong host")
         origin = request.headers.get("Origin")
         if origin is not None and origin not in ALLOWED_ORIGINS:
-            logger.warning("music stream: refused %s %s from Origin %r", request.method, request.path, origin)
+            remote = self._record_stream_refusal(request, 403, "origin_not_allowed")
+            logger.warning("music stream: refused %s %s from %s (Origin %r)", request.method, request.path, remote, origin)
             return self._refuse(403, "origin not allowed")
         presented = request.query.getall(TOKEN_PARAM, [])
         if len(presented) != 1 or not secrets.compare_digest(
                 presented[0].encode("utf-8"), self.token.encode("utf-8")):
-            logger.warning("music stream: refused %s %s, %s token", request.method, request.path,
+            remote = self._record_stream_refusal(request, 403, "token_required")
+            logger.warning("music stream: refused %s %s from %s, %s token", request.method, request.path, remote,
                            "no" if not presented else "a wrong")
             return self._refuse(403, "token required")
         extra = sorted(set(request.query.keys()) - {TOKEN_PARAM, RANGES_PARAM})
         if extra:
-            logger.warning("music stream: refused %s %s, unknown query keys %s", request.method, request.path, extra)
+            remote = self._record_stream_refusal(request, 400, "unknown_query_param")
+            logger.warning("music stream: refused %s %s from %s, unknown query keys %s", request.method, request.path, remote, extra)
             return self._refuse(400, "unknown query parameter")
         ranges = request.query.getall(RANGES_PARAM, [])
         if len(ranges) > 1 or (ranges and ranges[0] not in ("0", "1")):
-            logger.warning("music stream: refused %s %s, bad ranges value", request.method, request.path)
+            remote = self._record_stream_refusal(request, 400, "bad_ranges")
+            logger.warning("music stream: refused %s %s from %s, bad ranges value", request.method, request.path, remote)
             return self._refuse(400, "ranges must be 0 or 1")
         return await handler(request)
 

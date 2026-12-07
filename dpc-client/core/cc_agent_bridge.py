@@ -302,6 +302,7 @@ async def send_response(text: str, conversation_id: str = None, name: str = None
         print("[ERROR] websockets not installed. Run: pip install websockets")
         return {"status": "error", "message": "websockets not installed"}
 
+    effective_name = _identity_name(name)
     if name and name != _configured_display_name():
         print(f"[INFO] posting as {name}")
     command = _build_send_command(conversation_id, text, name)
@@ -324,6 +325,7 @@ async def send_response(text: str, conversation_id: str = None, name: str = None
                 "id": "bridge-auth",
                 "command": "auth",
                 "token": auth_token,
+                "client": f"agent_bridge:{effective_name}",
             }))
             try:
                 auth_resp = await asyncio.wait_for(ws.recv(), timeout=5)

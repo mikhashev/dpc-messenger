@@ -12039,7 +12039,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     "context_breakdown": token_stats.get("context_breakdown"),
                 })
 
-            logger.info("CC response injected into %s (%d chars)", conversation_id, len(text))
+            logger.info("External agent response from %s injected into %s (%d chars)", cc_name, conversation_id, len(text))
 
             # If the triggering @CC message came from Telegram, also send CC response to
             # the chat it came from (its telegram_chat_id), never the first allowed chat:
