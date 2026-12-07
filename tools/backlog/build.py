@@ -118,6 +118,27 @@ CUTOFF = "2026-08-10"          # BACKLOG_FORMAT.md §6 — envelope required fro
 # call, 2026-09-01; the standing argument against a formal field (§4) is answered in
 # BACKLOG_FORMAT.md §4a.
 AXES = ("collective", "knowledge", "network", "honesty", "reach")
+
+
+def _front_matter_axes(path):
+    """A board's own axis words from `axes:` in its front matter, or None.
+
+    The five words above come from this project's VISION. Another project that adopts
+    the standard derives its axes from its own vision and declares them here, instead of
+    filing its work under directions it does not have. Mike's call, 2026-12-07.
+    """
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    if not text.startswith("---"):
+        return None
+    m = re.search(r"^axes:\s*(.+?)\s*$", text.split("---", 2)[1], re.M)
+    words = tuple(t.strip().lower() for t in re.split(r"[,;/]", m.group(1)) if t.strip()) if m else ()
+    return words or None
+
+
+AXES = _front_matter_axes(SRC) or AXES
 AXIS_CUTOFF = "2026-09-01"     # required from here on; older entries warn, as in §7
 RESOLUTIONS = {"fixed", "disproved", "moot", "superseded", "duplicate", "wontfix"}
 # The shelf is left by recording an observation, and only `close` moves the entry — so an
