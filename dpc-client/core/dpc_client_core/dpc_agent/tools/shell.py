@@ -31,6 +31,8 @@ from pathlib import Path
 
 from .registry import ToolEntry, ToolContext, agent_display_name, conversation_origin
 from ..run_gate import turn_waits_for
+from ...action_ledger import record_and_log
+from ...secret_redaction import redact_secrets_in_text
 from ...process_registry import (
     SPAWN_ORIGIN,
     TURN_KILLED_NOT_STARTED,
@@ -2359,7 +2361,7 @@ def release_approvals_of_turn(turn_id: str) -> int:
     if not turn_id:
         return 0
     released = 0
-    for entry in list(_pending_approvals.values()):
+    for req_id, entry in list(_pending_approvals.items()):
         if entry.get("turn_id") != turn_id:
             continue
         with _approval_decision_lock:
@@ -2368,6 +2370,21 @@ def release_approvals_of_turn(turn_id: str) -> int:
             entry["decision"] = "rejected"
             entry["result"] = _refusal_before_the_child(TURN_KILLED_NOT_STARTED, entry.get("command", ""))
             entry["turn_killed"] = True
+            entry["_lifecycle_recorded"] = True
+        record_and_log(
+            log,
+            level=logging.INFO,
+            who="turn_kill",
+            surface="approval",
+            action="shell_approval_wait",
+            target=str(entry.get("command") or "")[:200] or req_id,
+            correlation_id=req_id,
+            outcome="cancelled",
+            agent_id=entry.get("agent_id") or None,
+            asker=entry.get("asker") or None,
+            reason="turn_killed",
+            meta={"conversation_id": entry.get("conversation_id")},
+        )
         event = entry.get("event")
         if event:
             event.set()
@@ -2440,11 +2457,31 @@ def _request_approval(ctx: ToolContext, command: str, reason: str, cwd: str, tim
     dpc_service = getattr(ctx, "dpc_service", None)
     local_api = getattr(dpc_service, "local_api", None) if dpc_service else None
     # The run's Telegram chat, unless a stranger there could press for the owner (ADR-053).
-    from ..owner_approval import telegram_chat_for_card
+    from ..owner_approval import telegram_chat_for_card, turn_asker
+    try:
+        asker_label: Optional[str] = turn_asker(ctx).label()
+    except Exception:
+        asker_label = None
+    _origin_id, _origin_title = conversation_origin(ctx)
     telegram_chat_id = telegram_chat_for_card(ctx)
     ui_attached = bool(getattr(local_api, "has_clients", False)) if local_api else False
+    agent_id = getattr(getattr(ctx, "agent_root", None), "name", "") or ""
     if not ui_attached and not telegram_chat_id and not _approval_watchers:
-        log.warning("run_shell TIER1 not asked, no surface could answer: %r", command)
+        log.warning("run_shell TIER1 not asked, no surface could answer: %r", redact_secrets_in_text(command))
+        record_and_log(
+            log,
+            level=logging.WARNING,
+            who="gate",
+            surface="approval",
+            action="shell_approval_request",
+            target=command[:200],
+            correlation_id=getattr(ctx, "current_task_id", None) or None,
+            outcome="denied",
+            agent_id=agent_id or None,
+            asker=asker_label,
+            reason="no_approval_surface",
+            meta={"conversation_id": _origin_id or None},
+        )
         return (
             f"🚫 Approval required and nobody could be asked: no interface client is "
             f"connected and this run did not come from Telegram. Not run: `{command}`"
@@ -2464,8 +2501,6 @@ def _request_approval(ctx: ToolContext, command: str, reason: str, cwd: str, tim
     agent_profile = getattr(agent_obj, "_firewall_profile", None) or agent_name
     event = threading.Event()
 
-    agent_id = getattr(getattr(ctx, "agent_root", None), "name", "") or ""
-
     _pending_approvals[request_id] = {
         "command": command,
         # Why this is Tier 1, kept where the queue can be read. Without it an
@@ -2477,6 +2512,8 @@ def _request_approval(ctx: ToolContext, command: str, reason: str, cwd: str, tim
         "agent_name": agent_name,
         "agent_profile": agent_profile,
         "agent_id": agent_id,
+        "asker": asker_label,
+        "conversation_id": _origin_id or None,
         "turn_id": turn_id,
         "ctx": ctx,
         "created_at": time.time(),
@@ -2488,10 +2525,23 @@ def _request_approval(ctx: ToolContext, command: str, reason: str, cwd: str, tim
     # this reads the record. A Kill that came first is not asked about: nobody waits.
     if turn_id and get_registry().turn_was_killed(turn_id):
         _pending_approvals.pop(request_id, None)
+        record_and_log(
+            log,
+            level=logging.INFO,
+            who="turn_kill",
+            surface="approval",
+            action="shell_approval_wait",
+            target=command[:200],
+            correlation_id=request_id,
+            outcome="cancelled",
+            agent_id=agent_id or None,
+            asker=asker_label,
+            reason="turn_killed_before_ask",
+            meta={"conversation_id": _origin_id or None},
+        )
         return _refusal_before_the_child(TURN_KILLED_NOT_STARTED, command)
 
     main_loop = getattr(ctx, "_event_loop", None)
-    _origin_id, _origin_title = conversation_origin(ctx)
 
     def _on_main_loop(coro) -> bool:
         """Hand a coroutine to the service loop from this executor thread."""
@@ -2531,7 +2581,7 @@ def _request_approval(ctx: ToolContext, command: str, reason: str, cwd: str, tim
     else:
         log.warning("No service available to announce shell_approval_request")
 
-    log.info("run_shell TIER1 approval requested: %r (id=%s), blocking executor thread", command, request_id)
+    log.info("run_shell TIER1 approval requested: %r (id=%s), blocking executor thread", redact_secrets_in_text(command), request_id)
 
     # Wait for the user's decision only; the command runs below on this
     # thread, not in the approve handler (S197 timeout-race fix).
@@ -2542,7 +2592,7 @@ def _request_approval(ctx: ToolContext, command: str, reason: str, cwd: str, tim
     entry = _pending_approvals.pop(request_id, None)
 
     if not signaled or entry is None:
-        log.info("Shell approval timed out (%ds): %s — %r", APPROVAL_TTL_SECONDS, request_id, command)
+        log.info("Shell approval timed out (%ds): %s — %r", APPROVAL_TTL_SECONDS, request_id, redact_secrets_in_text(command))
         if dpc_service is not None:
             try:
                 _on_main_loop(dpc_service.announce_shell_approval_closed(
@@ -2554,6 +2604,20 @@ def _request_approval(ctx: ToolContext, command: str, reason: str, cwd: str, tim
                 ))
             except Exception as e:
                 log.warning("Failed to announce shell_approval_closed: %s", e)
+        record_and_log(
+            log,
+            level=logging.INFO,
+            who="timeout",
+            surface="approval",
+            action="shell_approval_wait",
+            target=command[:200],
+            correlation_id=request_id,
+            outcome="expired",
+            agent_id=agent_id or None,
+            asker=asker_label,
+            reason=f"timeout_{APPROVAL_TTL_SECONDS}s",
+            meta={"conversation_id": _origin_id or None},
+        )
         # The owner is named, and the sentence says "not focused", not "refused":
         # nobody decided, so the agent should go on with something else rather
         # than ask again at once. The command is kept so it knows which one.
@@ -2580,15 +2644,44 @@ def _request_approval(ctx: ToolContext, command: str, reason: str, cwd: str, tim
                 ))
             except Exception as e:
                 log.warning("Failed to announce shell_approval_closed: %s", e)
+        if entry.get("turn_killed") and not entry.get("_lifecycle_recorded"):
+            record_and_log(
+                log,
+                level=logging.INFO,
+                who="turn_kill",
+                surface="approval",
+                action="shell_approval_wait",
+                target=command[:200],
+                correlation_id=request_id,
+                outcome="cancelled",
+                agent_id=agent_id or None,
+                asker=asker_label,
+                reason="turn_killed",
+                meta={"conversation_id": _origin_id or None},
+            )
         return entry.get("result") or f"Command manually rejected by User. Not run: `{command}`"
 
     # A "yes" after the loop gave up on this call starts nothing (ADR-053 D-c).
     from ..owner_approval import call_deadline_passed
     if call_deadline_passed():
-        log.info("Shell approval %s came after the call's deadline; %r not run", request_id, command)
+        log.info("Shell approval %s came after the call's deadline; %r not run", request_id, redact_secrets_in_text(command))
+        record_and_log(
+            log,
+            level=logging.WARNING,
+            who="deadline",
+            surface="approval",
+            action="shell_approval_wait",
+            target=command[:200],
+            correlation_id=request_id,
+            outcome="expired",
+            agent_id=agent_id or None,
+            asker=asker_label,
+            reason="call_deadline_passed",
+            meta={"conversation_id": _origin_id or None},
+        )
         return (f"⚠️ Not run: the approval came after this call had already timed out, so it "
                 f"was not used. `{command}`")
-    log.info("Shell approval granted: %s — executing %r", request_id, command)
+    log.info("Shell approval granted: %s — executing %r", request_id, redact_secrets_in_text(command))
     output = _execute_shell_command(
         command, entry.get("cwd"), entry.get("timeout", 120), store_at=_call_store(ctx),
     )
@@ -2847,7 +2940,9 @@ def _closed_shell_path(ctx: ToolContext, command: str, cwd: str = "") -> str:
             granted = False
             if not shared:
                 try:
-                    granted = bool(ctx.is_extended_path_allowed(str(target)))
+                    from ...firewall import suppress_extended_path_denial_log
+                    with suppress_extended_path_denial_log():
+                        granted = bool(ctx.is_extended_path_allowed(str(target)))
                 except Exception:
                     granted = False
             if not shared and not granted:

@@ -6,15 +6,31 @@ import math
 import os
 import re
 from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import List, Dict, Mapping, Tuple, Any, Iterable, Optional, Set, Union
+from typing import List, Dict, Mapping, Tuple, Any, Iterable, Iterator, Optional, Set, Union
 import fnmatch
 from copy import deepcopy
 
 from dpc_protocol.pcm_core import PersonalContext  # For wildcard matching
 
 logger = logging.getLogger(__name__)
+
+_SUPPRESS_EXTENDED_PATH_DENIAL_LOG: ContextVar[bool] = ContextVar(
+    "_SUPPRESS_EXTENDED_PATH_DENIAL_LOG", default=False
+)
+
+
+@contextmanager
+def suppress_extended_path_denial_log() -> Iterator[None]:
+    """Silence extended-path denial audit logging during read-only Tier 1 probes."""
+    token = _SUPPRESS_EXTENDED_PATH_DENIAL_LOG.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_EXTENDED_PATH_DENIAL_LOG.reset(token)
 
 # Suffixes of keys that live inside a `tools` block but are NOT tools: they are
 # per-tool settings named `<tool>_<setting>`. `_group_allowed` is a convention
@@ -1397,13 +1413,31 @@ class ContextFirewall:
         Returns:
             True if the path is allowed for the requested access level
         """
-        if not self.dpc_agent_enabled:
+        def _deny(reason: str) -> bool:
+            if not _SUPPRESS_EXTENDED_PATH_DENIAL_LOG.get():
+                from .action_ledger import record_and_log
+
+                record_and_log(
+                    logger,
+                    level=logging.WARNING,
+                    who=profile_name or "default",
+                    surface="firewall",
+                    action="extended_path_access",
+                    target=str(path),
+                    outcome="denied",
+                    agent_id=profile_name if profile_name and profile_name != "default" else None,
+                    reason=reason,
+                    meta={"require_write": bool(require_write)},
+                )
             return False
+
+        if not self.dpc_agent_enabled:
+            return _deny("dpc_agent_disabled")
 
         try:
             normalized = str(Path(path).expanduser().resolve())
         except Exception:
-            return False
+            return _deny("invalid_path")
 
         # Resolve sandbox paths: per-agent profile overrides global
         if profile_name:
@@ -1426,7 +1460,7 @@ class ContextFirewall:
 
         # If write is required, read_only paths are not sufficient
         if require_write:
-            return False
+            return _deny("write_on_read_only_path")
 
         # Check read_only paths
         for allowed_path in ro_paths:
@@ -1438,7 +1472,7 @@ class ContextFirewall:
             ):
                 return True
 
-        return False
+        return _deny("path_not_in_extended_sandbox")
 
     def get_extended_paths(self, profile_name: Optional[str] = None) -> Dict[str, List[str]]:
         """Get all extended sandbox paths, optionally scoped to a per-agent profile."""

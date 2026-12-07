@@ -38,6 +38,17 @@ from .firewall import KNOWLEDGE_EXTRACTION_KEY, NODE_ID_RE, VENDOR_PROVIDER_TYPE
 from .dpc_agent.pricing import vendor_ceiling_currency
 from . import node_ledger
 from . import rejected_records
+from .action_ledger import current_approval_caller, record_and_log
+from .secret_redaction import redact_secrets_in_text
+
+
+def _owner_actor_for(service: Any) -> str:
+    """Stable owner actor identifier for approval/whitelist ledger rows (safe on stubs)."""
+    p2p = getattr(service, "p2p_manager", None)
+    node_id = getattr(p2p, "node_id", None) if p2p is not None else None
+    if isinstance(node_id, str) and node_id.strip():
+        return node_id.strip()
+    return "owner"
 from .author_kind import arrival_author_kind
 from .hub_client import HubClient
 from .p2p_manager import P2PManager, peer_proof
@@ -6988,14 +6999,41 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         sees what was planned and for when rather than discovering it later.
         """
         from .dpc_agent.tools.core import (
-            pending_schedule_agent_id, pending_schedule_task_type,
-            resolve_schedule_approval as _resolve, schedule_approval_words,
+            _pending_schedule_approvals,
+            pending_schedule_agent_id,
+            pending_schedule_task_type,
+            resolve_schedule_approval as _resolve,
+            schedule_approval_words,
         )
 
-        agent_id = pending_schedule_agent_id(request_id)
+        pending = dict(_pending_schedule_approvals.get(request_id) or {})
+        agent_id = pending.get("agent_id") or pending_schedule_agent_id(request_id)
+        task_type = pending.get("task_type") or pending_schedule_task_type(request_id)
         # A music job's approval is worded for what it asked (ADR-051 D47), not as a schedule.
-        words = schedule_approval_words(pending_schedule_task_type(request_id))
-        if _resolve(request_id, approved):
+        words = schedule_approval_words(task_type)
+        caller = current_approval_caller()
+        who = caller[0] if caller else _owner_actor_for(self)
+        resolved_via = caller[1] if (caller and caller[1]) else "desktop"
+        found = _resolve(request_id, approved)
+        record_and_log(
+            logger,
+            level=logging.INFO if found else logging.WARNING,
+            who=who,
+            surface="approval",
+            action="resolve_schedule_approval",
+            target=str(pending.get("tool") or task_type or request_id),
+            correlation_id=request_id,
+            outcome=("approved" if approved else "rejected") if found else "expired",
+            agent_id=agent_id or None,
+            asker=pending.get("asker") or None,
+            reason=None if found else "not_found_or_expired",
+            meta={
+                "resolved_via": resolved_via,
+                "task_type": task_type or None,
+                "conversation_id": pending.get("conversation_id"),
+            },
+        )
+        if found:
             # The other surface is still showing a button that now resolves to
             # nothing — the same reason the shell path withdraws.
             await self.announce_schedule_approval_closed(
@@ -7351,8 +7389,23 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         if resolved_via not in self._SHELL_DECISION_PLACES:
             raise ValueError(f"resolved_via must be one of {sorted(self._SHELL_DECISION_PLACES)}")
 
+        caller = current_approval_caller()
+        who = caller[0] if caller else _owner_actor_for(self)
+
         entry = _pending_approvals.get(request_id)
         if not entry:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=who,
+                surface="approval",
+                action="resolve_shell_approval",
+                target=request_id,
+                correlation_id=request_id,
+                outcome="expired",
+                reason="not_found_or_expired",
+                meta={"resolved_via": resolved_via},
+            )
             return {"status": "error", "message": f"Unknown or expired request_id: {request_id}"}
 
         place = self._SHELL_DECISION_PLACES[resolved_via]
@@ -7362,18 +7415,38 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         p2p = getattr(self, "p2p_manager", None)
         owner = (p2p.get_display_name() if p2p else None) or "User"
 
+        cmd = entry.get("command") or ""
+        redacted_cmd = redact_secrets_in_text(cmd)
         entry["decision"] = "approved" if approved else "rejected"
         entry["resolved_via"] = resolved_via
         if approved:
-            logger.info("Shell command approved via %s: %s — %r", resolved_via, request_id, entry["command"])
+            logger.info("Shell command approved via %s: %s — %r", resolved_via, request_id, redacted_cmd)
             entry["note"] = f"Approved by {owner} {place}."
         else:
-            cmd = entry.get("command")
             entry["result"] = f"Command rejected by {owner} {place}. " + (
                 f"Not run: `{cmd}`" if cmd else "Not run.")
         event = entry.get("event")
         if event:
             event.set()
+
+        record_and_log(
+            logger,
+            level=logging.INFO,
+            who=who,
+            surface="approval",
+            action="resolve_shell_approval",
+            target=cmd[:200] or request_id,
+            correlation_id=request_id,
+            outcome="approved" if approved else "rejected",
+            agent_id=entry.get("agent_id") or None,
+            asker=entry.get("asker") or None,
+            reason=str(entry.get("reason") or "")[:200] or None,
+            meta={
+                "resolved_via": resolved_via,
+                "add_to_whitelist": bool(add_to_whitelist),
+                "conversation_id": entry.get("conversation_id"),
+            },
+        )
 
         await self.announce_shell_approval_closed(
             request_id=request_id,
@@ -7395,6 +7468,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
     async def shell_add_to_whitelist(self, agent_id: str, command_prefix: str) -> Dict[str, Any]:
         """Add a command prefix to an agent's Tier 1 whitelist."""
+        caller = current_approval_caller()
+        who = caller[0] if caller else _owner_actor_for(self)
         try:
             from .firewall import TOOL_SETTINGS_KEY
 
@@ -7408,15 +7483,50 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if not isinstance(whitelist, list):
                 whitelist = []
                 shell_settings["tier1_whitelist"] = whitelist
-            if command_prefix not in whitelist:
+            already_present = command_prefix in whitelist
+            if not already_present:
                 whitelist.append(command_prefix)
             ok, msg, errs = self.firewall.save_rules_from_dict(rules)
             if not ok:
                 logger.error("shell_add_to_whitelist save failed: %s %s", msg, errs)
+                record_and_log(
+                    logger,
+                    level=logging.WARNING,
+                    who=who,
+                    surface="approval",
+                    action="shell_add_to_whitelist",
+                    target=command_prefix,
+                    outcome="error",
+                    agent_id=agent_id,
+                    reason=str(msg or "save_failed")[:200],
+                    meta={"already_present": already_present},
+                )
                 return {"status": "error", "message": f"Save failed: {msg}", "errors": errs}
+            record_and_log(
+                logger,
+                level=logging.INFO,
+                who=who,
+                surface="approval",
+                action="shell_add_to_whitelist",
+                target=command_prefix,
+                outcome="ok",
+                agent_id=agent_id,
+                meta={"already_present": already_present},
+            )
             return {"status": "ok", "agent_id": agent_id, "added": command_prefix}
         except Exception as e:
             logger.error("shell_add_to_whitelist failed: %s", e)
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=who,
+                surface="approval",
+                action="shell_add_to_whitelist",
+                target=command_prefix,
+                outcome="error",
+                agent_id=agent_id,
+                reason=str(e)[:200],
+            )
             return {"status": "error", "message": str(e)}
 
     async def get_session_archive_info(self, conversation_id: str) -> Dict[str, Any]:

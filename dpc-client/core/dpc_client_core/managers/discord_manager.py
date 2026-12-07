@@ -25,6 +25,8 @@ except ImportError:
 if TYPE_CHECKING:
     from ..service import CoreService
 
+from ..action_ledger import record_and_log
+
 logger = logging.getLogger(__name__)
 
 DISCORD_MESSAGE_MAX_LENGTH = 2000
@@ -63,18 +65,46 @@ class DiscordBotManager:
 
         @self._client.event
         async def on_message(message: Message):
-            if message.author == self._client.user:
-                return
-            if not self._is_allowed(message):
-                return
-            if self._on_message_callback:
-                try:
-                    await self._on_message_callback(message)
-                except Exception:
-                    logger.exception("Error in Discord message callback")
+            await self._handle_incoming_message(message)
 
         self._task = asyncio.create_task(self._run_bot())
         return self._task
+
+    async def _handle_incoming_message(self, message: Message) -> None:
+        if self._client and message.author == self._client.user:
+            return
+        if not self._is_allowed(message):
+            author_id = getattr(getattr(message, "author", None), "id", None)
+            channel_id = getattr(getattr(message, "channel", None), "id", None)
+            guild = getattr(message, "guild", None)
+            is_dm = guild is None
+            if is_dm or self.is_mention(message):
+                record_and_log(
+                    logger,
+                    level=logging.WARNING,
+                    who=f"discord:{author_id}" if author_id is not None else "discord:unknown",
+                    surface="discord",
+                    action="channel_access",
+                    target=f"channel:{channel_id}" if channel_id is not None else "channel:unknown",
+                    outcome="denied",
+                    reason="channel_not_allowed",
+                    meta={
+                        "is_dm": is_dm,
+                        "guild_id": str(getattr(guild, "id", "")) or None,
+                    },
+                )
+            else:
+                logger.debug(
+                    "Ignored Discord message in disallowed channel %s from user %s",
+                    channel_id,
+                    author_id,
+                )
+            return
+        if self._on_message_callback:
+            try:
+                await self._on_message_callback(message)
+            except Exception:
+                logger.exception("Error in Discord message callback")
 
     async def _run_bot(self):
         try:

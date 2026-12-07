@@ -26,8 +26,22 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..utils import safe_relpath, is_path_in_sandbox, get_agent_root
+from ...action_ledger import record_and_log
 
 log = logging.getLogger(__name__)
+
+
+def _audit_ctx_meta(ctx: Any) -> Tuple[str, Optional[str], Optional[str], Optional[str]]:
+    agent_id = getattr(getattr(ctx, "agent_root", None), "name", None) or "unknown"
+    cid = getattr(ctx, "current_task_id", None) or None
+    conv_id = getattr(ctx, "conversation_id", None) or None
+    asker: Optional[str] = None
+    try:
+        from ..owner_approval import turn_asker
+        asker = turn_asker(ctx).label()
+    except Exception:
+        asker = None
+    return agent_id, asker, cid, conv_id
 
 # Names models reach for that mean a parameter we already have. Renaming beats
 # failing the call: the intent is unambiguous and the alternative is a round spent
@@ -804,6 +818,21 @@ class ToolRegistry:
 
         # Check whitelist — `None` is "no gate", empty is "nothing allowed".
         if _ctx.tool_whitelist is not None and name not in _ctx.tool_whitelist:
+            agent_id, asker, cid, conv_id = _audit_ctx_meta(_ctx)
+            record_and_log(
+                log,
+                level=logging.WARNING,
+                who=agent_id,
+                surface="firewall",
+                action="tool_whitelist",
+                target=name,
+                correlation_id=cid,
+                outcome="denied",
+                agent_id=agent_id,
+                asker=asker,
+                reason="not_in_tool_whitelist",
+                meta={"conversation_id": conv_id},
+            )
             return f"⚠️ Tool '{name}' is not in the allowed tools list"
 
         # owner_only: refused before the body runs on a turn that is not the owner's,
@@ -812,6 +841,21 @@ class ToolRegistry:
         if refusal is not None:
             log.info("Tool %s refused: owner_only, turn class %r", name,
                      getattr(_ctx, "turn_class", None))
+            agent_id, asker, cid, conv_id = _audit_ctx_meta(_ctx)
+            record_and_log(
+                log,
+                level=logging.WARNING,
+                who=agent_id,
+                surface="firewall",
+                action="owner_only_tool",
+                target=name,
+                correlation_id=cid,
+                outcome="denied",
+                agent_id=agent_id,
+                asker=asker,
+                reason=f"turn_class={getattr(_ctx, 'turn_class', None)!r}",
+                meta={"conversation_id": conv_id},
+            )
             return refusal
 
         args = _resolve_arg_aliases(entry.handler, args, name)
@@ -863,6 +907,22 @@ class ToolRegistry:
         except TypeError as e:
             return f"⚠️ TOOL_ARG_ERROR ({name}): {e}"
         except PermissionError as e:
+            if not getattr(e, "_action_recorded", False):
+                agent_id, asker, cid, conv_id = _audit_ctx_meta(_ctx)
+                record_and_log(
+                    log,
+                    level=logging.WARNING,
+                    who=agent_id,
+                    surface="firewall",
+                    action="sandbox_violation",
+                    target=name,
+                    correlation_id=cid,
+                    outcome="denied",
+                    agent_id=agent_id,
+                    asker=asker,
+                    reason=str(e)[:200],
+                    meta={"conversation_id": conv_id},
+                )
             return f"⚠️ SANDBOX_VIOLATION ({name}): {e}"
         except Exception as e:
             log.error(f"Tool error in {name}: {e}", exc_info=True)

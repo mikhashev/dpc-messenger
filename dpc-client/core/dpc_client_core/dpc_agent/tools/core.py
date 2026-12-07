@@ -27,8 +27,17 @@ from ..run_gate import turn_waits_for
 from ...process_registry import SPAWN_ORIGIN, get_registry
 from ..memory import _BACKFILL_SKIP
 from ..utils import AUTO_COMMIT_GIT_TIMEOUT_SEC, auto_commit_agent_change, clip_text
+from ...action_ledger import record_and_log
 
 log = logging.getLogger(__name__)
+
+
+def _safe_asker_label(ctx: Any) -> Optional[str]:
+    try:
+        from ..owner_approval import turn_asker
+        return turn_asker(ctx).label()
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +208,28 @@ def gate_path(ctx: ToolContext, resolved: Path, how: str = "opened") -> Path:
     """`resolved` if this turn may open it (noting a non-owner open), else PermissionError."""
     reason = closed_to_this_turn(ctx, resolved)
     if reason:
-        raise PermissionError(reason)
+        agent_id = getattr(getattr(ctx, "agent_root", None), "name", None) or "unknown"
+        record_and_log(
+            log,
+            level=logging.WARNING,
+            who=agent_id,
+            surface="firewall",
+            action="path_gate",
+            target=str(resolved),
+            correlation_id=getattr(ctx, "current_task_id", None) or None,
+            outcome="denied",
+            agent_id=agent_id,
+            asker=_safe_asker_label(ctx),
+            reason=reason[:200],
+            meta={
+                "how": how,
+                "message_source": getattr(ctx, "message_source", None),
+                "conversation_id": getattr(ctx, "conversation_id", None) or None,
+            },
+        )
+        err = PermissionError(reason)
+        setattr(err, "_action_recorded", True)
+        raise err
     note_non_owner_open(ctx, resolved, how)
     return resolved
 
@@ -1862,7 +1892,25 @@ def _await_schedule_approval(ctx, *, task_type: str, when: str, about: str,
     # refusal. The shell gate has counted all three surfaces since ADR-030 v2;
     # this is the same list.
     ui_attached = bool(getattr(local_api, "has_clients", False)) if local_api else False
+    agent_id = getattr(getattr(ctx, "agent_root", None), "name", "") or ""
+    asker_label = _safe_asker_label(ctx)
+    target_name = str((card or {}).get("tool") or task_type)
+    _origin_id, _origin_title = conversation_origin(ctx)
     if not ui_attached and not telegram_chat_id and not _shell_watchers:
+        record_and_log(
+            log,
+            level=logging.WARNING,
+            who="gate",
+            surface="approval",
+            action="schedule_approval_request",
+            target=target_name,
+            correlation_id=getattr(ctx, "current_task_id", None) or None,
+            outcome="denied",
+            agent_id=agent_id or None,
+            asker=asker_label,
+            reason="no_approval_surface",
+            meta={"task_type": task_type, "conversation_id": _origin_id or None},
+        )
         return False, (
             "no UI client is connected and this run did not come from Telegram, "
             "so nobody could see the request"
@@ -1874,7 +1922,6 @@ def _await_schedule_approval(ctx, *, task_type: str, when: str, about: str,
 
     request_id = str(uuid.uuid4())[:8]
     event = threading.Event()
-    agent_id = getattr(getattr(ctx, "agent_root", None), "name", "") or ""
     _pending_schedule_approvals[request_id] = {
         "event": event,
         "approved": False,
@@ -1885,11 +1932,28 @@ def _await_schedule_approval(ctx, *, task_type: str, when: str, about: str,
         "agent_id": agent_id,
         # What it asks, so the answer's outcome is worded for it (schedule_approval_words).
         "task_type": task_type,
+        "asker": asker_label,
+        "conversation_id": _origin_id or None,
+        "tool": target_name,
     }
     # After the entry is in the queue, so that a Kill is seen by one of the two: it
     # records the turn, then releases the queue, and this reads the record.
     if turn_id and get_registry().turn_was_killed(turn_id):
         _pending_schedule_approvals.pop(request_id, None)
+        record_and_log(
+            log,
+            level=logging.INFO,
+            who="turn_kill",
+            surface="approval",
+            action="schedule_approval_wait",
+            target=target_name,
+            correlation_id=request_id,
+            outcome="cancelled",
+            agent_id=agent_id or None,
+            asker=asker_label,
+            reason="turn_killed_before_ask",
+            meta={"task_type": task_type, "conversation_id": _origin_id or None},
+        )
         return False, _SCHEDULE_TURN_KILLED
 
     # `conversation_id` used to be `ctx.current_task_id` — on this path that is
@@ -1897,7 +1961,6 @@ def _await_schedule_approval(ctx, *, task_type: str, when: str, about: str,
     # the one field shaped like an answer held the wrong quantity and the card
     # rendered it nowhere. The task id is kept under its own name; the chat is
     # now the chat, resolved to something a person recognises.
-    _origin_id, _origin_title = conversation_origin(ctx)
     main_loop = getattr(ctx, "_event_loop", None)
 
     def _on_main_loop(coro) -> bool:
@@ -1981,6 +2044,20 @@ def _await_schedule_approval(ctx, *, task_type: str, when: str, about: str,
         except Exception as e:
             log.warning("Failed to announce schedule_approval_closed: %s", e)
         log.info("%s approval withdrawn by the turn's Stop: %s", task_type, request_id)
+        record_and_log(
+            log,
+            level=logging.INFO,
+            who="turn_stop",
+            surface="approval",
+            action="schedule_approval_wait",
+            target=target_name,
+            correlation_id=request_id,
+            outcome="cancelled",
+            agent_id=agent_id or None,
+            asker=asker_label,
+            reason="turn_stopped",
+            meta={"task_type": task_type, "conversation_id": _origin_id or None},
+        )
         return False, _SCHEDULE_TURN_STOPPED
     if not signaled or entry is None:
         log.info("%s approval timed out (%ds): %s", task_type, _SCHEDULE_APPROVAL_TTL_SECONDS, request_id)
@@ -1993,6 +2070,20 @@ def _await_schedule_approval(ctx, *, task_type: str, when: str, about: str,
             ))
         except Exception as e:
             log.warning("Failed to announce schedule_approval_closed: %s", e)
+        record_and_log(
+            log,
+            level=logging.INFO,
+            who="timeout",
+            surface="approval",
+            action="schedule_approval_wait",
+            target=target_name,
+            correlation_id=request_id,
+            outcome="expired",
+            agent_id=agent_id or None,
+            asker=asker_label,
+            reason=f"timeout_{_SCHEDULE_APPROVAL_TTL_SECONDS}s",
+            meta={"task_type": task_type, "conversation_id": _origin_id or None},
+        )
         return False, f"nobody answered within {_SCHEDULE_APPROVAL_TTL_SECONDS}s"
     if entry.get("turn_killed"):
         # The Kill answered, not a person: withdraw the card from the surfaces still
@@ -2006,6 +2097,21 @@ def _await_schedule_approval(ctx, *, task_type: str, when: str, about: str,
             ))
         except Exception as e:
             log.warning("Failed to announce schedule_approval_closed: %s", e)
+        if not entry.get("_lifecycle_recorded"):
+            record_and_log(
+                log,
+                level=logging.INFO,
+                who="turn_kill",
+                surface="approval",
+                action="schedule_approval_wait",
+                target=target_name,
+                correlation_id=request_id,
+                outcome="cancelled",
+                agent_id=agent_id or None,
+                asker=asker_label,
+                reason="turn_killed",
+                meta={"task_type": task_type, "conversation_id": _origin_id or None},
+            )
         return False, _SCHEDULE_TURN_KILLED
     if not entry.get("approved"):
         return False, "the user declined"
@@ -2014,6 +2120,20 @@ def _await_schedule_approval(ctx, *, task_type: str, when: str, about: str,
     from ..owner_approval import LATE_APPROVAL_REASON, call_deadline_passed
     if call_deadline_passed():
         log.info("%s approval %s came after the call's deadline; not used", task_type, request_id)
+        record_and_log(
+            log,
+            level=logging.WARNING,
+            who="deadline",
+            surface="approval",
+            action="schedule_approval_wait",
+            target=target_name,
+            correlation_id=request_id,
+            outcome="expired",
+            agent_id=agent_id or None,
+            asker=asker_label,
+            reason="call_deadline_passed",
+            meta={"task_type": task_type, "conversation_id": _origin_id or None},
+        )
         return False, LATE_APPROVAL_REASON
     return True, ""
 
@@ -2050,7 +2170,7 @@ def release_schedule_approvals_of_turn(turn_id: str) -> int:
     if not turn_id:
         return 0
     released = 0
-    for entry in list(_pending_schedule_approvals.values()):
+    for req_id, entry in list(_pending_schedule_approvals.items()):
         if entry.get("turn_id") != turn_id:
             continue
         with _schedule_decision_lock:
@@ -2059,6 +2179,24 @@ def release_schedule_approvals_of_turn(turn_id: str) -> int:
             entry["approved"] = False
             entry["decided"] = True
             entry["turn_killed"] = True
+            entry["_lifecycle_recorded"] = True
+        record_and_log(
+            log,
+            level=logging.INFO,
+            who="turn_kill",
+            surface="approval",
+            action="schedule_approval_wait",
+            target=str(entry.get("tool") or entry.get("task_type") or req_id),
+            correlation_id=req_id,
+            outcome="cancelled",
+            agent_id=entry.get("agent_id") or None,
+            asker=entry.get("asker") or None,
+            reason="turn_killed",
+            meta={
+                "task_type": entry.get("task_type"),
+                "conversation_id": entry.get("conversation_id"),
+            },
+        )
         entry["event"].set()
         released += 1
     return released

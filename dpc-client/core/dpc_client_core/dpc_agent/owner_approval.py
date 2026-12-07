@@ -38,6 +38,8 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
+from ..action_ledger import record_and_log
+
 log = logging.getLogger(__name__)
 
 # The card's lifetime is the schedule card's (60 s, ADR-053 2.4).
@@ -408,18 +410,50 @@ def open_gate(entry: Any, ctx: Any, args: Dict[str, Any]) -> Gate:
     if decision is None:
         decision = Ask(default_details(args))
     asker = turn_asker(ctx)
+    agent_id = getattr(getattr(ctx, "agent_root", None), "name", None) or "unknown"
+    asker_label = asker.label()
+    conv_id = getattr(ctx, "conversation_id", None) or None
+    cid = getattr(ctx, "current_task_id", None) or None
 
     if isinstance(decision, Refuse):
-        log.info("Tool %s refused before any card for %s: %s", name, asker.label(), decision.text)
+        log.info("Tool %s refused before any card for %s: %s", name, asker_label, decision.text)
+        record_and_log(
+            log,
+            level=logging.WARNING,
+            who="gate",
+            surface="approval",
+            action="owner_approval_gate",
+            target=name,
+            correlation_id=cid,
+            outcome="denied",
+            agent_id=agent_id,
+            asker=asker_label,
+            reason=str(decision.text)[:200],
+            meta={"conversation_id": conv_id},
+        )
         gate.refusal = decision.text
         return gate
     if isinstance(decision, Exempt):
-        log.info("Tool %s runs with no card for %s: %s", name, asker.label(), decision.why)
+        log.info("Tool %s runs with no card for %s: %s", name, asker_label, decision.why)
         return gate
 
     busy = _reserve(ctx, name)
     if busy is not None:
-        log.info("Tool %s refused for %s: %s", name, asker.label(), busy)
+        log.info("Tool %s refused for %s: %s", name, asker_label, busy)
+        record_and_log(
+            log,
+            level=logging.WARNING,
+            who="gate",
+            surface="approval",
+            action="owner_approval_gate",
+            target=name,
+            correlation_id=cid,
+            outcome="denied",
+            agent_id=agent_id,
+            asker=asker_label,
+            reason="another_approval_pending",
+            meta={"conversation_id": conv_id},
+        )
         gate.refusal = busy
         return gate
 
@@ -438,10 +472,47 @@ def open_gate(entry: Any, ctx: Any, args: Dict[str, Any]) -> Gate:
     finally:
         _release(ctx)
     if not approved:
-        log.info("Tool %s not approved for %s: %s", name, asker.label(), reason)
+        log.info("Tool %s not approved for %s: %s", name, asker_label, reason)
+        reason_str = str(reason or "")
+        reason_low = reason_str.lower()
+        if "timed out" in reason_low or "expired" in reason_low or "nobody answered" in reason_low:
+            outcome = "expired"
+        elif "killed" in reason_low or "stopped" in reason_low:
+            outcome = "cancelled"
+        elif "declined" in reason_low or "rejected" in reason_low or "refused" in reason_low:
+            outcome = "rejected"
+        else:
+            outcome = "denied"
+        record_and_log(
+            log,
+            level=logging.INFO if outcome == "rejected" else logging.WARNING,
+            who="owner" if outcome == "rejected" else "gate",
+            surface="approval",
+            action="owner_approval_gate",
+            target=name,
+            correlation_id=cid,
+            outcome=outcome,
+            agent_id=agent_id,
+            asker=asker_label,
+            reason=reason_str[:200] or outcome,
+            meta={"conversation_id": conv_id},
+        )
         gate.refusal = refusal_for(name, reason, ctx)
         return gate
-    log.info("Tool %s approved by the owner for %s, this call only", name, asker.label())
+    log.info("Tool %s approved by the owner for %s, this call only", name, asker_label)
+    record_and_log(
+        log,
+        level=logging.INFO,
+        who="owner",
+        surface="approval",
+        action="owner_approval_gate",
+        target=name,
+        correlation_id=cid,
+        outcome="approved",
+        agent_id=agent_id,
+        asker=asker_label,
+        meta={"conversation_id": conv_id},
+    )
     gate._token = _CALL_MARK.set(MARK_APPROVED)
     return gate
 
@@ -482,4 +553,18 @@ def telegram_chat_for_card(ctx: Any) -> str:
     log.info("Approval card for %s not offered on Telegram chat %s: the asker is not the owner "
              "and no telegram_owner_user_id is set, so a press there could be the asker's own",
              agent_id or "an agent", chat_id)
+    record_and_log(
+        log,
+        level=logging.WARNING,
+        who="gate",
+        surface="approval",
+        action="telegram_card_refused",
+        target=f"chat:{chat_id}",
+        correlation_id=getattr(ctx, "current_task_id", None) or None,
+        outcome="denied",
+        agent_id=agent_id or None,
+        asker=turn_asker(ctx).label(),
+        reason="no_telegram_owner_user_id",
+        meta={"conversation_id": getattr(ctx, "conversation_id", None) or None},
+    )
     return ""

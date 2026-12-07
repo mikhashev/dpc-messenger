@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
 
+from ..action_ledger import approval_caller, record_and_log
 from ..dpc_agent.agent import TELEGRAM_OWNER_MESSAGE_SOURCE
 from ..dpc_agent.events import AgentEvent, EventType
 from ..dpc_agent.run_gate import RunGate, StoppedWhileWaiting, turn_title
@@ -557,7 +558,12 @@ class AgentTelegramBridge:
         chat_id = str(update.effective_chat.id)
 
         if chat_id not in self.allowed_chat_ids:
-            log.warning(f"Unauthorized /start from chat_id {chat_id}, silent drop")
+            self._record_denied(
+                action="command_start",
+                chat_id=chat_id,
+                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                reason="chat_not_allowed",
+            )
             return
 
         welcome = """🤖 *DPC Agent Bot*
@@ -585,6 +591,12 @@ Configure event types in `~/.dpc/config.ini` \\[dpc\\_agent\\_telegram\\] sectio
         chat_id = str(update.effective_chat.id)
 
         if chat_id not in self.allowed_chat_ids:
+            self._record_denied(
+                action="command_help",
+                chat_id=chat_id,
+                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                reason="chat_not_allowed",
+            )
             return
 
         help_text = """🤖 *DPC Agent Bot \\- Help*
@@ -631,6 +643,12 @@ Send a voice message and it will be transcribed and processed\\.
         chat_id = str(update.effective_chat.id)
 
         if chat_id not in self.allowed_chat_ids:
+            self._record_denied(
+                action="command_status",
+                chat_id=chat_id,
+                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                reason="chat_not_allowed",
+            )
             return
 
         status_lines = ["🤖 *DPC Agent Status*"]
@@ -659,6 +677,12 @@ Send a voice message and it will be transcribed and processed\\.
         chat_id = str(update.effective_chat.id)
 
         if chat_id not in self.allowed_chat_ids:
+            self._record_denied(
+                action="command_newsession",
+                chat_id=chat_id,
+                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                reason="chat_not_allowed",
+            )
             return
 
         conversation_id = self._conversation_id_for(chat_id, self._is_owner_message(update))
@@ -751,6 +775,12 @@ Send a voice message and it will be transcribed and processed\\.
         chat_id = str(update.effective_chat.id)
 
         if chat_id not in self.allowed_chat_ids:
+            self._record_denied(
+                action="command_stop",
+                chat_id=chat_id,
+                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                reason="chat_not_allowed",
+            )
             return
 
         conversation_id = self._conversation_id_for(chat_id, self._is_owner_message(update))
@@ -842,6 +872,12 @@ Send a voice message and it will be transcribed and processed\\.
         chat_id = str(update.effective_chat.id)
 
         if chat_id not in self.allowed_chat_ids:
+            self._record_denied(
+                action="command_extract_knowledge",
+                chat_id=chat_id,
+                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                reason="chat_not_allowed",
+            )
             return
 
         conversation_id = self._conversation_id_for(chat_id, self._is_owner_message(update))
@@ -910,6 +946,12 @@ Send a voice message and it will be transcribed and processed\\.
         chat_id = str(update.effective_chat.id)
 
         if chat_id not in self.allowed_chat_ids:
+            self._record_denied(
+                action="command_sleep",
+                chat_id=chat_id,
+                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                reason="chat_not_allowed",
+            )
             return
 
         service = getattr(self._agent_manager, 'service', None) if self._agent_manager else None
@@ -944,6 +986,7 @@ Send a voice message and it will be transcribed and processed\\.
         """
         query = update.callback_query
         chat_id = str(query.message.chat.id)
+        user_id = getattr(getattr(query, "from_user", None), "id", None)
         allowed = chat_id in self.allowed_chat_ids
         if allowed and not self._is_owner_press(query):
             await self._refuse_press(query, "vote")
@@ -951,6 +994,12 @@ Send a voice message and it will be transcribed and processed\\.
         await query.answer()  # Acknowledge the callback to stop the loading spinner
 
         if not allowed:
+            self._record_denied(
+                action="callback_vote",
+                chat_id=chat_id,
+                user_id=user_id,
+                reason="chat_not_allowed",
+            )
             await query.edit_message_text("⛔ Unauthorized.")
             return
 
@@ -1038,6 +1087,7 @@ Send a voice message and it will be transcribed and processed\\.
         """
         query = update.callback_query
         chat_id = str(query.message.chat.id)
+        user_id = getattr(getattr(query, "from_user", None), "id", None)
         allowed = chat_id in self.allowed_chat_ids
         if allowed and not self._is_owner_press(query):
             await self._refuse_press(query, "shell")
@@ -1051,6 +1101,12 @@ Send a voice message and it will be transcribed and processed\\.
             log.info("Could not acknowledge shell approval press: %s", e)
 
         if not allowed:
+            self._record_denied(
+                action="callback_shell",
+                chat_id=chat_id,
+                user_id=user_id,
+                reason="chat_not_allowed",
+            )
             await query.edit_message_text("⛔ Unauthorized.")
             return
 
@@ -1071,9 +1127,10 @@ Send a voice message and it will be transcribed and processed\\.
 
         try:
             # Not the public commands: those are the desktop's and say so.
-            result = await service.resolve_shell_approval(
-                request_id, approved=(decision == "approve"), resolved_via="telegram",
-            )
+            with approval_caller(self._tg_caller_who(user_id, chat_id), resolved_via="telegram"):
+                result = await service.resolve_shell_approval(
+                    request_id, approved=(decision == "approve"), resolved_via="telegram",
+                )
 
             if result.get("status") == "ok":
                 label = "✅ Approved — running." if decision == "approve" else "❌ Rejected."
@@ -1094,6 +1151,7 @@ Send a voice message and it will be transcribed and processed\\.
         """
         query = update.callback_query
         chat_id = str(query.message.chat.id)
+        user_id = getattr(getattr(query, "from_user", None), "id", None)
         allowed = chat_id in self.allowed_chat_ids
         if allowed and not self._is_owner_press(query):
             await self._refuse_press(query, "schedule")
@@ -1104,6 +1162,12 @@ Send a voice message and it will be transcribed and processed\\.
             log.info("Could not acknowledge schedule approval press: %s", e)
 
         if not allowed:
+            self._record_denied(
+                action="callback_schedule",
+                chat_id=chat_id,
+                user_id=user_id,
+                reason="chat_not_allowed",
+            )
             await query.edit_message_text("⛔ Unauthorized.")
             return
 
@@ -1129,7 +1193,8 @@ Send a voice message and it will be transcribed and processed\\.
         words = schedule_approval_words(pending_schedule_task_type(request_id))
 
         try:
-            result = await service.resolve_schedule_approval(request_id, decision == "approve")
+            with approval_caller(self._tg_caller_who(user_id, chat_id), resolved_via="telegram"):
+                result = await service.resolve_schedule_approval(request_id, decision == "approve")
             # Two sibling APIs, two words for the same outcome: the shell
             # command answers "ok" and this one "success". Accept both rather
             # than change a shipped contract on the way past.
@@ -1606,12 +1671,48 @@ Send a voice message and it will be transcribed and processed\\.
         return (getattr(chat, "type", None) == "private"
                 and str(getattr(chat, "id", None)) == str(user_id))
 
+    @staticmethod
+    def _tg_caller_who(user_id: Any, chat_id: str) -> str:
+        return f"tg:{user_id}" if user_id is not None else f"tg_chat:{chat_id}"
+
+    def _record_denied(
+        self,
+        *,
+        action: str,
+        chat_id: str,
+        user_id: Any = None,
+        reason: str,
+        correlation_id: Optional[str] = None,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Record an unauthorized Telegram bridge command, message, or button refusal."""
+        record_and_log(
+            log,
+            level=logging.WARNING,
+            who=self._tg_caller_who(user_id, chat_id),
+            surface="telegram",
+            action=action,
+            target=f"chat:{chat_id}",
+            correlation_id=correlation_id,
+            outcome="denied",
+            agent_id=getattr(self, "_agent_id", None) or None,
+            reason=reason,
+            meta=meta,
+        )
+
     async def _refuse_press(self, query, handler: str) -> None:
         """Tell the presser it is not theirs to answer; leave the message and the
         pending request untouched so the owner can still press the same buttons."""
+        user_id = getattr(getattr(query, "from_user", None), "id", None)
+        chat_id = str(getattr(getattr(getattr(query, "message", None), "chat", None), "id", None) or "")
         log.info("Refused a %s button press from user %s in chat %s: not the owner",
-                 handler, getattr(getattr(query, "from_user", None), "id", None),
-                 getattr(getattr(getattr(query, "message", None), "chat", None), "id", None))
+                 handler, user_id, chat_id)
+        self._record_denied(
+            action=f"callback_{handler}",
+            chat_id=chat_id,
+            user_id=user_id,
+            reason="not_owner",
+        )
         try:
             await query.answer("Only the owner can answer this.", show_alert=True)
         except Exception as e:
@@ -1624,7 +1725,12 @@ Send a voice message and it will be transcribed and processed\\.
 
         # Check authorization — silent drop
         if chat_id not in self.allowed_chat_ids:
-            log.warning(f"Unauthorized message from chat_id={chat_id}, silent drop")
+            self._record_denied(
+                action="message_text",
+                chat_id=chat_id,
+                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                reason="chat_not_allowed",
+            )
             return
 
         # Check if we have a message handler
@@ -1702,7 +1808,12 @@ Send a voice message and it will be transcribed and processed\\.
 
         # Check authorization — silent drop
         if chat_id not in self.allowed_chat_ids:
-            log.warning(f"Unauthorized voice message from chat_id={chat_id}, silent drop")
+            self._record_denied(
+                action="message_voice",
+                chat_id=chat_id,
+                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                reason="chat_not_allowed",
+            )
             return
 
         # Check if we have a message handler
@@ -1811,7 +1922,12 @@ Send a voice message and it will be transcribed and processed\\.
 
         # Check authorization — silent drop
         if chat_id not in self.allowed_chat_ids:
-            log.warning(f"Unauthorized photo from chat_id={chat_id}, silent drop")
+            self._record_denied(
+                action="message_photo",
+                chat_id=chat_id,
+                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                reason="chat_not_allowed",
+            )
             return
 
         if not self._message_handler:

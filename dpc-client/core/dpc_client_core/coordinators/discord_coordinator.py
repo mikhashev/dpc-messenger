@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from ..service import CoreService
 
 from dpc_protocol.paths import dpc_home, resolve_module_home
+from ..action_ledger import record_and_log
 
 logger = logging.getLogger(__name__)
 
@@ -229,6 +230,16 @@ class DiscordCoordinator:
 
         rate_error = self._check_rate_limit(discord_user_id)
         if rate_error:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="mention_rate_limit",
+                target=f"channel:{channel_id}",
+                outcome="rate_limited",
+                reason="rate_limit_exceeded",
+            )
             await self.discord_manager.send_message(channel_id, rate_error)
             return
 
@@ -236,7 +247,24 @@ class DiscordCoordinator:
 
         text, blocked_domains = self._filter_urls(text)
         if blocked_domains:
-            logger.info("URL whitelist blocked domains from %s: %s", sender, blocked_domains)
+            logger.warning(
+                "URL whitelist blocked %d domain(s) from discord:%s in channel %s: %s",
+                len(blocked_domains),
+                discord_user_id,
+                channel_id,
+                blocked_domains,
+            )
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="url_whitelist",
+                target=f"channel:{channel_id}",
+                outcome="denied",
+                reason="url_not_whitelisted",
+                meta={"blocked_count": len(blocked_domains)},
+            )
 
         agent_id = self._get_agent_id()
         if not agent_id:

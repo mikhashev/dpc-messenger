@@ -19,6 +19,8 @@ import logging
 import os
 import re
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Tuple
@@ -90,6 +92,24 @@ FORBIDDEN_CONTENT_KEYS: FrozenSet[str] = frozenset(
 _MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 _MAX_META_DEPTH = 8
 _APPEND_LOCK = threading.Lock()
+_APPROVAL_CALLER: ContextVar[Optional[Tuple[str, Optional[str]]]] = ContextVar(
+    "_APPROVAL_CALLER", default=None
+)
+
+
+@contextmanager
+def approval_caller(who: str, resolved_via: Optional[str] = None) -> Iterator[None]:
+    """Propagate an external approval caller identity (e.g. `tg:<user_id>`) to service resolution."""
+    token = _APPROVAL_CALLER.set((who, resolved_via))
+    try:
+        yield
+    finally:
+        _APPROVAL_CALLER.reset(token)
+
+
+def current_approval_caller() -> Optional[Tuple[str, Optional[str]]]:
+    """Return the active `(who, resolved_via)` caller tuple if set in this context."""
+    return _APPROVAL_CALLER.get()
 
 
 def action_ledger_dir() -> Path:
@@ -382,3 +402,26 @@ def default_action_ledger() -> ActionLedger:
 
 def record_action(*, ledger: Optional[ActionLedger] = None, **kwargs: Any) -> Optional[Dict[str, Any]]:
     return (ledger or default_action_ledger()).record(**kwargs)
+
+
+def record_and_log(
+    logger_obj: logging.Logger,
+    *,
+    level: int = logging.INFO,
+    ledger: Optional[ActionLedger] = None,
+    **kwargs: Any,
+) -> Optional[Dict[str, Any]]:
+    """Record one structural action row and emit its `[ACTION]` log line; never raises."""
+    row = record_action(ledger=ledger, **kwargs)
+    if row is not None:
+        logger_obj.log(level, "%s", format_action_line(row))
+    else:
+        logger_obj.log(
+            max(level, logging.WARNING),
+            "[ACTION] surface=%s action=%s who=%s outcome=%s (ledger write skipped)",
+            kwargs.get("surface", ""),
+            kwargs.get("action", ""),
+            kwargs.get("who", ""),
+            kwargs.get("outcome", ""),
+        )
+    return row
