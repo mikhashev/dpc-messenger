@@ -32,6 +32,11 @@ def suppress_extended_path_denial_log() -> Iterator[None]:
     finally:
         _SUPPRESS_EXTENDED_PATH_DENIAL_LOG.reset(token)
 
+
+def is_extended_path_denial_log_suppressed() -> bool:
+    """Whether extended-path denial logging is currently suppressed in this context."""
+    return bool(_SUPPRESS_EXTENDED_PATH_DENIAL_LOG.get())
+
 # Suffixes of keys that live inside a `tools` block but are NOT tools: they are
 # per-tool settings named `<tool>_<setting>`. `_group_allowed` is a convention
 # open to every tool (agent.py builds the key from the tool name), so matching a

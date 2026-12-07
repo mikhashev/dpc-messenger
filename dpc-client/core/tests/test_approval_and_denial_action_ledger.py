@@ -543,3 +543,170 @@ async def test_discord_manager_and_coordinator_record_denials_and_rate_limits():
     ]
     assert rows[2]["meta"]["blocked_count"] == 1
     _assert_no_forbidden_keys(rows)
+
+
+def test_active_recall_and_memory_search_filter_probes_write_zero_action_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import json
+    from dpc_client_core.dpc_agent import active_recall
+    from dpc_client_core.dpc_agent import agent as agent_mod
+    from dpc_client_core.dpc_agent import retrieval
+    from dpc_client_core.providers import model_sizes
+
+    agent_dir = tmp_path / "agent_recall"
+    agent_dir.mkdir(parents=True)
+    revoked_dir = tmp_path / "revoked_ext"
+    revoked_dir.mkdir()
+    revoked_file = revoked_dir / "note.md"
+    revoked_file.write_text("revoked content", encoding="utf-8")
+
+    rules_file = tmp_path / "privacy_rules.json"
+    rules_file.write_text(
+        json.dumps(
+            {
+                "dpc_agent": {
+                    "enabled": True,
+                    "sandbox_extensions": {
+                        "extended_read_enabled": True,
+                        "read_only": [],
+                        "read_write": [],
+                    },
+                },
+                "agent_profiles": {
+                    "agent_recall": {
+                        "memory": {"enabled": True},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    fw = ContextFirewall(rules_file)
+
+    fake_agent = types.SimpleNamespace(
+        agent_root=agent_dir,
+        _firewall=fw,
+        _firewall_profile="agent_recall",
+    )
+    assert agent_mod.DpcAgent._extended_path_allowed(fake_agent, str(revoked_file)) is False
+    assert (
+        active_recall._extended_path_still_allowed(
+            {"source_path": str(revoked_file), "source_file": "note.md"},
+            lambda p: agent_mod.DpcAgent._extended_path_allowed(fake_agent, p),
+        )
+        is False
+    )
+    assert _rows() == []
+
+    hit_meta = {
+        "source_path": str(revoked_file),
+        "source_file": "note.md",
+        "text": "secret hit",
+    }
+    fake_backend = types.SimpleNamespace(
+        vector=types.SimpleNamespace(load=lambda: False, source_rows=lambda: {}),
+        text=types.SimpleNamespace(
+            load=lambda: True,
+            search=lambda q, k: [(hit_meta, 1.0)],
+            source_rows=lambda: {"note.md": [hit_meta]},
+        ),
+        fuser=types.SimpleNamespace(
+            fuse=lambda v, t: [types.SimpleNamespace(chunk_meta=m, score=s) for m, s in t]
+        ),
+    )
+    monkeypatch.setattr(retrieval, "make_backend_for_agent", lambda root: fake_backend)
+    monkeypatch.setattr(model_sizes, "is_model_cached", lambda name: False)
+
+    ctx = ToolContext(
+        agent_root=agent_dir,
+        firewall=fw,
+        turn_class="owner",
+        message_source="ui",
+    )
+    ctx._agent = fake_agent
+    res = core_tools.memory_search(ctx, query="revoked")
+    assert "Found 0 results" in res
+    assert _rows() == []
+
+
+def test_read_file_and_registry_forbidden_extended_path_record_exactly_one_row(tmp_path: Path):
+    import json
+
+    agent_dir = tmp_path / "agent_read"
+    agent_dir.mkdir(parents=True)
+    forbidden_dir = tmp_path / "forbidden"
+    forbidden_dir.mkdir()
+    forbidden_file = forbidden_dir / "secret.txt"
+    forbidden_file.write_text("top secret", encoding="utf-8")
+
+    rules_file = tmp_path / "privacy_rules.json"
+    rules_file.write_text(
+        json.dumps(
+            {
+                "dpc_agent": {
+                    "enabled": True,
+                    "sandbox_extensions": {
+                        "extended_read_enabled": True,
+                        "read_only": [],
+                        "read_write": [],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    fw = ContextFirewall(rules_file)
+
+    ctx_fw = ToolContext(
+        agent_root=agent_dir,
+        firewall=fw,
+        turn_class="owner",
+        tool_whitelist={"read_file", "raw_ext_tool"},
+    )
+    reg = ToolRegistry(agent_root=agent_dir)
+    reg.register(
+        ToolEntry(
+            name="raw_ext_tool",
+            schema={
+                "name": "raw_ext_tool",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+            },
+            handler=lambda c, path: str(c.validate_extended_path(path)),
+        )
+    )
+
+    out_rf = reg.execute("read_file", {"path": str(forbidden_file)}, ctx=ctx_fw)
+    assert "Access denied: Sandbox violation" in out_rf
+
+    rows = _rows()
+    assert len(rows) == 1
+    assert rows[0]["surface"] == "firewall"
+    assert rows[0]["action"] == "extended_path_access"
+    assert rows[0]["outcome"] == "denied"
+
+    # A tool whose PermissionError propagates to ToolRegistry._run_handler must also write
+    # exactly 1 row (no duplicate sandbox_violation row on top of extended_path_access).
+    out_raw_fw = reg.execute("raw_ext_tool", {"path": str(forbidden_file)}, ctx=ctx_fw)
+    assert "SANDBOX_VIOLATION" in out_raw_fw
+
+    rows_mid = _rows()
+    assert len(rows_mid) == 2
+    assert rows_mid[1]["action"] == "extended_path_access"
+
+    # When no ContextFirewall handles extended check, _run_handler still records sandbox_violation.
+    ctx_no_fw = ToolContext(
+        agent_root=agent_dir,
+        firewall=None,
+        turn_class="owner",
+        tool_whitelist={"raw_ext_tool"},
+    )
+    out_raw_no_fw = reg.execute("raw_ext_tool", {"path": str(forbidden_file)}, ctx=ctx_no_fw)
+    assert "SANDBOX_VIOLATION" in out_raw_no_fw
+
+    rows_after = _rows()
+    assert len(rows_after) == 3
+    assert rows_after[2]["surface"] == "firewall"
+    assert rows_after[2]["action"] == "sandbox_violation"
+    assert rows_after[2]["outcome"] == "denied"
+    _assert_no_forbidden_keys(rows_after)

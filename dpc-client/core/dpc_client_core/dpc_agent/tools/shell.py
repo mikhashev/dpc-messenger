@@ -2242,14 +2242,20 @@ def _validate_command(
         if dangerous:
             reasons.append("Requires approval: " + "; ".join(dangerous))
         if ctx:
-            outside = _path_outside_sandbox(segments, ctx, _drive_root_of(base_dir), base_dir)
+            from ...firewall import suppress_extended_path_denial_log
+
+            with suppress_extended_path_denial_log():
+                outside = _path_outside_sandbox(segments, ctx, _drive_root_of(base_dir), base_dir)
             if outside:
                 reasons.append(outside)
         return ("tier1", "; ".join(reasons))
 
     if ctx:
+        from ...firewall import suppress_extended_path_denial_log
+
         whitelist = _get_tier1_whitelist(ctx)
-        outside = _path_outside_sandbox(segments, ctx, _drive_root_of(base_dir), base_dir)
+        with suppress_extended_path_denial_log():
+            outside = _path_outside_sandbox(segments, ctx, _drive_root_of(base_dir), base_dir)
         if outside:
             return ("tier1", outside)
 
@@ -2265,11 +2271,12 @@ def _validate_command(
                     walk.apply(move)
                     continue
                 found, resolved = None, False
-                for candidate_dir in walk.candidates:
-                    found, seen = _script_paths_out_of_sandbox(segment, ctx, candidate_dir)
-                    resolved = resolved or seen
-                    if found:
-                        break
+                with suppress_extended_path_denial_log():
+                    for candidate_dir in walk.candidates:
+                        found, seen = _script_paths_out_of_sandbox(segment, ctx, candidate_dir)
+                        resolved = resolved or seen
+                        if found:
+                            break
                 if not found and not resolved and not walk.here:
                     # The gate cannot say where this file is: the move before it was
                     # a variable or a substitution, and no directory it does know

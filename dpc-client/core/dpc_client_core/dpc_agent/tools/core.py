@@ -1305,7 +1305,10 @@ def memory_search(ctx: ToolContext, query: str, top_k: int = 5) -> str:
         # check drops them before the cut, as recall does.
         def _granted(path: str) -> bool:
             try:
-                ctx.validate_extended_path(path)
+                from ...firewall import suppress_extended_path_denial_log
+
+                with suppress_extended_path_denial_log():
+                    ctx.validate_extended_path(path)
                 return True
             except Exception:
                 return False

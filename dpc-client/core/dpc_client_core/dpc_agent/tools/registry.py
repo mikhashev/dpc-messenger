@@ -515,9 +515,13 @@ class ToolContext:
             return resolved
 
         access_type = "read/write" if require_write else "read"
-        raise PermissionError(
+        err = PermissionError(
             f"Sandbox violation: path '{path}' is not in agent directory or extended sandbox ({access_type})"
         )
+        from ...firewall import ContextFirewall, is_extended_path_denial_log_suppressed
+        if isinstance(self.firewall, ContextFirewall) and not is_extended_path_denial_log_suppressed():
+            setattr(err, "_action_recorded", True)
+        raise err
 
     def list_extended_paths(self) -> Dict[str, List[str]]:
         """Get all configured extended sandbox paths."""

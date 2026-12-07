@@ -697,7 +697,10 @@ class DpcAgent:
         ctx = ToolContext(agent_root=self.agent_root, firewall=self._firewall)
         ctx._agent = self  # whose profile the firewall is asked about
         try:
-            ctx.validate_extended_path(path)
+            from ..firewall import suppress_extended_path_denial_log
+
+            with suppress_extended_path_denial_log():
+                ctx.validate_extended_path(path)
             return True
         except Exception:
             return False
