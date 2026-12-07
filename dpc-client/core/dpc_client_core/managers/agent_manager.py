@@ -1974,7 +1974,7 @@ class DpcAgentManager:
             log.debug("Task run in %s: session_state unavailable: %s", conversation_id, e)
             session_state = None
 
-        reasoning_effort, effort_source = self._resolve_reasoning_effort(conversation_id)
+        reasoning_effort, effort_source = self._resolve_reasoning_effort(conversation_id, None)
         log.info(
             "Reasoning effort for %s: %s (source=%s, agent_id=%s)",
             conversation_id, reasoning_effort or "unresolved",
