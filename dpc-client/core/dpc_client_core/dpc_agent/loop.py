@@ -1661,6 +1661,44 @@ def _classify_tool_error(result: str) -> str:
     return "tool_result_error"
 
 
+def _sanitize_tool_args_for_call(
+    fn_name: str,
+    args: Any,
+    agent_id: str = "",
+    extra_secrets: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Sanitize tool args, hiding `browser_fill.text` when the DOM target is a secret field."""
+    if not isinstance(args, dict):
+        return {}
+    secret_keys = None
+    if fn_name == "browser_fill":
+        from .tools.browser import is_secret_fill_target
+        if is_secret_fill_target(agent_id, str(args.get("ref_or_selector") or "")):
+            secret_keys = ("text",)
+    return sanitize_tool_args_for_log(
+        fn_name,
+        args,
+        secret_arg_keys=secret_keys,
+        extra_secrets=extra_secrets,
+    )
+
+
+def _extract_call_extra_secrets(fn_name: str, args: Any, agent_id: str = "") -> List[str]:
+    """Literal secrets present in a call's arguments so echoed output is also redacted."""
+    if not isinstance(args, dict):
+        return []
+    if fn_name == "run_shell":
+        from ..secret_redaction import extract_secret_literals
+        return extract_secret_literals(str(args.get("command") or ""))
+    if fn_name == "browser_fill":
+        from .tools.browser import is_secret_fill_target
+        if is_secret_fill_target(agent_id, str(args.get("ref_or_selector") or "")):
+            text = str(args.get("text") or "")
+            if len(text) >= 4:
+                return [text]
+    return []
+
+
 def _execute_single_tool(
     tools: "ToolRegistry",
     tc: Dict[str, Any],
@@ -1669,6 +1707,7 @@ def _execute_single_tool(
     round_number: int = 0,
     session_id: str = "",
     ctx: "Optional[ToolContext]" = None,
+    agent_id: str = "",
 ) -> Dict[str, Any]:
     """
     Execute a single tool call and return result info.
@@ -1711,7 +1750,14 @@ def _execute_single_tool(
             "args_for_log": {},
         }
 
-    args_for_log = sanitize_tool_args_for_log(fn_name, args if isinstance(args, dict) else {})
+    effective_agent_id = agent_id or (
+        ctx.agent_root.name if ctx is not None and getattr(ctx, "agent_root", None) is not None
+        else logs_dir.parent.name
+    )
+    extra_secrets = _extract_call_extra_secrets(fn_name, args, effective_agent_id)
+    args_for_log = _sanitize_tool_args_for_call(
+        fn_name, args if isinstance(args, dict) else {}, effective_agent_id, extra_secrets=extra_secrets
+    )
 
     # Execute tool with timing
     is_error = False
@@ -1727,7 +1773,7 @@ def _execute_single_tool(
             "task_id": task_id,
             "tool": fn_name,
             "args": args_for_log,
-            "error": repr(e),
+            "error": sanitize_tool_result_for_log(repr(e), extra_secrets=extra_secrets),
         })
     duration_ms = round((time.monotonic() - t0) * 1000)
 
@@ -1743,7 +1789,9 @@ def _execute_single_tool(
         "tool_call_id": tool_call_id,
         "task_id": task_id,
         "args": args_for_log,
-        "result_preview": sanitize_tool_result_for_log(truncate_for_log(result, 2000)),
+        "result_preview": sanitize_tool_result_for_log(
+            truncate_for_log(result, 2000), extra_secrets=extra_secrets
+        ),
         "is_error": is_error,
         "duration_ms": duration_ms,
         "round": round_number,
@@ -1765,6 +1813,7 @@ def _execute_single_tool(
         "result": result,
         "is_error": is_error,
         "args_for_log": args_for_log,
+        "extra_secrets": extra_secrets,
     }
 
 
@@ -1820,8 +1869,14 @@ async def _execute_with_timeout(
         attempt_args = json.loads(tc["function"]["arguments"] or "{}")
     except (json.JSONDecodeError, ValueError):
         attempt_args = {}
-    attempt_args_for_log = sanitize_tool_args_for_log(
-        fn_name, attempt_args if isinstance(attempt_args, dict) else {}
+    attempt_extra_secrets = _extract_call_extra_secrets(
+        fn_name, attempt_args, origin.agent_id
+    )
+    attempt_args_for_log = _sanitize_tool_args_for_call(
+        fn_name,
+        attempt_args if isinstance(attempt_args, dict) else {},
+        origin.agent_id,
+        extra_secrets=attempt_extra_secrets,
     )
     # Before the call, and from the caller rather than the executor thread: a
     # call that is queued and never starts is a call that never returned too.
@@ -1856,7 +1911,7 @@ async def _execute_with_timeout(
                 lambda: run_with_call_deadline(
                     deadline, _execute_single_tool_for,
                     origin, tools, tc, logs_dir, task_id, round_number, session_id, ctx=ctx,
-                    card_hold=card_hold,
+                    agent_id=origin.agent_id, card_hold=card_hold,
                 ),
             ),
             timeout=timeout_sec
@@ -2738,13 +2793,29 @@ async def run_llm_loop(
                                    "content": NOT_RUN_AFTER_STOP})
                 return False
             tool_name = tc["function"]["name"]
-            # Emit the tool's arguments (JSON) so the live row shows WHAT the agent is
-            # doing — which file it reads, which pattern it searches — not just "Executing".
+            # Emit sanitized tool arguments so live progress shows WHAT the agent
+            # is doing without leaking passwords, tokens, or secret-field inputs.
             _raw_args = tc.get("function", {}).get("arguments")
-            if isinstance(_raw_args, str):
-                _args_msg = _raw_args
-            elif _raw_args:
-                _args_msg = json.dumps(_raw_args, default=str)
+            _parsed_args: Optional[Dict[str, Any]] = None
+            if isinstance(_raw_args, dict):
+                _parsed_args = _raw_args
+            elif isinstance(_raw_args, str) and _raw_args.strip():
+                try:
+                    _candidate = json.loads(_raw_args)
+                    if isinstance(_candidate, dict):
+                        _parsed_args = _candidate
+                except (json.JSONDecodeError, ValueError):
+                    _parsed_args = None
+            if _parsed_args is not None:
+                _safe_args = _sanitize_tool_args_for_call(
+                    tool_name,
+                    _parsed_args,
+                    _divergence_agent,
+                    extra_secrets=_extract_call_extra_secrets(tool_name, _parsed_args, _divergence_agent),
+                )
+                _args_msg = json.dumps(_safe_args, ensure_ascii=False, default=str)
+            elif isinstance(_raw_args, str) and _raw_args:
+                _args_msg = sanitize_tool_result_for_log(_raw_args)
             else:
                 _args_msg = ""
             emit_progress(_args_msg or f"Executing {tool_name}...", tool_name, round_idx)
@@ -2810,10 +2881,14 @@ async def run_llm_loop(
                 tool_msg["_output_at"] = address
             target.append(tool_msg)
 
+            _call_extra_secrets = exec_result.get("extra_secrets")
             llm_trace["tool_calls"].append({
                 "tool": exec_result["fn_name"],
                 "args": exec_result["args_for_log"],
-                "result": truncate_for_log(exec_result["result"], 700),
+                "result": sanitize_tool_result_for_log(
+                    truncate_for_log(exec_result["result"], 700),
+                    extra_secrets=_call_extra_secrets,
+                ),
                 "is_error": exec_result["is_error"],
             })
             _accumulated_tool_calls.append({
@@ -2831,7 +2906,10 @@ async def run_llm_loop(
 
             # Emit tool result so frontend can show it in Raw output
             status_icon = "❌" if exec_result["is_error"] else "✓"
-            result_preview = truncate_for_log(exec_result["result"], 200)
+            result_preview = sanitize_tool_result_for_log(
+                truncate_for_log(exec_result["result"], 200),
+                extra_secrets=_call_extra_secrets,
+            )
             emit_progress(
                 f"{status_icon} {exec_result['fn_name']}: {result_preview}",
                 None,

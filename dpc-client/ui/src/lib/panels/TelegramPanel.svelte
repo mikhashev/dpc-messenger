@@ -76,7 +76,7 @@
   $effect(() => {
     if ($telegramMessageReceived) {
       const { conversation_id, telegram_chat_id, sender_name, text, timestamp } = $telegramMessageReceived;
-      console.log(`[Telegram] Adding message to chat ${conversation_id}: ${text}`);
+      console.log(`[Telegram] Adding message to chat ${conversation_id} (${text?.length ?? 0} chars)`);
 
       ensureTelegramChat(conversation_id, sender_name);
 

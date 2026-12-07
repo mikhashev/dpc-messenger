@@ -452,15 +452,15 @@ export async function connectToCoreService() {
                 }
                 // Knowledge Architecture event handlers
                 else if (message.event === "knowledge_commit_proposed") {
-                    console.log("Knowledge commit proposal received:", message.payload);
+                    console.log("Knowledge commit proposal received:", message.payload?.proposal_id, message.payload?.conversation_id);
                     knowledgeCommitProposal.set(message.payload);
                     votingConversationId.set(message.payload?.conversation_id ?? null);
                 } else if (message.event === "knowledge_commit_approved") {
-                    console.log("Knowledge commit approved:", message.payload);
+                    console.log("Knowledge commit approved:", message.payload?.proposal_id, message.payload?.conversation_id);
                     // Refresh personal context after approval
                     sendCommand("get_personal_context");
                 } else if (message.event === "knowledge_vote_deferred") {
-                    console.log("Knowledge vote deferred:", message.payload);
+                    console.log("Knowledge vote deferred:", message.payload?.proposal_id, message.payload?.conversation_id);
                     knowledgeVoteStatus.set({
                         proposal_id: message.payload?.proposal_id,
                         conversation_id: message.payload?.conversation_id ?? null,
@@ -468,7 +468,7 @@ export async function connectToCoreService() {
                         message: message.payload?.message ?? "",
                     });
                 } else if (message.event === "knowledge_vote_resolved") {
-                    console.log("Knowledge vote resolved:", message.payload);
+                    console.log("Knowledge vote resolved:", message.payload?.proposal_id, message.payload?.status);
                     knowledgeVoteStatus.set({
                         proposal_id: message.payload?.proposal_id,
                         conversation_id: message.payload?.conversation_id ?? null,
@@ -477,7 +477,7 @@ export async function connectToCoreService() {
                         message: message.payload?.message ?? "",
                     });
                 } else if (message.event === "knowledge_commit_result") {
-                    console.log("Knowledge commit result received:", message.payload);
+                    console.log("Knowledge commit result received:", message.payload?.proposal_id, message.payload?.status);
                     knowledgeCommitResult.set(message.payload);
                     votingConversationId.set(null);
                     knowledgeVoteStatus.set(null);
@@ -561,7 +561,7 @@ export async function connectToCoreService() {
                 }
                 // Phase 7: Handle personal context update (for status indicators)
                 else if (message.event === "personal_context_updated") {
-                    console.log("Personal context updated:", message.payload);
+                    console.log("Personal context updated");
                     contextUpdated.set(message.payload);
                 }
                 // Phase 7: Handle peer context update (for status indicators)
@@ -575,7 +575,7 @@ export async function connectToCoreService() {
                 }
                 // Handle get_personal_context response
                 else if (message.command === "get_personal_context" && message.status === "OK") {
-                    console.log("Personal context loaded:", message.payload);
+                    console.log("Personal context loaded:", message.payload?.status);
                     if (message.payload.status === "success") {
                         personalContext.set(message.payload.context);
                     }
@@ -644,7 +644,11 @@ export async function connectToCoreService() {
                 }
                 // Handle AI vision response (Phase 2)
                 else if (message.event === "ai_response_with_image") {
-                    console.log("AI vision response received:", message.payload);
+                    console.log(
+                        "AI vision response received:",
+                        message.payload?.conversation_id,
+                        `${message.payload?.response?.length ?? 0} chars`
+                    );
                     // The answer of a turn command: it settles the command even when the
                     // socket that carried it closed and its reply can no longer come.
                     settleTurnCommand(message.payload?.conversation_id);
@@ -759,11 +763,21 @@ export async function connectToCoreService() {
                 }
                 // Voice transcription events (v0.13.2+ auto-transcription)
                 else if (message.event === "voice_transcription_received") {
-                    console.log("Voice transcription received:", message.payload);
+                    console.log(
+                        "Voice transcription received:",
+                        message.payload?.conversation_id,
+                        message.payload?.transfer_id,
+                        `${message.payload?.text?.length ?? 0} chars`
+                    );
                     voiceTranscriptionReceived.set(message.payload);
                 }
                 else if (message.event === "voice_transcription_complete") {
-                    console.log("Voice transcription complete:", message.payload);
+                    console.log(
+                        "Voice transcription complete:",
+                        message.payload?.conversation_id,
+                        message.payload?.transfer_id,
+                        `${message.payload?.text?.length ?? 0} chars`
+                    );
                     voiceTranscriptionComplete.set(message.payload);
                 }
                 else if (message.event === "voice_transcription_config_updated") {
@@ -804,7 +818,12 @@ export async function connectToCoreService() {
                     }
                 }
                 else if (message.event === "telegram_message_received") {
-                    console.log("Telegram message received:", message.payload);
+                    console.log(
+                        "Telegram message received:",
+                        message.payload?.conversation_id,
+                        message.payload?.telegram_chat_id,
+                        `${message.payload?.text?.length ?? 0} chars`
+                    );
                     const { conversation_id, telegram_chat_id, sender_name, text, timestamp } = message.payload;
 
                     // Track unread messages (v0.15.0) - only if this chat is not active
@@ -842,7 +861,11 @@ export async function connectToCoreService() {
                     telegramMessageReceived.set(message.payload);
                 }
                 else if (message.event === "telegram_voice_received") {
-                    console.log("Telegram voice received:", message.payload);
+                    console.log(
+                        "Telegram voice received:",
+                        message.payload?.conversation_id,
+                        message.payload?.filename
+                    );
 
                     // Track unread messages (v0.15.0)
                     const conversationId = message.payload.conversation_id;
@@ -858,7 +881,12 @@ export async function connectToCoreService() {
                     telegramVoiceReceived.set(message.payload);
                 }
                 else if (message.event === "telegram_image_received") {
-                    console.log("Telegram image received:", message.payload);
+                    console.log(
+                        "Telegram image received:",
+                        message.payload?.conversation_id,
+                        message.payload?.filename,
+                        `caption_len=${message.payload?.caption?.length ?? 0}`
+                    );
                     const { conversation_id, telegram_chat_id, sender_name, filename, caption } = message.payload;
 
                     // Track unread messages (v0.15.0)
@@ -893,7 +921,12 @@ export async function connectToCoreService() {
                     telegramImageReceived.set(message.payload);
                 }
                 else if (message.event === "telegram_file_received") {
-                    console.log("Telegram file received:", message.payload);
+                    console.log(
+                        "Telegram file received:",
+                        message.payload?.conversation_id,
+                        message.payload?.filename,
+                        `caption_len=${message.payload?.caption?.length ?? 0}`
+                    );
                     const { conversation_id, telegram_chat_id, sender_name, filename, caption } = message.payload;
 
                     // Track unread messages (v0.15.0)
@@ -975,7 +1008,7 @@ export async function connectToCoreService() {
                     noteCommentsUpdated(message.payload);
                 }
                 else if (message.event === "schedule_approval_request") {
-                    console.log("Schedule approval request:", message.payload);
+                    console.log("Schedule approval request:", message.payload?.request_id, message.payload?.agent_id, message.payload?.task_type);
                     const { noteScheduleApproval } = await import("$lib/services/scheduleApproval");
                     noteScheduleApproval(message.payload);
                 }
@@ -990,12 +1023,12 @@ export async function connectToCoreService() {
                 }
                 // Shell approval events (ADR-030 v2)
                 else if (message.event === "shell_approval_request") {
-                    console.log("Shell approval request:", message.payload);
+                    console.log("Shell approval request:", message.payload?.request_id, message.payload?.agent_id);
                     const { pendingShellApprovals } = await import("$lib/services/shellApproval");
                     pendingShellApprovals.update((list: any[]) => [...list, message.payload]);
                 }
                 else if (message.event === "shell_execution_result") {
-                    console.log("Shell execution result:", message.payload);
+                    console.log("Shell execution result:", message.payload?.request_id, message.payload?.exit_code);
                     const { pendingShellApprovals, shellExecutionResults } = await import("$lib/services/shellApproval");
                     pendingShellApprovals.update((list: any[]) =>
                         list.filter((r: any) => r.request_id !== message.payload.request_id)
@@ -1177,14 +1210,14 @@ export async function connectToCoreService() {
                     }
                 }
                 else if (message.event === "group_invite_received") {
-                    console.log("Group invite received:", message.payload);
+                    console.log("Group invite received:", message.payload?.group_id);
                     groupInviteReceived.set(message.payload);
 
                     // Auto-add to groupChats store (can be refined with accept/decline later)
                     groupChats.update(map => mergeGroupEvent(map, message.payload));
                 }
                 else if (message.event === "group_updated") {
-                    console.log("Group updated:", message.payload);
+                    console.log("Group updated:", message.payload?.group_id);
                     groupUpdated.set(message.payload);
 
                     // Update groupChats store; a partial event about a group not held
@@ -1215,7 +1248,7 @@ export async function connectToCoreService() {
                     });
                 }
                 else if (message.event === "group_history_synced") {
-                    console.log("Group history synced:", message.payload);
+                    console.log("Group history synced:", message.payload?.group_id, `${message.payload?.messages?.length ?? 0} msgs`);
                     groupHistorySynced.set(message.payload);
                 }
                 else if (message.event === "group_access_denied") {

@@ -2514,9 +2514,13 @@ class GatewayServer:
         except FileNotFoundError:
             key = ""
         if key:
+            from .secret_redaction import register_runtime_secret
+            register_runtime_secret(key)
             return key
         key = new_gateway_key()
         write_gateway_key(self.key_path, key)
+        from .secret_redaction import register_runtime_secret
+        register_runtime_secret(key)
         logger.info(
             "Gateway key written to %s; rotate it with the rotate_gateway_key command",
             self.key_path,
@@ -2529,6 +2533,8 @@ class GatewayServer:
         request with no restart. Returned once, in clear, to be pasted."""
         key = rotate_gateway_key(self.key_path)
         self._key = key
+        from .secret_redaction import register_runtime_secret
+        register_runtime_secret(key)
         return key
 
     @property

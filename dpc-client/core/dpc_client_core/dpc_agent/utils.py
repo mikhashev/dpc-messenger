@@ -21,7 +21,15 @@ import os
 import pathlib
 import re
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence
+
+from ..secret_redaction import (
+    ENV_VAR_NAME_RE,
+    REDACTED,
+    SECRET_FIELD_WORDS,
+    is_secret_field_name,
+    redact_secrets_in_text,
+)
 
 log = logging.getLogger(__name__)
 
@@ -1179,9 +1187,11 @@ def get_git_info(repo_dir: pathlib.Path) -> tuple[str, str]:
 
 _SECRET_KEYS = frozenset([
     "token", "api_key", "apikey", "authorization", "secret", "password", "passwd", "passphrase",
+    *SECRET_FIELD_WORDS,
 ])
 
-# Patterns that indicate leaked secrets in tool output
+# Legacy regex retained for backward compatibility with callers importing _SECRET_PATTERNS;
+# actual sanitization delegates to `redact_secrets_in_text` in `secret_redaction.py`.
 _SECRET_PATTERNS = re.compile(
     r'ghp_[A-Za-z0-9]{30,}'       # GitHub personal access token
     r'|sk-ant-[A-Za-z0-9\-]{30,}' # Anthropic API key
@@ -1241,52 +1251,69 @@ def sanitize_task_for_event(
         return task
 
 
-def sanitize_tool_result_for_log(result: str) -> str:
+def sanitize_tool_result_for_log(
+    result: str,
+    extra_secrets: Optional[Iterable[str]] = None,
+) -> str:
     """Redact potential secrets from tool result before logging."""
-    if not isinstance(result, str) or len(result) < 20:
+    if not isinstance(result, str) or not result:
         return result
-    return _SECRET_PATTERNS.sub("***REDACTED***", result)
+    return redact_secrets_in_text(result, extra_secrets=extra_secrets)
 
 
 def sanitize_tool_args_for_log(
-    fn_name: str, args: Dict[str, Any], threshold: int = 3000,
+    fn_name: str,
+    args: Dict[str, Any],
+    threshold: int = 3000,
+    *,
+    secret_arg_keys: Optional[Iterable[str]] = None,
+    extra_secrets: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
-    """Sanitize tool arguments for logging: redact secrets, truncate large fields."""
+    """Sanitize tool arguments for logging: redact secrets recursively, truncate large fields."""
+    secret_key_set = frozenset(str(k).lower() for k in (secret_arg_keys or ()))
 
     def _sanitize_value(key: str, value: Any, depth: int) -> Any:
-        if depth > 3:
+        if depth > 8:
             return {"_depth_limit": True}
-        if key.lower() in _SECRET_KEYS:
-            return "*** REDACTED ***"
-        if isinstance(value, str) and len(value) > threshold:
-            return {
-                key: truncate_for_log(value, threshold),
-                f"{key}_len": len(value),
-                f"{key}_sha256": sha256_text(value),
-                f"{key}_truncated": True,
-            }
-        if isinstance(value, str):
-            return value
+        key_str = str(key)
+        low = key_str.lower()
         if isinstance(value, dict):
             return {k: _sanitize_value(k, v, depth + 1) for k, v in value.items()}
         if isinstance(value, list):
-            sanitized = [_sanitize_value(key, item, depth + 1) for item in value[:50]]
+            sanitized = [_sanitize_value(key_str, item, depth + 1) for item in value[:50]]
             if len(value) > 50:
                 sanitized.append({"_truncated": f"... {len(value) - 50} more items"})
             return sanitized
+        if low in secret_key_set:
+            return REDACTED
+        if low == "api_key_env" and isinstance(value, str):
+            return value if ENV_VAR_NAME_RE.fullmatch(value.strip()) else REDACTED
+        if is_secret_field_name(low):
+            return REDACTED
+        if isinstance(value, str):
+            safe_str = redact_secrets_in_text(value, extra_secrets=extra_secrets)
+            if len(safe_str) > threshold:
+                return {
+                    key_str: truncate_for_log(safe_str, threshold),
+                    f"{key_str}_len": len(safe_str),
+                    f"{key_str}_sha256": sha256_text(safe_str),
+                    f"{key_str}_truncated": True,
+                }
+            return safe_str
         try:
             json.dumps(value, ensure_ascii=False)
             return value
         except (TypeError, ValueError):
             log.debug("Failed to JSON serialize value in sanitize_tool_args", exc_info=True)
-            return {"_repr": repr(value)}
+            return {"_repr": redact_secrets_in_text(repr(value), extra_secrets=extra_secrets)}
 
     try:
         return {k: _sanitize_value(k, v, 0) for k, v in args.items()}
     except Exception:
         log.debug("Failed to sanitize tool arguments for logging", exc_info=True)
         try:
-            return json.loads(json.dumps(args, ensure_ascii=False, default=str))
+            dumped = json.dumps(args, ensure_ascii=False, default=str)
+            return {"_raw": redact_secrets_in_text(dumped, extra_secrets=extra_secrets)}
         except Exception:
             log.debug("Tool argument sanitization failed completely", exc_info=True)
             return {"_error": "sanitization_failed"}

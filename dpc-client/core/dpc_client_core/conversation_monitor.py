@@ -739,6 +739,32 @@ from dpc_protocol.message_signing import (
 logger = logging.getLogger(__name__)
 
 
+def _redact_archived_session_data(data: Dict[str, Any]) -> None:
+    """Mask secrets in archived message `tool_calls` without touching live `history.json`."""
+    messages = data.get("messages")
+    if not isinstance(messages, list):
+        return
+    from .secret_redaction import extract_secret_literals, redact_secrets_in_text
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        calls = msg.get("tool_calls")
+        if not isinstance(calls, list):
+            continue
+        for tc in calls:
+            if not isinstance(tc, dict):
+                continue
+            raw_input = tc.get("input")
+            extra: list[str] = []
+            if isinstance(raw_input, str):
+                extra = extract_secret_literals(raw_input)
+                tc["input"] = redact_secrets_in_text(raw_input, extra_secrets=extra)
+            raw_output = tc.get("output")
+            if isinstance(raw_output, str):
+                tc["output"] = redact_secrets_in_text(raw_output, extra_secrets=extra)
+
+
 def reject_unsigned_is_on(settings) -> bool:
     """Whether a record this node cannot check is refused rather than labelled.
 
@@ -3161,9 +3187,11 @@ PARTICIPANTS' CULTURAL CONTEXTS:
 
             archive_path = archive_dir / f"{ts}_{reason}_session.json"
 
-            # Read current file content and inject archive metadata
+            # Read current file content, redact secrets on the archived copy,
+            # and inject archive metadata (live history.json stays untouched).
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
+            _redact_archived_session_data(data)
             data["archived_at"] = datetime.now(timezone.utc).isoformat()
             data["session_reason"] = reason
             group = self._group_at_archive(path.parent)

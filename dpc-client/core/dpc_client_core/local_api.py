@@ -385,82 +385,18 @@ ALLOWED_COMMANDS: frozenset = frozenset({
 })
 
 
-# What an environment variable's name can be. Anything else in an
-# `api_key_env` field is most likely the key itself, pasted into the wrong box.
-ENV_VAR_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-# A field whose lower-cased name is, or ends in, one of these holds a secret
-# (api_key, bot_token, [turn] credential, botToken, ...).
-_SECRET_FIELD_WORDS = ("key", "token", "secret", "password", "credential")
-# Named like a secret, but an identifier the log needs: an instruction set's name.
-_NOT_SECRET_FIELDS = frozenset({"set_key"})
-# An sk- word in a text that is about a key (an error detail): short ones count.
-_SK_VALUE_RE = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{4,}")
-# Secrets recognisable by shape anywhere in a text; group `p` is kept in front
-# of the mark. Each starts with a literal and checks the character before it
-# afterwards, which lets re skip ahead: one alternation was 25x slower on 2 KB.
-_SECRET_VALUE_RES = (
-    re.compile(r"(?P<p>sk-)(?<![A-Za-z0-9]sk-)[A-Za-z0-9_\-]{20,}"),  # OpenAI, Anthropic, DeepSeek
-    re.compile(r"(?P<p>AIza)(?<![A-Za-z0-9]AIza)[0-9A-Za-z_\-]{35}"),  # Gemini
-    re.compile(r"(?P<p>hf_)(?<![A-Za-z0-9]hf_)[A-Za-z0-9]{30,}"),  # Hugging Face
-    re.compile(r"(?P<p>ghp_)(?<![A-Za-z0-9]ghp_)[A-Za-z0-9]{30,}"),  # GitHub
-    re.compile(r"(?P<p>github_pat_)(?<![A-Za-z0-9]github_pat_)[A-Za-z0-9_]{30,}"),
-    # Telegram bot token: the bot's id stays, the part after the colon goes.
-    # No boundary before the id, an API URL has /bot<token>.
-    re.compile(r"(?P<p>:)(?<=\d{6}:)[A-Za-z0-9_\-]{30,}(?![A-Za-z0-9_\-])"),
-    re.compile(r"(?P<p>)eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),  # JWT (Hub)
+from .secret_redaction import (
+    ENV_VAR_NAME_RE,
+    NOT_SECRET_FIELDS as _NOT_SECRET_FIELDS,
+    REDACTED as _REDACTED,
+    SECRET_FIELD_WORDS as _SECRET_FIELD_WORDS,
+    SECRET_PAIR_RE as _SECRET_PAIR_RE,
+    SECRET_VALUE_RES as _SECRET_VALUE_RES,
+    SK_VALUE_RE as _SK_VALUE_RE,
+    redact_secrets as _redact_secrets,
+    redact_secrets_in_text as _redact_secrets_in_text,
+    register_runtime_secret,
 )
-# A quoted pair whose name is secret-like, as JSON or a Python repr prints it,
-# also inside an escaped JSON string: "api_key": "...", 'bot_token': '...'.
-_SECRET_PAIR_RE = re.compile(
-    r"(?P<head>(?P<q>[\"'])(?P<name>[A-Za-z0-9_]*(?:"
-    + "|".join(_SECRET_FIELD_WORDS)
-    + r"))\\?(?P=q)\s*[:=]\s*(?P<q2>\\?[\"']))(?P<value>(?:(?!(?P=q2)).)+)(?P=q2)",
-    re.IGNORECASE,
-)
-_REDACTED = "<redacted>"
-
-
-def _redact_secret_value(m: "re.Match") -> str:
-    return m.group("p") + _REDACTED
-
-
-def _redact_secret_pair(m: "re.Match") -> str:
-    if m.group("name").lower() in _NOT_SECRET_FIELDS:
-        return m.group(0)
-    return m.group("head") + _REDACTED + m.group("q2")
-
-
-def _redact_secrets_in_text(text: str) -> str:
-    """`text` with secret-named quoted pairs and secret-shaped values replaced."""
-    if not text:
-        return text
-    text = _SECRET_PAIR_RE.sub(_redact_secret_pair, text)
-    for pattern in _SECRET_VALUE_RES:
-        text = pattern.sub(_redact_secret_value, text)
-    return text
-
-
-def _redact_secrets(value, field: str = ""):
-    """A copy of `value` with secrets replaced, at any depth.
-
-    Redacted: any non-empty string under a field whose name is or ends in a
-    _SECRET_FIELD_WORDS word (_NOT_SECRET_FIELDS excepted), but an
-    `api_key_env` holding a valid variable name stays; and in every other
-    string, whatever _redact_secrets_in_text finds by shape.
-    """
-    if isinstance(value, dict):
-        return {k: _redact_secrets(v, str(k)) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_secrets(v, field) for v in value]
-    if not isinstance(value, str) or not value:
-        return value
-    name = field.lower()
-    if name == "api_key_env":
-        if not ENV_VAR_NAME_RE.fullmatch(value.strip()):
-            return _REDACTED
-    elif name not in _NOT_SECRET_FIELDS and name.endswith(_SECRET_FIELD_WORDS):
-        return _REDACTED
-    return _redact_secrets_in_text(value)
 
 
 def _sanitize_payload_for_logging(payload: dict, max_length: int = 30) -> dict:
@@ -538,6 +474,7 @@ class LocalApiServer:
         command and sends the token as the first WebSocket message.
         """
         self._auth_token = secrets.token_urlsafe(32)
+        register_runtime_secret(self._auth_token)
         token_path = resolve_module_home(WS_TOKEN_PATH, _INITIAL_WS_TOKEN_PATH, child=".ws_token")
         try:
             token_path.parent.mkdir(parents=True, exist_ok=True)

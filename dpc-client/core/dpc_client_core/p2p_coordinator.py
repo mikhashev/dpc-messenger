@@ -242,7 +242,7 @@ class P2PCoordinator:
         Raises:
             Exception: If sending fails
         """
-        logger.debug("Sending text message to %s: %s", target_node_id, text)
+        logger.debug("Sending text message to %s (%d chars)", target_node_id, len(text or ""))
 
         message = {
             "command": "SEND_TEXT",

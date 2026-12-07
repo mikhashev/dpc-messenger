@@ -1927,7 +1927,11 @@ class KnowledgeService:
                 proposal.proposal_id, len(change_requests),
             )
             for cr in change_requests:
-                logger.info("  %s: %s", cr["node_id"][:20], cr["comment"][:120])
+                logger.info(
+                    "  %s: revision comment (%d chars)",
+                    cr["node_id"][:20],
+                    len(cr.get("comment") or ""),
+                )
 
             await self.local_api.broadcast_event("knowledge_commit_revision_needed", {
                 "proposal_id": proposal.proposal_id,

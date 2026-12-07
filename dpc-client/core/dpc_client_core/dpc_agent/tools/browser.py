@@ -1518,11 +1518,16 @@ _A11Y_DOM_SNAPSHOT_JS = "(serial) => {\n" + _A11Y_ROLE_JS + _SECRET_FIELD_JS + "
       if (directText) return {role: 'generic', name: directText.slice(0, 200), value: '', withheld: false, hidden: false, children: [], el: elId};
       return null;
     }
+    const secretField = isSecretField(el) || (
+      el.tagName.toLowerCase() === 'input' &&
+      !VALUE_INPUT_TYPES.has((el.getAttribute('type') || 'text').toLowerCase())
+    );
     return {
       role: role || 'generic',
       name: name,
       value: valueInfo.value,
       withheld: valueInfo.withheld,
+      secret: secretField,
       optionsWithheld: optionsWithheld,
       optionCount: optionCount,
       hidden: false,
@@ -2111,12 +2116,17 @@ _CLICK_DIAGNOSIS_ATTR = "_dpc_click_diagnosis"
 # "fill" or "select". A link gives its resolved href; a submit control, or any field
 # of a form, gives the form's resolved action and method (the control's own
 # formaction/formmethod win); anything else is a script and its target cannot be read.
-_ACTION_DESTINATION_JS = """
-(el, intent) => {
+_ACTION_DESTINATION_JS = "(el, intent) => {\n" + _A11Y_ROLE_JS + _SECRET_FIELD_JS + """
+  const NON_SECRET_INPUT_TYPES = new Set([
+    'text', 'search', 'email', 'url', 'tel', 'number', 'range',
+    'date', 'time', 'datetime-local', 'month', 'week', 'color',
+  ]);
   const abs = (u) => { try { return new URL(u, document.baseURI).href; } catch (e) { return ''; } };
   const out = {page: location.href, kind: 'script'};
   const tag = el.tagName.toLowerCase();
   const attr = (node, name) => (node && node.getAttribute) ? node.getAttribute(name) : null;
+  const inputType = tag === 'input' ? ((attr(el, 'type') || 'text').toLowerCase()) : '';
+  out.secret = isSecretField(el) || (tag === 'input' && !NON_SECRET_INPUT_TYPES.has(inputType));
   if (intent === 'click') {
     const a = el.closest('a[href], area[href]');
     if (a) {
@@ -8570,12 +8580,55 @@ def _browser_click_approval(ctx: ToolContext, args: Dict[str, Any]):
                     f" [on page {clip(page, _CARD_HREF_LIMIT) or 'unknown'}]"))
 
 
+_BROWSER_SECRET_NAME_RE = re.compile(
+    r"(?<![a-z0-9])(otp|pin|csc|ssn|cvv|cvc|2fa|mfa|tan)(?![a-z])"
+    r"|passw|pwd|passcode|passphrase|secret|token|api.?key"
+    r"|one.?time|security.?code|verification.?code|verify.?code",
+    re.IGNORECASE,
+)
+_BROWSER_SECRET_SELECTOR_RE = re.compile(
+    r"type\s*=\s*['\"]?password"
+    r"|autocomplete\s*[*~^$|]?=\s*['\"]?(?:current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp)"
+    r"|(?<![a-z0-9])(?:otp|pin|csc|ssn|cvv|cvc|2fa|mfa|tan)(?![a-z])"
+    r"|passw|pwd|passcode|passphrase|secret|token|api.?key",
+    re.IGNORECASE,
+)
+
+
+def is_secret_fill_target(agent_id: str, ref_or_selector: str) -> bool:
+    """Whether `ref_or_selector` targets a password/OTP/token/secret browser field.
+
+    Uses the `secret`/`withheld` flag recorded during `a11y_snapshot` (`_last_refs`)
+    and falls back to secret field/selector attribute heuristics when the target is
+    a CSS selector or a snapshot node whose accessible name signals a secret.
+    """
+    target = str(ref_or_selector or "").strip()
+    if not target:
+        return False
+    session = _active_browser_sessions.get(agent_id) if agent_id else None
+    if target.startswith("@e"):
+        refs = getattr(session, "_last_refs", None) if session is not None else None
+        node = refs.get(target) if isinstance(refs, dict) else None
+        if isinstance(node, dict):
+            if node.get("secret") or node.get("withheld"):
+                return True
+            if _BROWSER_SECRET_NAME_RE.search(str(node.get("name") or "")):
+                return True
+        return False
+    return bool(_BROWSER_SECRET_SELECTOR_RE.search(target))
+
+
 def _browser_fill_approval(ctx: ToolContext, args: Dict[str, Any]):
     """browser_fill: the card names the text and the form the field belongs to."""
+    from ...secret_redaction import redact_secrets_in_text
     from ..owner_approval import Ask, clip
     ref = str(args.get("ref_or_selector") or "")
     page, info = _read_destination(ctx, ref, "fill")
-    text = clip(str(args.get("text") or ""), _CARD_TEXT_LIMIT)
+    is_secret = bool((info or {}).get("secret")) or is_secret_fill_target(ctx.agent_root.name, ref)
+    if is_secret:
+        return Ask(clip(f"fill {ref} with <redacted>: {_destination_words(page, info, 'fill')}"
+                        f" [on page {clip(page, _CARD_HREF_LIMIT) or 'unknown'}]"))
+    text = clip(redact_secrets_in_text(str(args.get("text") or "")), _CARD_TEXT_LIMIT)
     return Ask(clip(f"fill {ref} with {text!r}: {_destination_words(page, info, 'fill')}"
                     f" [on page {clip(page, _CARD_HREF_LIMIT) or 'unknown'}]"))
 

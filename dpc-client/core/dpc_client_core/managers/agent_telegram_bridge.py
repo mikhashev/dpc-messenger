@@ -404,7 +404,7 @@ class AgentTelegramBridge:
     async def _start_once(self) -> bool:
         """One start attempt. Raises NetworkError so the caller can decide to retry."""
         try:
-            from telegram.error import NetworkError
+            from telegram.error import InvalidToken, NetworkError
         except ImportError:
             log.error("python-telegram-bot not installed. Install with: pip install python-telegram-bot")
             return False
@@ -487,8 +487,12 @@ class AgentTelegramBridge:
             # built Application is dropped here rather than left holding its pool.
             await self._discard_partial_application()
             raise
+        except InvalidToken:
+            log.error("Failed to start agent Telegram bridge: invalid bot token")
+            return False
         except Exception as e:
-            log.error(f"Failed to start agent Telegram bridge: {e}", exc_info=True)
+            from ..secret_redaction import redact_secrets_in_text
+            log.error("Failed to start agent Telegram bridge: %s", redact_secrets_in_text(str(e)))
             return False
 
     async def _discard_partial_application(self) -> None:
@@ -1632,7 +1636,10 @@ Send a voice message and it will be transcribed and processed\\.
 
         sender_name = self._sender_name_of(update)
 
-        log.info(f"Processing Telegram message from chat {chat_id} ({sender_name}): {message_text[:50]}...")
+        log.info(
+            "Processing Telegram message from chat %s (%s, %d chars)",
+            chat_id, sender_name, len(message_text or ""),
+        )
 
         from_owner = self._is_owner_message(update)
         conversation_id = self._conversation_id_for(chat_id, from_owner)
@@ -1815,7 +1822,10 @@ Send a voice message and it will be transcribed and processed\\.
         photo = update.message.photo[-1]
         caption = update.message.caption or ""
 
-        log.info(f"Processing photo from chat {chat_id} (file_id={photo.file_id}, caption={caption[:50]!r})")
+        log.info(
+            "Processing photo from chat %s (file_id=%s, caption_len=%d)",
+            chat_id, photo.file_id, len(caption),
+        )
         await self._show_chat_action(context, chat_id, "typing")
 
         item, owner = self._reserve_burst_slot(

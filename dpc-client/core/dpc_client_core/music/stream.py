@@ -157,6 +157,8 @@ class MusicStreamServer:
         self.host = host
         self.port = int(port)
         self.token = token or secrets.token_urlsafe(32)
+        from ..secret_redaction import register_runtime_secret
+        register_runtime_secret(self.token)
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
 

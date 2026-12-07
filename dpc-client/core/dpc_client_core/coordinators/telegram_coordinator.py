@@ -469,7 +469,7 @@ class TelegramBridge:
                     logger.error(f"Error forwarding Telegram message to agent {agent_id}: {agent_err}", exc_info=True)
                     await self.telegram.send_message(chat_id, f"⚠️ Agent error: {agent_err}")
 
-            logger.info(f"Processed Telegram text message from {chat_id}: {text[:50]}...")
+            logger.info("Processed Telegram text message from %s (%d chars)", chat_id, len(text or ""))
 
             # Track update_id for history recovery
             update_id_to_track = update.update_id if hasattr(update, 'update_id') else message_id

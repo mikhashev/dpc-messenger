@@ -5693,7 +5693,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     # Use local Whisper provider; L12 may send the call to its CPU twin (ADR-052 S3d).
                     from .providers.whisper_provider import transcribe_with_route
                     result = await transcribe_with_route(provider_obj, temp_path, **ask)
-                    logger.info(f"Local transcription successful: {result['text'][:100]}...")
+                    logger.info("Local transcription successful (%d chars)", len(result.get("text") or ""))
 
                 except _TheSendersTranscriptArrived:
                     raise
@@ -12304,7 +12304,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             agent_llm_provider: Optional underlying LLM provider for DPC Agent (Phase 3: per-agent provider selection)
             **kwargs: Additional arguments (including conversation_id)
         """
-        logger.info("Orchestrating AI query for command_id %s: '%s...'", command_id, prompt[:50])
+        logger.info("Orchestrating AI query for command_id %s (%d chars)", command_id, len(prompt or ""))
         logger.debug("Compute host: %s", compute_host or 'local')
         logger.debug("Model: %s", model or 'default')
         logger.debug("Include context: %s", include_context)
