@@ -18,7 +18,7 @@ from collections import defaultdict
 from fnmatch import fnmatch
 from urllib.parse import urlparse
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 if TYPE_CHECKING:
     from ..managers.discord_manager import DiscordBotManager
@@ -57,6 +57,10 @@ class DiscordCoordinator:
             collapser = RepeatCollapser()
             self._denial_collapser = collapser
         return collapser
+
+    def flush_denial_collapser(self) -> List[Dict[str, Any]]:
+        """Flush buffered repeated denial/rate-limit summary rows on shutdown."""
+        return self._get_denial_collapser().flush_all()
 
     def _links_path(self) -> Path:
         return _dpc_home() / "discord_conversation_links.json"

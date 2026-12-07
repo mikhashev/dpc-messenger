@@ -445,12 +445,13 @@ class _RepeatBucket:
 
 
 class RepeatCollapser:
-    """Collapse repeated refusal/denial rows per `(surface, who)` inside a sliding window.
+    """Collapse repeated refusal/denial rows per `(surface, who, outcome, reason)` inside a fixed window.
 
-    The first event inside a window is written and logged immediately; subsequent events
-    for the same `(surface, who)` within `window_seconds` are counted in memory and
-    emitted as one closing row with `meta.repeats = N` when the window expires, is
-    evicted, or is flushed on bridge shutdown. Bounded by `max_keys` in memory.
+    The first event inside a fixed window (starting at that opening event) is written
+    and logged immediately; subsequent events matching `(surface, who, outcome, reason)`
+    within `window_seconds` are counted in memory and emitted as one closing row with
+    `meta.repeats = N` when the window expires, is evicted, or is flushed on bridge
+    shutdown. Bounded by `max_keys` in memory.
     """
 
     def __init__(
@@ -467,7 +468,7 @@ class RepeatCollapser:
         self._clock: Callable[[], float] = clock or time.monotonic
         self._schedule_loop_timer = bool(schedule_loop_timer and not self._uses_custom_clock)
         self._lock = threading.Lock()
-        self._buckets: Dict[Tuple[str, str], _RepeatBucket] = {}
+        self._buckets: Dict[Tuple[str, str, str, str], _RepeatBucket] = {}
         self._timer_handle: Optional[Any] = None
 
     def _collect_expired_locked(self, now: float) -> List[_RepeatBucket]:
@@ -527,12 +528,17 @@ class RepeatCollapser:
         ledger: Optional[ActionLedger] = None,
         **kwargs: Any,
     ) -> Optional[Dict[str, Any]]:
-        """Write opening row immediately, or fold repeat into the active `(surface, who)` window."""
+        """Write opening row immediately, or fold repeat into the active `(surface, who, outcome, reason)` window."""
         if self.window_seconds <= 0:
             return record_and_log(logger_obj, level=level, ledger=ledger, **kwargs)
 
         now = self._clock()
-        key = (str(kwargs.get("surface") or ""), str(kwargs.get("who") or ""))
+        key = (
+            str(kwargs.get("surface") or ""),
+            str(kwargs.get("who") or ""),
+            str(kwargs.get("outcome") or ""),
+            str(kwargs.get("reason") or ""),
+        )
         to_flush: List[_RepeatBucket] = []
 
         with self._lock:

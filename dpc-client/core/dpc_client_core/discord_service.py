@@ -37,6 +37,8 @@ class DiscordService:
     async def stop(self):
         if self.discord_manager:
             await self.discord_manager.stop()
+        if self.coordinator and hasattr(self.coordinator, "flush_denial_collapser"):
+            self.coordinator.flush_denial_collapser()
 
     async def _handle_message(self, message):
         if not self.discord_manager or not self.coordinator:

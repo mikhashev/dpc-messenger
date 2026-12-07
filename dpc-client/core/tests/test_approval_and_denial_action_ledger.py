@@ -936,3 +936,115 @@ async def test_repeat_collapser_auto_flushes_on_asyncio_timer_and_bounds_max_key
     k1_rows = [r for r in _rows() if r["who"] == "tg:k1"]
     assert len(k1_rows) == 2
     assert k1_rows[1]["meta"]["repeats"] == 2
+
+
+@pytest.mark.asyncio
+async def test_repeat_collapser_separates_different_outcomes_and_reasons_but_collapses_same_reason():
+    now = [3000.0]
+    bot_user = types.SimpleNamespace(id=1)
+    mgr = DiscordBotManager(service=types.SimpleNamespace(), config={"allowed_channel_ids": ["100"]})
+    mgr.send_message = AsyncMock(return_value=True)
+
+    coord = DiscordCoordinator(service=types.SimpleNamespace(), discord_manager=mgr)
+    coord._denial_collapser = RepeatCollapser(window_seconds=60.0, clock=lambda: now[0])
+    coord._check_conversation_ttl = lambda uid: None
+    coord._get_url_whitelist = lambda: ["trusted.example.com"]
+    coord._get_agent_id = lambda: None
+
+    # 1. Blocked URL first (outcome=denied, reason=url_not_whitelisted)
+    coord._check_rate_limit = lambda uid: None
+    url_msg = types.SimpleNamespace(
+        content="<@1> check https://evil.example.org/payload",
+        mentions=[bot_user],
+        channel=types.SimpleNamespace(id=100),
+        author=types.SimpleNamespace(id=444, name="u444", display_name="u444"),
+    )
+    await coord.handle_mention(url_msg)
+
+    # 2. Same user then trips mention_rate_limit 40 times inside the same window
+    coord._check_rate_limit = lambda uid: "Rate limit exceeded"
+    rate_msg = types.SimpleNamespace(
+        content="<@1> ping",
+        mentions=[bot_user],
+        channel=types.SimpleNamespace(id=100),
+        author=types.SimpleNamespace(id=444, name="u444", display_name="u444"),
+    )
+    for i in range(40):
+        now[0] = 3001.0 + i * 0.5
+        await coord.handle_mention(rate_msg)
+
+    mid_rows = [r for r in _rows() if r["who"] == "discord:444"]
+    assert [(r["action"], r["outcome"], r["reason"]) for r in mid_rows] == [
+        ("url_whitelist", "denied", "url_not_whitelisted"),
+        ("mention_rate_limit", "rate_limited", "rate_limit_exceeded"),
+    ]
+
+    now[0] = 3065.0
+    coord._get_denial_collapser().flush_expired()
+
+    end_rows = [r for r in _rows() if r["who"] == "discord:444"]
+    url_rows = [r for r in end_rows if r["action"] == "url_whitelist"]
+    rate_rows = [r for r in end_rows if r["action"] == "mention_rate_limit"]
+    assert len(url_rows) == 1
+    assert len(rate_rows) == 2
+    assert rate_rows[1]["outcome"] == "rate_limited"
+    assert rate_rows[1]["reason"] == "rate_limit_exceeded"
+    assert rate_rows[1]["meta"]["repeats"] == 39
+
+    # Neighboring case: same sender + outcome + reason across different actions still collapses.
+    bridge = AgentTelegramBridge(bot_token="123:abc", allowed_chat_ids=["111"], owner_user_id="111")
+    bridge._denial_collapser = RepeatCollapser(window_seconds=60.0, clock=lambda: now[0])
+    msg = types.SimpleNamespace(
+        effective_chat=types.SimpleNamespace(id=700, type="private"),
+        effective_user=types.SimpleNamespace(id=700),
+        message=types.SimpleNamespace(text="spam", reply_text=AsyncMock()),
+    )
+    await bridge._handle_start_command(msg, None)
+    await bridge._handle_message(msg, None)
+    now[0] = 3130.0
+    bridge._get_denial_collapser().flush_expired()
+
+    tg700 = [r for r in _rows() if r["who"] == "tg:700"]
+    assert len(tg700) == 2
+    assert tg700[1]["outcome"] == "denied"
+    assert tg700[1]["reason"] == "chat_not_allowed"
+    assert tg700[1]["meta"]["repeats"] == 1
+    assert tg700[1]["meta"]["actions"] == ["command_start", "message_text"]
+
+
+@pytest.mark.asyncio
+async def test_discord_service_stop_flushes_coordinator_denial_collapser():
+    from dpc_client_core.discord_service import DiscordService
+
+    now = [4000.0]
+    bot_user = types.SimpleNamespace(id=1)
+    svc = DiscordService(types.SimpleNamespace(), types.SimpleNamespace())
+    mgr = DiscordBotManager(service=svc._core, config={"allowed_channel_ids": ["100"]})
+    mgr._client = types.SimpleNamespace(user=bot_user, is_closed=lambda: True)
+    mgr.send_message = AsyncMock(return_value=True)
+    coord = DiscordCoordinator(service=svc._core, discord_manager=mgr)
+    coord._denial_collapser = RepeatCollapser(window_seconds=60.0, clock=lambda: now[0])
+    coord._check_rate_limit = lambda uid: "Rate limit exceeded"
+    svc.discord_manager = mgr
+    svc.coordinator = coord
+
+    rate_msg = types.SimpleNamespace(
+        content="<@1> ping",
+        mentions=[bot_user],
+        channel=types.SimpleNamespace(id=100),
+        author=types.SimpleNamespace(id=701, name="u701", display_name="u701"),
+    )
+    for i in range(10):
+        now[0] = 4000.0 + i * 0.5
+        await coord.handle_mention(rate_msg)
+
+    assert len([r for r in _rows() if r["who"] == "discord:701"]) == 1
+
+    await svc.stop()
+
+    rows_after_stop = [r for r in _rows() if r["who"] == "discord:701"]
+    assert len(rows_after_stop) == 2
+    assert rows_after_stop[1]["outcome"] == "rate_limited"
+    assert rows_after_stop[1]["reason"] == "rate_limit_exceeded"
+    assert rows_after_stop[1]["meta"]["repeats"] == 9
+    _assert_no_forbidden_keys(rows_after_stop)
