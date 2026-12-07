@@ -15,6 +15,7 @@ Covers LOCAL-API-DISPATCH-IS-DEBUG-ONLY-AND-ANONYMOUS-SO-HALF-OF-MUTATIONS-AND-A
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import socket
@@ -408,3 +409,32 @@ async def test_cli_and_bridges_send_client_identity_on_auth(tmp_path, monkeypatc
     monkeypatch.setattr(websockets, "connect", _ctx_factory(sent_group))
     await cc_group_chat_bridge.send_group_message("group-abc", "hello", name="Anti")
     assert sent_group[0]["client"] == "group_bridge:Anti"
+
+
+def test_file_server_handler_without_client_address_refuses_and_records_unknown_remote(tmp_path):
+    from dpc_client_core.file_server import FileServerHandler
+
+    handler = FileServerHandler.__new__(FileServerHandler)
+    handler.dpc_home_dir = tmp_path
+    handler.path = "/files/conv1/.."
+    handler.wfile = io.BytesIO()
+    answer = {}
+    handler.send_error = lambda code, msg=None: answer.setdefault("code", code)
+    handler.send_response = lambda code: answer.setdefault("code", code)
+    handler.send_header = lambda *a: None
+    handler.end_headers = lambda: None
+
+    assert not hasattr(handler, "client_address")
+    handler.do_GET()
+
+    assert answer["code"] == 403
+    rows = [
+        r for r in ActionLedger(tmp_path / "ledger").rows()
+        if r.get("surface") == "http_file_server"
+    ]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["outcome"] == "denied"
+    assert row["who"] == "http:unknown"
+    assert row["meta"]["remote"] == "unknown"
+    assert row["meta"]["status_code"] == 403

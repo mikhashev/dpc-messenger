@@ -498,3 +498,30 @@ def test_record_never_raises_and_format_action_line_survives_backstop(tmp_path, 
     assert formatted == line
     assert "<redacted>" not in formatted
     assert "cid=cid-line-1" in formatted
+
+
+def test_action_ledger_retries_transient_permission_error_on_lock(tmp_path, monkeypatch):
+    real_open = os.open
+    hits = 0
+
+    def flaky_lock_open(path, flags, mode=0o777, *args, **kwargs):
+        nonlocal hits
+        if str(path).endswith(".lock") and hits == 0:
+            hits += 1
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", flaky_lock_open)
+    ledger = ActionLedger(tmp_path / "ledger")
+    row = ledger.record(
+        who="ui:mike",
+        surface="local_api",
+        action="save_config",
+        correlation_id="after-perm-retry",
+        outcome="ok",
+        at=SEPTEMBER,
+    )
+
+    assert hits == 1
+    assert row is not None
+    assert [r["correlation_id"] for r in ledger.rows()] == ["after-perm-retry"]

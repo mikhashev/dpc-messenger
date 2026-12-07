@@ -25,7 +25,7 @@ class FileServerHandler(SimpleHTTPRequestHandler):
         addr = getattr(self, "client_address", None)
         if isinstance(addr, (tuple, list)) and len(addr) >= 2:
             return f"{addr[0]}:{addr[1]}"
-        return str(self.address_string())
+        return "unknown"
 
     def _record_http_refusal(self, status: int, code: str, remote: str) -> None:
         clean_path = str(getattr(self, "path", "")).split("?", 1)[0]

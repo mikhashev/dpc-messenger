@@ -271,3 +271,23 @@ def test_a_wrong_currency_date_or_rate_is_refused_rather_than_written(bad):
     with pytest.raises(ValueError) as refused:
         _row(SEPTEMBER, **fields)
     assert "tariff" in str(refused.value)
+
+
+def test_partition_lock_retries_transient_permission_error_on_windows(tmp_path, monkeypatch):
+    real_open = os.open
+    hits = 0
+
+    def flaky_lock_open(path, flags, mode=0o777, *args, **kwargs):
+        nonlocal hits
+        if str(path).endswith(".lock") and hits == 0:
+            hits += 1
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", flaky_lock_open)
+    ledger = NodeLedger(tmp_path / "ledger")
+    written_path = ledger.append(_row(SEPTEMBER, request_id="after-perm-retry"))
+
+    assert hits == 1
+    assert written_path == ledger.partition_for(SEPTEMBER.isoformat())
+    assert [r["request_id"] for r in ledger.rows()] == ["after-perm-retry"]
