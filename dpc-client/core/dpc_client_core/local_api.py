@@ -642,6 +642,31 @@ def _outcome_and_reason_for_result(result: Any) -> Tuple[str, Optional[str]]:
     return "ok", None
 
 
+def _should_record_result(command: str, result: Any, outcome: str) -> bool:
+    """Whether a completed recorded command actually changed state (or errored).
+
+    Fail-closed by default: every command outside `READ_ONLY_COMMANDS` writes a row
+    unless it is an explicit no-op result. `activate_group_chat` fires on every UI
+    group open and only mutates state when `briefs_posted > 0`.
+    """
+    if outcome == "error":
+        return True
+    if command == "activate_group_chat":
+        if isinstance(result, dict):
+            posted = result.get("briefs_posted")
+            return isinstance(posted, int) and not isinstance(posted, bool) and posted > 0
+        return False
+    return True
+
+
+def _meta_with_result(command: str, meta: Dict[str, Any], result: Any, outcome: str) -> Dict[str, Any]:
+    if command == "activate_group_chat" and outcome != "error" and isinstance(result, dict) and "briefs_posted" in result:
+        enriched = dict(meta)
+        enriched["briefs_posted"] = result["briefs_posted"]
+        return enriched
+    return meta
+
+
 class LocalApiServer:
     def __init__(
         self,
@@ -939,17 +964,18 @@ class LocalApiServer:
             _log_error_under_ok(command, result)
             if record_it:
                 outcome, reason = _outcome_and_reason_for_result(result)
-                self._record_action_event(
-                    who=client_name,
-                    action=command,
-                    outcome=outcome,
-                    target=target,
-                    correlation_id=str(command_id),
-                    agent_id=agent_id,
-                    reason=reason,
-                    meta=meta,
-                    log_level=logging.WARNING if outcome == "error" else logging.INFO,
-                )
+                if _should_record_result(command, result, outcome):
+                    self._record_action_event(
+                        who=client_name,
+                        action=command,
+                        outcome=outcome,
+                        target=target,
+                        correlation_id=str(command_id),
+                        agent_id=agent_id,
+                        reason=reason,
+                        meta=_meta_with_result(command, meta, result, outcome),
+                        log_level=logging.WARNING if outcome == "error" else logging.INFO,
+                    )
             response = {"id": command_id, "command": command, "status": "OK", "payload": result}
         except Exception as e:
             logger.error(
@@ -999,17 +1025,18 @@ class LocalApiServer:
             result = await handler_method(**payload)
             if record_it:
                 outcome, reason = _outcome_and_reason_for_result(result)
-                self._record_action_event(
-                    who=client_name,
-                    action=command,
-                    outcome=outcome,
-                    target=target,
-                    correlation_id=str(command_id),
-                    agent_id=agent_id,
-                    reason=reason,
-                    meta=meta,
-                    log_level=logging.WARNING if outcome == "error" else logging.INFO,
-                )
+                if _should_record_result(command, result, outcome):
+                    self._record_action_event(
+                        who=client_name,
+                        action=command,
+                        outcome=outcome,
+                        target=target,
+                        correlation_id=str(command_id),
+                        agent_id=agent_id,
+                        reason=reason,
+                        meta=_meta_with_result(command, meta, result, outcome),
+                        log_level=logging.WARNING if outcome == "error" else logging.INFO,
+                    )
         except Exception as e:
             logger.error(
                 "Error in own-response command '%s' (id=%s, client=%s): %s",
@@ -1117,17 +1144,18 @@ class LocalApiServer:
                             _log_error_under_ok(command, result)
                             if is_recorded_command(command):
                                 outcome, reason = _outcome_and_reason_for_result(result)
-                                self._record_action_event(
-                                    who=client_name,
-                                    action=command,
-                                    outcome=outcome,
-                                    target=target,
-                                    correlation_id=str(command_id),
-                                    agent_id=agent_id,
-                                    reason=reason,
-                                    meta=meta,
-                                    log_level=logging.WARNING if outcome == "error" else logging.INFO,
-                                )
+                                if _should_record_result(command, result, outcome):
+                                    self._record_action_event(
+                                        who=client_name,
+                                        action=command,
+                                        outcome=outcome,
+                                        target=target,
+                                        correlation_id=str(command_id),
+                                        agent_id=agent_id,
+                                        reason=reason,
+                                        meta=_meta_with_result(command, meta, result, outcome),
+                                        log_level=logging.WARNING if outcome == "error" else logging.INFO,
+                                    )
                             recorded = True
                             response = {"id": command_id, "command": command, "status": "OK", "payload": result}
                             message = json.dumps(response)

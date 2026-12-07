@@ -438,3 +438,61 @@ def test_file_server_handler_without_client_address_refuses_and_records_unknown_
     assert row["who"] == "http:unknown"
     assert row["meta"]["remote"] == "unknown"
     assert row["meta"]["status_code"] == 403
+
+
+@pytest.mark.asyncio
+async def test_activate_group_chat_records_only_when_briefs_posted_or_error(tmp_path, caplog):
+    ledger = ActionLedger(tmp_path / "ledger")
+
+    async def _activate(group_id: str):
+        if group_id == "group-noop":
+            return {"status": "ok", "briefs_posted": 0}
+        if group_id == "group-posted":
+            return {"status": "ok", "briefs_posted": 1}
+        if group_id == "group-err-dict":
+            return {"status": "error", "message": "corrupt metadata"}
+        raise RuntimeError("disk fail")
+
+    core = SimpleNamespace(
+        activate_group_chat=_activate,
+        save_firewall_rules=AsyncMock(return_value={"status": "ok"}),
+    )
+    server = LocalApiServer(core_service=core, action_ledger=ledger)
+    server._auth_token = "tok"
+
+    ws = _FakeWS([
+        json.dumps({"id": "a1", "command": "auth", "token": "tok", "client": "ui"}),
+        json.dumps({"id": "cid-noop", "command": "activate_group_chat", "payload": {"group_id": "group-noop"}}),
+        json.dumps({"id": "cid-posted", "command": "activate_group_chat", "payload": {"group_id": "group-posted"}}),
+        json.dumps({"id": "cid-err-dict", "command": "activate_group_chat", "payload": {"group_id": "group-err-dict"}}),
+        json.dumps({"id": "cid-exc", "command": "activate_group_chat", "payload": {"group_id": "group-exc"}}),
+        json.dumps({"id": "cid-neighbor", "command": "save_firewall_rules", "payload": {"rules": {}}}),
+    ])
+    with caplog.at_level(logging.INFO, logger="dpc_client_core.local_api"):
+        await server._handler(ws)
+        await asyncio.sleep(0.05)
+
+    rows = list(ledger.rows())
+    assert "cid-noop" not in [r.get("correlation_id") for r in rows]
+    assert "cid-noop" not in caplog.text
+
+    by_cid = {r["correlation_id"]: r for r in rows}
+    assert set(by_cid.keys()) == {"cid-posted", "cid-err-dict", "cid-exc", "cid-neighbor"}
+
+    posted = by_cid["cid-posted"]
+    assert posted["who"] == "ui"
+    assert posted["action"] == "activate_group_chat"
+    assert posted["target"] == "group-posted"
+    assert posted["outcome"] == "ok"
+    assert posted["meta"]["briefs_posted"] == 1
+
+    err_dict = by_cid["cid-err-dict"]
+    assert err_dict["outcome"] == "error"
+    assert err_dict["reason"] == "corrupt metadata"
+
+    exc = by_cid["cid-exc"]
+    assert exc["outcome"] == "error"
+    assert exc["reason"] == "RuntimeError"
+
+    assert by_cid["cid-neighbor"]["action"] == "save_firewall_rules"
+    assert by_cid["cid-neighbor"]["outcome"] == "ok"
