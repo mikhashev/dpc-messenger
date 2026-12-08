@@ -811,39 +811,76 @@ async def _a_picture_turn(tmp_path, manager):
 class TestAPictureOnATurnOnAnotherAlias:
     """The route to `_pre_analyze_image_for_agent`: `_chat` finds an image in the turn, the
     agent's alias cannot see, and the query goes out with no alias, so `_alias_for_query`
-    takes `vision_provider`. `_pre_analyze_image_for_agent` catches what it is refused and
-    the turn goes on without the look, told that it has not seen the image."""
+    takes `vision_provider`. By ADR-044 amendment (2026-12-08), when swap is on and the turn
+    is within `MAX_CARD_BORROWS_PER_TURN`, `_pre_analyze_image_for_agent` borrows from a Strata
+    holder and Strata returns; when the borrow cap is spent or swap is off, the refusal stands
+    and the turn goes on told that it has not seen the image."""
+
+    @staticmethod
+    def _record_swaps(monkeypatch):
+        said = []
+        real = base_mod.LlamaServerSupervisor._note_swap
+
+        def noting(self, holder, *args, **kwargs):
+            said.append((holder.alias, self.alias))
+            real(self, holder, *args, **kwargs)
+
+        monkeypatch.setattr(base_mod.LlamaServerSupervisor, "_note_swap", noting)
+        return said
 
     @pytest.mark.asyncio
-    async def test_with_the_agent_on_the_card_the_look_is_refused_at_once_and_the_turn_goes_on(self, tmp_path):
+    async def test_with_the_agent_on_the_card_the_look_borrows_and_strata_returns(self, tmp_path, monkeypatch):
+        swaps = self._record_swaps(monkeypatch)
         a, b, blind, eyes, manager = _picture_pair(tmp_path)
         await a.ensure_running()
 
-        started = time.monotonic()
         agent, answer = await _a_picture_turn(tmp_path, manager)
 
-        assert time.monotonic() - started < 10, "swap_wait_s is 60: it did not wait on itself"
         assert answer == "the answer" and agent._last_trace.get("turn_end") is None
-        assert eyes.looks == 1 and b._proc is None
+        assert eyes.looks == 1
         sent = blind.saw[0]
-        assert "The visual analysis failed (" in sent and "so you have not seen it" in sent
-        assert f"the card is held by strata alias '{A}' (running)" in sent
-        assert "would wait on itself" in sent
-        assert base_mod.last_swap() is None
-        _untouched(a)
+        assert "a cat on a keyboard" in sent
+        assert "The visual analysis failed (" not in sent
+        assert swaps == [(A, B), (B, A)]
+        swap = base_mod.last_swap()
+        assert swap is not None and (swap["from"], swap["to"]) == (B, A)
+        assert _alive(a) and not _alive(b)
 
     @pytest.mark.asyncio
-    async def test_the_refusal_is_asked_once_and_every_round_reads_it(self, tmp_path):
-        # A is Strata here, so its description does not borrow the card (rule 9), and the refusal
-        # is kept for the turn as a description would be.
-        a, _b, blind, eyes, manager = _picture_pair(tmp_path, rounds=3)
+    async def test_the_description_is_asked_once_and_every_round_reads_it(self, tmp_path, monkeypatch):
+        # The description obtained via the first borrow is kept for the turn, so later rounds
+        # read it without another swap.
+        swaps = self._record_swaps(monkeypatch)
+        a, b, blind, eyes, manager = _picture_pair(tmp_path, rounds=3)
         await a.ensure_running()
 
         _agent_, answer = await _a_picture_turn(tmp_path, manager)
 
         assert answer == "the answer"
         assert eyes.looks == 1
+        assert len(blind.saw) == 3
+        assert all("a cat on a keyboard" in sent for sent in blind.saw)
+        assert not any("The visual analysis failed (" in sent for sent in blind.saw)
+        assert swaps == [(A, B), (B, A)]
+        assert _alive(a) and not _alive(b)
+
+    @pytest.mark.asyncio
+    async def test_when_borrow_limit_is_spent_the_refusal_is_asked_once_and_every_round_reads_it(
+        self, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setattr(base_mod, "MAX_CARD_BORROWS_PER_TURN", 0)
+        a, b, blind, eyes, manager = _picture_pair(tmp_path, rounds=3)
+        await a.ensure_running()
+
+        _agent_, answer = await _a_picture_turn(tmp_path, manager)
+
+        assert answer == "the answer"
+        assert eyes.looks == 1 and b._proc is None
+        assert len(blind.saw) == 3
         assert all("The visual analysis failed (" in sent for sent in blind.saw)
+        assert all("so you have not seen it" in sent for sent in blind.saw)
+        assert all("limit of 0 card borrow(s)" in sent for sent in blind.saw)
+        assert base_mod.last_swap() is None
         _untouched(a)
 
     @pytest.mark.asyncio
