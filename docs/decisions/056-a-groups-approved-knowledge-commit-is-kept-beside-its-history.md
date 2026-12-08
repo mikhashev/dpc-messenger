@@ -1,7 +1,7 @@
 ---
 adr: 056
 title: "Keep a group's approved knowledge commit beside the group's history, read by that group's turns"
-status: accepted
+status: implemented
 date: 2026-12-08
 axis: collective, knowledge
 deciders: [Mike]
@@ -392,9 +392,9 @@ separate index would need the same filters plus a second source in each reader.
 | Write path, frontmatter, chain, idempotency, integrity check | Done | 8a33d086 |
 | Index rows, predicate and its gates, `read_file`, write refusals, shell gate | Done | 37eb910c |
 | Wire (`COMMIT_SIGNED`, apply roster check), spec | Done | 8a33d086 |
-| Leaving or deletion: `knowledge/` retired, the group's index rows forgotten | Done | (this commit) |
-| Local API (`list_group_knowledge`, `get_group_knowledge_commit`), UI list with Show in folder, flag in Agent Permissions | Done | (this commit) |
-| Docs (GLOSSARY, CONFIGURATION, GROUP_CHAT), ROADMAP Track 2 | Done | (this commit) |
+| Leaving or deletion: `knowledge/` retired, the group's index rows forgotten | Done | `f2770f00` |
+| Local API (`list_group_knowledge`, `get_group_knowledge_commit`), UI list with Show in folder, flag in Agent Permissions | Done | `f2770f00` |
+| Docs (GLOSSARY, CONFIGURATION, GROUP_CHAT), ROADMAP Track 2 | Done | `f2770f00` |
 | Live two-node check | Pending | — |
 
 ## Open Questions
