@@ -53,11 +53,19 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from ...managers.llama_server_supervisor import (
+    a_card_borrow,
+    current_card_hold,
+    waiting_for_the_card_at_most,
+)
 from .core import _resolve_file_path
 from .process import CEILING_HINT, captured_sizes, run_supervised
 from .registry import ToolContext, ToolEntry
 
 log = logging.getLogger(__name__)
+
+# Two vision pages at the measured tail plus margin; shared between ToolEntry and card wait bound.
+_TOOL_TIMEOUT_S = 600
 
 # One call reads at most this many pages, whatever the range says. The range is
 # the interface; this is the backstop that keeps a 2000-page file from being
@@ -1102,6 +1110,30 @@ def _pixel_limit_for(llm: Any, model: Optional[str]) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
+def _turn_stopped(ctx: ToolContext) -> bool:
+    """Whether the user pressed Stop/Kill on this turn or Stop took the hold out of line."""
+    hold = current_card_hold()
+    if hold is not None and hold.taken_out:
+        return True
+    for name in ("turn_stop_event", "turn_kill_event"):
+        event = getattr(ctx, name, None)
+        try:
+            if event is not None and event.is_set():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _mark_stopped_vision_pages(stopped_pages: List[Dict[str, Any]], notes: List[str]) -> None:
+    for p in stopped_pages:
+        if p["route"] == "no_text_layer":
+            p["route"] = "vision_refused"
+        p["reason"] = "stopped_by_user"
+    nums = [p["page"] for p in stopped_pages]
+    notes.append(f"Stopped by user — skipped remaining vision page(s) {nums}.")
+
+
 async def _read_page_with_vision(
     ctx: ToolContext,
     render: Callable[[int, int], Tuple[Optional[bytes], Optional[str], Optional[str]]],
@@ -1413,12 +1445,23 @@ async def read_document(
                 f"with everything else here. Call again with a narrower range, or raise "
                 f"max_vision_pages deliberately."
             )
-        else:
-            for entry in candidates:
-                await _read_page_with_vision(
-                    ctx, render_one, entry, digest, vision_model, VISION_DPI,
-                    requested=(mode == "vision"),
-                )
+        elif candidates:
+            total_vis = len(candidates)
+            emit = getattr(ctx, "emit_progress", None)
+            with a_card_borrow(), waiting_for_the_card_at_most(_TOOL_TIMEOUT_S, "the tool's own timeout"):
+                for idx, entry in enumerate(candidates, 1):
+                    if _turn_stopped(ctx):
+                        _mark_stopped_vision_pages(candidates[idx - 1:], notes)
+                        break
+                    if callable(emit):
+                        emit(f"Reading page {entry['page']} with vision ({idx}/{total_vis})...")
+                    await _read_page_with_vision(
+                        ctx, render_one, entry, digest, vision_model, VISION_DPI,
+                        requested=(mode == "vision"),
+                    )
+                    if idx < total_vis and _turn_stopped(ctx):
+                        _mark_stopped_vision_pages(candidates[idx:], notes)
+                        break
 
         # `unreadable_pages` is the union of the pages whose route ended without a
         # text of their own: no_text_layer (blank, or a scan/drawing not sent),
@@ -1709,7 +1752,7 @@ def get_tools() -> List[ToolEntry]:
                 },
             },
             handler=read_document,
-            timeout_sec=600,  # two vision pages at the measured tail, plus margin
+            timeout_sec=_TOOL_TIMEOUT_S,  # two vision pages at the measured tail, plus margin
             is_core=False,
             # Reading a document is reading a file the agent was pointed at, and
             # the path gates decide which files those are — but a new tool is off

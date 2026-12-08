@@ -2135,5 +2135,6 @@ The probe planted no markers and kept no answer text, so it says nothing about w
 6. **Rollout order across local auxiliary consumers:**
    - **Slice 1:** `a_card_borrow()` Strata unblock + borrow budget + batched `music_describe_track` and batched `describe_image`.
    - **Slice 2:** pre-answer image inspection (`_pre_analyze_image_for_agent`) follow-up/audit on Strata.
+   - **Slice 2b:** `read_document` (`dpc_agent/tools/document.py`) multi-page PDF/DjVu vision loop running all candidate pages inside one `a_card_borrow()` with per-page progress and Stop checks, sharing `MAX_CARD_BORROWS_PER_TURN = 2`.
    - **Slice 3:** `snapshot_summarize_provider` in `dpc_agent/tools/browser.py` wrapped in `a_card_borrow()` with Phase 1 head/tail truncation fallback when a borrow is refused or the turn budget is spent.
    - **Slice 4:** `compaction_provider` in `dpc_agent/context.py` evaluated carefully against mid-turn compaction timing and budget interaction.
