@@ -348,9 +348,46 @@ def test_idle_exit_timer_and_immediate_card_yield(tmp_path, _fresh_registry):
 def test_real_idle_timer_stops_child_after_pause(tmp_path):
     child = _child(tmp_path, name="idle_real", idle_timeout_s=0.15, stop_grace_s=1.0)
     try:
-        child.call("ping")
+        pid1 = child.call("ping")[0]["pid"]
         assert child.is_running
         _wait_until(lambda: not child.is_running, timeout=8.0)
+
+        # Neighbor: a call arriving after the idle timer stopped the child spawns a fresh worker
+        pid2 = child.call("ping")[0]["pid"]
+        assert child.is_running and pid2 != pid1
+    finally:
+        child.shutdown()
+
+
+def test_early_idle_timer_wakeup_rearms_and_stops_child(tmp_path):
+    now = [100.0]
+    child = _child(tmp_path, name="idle_rearm", idle_timeout_s=0.15, stop_grace_s=1.0, clock=lambda: now[0])
+    try:
+        pid1 = child.call("ping")[0]["pid"]
+        assert child.is_running
+        first_timer = child._idle_timer
+        assert first_timer is not None
+
+        # Stale timer callback must be ignored without stopping or replacing the current timer
+        stale = threading.Timer(10.0, lambda: None)
+        child._on_idle_timer(stale)
+        assert child.is_running and child._idle_timer is first_timer
+
+        # Simulated early OS timer wakeup (10 ms before idle_timeout_s) must re-arm
+        now[0] = 100.14
+        child._on_idle_timer(first_timer)
+        assert child.is_running
+        second_timer = child._idle_timer
+        assert second_timer is not None and second_timer is not first_timer
+
+        # Advancing past timeout triggers stop on next callback
+        now[0] = 100.16
+        child._on_idle_timer(second_timer)
+        assert not child.is_running
+
+        # Neighbor: subsequent call after idle unload starts a new worker
+        pid2 = child.call("ping")[0]["pid"]
+        assert child.is_running and pid2 != pid1
     finally:
         child.shutdown()
 

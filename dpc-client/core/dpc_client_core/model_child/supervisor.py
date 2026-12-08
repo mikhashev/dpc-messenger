@@ -1051,11 +1051,17 @@ class ModelChild:
             self._queue = kept
             heapq.heapify(self._queue)
 
-    def _arm_idle_timer_locked(self) -> None:
+    def _arm_idle_timer_locked(self, delay_s: Optional[float] = None) -> None:
         self._cancel_idle_timer_locked()
         if self.config.idle_timeout_s <= 0 or self._state is None or self._state.ended:
             return
-        timer = threading.Timer(self.config.idle_timeout_s, self._on_idle_timer)
+        wait_s = self.config.idle_timeout_s if delay_s is None else max(0.02, float(delay_s))
+        timer: Optional[threading.Timer] = None
+
+        def _fire() -> None:
+            self._on_idle_timer(timer)
+
+        timer = threading.Timer(wait_s, _fire)
         timer.daemon = True
         self._idle_timer = timer
         timer.start()
@@ -1065,7 +1071,30 @@ class ModelChild:
             self._idle_timer.cancel()
             self._idle_timer = None
 
-    def _on_idle_timer(self) -> None:
+    def _on_idle_timer(self, fired_timer: Optional[threading.Timer] = None) -> None:
+        with self._lock:
+            if fired_timer is not None and self._idle_timer is not fired_timer:
+                return
+            self._idle_timer = None
+            state = self._state
+            if (
+                state is None
+                or state.ended
+                or state.stopping
+                or self._active is not None
+                or self._queue
+                or self.config.idle_timeout_s <= 0
+            ):
+                return
+            remaining = self.config.idle_timeout_s - (self._clock() - self._last_active_at)
+            if remaining > 0:
+                logger.debug(
+                    "model_child %s idle timer woke %.4fs early; re-arming",
+                    self.config.model_name,
+                    remaining,
+                )
+                self._arm_idle_timer_locked(delay_s=remaining)
+                return
         self.check_idle()
 
     @staticmethod
