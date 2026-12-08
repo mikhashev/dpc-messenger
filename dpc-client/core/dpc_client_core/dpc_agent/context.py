@@ -35,6 +35,12 @@ from .utils import (
 from .memory import Memory
 from .tool_ledger import is_outcome
 from ..providers.base import ModelNotCachedError
+from ..managers.llama_server_supervisor import (
+    TakenOutOfTheCardQueue,
+    a_card_borrow,
+    current_card_hold,
+    waiting_for_the_card_at_most,
+)
 
 log = logging.getLogger(__name__)
 
@@ -1918,12 +1924,33 @@ class PartialCompaction(RuntimeError):
         self.result = result
 
 
+def _turn_stopped(
+    stop_event: Optional[asyncio.Event] = None,
+    kill_event: Optional[asyncio.Event] = None,
+) -> bool:
+    """Whether Stop/Kill ended this turn or took its card hold out of line."""
+    hold = current_card_hold()
+    if hold is not None and hold.taken_out:
+        return True
+    for ev in (stop_event, kill_event):
+        if ev is not None:
+            try:
+                if ev.is_set():
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 async def compact_tool_history_llm(
     messages: List[Dict[str, Any]],
     llm_manager: Any,
     provider_alias: Optional[str],
     keep_recent: int = 6,
     timeout_s: float = 180.0,
+    *,
+    stop_event: Optional[asyncio.Event] = None,
+    kill_event: Optional[asyncio.Event] = None,
 ) -> List[Dict[str, Any]]:
     """Incremental structured compaction of old tool results via a (thinking-disabled)
     model.
@@ -1948,6 +1975,9 @@ async def compact_tool_history_llm(
         return messages
 
     rounds_to_compact = set(tool_round_starts[:-keep_recent])
+    if _turn_stopped(stop_event, kill_event):
+        raise TakenOutOfTheCardQueue("stopped by user before compaction", "", "")
+
     result: List[Dict[str, Any]] = []
     failure: Optional[BaseException] = None
     # Rounds holding a large result nobody bought a summary for (the call that failed, or
@@ -1955,52 +1985,59 @@ async def compact_tool_history_llm(
     unfinished: set = set()
     failed_at = len(messages)  # the index of the result whose summary failed
 
-    for i, msg in enumerate(messages):
-        if i in rounds_to_compact and msg.get("role") == "assistant" and not msg.get("_compacted"):
-            # Marked below, once the round's results are known: its notes go with its
-            # results, and a round that still holds a raw large result is not cut.
-            result.append(msg)
-            continue
-
-        if msg.get("role") == "tool" and not msg.get("_compacted"):
-            parent_round = None
-            for rs in reversed(tool_round_starts):
-                if rs < i:
-                    parent_round = rs
-                    break
-            if parent_round in rounds_to_compact:
-                content = tool_output_of(msg)  # a summary of the output, not of an old context line
-                if len(content) > _KEEP_ASIS_CHARS:
-                    if failure is not None:  # no more paid calls after a failure, and no marks
-                        unfinished.add(parent_round)
-                        result.append(msg)
-                        continue
-                    try:
-                        prompt = _COMPACT_RESULT_PROMPT.format(body=content)
-                        summary = await asyncio.wait_for(
-                            llm_manager.query(prompt, provider_alias=provider_alias),
-                            timeout=timeout_s,
-                        )
-                        summary = (summary or "").strip()
-                        if not summary:
-                            raise RuntimeError("compaction model returned an empty summary")
-                    except Exception as e:
-                        failure, failed_at = e, i
-                        unfinished.add(parent_round)
-                        result.append(msg)
-                        continue
-                    if msg.get("_output_at"):  # ADR-045: a summary is a cut too
-                        summary += f"\n[Full output: {msg['_output_at']} (read_file reads it).]"
-                    result.append({**msg, "content": summary, "_compacted": True})
-                    continue
-                if failure is not None:  # nothing is marked once a call has failed
-                    result.append(msg)
-                    continue
-                # Small result: keep verbatim, but mark so we don't re-check it.
-                result.append({**msg, "_compacted": True})
+    with a_card_borrow(), waiting_for_the_card_at_most(
+        timeout_s, "the compaction model's timeout",
+    ):
+        for i, msg in enumerate(messages):
+            if i in rounds_to_compact and msg.get("role") == "assistant" and not msg.get("_compacted"):
+                # Marked below, once the round's results are known: its notes go with its
+                # results, and a round that still holds a raw large result is not cut.
+                result.append(msg)
                 continue
 
-        result.append(msg)
+            if msg.get("role") == "tool" and not msg.get("_compacted"):
+                parent_round = None
+                for rs in reversed(tool_round_starts):
+                    if rs < i:
+                        parent_round = rs
+                        break
+                if parent_round in rounds_to_compact:
+                    content = tool_output_of(msg)  # a summary of the output, not of an old context line
+                    if len(content) > _KEEP_ASIS_CHARS:
+                        if _turn_stopped(stop_event, kill_event):
+                            raise TakenOutOfTheCardQueue("stopped by user during compaction", "", "")
+                        if failure is not None:  # no more paid calls after a failure, and no marks
+                            unfinished.add(parent_round)
+                            result.append(msg)
+                            continue
+                        try:
+                            prompt = _COMPACT_RESULT_PROMPT.format(body=content)
+                            summary = await asyncio.wait_for(
+                                llm_manager.query(prompt, provider_alias=provider_alias),
+                                timeout=timeout_s,
+                            )
+                            summary = (summary or "").strip()
+                            if not summary:
+                                raise RuntimeError("compaction model returned an empty summary")
+                        except TakenOutOfTheCardQueue:
+                            raise
+                        except Exception as e:
+                            failure, failed_at = e, i
+                            unfinished.add(parent_round)
+                            result.append(msg)
+                            continue
+                        if msg.get("_output_at"):  # ADR-045: a summary is a cut too
+                            summary += f"\n[Full output: {msg['_output_at']} (read_file reads it).]"
+                        result.append({**msg, "content": summary, "_compacted": True})
+                        continue
+                    if failure is not None:  # nothing is marked once a call has failed
+                        result.append(msg)
+                        continue
+                    # Small result: keep verbatim, but mark so we don't re-check it.
+                    result.append({**msg, "_compacted": True})
+                    continue
+
+            result.append(msg)
 
     # A round is marked cut when it lies wholly before the first failure and its results are
     # all summaries or small: what a failed pass did not buy it does not mark, so the next
@@ -2237,6 +2274,8 @@ async def apply_compaction(
     llm_manager: Any,
     notify: Optional[Any] = None,
     round_idx: int = 0,
+    stop_event: Optional[asyncio.Event] = None,
+    kill_event: Optional[asyncio.Event] = None,
 ) -> List[Dict[str, Any]]:
     """Decide whether/how to compact this round and return the (maybe) compacted list.
 
@@ -2304,14 +2343,21 @@ async def apply_compaction(
     )
 
     if state.fail_streak < state.max_fails:
+        if _turn_stopped(stop_event, kill_event):
+            log.info("ADR-033 compaction skipped: turn stopped by user (round=%d)", round_idx)
+            return messages
         try:
             out = await compact_tool_history_llm(
                 messages, llm_manager, state.provider, keep_recent=keep_after,
+                stop_event=stop_event, kill_event=kill_event,
             )
             state.fail_streak = 0
             log.debug("ADR-033 compaction: done (round=%d, usage was %.1f%%)", round_idx, ratio * 100)
             return _note_cut(state, messages, out,
                              round_idx=round_idx, reason="summary", kept=keep_after)
+        except TakenOutOfTheCardQueue:
+            log.info("ADR-033 compaction stopped by user (round=%d)", round_idx)
+            return messages
         except Exception as e:
             # Summaries already bought stay in the transcript (marked, so the
             # next batch skips them); the ladder below treats only the rest.

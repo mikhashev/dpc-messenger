@@ -3086,7 +3086,32 @@ async def run_llm_loop(
                 llm_manager=_compaction_llm,
                 notify=lambda m: emit_progress(m, None, round_idx),
                 round_idx=round_idx,
+                stop_event=stop_event,
+                kill_event=kill_event,
             )
+            _compaction_hold = current_card_hold()
+            if ((stop_event and stop_event.is_set())
+                    or (kill_event and kill_event.is_set())
+                    or (_compaction_hold is not None and _compaction_hold.taken_out)):
+                log.info("Agent stopped by user during compaction before round %d", round_idx)
+                llm_trace["stopped_by_user"] = True
+                llm_trace["accumulated_tool_calls"] = list(_accumulated_tool_calls)
+                stopped_text = f"⚠️ Stopped by user after {round_idx - 1} rounds."
+                if round_idx == 1:
+                    _say_stop_note(emit_progress, "before_round_1", round_idx)
+                    llm_trace["turn_end"] = _user_stop_end(kill_event)
+                    return _with_the_words((stopped_text, accumulated_usage, llm_trace))
+                return _with_the_words(await _finalize_after_user_stop(
+                    messages, llm, on_stream_chunk, conversation_id,
+                    accumulated_usage, llm_trace, stopped_text,
+                    task_id=task_id, tools=tool_schemas,
+                    reasoning_effort=reasoning_effort,
+                    observe_request=_observe_request,
+                    keep_unexecuted=_keep_unexecuted,
+                    kill_event=kill_event,
+                    window=ctx.state.context_window,
+                    emit_progress=emit_progress, round_idx=round_idx,
+                ))
             ctx.state.cut_this_round = messages is not before_the_cut
             if messages is not before_the_cut and next_prompt_tokens > 0:
                 # What the cut took out of the prompt, by the same estimate that projected it
