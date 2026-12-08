@@ -77,7 +77,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from ..action_ledger import record_and_log
+from ..action_ledger import RepeatCollapser, record_and_log
 from ..conversation_paths import is_file_inside, store_files_dirs
 
 logger = logging.getLogger(__name__)
@@ -281,6 +281,18 @@ class FileRequests:
         self._served: Dict[tuple, float] = {}
         # (resolved path, size, mtime_ns) -> its SHA-256 (holder side); HASH_CACHE_ENTRIES
         self._hashes: "OrderedDict[Tuple[str, int, int], str]" = OrderedDict()
+        self._denial_collapser = RepeatCollapser()
+
+    def _get_denial_collapser(self) -> RepeatCollapser:
+        collapser = self.__dict__.get("_denial_collapser")
+        if collapser is None:
+            collapser = RepeatCollapser()
+            self._denial_collapser = collapser
+        return collapser
+
+    def flush_denial_collapser(self) -> List[Dict[str, Any]]:
+        """Flush buffered repeated rate-limit rows on shutdown."""
+        return self._get_denial_collapser().flush_all()
 
     # --- shared ------------------------------------------------------------
 
@@ -945,7 +957,7 @@ class FileRequests:
         if not request_id:
             return
         if self._too_many(node_id):
-            record_and_log(
+            self._get_denial_collapser().record_and_log(
                 logger,
                 level=logging.WARNING,
                 who=node_id,

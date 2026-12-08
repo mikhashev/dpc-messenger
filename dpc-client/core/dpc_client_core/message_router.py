@@ -5,8 +5,8 @@ Routes incoming P2P messages to appropriate handlers based on command type.
 """
 
 import logging
-from typing import Dict, Optional, Any
-from .action_ledger import record_and_log
+from typing import Dict, List, Optional, Any
+from .action_ledger import RepeatCollapser, record_and_log
 from .message_handlers import MessageHandler
 
 logger = logging.getLogger(__name__)
@@ -34,6 +34,23 @@ class MessageRouter:
         self._handlers: Dict[str, MessageHandler] = {}
         #: Per-command counters for BULK_COMMANDS, process-lifetime.
         self._bulk_seen: Dict[str, int] = {}
+        self._denial_collapser = RepeatCollapser()
+
+    def _get_denial_collapser(self) -> RepeatCollapser:
+        collapser = self.__dict__.get("_denial_collapser")
+        if collapser is None:
+            collapser = RepeatCollapser()
+            self._denial_collapser = collapser
+        return collapser
+
+    def flush_denial_collapser(self) -> List[Dict[str, Any]]:
+        """Flush buffered repeated denial/ignored-command rows on shutdown."""
+        emitted = self._get_denial_collapser().flush_all()
+        for handler in self._handlers.values():
+            flush_fn = getattr(handler, "flush_denial_collapser", None)
+            if callable(flush_fn):
+                emitted.extend(flush_fn())
+        return emitted
 
     def register_handler(self, handler: MessageHandler):
         """
@@ -74,7 +91,7 @@ class MessageRouter:
 
         if command not in self._handlers:
             logger.warning("Unknown P2P message command: %s from %s", command, sender_node_id)
-            record_and_log(
+            self._get_denial_collapser().record_and_log(
                 logger,
                 level=logging.WARNING,
                 who=sender_node_id or "unknown",

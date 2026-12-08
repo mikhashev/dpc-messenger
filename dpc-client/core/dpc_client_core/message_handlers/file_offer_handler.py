@@ -1,10 +1,10 @@
 """Handler for FILE_OFFER command with image/voice/file metadata - P2P attachment transfers."""
 
 import logging
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 from pathlib import Path
 from . import MessageHandler
-from ..action_ledger import record_and_log
+from ..action_ledger import RepeatCollapser, record_and_log
 
 
 class FileOfferHandler(MessageHandler):
@@ -21,6 +21,21 @@ class FileOfferHandler(MessageHandler):
     - voice_offer_received: For voice messages (with duration)
     - file_transfer_offered: For regular files
     """
+
+    def __init__(self, service):
+        super().__init__(service)
+        self._denial_collapser = RepeatCollapser()
+
+    def _get_denial_collapser(self) -> RepeatCollapser:
+        collapser = self.__dict__.get("_denial_collapser")
+        if collapser is None:
+            collapser = RepeatCollapser()
+            self._denial_collapser = collapser
+        return collapser
+
+    def flush_denial_collapser(self) -> List[Dict[str, Any]]:
+        """Flush buffered repeated denial rows on shutdown."""
+        return self._get_denial_collapser().flush_all()
 
     @property
     def command_name(self) -> str:
@@ -225,7 +240,7 @@ class FileOfferHandler(MessageHandler):
             self.logger.warning(
                 f"{transfer_type} transfer denied by firewall from {sender_node_id}: {denial_reason}"
             )
-            record_and_log(
+            self._get_denial_collapser().record_and_log(
                 self.logger,
                 level=logging.WARNING,
                 who=sender_node_id,
@@ -260,23 +275,6 @@ class FileOfferHandler(MessageHandler):
                     open_request, sender_node_id, str(denial_reason or "firewall_denied"))
             return None
 
-        record_and_log(
-            self.logger,
-            who=sender_node_id,
-            surface="p2p",
-            action="file_offer",
-            target=filename or str(transfer_id),
-            correlation_id=transfer_id,
-            outcome="ok" if not awaiting_permission else "attempt",
-            meta={
-                "rule": f"file_transfer.{decision.basis}",
-                "decision": decision.outcome,
-                "size_bytes": size_bytes,
-                "mime_type": mime_type,
-                "group_id": group_id,
-            },
-        )
-
         # A group file this node already has comes back on every relay of a
         # full mesh. Refused out loud, so the relaying node frees its upload:
         # an offer nobody answers holds one of its upload slots for good.
@@ -308,6 +306,24 @@ class FileOfferHandler(MessageHandler):
             from ..managers.file_transfer_manager import FILE_SIGNATURE_REJECTED_REASON
             self.logger.warning(f"Offer {transfer_id} of {filename} from {sender_node_id}: "
                                 f"its file description is rejected ({why}); refused")
+            self._get_denial_collapser().record_and_log(
+                self.logger,
+                level=logging.WARNING,
+                who=sender_node_id,
+                surface="p2p",
+                action="file_offer",
+                target=filename or str(transfer_id),
+                correlation_id=transfer_id,
+                outcome="denied",
+                reason="file_description_rejected",
+                meta={
+                    "rule": f"file_transfer.{decision.basis}",
+                    "detail": str(why or "rejected")[:120],
+                    "size_bytes": size_bytes,
+                    "mime_type": mime_type,
+                    "group_id": group_id,
+                },
+            )
             await file_transfer_manager._send_file_cancel(
                 sender_node_id, transfer_id, FILE_SIGNATURE_REJECTED_REASON
             )
@@ -342,6 +358,23 @@ class FileOfferHandler(MessageHandler):
                     f"new offer is {transfer_id})"
                 )
                 return None
+
+        record_and_log(
+            self.logger,
+            who=sender_node_id,
+            surface="p2p",
+            action="file_offer",
+            target=filename or str(transfer_id),
+            correlation_id=transfer_id,
+            outcome="ok" if not awaiting_permission else "attempt",
+            meta={
+                "rule": f"file_transfer.{decision.basis}",
+                "decision": decision.outcome,
+                "size_bytes": size_bytes,
+                "mime_type": mime_type,
+                "group_id": group_id,
+            },
+        )
 
         # Get sender name for UI display
         sender_name = self.service.peer_metadata.get(sender_node_id, {}).get("name") or sender_node_id

@@ -32,7 +32,7 @@ from .firewall import (
     onward_sharing_refusal,
 )
 from .node_ledger import ENGINE_FIELDS, NodeLedger, default_ledger, response_counts, tariff_amount_for, usage_row
-from .action_ledger import record_and_log
+from .action_ledger import RepeatCollapser, record_and_log
 from .guest_vendor_quota import guest_vendor_quota_refusal
 
 logger = logging.getLogger(__name__)
@@ -150,6 +150,18 @@ class P2PCoordinator:
         # The default alias last said to be inferred from list order, so the
         # line is written once per value rather than once per request.
         self._inferred_default_logged: Optional[str] = None
+        self._denial_collapser = RepeatCollapser()
+
+    def _get_denial_collapser(self) -> RepeatCollapser:
+        collapser = self.__dict__.get("_denial_collapser")
+        if collapser is None:
+            collapser = RepeatCollapser()
+            self._denial_collapser = collapser
+        return collapser
+
+    def flush_denial_collapser(self) -> List[Dict[str, Any]]:
+        """Flush buffered repeated denial rows on shutdown."""
+        return self._get_denial_collapser().flush_all()
 
     async def connect_via_uri(self, uri: str):
         """
@@ -836,7 +848,7 @@ class P2PCoordinator:
             "Peer %s refused for %s: the request arrived over %s, and the peer's "
             "key is proved only on direct TLS (ADR-041 D2)", peer_id, door, over,
         )
-        record_and_log(
+        self._get_denial_collapser().record_and_log(
             logger,
             level=logging.WARNING,
             who=peer_id,
@@ -1435,7 +1447,7 @@ class P2PCoordinator:
 
         if not self.service.firewall.can_request_transcription(peer_id, model):
             logger.warning("Access denied: %s cannot request transcription%s", peer_id, f" for model {model}" if model else "")
-            record_and_log(
+            self._get_denial_collapser().record_and_log(
                 logger,
                 level=logging.WARNING,
                 who=peer_id,

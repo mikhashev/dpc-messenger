@@ -2482,6 +2482,18 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         except Exception as e:
             logger.error("Process registry verification failed: %s", e, exc_info=True)
 
+        # Flush P2P denial collapsers so buffered repeat summaries hit disk on shutdown
+        for component in (
+            getattr(self, "message_router", None),
+            getattr(self, "p2p_coordinator", None),
+            getattr(getattr(self, "file_transfer_manager", None), "file_requests", None),
+        ):
+            if component is not None and hasattr(component, "flush_denial_collapser"):
+                try:
+                    component.flush_denial_collapser()
+                except Exception as e:
+                    logger.warning("Failed to flush denial collapser on %s: %s", type(component).__name__, e)
+
         # Shutdown core components
         await self.p2p_manager.shutdown_all()
         await self.local_api.stop()

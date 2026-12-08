@@ -217,7 +217,7 @@ async def test_file_offer_and_file_request_disclosures_keep_full_node_id(
     }
     await handler.handle(PEER_FULL, {**base_payload, "transfer_id": "t-deny"})
     await handler.handle(PEER_FULL, {**base_payload, "transfer_id": "t-ask"})
-    await handler.handle(PEER_FULL, {**base_payload, "transfer_id": "t-allow"})
+    await handler.handle(PEER_FULL, {**base_payload, "transfer_id": "t-allow", "filename": "allowed.txt"})
 
     # FILE_REQUEST: disclosure + rate limit neighbor with full node_id in INFO logs
     sample = tmp_path / "shared.txt"
@@ -365,4 +365,166 @@ async def test_consensus_group_manager_and_unknown_command_audits(
     ]
     assert rows[4]["target"] == "WEIRD_CMD"
     assert rows[4]["reason"] == "unregistered_command"
+    _assert_no_forbidden_keys(rows)
+
+
+@pytest.mark.asyncio
+async def test_p2p_denials_collapse_per_peer_and_flush_on_stop(tmp_path: Path):
+    import base64
+    from dpc_client_core.signing import FILE_REJECTED
+
+    peer_other = "dpc-node-" + "d" * 32
+
+    # 1. MessageRouter: 5 unknown commands from one peer -> 2 rows after flush (repeats=4),
+    # plus a separate peer keeps its own rows; also flushes registered FileOfferHandler.
+    router = MessageRouter()
+    for i in range(5):
+        await router.route_message(PEER_FULL, {"command": f"SPAM_{i}", "payload": {}})
+    for i in range(2):
+        await router.route_message(peer_other, {"command": f"OTHER_{i}", "payload": {}})
+
+    assert len(_rows()) == 2  # one opening row per peer before flush
+    flushed = router.flush_denial_collapser()
+    assert len(flushed) == 2
+    rows = _rows()
+    full_rows = [r for r in rows if r["who"] == PEER_FULL and r["action"] == "unknown_command"]
+    other_rows = [r for r in rows if r["who"] == peer_other and r["action"] == "unknown_command"]
+    assert len(full_rows) == 2
+    assert full_rows[1]["meta"]["repeats"] == 4
+    assert len(other_rows) == 2
+    assert other_rows[1]["meta"]["repeats"] == 1
+
+    # 2. P2PCoordinator: refuse_unproved_* and remote_transcription denied collapse & flush
+    fw = _make_firewall(tmp_path)
+    p2p_mgr = SimpleNamespace(peers={}, send_message_to_peer=AsyncMock())
+    svc = SimpleNamespace(
+        firewall=fw,
+        p2p_manager=p2p_mgr,
+        hub_client=None,
+        llm_manager=SimpleNamespace(providers={}, config={}),
+        conversation_monitors={},
+    )
+    coord = P2PCoordinator(service=svc)
+    for idx in range(3):
+        await coord._refuse_unproved_peer(
+            PEER_FULL, f"req-unp-{idx}", door="inference", build_response=lambda **kw: kw
+        )
+    p2p_mgr.peers[peer_other] = SimpleNamespace(connection_type="direct_tls", peer_cert_verified=True)
+    for idx in range(3):
+        await coord.handle_transcription_request(
+            peer_other, f"req-tr-{idx}", base64.b64encode(b"RIFFdata").decode("ascii"), "audio/wav"
+        )
+    coord.flush_denial_collapser()
+    rows = _rows()
+    unp_rows = [r for r in rows if r["action"] == "refuse_unproved_inference"]
+    tr_rows = [r for r in rows if r["action"] == "remote_transcription" and r["outcome"] == "denied"]
+    assert len(unp_rows) == 2 and unp_rows[1]["meta"]["repeats"] == 2
+    assert len(tr_rows) == 2 and tr_rows[1]["meta"]["repeats"] == 2
+
+    # 3. FileRequests: rate_limited collapses & flushes
+    req_mgr = FileRequests(
+        SimpleNamespace(
+            p2p_manager=SimpleNamespace(node_id=SELF_NODE, send_message_to_peer=AsyncMock()),
+            send_file=AsyncMock(),
+        )
+    )
+    req_mgr._too_many = lambda nid: True
+    for idx in range(4):
+        await req_mgr.handle_request(PEER_FULL, {"request_id": f"rl-{idx}"})
+    req_mgr.flush_denial_collapser()
+    rl_rows = [r for r in _rows() if r["action"] == "file_request" and r["outcome"] == "rate_limited"]
+    assert len(rl_rows) == 2 and rl_rows[1]["meta"]["repeats"] == 3
+
+    # 4. FileOfferHandler: firewall-denied & rejected description collapse and flush via router
+    ftm = SimpleNamespace(
+        file_requests=None,
+        active_transfers={},
+        _file_transfer_decision=AsyncMock(return_value=FileTransferDecision(FILE_TRANSFER_DENY, "Blocked", "node")),
+        _send_file_cancel=AsyncMock(),
+        holds_group_file=lambda *a, **k: False,
+        offer_file_description=lambda *a, **k: (None, FILE_REJECTED, "bad sig"),
+    )
+    offer_svc = SimpleNamespace(
+        file_transfer_manager=ftm,
+        p2p_manager=SimpleNamespace(send_message_to_peer=AsyncMock()),
+        peer_metadata={},
+        group_manager=SimpleNamespace(get_group=lambda gid: None),
+        local_api=SimpleNamespace(broadcast_event=AsyncMock()),
+    )
+    offer_handler = FileOfferHandler(offer_svc)
+    router.register_handler(offer_handler)
+    for idx in range(3):
+        await offer_handler.handle(
+            PEER_FULL,
+            {"transfer_id": f"fo-{idx}", "filename": "bad.bin", "size_bytes": 10, "hash": "h", "mime_type": "application/octet-stream", "chunk_size": 64},
+        )
+    router.flush_denial_collapser()
+    fo_rows = [r for r in _rows() if r["action"] == "file_offer" and r["outcome"] == "denied"]
+    assert len(fo_rows) == 2 and fo_rows[1]["meta"]["repeats"] == 2
+    _assert_no_forbidden_keys(_rows())
+
+
+@pytest.mark.asyncio
+async def test_file_offer_already_received_and_rejected_description():
+    from dpc_client_core.signing import FILE_REJECTED
+
+    group_id = "group-1234567890ab"
+    group_obj = SimpleNamespace(group_id=group_id, members=[SELF_NODE, PEER_FULL])
+    already_held = True
+
+    ftm = SimpleNamespace(
+        file_requests=None,
+        active_transfers={},
+        _file_transfer_decision=AsyncMock(return_value=FileTransferDecision(FILE_TRANSFER_ALLOW, "", "group")),
+        _send_file_cancel=AsyncMock(),
+        holds_group_file=lambda *a, **k: already_held,
+        offer_file_description=lambda *a, **k: (None, "none", None),
+        accept_transfer=AsyncMock(),
+        begin_waiting_for_answer=lambda *a, **k: None,
+        begin_receiving=lambda *a, **k: None,
+    )
+    svc = SimpleNamespace(
+        file_transfer_manager=ftm,
+        p2p_manager=SimpleNamespace(send_message_to_peer=AsyncMock()),
+        peer_metadata={},
+        group_manager=SimpleNamespace(get_group=lambda gid: group_obj if gid == group_id else None),
+        local_api=SimpleNamespace(broadcast_event=AsyncMock()),
+    )
+    handler = FileOfferHandler(svc)
+    payload = {
+        "transfer_id": "t-dup-1",
+        "filename": "photo.png",
+        "size_bytes": 64,
+        "hash": "h123",
+        "mime_type": "text/plain",
+        "chunk_size": 64,
+        "group_id": group_id,
+        "message_id": "msg-1",
+        "sender_node_id": PEER_FULL,
+    }
+
+    # Already received group file -> FILE_CANCEL sent, zero ok rows
+    await handler.handle(PEER_FULL, payload)
+    ftm._send_file_cancel.assert_awaited_once()
+    assert [r for r in _rows() if r["action"] == "file_offer" and r["outcome"] == "ok"] == []
+
+    # Neighbor case: first arrival -> ok row written
+    already_held = False
+    await handler.handle(PEER_FULL, {**payload, "transfer_id": "t-first-1"})
+    ok_rows = [r for r in _rows() if r["action"] == "file_offer" and r["outcome"] == "ok"]
+    assert len(ok_rows) == 1
+    assert ok_rows[0]["meta"]["rule"] == "file_transfer.group"
+
+    # Rejected signed description -> 0 new ok rows, collapsed denied row with file_description_rejected
+    ftm.offer_file_description = lambda *a, **k: (None, FILE_REJECTED, "signature invalid")
+    await handler.handle(PEER_FULL, {**payload, "transfer_id": "t-rej-1", "filename": "rej1.txt"})
+    await handler.handle(PEER_FULL, {**payload, "transfer_id": "t-rej-2", "filename": "rej2.txt"})
+    handler.flush_denial_collapser()
+
+    rows = _rows()
+    assert len([r for r in rows if r["action"] == "file_offer" and r["outcome"] == "ok"]) == 1
+    rej_rows = [r for r in rows if r["action"] == "file_offer" and r["outcome"] == "denied"]
+    assert len(rej_rows) == 2
+    assert rej_rows[0]["reason"] == "file_description_rejected"
+    assert rej_rows[1]["meta"]["repeats"] == 1
     _assert_no_forbidden_keys(rows)
