@@ -1,8 +1,8 @@
-# DPTP Specification: D-PC Transfer Protocol v1.17
+# DPTP Specification: D-PC Transfer Protocol v1.18
 
-**Version:** 1.17
+**Version:** 1.18
 **Status:** Draft / PoC
-**Date:** November 2026
+**Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
 
 ## 1. Overview
@@ -1084,6 +1084,177 @@ Notifies all participants of voting outcome after all votes are collected or the
 - **Revision Needed**: More "request_changes" than "reject" votes
 - **Abstention**: A participant that cannot judge the proposal — it does not hold the messages the extraction read — answers `"abstain"` with a mandatory `comment` giving the reason. An abstention stays in the denominator, so it cannot approve and it does not pretend to; with two or three participants it is enough to stop the commit on its own.
 - **Timeout**: Deadline reached with participants still unanswered. **A timeout never approves**: the proposal ends as `"timeout"` and the knowledge is not written. Otherwise the rule above could be bypassed by waiting, which is how two commits were applied on one voice of two on 2026-09-06 and 2026-09-07.
+
+---
+
+#### COMMIT_SIGNED
+
+A node's signature over a commit it has applied, sent so every copy of the commit
+accumulates the participants' signatures (v1.18 documents it; it has been live since the
+commit-integrity work of ADR-036).
+
+**Sent by:** each node, after it applied a commit it attests: one it minted from a proposal
+it voted on, or a received one whose provenance was `verified` and which it judged
+(`knowledge_service.py`, `_on_commit_signed`). Not sent for a commit applied without a
+judgement or with an unverified provenance. Sent to every participant except itself.
+
+**Format:**
+```json
+{
+  "command": "COMMIT_SIGNED",
+  "payload": {
+    "commit_id": "commit-3f2a9c1d0b7e4a65",
+    "commit_hash": "3f2a9c1d0b7e4a65…(64 hex characters)",
+    "node_id": "dpc-node-alice",
+    "signature": "base64-encoded RSA-PSS signature",
+    "conversation_id": "group-0a52389f2bb6"
+  }
+}
+```
+
+**Fields:**
+- `commit_id` (string, required): The commit the signature covers
+- `commit_hash` (string, required): The SHA-256 hash the signature was made over
+- `node_id` (string, optional): The signer; the sending node when absent
+- `signature` (string, required): Base64 RSA-PSS (SHA-256, MGF1, maximum salt) over the
+  UTF-8 bytes of `commit_hash`, as `CommitSigner.sign_commit` makes it
+- `conversation_id` (string, optional, v1.18): The commit's chat. A receiver looks for a
+  `group-` commit in that group's folder, `conversations/<group folder>/knowledge/`
+  (ADR-056); without it the receiver looks in `~/.dpc/knowledge`, so a group commit
+  signed by an older node is not recorded on a v1.18 node
+
+**Receiver:**
+- A message missing `commit_id`, `commit_hash` or `signature` is dropped.
+- The signature is checked against the signer's certificate: one that does not hold is
+  refused; one whose certificate is not cached is stored as unverified.
+- The commit's file is found by its `commit_id` (see `conversation_id`); none found, nothing
+  is stored. A `commit_hash` other than the one in the file's frontmatter is refused.
+- The signature is added to the file's `signatures`; the rest of the frontmatter, its
+  `conversation_id` and `group` block included, is written back unchanged.
+- Relayed once per `(commit_id, signer)` to the members of a group chat for which this node
+  holds a voting session naming the sender as a participant.
+
+**Response:** None.
+
+**Additive:** an older receiver ignores `conversation_id`.
+
+---
+
+#### COMMIT_ACK
+
+A node's confirmation that it applied a commit, so the commit's minter can tell which
+participants hold it (v1.18 documents it).
+
+**Sent by:** each node after every successful apply (`knowledge_service.py`,
+`_on_commit_ack`), to every participant except itself; and by a node that receives an
+`APPLY_KNOWLEDGE_COMMIT` for a commit it already holds (v1.18), since the retransmit means
+its first ACK did not arrive.
+
+**Format:**
+```json
+{
+  "command": "COMMIT_ACK",
+  "payload": {
+    "commit_id": "commit-3f2a9c1d0b7e4a65",
+    "node_id": "dpc-node-bob",
+    "participants": ["dpc-node-alice", "dpc-node-bob"]
+  }
+}
+```
+
+**Fields:**
+- `commit_id` (string, required): The commit that was applied
+- `node_id` (string, optional): The node that applied it; the sending node when absent
+- `participants` (array, optional): The commit's participants, so a receiver can tell when
+  every one of them has confirmed
+
+**Receiver:** records the ACK; when every participant has confirmed, logs the convergence.
+Relayed once per `(commit_id, node_id)` to the participants this node is connected to,
+except itself and the sender. A minter that has not heard from a participant 60 s after its
+own apply sends that participant the commit (`APPLY_KNOWLEDGE_COMMIT`).
+
+**Response:** None.
+
+---
+
+#### APPLY_KNOWLEDGE_COMMIT
+
+The whole of an approved commit, sent to a participant that never confirmed it (v1.18
+documents it).
+
+**Sent by:** the node that minted a commit from its own proposal, once, to each participant
+that sent no `COMMIT_ACK` within 60 s of its apply (`consensus_manager.py`,
+`arm_ack_retransmit`). A node that applied a commit it received does not retransmit it.
+
+**Format:** the commit as `KnowledgeCommit.to_dict()` writes it:
+```json
+{
+  "command": "APPLY_KNOWLEDGE_COMMIT",
+  "payload": {
+    "commit_id": "commit-3f2a9c1d0b7e4a65",
+    "parent_commit_id": "commit-0123456789abcdef",
+    "proposal_id": "prop-abc123",
+    "summary": "Environmental storytelling principles",
+    "description": "Approved by 2/2 participants",
+    "topic": "game_design",
+    "entries": [{"content": "…", "tags": ["game_design"], "source": {"type": "ai_summary"}, "…": "…"}],
+    "conversation_id": "group-0a52389f2bb6",
+    "participants": ["dpc-node-alice", "dpc-node-bob"],
+    "proposed_by": "dpc-node-alice",
+    "initiated_by": "user_request",
+    "timestamp": "2026-12-08T10:00:00+00:00",
+    "consensus_type": "unanimous",
+    "approved_by": ["dpc-node-alice", "dpc-node-bob"],
+    "rejected_by": [],
+    "vote_comments": {},
+    "cultural_perspectives_considered": [],
+    "confidence_score": 0.9,
+    "sources_cited": [],
+    "dissenting_opinion": null,
+    "extraction_model": "llama3.1:70b",
+    "extraction_host": "dpc-node-alice",
+    "commit_hash": "3f2a9c1d0b7e4a65…(64 hex characters)",
+    "signatures": {"dpc-node-alice": "base64-encoded RSA-PSS signature"}
+  }
+}
+```
+
+**Fields:** those of the commit. The ones a receiver depends on:
+- `commit_id` (string, required): `commit-` and the first 16 hex characters of `commit_hash`
+- `commit_hash` (string, required): SHA-256 of the canonical JSON of the commit
+  (`commit_integrity.compute_canonical_json`: parent, timestamp, topic, summary,
+  description, entries, participants, approved_by, rejected_by, cultural perspectives,
+  confidence). `conversation_id` is not part of it
+- `conversation_id` (string, required): The chat the commit was approved in
+- `participants` (array, required): The roster that voted
+- `entries` (array, required): Knowledge entries as in PROPOSE_KNOWLEDGE_COMMIT, each with
+  its `source`
+- `signatures` (object, optional): node id → base64 signature over `commit_hash`
+
+**Receiver** (`message_handlers/knowledge_handler.py`, `ApplyKnowledgeCommitHandler`):
+1. Without `commit_id`, dropped.
+2. Refused unless the chat is one this node shares with the sender — a group whose roster
+   here lists both, or the 1:1 chat with one of the owner's own nodes (ADR-053 point 3) —
+   and the commit's `participants` name this node.
+3. For a `group-` commit, refused unless its `participants` are that group's roster on this
+   node (v1.18, ADR-056 Decision 8): the hash does not cover `conversation_id`, so without
+   this a peer in two groups could file one group's commit into the other. The proposal
+   path applies the same rule to PROPOSE_KNOWLEDGE_COMMIT.
+4. A commit already applied here — for a `group-` commit, a file `*_<commit_id>.md` in the
+   group's folder (v1.18); for any other, an entry in the local commit history — is not
+   written again and is answered with `COMMIT_ACK` (v1.18).
+5. Provenance is checked (ADR-036): a hash that does not match the content, or a signature
+   that does not hold, refuses the commit; a signer whose certificate is not cached is
+   asked for with CERT_REQUEST.
+6. A commit of a proposal this node did not vote on waits for the owner's approval card,
+   60 s; no answer or a refusal leaves it unapplied (ADR-053 point 3).
+7. Applied with its provenance verdict as `provenance`, signed with this node's key only
+   when the verdict is `verified` and this node judged the proposal. A `group-` commit is
+   written to `conversations/<group folder>/knowledge/` and leaves `personal.json` as it
+   was (v1.18, ADR-056); an unsafe group id writes nothing. Any other commit is written to
+   `~/.dpc/knowledge` and recorded in `personal.json`.
+
+**Response:** `COMMIT_ACK` and, when attested, `COMMIT_SIGNED`, as after any apply.
 
 ---
 
@@ -4107,6 +4278,18 @@ DPTP is designed to be extensible. New commands can be added by:
 - **Privacy Rules Format**: Firewall configuration - See `~/.dpc/privacy_rules.json`
 
 ## 9. Changelog
+
+### v1.18 (December 2026)
+- **§3.7 COMMIT_SIGNED, COMMIT_ACK, APPLY_KNOWLEDGE_COMMIT** — the three commands were live
+  in the code and absent from this spec; written here as the code builds and handles them
+  (ADR-056 Decision 11). With them, ADR-056's write path for **group knowledge**: a commit
+  approved in a group chat is written to `conversations/<group folder>/knowledge/`, not to
+  `~/.dpc/knowledge` or `personal.json`. COMMIT_SIGNED gains an optional `conversation_id`
+  so a receiver finds a group commit in its group's folder; APPLY_KNOWLEDGE_COMMIT refuses a
+  group commit whose participants are not that group's roster here, and answers a commit it
+  already holds with COMMIT_ACK instead of writing it again. **Additive:** an older node
+  ignores `conversation_id`; a group commit an older node signs without it is not recorded
+  on a v1.18 node.
 
 ### v1.17 (November 2026)
 - **§4.4 File description signing, §3.11 FILE_OFFER `file_description`, FILE_CANCEL

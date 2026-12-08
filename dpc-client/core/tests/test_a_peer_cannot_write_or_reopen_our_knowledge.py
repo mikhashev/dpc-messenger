@@ -346,7 +346,8 @@ def home(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_the_same_commit_applied_twice_is_written_once(home, monkeypatch):
+@pytest.mark.parametrize("chat", [GROUP, PEER])
+async def test_the_same_commit_applied_twice_is_written_once(chat, home, monkeypatch):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     key_path = home / "node.key"
     key_path.write_bytes(key.private_bytes(
@@ -364,7 +365,7 @@ async def test_the_same_commit_applied_twice_is_written_once(home, monkeypatch):
 
     def _fresh():
         return KnowledgeCommit(
-            topic="hardware", summary="12 GB", conversation_id=GROUP,
+            topic="hardware", summary="12 GB", conversation_id=chat,
             entries=[KnowledgeEntry(content="12 GB VRAM", tags=["gpu"],
                                     source=KnowledgeSource(type="ai_summary"))],
             participants=[ME, PEER], approved_by=[ME, PEER], proposed_by=ME,
@@ -377,6 +378,11 @@ async def test_the_same_commit_applied_twice_is_written_once(home, monkeypatch):
     assert await manager._apply_commit(_fresh()) is True
     second = pcm.load_context()
 
-    assert len(second.commit_history) == len(first.commit_history) == 1
-    assert second.knowledge["hardware"].version == first.knowledge["hardware"].version
+    if chat == GROUP:
+        # A group commit's record is its file in the group's folder (ADR-056).
+        assert len(list((home / "conversations" / GROUP / "knowledge").glob("*.md"))) == 1
+        assert second.commit_history == first.commit_history == []
+    else:
+        assert len(second.commit_history) == len(first.commit_history) == 1
+        assert second.knowledge["hardware"].version == first.knowledge["hardware"].version
     assert applied.await_count == 1

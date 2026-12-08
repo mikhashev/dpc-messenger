@@ -28,7 +28,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .consensus_manager import ConsensusManager
+from .consensus_manager import ConsensusManager, group_knowledge_dir, is_group_commit
 from .conversation_monitor import ConversationMonitor, Message as ConvMessage
 from . import ai_chats, conversation_paths, knowledge_routing
 from dpc_protocol.pcm_core import PCMCore
@@ -1764,12 +1764,18 @@ class KnowledgeService:
 
     async def _on_commit_approved(self, commit) -> None:
         """Notify the UI that consensus was reached and the commit was approved."""
+        is_group = is_group_commit(commit.conversation_id)
+        markdown_file = None
         try:
             # Store result for agent store-and-poll (get_proposal_result tool)
             from dpc_protocol.markdown_manager import MarkdownKnowledgeManager
-            _mkm = MarkdownKnowledgeManager()
-            safe_topic = _mkm.sanitize_filename(commit.topic or "knowledge")
+            safe_topic = MarkdownKnowledgeManager.sanitize_filename(commit.topic or "knowledge")
             markdown_file = f"knowledge/{safe_topic}_{commit.commit_id}.md"
+            if is_group:
+                # ADR-056: the file is in the group's folder, relative to the home.
+                markdown_file = (
+                    f"conversations/{group_knowledge_dir(commit.conversation_id).parent.name}"
+                    f"/knowledge/{safe_topic}_{commit.commit_id}.md")
             self.pending_results[commit.proposal_id] = {
                 "status": "approved",
                 "commit_id": commit.commit_id,
@@ -1783,6 +1789,8 @@ class KnowledgeService:
                 "summary": commit.summary,
                 "approved_by": commit.approved_by,
                 "vote_comments": commit.vote_comments,
+                # So a group's knowledge list refreshes (ADR-056 Decision 2).
+                "conversation_id": commit.conversation_id,
             })
             bridge = self._get_agent_telegram_bridge(commit.conversation_id)
             if bridge:
@@ -1801,6 +1809,12 @@ class KnowledgeService:
         # live button — which is where the second click came from. Nothing in
         # the reply depends on the index: the commit is already written and
         # applied, and this path only ever logged its failures.
+        # A group commit is not an L6 row: indexing it here would key it by bare
+        # file name; its own key and gate are ADR-056 Decision 6, not wired yet.
+        if is_group:
+            logger.info("Group commit %s is not indexed as L6 (group knowledge rows: ADR-056 D6)",
+                        commit.commit_id)
+            return
         self._start_reindex(markdown_file, commit.commit_id)
 
     def _start_reindex(self, markdown_file: str, commit_id: str) -> None:
@@ -1880,6 +1894,11 @@ class KnowledgeService:
                     )
                     monitor.message_buffer = []
                     monitor.knowledge_score = 0.0
+
+            # ADR-056 Decision 2: a group commit left personal.json as it was, so
+            # there is no new context to reload or announce.
+            if is_group_commit(commit.conversation_id):
+                return
 
             # Reload context from disk
             context = self.pcm_core.load_context()
@@ -2112,6 +2131,10 @@ class KnowledgeService:
                 "node_id": self.p2p_manager.node_id,
                 "signature": signature_b64,
             }
+            # ADR-056 Decision 8: lets the receiver find a group commit in the group's
+            # folder after a restart; an older node ignores the key.
+            if commit.conversation_id:
+                payload["conversation_id"] = commit.conversation_id
 
             participants = commit.participants or []
             for peer_id in participants:

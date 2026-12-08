@@ -406,11 +406,13 @@ async def test_a_commit_from_a_peers_proposal_names_the_peer_as_author(home, mon
 
     assert commit.commit_hash  # hashed here, as every participant hashes it
     assert list(commit.signatures) == [ME]  # we voted on it, so we attest it
-    card = next((home / "knowledge").glob(f"*{commit.commit_id}.md")).read_text(encoding="utf-8")
+    # A group commit is written beside the group's history and not into personal.json (ADR-056).
+    card = next((home / "conversations" / GROUP / "knowledge").glob(
+        f"*{commit.commit_id}.md")).read_text(encoding="utf-8")
     assert f"author: {PEER}" in card
     assert f"provenance: {PEER_PROPOSAL_ORIGIN}" in card
     assert "provenance: local" not in card
-    assert manager.pcm_core.load_context().commit_history[-1]["provenance"] == PEER_PROPOSAL_ORIGIN
+    assert manager.pcm_core.load_context().commit_history == []
 
 
 # --- helpers --------------------------------------------------------------

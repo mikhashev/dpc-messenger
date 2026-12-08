@@ -6,8 +6,10 @@ Coordinates multi-party approval with devil's advocate mechanism.
 """
 
 import asyncio
+import json
 import logging
 import random
+from pathlib import Path
 from typing import List, Dict, Optional, Callable, Any
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone, timedelta
@@ -51,6 +53,107 @@ PEER_PROPOSAL_ORIGIN = "peer_proposal"
 
 # What a finalize ends in (_build_result_payload), and so all a peer's result may say.
 RESULT_OUTCOMES = ("approved", "rejected", "revision_needed", "timeout")
+
+
+# --- group knowledge (ADR-056) ---------------------------------------------
+
+def is_group_commit(conversation_id: Any) -> bool:
+    """A commit approved in a group chat: written beside the group's history."""
+    return isinstance(conversation_id, str) and conversation_id.startswith("group-")
+
+
+def _dpc_home() -> Path:
+    """The home `~/.dpc/knowledge` is resolved against, so the owner's folder and a
+    group's folder never sit under two different homes (tests patch this one)."""
+    from dpc_protocol import markdown_manager as _mm
+    from dpc_protocol.paths import resolve_module_home
+    return resolve_module_home(_mm.DPC_HOME_DIR, _mm._INITIAL_DPC_HOME)
+
+
+def group_knowledge_dir(group_id: str) -> Path:
+    """`<conversations>/<store dir>/knowledge`; ValueError for an unsafe id."""
+    from . import conversation_paths
+    return conversation_paths.group_knowledge_dir(_dpc_home() / "conversations", group_id)
+
+
+def find_commit_file(folder: Path, commit_id: str) -> Optional[Path]:
+    """The `<topic>_<commit_id>.md` in `folder`, matched by name rather than by a
+    glob, so a commit id carrying glob characters cannot match another file."""
+    if not commit_id or not folder.is_dir():
+        return None
+    suffix = f"_{commit_id}.md"
+    for path in sorted(folder.iterdir()):
+        if path.name.endswith(suffix) and path.is_file():
+            return path
+    return None
+
+
+def _instant(value: Any) -> datetime:
+    """A frontmatter timestamp as an aware datetime; a re-rendered file holds
+    `2026-12-08 10:00:00+00:00`, a fresh one `2026-12-08T10:00:00+00:00`."""
+    if isinstance(value, datetime):
+        moment = value
+    else:
+        try:
+            moment = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        except ValueError:
+            return datetime.min.replace(tzinfo=timezone.utc)
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def folder_commits(folder: Path) -> List[Dict[str, Any]]:
+    """`{commit_id, topic, timestamp}` of every commit file in `folder`.
+
+    Read with the line parser of `commit_integrity`, which survives a topic
+    holding `: ` that a YAML parser refuses."""
+    from dpc_protocol.commit_integrity import parse_markdown_with_frontmatter
+    found: List[Dict[str, Any]] = []
+    if not folder.is_dir():
+        return found
+    for path in sorted(folder.glob("*_commit-*.md")):
+        try:
+            frontmatter, _ = parse_markdown_with_frontmatter(path)
+        except Exception as e:
+            logger.warning("Group knowledge file %s could not be read: %s", path.name, e)
+            continue
+        commit_id = frontmatter.get("commit_id")
+        if not commit_id:
+            continue
+        found.append({
+            "commit_id": str(commit_id),
+            "topic": str(frontmatter.get("topic", "")),
+            "timestamp": _instant(frontmatter.get("timestamp", "")),
+        })
+    return found
+
+
+def newest_commit_id(folder: Path) -> Optional[str]:
+    """The parent of the next commit in `folder`: ordered by (timestamp, commit_id),
+    so a tie on the timestamp is decided the same way on every node."""
+    commits = folder_commits(folder)
+    if not commits:
+        return None
+    return max(commits, key=lambda c: (c["timestamp"], c["commit_id"]))["commit_id"]
+
+
+def group_block(store_dir: Path, group_id: str) -> Optional[Dict[str, Any]]:
+    """`{group_id, members, version}` from this node's `metadata.json` of the group,
+    or None when it holds none."""
+    try:
+        data = json.loads((store_dir / "metadata.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        logger.warning("Group %s: no readable metadata.json for the commit's group block (%s)",
+                       group_id, e)
+        return None
+    try:
+        version = int(data.get("version", 1))
+    except (TypeError, ValueError):
+        version = 1
+    return {
+        "group_id": str(data.get("group_id") or group_id),
+        "members": [str(m) for m in (data.get("members") or [])],
+        "version": version,
+    }
 
 
 def _everyone_answered(session) -> bool:
@@ -149,7 +252,16 @@ class ConsensusManager:
         # Anchor parent commit to proposer's current HEAD so all nodes hash identically.
         # Without this, each node sets parent_commit_id from its own local state at apply
         # time, causing divergent commit_id values for the same logical commit.
-        if proposal.parent_commit_id is None:
+        if proposal.parent_commit_id is None and is_group_commit(proposal.conversation_id):
+            # ADR-056: a group chains in its own folder, never through personal.json,
+            # so one group's commit is never another group's parent.
+            try:
+                proposal.parent_commit_id = newest_commit_id(
+                    group_knowledge_dir(proposal.conversation_id))
+            except ValueError as e:
+                logger.warning("Proposal %s: no parent read for group %r: %s",
+                               proposal.proposal_id, proposal.conversation_id, e)
+        elif proposal.parent_commit_id is None:
             try:
                 context = self.pcm_core.load_context()
                 proposal.parent_commit_id = context.last_commit_id
@@ -699,13 +811,30 @@ class ConsensusManager:
             from dpc_protocol.crypto import load_identity
             from cryptography.hazmat.primitives import serialization
 
-            # Load current context
-            context = self.pcm_core.load_context()
+            # ADR-056: a group commit lives in the group's folder and leaves
+            # personal.json alone; resolved first, so an unsafe id writes nothing.
+            group_dir = None
+            if is_group_commit(commit.conversation_id):
+                try:
+                    group_dir = group_knowledge_dir(commit.conversation_id)
+                except ValueError as e:
+                    logger.warning(
+                        "Group commit %s (proposal %s, topic %r) not written: %s",
+                        commit.commit_id, commit.proposal_id, commit.topic, e,
+                    )
+                    if self.on_commit_apply_failed:
+                        await self.on_commit_apply_failed(commit, str(e))
+                    return False
+
+            # personal.json is read for a 1:1, agent, local_ai or Telegram commit only.
+            context = None if group_dir is not None else self.pcm_core.load_context()
 
             # 1. parent_commit_id is already set from the proposal (anchored by the proposer
             # at propose time so all nodes compute the same commit_hash). Only fall back to
-            # local context.last_commit_id if the proposal pre-dates this fix.
-            if commit.parent_commit_id is None and minted_here:
+            # local context.last_commit_id if the proposal pre-dates this fix. A group commit
+            # has no fallback: None there is the proposer's "first in this group", and a
+            # parent filled in here would mint a commit id nobody else holds.
+            if commit.parent_commit_id is None and minted_here and context is not None:
                 commit.parent_commit_id = context.last_commit_id
 
             # 2. Compute hash-based commit ID
@@ -721,7 +850,12 @@ class ConsensusManager:
             # A commit is written once. The same proposal counted again (a
             # replayed proposal, a session revived after it closed) mints the
             # same id, and applying it twice would duplicate the topic's entries.
-            if any(e.get('commit_id') == commit.commit_id for e in (context.commit_history or [])):
+            if group_dir is not None:
+                already = find_commit_file(group_dir, commit.commit_id) is not None
+            else:
+                already = any(e.get('commit_id') == commit.commit_id
+                              for e in (context.commit_history or []))
+            if already:
                 logger.warning(
                     "Commit %s is already applied here — not applying it again",
                     commit.commit_id,
@@ -744,8 +878,14 @@ class ConsensusManager:
 
             # 4. Add or update topic
             topic_name = commit.topic
+            from dpc_protocol.pcm_core import Topic
 
-            if topic_name in context.knowledge:
+            if group_dir is not None:
+                # The topic's version counts this group's commits of that topic only.
+                same_topic = sum(1 for c in folder_commits(group_dir) if c["topic"] == topic_name)
+                topic = Topic(summary=commit.summary, entries=commit.entries,
+                              version=same_topic + 1)
+            elif topic_name in context.knowledge:
                 # Update existing topic
                 topic = context.knowledge[topic_name]
                 topic.entries.extend(commit.entries)
@@ -753,39 +893,41 @@ class ConsensusManager:
                 topic.last_modified = datetime.now(timezone.utc).isoformat()
             else:
                 # Create new topic
-                from dpc_protocol.pcm_core import Topic
                 context.knowledge[topic_name] = Topic(
                     summary=commit.summary,
                     entries=commit.entries,
                     version=1
                 )
 
-            topic = context.knowledge[topic_name]
+            if group_dir is None:
+                topic = context.knowledge[topic_name]
 
-            # 5. Update context metadata
-            context.version += 1
-            context.last_commit_id = commit.commit_id
-            context.last_commit_message = commit.summary
-            context.last_commit_timestamp = commit.timestamp
+                # 5. Update context metadata
+                context.version += 1
+                context.last_commit_id = commit.commit_id
+                context.last_commit_message = commit.summary
+                context.last_commit_timestamp = commit.timestamp
 
-            # 6. Add to commit history with cryptographic fields and parent tracking
-            context.commit_history.append({
-                'commit_id': commit.commit_id,
-                'commit_hash': commit.commit_hash,
-                'parent_commit_id': commit.parent_commit_id,  # Track commit ancestry
-                'timestamp': commit.timestamp,
-                'message': commit.summary,
-                'participants': commit.participants,
-                'consensus': commit.consensus_type,
-                'approved_by': commit.approved_by,
-                'signatures': commit.signatures,
-                'provenance': origin
-            })
+                # 6. Add to commit history with cryptographic fields and parent tracking
+                context.commit_history.append({
+                    'commit_id': commit.commit_id,
+                    'commit_hash': commit.commit_hash,
+                    'parent_commit_id': commit.parent_commit_id,  # Track commit ancestry
+                    'timestamp': commit.timestamp,
+                    'message': commit.summary,
+                    'participants': commit.participants,
+                    'consensus': commit.consensus_type,
+                    'approved_by': commit.approved_by,
+                    'signatures': commit.signatures,
+                    'provenance': origin
+                })
 
             # 7. Create versioned markdown file with frontmatter
             from dpc_protocol.markdown_manager import MarkdownKnowledgeManager
 
-            markdown_manager = MarkdownKnowledgeManager()
+            # Built on the group's folder for a group commit, so ~/.dpc/knowledge is
+            # neither created nor touched by it.
+            markdown_manager = MarkdownKnowledgeManager(group_dir)
 
             # Compute content hash for markdown
             markdown_content = markdown_manager.topic_to_markdown_content(topic)
@@ -817,6 +959,9 @@ class ConsensusManager:
                 'author': node_id if origin == "local" else (commit.proposed_by or "peer"),
                 'provenance': origin,
                 'verified_by_this_node': bool(judged_here),
+                # ADR-056 Decision 3: where the commit came from. Neither key enters
+                # compute_canonical_json, so the commit hash does not move.
+                'conversation_id': commit.conversation_id or "",
                 'participants': commit.participants,
                 'approved_by': commit.approved_by,
                 'rejected_by': commit.rejected_by,
@@ -830,6 +975,10 @@ class ConsensusManager:
                 'extraction_model': commit.extraction_model or "unknown",
                 'extraction_host': commit.extraction_host or "unknown"
             }
+            if group_dir is not None:
+                block = group_block(group_dir.parent, commit.conversation_id)
+                if block is not None:
+                    frontmatter['group'] = block
 
             markdown_manager.write_markdown_with_frontmatter(
                 markdown_path,
@@ -837,13 +986,14 @@ class ConsensusManager:
                 markdown_content
             )
 
-            # Update topic reference
-            topic.markdown_file = f"knowledge/{markdown_filename}"
-            topic.commit_id = commit.commit_id
-            topic.entries = []  # Clear entries (markdown is source of truth)
+            if group_dir is None:
+                # Update topic reference
+                topic.markdown_file = f"knowledge/{markdown_filename}"
+                topic.commit_id = commit.commit_id
+                topic.entries = []  # Clear entries (markdown is source of truth)
 
-            # 8. Save context
-            self.pcm_core.save_context(context)
+                # 8. Save context
+                self.pcm_core.save_context(context)
 
             logger.info("Applied commit: %s", commit.commit_id)
             logger.info("   Topic: %s", topic_name)
@@ -878,7 +1028,8 @@ class ConsensusManager:
         commit_id: str,
         commit_hash: str,
         signer_node_id: str,
-        signature_b64: str
+        signature_b64: str,
+        conversation_id: Optional[str] = None,
     ) -> bool:
         """Record a peer's signature for an already-applied commit.
 
@@ -890,6 +1041,9 @@ class ConsensusManager:
             commit_hash: Hash the signature was made over (must match frontmatter).
             signer_node_id: Node that produced the signature.
             signature_b64: Base64-encoded RSA-PSS signature.
+            conversation_id: The commit's chat, when the sender names it (ADR-056
+                Decision 8): a group commit is looked for in that group's folder.
+                Absent (an older peer), ~/.dpc/knowledge is searched as before.
 
         Returns:
             True if signature was valid and stored, False otherwise.
@@ -913,13 +1067,24 @@ class ConsensusManager:
             )
 
         # Locate the markdown file (filename: {topic}_{commit_id}.md)
-        markdown_manager = MarkdownKnowledgeManager()
-        candidates = list(markdown_manager.knowledge_dir.glob(f"*_{commit_id}.md"))
-        if not candidates:
+        if is_group_commit(conversation_id):
+            try:
+                folder = group_knowledge_dir(conversation_id)
+            except ValueError as e:
+                logger.warning("COMMIT_SIGNED from %s for commit %s not recorded: %s",
+                               signer_node_id, commit_id[:12], e)
+                return False
+            if not folder.is_dir():
+                logger.debug("record_commit_signature: group %s holds no knowledge folder",
+                             conversation_id)
+                return False
+            markdown_manager = MarkdownKnowledgeManager(folder)
+        else:
+            markdown_manager = MarkdownKnowledgeManager()
+        markdown_path = find_commit_file(markdown_manager.knowledge_dir, commit_id)
+        if markdown_path is None:
             logger.debug("record_commit_signature: no markdown file found for commit %s", commit_id[:12])
             return False
-
-        markdown_path = candidates[0]
 
         try:
             frontmatter, content = markdown_manager.parse_markdown_with_frontmatter(markdown_path)

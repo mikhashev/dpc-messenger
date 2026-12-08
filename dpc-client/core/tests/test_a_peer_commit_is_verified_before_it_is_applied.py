@@ -222,7 +222,8 @@ async def test_a_commit_we_could_not_check_is_not_signed_with_our_key(home, monk
 
     # The verdict has to reach the file, not only the dict the writer is handed:
     # the frontmatter renderer writes a fixed list of keys and drops the rest.
-    card = next((home / "knowledge").glob(f"*{commit.commit_id}.md"))
+    # A group commit is written beside the group's history (ADR-056).
+    card = next((home / "conversations" / GROUP / "knowledge").glob(f"*{commit.commit_id}.md"))
     assert "provenance: unverified" in card.read_text(encoding="utf-8")
     assert f"author: {commit.proposed_by}" in card.read_text(encoding="utf-8")
 
@@ -287,7 +288,8 @@ async def test_a_commit_this_node_did_not_judge_is_applied_and_left_unsigned(hom
 
     assert list(commit.signatures) == [signer], "this node signed what it did not judge"
     assert signed == [], "COMMIT_SIGNED went out for an unjudged commit"
-    card = next((home / "knowledge").glob(f"*{commit.commit_id}.md"))
+    # A group commit is written beside the group's history (ADR-056).
+    card = next((home / "conversations" / GROUP / "knowledge").glob(f"*{commit.commit_id}.md"))
     assert "verified_by_this_node: false" in card.read_text(encoding="utf-8").lower()
 
 

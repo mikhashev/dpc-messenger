@@ -1722,15 +1722,36 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         warnings = []
         verified_count = 0
 
-        # CHECK 1: Verify existing markdown files
-        if knowledge_dir.exists():
-            for markdown_file in knowledge_dir.glob("*_commit-*.md"):
-                result = verify_markdown_integrity(markdown_file, knowledge_dir)
+        # CHECK 1: Verify existing markdown files: ~/.dpc/knowledge, then each group's
+        # knowledge/ (ADR-056), each against its own folder so a parent is looked for
+        # where the commit's chain lives (CHECK 5).
+        folders = [("knowledge", knowledge_dir)]
+        conversations_dir = crypto_home / "conversations"
+        if conversations_dir.is_dir():
+            for conv_dir in sorted(conversations_dir.iterdir(), key=lambda d: d.name.lower()):
+                if (conv_dir.name.startswith("group-")
+                        and conversation_paths.RETIRED_MARKER not in conv_dir.name
+                        and (conv_dir / "knowledge").is_dir()):
+                    folders.append((f"conversations/{conv_dir.name}/knowledge",
+                                    conv_dir / "knowledge"))
+        for label, folder in folders:
+            if not folder.exists():
+                continue
+            folder_verified = 0
+            folder_issues = 0
+            for markdown_file in folder.glob("*_commit-*.md"):
+                result = verify_markdown_integrity(markdown_file, folder)
 
                 if result['valid']:
-                    verified_count += 1
+                    folder_verified += 1
                 else:
+                    folder_issues += len(result['warnings'])
+                    for w in result['warnings']:
+                        w.setdefault('folder', label)
                     warnings.extend(result['warnings'])
+            verified_count += folder_verified
+            logger.info("Knowledge integrity, %s: %d commits verified, %d issues",
+                        label, folder_verified, folder_issues)
 
         # CHECK 2: Detect orphaned markdown references in personal.json
         context = self.pcm_core.load_context()

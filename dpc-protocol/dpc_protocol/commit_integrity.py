@@ -370,8 +370,10 @@ def parse_markdown_with_frontmatter(markdown_path: Path) -> Tuple[Dict[str, Any]
                 current_list.append(line[4:].strip())
             continue
 
-        # Key-value pair
-        if ': ' in line:
+        # Key-value pair. Top level only: an indented `key: value` belongs to a
+        # nested block (ADR-056's `group`, whose `version` is the roster's) and
+        # must not overwrite the top-level key of the same name.
+        if ': ' in line and not line.startswith(' '):
             key, value = line.split(': ', 1)
             key = key.strip()
 

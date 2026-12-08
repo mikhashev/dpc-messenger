@@ -202,6 +202,16 @@ def resolve_store_dir(
     return chosen
 
 
+def group_knowledge_dir(base: Path, group_id: str) -> Path:
+    """The folder a group's approved knowledge commits are written to (ADR-056).
+
+    `<store>/knowledge`, beside the group's history. Never creates anything;
+    raises `ValueError` for an unsafe id, as `resolve_store_dir` does, and the
+    caller writes nothing then rather than fall back to `~/.dpc/knowledge`.
+    """
+    return resolve_store_dir(base, group_id) / "knowledge"
+
+
 def store_files_dirs(base: Path, conversation_id: str) -> List[Path]:
     """The `files` folder of every store this conversation has under `base`.
 

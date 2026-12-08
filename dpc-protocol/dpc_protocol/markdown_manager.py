@@ -5,6 +5,7 @@ Manages Claude Code-style markdown files for human-readable knowledge storage.
 Provides bidirectional sync between JSON PCM data and markdown files.
 """
 
+import json
 import logging
 import re
 import yaml
@@ -26,6 +27,12 @@ _INITIAL_DPC_HOME = dpc_home()
 DPC_HOME_DIR = _INITIAL_DPC_HOME
 
 
+def _quoted(value: Any) -> str:
+    """A YAML double-quoted scalar (JSON's escapes are YAML's), so an id that
+    looks like a number, or holds `: `, reads back as the same string."""
+    return json.dumps("" if value is None else str(value), ensure_ascii=False)
+
+
 class MarkdownKnowledgeManager:
     """Manages markdown files for knowledge topics (Claude Code pattern)"""
 
@@ -42,8 +49,9 @@ class MarkdownKnowledgeManager:
 
         self.knowledge_dir.mkdir(parents=True, exist_ok=True)
 
-    def sanitize_filename(self, text: str, max_length: int = 50) -> str:
-        """Convert text to safe filename
+    @staticmethod
+    def sanitize_filename(text: str, max_length: int = 50) -> str:
+        """Convert text to safe filename (static: naming a file needs no folder)
 
         Args:
             text: Text to convert
@@ -481,7 +489,9 @@ class MarkdownKnowledgeManager:
         if 'commit_hash' in frontmatter:
             lines.append(f"commit_hash: {frontmatter['commit_hash']}")
         if 'parent_commit' in frontmatter:
-            lines.append(f"parent_commit: {frontmatter['parent_commit']}")
+            # `or ""`: YAML reads an empty parent back as None, and a re-render
+            # (a colleague's signature arriving) wrote "None" as a parent id.
+            lines.append(f"parent_commit: {frontmatter['parent_commit'] or ''}")
         lines.append("")
 
         # Integrity Verification
@@ -504,6 +514,8 @@ class MarkdownKnowledgeManager:
             lines.append(f"author: {frontmatter['author']}")
         if 'provenance' in frontmatter:
             lines.append(f"provenance: {frontmatter['provenance']}")
+        if 'conversation_id' in frontmatter:
+            lines.append(f"conversation_id: {_quoted(frontmatter['conversation_id'])}")
         if 'verified_by_this_node' in frontmatter:
             lines.append(
                 f"verified_by_this_node: "
@@ -543,6 +555,27 @@ class MarkdownKnowledgeManager:
         if 'confidence_score' in frontmatter:
             lines.append(f"confidence_score: {frontmatter['confidence_score']}")
         lines.append("")
+
+        # Group (ADR-056): the roster as the writing node held it. Nested, and
+        # its `version` is the roster's, never the topic's `version` above.
+        group = frontmatter.get('group')
+        if isinstance(group, dict) and group:
+            lines.append("# Group")
+            lines.append("group:")
+            if 'group_id' in group:
+                lines.append(f"  group_id: {_quoted(group['group_id'])}")
+            members = list(group.get('members') or [])
+            if members:
+                lines.append("  members:")
+                for m in members:
+                    lines.append(f"    - {_quoted(m)}")
+            else:
+                lines.append("  members: []")
+            try:
+                lines.append(f"  version: {int(group['version'])}")
+            except (KeyError, TypeError, ValueError):
+                pass
+            lines.append("")
 
         # Cryptographic Signatures
         if 'signatures' in frontmatter and frontmatter['signatures']:

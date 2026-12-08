@@ -2,6 +2,7 @@
 
 from typing import Dict, Any, Optional
 from . import MessageHandler
+from ..consensus_manager import find_commit_file, group_knowledge_dir, is_group_commit
 
 
 class ContextUpdatedHandler(MessageHandler):
@@ -224,6 +225,8 @@ class CommitSignedHandler(MessageHandler):
             commit_hash (str) — deterministic hash the signature was made over
             node_id     (str) — signer's node_id (should match sender_node_id)
             signature   (str) — base64-encoded RSA-PSS signature
+            conversation_id (str, optional) — the commit's chat (ADR-056): a group
+                        commit is found in its group's folder; absent from older peers
 
         The handler verifies the signature and, if valid, appends it to the
         markdown frontmatter so the file accumulates multi-party attestations.
@@ -240,8 +243,12 @@ class CommitSignedHandler(MessageHandler):
         if not hasattr(self.service, 'consensus_manager') or self.service.consensus_manager is None:
             return None
 
+        conversation_id = payload.get("conversation_id")
+        if not isinstance(conversation_id, str):
+            conversation_id = None
         ok = await self.service.consensus_manager.record_commit_signature(
-            commit_id, commit_hash, signer_node_id, signature_b64
+            commit_id, commit_hash, signer_node_id, signature_b64,
+            conversation_id=conversation_id,
         )
         if ok:
             self.logger.info(
@@ -354,8 +361,9 @@ class ApplyKnowledgeCommitHandler(MessageHandler):
     loss, etc.) and subsequently misses the COMMIT_ACK window, a peer can retransmit
     the finalized commit object via APPLY_KNOWLEDGE_COMMIT.
 
-    This handler applies the commit idempotently — it first checks whether the commit
-    is already present in the local commit history, and only applies if missing.
+    This handler applies the commit idempotently — it checks whether the commit is
+    already applied here (a group commit: its file in the group's folder, ADR-056;
+    any other: the local commit history) and only applies if missing.
 
     Future enhancement: after a COMMIT_ACK timeout, the proposer can automatically
     retransmit via this command to nodes that did not ACK.
@@ -425,6 +433,24 @@ class ApplyKnowledgeCommitHandler(MessageHandler):
                 "the owner did not approve it (%s)", commit_id, sender_node_id[:20], reason)
         return bool(approved)
 
+    def _already_applied(self, commit: Any) -> bool:
+        """Is this commit written here already? A group commit counts as applied when
+        its file is in the group's folder (personal.json no longer records it); any
+        other when the local commit history holds it. Unreadable means not applied:
+        `_apply_commit` checks again before it writes."""
+        if is_group_commit(commit.conversation_id):
+            try:
+                return find_commit_file(
+                    group_knowledge_dir(commit.conversation_id), commit.commit_id) is not None
+            except ValueError:
+                return False
+        try:
+            context = self.service.pcm_core.load_context()
+            return any(e.get('commit_id') == commit.commit_id
+                       for e in (context.commit_history or []))
+        except Exception:
+            return False
+
     async def handle(self, sender_node_id: str, payload: Dict[str, Any]) -> Optional[Any]:
         """
         Payload: serialized KnowledgeCommit dict (from KnowledgeCommit.to_dict()).
@@ -438,19 +464,6 @@ class ApplyKnowledgeCommitHandler(MessageHandler):
 
         if not hasattr(self.service, 'consensus_manager') or self.service.consensus_manager is None:
             return None
-
-        # Idempotency check: skip if already in commit history
-        try:
-            context = self.service.pcm_core.load_context()
-            for entry in context.commit_history:
-                if entry.get('commit_id') == commit_id:
-                    self.logger.debug(
-                        "APPLY_KNOWLEDGE_COMMIT: commit %s already applied locally, ignoring",
-                        commit_id[:12]
-                    )
-                    return None
-        except Exception:
-            pass  # If context unreadable, proceed to apply attempt
 
         try:
             commit = KnowledgeCommit.from_dict(payload)
@@ -470,6 +483,32 @@ class ApplyKnowledgeCommitHandler(MessageHandler):
                     "node shares with the sender, or a commit that does not name this node",
                     commit_id[:12], sender_node_id, commit.conversation_id,
                 )
+                return None
+
+            # ADR-056 Decision 8: a group commit is filed into the group it names, and
+            # the hash does not cover that name, so its roster must be that group's
+            # here — the check a proposal passes — or a peer in two groups could file
+            # one group's commit into the other.
+            if is_group_commit(commit.conversation_id) and (
+                    set(commit.participants or ()) != set(roster)):
+                self.logger.warning(
+                    "Refused APPLY_KNOWLEDGE_COMMIT %s from %s for %s: its roster %s is not "
+                    "this group's roster here %s",
+                    commit_id[:12], sender_node_id, commit.conversation_id,
+                    sorted(commit.participants or ()), sorted(roster),
+                )
+                return None
+
+            # Idempotency, after the gate so a stranger learns nothing from the answer.
+            if self._already_applied(commit):
+                self.logger.debug(
+                    "APPLY_KNOWLEDGE_COMMIT: commit %s already applied locally, not written again",
+                    commit_id[:12]
+                )
+                # The sender retransmits because our COMMIT_ACK did not reach it.
+                ack = getattr(self.service.consensus_manager, "on_commit_ack", None)
+                if ack:
+                    await ack(commit)
                 return None
 
             provenance = commit.verify_provenance()
