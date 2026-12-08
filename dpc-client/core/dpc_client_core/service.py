@@ -9453,7 +9453,13 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         return message_id
 
-    async def _delete_group_briefs(self, group_id: str, agent_sender_name: str) -> int:
+    async def _delete_group_briefs(
+        self,
+        group_id: str,
+        agent_sender_name: str,
+        *,
+        agent_id: Optional[str] = None,
+    ) -> int:
         """Delete all morning-brief messages from a given agent in a group chat.
 
         Used by trigger_group_sleep to clean up stale briefs before posting fresh ones.
@@ -9494,6 +9500,34 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         monitor.message_history[:] = [m for m in history if m not in to_delete]
         monitor.rebuild_message_ids()
         monitor.save_history()
+
+        history_path = None
+        get_path = getattr(monitor, "_get_history_path", None)
+        if callable(get_path):
+            try:
+                candidate = get_path()
+                if isinstance(candidate, (str, Path)):
+                    history_path = candidate
+            except Exception:
+                history_path = None
+
+        from dpc_client_core.dpc_agent.events import record_background_mutation
+
+        record_background_mutation(
+            action="group_briefs_deleted",
+            outcome="ok",
+            who=agent_id or agent_sender_name,
+            agent_id=agent_id,
+            target=group_id,
+            files_changed=[history_path] if history_path is not None else [],
+            meta={
+                "group_id": group_id,
+                "sender_name": agent_sender_name,
+                "deleted_count": len(to_delete),
+                "deleted_message_ids": deleted_ids,
+            },
+            logger_obj=logger,
+        )
 
         # Notify UI to remove from view. Include sender + content_prefix hint so
         # frontend can also match by pattern (for legacy briefs whose backend
@@ -13892,8 +13926,30 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     async def _emit_sleep_event(self, agent_id: str, data: dict) -> None:
         """Emit sleep event via agent event system so Telegram bridge picks it up."""
         try:
-            from dpc_client_core.dpc_agent.events import EventType, get_event_emitter
+            from dpc_client_core.dpc_agent.events import (
+                EventType,
+                get_event_emitter,
+                record_background_mutation,
+            )
             await get_event_emitter().emit(EventType.SLEEP_STATE_CHANGED, data)
+            structural_meta = {
+                key: data[key]
+                for key in ("status", "result", "sessions_analyzed", "group_id")
+                if key in data and data[key] is not None
+            }
+            record_background_mutation(
+                action="sleep_state_changed",
+                event_type=EventType.SLEEP_STATE_CHANGED,
+                outcome="error"
+                if (data.get("result") == "error" or data.get("error"))
+                else "ok",
+                who=agent_id or "agent_background",
+                agent_id=agent_id,
+                target=data.get("group_id") or agent_id,
+                reason=str(data["error"]) if data.get("error") else None,
+                meta=structural_meta or None,
+                logger_obj=logger,
+            )
         except Exception as e:
             logger.debug("Failed to emit sleep event: %s", e)
 
@@ -13998,9 +14054,13 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 # view doesn't accumulate outdated briefs across manual Sleep button presses.
                 # Pattern-match also catches legacy briefs posted before chat_message_id tracking.
                 try:
-                    await self._delete_group_briefs(group_id, agent_display_name)
+                    await self._delete_group_briefs(
+                        group_id, agent_display_name, agent_id=agent_id
+                    )
                     if agent_display_name != agent_id:
-                        await self._delete_group_briefs(group_id, agent_id)
+                        await self._delete_group_briefs(
+                            group_id, agent_id, agent_id=agent_id
+                        )
                 except Exception as e:
                     logger.warning("Failed to clean stale briefs for %s in %s: %s",
                                    agent_display_name, group_id, e)
@@ -14038,6 +14098,23 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         if isinstance(new_msg_id, str):  # a refusal is a dict, and truthy
                             brief["chat_message_id"] = new_msg_id
                         brief_path.write_text(json.dumps(brief, ensure_ascii=False, indent=2), encoding="utf-8")
+                        from dpc_client_core.dpc_agent.events import record_background_mutation
+
+                        record_background_mutation(
+                            action="group_brief_posted",
+                            outcome="ok",
+                            who=aid,
+                            agent_id=aid,
+                            target=group_id,
+                            files_changed=[brief_path],
+                            meta={
+                                "group_id": group_id,
+                                "chat_message_id": (
+                                    new_msg_id if isinstance(new_msg_id, str) else None
+                                ),
+                            },
+                            logger_obj=logger,
+                        )
                     elif result.get("status") == "error":
                         # A failed sleep says so in the group, from the agent, where the
                         # brief would have been; a log line alone was silence (Mike's

@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import pathlib
 from datetime import datetime, timezone, timedelta
-from typing import List
+from typing import List, Optional
 
 from .memory import (
     read_all_meta, write_all_meta, read_file_meta, write_file_meta,
@@ -21,7 +21,9 @@ log = logging.getLogger(__name__)
 STALE_DAYS = 30
 
 
-def tier1_consolidate(knowledge_dir: pathlib.Path) -> dict:
+def tier1_consolidate(
+    knowledge_dir: pathlib.Path, agent_id: Optional[str] = None
+) -> dict:
     """Auto consolidation: mark stale files, refresh _index.md."""
     all_meta = read_all_meta(knowledge_dir)
     if not all_meta:
@@ -42,6 +44,27 @@ def tier1_consolidate(knowledge_dir: pathlib.Path) -> dict:
 
     write_all_meta(knowledge_dir, all_meta)
     generate_smart_index(knowledge_dir)
+
+    from .events import record_background_mutation
+
+    resolved_root = (
+        knowledge_dir.parent if knowledge_dir.name == "knowledge" else None
+    )
+    resolved_agent = agent_id or (
+        resolved_root.name
+        if resolved_root is not None and resolved_root.parent.name == "agents"
+        else None
+    )
+    record_background_mutation(
+        action="tier1_consolidate",
+        outcome="ok",
+        agent_id=resolved_agent,
+        agent_root=resolved_root,
+        target=str(knowledge_dir),
+        files_changed=[knowledge_dir / "_meta.json", knowledge_dir / "_index.md"],
+        meta={"stale_marked": stale_count, "total": len(all_meta)},
+        logger_obj=log,
+    )
 
     log.info("Tier 1 consolidation: %d stale of %d files", stale_count, len(all_meta))
     return {"stale_marked": stale_count, "total": len(all_meta)}

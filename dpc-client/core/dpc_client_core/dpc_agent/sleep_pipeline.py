@@ -27,6 +27,125 @@ SLEEP_STATE_FILE = "sleep_state.json"
 MORNING_BRIEF_FILE = "morning_brief.json"
 SLEEP_FINDINGS_FILE = "sleep_findings.json"
 
+SYNTHESIS_CARD_REQUEUE_MAX: int = 5
+_CARD_FREE_POLL_S: float = 1.0
+_SYNTHESIS_REQUEUE_MIN_DELAY_S: float = 0.25
+_CARD_FREE_WAIT_MAX_S: float = 600.0
+
+
+def _exception_chain(exc: BaseException) -> List[BaseException]:
+    """Walk `__cause__` / `__context__` links without revisiting cycles."""
+    chain: List[BaseException] = []
+    link: Optional[BaseException] = exc
+    while link is not None and link not in chain:
+        chain.append(link)
+        link = link.__cause__ or link.__context__
+    return chain
+
+
+def _requeueable_card_refusal(exc: BaseException):
+    """Return the underlying `CardQueueRefusal` when sleep synthesis should requeue.
+
+    Explicit removals, skips, and self-waits (`TakenOutOfTheCardQueue`,
+    `BackgroundCallSkipped`, `LeaseSkipped`, `LeaseWouldWaitOnItself`) are not
+    requeued so manual stops and explicit skips fail immediately.
+    """
+    from ..managers.card_lease import LeaseSkipped, LeaseWouldWaitOnItself
+    from ..managers.llama_server_supervisor import (
+        BackgroundCallSkipped,
+        CardQueueRefusal,
+        TakenOutOfTheCardQueue,
+    )
+
+    chain = _exception_chain(exc)
+    refusal = next((x for x in chain if isinstance(x, CardQueueRefusal)), None)
+    if refusal is None:
+        return None
+    if any(
+        isinstance(
+            x,
+            (
+                TakenOutOfTheCardQueue,
+                BackgroundCallSkipped,
+                LeaseSkipped,
+                LeaseWouldWaitOnItself,
+            ),
+        )
+        for x in chain
+    ):
+        return None
+    return refusal
+
+
+def _card_is_free_for_sleep() -> bool:
+    """True when no waiter stands in the card queue and no holder is non-idle."""
+    from ..managers import card_lease
+
+    snap = card_lease.queue_snapshot()
+    if snap.get("closed"):
+        return False
+    if snap.get("waiters"):
+        return False
+    holders = snap.get("holders") or []
+    return all(h.get("state") == "idle" for h in holders)
+
+
+async def _wait_for_card_free(timeout_s: float = _CARD_FREE_WAIT_MAX_S) -> bool:
+    """Wait until the GPU card is free for sleep synthesis, or False on close/timeout."""
+    from ..managers import card_lease
+
+    loop = asyncio.get_running_loop()
+    changed = asyncio.Event()
+
+    def _on_change() -> None:
+        try:
+            loop.call_soon_threadsafe(changed.set)
+        except RuntimeError:
+            pass
+
+    card_lease.add_change_listener(_on_change)
+    try:
+        if _SYNTHESIS_REQUEUE_MIN_DELAY_S > 0:
+            await asyncio.sleep(_SYNTHESIS_REQUEUE_MIN_DELAY_S)
+
+        deadline = loop.time() + max(0.0, float(timeout_s))
+        while True:
+            snap = card_lease.queue_snapshot()
+            if snap.get("closed"):
+                return False
+            if _card_is_free_for_sleep():
+                return True
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            changed.clear()
+            if _card_is_free_for_sleep():
+                return True
+            try:
+                await asyncio.wait_for(
+                    changed.wait(), timeout=min(_CARD_FREE_POLL_S, remaining)
+                )
+            except asyncio.TimeoutError:
+                continue
+    finally:
+        card_lease.remove_change_listener(_on_change)
+
+
+def _resolve_agent_root_for_sleep(
+    agent_id: str, conversation_dir: Path
+) -> Optional[Path]:
+    """Return an isolated/existing agent root for sleep audit logging."""
+    from .events import _resolve_background_agent_root
+
+    clean_id = str(agent_id).strip() if agent_id else ""
+    if clean_id:
+        candidate = conversation_dir.parent.parent / "agents" / clean_id
+        if candidate.is_dir():
+            return candidate
+        return _resolve_background_agent_root(agent_id=clean_id)
+    candidate = conversation_dir.parent.parent / "agents" / conversation_dir.name
+    return candidate if candidate.is_dir() else None
+
 # One sleep pipeline at a time, process-wide (= per device: one backend per
 # machine). Two consolidations running together carry 92-170K-token prompts
 # against llama-server's unified 262 144-token KV pool, and the second
@@ -1387,10 +1506,15 @@ async def run_sleep(
             except Exception:
                 pass
     await _SLEEP_PIPELINE_LOCK.acquire()
+    lock_held = True
     synthesis_unparsable: Optional[json.JSONDecodeError] = None
     synthesis_dump: Optional[Path] = None
+    resolved_agent_id = str(agent_id or conversation_dir.name)
+    resolved_agent_root = _resolve_agent_root_for_sleep(agent_id, conversation_dir)
+    phase1_files_written: List[Path] = []
+    synthesis_requeues = 0
     try:
-        async with async_log_operation_resources("sleep", agent_id or conversation_dir.name):
+        async with async_log_operation_resources("sleep", resolved_agent_id):
             results_dir = conversation_dir / "sleep_results"
             results_dir.mkdir(exist_ok=True)
             # One-shot rename of legacy `session_<N>.json` → `result_<stem>.json`.
@@ -1474,6 +1598,7 @@ async def run_sleep(
                         analyzed_count += 1
                         if result_path is not None:
                             result_path.write_text(json.dumps(finding, ensure_ascii=False, indent=2), encoding="utf-8")
+                            phase1_files_written.append(result_path)
                 except Exception as e:
                     err_desc = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
                     log.warning("Sleep: failed to analyze session %d: %s", i + 1, err_desc)
@@ -1570,196 +1695,244 @@ async def run_sleep(
                 if most_recent_finding else "(no analyzable session)"
             )
 
-            if progress_callback:
-                await progress_callback(total, total, "synthesizing", "")
+            for synthesis_attempt in range(SYNTHESIS_CARD_REQUEUE_MAX + 1):
+                try:
+                    if progress_callback:
+                        await progress_callback(total, total, "synthesizing", "")
 
-            entity_section = ""
-            if gliner_entities:
-                unique_entities = sorted({e["entity"] for e in gliner_entities})
-                entity_section = ENTITY_RELATION_SECTION.format(
-                    entity_list=", ".join(unique_entities)
-                )
+                    entity_section = ""
+                    if gliner_entities:
+                        unique_entities = sorted({e["entity"] for e in gliner_entities})
+                        entity_section = ENTITY_RELATION_SECTION.format(
+                            entity_list=", ".join(unique_entities)
+                        )
 
-            # Adaptive synthesis budget (S119): pack findings newest-to-oldest until
-            # SYNTHESIS_BUDGET_FACTOR * model context_window is reached. Bounded by
-            # the actual provider model, not a magic constant — caps growth at
-            # ~200-350 sessions without crashing into context limits.
-            target_alias = provider_alias or llm_manager.default_provider
-            target_provider = llm_manager.providers.get(target_alias) if target_alias else None
-            target_model = target_provider.model if target_provider else None
+                    # Adaptive synthesis budget (S119): pack findings newest-to-oldest until
+                    # SYNTHESIS_BUDGET_FACTOR * model context_window is reached. Bounded by
+                    # the actual provider model, not a magic constant — caps growth at
+                    # ~200-350 sessions without crashing into context limits.
+                    target_alias = provider_alias or llm_manager.default_provider
+                    target_provider = llm_manager.providers.get(target_alias) if target_alias else None
+                    target_model = target_provider.model if target_provider else None
 
-            # A local engine is asked for its window and for every count: no estimate
-            # stands in for either (EngineCountError ends the synthesis instead).
-            engine = _engine_of(target_provider)
-            if engine is not None:
-                context_window = await engine.engine_context_window()
-            else:
-                context_window = llm_manager.alias_context_window(target_alias) if target_model else 0
-            if not context_window:
-                context_window = 128000  # safe default for unknown providers
-                log.warning(
-                    "Sleep synthesis: target model unknown (alias=%s), using default context_window=%d",
-                    target_alias, context_window,
-                )
+                    # A local engine is asked for its window and for every count: no estimate
+                    # stands in for either (EngineCountError ends the synthesis instead).
+                    engine = _engine_of(target_provider)
+                    if engine is not None:
+                        context_window = await engine.engine_context_window()
+                    else:
+                        context_window = llm_manager.alias_context_window(target_alias) if target_model else 0
+                    if not context_window:
+                        context_window = 128000  # safe default for unknown providers
+                        log.warning(
+                            "Sleep synthesis: target model unknown (alias=%s), using default context_window=%d",
+                            target_alias, context_window,
+                        )
 
-            # Estimate template overhead — SYNTHESIS_PROMPT formatted with empty
-            # findings + the most_recent block + entity_section. Anything we
-            # already commit to including before the variable findings_text.
-            template_skeleton = SYNTHESIS_PROMPT.format(
-                n=len(per_session_findings),
-                period=period,
-                most_recent=most_recent_text,
-                findings="",
-                entity_section=entity_section,
-            )
-            if engine is not None:
-                template_overhead_tokens = await engine.engine_token_count(template_skeleton)
-                selected_findings, finding_counts = await _select_findings_on_the_engine(
-                    findings_sorted_desc, engine, context_window, template_overhead_tokens,
-                )
-                tokens_used = sum(finding_counts)
-            else:
-                if target_model:
-                    template_overhead_tokens = llm_manager.count_tokens(template_skeleton, target_model)
-                else:
-                    template_overhead_tokens = len(template_skeleton) // 4
-
-                selected_findings, tokens_used = _select_findings_within_budget(
-                    findings_sorted_desc,
-                    llm_manager,
-                    target_model,
-                    context_window,
-                    template_overhead_tokens,
-                )
-
-            def _synthesis_prompt_of(findings: List[Dict[str, Any]]) -> str:
-                return SYNTHESIS_PROMPT.format(
-                    n=len(findings),
-                    period=period,
-                    most_recent=most_recent_text,
-                    findings="\n\n".join(
-                        _render_finding_block(i + 1, f) for i, f in enumerate(findings)
-                    ),
-                    entity_section=entity_section,
-                )
-
-            prompt_tokens_on_engine = None
-            month_summaries = None
-            over_budget = len(selected_findings) < len(findings_sorted_desc)
-            if engine is not None and not over_budget:
-                synthesis_prompt, fitted, prompt_tokens_on_engine = (
-                    await _fit_prompt_on_the_engine(
-                        selected_findings, _synthesis_prompt_of, engine, context_window,
+                    # Estimate template overhead — SYNTHESIS_PROMPT formatted with empty
+                    # findings + the most_recent block + entity_section. Anything we
+                    # already commit to including before the variable findings_text.
+                    template_skeleton = SYNTHESIS_PROMPT.format(
+                        n=len(per_session_findings),
+                        period=period,
+                        most_recent=most_recent_text,
+                        findings="",
+                        entity_section=entity_section,
                     )
-                )
-                over_budget = len(fitted) < len(selected_findings)
-                selected_findings = fitted
+                    if engine is not None:
+                        template_overhead_tokens = await engine.engine_token_count(template_skeleton)
+                        selected_findings, finding_counts = await _select_findings_on_the_engine(
+                            findings_sorted_desc, engine, context_window, template_overhead_tokens,
+                        )
+                        tokens_used = sum(finding_counts)
+                    else:
+                        if target_model:
+                            template_overhead_tokens = llm_manager.count_tokens(template_skeleton, target_model)
+                        else:
+                            template_overhead_tokens = len(template_skeleton) // 4
 
-            if over_budget:
-                # The raw findings do not fit one prompt: month summaries stand in for them.
-                def _from_month_summaries(findings_text: str, n: int) -> str:
-                    return SYNTHESIS_FROM_MONTH_SUMMARIES_PROMPT.format(
-                        n=n, period=period, most_recent=most_recent_text,
-                        findings=findings_text, entity_section=entity_section,
+                        selected_findings, tokens_used = _select_findings_within_budget(
+                            findings_sorted_desc,
+                            llm_manager,
+                            target_model,
+                            context_window,
+                            template_overhead_tokens,
+                        )
+
+                    def _synthesis_prompt_of(findings: List[Dict[str, Any]]) -> str:
+                        return SYNTHESIS_PROMPT.format(
+                            n=len(findings),
+                            period=period,
+                            most_recent=most_recent_text,
+                            findings="\n\n".join(
+                                _render_finding_block(i + 1, f) for i, f in enumerate(findings)
+                            ),
+                            entity_section=entity_section,
+                        )
+
+                    prompt_tokens_on_engine = None
+                    month_summaries = None
+                    over_budget = len(selected_findings) < len(findings_sorted_desc)
+                    if engine is not None and not over_budget:
+                        synthesis_prompt, fitted, prompt_tokens_on_engine = (
+                            await _fit_prompt_on_the_engine(
+                                selected_findings, _synthesis_prompt_of, engine, context_window,
+                            )
+                        )
+                        over_budget = len(fitted) < len(selected_findings)
+                        selected_findings = fitted
+
+                    if over_budget:
+                        # The raw findings do not fit one prompt: month summaries stand in for them.
+                        def _from_month_summaries(findings_text: str, n: int) -> str:
+                            return SYNTHESIS_FROM_MONTH_SUMMARIES_PROMPT.format(
+                                n=n, period=period, most_recent=most_recent_text,
+                                findings=findings_text, entity_section=entity_section,
+                            )
+
+                        month_summaries = await _synthesis_over_month_summaries(
+                            findings_sorted_desc,
+                            errored_months=_months_with_an_errored_session(digests, per_session_findings),
+                            results_dir=results_dir,
+                            scope=re.sub(r"[^A-Za-z0-9_.-]", "_", f"group-{group_id}") if group_id else "all",
+                            count=_token_counter(engine, llm_manager, target_model),
+                            engine=engine, llm_manager=llm_manager, provider_alias=provider_alias,
+                            context_window=context_window, template_of=_from_month_summaries,
+                            progress_callback=progress_callback,
+                        )
+                        synthesis_prompt = month_summaries["prompt"]
+                        tokens_used = month_summaries["tokens_used"]
+                        prompt_tokens_on_engine = month_summaries["prompt_tokens_on_engine"]
+                        findings_tokens = month_summaries["findings_tokens"]
+                        budget_available = month_summaries["budget_available"]
+                        included_findings = month_summaries["included_findings"]
+                        oldest_included_date = month_summaries["oldest_included_date"]
+                    else:
+                        if engine is not None:
+                            # The trim drops the oldest, so what is kept is a prefix of the counted.
+                            findings_tokens = sum(finding_counts[:len(selected_findings)])
+                            tokens_used = prompt_tokens_on_engine
+                            budget_available = _engine_prompt_limit(context_window)
+                        else:
+                            budget_available = _compute_synthesis_budget(context_window, template_overhead_tokens)
+                        included_findings = len(selected_findings)
+                        oldest_included_date = (
+                            selected_findings[-1].get("digest_date", "")[:10] if selected_findings else ""
+                        )
+                    synthesis_budget_info = {
+                        "total_findings": len(findings_sorted_desc),
+                        "included_findings": included_findings,
+                        "oldest_included_date": oldest_included_date,
+                        "budget_tokens_used": tokens_used,
+                        "budget_tokens_available": budget_available,
+                    }
+                    if month_summaries is not None:
+                        synthesis_budget_info["month_summaries"] = month_summaries["info"]
+                    if prompt_tokens_on_engine is not None:
+                        # On an engine the budget is the one limit, and "used" is the whole prompt
+                        # counted against it; the findings' own share is kept beside.
+                        synthesis_budget_info["prompt_tokens_on_engine"] = prompt_tokens_on_engine
+                        synthesis_budget_info["findings_tokens_on_engine"] = findings_tokens
+
+                    log.info(
+                        "Sleep synthesis budget: %d/%d findings, %d/%d tokens (context_window=%d, model=%s%s%s)",
+                        included_findings, len(findings_sorted_desc),
+                        tokens_used, budget_available, context_window, target_model or "unknown",
+                        "" if prompt_tokens_on_engine is None
+                        else f", counted on the engine, findings={findings_tokens}",
+                        "" if month_summaries is None else (
+                            f", month summaries: {month_summaries['info']['built']} built, "
+                            f"{month_summaries['info']['cached']} cached, {month_summaries['info']['failed']} failed"),
                     )
 
-                month_summaries = await _synthesis_over_month_summaries(
-                    findings_sorted_desc,
-                    errored_months=_months_with_an_errored_session(digests, per_session_findings),
-                    results_dir=results_dir,
-                    scope=re.sub(r"[^A-Za-z0-9_.-]", "_", f"group-{group_id}") if group_id else "all",
-                    count=_token_counter(engine, llm_manager, target_model),
-                    engine=engine, llm_manager=llm_manager, provider_alias=provider_alias,
-                    context_window=context_window, template_of=_from_month_summaries,
-                    progress_callback=progress_callback,
-                )
-                synthesis_prompt = month_summaries["prompt"]
-                tokens_used = month_summaries["tokens_used"]
-                prompt_tokens_on_engine = month_summaries["prompt_tokens_on_engine"]
-                findings_tokens = month_summaries["findings_tokens"]
-                budget_available = month_summaries["budget_available"]
-                included_findings = month_summaries["included_findings"]
-                oldest_included_date = month_summaries["oldest_included_date"]
-            else:
-                if engine is not None:
-                    # The trim drops the oldest, so what is kept is a prefix of the counted.
-                    findings_tokens = sum(finding_counts[:len(selected_findings)])
-                    tokens_used = prompt_tokens_on_engine
-                    budget_available = _engine_prompt_limit(context_window)
-                else:
-                    budget_available = _compute_synthesis_budget(context_window, template_overhead_tokens)
-                included_findings = len(selected_findings)
-                oldest_included_date = (
-                    selected_findings[-1].get("digest_date", "")[:10] if selected_findings else ""
-                )
-            synthesis_budget_info = {
-                "total_findings": len(findings_sorted_desc),
-                "included_findings": included_findings,
-                "oldest_included_date": oldest_included_date,
-                "budget_tokens_used": tokens_used,
-                "budget_tokens_available": budget_available,
-            }
-            if month_summaries is not None:
-                synthesis_budget_info["month_summaries"] = month_summaries["info"]
-            if prompt_tokens_on_engine is not None:
-                # On an engine the budget is the one limit, and "used" is the whole prompt
-                # counted against it; the findings' own share is kept beside.
-                synthesis_budget_info["prompt_tokens_on_engine"] = prompt_tokens_on_engine
-                synthesis_budget_info["findings_tokens_on_engine"] = findings_tokens
+                    if engine is None and month_summaries is None:
+                        synthesis_prompt = _synthesis_prompt_of(selected_findings)
 
-            log.info(
-                "Sleep synthesis budget: %d/%d findings, %d/%d tokens (context_window=%d, model=%s%s%s)",
-                included_findings, len(findings_sorted_desc),
-                tokens_used, budget_available, context_window, target_model or "unknown",
-                "" if prompt_tokens_on_engine is None
-                else f", counted on the engine, findings={findings_tokens}",
-                "" if month_summaries is None else (
-                    f", month summaries: {month_summaries['info']['built']} built, "
-                    f"{month_summaries['info']['cached']} cached, {month_summaries['info']['failed']} failed"),
-            )
+                    response = await llm_manager.query(
+                        synthesis_prompt,
+                        provider_alias=provider_alias,
+                        timeout=SYNTHESIS_TIMEOUT_SECONDS,
+                        # The ceiling this call reserved for itself, and the cap that keeps the
+                        # think block from spending it. A provider that does not read either
+                        # ignores them; the local one reads both, and it is the one that was
+                        # writing half a brief.
+                        **_synthesis_request_limits(context_window),
+                    )
+                    if not response or not response.strip():
+                        raise ValueError(
+                            "LLM returned empty response (extended thinking may have consumed all output tokens)"
+                        )
+                    try:
+                        parsed = _parse_llm_answer(
+                            response, required_dicts=("morning_brief", "sleep_findings"),
+                        )
+                    except json.JSONDecodeError as err:
+                        synthesis_dump = _capture_unparsable(
+                            response, err,
+                            label="synthesis",
+                            usage=_last_usage_of(llm_manager, provider_alias),
+                            dump_dir=results_dir,
+                        )
+                        synthesis_unparsable = err
+                        raise
+                    if parsed.fixes:
+                        _capture_unparsable(
+                            response, parsed.strict_error,
+                            label="synthesis",
+                            usage=_last_usage_of(llm_manager, provider_alias),
+                            dump_dir=results_dir,
+                            repaired_fixes=parsed.fixes,
+                        )
+                    result = parsed.data
 
-            if engine is None and month_summaries is None:
-                synthesis_prompt = _synthesis_prompt_of(selected_findings)
+                    morning_brief = result.get("morning_brief", {})
+                    sleep_findings = result.get("sleep_findings", {})
+                    break
+                except Exception as synth_exc:
+                    refusal = _requeueable_card_refusal(synth_exc)
+                    if refusal is None or synthesis_attempt >= SYNTHESIS_CARD_REQUEUE_MAX:
+                        raise
+                    synthesis_requeues += 1
+                    from .events import record_background_mutation
 
-            response = await llm_manager.query(
-                synthesis_prompt,
-                provider_alias=provider_alias,
-                timeout=SYNTHESIS_TIMEOUT_SECONDS,
-                # The ceiling this call reserved for itself, and the cap that keeps the
-                # think block from spending it. A provider that does not read either
-                # ignores them; the local one reads both, and it is the one that was
-                # writing half a brief.
-                **_synthesis_request_limits(context_window),
-            )
-            if not response or not response.strip():
-                raise ValueError(
-                    "LLM returned empty response (extended thinking may have consumed all output tokens)"
-                )
-            try:
-                parsed = _parse_llm_answer(
-                    response, required_dicts=("morning_brief", "sleep_findings"),
-                )
-            except json.JSONDecodeError as err:
-                synthesis_dump = _capture_unparsable(
-                    response, err,
-                    label="synthesis",
-                    usage=_last_usage_of(llm_manager, provider_alias),
-                    dump_dir=results_dir,
-                )
-                synthesis_unparsable = err
-                raise
-            if parsed.fixes:
-                _capture_unparsable(
-                    response, parsed.strict_error,
-                    label="synthesis",
-                    usage=_last_usage_of(llm_manager, provider_alias),
-                    dump_dir=results_dir,
-                    repaired_fixes=parsed.fixes,
-                )
-            result = parsed.data
-
-            morning_brief = result.get("morning_brief", {})
-            sleep_findings = result.get("sleep_findings", {})
+                    record_background_mutation(
+                        action="sleep_synthesis_deferred",
+                        outcome="attempt",
+                        agent_id=resolved_agent_id,
+                        agent_root=resolved_agent_root,
+                        target=(
+                            f"group:{group_id}"
+                            if group_id
+                            else (resolved_agent_id or str(conversation_dir))
+                        ),
+                        reason=str(refusal),
+                        meta={
+                            "attempt": synthesis_attempt + 1,
+                            "max_attempts": SYNTHESIS_CARD_REQUEUE_MAX,
+                            "group_id": group_id,
+                        },
+                        logger_obj=log,
+                    )
+                    if progress_callback:
+                        try:
+                            await progress_callback(total, total, "requeued", "")
+                        except Exception:
+                            pass
+                    log.info(
+                        "Sleep synthesis deferred (%d/%d) on %s due to card queue refusal (%s); releasing pipeline lock",
+                        synthesis_attempt + 1,
+                        SYNTHESIS_CARD_REQUEUE_MAX,
+                        resolved_agent_id,
+                        refusal,
+                    )
+                    if lock_held:
+                        _SLEEP_PIPELINE_LOCK.release()
+                        lock_held = False
+                    freed = await _wait_for_card_free()
+                    if not freed:
+                        raise
+                    await _SLEEP_PIPELINE_LOCK.acquire()
+                    lock_held = True
 
             extracted_relations = result.get("extracted_relations", [])
             if extracted_relations and gliner_entities:
@@ -1817,26 +1990,35 @@ async def run_sleep(
             morning_brief["synthesis_budget"] = synthesis_budget_info
             sleep_findings["generated_at"] = datetime.now(timezone.utc).isoformat()
 
+            written_files: List[Path] = list(phase1_files_written)
             if not group_id:
-                (conversation_dir / MORNING_BRIEF_FILE).write_text(
+                brief_file = conversation_dir / MORNING_BRIEF_FILE
+                brief_file.write_text(
                     json.dumps(morning_brief, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
-            (conversation_dir / SLEEP_FINDINGS_FILE).write_text(
+                written_files.append(brief_file)
+            findings_file = conversation_dir / SLEEP_FINDINGS_FILE
+            findings_file.write_text(
                 json.dumps(sleep_findings, ensure_ascii=False, indent=2), encoding="utf-8"
             )
+            written_files.append(findings_file)
 
             _write_sleep_state(conversation_dir, {
                 "status": "awake",
                 "last_completed": datetime.now(timezone.utc).isoformat(),
                 "sessions_analyzed": len(digests),
             })
+            written_files.append(conversation_dir / SLEEP_STATE_FILE)
 
             try:
                 from .consolidation import tier1_consolidate
                 agent_name = agent_id or conversation_dir.name
                 knowledge_dir = conversation_dir.parent.parent / "agents" / agent_name / "knowledge"
                 if knowledge_dir.is_dir():
-                    consolidation_result = tier1_consolidate(knowledge_dir)
+                    consolidation_result = tier1_consolidate(
+                        knowledge_dir,
+                        agent_id=resolved_agent_id,
+                    )
                     log.info("Sleep: tier1 consolidation — %d stale of %d files", consolidation_result.get("stale_marked", 0), consolidation_result.get("total", 0))
             except Exception as e:
                 log.warning("Sleep: tier1 consolidation failed (non-fatal): %s", e)
@@ -1850,9 +2032,32 @@ async def run_sleep(
             # structural edges underneath, and the agent is by definition not busy.
             # Non-fatal by construction — a failed backup must never cost a night's work.
             try:
-                _export_graph_snapshot(agent_id, conversation_dir)
+                snapshot_path = _export_graph_snapshot(agent_id, conversation_dir)
+                if snapshot_path is not None:
+                    written_files.append(snapshot_path)
             except Exception as e:
                 log.warning("Sleep: knowledge graph export failed (non-fatal): %s", e)
+
+            from .events import record_background_mutation
+
+            record_background_mutation(
+                action="sleep_completed",
+                outcome="ok",
+                agent_id=resolved_agent_id,
+                agent_root=resolved_agent_root,
+                target=(
+                    f"group:{group_id}"
+                    if group_id
+                    else (resolved_agent_id or str(conversation_dir))
+                ),
+                files_changed=written_files,
+                meta={
+                    "sessions_analyzed": len(digests),
+                    "group_id": group_id,
+                    "synthesis_requeues": synthesis_requeues,
+                },
+                logger_obj=log,
+            )
 
             log.info("Sleep pipeline complete: %d sessions analyzed, morning_brief.json written", len(digests))
 
@@ -1879,9 +2084,31 @@ async def run_sleep(
             synthesis_dump=synthesis_dump if e is synthesis_unparsable else None,
             synthesis_unparsable=e is synthesis_unparsable,
         )
+        from .events import record_background_mutation
+
+        record_background_mutation(
+            action="sleep_failed",
+            outcome="error",
+            agent_id=resolved_agent_id,
+            agent_root=resolved_agent_root,
+            target=(
+                f"group:{group_id}"
+                if group_id
+                else (resolved_agent_id or str(conversation_dir))
+            ),
+            reason=reason,
+            files_changed=[conversation_dir / SLEEP_STATE_FILE],
+            meta={
+                "error_type": type(e).__name__,
+                "group_id": group_id,
+                "synthesis_requeues": synthesis_requeues,
+            },
+            logger_obj=log,
+        )
         return {"status": "error", "error": err_desc, "reason": reason}
     finally:
-        _SLEEP_PIPELINE_LOCK.release()
+        if lock_held:
+            _SLEEP_PIPELINE_LOCK.release()
 
 
 def _sleep_failure_reason(
@@ -1900,11 +2127,7 @@ def _sleep_failure_reason(
         saved = (f"raw output saved to {synthesis_dump.name}" if synthesis_dump is not None
                  else "the raw output could not be saved")
         return f"the synthesis answer from {alias or 'the default model'} was not valid JSON; {saved}"
-    chain: list = []
-    link: Optional[BaseException] = exc
-    while link is not None and link not in chain:
-        chain.append(link)
-        link = link.__cause__ or link.__context__
+    chain = _exception_chain(exc)
     engine_error = next((x for x in chain if isinstance(x, EngineCountError)), None)
     if engine_error is not None:
         from ..managers.llama_server_supervisor import engine_refusal_in

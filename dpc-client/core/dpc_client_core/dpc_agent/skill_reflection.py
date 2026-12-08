@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import json
 import logging
+import pathlib
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..managers.llama_server_supervisor import a_background_call
 from .utils import utc_now_iso, append_jsonl, write_text
@@ -90,6 +91,25 @@ class SkillReflector:
                     used_skills.append(skill_name)
                 except Exception as e:
                     log.debug(f"Failed to record outcome for skill '{skill_name}': {e}")
+
+        if used_skills:
+            from .events import record_background_mutation
+
+            agent_id, agent_root = self._audit_scope()
+            stats_path = getattr(self.skill_store, "stats_path", None)
+            files_changed = (
+                [stats_path] if isinstance(stats_path, (str, pathlib.Path)) else []
+            )
+            record_background_mutation(
+                action="skill_outcome_recorded",
+                outcome="ok",
+                agent_id=agent_id,
+                agent_root=agent_root,
+                target=used_skills[0] if len(used_skills) == 1 else f"{len(used_skills)}_skills",
+                files_changed=files_changed,
+                meta={"skills": used_skills, "success": success, "rounds": rounds},
+                logger_obj=log,
+            )
 
         return used_skills
 
@@ -245,6 +265,20 @@ Do NOT suggest improvements for: normal variance, minor wording, tasks that succ
     # Helpers
     # -------------------------------------------------------------------------
 
+    def _audit_scope(self) -> Tuple[Optional[str], Optional[pathlib.Path]]:
+        skills_dir = getattr(self.skill_store, "skills_dir", None)
+        agent_root: Optional[pathlib.Path] = None
+        if isinstance(skills_dir, (str, pathlib.Path)):
+            skills_path = pathlib.Path(skills_dir)
+            if skills_path.name == "skills":
+                agent_root = skills_path.parent
+        agent_id: Optional[str] = None
+        if self.firewall_profile and str(self.firewall_profile).startswith("agent_"):
+            agent_id = str(self.firewall_profile)[len("agent_"):]
+        elif agent_root is not None and agent_root.parent.name == "agents":
+            agent_id = agent_root.name
+        return agent_id, agent_root
+
     def _get_skill_permission(self, operation: str) -> bool:
         if not self.firewall:
             return False
@@ -282,8 +316,9 @@ Do NOT suggest improvements for: normal variance, minor wording, tasks that succ
         entry = stats.get(skill_name, {})
         log_list = entry.get("improvement_log", [])
         manifest = self.skill_store.load_manifest(skill_name)
+        version = (manifest.version if manifest else 1) + 1
         log_list.append({
-            "version": (manifest.version if manifest else 1) + 1,
+            "version": version,
             "date": utc_now_iso(),
             "reason": reason,
             "type": "append",
@@ -294,6 +329,27 @@ Do NOT suggest improvements for: normal variance, minor wording, tasks that succ
         write_text(
             self.skill_store.stats_path,
             json.dumps(stats, indent=2, ensure_ascii=False),
+        )
+        from .events import record_background_mutation
+
+        agent_id, agent_root = self._audit_scope()
+        files_changed = []
+        skills_dir = getattr(self.skill_store, "skills_dir", None)
+        if isinstance(skills_dir, (str, pathlib.Path)):
+            files_changed.append(pathlib.Path(skills_dir) / skill_name / "SKILL.md")
+        stats_path = getattr(self.skill_store, "stats_path", None)
+        if isinstance(stats_path, (str, pathlib.Path)):
+            files_changed.append(stats_path)
+        record_background_mutation(
+            action="skill_improved",
+            outcome="ok",
+            agent_id=agent_id,
+            agent_root=agent_root,
+            target=skill_name,
+            reason=reason,
+            files_changed=files_changed,
+            meta={"improvement_type": "append", "version": version},
+            logger_obj=log,
         )
         log.info(f"Skill '{skill_name}' improved (append): {reason}")
 
@@ -308,6 +364,20 @@ Do NOT suggest improvements for: normal variance, minor wording, tasks that succ
                 "content": content,
                 "reason": reason,
             })
+            from .events import record_background_mutation
+
+            agent_id, agent_root = self._audit_scope()
+            record_background_mutation(
+                action="skill_improvement_pending",
+                outcome="ok",
+                agent_id=agent_id,
+                agent_root=agent_root,
+                target=skill_name,
+                reason=reason,
+                files_changed=[pending_path],
+                meta={"improvement_type": "append"},
+                logger_obj=log,
+            )
             log.debug(f"Queued pending improvement for skill '{skill_name}': {reason}")
         except Exception as e:
             log.debug(f"Failed to log pending improvement: {e}")
