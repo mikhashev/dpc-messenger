@@ -239,6 +239,24 @@ def _no_whisper_load_has_run_in_this_process():
 
 
 @pytest.fixture(autouse=True)
+def _no_sleep_is_pending_from_another_test():
+    """The sleeps accepted and not finished, and each agent's queue lock, are module state of
+    the sleep pipeline. A run a test left waiting would make the next test's sleep for the
+    same agent queue behind a lock bound to a dead loop. Not imported for a test that never does."""
+    import sys
+
+    def clear():
+        module = sys.modules.get("dpc_client_core.dpc_agent.sleep_pipeline")
+        if module is not None and hasattr(module, "_PENDING_SLEEPS"):
+            module._PENDING_SLEEPS.clear()
+            module._AGENT_SLEEP_LOCKS.clear()
+
+    clear()
+    yield
+    clear()
+
+
+@pytest.fixture(autouse=True)
 def _the_hosts_ram_is_unknown_unless_a_test_says(monkeypatch):
     """ADR-052 L12 (S3d): a cold CPU twin is taken only when available host RAM covers it, and RAM that
     cannot be read does not. A runner's real RAM would decide a test's route, as a GPU would, so each

@@ -599,7 +599,9 @@ class _SleepManager:
         self.token_count_manager = None
 
     async def query(self, prompt, provider_alias=None, **kwargs):
-        return "- a finding"
+        # A finding the analysis can parse: a run whose every session failed ends
+        # before the synthesis budget is computed (2026-12-08).
+        return '{"summary": "a finding"}'
 
     def count_tokens(self, text, model):
         return len(text) // 4

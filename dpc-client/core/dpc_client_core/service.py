@@ -14037,12 +14037,18 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                      len(sleep_agents), group_id, local_node_id, sleep_agents)
 
         from dpc_client_core.dpc_agent.llm_adapter import _llm_manager_for_agent
-        from dpc_client_core.dpc_agent.sleep_pipeline import run_sleep
+        from dpc_client_core.dpc_agent.sleep_pipeline import run_sleep, sleep_pending
         from dpc_client_core.dpc_agent.utils import load_agent_config
 
         triggered = []
+        already_sleeping = []
         failures: Dict[str, str] = {}
         for agent_id in sleep_agents:
+            if sleep_pending(agent_id, group_id):
+                # This group's sleep for the agent is running or queued: a second
+                # press neither restarts it nor deletes the briefs it will replace.
+                already_sleeping.append(agent_id)
+                continue
             try:
                 agent_dir = conversations_dir / agent_id
                 if not agent_dir.exists():
@@ -14100,6 +14106,11 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         provider_alias=sp, progress_callback=_progress, group_id=group_id,
                         model_download_service=getattr(self, "model_download_service", None),
                     )
+                    if result.get("status") == "already_sleeping":
+                        # The run already going for this group reports its own end;
+                        # an "awake" from here took the agent out of the header
+                        # while it kept running.
+                        return
                     if result.get("status") == "completed":
                         brief = result.get("morning_brief", {})
                         brief["group_id"] = group_id
@@ -14151,6 +14162,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             await asyncio.sleep(2)
 
         result = {"status": "sleeping", "agents": triggered, "group_id": group_id}
+        if already_sleeping:
+            result["already_sleeping"] = already_sleeping
         if skipped_external:
             result["skipped_external"] = skipped_external
         if failures:

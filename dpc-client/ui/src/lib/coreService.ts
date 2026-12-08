@@ -142,7 +142,7 @@ import { voiceOfferReceived, voiceTranscriptionReceived, voiceTranscriptionCompl
 import { modelDownloadRequired, modelDownloadStarted, modelDownloadCompleted, modelDownloadFailed, modelDownloadProgress } from './services/modelDownload';
 import { groupChats, groupTextReceived, groupFileReceived, groupInviteReceived, groupUpdated, groupMemberLeft, groupDeleted, groupHistorySynced, groupAccessDenied, groupMessageDeleted, tokenUsageUpdated } from './services/groups';
 import { rejectedRecords, rejectedRecordsMeta, upsertRejectedRecord, replaceRejectedRecords, loadRejectedRecords } from './services/rejectedRecords';
-import { agentsList, agentCreated, agentUpdated, agentDeleted, agentProfiles, agentProgress, agentProgressClear, agentLiveTools, agentLiveAgentIds, agentStopNotes, agentTextChunk, agentChatMessage, userMessageConfirmed, sleepStateChanged, sleepProgress, sleepAgentStates, agentTurns, onAgentTurnUpdated, onAgentActivity, forgetAgentTurns } from './services/agents';
+import { agentsList, agentCreated, agentUpdated, agentDeleted, agentProfiles, agentProgress, agentProgressClear, agentLiveTools, agentLiveAgentIds, agentStopNotes, agentTextChunk, agentChatMessage, userMessageConfirmed, sleepStateChanged, sleepProgress, sleepAgentStates, sleepStateKey, agentTurns, onAgentTurnUpdated, onAgentActivity, forgetAgentTurns } from './services/agents';
 import { onCardLeaseUpdated } from './services/cardLease';
 import { addStopNote, clearStopNotes, isStopNote } from './utils/stopNotes';
 import { telegramEnabled, telegramConnected, telegramStatus, telegramError, telegramLinkedChats, telegramMessages, telegramMessageReceived, telegramVoiceReceived, telegramImageReceived, telegramFileReceived, agentTelegramLinked, agentTelegramUnlinked, agentHistoryUpdated } from './services/telegram';
@@ -1333,12 +1333,13 @@ export async function connectToCoreService() {
                     if (aid) {
                         let aName = aid;
                         agentsList.subscribe(list => { const a = list?.find((x: any) => x.agent_id === aid); if (a?.name) aName = a.name; })();
+                        const key = sleepStateKey(aid, originChatId);
                         sleepAgentStates.update(m => {
                             const nm = new Map(m);
                             if (message.payload?.status === "awake") {
-                                nm.delete(aid);
+                                nm.delete(key);
                             } else {
-                                nm.set(aid, { agent_id: aid, agent_name: aName, origin_chat_id: originChatId, status: message.payload?.status, current: 0, total: 0, phase: '' });
+                                nm.set(key, { agent_id: aid, agent_name: aName, origin_chat_id: originChatId, status: message.payload?.status, current: 0, total: 0, phase: '' });
                             }
                             return nm;
                         });
@@ -1352,10 +1353,11 @@ export async function connectToCoreService() {
                     const aid = message.payload?.agent_id;
                     const originChatId = message.payload?.group_id || aid;
                     if (aid) {
+                        const key = sleepStateKey(aid, originChatId);
                         sleepAgentStates.update(m => {
                             const nm = new Map(m);
-                            const existing = nm.get(aid);
-                            nm.set(aid, { ...existing, agent_id: aid, agent_name: existing?.agent_name || aid, origin_chat_id: existing?.origin_chat_id || originChatId, status: 'sleeping', current: message.payload?.current ?? 0, total: message.payload?.total ?? 0, phase: message.payload?.phase ?? '' });
+                            const existing = nm.get(key);
+                            nm.set(key, { ...existing, agent_id: aid, agent_name: existing?.agent_name || aid, origin_chat_id: originChatId, status: 'sleeping', current: message.payload?.current ?? 0, total: message.payload?.total ?? 0, phase: message.payload?.phase ?? '' });
                             return nm;
                         });
                     }

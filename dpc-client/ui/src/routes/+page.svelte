@@ -287,9 +287,9 @@
       for (const id of ids) memberAgentIds.add(id);
     }
     const filtered = new Map();
-    for (const [aid, state] of $sleepAgentStates) {
-      if (memberAgentIds.has(aid) && state.origin_chat_id === activeChatId) {
-        filtered.set(aid, state);
+    for (const state of $sleepAgentStates.values()) {
+      if (memberAgentIds.has(state.agent_id) && state.origin_chat_id === activeChatId) {
+        filtered.set(state.agent_id, state);
       }
     }
     return filtered;

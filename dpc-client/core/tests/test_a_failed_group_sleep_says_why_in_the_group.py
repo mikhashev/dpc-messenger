@@ -82,6 +82,8 @@ class _Api:
 def _isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     sleep_pipeline._SLEEP_PIPELINE_LOCK = asyncio.Lock()
+    sleep_pipeline._PENDING_SLEEPS.clear()
+    sleep_pipeline._AGENT_SLEEP_LOCKS.clear()
     monkeypatch.setattr(sleep_pipeline, "_export_graph_snapshot", lambda *a, **k: None)
     from dpc_client_core.dpc_agent import knowledge_graph
     monkeypatch.setattr(knowledge_graph.KnowledgeGraph, "extract_entities_gliner",
@@ -142,8 +144,11 @@ async def test_a_peer_that_is_not_connected_is_named_in_the_group(tmp_path, monk
 
     posted = await _group_sleep(monkeypatch, _Manager(_Service(down=True)))
 
+    # Its one session could not be analyzed either, so the run ends there (2026-12-08)
+    # and the peer is named as the reason it could not.
     assert posted == [(GROUP, AGENT_NAME,
-                       f"**Sleep did not complete:** the peer model {PEER_ALIAS} "
+                       "**Sleep did not complete:** none of the 1 sessions could be analyzed, "
+                       f"so there was nothing to synthesize: the peer model {PEER_ALIAS} "
                        f"on {PEER_NAME} is not connected.")]
 
 
@@ -207,6 +212,67 @@ async def test_a_pipeline_that_raises_still_says_so(tmp_path, monkeypatch):
                                 run_sleep=AsyncMock(side_effect=OSError("disk full")))
 
     assert posted == [(GROUP, AGENT_NAME, "**Sleep did not complete:** OSError: disk full.")]
+
+
+class _Answers(_Manager):
+    """Answers each call from a list, in order: analyses first, then the synthesis."""
+
+    def __init__(self, service, answers):
+        super().__init__(service)
+        self.answers = list(answers)
+
+    async def query(self, prompt, provider_alias=None, **kwargs):
+        self.calls += 1
+        return self.answers.pop(0)
+
+
+def _second_archive(conv):
+    with (conv / "digest.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"archive_file": "a2.json", "date": "2026-11-06T10:00:00",
+                            "message_count": 2}) + "\n")
+    (conv / "archive" / "a2.json").write_text(json.dumps({"messages": [
+        {"role": "user", "content": "book the hotel"},
+        {"role": "assistant", "content": "booked"},
+    ]}), encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_a_sleep_whose_only_session_failed_says_so_instead_of_a_brief(tmp_path, monkeypatch):
+    # Ark, Neon Margolus Lab, 2026-12-08: the one session's analysis was broken JSON,
+    # the synthesis ran over 0 findings and the run reported completed.
+    _setup(tmp_path)
+    manager = _Answers(_Service(), ["not json at all", REPLY])
+
+    posted = await _group_sleep(monkeypatch, manager)
+
+    assert manager.calls == 1, "no synthesis is asked about nothing"
+    assert len(posted) == 1
+    text = posted[0][2]
+    assert text.startswith("**Sleep did not complete:** none of the 1 sessions could be analyzed, "
+                           "so there was nothing to synthesize; first error: JSONDecodeError")
+
+
+@pytest.mark.asyncio
+async def test_one_failed_session_beside_a_good_one_still_gets_its_brief(tmp_path, monkeypatch):
+    conv = _setup(tmp_path)
+    _second_archive(conv)
+    manager = _Answers(_Service(), [REPLY, "not json at all", REPLY])
+
+    posted = await _group_sleep(monkeypatch, manager)
+
+    assert manager.calls == 3
+    assert len(posted) == 1 and posted[0][2].startswith("**Morning Brief (Sleep Consolidation)**")
+
+
+@pytest.mark.asyncio
+async def test_two_failed_sessions_are_counted_in_the_reason(tmp_path, monkeypatch):
+    conv = _setup(tmp_path)
+    _second_archive(conv)
+    manager = _Answers(_Service(), ["not json", "not json either"])
+
+    posted = await _group_sleep(monkeypatch, manager)
+
+    assert posted[0][2].startswith("**Sleep did not complete:** none of the 2 sessions could be analyzed")
 
 
 def test_the_peer_reason_comes_from_the_exception_the_peer_route_raises():

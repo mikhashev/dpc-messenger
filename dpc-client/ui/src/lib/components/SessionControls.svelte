@@ -266,7 +266,7 @@
     {#if sleepAgents.size > 0}
       <span class="btn-sleep-toggle active" title="Agents are consolidating session data">
         {#each [...sleepAgents.values()] as sa}
-          <span class="sleep-agent-entry">☀️ {sa.agent_name || sa.agent_id}: {sa.total > 0 ? `${sa.current}/${sa.total}` : ''} {sa.phase === 'synthesizing' ? 'Synthesis' : 'Wakeup'}</span>
+          <span class="sleep-agent-entry">☀️ {sa.agent_name || sa.agent_id}: {sa.total > 0 ? `${sa.current}/${sa.total}` : ''} {sa.phase === 'synthesizing' ? 'Synthesis' : sa.phase === 'queued' ? 'Queued' : 'Wakeup'}</span>
         {/each}
       </span>
     {:else}

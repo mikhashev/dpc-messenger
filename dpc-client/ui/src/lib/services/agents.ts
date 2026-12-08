@@ -73,7 +73,9 @@ export const userMessageConfirmed = writable<{ conversation_id: string; msg_inde
 export const sleepStateChanged = writable<{ agent_id: string; group_id?: string; status: string; result?: string } | null>(null);
 export const sleepProgress = writable<{ agent_id: string; group_id?: string; current: number; total: number; phase: string } | null>(null);
 export type SleepAgentState = { agent_id: string; agent_name?: string; origin_chat_id?: string; status: string; current: number; total: number; phase: string };
+/** Keyed by sleepStateKey: one agent can sleep for two groups, one running and one queued. */
 export const sleepAgentStates = writable<Map<string, SleepAgentState>>(new Map());
+export { sleepStateKey } from '$lib/utils/sleepStateKey';
 
 // --- Command functions ---
 type SendCommandFn = (command: string, payload?: any) => Promise<any> | boolean;

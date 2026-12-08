@@ -162,6 +162,37 @@ def _resolve_agent_root_for_sleep(
 # the backend's single loop; a second loop would silently un-serialize this.
 _SLEEP_PIPELINE_LOCK = asyncio.Lock()
 
+# The sleeps this process has accepted and not yet finished, as (agent, scope):
+# scope is the group id, or "" for the agent's own sleep. A second trigger for
+# the same pair is a duplicate; one for another group of the same agent waits
+# its turn. The per-agent state file alone could not tell those apart, so the
+# second group's sleep was dropped as already_sleeping (2026-12-08, Neon
+# Margolus Lab behind DPC Project; Mike's call: queue it).
+_PENDING_SLEEPS: set = set()
+# One agent's sleeps run one after another even when the pipeline lock is let
+# go mid-run (a synthesis waiting for the card): both write the same results
+# folder, findings file and graph.
+_AGENT_SLEEP_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+class NoSessionAnalyzedError(RuntimeError):
+    """Every session of a run failed to analyze, so there is nothing to synthesize."""
+
+    def __init__(self, count: int, first_error: str):
+        self.summary = (f"none of the {count} sessions could be analyzed, "
+                        "so there was nothing to synthesize")
+        self.first_error = first_error
+        super().__init__(f"{self.summary}; first error: {first_error}")
+
+
+def sleep_pending(agent_id: str, group_id: Optional[str] = None) -> bool:
+    """Whether this agent's sleep for this group (None: its own) is running or queued."""
+    return (str(agent_id), group_id or "") in _PENDING_SLEEPS
+
+
+def _agent_has_pending_sleep(agent_key: str) -> bool:
+    return any(agent == agent_key for agent, _ in _PENDING_SLEEPS)
+
 PER_SESSION_PROMPT = """\
 Analyze this single conversation session and extract key information. \
 Respond with ONLY a JSON object, no markdown fences.
@@ -1474,33 +1505,80 @@ async def run_sleep(
     progress_callback=None, group_id: Optional[str] = None,
     model_download_service=None,
 ) -> Dict[str, Any]:
-    state = _read_sleep_state(conversation_dir)
-    if state.get("status") == "sleeping":
-        started = state.get("started_at")
-        if started:
-            try:
-                started_dt = datetime.fromisoformat(started)
-                if started_dt.tzinfo is None:
-                    started_dt = started_dt.replace(tzinfo=timezone.utc)
-                elapsed = (datetime.now(timezone.utc) - started_dt).total_seconds() / 60
-                if elapsed > SLEEP_TIMEOUT_MINUTES:
-                    log.warning("Stuck sleep detected for %s (%.0f min), resetting", agent_id, elapsed)
-                else:
-                    return {"status": "already_sleeping"}
-            except (ValueError, TypeError):
-                log.warning("Sleep state has invalid started_at for %s, resetting", agent_id)
-        else:
-            log.warning("Sleep state missing started_at for %s, resetting", agent_id)
+    agent_key = str(agent_id or conversation_dir.name)
+    pending = (agent_key, group_id or "")
+    if pending in _PENDING_SLEEPS:
+        return {"status": "already_sleeping"}
+    if not _agent_has_pending_sleep(agent_key):
+        # Nothing of this agent's runs here, so a "sleeping" state file was left
+        # by an earlier process: fresh, it still refuses; stale, it is reset.
+        state = _read_sleep_state(conversation_dir)
+        if state.get("status") == "sleeping":
+            started = state.get("started_at")
+            if started:
+                try:
+                    started_dt = datetime.fromisoformat(started)
+                    if started_dt.tzinfo is None:
+                        started_dt = started_dt.replace(tzinfo=timezone.utc)
+                    elapsed = (datetime.now(timezone.utc) - started_dt).total_seconds() / 60
+                    if elapsed > SLEEP_TIMEOUT_MINUTES:
+                        log.warning("Stuck sleep detected for %s (%.0f min), resetting", agent_id, elapsed)
+                    else:
+                        return {"status": "already_sleeping"}
+                except (ValueError, TypeError):
+                    log.warning("Sleep state has invalid started_at for %s, resetting", agent_id)
+            else:
+                log.warning("Sleep state missing started_at for %s, resetting", agent_id)
 
+    _PENDING_SLEEPS.add(pending)
+    agent_lock = _AGENT_SLEEP_LOCKS.setdefault(agent_key, asyncio.Lock())
+    try:
+        _write_sleep_state(conversation_dir, {
+            "status": "sleeping",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        })
+        if agent_lock.locked():
+            log.info("Sleep for %s in %s queued behind its sleep for another chat",
+                     agent_key, group_id or "its own chat")
+            if progress_callback:
+                try:
+                    await progress_callback(0, 0, "queued", "")
+                except Exception:
+                    pass
+        async with agent_lock:
+            return await _run_one_sleep(
+                conversation_dir, llm_manager, agent_id=agent_id, force=force,
+                provider_alias=provider_alias, progress_callback=progress_callback,
+                group_id=group_id, model_download_service=model_download_service,
+            )
+    finally:
+        _PENDING_SLEEPS.discard(pending)
+        if _agent_has_pending_sleep(agent_key):
+            # The run just ended wrote "awake"; another chat's sleep is still queued.
+            _write_sleep_state(conversation_dir, {
+                **_read_sleep_state(conversation_dir),
+                "status": "sleeping",
+                "started_at": datetime.now(timezone.utc).isoformat(),
+            })
+        else:
+            _AGENT_SLEEP_LOCKS.pop(agent_key, None)
+
+
+async def _run_one_sleep(
+    conversation_dir: Path, llm_manager, agent_id: str = "",
+    force: bool = False, provider_alias: Optional[str] = None,
+    progress_callback=None, group_id: Optional[str] = None,
+    model_download_service=None,
+) -> Dict[str, Any]:
     _write_sleep_state(conversation_dir, {
         "status": "sleeping",
         "started_at": datetime.now(timezone.utc).isoformat(),
     })
 
-    # State is already "sleeping", so a duplicate trigger for THIS agent is
-    # still deduplicated while we wait; the queue is only ever between
-    # different agents. The "queued" report is advisory — checked before
-    # acquire, so a race can miss it; the lock itself is the guarantee.
+    # A duplicate trigger was refused in run_sleep, and this agent's other
+    # chats wait on its own lock there, so this queue is between agents.
+    # The "queued" report is advisory — checked before acquire, so a race
+    # can miss it; the lock itself is the guarantee.
     if _SLEEP_PIPELINE_LOCK.locked():
         log.info("Sleep pipeline for %s queued behind a running one",
                  agent_id or conversation_dir.name)
@@ -1565,6 +1643,7 @@ async def run_sleep(
             log.info("Sleep pipeline: %d candidate sessions for %s", len(digests), agent_id or conversation_dir.name)
 
             per_session_findings = []
+            first_analysis_error: Optional[BaseException] = None
             cached_count = 0
             analyzed_count = 0
             total = len(digests)
@@ -1607,6 +1686,8 @@ async def run_sleep(
                     err_desc = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
                     log.warning("Sleep: failed to analyze session %d: %s", i + 1, err_desc)
                     per_session_findings.append({"error": err_desc, "archive_file": archive_file})
+                    if first_analysis_error is None:
+                        first_analysis_error = e
 
             log.info("Sleep pipeline: %d sessions ready (%d analyzed, %d cached)",
                      len(per_session_findings), analyzed_count, cached_count)
@@ -1614,6 +1695,12 @@ async def run_sleep(
             if not per_session_findings:
                 _write_sleep_state(conversation_dir, {"status": "awake"})
                 return {"status": "no_analyzable_sessions", "sessions_analyzed": 0}
+            if all("error" in f for f in per_session_findings):
+                # A synthesis over no findings wrote a brief about nothing and
+                # reported completed (Ark, Neon Margolus Lab, 2026-12-08).
+                raise NoSessionAnalyzedError(
+                    len(per_session_findings), per_session_findings[0]["error"],
+                ) from first_analysis_error
 
             # ADR-024 Phase 2: GLiNER entity extraction (before LLM synthesis)
             gliner_entities: list = []
@@ -2138,6 +2225,13 @@ def _sleep_failure_reason(
         saved = (f"raw output saved to {synthesis_dump.name}" if synthesis_dump is not None
                  else "the raw output could not be saved")
         return f"the synthesis answer from {alias or 'the default model'} was not valid JSON; {saved}"
+    if isinstance(exc, NoSessionAnalyzedError):
+        # The first session's failure, in its own words when it is a known case.
+        cause = exc.__cause__
+        named = (_sleep_failure_reason(cause, exc.first_error, alias=alias, synthesis_dump=None,
+                                       synthesis_unparsable=False)
+                 if cause is not None else exc.first_error)
+        return f"{exc.summary}: {named}" if named != exc.first_error else str(exc)
     chain = _exception_chain(exc)
     engine_error = next((x for x in chain if isinstance(x, EngineCountError)), None)
     if engine_error is not None:
