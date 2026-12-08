@@ -722,6 +722,20 @@ class TelegramBridge:
             bot: Bot = self.telegram.application.bot
             file = await self._fetch_voice_with_retry(bot, file_id, voice_path, message)
             if file is None:
+                self._record_action(
+                    action="owner_message_voice",
+                    chat_id=chat_id,
+                    from_user=from_user,
+                    outcome="error",
+                    reason="download_failed",
+                    meta={
+                        "conversation_id": conversation_id,
+                        "telegram_message_id": message.message_id,
+                        "duration": duration,
+                        "file_size": file_size,
+                    },
+                    level=logging.WARNING,
+                )
                 return
             logger.info(f"Downloaded voice file to {voice_path}")
 

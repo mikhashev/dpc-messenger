@@ -198,15 +198,6 @@ class DiscordBotManager:
             chunks = self._split_message(text)
             for chunk in chunks:
                 await channel.send(chunk)
-            record_and_log(
-                logger,
-                who="system",
-                surface="discord",
-                action="send_message",
-                target=f"channel:{channel_id}",
-                outcome="ok",
-                meta={"chunks": len(chunks), "chars": len(text or "")},
-            )
             return True
         except Exception as exc:
             record_and_log(
@@ -232,15 +223,6 @@ class DiscordBotManager:
             chunks = self._split_message(text)
             for chunk in chunks:
                 await thread.send(chunk)
-            record_and_log(
-                logger,
-                who="system",
-                surface="discord",
-                action="create_thread_and_reply",
-                target=target,
-                outcome="ok",
-                meta={"chunks": len(chunks), "chars": len(text or "")},
-            )
             return True
         except Exception as exc:
             record_and_log(

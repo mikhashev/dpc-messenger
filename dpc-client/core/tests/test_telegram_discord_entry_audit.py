@@ -317,7 +317,19 @@ async def test_owner_telegram_bridge_records_unauthorized_and_allowed_messages(
     assert all(r["outcome"] == "ok" for r in allowed_rows)
     assert all(r["target"] == "chat:111" for r in allowed_rows)
     assert all(r["meta"]["username"] == "mike_owner" for r in allowed_rows)
-    _assert_no_forbidden_keys(rows)
+
+    # Neighbor: voice download failure after retries must still write owner_message_voice error row
+    bridge._fetch_voice_with_retry = AsyncMock(return_value=None)
+    await bridge.handle_voice_message(ok_upd, None)
+    failed_voice = [
+        r for r in _rows()
+        if r["action"] == "owner_message_voice" and r["outcome"] == "error"
+    ]
+    assert len(failed_voice) == 1
+    assert failed_voice[0]["who"] == "tg:4201"
+    assert failed_voice[0]["target"] == "chat:111"
+    assert failed_voice[0]["reason"] == "download_failed"
+    _assert_no_forbidden_keys(_rows())
 
 
 @pytest.mark.asyncio
@@ -336,17 +348,18 @@ async def test_telegram_manager_send_methods_audit_allow_and_refusal(tmp_path: P
     assert await mgr.send_document("999", f) is False
     assert await mgr.send_document("111", f) is True
 
+    mgr._outgoing_queue = SimpleNamespace(put=AsyncMock(side_effect=RuntimeError("queue down")))
+    assert await mgr.send_message("111", "boom") is False
+
     rows = _rows()
     assert [(r["action"], r["target"], r["outcome"]) for r in rows] == [
         ("send_message", "chat:999", "denied"),
-        ("send_message", "chat:111", "ok"),
         ("send_voice", "chat:999", "denied"),
-        ("send_voice", "chat:111", "ok"),
         ("send_photo", "chat:999", "denied"),
-        ("send_photo", "chat:111", "ok"),
         ("send_document", "chat:999", "denied"),
-        ("send_document", "chat:111", "ok"),
+        ("send_message", "chat:111", "error"),
     ]
+    assert rows[4]["reason"] == "RuntimeError"
     _assert_no_forbidden_keys(rows)
 
 
@@ -401,6 +414,11 @@ async def test_discord_open_allowlist_warning_outgoing_and_mention_reply(
         create_thread=AsyncMock(return_value=SimpleNamespace(send=AsyncMock())),
     )
     assert await closed_mgr.create_thread_and_reply(thread_msg, "thread text") is True
+    failing_thread_msg = SimpleNamespace(
+        channel=SimpleNamespace(id=100),
+        create_thread=AsyncMock(side_effect=RuntimeError("thread err")),
+    )
+    assert await closed_mgr.create_thread_and_reply(failing_thread_msg, "thread fail") is False
     assert len([r for r in _rows() if r["action"] == "allowlist_open"]) == 1
 
     # Mention reply allowed + error neighbor
@@ -430,9 +448,12 @@ async def test_discord_open_allowlist_warning_outgoing_and_mention_reply(
 
     rows = _rows()
     dc_actions = [(r["action"], r["who"], r["target"], r["outcome"]) for r in rows]
-    assert ("send_message", "system", "channel:100", "ok") in dc_actions
+    assert not any(
+        a in ("send_message", "create_thread_and_reply") and out == "ok"
+        for a, _, _, out in dc_actions
+    )
     assert ("send_message", "system", "channel:999", "error") in dc_actions
-    assert ("create_thread_and_reply", "system", "channel:100", "ok") in dc_actions
+    assert ("create_thread_and_reply", "system", "channel:100", "error") in dc_actions
     assert ("mention_reply", "discord:777", "channel:100", "ok") in dc_actions
     assert ("mention_reply", "discord:777", "channel:100", "error") in dc_actions
     _assert_no_forbidden_keys(rows)

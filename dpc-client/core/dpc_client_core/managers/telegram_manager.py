@@ -514,15 +514,6 @@ class TelegramBotManager:
                 "parse_mode": parse_mode,
                 "disable_web_page_preview": disable_preview
             })
-            record_and_log(
-                logger,
-                who="system",
-                surface="telegram",
-                action="send_message",
-                target=f"chat:{chat_id}",
-                outcome="ok",
-                meta={"chars": len(text or ""), "skip_whitelist_check": bool(skip_whitelist_check)},
-            )
             return True
         except Exception as e:
             record_and_log(
@@ -587,15 +578,6 @@ class TelegramBotManager:
                 "caption": caption,
                 "duration": duration
             })
-            record_and_log(
-                logger,
-                who="system",
-                surface="telegram",
-                action="send_voice",
-                target=f"chat:{chat_id}",
-                outcome="ok",
-                meta={"filename": file_path.name, "duration": duration},
-            )
             return True
         except Exception as e:
             record_and_log(
@@ -656,15 +638,6 @@ class TelegramBotManager:
                 "file_path": file_path,
                 "caption": caption
             })
-            record_and_log(
-                logger,
-                who="system",
-                surface="telegram",
-                action="send_photo",
-                target=f"chat:{chat_id}",
-                outcome="ok",
-                meta={"filename": file_path.name},
-            )
             return True
         except Exception as e:
             record_and_log(
@@ -725,15 +698,6 @@ class TelegramBotManager:
                 "file_path": file_path,
                 "caption": caption
             })
-            record_and_log(
-                logger,
-                who="system",
-                surface="telegram",
-                action="send_document",
-                target=f"chat:{chat_id}",
-                outcome="ok",
-                meta={"filename": file_path.name},
-            )
             return True
         except Exception as e:
             record_and_log(
