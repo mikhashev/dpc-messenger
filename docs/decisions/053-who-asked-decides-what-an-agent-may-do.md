@@ -253,8 +253,8 @@ and the board card `A-GROUP-HAS-NO-AUDIENCE-OF-ITS-OWN-SO-ITS-PRIVACY-FOLLOWS-IT
 plans a per-group `audience` field Mike asked for on 2026-11-09. ADR-049 was **reserved and
 never written**; the number 050 went to another record on 2026-11-11. This ADR does not
 write it and does not invent it. The references in ADR-048 and the glossary are corrected
-in the same commit to say so, and point at the open card (`backlog.md:1478`, a local file
-that is not in the repository).
+in the same commit to say so, and point at the open card by name (the board is a local
+file that is not in the repository). The store itself became ADR-056 on 2026-12-08.
 
 ### Rationale
 
@@ -770,7 +770,7 @@ it the same origin, and a real other port still drifting).
   THE-APPROVAL-DIALOG-IS-NOT-BOUND-TO-THE-CONVERSATION-THAT-CAUSED-IT,
   THE-SHELL-GATE-DOES-NOT-KNOW-WHICH-PATHS-ARE-CLOSED-TO-THIS-TURN,
   FOUR-PENDING-APPROVALS-STARVE-EVERY-AGENTS-TOOLS,
-  A-GROUP-HAS-NO-AUDIENCE-OF-ITS-OWN-SO-ITS-PRIVACY-FOLLOWS-ITS-ROSTER (`backlog.md:1478`).
+  A-GROUP-HAS-NO-AUDIENCE-OF-ITS-OWN-SO-ITS-PRIVACY-FOLLOWS-ITS-ROSTER.
 - `ideas/agent-communication-comparison/04-differences-and-what-to-take.md` b3 item 4;
   `ideas/dpc-research/articles/2608.27146-sara-tool-outputs-as-commands.md`;
   `ideas/dpc-research/articles/2608.27141-safety-does-not-compose-loopharness.md`.
