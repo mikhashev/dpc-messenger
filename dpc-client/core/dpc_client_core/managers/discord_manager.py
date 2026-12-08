@@ -25,7 +25,7 @@ except ImportError:
 if TYPE_CHECKING:
     from ..service import CoreService
 
-from ..action_ledger import RepeatCollapser
+from ..action_ledger import RepeatCollapser, record_and_log
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,7 @@ class DiscordBotManager:
         self._running = False
         self._on_message_callback: Optional[Callable] = None
         self._denial_collapser = RepeatCollapser()
+        self._warned_empty_allowlist = False
 
     def _get_denial_collapser(self) -> RepeatCollapser:
         collapser = self.__dict__.get("_denial_collapser")
@@ -53,6 +54,28 @@ class DiscordBotManager:
             self._denial_collapser = collapser
         return collapser
 
+    def _warn_if_allowlist_empty(self, *, channel_id: Optional[str] = None) -> None:
+        """Emit one warning and ledger row when Discord runs without an explicit channel allowlist."""
+        if self.allowed_channel_ids or self.__dict__.get("_warned_empty_allowlist"):
+            return
+        self._warned_empty_allowlist = True
+        target = (
+            f"channel:{channel_id}"
+            if channel_id
+            else f"guild:{self.guild_id or 'all'}"
+        )
+        record_and_log(
+            logger,
+            level=logging.WARNING,
+            who="system",
+            surface="discord",
+            action="allowlist_open",
+            target=target,
+            outcome="ok",
+            reason="allowed_channel_ids_empty",
+            meta={"guild_id": str(self.guild_id or "") or None},
+        )
+
     async def start(self) -> Optional[asyncio.Task]:
         if not HAS_DISCORD:
             logger.warning("discord.py not installed. Run: pip install discord.py")
@@ -60,6 +83,7 @@ class DiscordBotManager:
         if not self.bot_token:
             logger.warning("Discord bot token not configured, skipping")
             return None
+        self._warn_if_allowlist_empty()
 
         intents = Intents.default()
         intents.message_content = True
@@ -82,6 +106,11 @@ class DiscordBotManager:
     async def _handle_incoming_message(self, message: Message) -> None:
         if self._client and message.author == self._client.user:
             return
+        if not self.allowed_channel_ids:
+            channel_id = getattr(getattr(message, "channel", None), "id", None)
+            self._warn_if_allowlist_empty(
+                channel_id=str(channel_id) if channel_id is not None else None
+            )
         if not self._is_allowed(message):
             author_id = getattr(getattr(message, "author", None), "id", None)
             channel_id = getattr(getattr(message, "channel", None), "id", None)
@@ -155,24 +184,75 @@ class DiscordBotManager:
             if not channel:
                 channel = await self._client.fetch_channel(int(channel_id))
             if not channel:
-                logger.error("Discord channel %s not found", channel_id)
+                record_and_log(
+                    logger,
+                    level=logging.WARNING,
+                    who="system",
+                    surface="discord",
+                    action="send_message",
+                    target=f"channel:{channel_id}",
+                    outcome="error",
+                    reason="channel_not_found",
+                )
                 return False
-            for chunk in self._split_message(text):
+            chunks = self._split_message(text)
+            for chunk in chunks:
                 await channel.send(chunk)
+            record_and_log(
+                logger,
+                who="system",
+                surface="discord",
+                action="send_message",
+                target=f"channel:{channel_id}",
+                outcome="ok",
+                meta={"chunks": len(chunks), "chars": len(text or "")},
+            )
             return True
-        except Exception:
+        except Exception as exc:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="discord",
+                action="send_message",
+                target=f"channel:{channel_id}",
+                outcome="error",
+                reason=type(exc).__name__,
+            )
             logger.exception("Failed to send Discord message to %s", channel_id)
             return False
 
     async def create_thread_and_reply(self, message, text: str, thread_name: str = None) -> bool:
         """Create a thread from a Discord message and reply in it."""
+        channel_id = getattr(getattr(message, "channel", None), "id", None)
+        target = f"channel:{channel_id}" if channel_id is not None else "channel:unknown"
         try:
             name = thread_name or text[:97] + "..." if len(text) > 100 else text[:100] or "Discussion"
             thread = await message.create_thread(name=name, auto_archive_duration=60)
-            for chunk in self._split_message(text):
+            chunks = self._split_message(text)
+            for chunk in chunks:
                 await thread.send(chunk)
+            record_and_log(
+                logger,
+                who="system",
+                surface="discord",
+                action="create_thread_and_reply",
+                target=target,
+                outcome="ok",
+                meta={"chunks": len(chunks), "chars": len(text or "")},
+            )
             return True
-        except Exception:
+        except Exception as exc:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="discord",
+                action="create_thread_and_reply",
+                target=target,
+                outcome="error",
+                reason=type(exc).__name__,
+            )
             logger.exception("Failed to create thread")
             return False
 

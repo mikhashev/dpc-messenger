@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from ..service import CoreService
 
 from dpc_protocol.paths import dpc_home, resolve_module_home
-from ..action_ledger import RepeatCollapser
+from ..action_ledger import RepeatCollapser, record_and_log
 
 logger = logging.getLogger(__name__)
 
@@ -282,11 +282,34 @@ class DiscordCoordinator:
 
         agent_id = self._get_agent_id()
         if not agent_id:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="mention_reply",
+                target=f"channel:{channel_id}",
+                outcome="error",
+                reason="no_agent_configured",
+                meta={"username": sender},
+            )
             await self.discord_manager.send_message(channel_id, "No agents configured.")
             return
 
         provider = self._get_agent_provider()
         if not provider:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="mention_reply",
+                target=f"channel:{channel_id}",
+                agent_id=agent_id,
+                outcome="error",
+                reason="agent_provider_unavailable",
+                meta={"username": sender},
+            )
             await self.discord_manager.send_message(channel_id, "Agent provider not available.")
             return
 
@@ -294,6 +317,18 @@ class DiscordCoordinator:
             await provider._ensure_manager(agent_id=agent_id)
         manager = provider._managers.get(agent_id)
         if not manager:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="mention_reply",
+                target=f"channel:{channel_id}",
+                agent_id=agent_id,
+                outcome="error",
+                reason="agent_not_ready",
+                meta={"username": sender},
+            )
             await self.discord_manager.send_message(channel_id, "Agent not ready.")
             return
 
@@ -310,6 +345,7 @@ class DiscordCoordinator:
                 sender_name=f"{sender} (Discord)",
                 message_source="discord",
             )
+            sanitized = ""
             if response:
                 delay = self._get_rate_config()["delay"]
                 if delay > 0:
@@ -324,7 +360,33 @@ class DiscordCoordinator:
                 turn_end = trace.get("turn_end") if isinstance(trace, dict) else None
                 await self._echo_response_to_mirror(response, agent_name, turn_end=turn_end)
                 self._trim_conversation(discord_user_id)
+            record_and_log(
+                logger,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="mention_reply",
+                target=f"channel:{channel_id}",
+                agent_id=agent_id,
+                outcome="ok",
+                meta={
+                    "conversation_id": user_conv_id,
+                    "username": sender,
+                    "response_chars": len(sanitized) if response else 0,
+                },
+            )
         except Exception as e:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="mention_reply",
+                target=f"channel:{channel_id}",
+                agent_id=agent_id,
+                outcome="error",
+                reason=type(e).__name__,
+                meta={"conversation_id": user_conv_id, "username": sender},
+            )
             logger.exception("Discord agent routing error")
             err_lower = str(e).lower()
             if any(k in err_lower for k in ("timeout", "connect", "502", "503", "rate")):

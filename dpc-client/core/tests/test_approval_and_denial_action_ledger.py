@@ -455,7 +455,7 @@ async def test_telegram_bridge_records_unauthorized_calls_and_propagates_caller(
     await bridge._handle_schedule_callback(types.SimpleNamespace(callback_query=owner_sched_query), None)
 
     rows = _rows()
-    tg_denials = [r for r in rows if r["surface"] == "telegram"]
+    tg_denials = [r for r in rows if r["surface"] == "telegram" and r["outcome"] == "denied"]
     assert [r["action"] for r in tg_denials] == [
         "command_start",
         "command_help",
@@ -480,6 +480,12 @@ async def test_telegram_bridge_records_unauthorized_calls_and_propagates_caller(
     assert sched_rows[0]["who"] == "tg:111"
     assert sched_rows[0]["outcome"] == "approved"
     assert sched_rows[0]["meta"]["resolved_via"] == "telegram"
+    tg_sched_cb = [
+        r for r in rows if r["surface"] == "telegram" and r["action"] == "callback_schedule"
+    ]
+    assert len(tg_sched_cb) == 1
+    assert tg_sched_cb[0]["who"] == "tg:111"
+    assert tg_sched_cb[0]["outcome"] == "approved"
     _assert_no_forbidden_keys(rows)
 
 
@@ -539,12 +545,15 @@ async def test_discord_manager_and_coordinator_record_denials_and_rate_limits():
     await coord.handle_mention(url_msg)
 
     rows = _rows()
-    assert [(r["surface"], r["action"], r["who"], r["target"], r["outcome"]) for r in rows] == [
+    denials = [r for r in rows if r["outcome"] in ("denied", "rate_limited")]
+    assert [(r["surface"], r["action"], r["who"], r["target"], r["outcome"]) for r in denials] == [
         ("discord", "channel_access", "discord:555", "channel:999", "denied"),
         ("discord", "mention_rate_limit", "discord:888", "channel:100", "rate_limited"),
         ("discord", "url_whitelist", "discord:889", "channel:100", "denied"),
     ]
-    assert rows[2]["meta"]["blocked_count"] == 1
+    assert denials[2]["meta"]["blocked_count"] == 1
+    mention_errors = [r for r in rows if r["action"] == "mention_reply"]
+    assert len(mention_errors) == 1 and mention_errors[0]["outcome"] == "error"
     _assert_no_forbidden_keys(rows)
 
 
@@ -973,7 +982,11 @@ async def test_repeat_collapser_separates_different_outcomes_and_reasons_but_col
         now[0] = 3001.0 + i * 0.5
         await coord.handle_mention(rate_msg)
 
-    mid_rows = [r for r in _rows() if r["who"] == "discord:444"]
+    mid_rows = [
+        r
+        for r in _rows()
+        if r["who"] == "discord:444" and r["outcome"] in ("denied", "rate_limited")
+    ]
     assert [(r["action"], r["outcome"], r["reason"]) for r in mid_rows] == [
         ("url_whitelist", "denied", "url_not_whitelisted"),
         ("mention_rate_limit", "rate_limited", "rate_limit_exceeded"),

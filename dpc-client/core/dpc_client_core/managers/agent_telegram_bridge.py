@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
 
-from ..action_ledger import RepeatCollapser, approval_caller
+from ..action_ledger import RepeatCollapser, approval_caller, record_and_log
 from ..dpc_agent.agent import TELEGRAM_OWNER_MESSAGE_SOURCE
 from ..dpc_agent.events import AgentEvent, EventType
 from ..dpc_agent.run_gate import RunGate, StoppedWhileWaiting, turn_title
@@ -558,15 +558,24 @@ class AgentTelegramBridge:
     async def _handle_start_command(self, update, context):
         """Handle /start command."""
         chat_id = str(update.effective_chat.id)
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
 
         if chat_id not in self.allowed_chat_ids:
             self._record_denied(
                 action="command_start",
                 chat_id=chat_id,
-                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                user_id=user_id,
                 reason="chat_not_allowed",
             )
             return
+
+        self._record_action(
+            action="command_start",
+            chat_id=chat_id,
+            user_id=user_id,
+            meta=self._user_meta(user),
+        )
 
         welcome = """🤖 *DPC Agent Bot*
 
@@ -591,15 +600,24 @@ Configure event types in `~/.dpc/config.ini` \\[dpc\\_agent\\_telegram\\] sectio
     async def _handle_help_command(self, update, context):
         """Handle /help command."""
         chat_id = str(update.effective_chat.id)
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
 
         if chat_id not in self.allowed_chat_ids:
             self._record_denied(
                 action="command_help",
                 chat_id=chat_id,
-                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                user_id=user_id,
                 reason="chat_not_allowed",
             )
             return
+
+        self._record_action(
+            action="command_help",
+            chat_id=chat_id,
+            user_id=user_id,
+            meta=self._user_meta(user),
+        )
 
         help_text = """🤖 *DPC Agent Bot \\- Help*
 
@@ -643,15 +661,24 @@ Send a voice message and it will be transcribed and processed\\.
     async def _handle_status_command(self, update, context):
         """Handle /status command."""
         chat_id = str(update.effective_chat.id)
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
 
         if chat_id not in self.allowed_chat_ids:
             self._record_denied(
                 action="command_status",
                 chat_id=chat_id,
-                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                user_id=user_id,
                 reason="chat_not_allowed",
             )
             return
+
+        self._record_action(
+            action="command_status",
+            chat_id=chat_id,
+            user_id=user_id,
+            meta=self._user_meta(user, {"connected": bool(self._agent_manager)}),
+        )
 
         status_lines = ["🤖 *DPC Agent Status*"]
 
@@ -677,12 +704,14 @@ Send a voice message and it will be transcribed and processed\\.
     async def _handle_newsession_command(self, update, context):
         """Handle /newsession command — clear history and start a fresh session."""
         chat_id = str(update.effective_chat.id)
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
 
         if chat_id not in self.allowed_chat_ids:
             self._record_denied(
                 action="command_newsession",
                 chat_id=chat_id,
-                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                user_id=user_id,
                 reason="chat_not_allowed",
             )
             return
@@ -691,6 +720,15 @@ Send a voice message and it will be transcribed and processed\\.
         service = getattr(self._agent_manager, 'service', None) if self._agent_manager else None
 
         if not service:
+            self._record_action(
+                action="command_newsession",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason="service_unavailable",
+                meta=self._user_meta(user, {"conversation_id": conversation_id}),
+                level=logging.WARNING,
+            )
             await update.message.reply_text("⚠️ Service not available\\.", parse_mode="MarkdownV2")
             return
 
@@ -702,6 +740,16 @@ Send a voice message and it will be transcribed and processed\\.
         try:
             result = await service.propose_new_session(conversation_id)
             if result.get("status") == "success":
+                self._record_action(
+                    action="command_newsession",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="ok",
+                    meta=self._user_meta(
+                        user,
+                        {"conversation_id": conversation_id, "dropped_messages": dropped},
+                    ),
+                )
                 await update.message.reply_text(
                     "🔄 *New Session Started*\n\n"
                     "Current history archived\\. "
@@ -712,10 +760,35 @@ Send a voice message and it will be transcribed and processed\\.
                 if self._unified_conversation and conversation_id == self._agent_id:
                     await self._broadcast_history_to_ui(conversation_id)
             else:
-                msg = escape_markdown(result.get("message", "Unknown error"))
+                msg_raw = result.get("message", "Unknown error")
+                self._record_action(
+                    action="command_newsession",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="error",
+                    reason=str(msg_raw)[:120],
+                    meta=self._user_meta(
+                        user,
+                        {"conversation_id": conversation_id, "dropped_messages": dropped},
+                    ),
+                    level=logging.WARNING,
+                )
+                msg = escape_markdown(msg_raw)
                 await update.message.reply_text(
                     f"❌ Failed to start new session: {msg}{dropped_line}", parse_mode="MarkdownV2")
         except Exception as e:
+            self._record_action(
+                action="command_newsession",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason=type(e).__name__,
+                meta=self._user_meta(
+                    user,
+                    {"conversation_id": conversation_id, "dropped_messages": dropped},
+                ),
+                level=logging.WARNING,
+            )
             await update.message.reply_text(
                 f"❌ Error: {escape_markdown(str(e)[:200])}{dropped_line}", parse_mode="MarkdownV2")
 
@@ -775,12 +848,14 @@ Send a voice message and it will be transcribed and processed\\.
         turns out of line (`interrupt_agent` in the service, for one chat).
         """
         chat_id = str(update.effective_chat.id)
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
 
         if chat_id not in self.allowed_chat_ids:
             self._record_denied(
                 action="command_stop",
                 chat_id=chat_id,
-                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                user_id=user_id,
                 reason="chat_not_allowed",
             )
             return
@@ -814,8 +889,22 @@ Send a voice message and it will be transcribed and processed\\.
             from ..dpc_agent.run_gate import stop_waiting
             if stop_waiting(conversation_id):
                 stopped = "waiting"
-        log.info("Telegram /stop in %s: stopped=%s, dropped %d gathered message(s)",
-                 conversation_id, stopped, dropped)
+        log.info("Telegram /stop by user %s in chat %s (%s): stopped=%s, dropped %d gathered message(s)",
+                 user_id, chat_id, conversation_id, stopped, dropped)
+        self._record_action(
+            action="command_stop",
+            chat_id=chat_id,
+            user_id=user_id,
+            outcome="ok",
+            meta=self._user_meta(
+                user,
+                {
+                    "conversation_id": conversation_id,
+                    "stopped": stopped or "none",
+                    "dropped_messages": dropped,
+                },
+            ),
+        )
 
         head = pressed_line or {
             "running": "⏹ Stopped the agent's running turn",
@@ -872,12 +961,14 @@ Send a voice message and it will be transcribed and processed\\.
     async def _handle_extract_knowledge_command(self, update, context):
         """Handle /extract_knowledge command — trigger knowledge extraction."""
         chat_id = str(update.effective_chat.id)
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
 
         if chat_id not in self.allowed_chat_ids:
             self._record_denied(
                 action="command_extract_knowledge",
                 chat_id=chat_id,
-                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                user_id=user_id,
                 reason="chat_not_allowed",
             )
             return
@@ -886,6 +977,15 @@ Send a voice message and it will be transcribed and processed\\.
         service = getattr(self._agent_manager, 'service', None) if self._agent_manager else None
 
         if not service:
+            self._record_action(
+                action="command_extract_knowledge",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason="service_unavailable",
+                meta=self._user_meta(user, {"conversation_id": conversation_id}),
+                level=logging.WARNING,
+            )
             await update.message.reply_text("⚠️ Service not available\\.", parse_mode="MarkdownV2")
             return
 
@@ -906,6 +1006,17 @@ Send a voice message and it will be transcribed and processed\\.
 
             if status == "success":
                 proposal_id = result.get("proposal_id")
+                self._record_action(
+                    action="command_extract_knowledge",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="ok",
+                    correlation_id=proposal_id,
+                    meta=self._user_meta(
+                        user,
+                        {"conversation_id": conversation_id, "proposal_id": proposal_id},
+                    ),
+                )
                 if proposal_id:
                     # Fetch the proposal object so we can show its content
                     proposal = None
@@ -938,26 +1049,56 @@ Send a voice message and it will be transcribed and processed\\.
                         parse_mode="MarkdownV2"
                     )
             else:
-                msg = escape_markdown(result.get("message", "Unknown error"))
+                msg_raw = result.get("message", "Unknown error")
+                self._record_action(
+                    action="command_extract_knowledge",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="error",
+                    reason=str(msg_raw)[:120],
+                    meta=self._user_meta(user, {"conversation_id": conversation_id}),
+                    level=logging.WARNING,
+                )
+                msg = escape_markdown(msg_raw)
                 await update.message.reply_text(f"❌ Failed to extract knowledge: {msg}", parse_mode="MarkdownV2")
         except Exception as e:
+            self._record_action(
+                action="command_extract_knowledge",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason=type(e).__name__,
+                meta=self._user_meta(user, {"conversation_id": conversation_id}),
+                level=logging.WARNING,
+            )
             await update.message.reply_text(f"❌ Error: {escape_markdown(str(e)[:200])}", parse_mode="MarkdownV2")
 
     async def _handle_sleep_command(self, update, context):
         """Handle /sleep command — trigger sleep consolidation."""
         chat_id = str(update.effective_chat.id)
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
 
         if chat_id not in self.allowed_chat_ids:
             self._record_denied(
                 action="command_sleep",
                 chat_id=chat_id,
-                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                user_id=user_id,
                 reason="chat_not_allowed",
             )
             return
 
         service = getattr(self._agent_manager, 'service', None) if self._agent_manager else None
         if not service:
+            self._record_action(
+                action="command_sleep",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason="service_unavailable",
+                meta=self._user_meta(user),
+                level=logging.WARNING,
+            )
             await update.message.reply_text("⚠️ Service not available\\.", parse_mode="MarkdownV2")
             return
 
@@ -965,6 +1106,24 @@ Send a voice message and it will be transcribed and processed\\.
         try:
             result = await service.toggle_sleep(agent_id)
             status = result.get("status", "unknown")
+            if status in ("sleeping", "already_sleeping"):
+                self._record_action(
+                    action="command_sleep",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="ok",
+                    meta=self._user_meta(user, {"sleep_status": status}),
+                )
+            else:
+                self._record_action(
+                    action="command_sleep",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="error",
+                    reason=str(result.get("message", status))[:120],
+                    meta=self._user_meta(user, {"sleep_status": status}),
+                    level=logging.WARNING,
+                )
             if status == "sleeping":
                 await update.message.reply_text(
                     "😴 *Sleep Consolidation Started*\n\n"
@@ -978,6 +1137,15 @@ Send a voice message and it will be transcribed and processed\\.
                 msg = escape_markdown(result.get("message", status))
                 await update.message.reply_text(f"⚠️ {msg}", parse_mode="MarkdownV2")
         except Exception as e:
+            self._record_action(
+                action="command_sleep",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason=type(e).__name__,
+                meta=self._user_meta(user),
+                level=logging.WARNING,
+            )
             await update.message.reply_text(f"❌ Error: {escape_markdown(str(e)[:200])}", parse_mode="MarkdownV2")
 
     async def _handle_vote_callback(self, update, context):
@@ -988,7 +1156,8 @@ Send a voice message and it will be transcribed and processed\\.
         """
         query = update.callback_query
         chat_id = str(query.message.chat.id)
-        user_id = getattr(getattr(query, "from_user", None), "id", None)
+        user = getattr(query, "from_user", None)
+        user_id = getattr(user, "id", None)
         allowed = chat_id in self.allowed_chat_ids
         if allowed and not self._is_owner_press(query):
             await self._refuse_press(query, "vote")
@@ -1007,18 +1176,64 @@ Send a voice message and it will be transcribed and processed\\.
 
         parts = (query.data or "").split(":", 2)
         if len(parts) != 3:
+            self._record_action(
+                action="callback_vote",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason="invalid_callback_data",
+                meta=self._user_meta(user),
+                level=logging.WARNING,
+            )
             await query.edit_message_text("❌ Invalid vote data.")
             return
 
         _, proposal_id, vote = parts
         service = getattr(self._agent_manager, 'service', None) if self._agent_manager else None
         if not service:
+            self._record_action(
+                action="callback_vote",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason="service_unavailable",
+                correlation_id=proposal_id,
+                meta=self._user_meta(user, {"proposal_id": proposal_id, "vote": vote}),
+                level=logging.WARNING,
+            )
             await query.edit_message_text("⚠️ Service not available.")
             return
 
         try:
             result = await service.vote_knowledge_commit(proposal_id, vote)
             status = result.get("status", "unknown")
+
+            if status in ("success", "pending"):
+                self._record_action(
+                    action="callback_vote",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="ok",
+                    correlation_id=proposal_id,
+                    meta=self._user_meta(
+                        user,
+                        {"proposal_id": proposal_id, "vote": vote, "vote_status": status},
+                    ),
+                )
+            else:
+                self._record_action(
+                    action="callback_vote",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="error",
+                    reason=str(result.get("message", "Unknown error"))[:120],
+                    correlation_id=proposal_id,
+                    meta=self._user_meta(
+                        user,
+                        {"proposal_id": proposal_id, "vote": vote, "vote_status": status},
+                    ),
+                    level=logging.WARNING,
+                )
 
             if status == "success":
                 vote_labels = {
@@ -1047,6 +1262,16 @@ Send a voice message and it will be transcribed and processed\\.
                 self._pending_proposals.pop(proposal_id, None)
 
         except Exception as e:
+            self._record_action(
+                action="callback_vote",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason=type(e).__name__,
+                correlation_id=proposal_id,
+                meta=self._user_meta(user, {"proposal_id": proposal_id, "vote": vote}),
+                level=logging.WARNING,
+            )
             log.error(f"Error handling vote callback: {e}", exc_info=True)
             await query.edit_message_text(f"❌ Error: {escape_markdown(str(e)[:200])}", parse_mode="MarkdownV2")
 
@@ -1089,7 +1314,8 @@ Send a voice message and it will be transcribed and processed\\.
         """
         query = update.callback_query
         chat_id = str(query.message.chat.id)
-        user_id = getattr(getattr(query, "from_user", None), "id", None)
+        user = getattr(query, "from_user", None)
+        user_id = getattr(user, "id", None)
         allowed = chat_id in self.allowed_chat_ids
         if allowed and not self._is_owner_press(query):
             await self._refuse_press(query, "shell")
@@ -1114,12 +1340,31 @@ Send a voice message and it will be transcribed and processed\\.
 
         parts = (query.data or "").split(":", 2)
         if len(parts) != 3:
+            self._record_action(
+                action="callback_shell",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason="invalid_callback_data",
+                meta=self._user_meta(user),
+                level=logging.WARNING,
+            )
             await query.edit_message_text("❌ Invalid approval data.")
             return
 
         _, request_id, decision = parts
         service = getattr(self._agent_manager, "service", None) if self._agent_manager else None
         if not service:
+            self._record_action(
+                action="callback_shell",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason="service_unavailable",
+                correlation_id=request_id,
+                meta=self._user_meta(user, {"request_id": request_id, "decision": decision}),
+                level=logging.WARNING,
+            )
             await query.edit_message_text("⚠️ Service not available.")
             return
 
@@ -1135,12 +1380,39 @@ Send a voice message and it will be transcribed and processed\\.
                 )
 
             if result.get("status") == "ok":
+                self._record_action(
+                    action="callback_shell",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="approved" if decision == "approve" else "rejected",
+                    correlation_id=request_id,
+                    meta=self._user_meta(user, {"request_id": request_id, "decision": decision}),
+                )
                 label = "✅ Approved — running." if decision == "approve" else "❌ Rejected."
             else:
                 # Either the desktop answered first or the 60s window closed.
+                self._record_action(
+                    action="callback_shell",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="expired",
+                    reason=str(result.get("message", "already_closed"))[:120],
+                    correlation_id=request_id,
+                    meta=self._user_meta(user, {"request_id": request_id, "decision": decision}),
+                )
                 label = "⌛ This request is already closed."
             await query.edit_message_text(label)
         except Exception as e:
+            self._record_action(
+                action="callback_shell",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason=type(e).__name__,
+                correlation_id=request_id,
+                meta=self._user_meta(user, {"request_id": request_id, "decision": decision}),
+                level=logging.WARNING,
+            )
             log.error(f"Error handling shell approval callback: {e}", exc_info=True)
             await query.edit_message_text(f"❌ Error: {str(e)[:200]}")
 
@@ -1153,7 +1425,8 @@ Send a voice message and it will be transcribed and processed\\.
         """
         query = update.callback_query
         chat_id = str(query.message.chat.id)
-        user_id = getattr(getattr(query, "from_user", None), "id", None)
+        user = getattr(query, "from_user", None)
+        user_id = getattr(user, "id", None)
         allowed = chat_id in self.allowed_chat_ids
         if allowed and not self._is_owner_press(query):
             await self._refuse_press(query, "schedule")
@@ -1175,12 +1448,31 @@ Send a voice message and it will be transcribed and processed\\.
 
         parts = (query.data or "").split(":", 2)
         if len(parts) != 3:
+            self._record_action(
+                action="callback_schedule",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason="invalid_callback_data",
+                meta=self._user_meta(user),
+                level=logging.WARNING,
+            )
             await query.edit_message_text("❌ Invalid approval data.")
             return
 
         _, request_id, decision = parts
         service = getattr(self._agent_manager, "service", None) if self._agent_manager else None
         if not service:
+            self._record_action(
+                action="callback_schedule",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason="service_unavailable",
+                correlation_id=request_id,
+                meta=self._user_meta(user, {"request_id": request_id, "decision": decision}),
+                level=logging.WARNING,
+            )
             await query.edit_message_text("⚠️ Service not available.")
             return
 
@@ -1201,11 +1493,38 @@ Send a voice message and it will be transcribed and processed\\.
             # command answers "ok" and this one "success". Accept both rather
             # than change a shipped contract on the way past.
             if result.get("status") in ("ok", "success"):
+                self._record_action(
+                    action="callback_schedule",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="approved" if decision == "approve" else "rejected",
+                    correlation_id=request_id,
+                    meta=self._user_meta(user, {"request_id": request_id, "decision": decision}),
+                )
                 label = words["approved_outcome"] if decision == "approve" else words["refused_outcome"]
             else:
+                self._record_action(
+                    action="callback_schedule",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="expired",
+                    reason=str(result.get("message", "already_closed"))[:120],
+                    correlation_id=request_id,
+                    meta=self._user_meta(user, {"request_id": request_id, "decision": decision}),
+                )
                 label = "⌛ This request is already closed."
             await query.edit_message_text(label)
         except Exception as e:
+            self._record_action(
+                action="callback_schedule",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason=type(e).__name__,
+                correlation_id=request_id,
+                meta=self._user_meta(user, {"request_id": request_id, "decision": decision}),
+                level=logging.WARNING,
+            )
             log.error(f"Error handling schedule approval callback: {e}", exc_info=True)
             await query.edit_message_text(f"❌ Error: {str(e)[:200]}")
 
@@ -1677,6 +1996,47 @@ Send a voice message and it will be transcribed and processed\\.
     def _tg_caller_who(user_id: Any, chat_id: str) -> str:
         return f"tg:{user_id}" if user_id is not None else f"tg_chat:{chat_id}"
 
+    @staticmethod
+    def _user_meta(
+        user: Any, extra: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        meta: Dict[str, Any] = {}
+        username = getattr(user, "username", None) if user is not None else None
+        if isinstance(username, str) and username.strip():
+            meta["username"] = username.strip()
+        if extra:
+            for k, v in extra.items():
+                if v is not None:
+                    meta[k] = v
+        return meta or None
+
+    def _record_action(
+        self,
+        *,
+        action: str,
+        chat_id: str,
+        user_id: Any = None,
+        outcome: str = "ok",
+        reason: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+        meta: Optional[Dict[str, Any]] = None,
+        level: int = logging.INFO,
+    ) -> None:
+        """Record an allowed or errored Telegram command, callback, or message."""
+        record_and_log(
+            log,
+            level=level,
+            who=self._tg_caller_who(user_id, chat_id),
+            surface="telegram",
+            action=action,
+            target=f"chat:{chat_id}",
+            correlation_id=correlation_id,
+            outcome=outcome,
+            agent_id=getattr(self, "_agent_id", None) or None,
+            reason=reason,
+            meta=meta,
+        )
+
     def _get_denial_collapser(self) -> RepeatCollapser:
         collapser = self.__dict__.get("_denial_collapser")
         if collapser is None:
@@ -1731,19 +2091,30 @@ Send a voice message and it will be transcribed and processed\\.
         """Handle incoming text message: it joins the chat's burst."""
         chat_id = str(update.effective_chat.id)
         message_text = update.message.text
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
 
         # Check authorization — silent drop
         if chat_id not in self.allowed_chat_ids:
             self._record_denied(
                 action="message_text",
                 chat_id=chat_id,
-                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                user_id=user_id,
                 reason="chat_not_allowed",
             )
             return
 
         # Check if we have a message handler
         if not self._message_handler:
+            self._record_action(
+                action="message_text",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason="no_message_handler",
+                meta=self._user_meta(user, {"chars": len(message_text or "")}),
+                level=logging.WARNING,
+            )
             await update.message.reply_text("⚠️ Message handler not configured. Cannot process message.")
             return
 
@@ -1791,12 +2162,50 @@ Send a voice message and it will be transcribed and processed\\.
                         # Push updated history to DPC UI
                         if self._unified_conversation and conversation_id == self._agent_id:
                             await self._broadcast_history_to_ui(conversation_id)
+                self._record_action(
+                    action="message_text",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="ok",
+                    meta=self._user_meta(
+                        user,
+                        {
+                            "conversation_id": conversation_id,
+                            "from_owner": from_owner,
+                            "chars": len(message_text or ""),
+                            "cc_only": True,
+                        },
+                    ),
+                )
                 return  # Skip Ark's process_message
         except Exception as e:
+            self._record_action(
+                action="message_text",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason=type(e).__name__,
+                meta=self._user_meta(user, {"conversation_id": conversation_id}),
+                level=logging.WARNING,
+            )
             log.error(f"Error processing Telegram message: {e}", exc_info=True)
             await update.message.reply_text(f"❌ Error processing message: {escape_markdown(str(e)[:200])}", parse_mode="MarkdownV2")
             return
 
+        self._record_action(
+            action="message_text",
+            chat_id=chat_id,
+            user_id=user_id,
+            outcome="ok",
+            meta=self._user_meta(
+                user,
+                {
+                    "conversation_id": conversation_id,
+                    "from_owner": from_owner,
+                    "chars": len(message_text or ""),
+                },
+            ),
+        )
         item, owner = self._reserve_burst_slot(chat_id, "text", update, context, sender_name)
         self._fill_burst_slot(item, text=message_text)
         if owner:
@@ -1814,22 +2223,41 @@ Send a voice message and it will be transcribed and processed\\.
             context: Telegram Context object
         """
         chat_id = str(update.effective_chat.id)
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
 
         # Check authorization — silent drop
         if chat_id not in self.allowed_chat_ids:
             self._record_denied(
                 action="message_voice",
                 chat_id=chat_id,
-                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                user_id=user_id,
                 reason="chat_not_allowed",
             )
             return
 
         # Check if we have a message handler
         if not self._message_handler:
+            self._record_action(
+                action="message_voice",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason="no_message_handler",
+                meta=self._user_meta(user),
+                level=logging.WARNING,
+            )
             await update.message.reply_text("⚠️ Message handler not configured. Cannot process voice message.")
             return
 
+        voice = getattr(update.message, "voice", None)
+        voice_meta = self._user_meta(
+            user,
+            {
+                "duration": getattr(voice, "duration", None),
+                "file_size": getattr(voice, "file_size", None),
+            },
+        )
         item, owner = self._reserve_burst_slot(
             chat_id, "voice", update, context, self._sender_name_of(update))
         transcription_text = None
@@ -1837,8 +2265,24 @@ Send a voice message and it will be transcribed and processed\\.
             transcription_text = await self._transcribe_voice(update, context, chat_id)
         finally:
             if transcription_text:
+                self._record_action(
+                    action="message_voice",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="ok",
+                    meta=voice_meta,
+                )
                 self._fill_burst_slot(item, text=transcription_text)
             else:
+                self._record_action(
+                    action="message_voice",
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    outcome="error",
+                    reason="transcription_failed",
+                    meta=voice_meta,
+                    level=logging.WARNING,
+                )
                 self._drop_burst_slot(item)
         if owner:
             await self._run_bursts(chat_id, item.burst)
@@ -1928,24 +2372,39 @@ Send a voice message and it will be transcribed and processed\\.
         injects a description of it as text (`DpcLlmAdapter._chat`).
         """
         chat_id = str(update.effective_chat.id)
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
 
         # Check authorization — silent drop
         if chat_id not in self.allowed_chat_ids:
             self._record_denied(
                 action="message_photo",
                 chat_id=chat_id,
-                user_id=getattr(getattr(update, "effective_user", None), "id", None),
+                user_id=user_id,
                 reason="chat_not_allowed",
             )
             return
 
         if not self._message_handler:
+            self._record_action(
+                action="message_photo",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason="no_message_handler",
+                meta=self._user_meta(user),
+                level=logging.WARNING,
+            )
             await update.message.reply_text("⚠️ Message handler not configured. Cannot process photo.")
             return
 
         # Telegram sends multiple sizes; pick the largest (last in the list)
         photo = update.message.photo[-1]
         caption = update.message.caption or ""
+        photo_meta = self._user_meta(
+            user,
+            {"has_caption": bool(caption), "caption_len": len(caption)},
+        )
 
         log.info(
             "Processing photo from chat %s (file_id=%s, caption_len=%d)",
@@ -1973,7 +2432,30 @@ Send a voice message and it will be transcribed and processed\\.
                 caption=caption,
                 attachment=attachment,
             )
+            self._record_action(
+                action="message_photo",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="ok",
+                meta=self._user_meta(
+                    user,
+                    {
+                        "conversation_id": conversation_id,
+                        "has_caption": bool(caption),
+                        "caption_len": len(caption),
+                    },
+                ),
+            )
         except Exception as e:
+            self._record_action(
+                action="message_photo",
+                chat_id=chat_id,
+                user_id=user_id,
+                outcome="error",
+                reason=type(e).__name__,
+                meta=photo_meta,
+                level=logging.WARNING,
+            )
             self._drop_burst_slot(item)
             log.error(f"Error processing photo message: {e}", exc_info=True)
             await update.message.reply_text(f"❌ Error processing photo: {str(e)[:200]}")

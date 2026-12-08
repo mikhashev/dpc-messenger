@@ -38,6 +38,8 @@ from datetime import datetime, timezone
 if TYPE_CHECKING:
     from ..service import CoreService
 
+from ..action_ledger import record_and_log
+
 logger = logging.getLogger(__name__)
 
 
@@ -491,7 +493,16 @@ class TelegramBotManager:
             return False
 
         if not skip_whitelist_check and not self.is_allowed(chat_id):
-            logger.warning(f"Cannot send to chat_id {chat_id}: not in whitelist")
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_message",
+                target=f"chat:{chat_id}",
+                outcome="denied",
+                reason="chat_not_allowed",
+            )
             return False
 
         try:
@@ -503,8 +514,27 @@ class TelegramBotManager:
                 "parse_mode": parse_mode,
                 "disable_web_page_preview": disable_preview
             })
+            record_and_log(
+                logger,
+                who="system",
+                surface="telegram",
+                action="send_message",
+                target=f"chat:{chat_id}",
+                outcome="ok",
+                meta={"chars": len(text or ""), "skip_whitelist_check": bool(skip_whitelist_check)},
+            )
             return True
         except Exception as e:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_message",
+                target=f"chat:{chat_id}",
+                outcome="error",
+                reason=type(e).__name__,
+            )
             logger.error(f"Failed to queue message: {e}", exc_info=True)
             return False
 
@@ -532,7 +562,16 @@ class TelegramBotManager:
             return False
 
         if not self.is_allowed(chat_id):
-            logger.warning(f"Cannot send to chat_id {chat_id}: not in whitelist")
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_voice",
+                target=f"chat:{chat_id}",
+                outcome="denied",
+                reason="chat_not_allowed",
+            )
             return False
 
         if not file_path.exists():
@@ -548,8 +587,27 @@ class TelegramBotManager:
                 "caption": caption,
                 "duration": duration
             })
+            record_and_log(
+                logger,
+                who="system",
+                surface="telegram",
+                action="send_voice",
+                target=f"chat:{chat_id}",
+                outcome="ok",
+                meta={"filename": file_path.name, "duration": duration},
+            )
             return True
         except Exception as e:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_voice",
+                target=f"chat:{chat_id}",
+                outcome="error",
+                reason=type(e).__name__,
+            )
             logger.error(f"Failed to queue voice: {e}", exc_info=True)
             return False
 
@@ -575,7 +633,16 @@ class TelegramBotManager:
             return False
 
         if not self.is_allowed(chat_id):
-            logger.warning(f"Cannot send to chat_id {chat_id}: not in whitelist")
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_photo",
+                target=f"chat:{chat_id}",
+                outcome="denied",
+                reason="chat_not_allowed",
+            )
             return False
 
         if not file_path.exists():
@@ -589,8 +656,27 @@ class TelegramBotManager:
                 "file_path": file_path,
                 "caption": caption
             })
+            record_and_log(
+                logger,
+                who="system",
+                surface="telegram",
+                action="send_photo",
+                target=f"chat:{chat_id}",
+                outcome="ok",
+                meta={"filename": file_path.name},
+            )
             return True
         except Exception as e:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_photo",
+                target=f"chat:{chat_id}",
+                outcome="error",
+                reason=type(e).__name__,
+            )
             logger.error(f"Failed to queue photo: {e}", exc_info=True)
             return False
 
@@ -616,7 +702,16 @@ class TelegramBotManager:
             return False
 
         if not self.is_allowed(chat_id):
-            logger.warning(f"Cannot send to chat_id {chat_id}: not in whitelist")
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_document",
+                target=f"chat:{chat_id}",
+                outcome="denied",
+                reason="chat_not_allowed",
+            )
             return False
 
         if not file_path.exists():
@@ -630,8 +725,27 @@ class TelegramBotManager:
                 "file_path": file_path,
                 "caption": caption
             })
+            record_and_log(
+                logger,
+                who="system",
+                surface="telegram",
+                action="send_document",
+                target=f"chat:{chat_id}",
+                outcome="ok",
+                meta={"filename": file_path.name},
+            )
             return True
         except Exception as e:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_document",
+                target=f"chat:{chat_id}",
+                outcome="error",
+                reason=type(e).__name__,
+            )
             logger.error(f"Failed to queue document: {e}", exc_info=True)
             return False
 

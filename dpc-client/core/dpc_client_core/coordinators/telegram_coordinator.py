@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any, TYPE_CHECKING, List
 from datetime import datetime, timezone
 
+from ..action_ledger import RepeatCollapser, record_and_log
 from ..telegram_format import markdown_to_telegram_html
 
 if TYPE_CHECKING:
@@ -95,11 +96,88 @@ class TelegramBridge:
 
         # Track users who have received unknown user info (rate limiting - v0.15.0)
         self._notified_unknown_users = set()
+        self._denial_collapser = RepeatCollapser()
 
         # Load saved conversation links from settings
         self._load_conversation_links()
 
         logger.info("TelegramBridge initialized")
+
+    def _get_denial_collapser(self) -> RepeatCollapser:
+        collapser = self.__dict__.get("_denial_collapser")
+        if collapser is None:
+            collapser = RepeatCollapser()
+            self._denial_collapser = collapser
+        return collapser
+
+    def flush_denial_collapser(self) -> List[Dict[str, Any]]:
+        """Flush buffered repeated denial rows on shutdown."""
+        return self._get_denial_collapser().flush_all()
+
+    @staticmethod
+    def _tg_caller_who(from_user: Any, chat_id: str) -> str:
+        uid = getattr(from_user, "id", None) if from_user is not None else None
+        return f"tg:{uid}" if uid is not None else f"tg_chat:{chat_id}"
+
+    @staticmethod
+    def _user_meta(
+        from_user: Any, extra: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        meta: Dict[str, Any] = {}
+        username = getattr(from_user, "username", None) if from_user is not None else None
+        if isinstance(username, str) and username.strip():
+            meta["username"] = username.strip()
+        if extra:
+            for k, v in extra.items():
+                if v is not None:
+                    meta[k] = v
+        return meta or None
+
+    def _record_denied(
+        self,
+        *,
+        action: str,
+        chat_id: str,
+        from_user: Any = None,
+        reason: str,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Record an unauthorized inbound message on the owner Telegram bot."""
+        self._get_denial_collapser().record_and_log(
+            logger,
+            level=logging.WARNING,
+            who=self._tg_caller_who(from_user, chat_id),
+            surface="telegram",
+            action=action,
+            target=f"chat:{chat_id}",
+            outcome="denied",
+            reason=reason,
+            meta=self._user_meta(from_user, meta),
+        )
+
+    def _record_action(
+        self,
+        *,
+        action: str,
+        chat_id: str,
+        from_user: Any = None,
+        outcome: str = "ok",
+        reason: Optional[str] = None,
+        meta: Optional[Dict[str, Any]] = None,
+        level: int = logging.INFO,
+    ) -> None:
+        """Record an allowed or errored inbound message on the owner Telegram bot."""
+        record_and_log(
+            logger,
+            level=level,
+            who=self._tg_caller_who(from_user, chat_id),
+            surface="telegram",
+            action=action,
+            target=f"chat:{chat_id}",
+            outcome=outcome,
+            reason=reason,
+            meta=self._user_meta(from_user, meta),
+        )
 
     def _load_conversation_links(self):
         """Load saved conversation links from settings."""
@@ -323,6 +401,8 @@ class TelegramBridge:
             update: Telegram Update object
             context: Telegram Context object
         """
+        chat_id = "unknown"
+        from_user = None
         try:
             # Extract message data
             message = update.message
@@ -333,7 +413,12 @@ class TelegramBridge:
 
             # Whitelist check — silent drop for unauthorized users (no reply, no confirmation bot is alive)
             if not self.telegram.is_allowed(chat_id):
-                logger.warning(f"Message from unauthorized chat_id {chat_id}, silent drop")
+                self._record_denied(
+                    action="owner_message_text",
+                    chat_id=chat_id,
+                    from_user=from_user,
+                    reason="chat_not_allowed",
+                )
                 return
 
             # Get sender info
@@ -470,12 +555,31 @@ class TelegramBridge:
                     await self.telegram.send_message(chat_id, f"⚠️ Agent error: {agent_err}")
 
             logger.info("Processed Telegram text message from %s (%d chars)", chat_id, len(text or ""))
+            self._record_action(
+                action="owner_message_text",
+                chat_id=chat_id,
+                from_user=from_user,
+                outcome="ok",
+                meta={
+                    "conversation_id": conversation_id,
+                    "telegram_message_id": message_id,
+                    "chars": len(text or ""),
+                },
+            )
 
             # Track update_id for history recovery
             update_id_to_track = update.update_id if hasattr(update, 'update_id') else message_id
             self.service.settings.set_telegram_last_update_id(chat_id, update_id_to_track)
 
         except Exception as e:
+            self._record_action(
+                action="owner_message_text",
+                chat_id=chat_id,
+                from_user=from_user,
+                outcome="error",
+                reason=type(e).__name__,
+                level=logging.WARNING,
+            )
             logger.error(f"Error handling Telegram text message: {e}", exc_info=True)
 
     async def _transcribe_voice_and_notify(
@@ -578,6 +682,8 @@ class TelegramBridge:
             update: Telegram Update object
             context: Telegram Context object
         """
+        chat_id = "unknown"
+        from_user = None
         try:
             message = update.message
             voice = message.voice
@@ -586,7 +692,12 @@ class TelegramBridge:
 
             # Whitelist check — silent drop
             if not self.telegram.is_allowed(chat_id):
-                logger.warning(f"Voice message from unauthorized chat_id {chat_id}, silent drop")
+                self._record_denied(
+                    action="owner_message_voice",
+                    chat_id=chat_id,
+                    from_user=from_user,
+                    reason="chat_not_allowed",
+                )
                 return
 
             # Get voice metadata
@@ -708,12 +819,32 @@ class TelegramBridge:
             })
 
             logger.info(f"Processed Telegram voice message from {chat_id}")
+            self._record_action(
+                action="owner_message_voice",
+                chat_id=chat_id,
+                from_user=from_user,
+                outcome="ok",
+                meta={
+                    "conversation_id": conversation_id,
+                    "telegram_message_id": message.message_id,
+                    "duration": duration,
+                    "file_size": file_size,
+                },
+            )
 
             # Track update_id for history recovery
             update_id_to_track = update.update_id if hasattr(update, 'update_id') else message.message_id
             self.service.settings.set_telegram_last_update_id(chat_id, update_id_to_track)
 
         except Exception as e:
+            self._record_action(
+                action="owner_message_voice",
+                chat_id=chat_id,
+                from_user=from_user,
+                outcome="error",
+                reason=type(e).__name__,
+                level=logging.WARNING,
+            )
             logger.error(f"Error handling Telegram voice message: {e}", exc_info=True)
 
 
@@ -782,6 +913,8 @@ class TelegramBridge:
 
         Downloads the photo and creates an image attachment in the DPC conversation.
         """
+        chat_id = "unknown"
+        from_user = None
         try:
             message = update.message
             photo = message.photo[-1]  # Get largest size
@@ -790,7 +923,12 @@ class TelegramBridge:
 
             # Whitelist check — silent drop
             if not self.telegram.is_allowed(chat_id):
-                logger.warning(f"Photo from unauthorized chat_id {chat_id}, silent drop")
+                self._record_denied(
+                    action="owner_message_photo",
+                    chat_id=chat_id,
+                    from_user=from_user,
+                    reason="chat_not_allowed",
+                )
                 return
 
             # Get or create conversation
@@ -873,12 +1011,32 @@ class TelegramBridge:
             })
 
             logger.info(f"Processed Telegram photo from {chat_id}")
+            self._record_action(
+                action="owner_message_photo",
+                chat_id=chat_id,
+                from_user=from_user,
+                outcome="ok",
+                meta={
+                    "conversation_id": conversation_id,
+                    "telegram_message_id": message.message_id,
+                    "file_size": file_size,
+                    "has_caption": bool(message.caption),
+                },
+            )
 
             # Track update_id for history recovery
             update_id_to_track = update.update_id if hasattr(update, 'update_id') else message.message_id
             self.service.settings.set_telegram_last_update_id(chat_id, update_id_to_track)
 
         except Exception as e:
+            self._record_action(
+                action="owner_message_photo",
+                chat_id=chat_id,
+                from_user=from_user,
+                outcome="error",
+                reason=type(e).__name__,
+                level=logging.WARNING,
+            )
             logger.error(f"Error handling Telegram photo: {e}", exc_info=True)
 
     async def handle_document_message(self, update, context):
@@ -887,6 +1045,8 @@ class TelegramBridge:
 
         Downloads the file and creates a file attachment in the DPC conversation.
         """
+        chat_id = "unknown"
+        from_user = None
         try:
             message = update.message
             document = message.document
@@ -895,7 +1055,12 @@ class TelegramBridge:
 
             # Whitelist check — silent drop
             if not self.telegram.is_allowed(chat_id):
-                logger.warning(f"Document from unauthorized chat_id {chat_id}, silent drop")
+                self._record_denied(
+                    action="owner_message_document",
+                    chat_id=chat_id,
+                    from_user=from_user,
+                    reason="chat_not_allowed",
+                )
                 return
 
             # Get or create conversation
@@ -984,12 +1149,32 @@ class TelegramBridge:
             })
 
             logger.info(f"Processed Telegram document from {chat_id}")
+            self._record_action(
+                action="owner_message_document",
+                chat_id=chat_id,
+                from_user=from_user,
+                outcome="ok",
+                meta={
+                    "conversation_id": conversation_id,
+                    "telegram_message_id": message.message_id,
+                    "filename": filename,
+                    "file_size": file_size,
+                },
+            )
 
             # Track update_id for history recovery
             update_id_to_track = update.update_id if hasattr(update, 'update_id') else message.message_id
             self.service.settings.set_telegram_last_update_id(chat_id, update_id_to_track)
 
         except Exception as e:
+            self._record_action(
+                action="owner_message_document",
+                chat_id=chat_id,
+                from_user=from_user,
+                outcome="error",
+                reason=type(e).__name__,
+                level=logging.WARNING,
+            )
             logger.error(f"Error handling Telegram document: {e}", exc_info=True)
 
     async def handle_video_message(self, update, context):
@@ -998,6 +1183,8 @@ class TelegramBridge:
 
         Downloads the video and creates a file attachment in the DPC conversation.
         """
+        chat_id = "unknown"
+        from_user = None
         try:
             message = update.message
             video = message.video
@@ -1006,7 +1193,12 @@ class TelegramBridge:
 
             # Whitelist check — silent drop
             if not self.telegram.is_allowed(chat_id):
-                logger.warning(f"Video from unauthorized chat_id {chat_id}, silent drop")
+                self._record_denied(
+                    action="owner_message_video",
+                    chat_id=chat_id,
+                    from_user=from_user,
+                    reason="chat_not_allowed",
+                )
                 return
 
             # Get or create conversation
@@ -1094,12 +1286,32 @@ class TelegramBridge:
             })
 
             logger.info(f"Processed Telegram video from {chat_id}")
+            self._record_action(
+                action="owner_message_video",
+                chat_id=chat_id,
+                from_user=from_user,
+                outcome="ok",
+                meta={
+                    "conversation_id": conversation_id,
+                    "telegram_message_id": message.message_id,
+                    "filename": filename,
+                    "file_size": file_size,
+                },
+            )
 
             # Track update_id for history recovery
             update_id_to_track = update.update_id if hasattr(update, 'update_id') else message.message_id
             self.service.settings.set_telegram_last_update_id(chat_id, update_id_to_track)
 
         except Exception as e:
+            self._record_action(
+                action="owner_message_video",
+                chat_id=chat_id,
+                from_user=from_user,
+                outcome="error",
+                reason=type(e).__name__,
+                level=logging.WARNING,
+            )
             logger.error(f"Error handling Telegram video: {e}", exc_info=True)
 
     def _get_video_extension(self, mime_type: Optional[str]) -> str:

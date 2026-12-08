@@ -132,6 +132,8 @@ class TelegramService:
         if self.telegram_manager:
             logger.info("Stopping Telegram bot...")
             await self.telegram_manager.stop()
+        if self.telegram_bridge and hasattr(self.telegram_bridge, "flush_denial_collapser"):
+            self.telegram_bridge.flush_denial_collapser()
 
     def get_state(self) -> dict:
         """Agent-readable snapshot of Telegram service state."""
