@@ -1696,3 +1696,34 @@ class TestBorrowBudgetAndReuseAndWorthSaving:
 
         assert worth_calls == [False, True]
         assert len(save_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_card_lease_inside_a_card_borrow_swaps_out_idle_strata_holder(self, tmp_path):
+        s = _strata(tmp_path / "s", "the strata holder")
+        _ACTIVE_SUPERVISORS["the strata holder"] = s
+        _engine_reports_parked(s, 2)
+        await s.ensure_running()
+        fake_lease = SimpleNamespace(alias="whisper", display="Whisper", ENGINE="whisper", state="waiting")
+
+        # While Strata is busy (in-flight slot), swap_out_for_a_lease returns None and leaves it untouched.
+        slot = s.call_slot()
+        await slot.__aenter__()
+        try:
+            async with card_held_for(None, "accepted_request", conversation_id="c"):
+                with base_mod.a_card_borrow():
+                    assert base_mod.swap_out_for_a_lease(s, fake_lease, stop_bound=None) is None
+            _untouched(s)
+        finally:
+            await slot.__aexit__(None, None, None)
+
+        # Once idle, even inside a_card_borrow(), swap_out_for_a_lease swaps out the Strata holder cleanly.
+        async with card_held_for(None, "accepted_request", conversation_id="c"):
+            with base_mod.a_card_borrow():
+                task = base_mod.swap_out_for_a_lease(s, fake_lease, stop_bound=None)
+                assert task is not None
+                await asyncio.wait_for(task, 10)
+
+        assert not _alive(s)
+        swap = base_mod.last_swap()
+        assert swap is not None
+        assert (swap["from"], swap["to"], swap["parked_dropped"]) == ("the strata holder", "whisper", True)

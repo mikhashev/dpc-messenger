@@ -706,7 +706,6 @@ async def test_free_the_card_ignores_foreign_swap_or_claim_drop(monkeypatch):
         )
         monkeypatch.setattr(lss, "swap_policy", lambda: (True, 10.0))
         monkeypatch.setattr(sup, "_earlier_lease_waiter", lambda _r: None)
-        monkeypatch.setattr(sup, "_description_may_not_stop", lambda _h: False)
 
         # Case A: no holder on card -> False.
         monkeypatch.setattr(sup, "_blocking_holder", lambda: None)

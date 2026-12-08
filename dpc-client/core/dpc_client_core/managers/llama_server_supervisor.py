@@ -293,10 +293,8 @@ def waiting_for_the_card_at_most(wait_s: float, why: str):
 # A ContextVar for the reason `_PEER_CALL` is one. Without it a request asking for another excluding
 # alias meets the refusal, whatever the call is.
 _CARD_BORROW: contextvars.ContextVar = contextvars.ContextVar("dpc_card_borrow", default=False)
-_A_DESCRIPTION_WOULD_LOSE_PARKED = "stopping it for a description would drop its parked conversations"
-# Hard per-turn cap on mid-turn card borrows (ADR-044 amendment, 2026-12-08; provisional
-# pending idle warm-load measurement). Multiple calls in the same round reuse the active
-# borrow and count as 1 borrow.
+# Hard per-turn cap on mid-turn card borrows (settled at 2 by ADR-044 amendment, 2026-12-08).
+# Multiple calls in the same round reuse the active borrow and count as 1 borrow.
 MAX_CARD_BORROWS_PER_TURN = 2
 
 
@@ -1890,8 +1888,8 @@ def swap_out_for_a_lease(holder: "LlamaServerSupervisor", lease: Any,
     """A card lease swaps an idle supervisor out by the owner-start rule (ADR-052 section 2.2 item
     12; Mike #70 for music: "if the queue is empty and the server just idles, unload it and take the
     card"). The conditions are `_free_the_card`'s: the swap on, the holder idle by rule 1 and not
-    already stopping, no description-borrow refusal; the lease line has found the lease first in
-    both lines (L5a) in the same stretch, before calling this. The busy test and the mark are one
+    already stopping; the lease line has found the lease first in both lines (L5a) in the same
+    stretch, before calling this. The busy test and the mark are one
     synchronous stretch. The stop runs as its own task, held in `_SWAP_STOPS`, so the lease's
     deadline or cancel never cuts it in half; the owner's live conversation is saved before it,
     Strata's parked count is read first and said (section 2.4). The lease is granted on its line's
@@ -1902,8 +1900,6 @@ def swap_out_for_a_lease(holder: "LlamaServerSupervisor", lease: Any,
     if state != "running" or holder._draining:  # starting is busy by rule 1; stopping is waited for
         return None
     if holder._busy_for_the_card(state):
-        return None
-    if _CARD_BORROW.get() and holder.DROPS_PARKED_ON_STOP:
         return None
     holder._begin_swap_drain(lease)  # no await since the busy test above
     logger.info("%s[%s]: idle; stopping it to free the card for %s ('%s')",
@@ -2912,8 +2908,6 @@ class LlamaServerSupervisor:
             elif stands_there:
                 why = (f"this request is running on '{other.alias}' and would wait on itself"
                        f"{self._why_no_card_borrow(other) or ''}")
-            elif swap_on and self._description_may_not_stop(other):
-                why = _A_DESCRIPTION_WOULD_LOSE_PARKED
             else:
                 why = f"swapping is off, the start serves a peer, or '{other.alias}' is already stopping"
             if _a_lease(other) and self._start_is_for_a_peer():
@@ -2953,12 +2947,6 @@ class LlamaServerSupervisor:
             return self._a_place_waits_refusal()
         return None
 
-    def _description_may_not_stop(self, holder: "LlamaServerSupervisor") -> bool:
-        """Lifted for `a_card_borrow` by ADR-044 amendment (2026-12-08) after live KV-snapshot
-        measurement confirmed Strata restores mid-turn context (`live_saved`, gated by
-        `worth_saving`, with `parked_dropped` reported honestly on stop)."""
-        return False
-
     def _why_no_card_borrow(self, holder: "LlamaServerSupervisor") -> Optional[str]:
         """Rule 9's second sentence: a request's auxiliary call inside `a_card_borrow()` may give
         up the request's own alias, through the queue, within its one deadline and per-turn borrow
@@ -2980,8 +2968,6 @@ class LlamaServerSupervisor:
                 f", and this turn has reached the limit of {MAX_CARD_BORROWS_PER_TURN} card borrow(s) "
                 "(batch multiple items in one call)"
             )
-        if self._description_may_not_stop(holder):
-            return f", and {_A_DESCRIPTION_WOULD_LOSE_PARKED}"
         others = [other.alias for other, _state in self._blocking_holders() if other is not holder]
         if others:
             return f", and '{others[0]}' is on the card too"
@@ -3239,8 +3225,6 @@ class LlamaServerSupervisor:
             if self._why_no_card_borrow(found[0]) is not None:
                 return None
             borrows_from = found[0].alias
-        elif found is not None and self._description_may_not_stop(found[0]):
-            return None  # the claim refuses, at once and not after a wait in line
         if _CARD_QUEUE:
             if self._this_request_is_not_new() or self._this_request_stands_elsewhere_on_the_card():
                 return None
@@ -3507,8 +3491,6 @@ class LlamaServerSupervisor:
                     stands_there = _this_request_holds(holder.alias)
                     if stands_there and not request.may_stop_its_own_stand_on(holder.alias):
                         return unloaded  # rule 9: it would wait on itself
-                    if not stands_there and self._description_may_not_stop(holder):
-                        return unloaded  # it took the card while this waited: the claim refuses
                     busy = (holder._busy_for_the_card(state, but_for=request.hold) if stands_there
                             else holder._busy_for_the_card(state))
                 # A holder stopping for another reason is waited for like a busy one (decision 1).
