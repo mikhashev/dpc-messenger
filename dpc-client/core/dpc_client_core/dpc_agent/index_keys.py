@@ -16,6 +16,7 @@ So a key now carries enough of its origin to be unique:
 
     L5   knowledge/<rel>          also exactly what read_file() takes
     L6   L6/<rel>
+    group  group/<group_id>/<file name>   (ADR-056: a group's approved commits)
     EXT  EXT/<root tail>/<rel>
 
 The root tail is the shortest tail of the root path that no other configured root
@@ -53,11 +54,18 @@ log = logging.getLogger(__name__)
 # stamped new and built old: every shared-knowledge row came back headed
 # "Commit Identification". v6 is the same change reaching the same place, and it
 # has to be a new marker because v5 rows are wrong and their hashes did not move.
+# A new kind of row that changes no existing row does not move the marker: the
+# incremental pass embeds it as a key absent from file_hashes (group knowledge,
+# ADR-056 Decision 6).
 KEY_FORMAT = "layer_addressed_v6"
 
 L5_PREFIX = "knowledge"
 L6_PREFIX = "L6"
 EXT_PREFIX = "EXT"
+GROUP_PREFIX = "group"
+# The source_layer of a group knowledge row. Not a memory layer (MEMORY_LAYERS):
+# layer_audience cannot open it, Decision 4 of ADR-056 decides who reads it.
+GROUP_LAYER = "group"
 
 
 def _norm(path) -> str:
@@ -104,6 +112,23 @@ def l6_key(path: pathlib.Path, l6_dir: pathlib.Path) -> str:
         return f"{L6_PREFIX}/{_relative_posix(path, l6_dir)}"
     except ValueError:
         return f"{L6_PREFIX}/{path.name}"
+
+
+def group_key(group_id: str, file_name: str) -> str:
+    """Key for a group's approved knowledge commit (ADR-056 Decision 6).
+
+    The group id is part of the key, so the same topic approved in two groups is two
+    documents; no fallback to a bare file name, which would bring that collision back.
+    """
+    return f"{GROUP_PREFIX}/{group_id}/{pathlib.PurePath(file_name).name}"
+
+
+def group_of_key(key: str) -> str | None:
+    """The group id a `group/<group_id>/<file>` key names, else None."""
+    parts = str(key or "").split("/")
+    if len(parts) >= 3 and parts[0] == GROUP_PREFIX and parts[1]:
+        return parts[1]
+    return None
 
 
 @dataclass(frozen=True)

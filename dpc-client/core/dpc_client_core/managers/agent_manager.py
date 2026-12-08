@@ -470,6 +470,20 @@ class DpcAgentManager:
 
         log.info("DpcAgent started successfully")
 
+    def _this_node_for_group_knowledge(self) -> Optional[str]:
+        """This node's id, as the group gates read it (the agent's own lookup first)."""
+        finder = getattr(getattr(self, "_agent", None), "_this_node_id", None)
+        if callable(finder):
+            try:
+                node_id = finder()
+            except Exception:
+                node_id = None
+            if node_id:
+                return node_id
+        node_id = getattr(getattr(getattr(self, "service", None), "p2p_manager", None),
+                          "node_id", None)
+        return node_id if isinstance(node_id, str) and node_id else None
+
     async def _init_memory_indexes(self) -> None:
         """Build FAISS/BM25/extended-paths/knowledge-graph indexes (ADR-010)."""
         if self._memory_indexes_initialized:
@@ -578,7 +592,8 @@ class DpcAgentManager:
                             knowledge_dir = agent_root / "knowledge"
 
                             collected: list = []
-                            l5_count = l6_count = ext_count = 0
+                            l5_count = l6_count = ext_count = group_count = 0
+                            group_dirs: list = []
                             # A directory can be both an implicit layer source and an
                             # extended path; without this the same file lands in the
                             # index twice under two keys and splits its own ranking.
@@ -620,6 +635,35 @@ class DpcAgentManager:
                                         collected.append((key, doc_text, meta, "L6"))
                                         _claim(f)
                                         l6_count += 1
+
+                            # Group knowledge (ADR-056 Decision 6): every group whose agents
+                            # map lists this agent under this node, outside the
+                            # human_knowledge_access check. Required, not optional: a key in
+                            # file_hashes this pass does not collect is removed below as a
+                            # deleted file, which is also how a group the agent was taken out
+                            # of loses its rows.
+                            try:
+                                from dpc_client_core.dpc_agent.group_knowledge import (
+                                    group_knowledge_files, groups_listing_agent,
+                                )
+                                from dpc_client_core.dpc_agent.index_keys import GROUP_LAYER, group_key
+                                group_dirs = groups_listing_agent(
+                                    self._this_node_for_group_knowledge(), agent_root.name)
+                                for _gid, _gdir in group_dirs:
+                                    for f in group_knowledge_files(_gdir):
+                                        if self._stop_event.is_set():
+                                            return
+                                        text = extract_text(f)
+                                        if not text:
+                                            continue
+                                        key = group_key(_gid, f.name)
+                                        doc_text, meta = document_meta(key, f, text, GROUP_LAYER)
+                                        collected.append((key, doc_text, meta, GROUP_LAYER))
+                                        _claim(f)
+                                        group_count += 1
+                            except Exception as e:
+                                log.warning("[%s] group knowledge not collected this pass: %s",
+                                            self.agent_id, e)
 
                             if self.firewall:
                                 try:
@@ -888,10 +932,10 @@ class DpcAgentManager:
                             # CPU without this line knowing — so it claims no more.
                             log.info(
                                 "[%s] Per-file index update: %d unchanged, %d modified+new, %d removed → re-embed %d docs "
-                                "(%.1fs, stint on %s, cache %d hits / %d misses) [L5:%d L6:%d EXT:%d]",
+                                "(%.1fs, stint on %s, cache %d hits / %d misses) [L5:%d L6:%d EXT:%d group:%d]",
                                 self.agent_id, len(unchanged), len(to_embed), len(removed_files),
                                 embedded, elapsed, embed_device, cache_counters.hits,
-                                cache_counters.misses, l5_count, l6_count, ext_count,
+                                cache_counters.misses, l5_count, l6_count, ext_count, group_count,
                             )
 
                             # ADR-024: Build knowledge graph (nodes + structural edges)
@@ -904,6 +948,9 @@ class DpcAgentManager:
                                 if self.firewall and self.firewall.can_agent_access_context('knowledge', profile_name=self.agent_id):
                                     _l6_dir = _dpc_home / "knowledge"
                                     _kg.bulk_import_knowledge_files(_l6_dir, source_layer="L6")
+                                for _gid, _gdir in group_dirs:
+                                    _kg.bulk_import_knowledge_files(_gdir, source_layer="group",
+                                                                    group_id=_gid)
                                 _archive_dir = _dpc_home / "conversations" / (self.agent_id or "agent_001") / "archive"
                                 _kg.extract_structural_edges(knowledge_dir, _archive_dir if _archive_dir.exists() else None)
                                 log.info("Knowledge graph built: %d nodes, %d edges", _kg.backend.node_count(), _kg.backend.edge_count())

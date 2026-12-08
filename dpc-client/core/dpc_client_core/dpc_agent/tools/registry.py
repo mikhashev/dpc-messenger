@@ -350,6 +350,9 @@ class ToolContext:
     # context with neither and no source is a test or a probe, not a turn.
     turn_class: Optional[str] = None
     open_layers: Optional[frozenset] = None
+    # The groups whose knowledge this turn may read (ADR-056 Decision 4,
+    # DpcAgent.open_groups), computed once per turn. None: no group row, no group file.
+    open_groups: Optional[frozenset] = None
 
     # Who asked for this turn (agent.Asker, ADR-053): a separate axis from the room. A
     # flagged tool (ToolEntry.owner_approval_for_others) asks the owner first when the
@@ -496,6 +499,15 @@ class ToolContext:
         # First check if it's in the default sandbox
         if is_path_in_sandbox(resolved, self.agent_root):
             return resolved
+
+        # ADR-056 Decision 7: agents never write a group's knowledge folder, on any turn
+        # and whatever the grants (C1: a group commit is made by a vote, not by an agent).
+        if require_write:
+            from ..group_knowledge import in_group_knowledge
+            if in_group_knowledge(resolved):
+                raise PermissionError(
+                    f"path '{path}' is in a group's knowledge folder, which agents never "
+                    f"write: a group commit is made by a vote")
 
         # Mike's call, 2026-11-07: a Discord turn reads nothing outside the sandbox.
         if self.message_source == "discord":

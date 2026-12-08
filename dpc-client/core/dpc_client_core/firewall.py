@@ -1334,6 +1334,18 @@ class ContextFirewall:
             profile_name, 'history', 'archive_include_groups', default=False)
         return val is True
 
+    def get_include_group_knowledge(self, profile_name: Optional[str] = None) -> bool:
+        """memory.include_group_knowledge for an agent profile, read like
+        archive_include_groups (profile, then global dpc_agent.memory), default True.
+
+        On the owner's turns the agent then also sees the group knowledge of every group
+        whose agents map lists it under this node (ADR-056 Decision 4; default Mike's
+        call, #32). Only a real false closes it.
+        """
+        val = self._get_profile_or_global(
+            profile_name, 'memory', 'include_group_knowledge', default=True)
+        return val is not False
+
     def get_extended_write_enabled(self, profile_name: Optional[str] = None) -> bool:
         """Per-agent extended path write gate (sandbox_extensions.extended_write_enabled).
 
@@ -2904,6 +2916,10 @@ class ContextFirewall:
                     if (isinstance(history, dict) and 'archive_include_groups' in history
                             and not isinstance(history['archive_include_groups'], bool)):
                         errors.append("'dpc_agent.history.archive_include_groups' must be a boolean (true or false)")
+                    glob_mem = dpc_agent.get('memory')
+                    if (isinstance(glob_mem, dict) and 'include_group_knowledge' in glob_mem
+                            and not isinstance(glob_mem['include_group_knowledge'], bool)):
+                        errors.append("'dpc_agent.memory.include_group_knowledge' must be a boolean (true or false)")
 
                     if 'tools' in dpc_agent:
                         tools = dpc_agent['tools']
@@ -2983,7 +2999,8 @@ class ContextFirewall:
                                 if not isinstance(mem, dict):
                                     errors.append(f"'{where}' must be a dictionary")
                                 else:
-                                    for field in ('enabled', 'active_recall'):
+                                    # include_group_knowledge: ADR-056 Decision 5, bool only.
+                                    for field in ('enabled', 'active_recall', 'include_group_knowledge'):
                                         if field in mem and not isinstance(mem[field], bool):
                                             errors.append(f"'{where}.{field}' must be a boolean (true or false)")
                                     if 'max_recall_results' in mem:

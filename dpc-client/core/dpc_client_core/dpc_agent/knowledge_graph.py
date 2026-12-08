@@ -24,7 +24,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from .. import cpu_work as _cpu_work
 from ..resource_snapshot import log_operation_resources, module_tensor_mb as _module_tensor_mb
-from .index_keys import l5_key, l6_key
+from .index_keys import GROUP_LAYER, group_key, l5_key, l6_key
 
 
 #: The `properties.source` markers every writer stamps its edges with. Counting by
@@ -70,6 +70,18 @@ def _snapshot_dict(store_path, backend: str, nodes_by_type: dict, edges_by_type:
         "edges_by_source": dict(sorted((edges_by_source or {}).items())),
     }
 
+
+
+def _document_key(md_file: Path, knowledge_dir: Path, source_layer: str,
+                  group_id: Optional[str] = None) -> str:
+    """The index key of a knowledge file in this layer: L5, L6, or a group's (ADR-056)."""
+    if source_layer == "L5":
+        return l5_key(md_file, knowledge_dir)
+    if source_layer == GROUP_LAYER:
+        if not group_id:
+            raise ValueError("a group knowledge file is keyed by its group id")
+        return group_key(group_id, md_file.name)
+    return l6_key(md_file, knowledge_dir)
 
 def node_id_for(index_key: str) -> str:
     """A knowledge file's node id: its index key, which is already its identity.
@@ -1767,7 +1779,8 @@ class KnowledgeGraph:
                  nodes, edges, path, skipped)
         return {"nodes": nodes, "edges": edges, "skipped": skipped}
 
-    def bulk_import_knowledge_files(self, knowledge_dir: Path, source_layer: str = "L5") -> int:
+    def bulk_import_knowledge_files(self, knowledge_dir: Path, source_layer: str = "L5",
+                                    group_id: Optional[str] = None) -> int:
         """Create KnowledgeFile nodes from existing .md files.
 
         `path` holds the index key, not the bare filename, because the key is what the
@@ -1778,6 +1791,8 @@ class KnowledgeGraph:
         The layer is a parameter because this is called once per layer and the two
         cannot be told apart from the directory alone — the shared layer used to be
         imported as L5, and a node that lies about its layer cannot say where it lives.
+        A group's knowledge folder is imported with source_layer "group" and its
+        group_id, keyed as the index keys it (ADR-056).
         """
         count = 0
         if not knowledge_dir.exists():
@@ -1785,8 +1800,7 @@ class KnowledgeGraph:
         for md_file in sorted(knowledge_dir.glob("*.md")):
             if md_file.name.startswith("_"):
                 continue
-            key = (l5_key(md_file, knowledge_dir) if source_layer == "L5"
-                   else l6_key(md_file, knowledge_dir))
+            key = _document_key(md_file, knowledge_dir, source_layer, group_id)
             # No collision guard: two layers holding one stem now produce two ids,
             # because the key carries the layer. The guard this replaces was written
             # for a danger the scheme removes — and, reading the layer label to detect
@@ -2043,7 +2057,8 @@ class KnowledgeGraph:
             log.info("Invalidated %d edges for node %s", count, node_id)
         return count
 
-    def backfill_edge_timestamps(self, knowledge_dir: Path, source_layer: str = "L5") -> int:
+    def backfill_edge_timestamps(self, knowledge_dir: Path, source_layer: str = "L5",
+                                 group_id: Optional[str] = None) -> int:
         """Backfill t_created on edges from source file mtime.
 
         Atomicity note: each file's UPDATE is its own backend transaction (one
@@ -2058,8 +2073,7 @@ class KnowledgeGraph:
         for md_file in sorted(knowledge_dir.glob("*.md")):
             if md_file.name.startswith("_"):
                 continue
-            key = (l5_key(md_file, knowledge_dir) if source_layer == "L5"
-                   else l6_key(md_file, knowledge_dir))
+            key = _document_key(md_file, knowledge_dir, source_layer, group_id)
             mtime = datetime.fromtimestamp(md_file.stat().st_mtime, tz=timezone.utc).isoformat()
             count += self._backend.update_edge_timestamp_for_node(node_id_for(key), "t_created", mtime)
         if count:

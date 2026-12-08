@@ -108,14 +108,8 @@ def _profile(ctx: ToolContext) -> Optional[str]:
 
 def _agents_map_holds_this_agent(meta: Dict[str, Any], ctx: ToolContext) -> bool:
     """The group side of the permission: this agent listed under this node. Fails closed."""
-    agents = meta.get("agents")
-    if not isinstance(agents, dict) or not agents:
-        return False
-    node_id = _this_node_id(ctx)
-    if not node_id:
-        return False
-    ids = agents.get(node_id)
-    return isinstance(ids, list) and ctx.agent_root.name in ids
+    from ..group_knowledge import lists_agent
+    return lists_agent(meta, _this_node_id(ctx), ctx.agent_root.name)
 
 
 def _included_groups(ctx: ToolContext, base: Path, current_dir: Path) -> List[tuple]:
@@ -185,6 +179,18 @@ def reads_own_chat_files(ctx: ToolContext, resolved: Path) -> bool:
         return conversation_paths.resolve_store_dir(base, group_id).resolve() == folder.resolve()
     except ValueError:
         return False
+
+
+def reads_group_knowledge(ctx: ToolContext, resolved: Path) -> bool:
+    """Whether `resolved` is a group knowledge file this turn may read (ADR-056 D7).
+
+    A top-level .md of `conversations/<group folder>/knowledge/` of a group this turn
+    may read by Decision 4 (ctx.open_groups, computed once per turn): its own group on a
+    group turn, the groups that list this agent on the owner's turns. No extended path
+    and no human_knowledge_access. `resolved` is a resolved path; read access only.
+    """
+    from ..group_knowledge import readable_group_file
+    return readable_group_file(resolved, getattr(ctx, "open_groups", None))
 
 
 class _OpenArchives:

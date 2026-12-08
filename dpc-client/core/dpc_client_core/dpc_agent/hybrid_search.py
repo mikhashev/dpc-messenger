@@ -22,6 +22,9 @@ LAYER_WEIGHTS: Dict[str, float] = {
     "L5": 1.0,
     "L2": 0.8,
     "EXT": 0.9,
+    # A group's approved commits (ADR-056 Decision 6): the commits that sat in L6
+    # before, so the L6 weight.
+    "group": 1.0,
 }
 
 DEFAULT_RRF_K = 60

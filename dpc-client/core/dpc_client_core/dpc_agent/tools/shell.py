@@ -2931,7 +2931,13 @@ def _closed_shell_path(ctx: ToolContext, command: str, cwd: str = "") -> str:
     `validate_extended_path`: Active Recall reaches that with a context that has no source
     (`DpcAgent._extended_path_allowed`), and a turn check there would drop its hits."""
     from .core import _not_owner, closed_to_this_turn, _dpc_home
-    if ctx is None or _not_owner(ctx) is None:
+    if ctx is None:
+        return ""
+    # A group's knowledge folder is closed to a turn that may not read that group,
+    # whatever its class (ADR-056 Decision 7); a bare context computed no open groups.
+    open_groups = getattr(ctx, "open_groups", None)
+    not_owner = _not_owner(ctx) is not None
+    if not not_owner and open_groups is None:
         return ""
     windows = _on_windows()
     root = Path(ctx.agent_root).resolve()
@@ -2940,7 +2946,26 @@ def _closed_shell_path(ctx: ToolContext, command: str, cwd: str = "") -> str:
     except Exception:
         knowledge = None
 
+    def group_reason(target: Path) -> Optional[str]:
+        """For a path in a group's knowledge folder: "" when open to this turn, the
+        refusal when not; None for any other path."""
+        if open_groups is None:
+            return None
+        from ..group_knowledge import group_of_knowledge_path, in_group_knowledge
+        if not in_group_knowledge(target):
+            return None
+        group_id = group_of_knowledge_path(target)
+        if group_id is not None and group_id in open_groups:
+            return ""
+        return (f"{target} is the group knowledge of a group this turn may not read "
+                f"(only its own group's, or on the owner's turns the groups that list this agent)")
+
     def reason_for(target: Path) -> str:
+        closed_group = group_reason(target)
+        if closed_group is not None:
+            return closed_group
+        if not not_owner:
+            return ""
         inside = target == root or root in target.parents
         if not inside:
             shared = knowledge is not None and (target == knowledge or knowledge in target.parents)

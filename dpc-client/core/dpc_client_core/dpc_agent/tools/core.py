@@ -148,8 +148,12 @@ def closed_to_this_turn(ctx: ToolContext, resolved: Path) -> Optional[str]:
     turn's own tool results, no extended path, no shared knowledge. A group with
     another node: the agent's memory unless L5 is marked shared, the mixed stores
     always, extended paths and shared knowledge as their marks say. Owner and
-    own-node turns: nothing is closed here.
+    own-node turns: nothing is closed here. A group's knowledge folder (ADR-056) is
+    open only to a turn that may read that group, whatever its class.
     """
+    group_reason = _group_knowledge_closed(ctx, resolved)
+    if group_reason is not None:
+        return group_reason or None
     audience = _not_owner(ctx)
     if audience is None:
         return None
@@ -186,6 +190,25 @@ def closed_to_this_turn(ctx: ToolContext, resolved: Path) -> Optional[str]:
     if "EXT" in layers:
         return None
     return f"this turn is not the owner's; {resolved} is an extended path, private to the owner"
+
+
+def _group_knowledge_closed(ctx: ToolContext, resolved: Path) -> Optional[str]:
+    """For a path in a group's knowledge folder: "" when this turn may read it, the
+    refusal when not. None for any other path, or a bare context (no turn computed its
+    open groups), left to the rules below."""
+    open_groups = getattr(ctx, "open_groups", None)
+    if open_groups is None:
+        return None
+    from ..group_knowledge import in_group_knowledge, readable_group_file
+    try:
+        if not in_group_knowledge(resolved):
+            return None
+        if readable_group_file(resolved, open_groups):
+            return ""
+    except OSError:
+        pass
+    return (f"{resolved} is the group knowledge of a group this turn may not read "
+            f"(only its own group's, or on the owner's turns the groups that list this agent)")
 
 
 def note_non_owner_open(ctx: ToolContext, resolved: Path, how: str = "opened") -> None:
@@ -292,6 +315,13 @@ def _resolve_file_path_ungated(ctx: ToolContext, path: str, require_write: bool 
     if os.path.isabs(path):
         if not require_write and _is_shared_knowledge_read(ctx, path):
             return Path(path).expanduser().resolve()
+        # ADR-056 Decision 7: a group's knowledge file opens by Decision 4, with no
+        # extended path; the write refusal is in validate_extended_path.
+        if not require_write:
+            from .archive import reads_group_knowledge
+            resolved = Path(path).expanduser().resolve()
+            if reads_group_knowledge(ctx, resolved):
+                return resolved
         # Check extended path access gates (S31) — per-agent profile aware (S110 fix)
         if ctx.firewall:
             profile = getattr(getattr(ctx, "_agent", None), "_firewall_profile", None)
@@ -1170,12 +1200,14 @@ def chat_history(ctx: ToolContext, limit: int = 0, offset: int = -1, include_int
 # ---------------------------------------------------------------------------
 
 def _memory_search_header(backend, layers, granted, text_ran, vector_ran,
-                          vector_skipped) -> str:
+                          vector_skipped, groups=frozenset()) -> str:
     """How many documents in which layers were searched, and which channels ran.
 
     Counted from the rows of the indexes that ran, through the filters the results
-    pass: the layers open on this turn and, for external paths, the grant now."""
-    from ..active_recall import _extended_path_still_allowed, in_open_layers, layer_of
+    pass: the layers open on this turn and, for external paths, the grant now; and
+    the group knowledge of the groups open to it (ADR-056), counted as `group`."""
+    from ..active_recall import (_extended_path_still_allowed, in_open_layers, is_group_row,
+                                 layer_of, may_see_row)
     docs: Dict[str, dict] = {}
     listable = False
     for ran, index in ((text_ran, backend.text), (vector_ran, backend.vector)):
@@ -1187,6 +1219,8 @@ def _memory_search_header(backend, layers, granted, text_ran, vector_ran,
             if metas:
                 docs.setdefault(key, metas[0])
     order = [layer for layer in ("L5", "L6", "EXT") if layer in layers]
+    if groups:
+        order.append("group")
     ran_channels = [name for name, ran in (("vector", vector_ran), ("text", text_ran)) if ran]
     said = ", ".join(ran_channels) if ran_channels else "none"
     if not vector_ran:
@@ -1196,6 +1230,10 @@ def _memory_search_header(backend, layers, granted, text_ran, vector_ran,
         return f"Searched layers {where}; channels: {said}."
     per_layer = {layer: 0 for layer in order}
     for meta in docs.values():
+        if is_group_row(meta):
+            if "group" in per_layer and may_see_row(meta, layers, groups):
+                per_layer["group"] += 1
+            continue
         layer = layer_of(meta)
         if (layer in per_layer and in_open_layers(meta, layers)
                 and _extended_path_still_allowed(meta, granted)):
@@ -1213,7 +1251,9 @@ def memory_search(ctx: ToolContext, query: str, top_k: int = 5) -> str:
         source = getattr(ctx, "message_source", None)
         audience = turn_audience(ctx)
         layers = audience[1] if audience is not None else frozenset()
-        if not layers:
+        # A group's own knowledge opens to its turns whatever the layer marks (ADR-056).
+        groups = frozenset(getattr(ctx, "open_groups", None) or ())
+        if not layers and not groups:
             cls = audience[0] if audience is not None else None
             return (f"memory_search answers only the owner; this turn came from "
                     f"{source or 'an unnamed source'}"
@@ -1299,7 +1339,7 @@ def memory_search(ctx: ToolContext, query: str, top_k: int = 5) -> str:
         merged = backend.fuser.fuse(vector_results, text_results)
 
         from ..active_recall import (_excerpt, _extended_path_still_allowed, hint_address,
-                                     in_open_layers, is_shared_layer, unreadable_action)
+                                     is_shared_layer, may_see_row, unreadable_action)
 
         # A path revoked since indexing keeps its rows; read_file's own per-path
         # check drops them before the cut, as recall does.
@@ -1315,8 +1355,8 @@ def memory_search(ctx: ToolContext, query: str, top_k: int = 5) -> str:
 
         granted = _granted if firewall is not None else None
         merged = [r for r in merged if _extended_path_still_allowed(r.chunk_meta, granted)]
-        # Rows of a layer this turn may not see go before the count and the cut.
-        merged = [r for r in merged if in_open_layers(r.chunk_meta, layers)]
+        # Rows of a layer or group this turn may not see go before the count and the cut.
+        merged = [r for r in merged if may_see_row(r.chunk_meta, layers, groups)]
 
         # The two gates recall asks, in the state read_file will ask them, so the
         # address printed here is the one a recall hint would print.
@@ -1342,7 +1382,7 @@ def memory_search(ctx: ToolContext, query: str, top_k: int = 5) -> str:
             lines.insert(0, "Vector index is stale for the current embedding model/window; "
                             "word matches only.")
         lines.append(_memory_search_header(
-            backend, layers, granted, text_ran, vector_ran, vector_skipped))
+            backend, layers, granted, text_ran, vector_ran, vector_skipped, groups))
         lines.append("")
         by_vector = {m.get("source_file", "") for m, _ in vector_results}
         by_text = {m.get("source_file", "") for m, _ in text_results}

@@ -576,6 +576,30 @@ class DpcAgent:
         cls = turn_class(message_source, group, self._this_node_id(), own)
         return cls, open_layers(cls, layer_audience(self._memory_settings()))
 
+    def open_groups(self, message_source: Optional[str],
+                    conversation_id: Optional[str]) -> frozenset:
+        """The groups whose knowledge this turn may read (ADR-056 Decision 4), from this
+        node's metadata.json of each group and this agent's include_group_knowledge,
+        read now. Asked once per turn; every row filter gets the same answer."""
+        include = True
+        firewall = getattr(self, "_firewall", None)
+        if firewall is not None and hasattr(firewall, "get_include_group_knowledge"):
+            try:
+                include = firewall.get_include_group_knowledge(
+                    getattr(self, "_firewall_profile", None))
+            except Exception:
+                include = True
+        try:
+            from .group_knowledge import readable_groups
+            return readable_groups(message_source, conversation_id,
+                                   this_node_id=self._this_node_id(),
+                                   agent_id=self.agent_root.name,
+                                   include_group_knowledge=include)
+        except Exception:
+            log.warning("Agent %s: group knowledge gate failed; no group opens this turn",
+                        self.agent_root.name, exc_info=True)
+            return frozenset()
+
     def resolve_asker(self, asker: Optional[Asker], message_source: Optional[str],
                       sender_node_id: Optional[str] = None) -> Asker:
         """The asker of this turn, with `is_owner` decided (ADR-053 Decision 2.2).
@@ -867,6 +891,8 @@ class DpcAgent:
         # an owner_only tool is offered, asked now, for scheduled tasks too: the class is
         # recomputed from the stored source and the conversation's members at run time.
         audience_class, layers_open = self.turn_audience(message_source, conversation_id)
+        # Group knowledge is decided by where the turn is, not by its class (ADR-056).
+        groups_open = self.open_groups(message_source, conversation_id)
         # Who asked decides what the agent may do (ADR-053), a separate axis from the room.
         turn_asker = self.resolve_asker(Asker.from_record(asker), message_source, sender_node_id)
         if not turn_asker.is_owner:
@@ -913,9 +939,10 @@ class DpcAgent:
             memory_system = bool(mem_cfg.enabled)
             active_recall = bool(mem_cfg.active_recall)
             max_recall = mem_cfg.max_recall_results
-        # No open layer, no hints; otherwise the closed layers' rows are dropped below.
-        active_recall = active_recall and bool(layers_open)
-        if audience_class != OWNER_TURN and not layers_open:
+        # No open layer and no open group, no hints; otherwise the closed rows are
+        # dropped below (ADR-056: a group with another node opens its own knowledge).
+        active_recall = active_recall and (bool(layers_open) or bool(groups_open))
+        if audience_class != OWNER_TURN and not layers_open and not groups_open:
             # The reason line, once per turn: recall is skipped and memory_search refuses.
             closed = ", ".join(f"{l}" for l in MEMORY_LAYERS)
             log.info("Agent %s turn in %s (%s): no memory layer is open (%s marked private "
@@ -956,6 +983,7 @@ class DpcAgent:
             max_recall_results=max_recall,
             recall_results=recall_results,
             open_layers=layers_open,
+            open_groups=groups_open,
             owner_only_withheld=(self._owner_only_names_for_prompt()
                                  if audience_class != OWNER_TURN else None),
         )
@@ -1065,6 +1093,7 @@ class DpcAgent:
                 # Which memory layers this turn may see (ADR-048); the file tools ask it.
                 turn_class=audience_class,
                 open_layers=layers_open,
+                open_groups=groups_open,
                 # Who asked (ADR-053): the gate in ToolRegistry.execute reads it.
                 asker=turn_asker,
                 # Where this run came from, for anything that has to ask a person

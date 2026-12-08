@@ -216,6 +216,14 @@ def _closed_git_write(ctx: ToolContext, path: str, repo_path: Optional[str],
     """
     from pathlib import Path
     from .core import _not_owner, closed_to_this_turn, note_non_owner_open
+    if repo_path is not None:
+        # ADR-056 Decision 7, every turn: a repository in a group's knowledge folder, or
+        # one above it in the DPC home, would write into it; agents never do.
+        from ..group_knowledge import holds_group_knowledge, in_group_knowledge
+        repo = Path(repo_path).expanduser().resolve()
+        if in_group_knowledge(repo) or holds_group_knowledge(repo):
+            return ("⚠️ Access denied: a git write there reaches a group's knowledge folder, "
+                    "which agents never write (a group commit is made by a vote).")
     if _not_owner(ctx) is None:
         return None
     if repo_path is not None:

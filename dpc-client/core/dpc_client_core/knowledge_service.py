@@ -1762,6 +1762,79 @@ class KnowledgeService:
                 logger.warning("MEM-3.7: L6 commit %s not indexed for %s — the index would not load",
                                commit_path.name, agent_mgr.agent_id)
 
+    async def _reindex_group_commit_into_agents(self, group_id: str, commit_path: Path) -> None:
+        """Add a group's approved commit to the index of each agent the group lists under
+        this node, and no other agent's (ADR-056 Decision 6).
+
+        No human_knowledge_access is asked: who reads a group row is Decision 4, asked at
+        read time. Keyed `group/<group_id>/<file>` and labelled `group`, as the startup
+        sync collects it, so the replace finds the rows that sync wrote.
+        """
+        if not commit_path.exists():
+            return
+        dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
+        if not (dpc_agent_provider and hasattr(dpc_agent_provider, "_managers")):
+            return
+        from .dpc_agent.group_knowledge import group_metadata, lists_agent
+        meta = group_metadata(commit_path.parent.parent)
+        this_node = getattr(self.p2p_manager, "node_id", None) if self.p2p_manager else None
+        if meta is None or meta.get("group_id") != group_id:
+            logger.warning("Group commit %s not indexed: %s has no metadata.json naming %s",
+                           commit_path.name, commit_path.parent.parent.name, group_id)
+            return
+        from .dpc_agent.index_keys import GROUP_LAYER, group_key
+        from .dpc_agent.index_writer import write_index_async
+        from .dpc_agent.indexing_pipeline import replace_file_in_index
+        key = group_key(group_id, commit_path.name)
+        for agent_mgr in dpc_agent_provider._managers.values():
+            agent_root = getattr(agent_mgr, "agent_root", None)
+            if agent_root is None or not lists_agent(meta, this_node, agent_root.name):
+                continue
+            agent = agent_mgr._agent
+            if not (agent and getattr(agent, "_embedding_provider", None)):
+                continue
+            index_dir = agent_root / "state" / "memory_index"
+            if not index_dir.exists():
+                continue
+
+            def _add_commit(agent_root=agent_root, provider=agent._embedding_provider):
+                return replace_file_in_index(agent_root, commit_path, provider, GROUP_LAYER, key)
+
+            if await write_index_async(index_dir, _add_commit):
+                logger.info("Indexed group commit %s of %s for agent %s",
+                            commit_path.name, group_id, agent_mgr.agent_id)
+            else:
+                logger.warning("Group commit %s not indexed for %s — the index would not load",
+                               commit_path.name, agent_mgr.agent_id)
+
+    def start_group_reindex(self, commit) -> None:
+        """Index an applied group commit into its agents, in the background (the approval
+        path and APPLY_KNOWLEDGE_COMMIT both call this)."""
+        from dpc_protocol.markdown_manager import MarkdownKnowledgeManager
+        try:
+            folder = group_knowledge_dir(commit.conversation_id)
+        except ValueError as e:
+            logger.warning("Group commit %s not indexed: %s", commit.commit_id, e)
+            return
+        safe_topic = MarkdownKnowledgeManager.sanitize_filename(commit.topic or "knowledge")
+        commit_path = folder / f"{safe_topic}_{commit.commit_id}.md"
+        group_id = commit.conversation_id
+        commit_id = commit.commit_id
+
+        async def _run() -> None:
+            try:
+                await self._reindex_group_commit_into_agents(group_id, commit_path)
+            except Exception as e:
+                logger.warning("Group commit %s reindex failed: %s", commit_id, e)
+
+        try:
+            task = asyncio.get_running_loop().create_task(_run())
+        except RuntimeError:
+            logger.debug("Group commit reindex not scheduled for %s: no running loop", commit_id)
+            return
+        self._reindex_tasks.add(task)
+        task.add_done_callback(self._reindex_tasks.discard)
+
     async def _on_commit_approved(self, commit) -> None:
         """Notify the UI that consensus was reached and the commit was approved."""
         is_group = is_group_commit(commit.conversation_id)
@@ -1809,11 +1882,10 @@ class KnowledgeService:
         # live button — which is where the second click came from. Nothing in
         # the reply depends on the index: the commit is already written and
         # applied, and this path only ever logged its failures.
-        # A group commit is not an L6 row: indexing it here would key it by bare
-        # file name; its own key and gate are ADR-056 Decision 6, not wired yet.
+        # A group commit is not an L6 row: it goes into the agents its group lists,
+        # under its own key (ADR-056 Decision 6).
         if is_group:
-            logger.info("Group commit %s is not indexed as L6 (group knowledge rows: ADR-056 D6)",
-                        commit.commit_id)
+            self.start_group_reindex(commit)
             return
         self._start_reindex(markdown_file, commit.commit_id)
 

@@ -18,8 +18,8 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, List, Optional
 
 from .hybrid_search import SearchResult
-from .index_keys import (EXT_PREFIX as EXT_KEY_PREFIX, L5_PREFIX as L5_KEY_PREFIX,
-                         L6_PREFIX as L6_KEY_PREFIX)
+from .index_keys import (EXT_PREFIX as EXT_KEY_PREFIX, GROUP_LAYER, L5_PREFIX as L5_KEY_PREFIX,
+                         L6_PREFIX as L6_KEY_PREFIX, group_of_key)
 from .tool_ledger import EvidenceReadFailed, is_outcome
 from .utils import utc_now_iso
 
@@ -60,8 +60,22 @@ INJECTION_MAX_CREDIT = 0.3
 INJECTION_SATURATION = 20
 
 
+def group_of_row(meta: Dict) -> Optional[str]:
+    """The group a group knowledge row belongs to (ADR-056), by its key; else None.
+    A graph hit (L7) is keyed by its document, so it counts as that document's group."""
+    return group_of_key(str(meta.get("source_file", "")))
+
+
+def is_group_row(meta: Dict) -> bool:
+    """A group knowledge row, by key or by label: decided by Decision 4, never by a
+    layer gate or human_knowledge_access."""
+    return group_of_row(meta) is not None or meta.get("source_layer") == GROUP_LAYER
+
+
 def is_shared_layer(meta: Dict) -> bool:
     """Does this document belong to the shared human layer, by key or by label?"""
+    if is_group_row(meta):
+        return False
     return (str(meta.get("source_file", "")).startswith(f"{L6_KEY_PREFIX}/")
             or meta.get("source_layer") == "L6")
 
@@ -81,10 +95,24 @@ def layer_of(meta: Dict) -> Optional[str]:
 
 def in_open_layers(meta: Dict, open_layers: Optional[frozenset]) -> bool:
     """May a turn with these open layers see this row? None, or every layer open (the
-    owner), means no audience filter: an owner's turn keeps rows of any key, as before."""
+    owner), means no audience filter: an owner's turn keeps rows of any key, as before.
+    A group knowledge row is in no layer, so no layer opens it (may_see_row)."""
+    if is_group_row(meta):
+        return False
     if open_layers is None or _EVERY_LAYER <= open_layers:
         return True
     return layer_of(meta) in open_layers
+
+
+def may_see_row(meta: Dict, open_layers: Optional[frozenset],
+                open_groups: Optional[frozenset]) -> bool:
+    """May this turn see this row? The one predicate every row filter asks (ADR-056
+    Decision 6): a group row by Decision 4 alone (its group among the turn's open
+    groups; None opens none), any other row by the layer rule (in_open_layers)."""
+    if is_group_row(meta):
+        group_id = group_of_row(meta)
+        return bool(open_groups) and group_id is not None and group_id in open_groups
+    return in_open_layers(meta, open_layers)
 
 
 _EVERY_LAYER = frozenset({"L5", "L6", "EXT"})
@@ -118,6 +146,10 @@ def hint_address(meta: Dict, extended_read_enabled: bool = True,
     if not source_path:
         # Indexed before source_path was recorded. Nothing to resolve to.
         return None
+    if is_group_row(meta):
+        # The file under the group's folder; read_file opens it by Decision 4, the
+        # rule that let this row through, with no extended path and no L6 gate.
+        return source_path
     if is_shared_layer(meta):
         return source_path if shared_knowledge_enabled else None
     return source_path if extended_read_enabled else None
@@ -126,6 +158,8 @@ def hint_address(meta: Dict, extended_read_enabled: bool = True,
 def unreadable_action(meta: Dict) -> str:
     """The dead-end line for a document hint_address gave no address: the gate that is
     shut. Recall and memory_search print the same words."""
+    if is_group_row(meta):
+        return "not readable from here — no path was recorded for this group knowledge file"
     return ("not readable from here — shared knowledge access is off"
             if is_shared_layer(meta)
             else "not readable from here — extended path read access is off")
@@ -291,7 +325,8 @@ def _extended_path_still_allowed(meta: Dict,
     """
     if extended_path_allowed is None:
         return True
-    if str(meta.get("source_file", "")).startswith(f"{L5_KEY_PREFIX}/") or is_shared_layer(meta):
+    if (str(meta.get("source_file", "")).startswith(f"{L5_KEY_PREFIX}/") or is_shared_layer(meta)
+            or is_group_row(meta)):
         return True
     source_path = meta.get("source_path", "")
     return bool(source_path) and bool(extended_path_allowed(source_path))
@@ -307,12 +342,15 @@ def get_recall_block(
     shared_knowledge_enabled: bool = True,
     extended_path_allowed: Optional[Callable[[str], bool]] = None,
     open_layers: Optional[frozenset] = None,
+    open_groups: Optional[frozenset] = None,
 ) -> RecallInjection:
     """Get the appropriate recall block based on context budget and decay scoring.
 
     `extended_path_allowed` is read_file's per-path check for this agent, asked now;
     None skips it (callers with no firewall). `open_layers` is the set of memory
     layers this turn may see (agent.open_layers); None skips the audience filter.
+    `open_groups` is the set of groups whose knowledge it may see (ADR-056 Decision 4,
+    agent.DpcAgent.open_groups); None or empty shows no group row.
     """
     mode = should_inject(context_usage_ratio)
     if mode == "skip":
@@ -320,7 +358,7 @@ def get_recall_block(
     # Before decay and the cut: a revoked document is out of the pool, so it neither
     # takes a slot nor weighs in the decay's per-result-set scaling.
     results = [r for r in results
-               if in_open_layers(r.chunk_meta, open_layers)
+               if may_see_row(r.chunk_meta, open_layers, open_groups)
                and _extended_path_still_allowed(r.chunk_meta, extended_path_allowed)]
     if agent_root and results:
         results = _apply_decay(results, agent_root)

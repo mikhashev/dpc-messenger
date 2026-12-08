@@ -802,11 +802,11 @@ def _build_sandbox_paths_section(
 EXTENDED_ACCESS_CLOSED = ("## Extended access\n"
                           "Extended paths are not open on this turn: it is not the owner's.")
 
-_ALL_LAYERS = frozenset({"L5", "L6", "EXT"})
 _RECALL_BLOCK_RE = re.compile(
     r"Active Recall\n(?:--- ACTIVE RECALL ---\n.*?--- END RECALL ---\n"
     r"|--- RECALL HINTS: .*? ---\n)(?:\n\n)?", re.S)
-_HINT_KEY_RE = re.compile(r"\[(?:EXT|L\d+)\]\s+(\S+)")
+# [group] is how a group knowledge row's source_layer prints (ADR-056); either case.
+_HINT_KEY_RE = re.compile(r"\[(?:EXT|L\d+|(?i:group))\]\s+(\S+)")
 _MORNING_BRIEF_RE = re.compile(
     r"\n\n" + re.escape(_MORNING_BRIEF_HEADING) + r"\n.*?(?=\n" + re.escape("</turn_context>") + r"$)",
     re.S)
@@ -814,15 +814,22 @@ _EXTENDED_LIST_RE = re.compile(
     r"## Extended access\n(?:  - `[^`\n]*` \((?:read-only|read-write)\)(?:\n|$))+")
 
 
-def strip_closed_layers(tail: str, open_layers: frozenset) -> str:
-    """A replayed tail without the recall blocks that name a closed layer, without
-    extended path names when EXT is closed, and without the morning brief (L5 memory,
-    the last section of the tail) when L5 is closed."""
-    from .active_recall import layer_of
+def strip_closed_layers(tail: str, open_layers: frozenset,
+                        open_groups: Optional[frozenset] = None) -> str:
+    """A replayed tail without the recall blocks that name a closed layer or a group
+    this turn may not read (ADR-056), without extended path names when EXT is closed,
+    and without the morning brief (L5 memory, the last section of the tail) when L5 is
+    closed."""
+    from .active_recall import may_see_row
+
+    def _closed(key: str) -> bool:
+        # The recall filter's own predicate: with every layer open a non-group key
+        # is never cut, so an owner's tail stays byte for byte (its KV prefix).
+        return not may_see_row({"source_file": key}, open_layers, open_groups)
 
     def _recall(match: "re.Match") -> str:
         keys = _HINT_KEY_RE.findall(match.group(0))
-        closed = any(layer_of({"source_file": k.rstrip(",:")}) not in open_layers for k in keys)
+        closed = any(_closed(k.rstrip(",:")) for k in keys)
         return "" if closed else match.group(0)
 
     out = _RECALL_BLOCK_RE.sub(_recall, tail)
@@ -1169,6 +1176,7 @@ def build_llm_messages(
     recall_results: Optional[list] = None,
     open_layers: Optional[frozenset] = None,
     owner_only_withheld: Optional[set] = None,
+    open_groups: Optional[frozenset] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Build the full LLM message context for a task.
@@ -1218,6 +1226,9 @@ def build_llm_messages(
                      the brief is not consumed; without EXT no extended path is
                      named; recall rows and replayed hint tails of closed layers are
                      dropped. None is every layer (callers before the marks).
+        open_groups: The groups whose knowledge this turn may see (ADR-056 Decision 4,
+                     DpcAgent.open_groups). Group knowledge rows and replayed hint tails
+                     of any other group are dropped; None shows no group row.
         owner_only_withheld: On a turn that is not the owner's, the owner_only tools,
                      named in the capabilities section as owner-only and not available
                      in this turn rather than as disabled by the firewall. None on the
@@ -1303,6 +1314,7 @@ def build_llm_messages(
                 shared_knowledge_enabled=shared_knowledge_enabled,
                 extended_path_allowed=extended_path_allowed,
                 open_layers=open_layers,
+                open_groups=open_groups,
                 # The identity tools.jsonl writes for the same turn — join key,
                 # not decoration.
                 task_id=str(task.get("id") or ""),
@@ -1388,10 +1400,13 @@ def build_llm_messages(
     # that once carried a turn-context tail gets the same tail back, byte for byte:
     # the tail is what the engine saw, and only that shape is a prefix of this prompt.
     _annotations = sent_annotations or {}
-    if open_layers is not None and open_layers != _ALL_LAYERS:
+    if open_layers is not None:
         # A tail sent on an earlier turn may name a layer this turn may not see
-        # (D3): it goes without that part, at the cost of one cold prefill.
-        _annotations = {k: strip_closed_layers(v, open_layers) for k, v in _annotations.items()}
+        # (D3): it goes without that part, at the cost of one cold prefill. With every
+        # layer open only a group this turn may not read is cut (ADR-056: the owner's
+        # 1:1 after include_group_knowledge was cleared); otherwise the tail is unchanged.
+        _annotations = {k: strip_closed_layers(v, open_layers, open_groups)
+                        for k, v in _annotations.items()}
     _replayed = 0
     if conversation_history:
         is_group = str(task.get("id") or "").startswith("group-")

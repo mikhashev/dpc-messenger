@@ -39,6 +39,9 @@ class MemoryConfig:
     # own nodes. ADR-048; read live by agent.DpcAgent.turn_audience.
     layer_audience: Optional[dict] = None
     own_node_group: Optional[str] = None
+    # The owner's turns see the group knowledge of the groups that list this agent
+    # (ADR-056 Decision 5); firewall.get_include_group_knowledge reads it live.
+    include_group_knowledge: bool = True
 
     @classmethod
     def from_dict(cls, data: dict) -> "MemoryConfig":

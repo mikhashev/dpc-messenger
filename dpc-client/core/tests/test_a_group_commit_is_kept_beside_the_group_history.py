@@ -551,6 +551,8 @@ def _service_for_callbacks(home):
         _get_agent_telegram_bridge=lambda cid: None,
         _start_reindex=lambda markdown_file, commit_id: svc.reindexed.append(markdown_file),
         reindexed=[],
+        start_group_reindex=lambda commit: svc.group_reindexed.append(commit.commit_id),
+        group_reindexed=[],
     )
     return svc, monitor, local_api
 
@@ -575,7 +577,7 @@ async def test_a_group_commit_resets_the_buffer_and_announces_no_personal_contex
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("chat", [GROUP, PEER])
-async def test_the_approved_event_names_the_chat_and_a_group_commit_is_not_indexed_as_l6(chat, home):
+async def test_the_approved_event_names_the_chat_and_a_group_commit_is_indexed_as_its_group_not_l6(chat, home):
     _group(home, GROUP)
     svc, _monitor, local_api = _service_for_callbacks(home)
     commit = _hashed(chat)
@@ -589,6 +591,9 @@ async def test_the_approved_event_names_the_chat_and_a_group_commit_is_not_index
     if chat == GROUP:
         assert markdown_file == f"conversations/{GROUP}/knowledge/hardware_{commit.commit_id}.md"
         assert svc.reindexed == []
+        # ADR-056 slice B: indexed into the group's agents under its own key.
+        assert svc.group_reindexed == [commit.commit_id]
     else:
         assert markdown_file == f"knowledge/hardware_{commit.commit_id}.md"
         assert svc.reindexed == [markdown_file]
+        assert svc.group_reindexed == []

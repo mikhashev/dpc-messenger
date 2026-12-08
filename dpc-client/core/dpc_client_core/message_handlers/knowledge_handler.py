@@ -534,9 +534,14 @@ class ApplyKnowledgeCommitHandler(MessageHandler):
             if not judged_here and not await self._owner_approves_unjudged_commit(
                     commit, sender_node_id):
                 return None
-            await self.service.consensus_manager._apply_commit(
+            applied = await self.service.consensus_manager._apply_commit(
                 commit, origin=provenance.verdict, judged_here=judged_here
             )
+            # A group commit applied from a peer reaches its agents' indexes here: this
+            # path fires no on_commit_approved (ADR-056 Decision 8).
+            reindex = getattr(knowledge_service, "start_group_reindex", None)
+            if applied and is_group_commit(commit.conversation_id) and callable(reindex):
+                reindex(commit)
             say = self.logger.info if provenance.verdict == "verified" else self.logger.warning
             say(
                 "Applied commit %s from %s as %s — %s",
