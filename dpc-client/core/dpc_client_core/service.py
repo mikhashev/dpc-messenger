@@ -9164,6 +9164,44 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             reply["token_usage"] = usage
         return reply
 
+    def _group_knowledge_folder(self, group_id: Any):
+        """(knowledge folder, None) of a group this node is a member of, else
+        (None, refusal) — the membership GROUP_HISTORY_REQUEST asks (ADR-056 D9)."""
+        from .managers.group_manager import is_valid_group_id
+        from .message_handlers.group_access import may_share_group
+        if not is_valid_group_id(group_id):
+            return None, {"status": "error", "message": f"Not a group id: {group_id!r}"}
+        this_node = getattr(self.p2p_manager, "node_id", None)
+        if not may_share_group(self.group_manager, group_id, this_node):
+            return None, {"status": "error",
+                          "message": f"This node is not a member of group {group_id}"}
+        try:
+            folder = conversation_paths.group_knowledge_dir(_dpc_home() / "conversations", group_id)
+        except ValueError as e:
+            return None, {"status": "error", "message": str(e)}
+        return folder, None
+
+    async def list_group_knowledge(self, group_id: str) -> Dict[str, Any]:
+        """The group's approved knowledge commits, newest first (ADR-056 D9)."""
+        from .dpc_agent.group_knowledge import list_commits
+        folder, refusal = self._group_knowledge_folder(group_id)
+        if refusal is not None:
+            return refusal
+        return {"status": "success", "group_id": group_id, "folder": str(folder),
+                "commits": list_commits(folder)}
+
+    async def get_group_knowledge_commit(self, group_id: str, commit_id: str) -> Dict[str, Any]:
+        """One of the group's commits: its markdown and its path (ADR-056 D9)."""
+        from .dpc_agent.group_knowledge import read_commit
+        folder, refusal = self._group_knowledge_folder(group_id)
+        if refusal is not None:
+            return refusal
+        found = read_commit(folder, commit_id)
+        if found is None:
+            return {"status": "error",
+                    "message": f"No commit {commit_id!r} in the knowledge of group {group_id}"}
+        return {"status": "success", "group_id": group_id, **found}
+
     def _group_token_usage_for_bridge(self, group_id: str) -> Optional[Dict[str, Any]]:
         """The group counter an external agent's bridge prints as its [TOKENS] line, on a
         read and on a mention alike (Mike, 2026-11-13: the counter in every mode). None

@@ -1629,13 +1629,15 @@ Multi-device support would require Hub database schema changes to support one-to
 
 ### The owner's own nodes and what an agent says in a group (`privacy_rules.json`)
 
-Two keys in an agent's profile, `agent_profiles.<id>.memory` in `privacy_rules.json`, not in
-`config.ini` ([ADR-048](decisions/048-memory-layer-audience.md); Mike's call, 2026-11-08):
+Three keys in an agent's profile, `agent_profiles.<id>.memory` in `privacy_rules.json`, not in
+`config.ini` ([ADR-048](decisions/048-memory-layer-audience.md); Mike's call, 2026-11-08;
+`include_group_knowledge`, [ADR-056](decisions/056-a-groups-approved-knowledge-commit-is-kept-beside-its-history.md), 2026-12-08):
 
 | Key | Default | Meaning |
 |---|---|---|
 | `layer_audience` | `{"L5": "private", "L6": "private", "EXT": "private"}` | Who sees each memory layer. `private`: the owner's turns only; `shared`: also a group with another person's node. With the defaults such a group opens no layer (L6 was `shared` until 2026-11-09). A stranger's turn (Telegram other than the owner's private chat, Discord, no source) sees none. L5 includes the agent's `memory/` folder, so with L5 private the agent has no scratchpad, identity or morning brief in such a group. An absent key keeps its default; another key or value is refused on save |
 | `own_node_group` | absent | The name of a group in the top-level `node_groups` listing your own other nodes (a Linux box, an old PC). A chat group of this node and those nodes only counts as you, and a request from one of those nodes is yours: its tool calls run without an approval card (ADR-053), when its post's signature verified. Being in the group grants no file rights. Save refuses a name not in `node_groups`; at startup each agent logs the group it uses and which chat groups resolve as own (after a change the line appears on the next start; the next turn already uses the group). The nodes of every agent's group together are also the nodes whose 1:1 knowledge proposals count |
+| `include_group_knowledge` | `true` | Whether the owner's turns (the UI, the owner's Telegram chat, an external agent) read the group knowledge of every group whose agents map lists this agent under this node: the knowledge commits each group approved, kept in its own folder (`conversations/<group folder>/knowledge/`). A turn in a group reads that group's knowledge whatever this says, and never another group's. A bool; anything else is refused on save. Read from the profile, then from the global `dpc_agent.memory`. Shown as "Include group knowledge" under Agent Permissions → the agent → Session History. It is not `history.archive_include_groups` ("Include group sessions"), which governs the session archives |
 
 To count the Linux node as yours: Firewall Rules → Node Groups → add a group under any name (say `home-boxes`)
 holding its node id, save, then pick `home-boxes` under Agent Permissions → the agent → Memory

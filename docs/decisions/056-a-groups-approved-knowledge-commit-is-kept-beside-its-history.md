@@ -389,10 +389,12 @@ separate index would need the same filters plus a second source in each reader.
 |------|--------|--------|
 | Review of this record | Done (Anti, Ark, Johnny, Zcode) | — |
 | Questions 1–3 to Mike | Done (#46) | — |
-| Write path, frontmatter, chain, idempotency, integrity check | Pending | — |
-| Index rows, predicate and its gates, `read_file`, write refusals, shell gate | Pending | — |
-| Wire (`COMMIT_SIGNED`, apply roster check), spec | Pending | — |
-| Flag, UI list with Show in folder, docs, ROADMAP | Pending | — |
+| Write path, frontmatter, chain, idempotency, integrity check | Done | 8a33d086 |
+| Index rows, predicate and its gates, `read_file`, write refusals, shell gate | Done | 37eb910c |
+| Wire (`COMMIT_SIGNED`, apply roster check), spec | Done | 8a33d086 |
+| Leaving or deletion: `knowledge/` retired, the group's index rows forgotten | Done | (this commit) |
+| Local API (`list_group_knowledge`, `get_group_knowledge_commit`), UI list with Show in folder, flag in Agent Permissions | Done | (this commit) |
+| Docs (GLOSSARY, CONFIGURATION, GROUP_CHAT), ROADMAP Track 2 | Done | (this commit) |
 | Live two-node check | Pending | — |
 
 ## Open Questions

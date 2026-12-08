@@ -43,11 +43,11 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **F** — [feed](#feed) · [FILE_OFFER `text`](#file_offer-text) · [FILE_REQUEST / FILE_REQUEST_DECLINED](#file_request--file_request_declined) · [firewall / privacy rules](#firewall--privacy-rules) · [free commit](#free-commit) · [free_nodes / free_groups](#free_nodes--free_groups)
 
-**G** — [gateway / IDE door](#gateway--ide-door) · [generated block](#generated-block) · [group](#group) · [group `chat_context`](#group-chat_context) · [guest_conversation_cache](#guest_conversation_cache)
+**G** — [gateway / IDE door](#gateway--ide-door) · [generated block](#generated-block) · [group](#group) · [group `chat_context`](#group-chat_context) · [group knowledge](#group-knowledge) · [guest_conversation_cache](#guest_conversation_cache)
 
 **H** — [`has_older`](#has_older) · [HELLO](#hello) · [HELLO preimage](#hello-preimage) · [history sync](#history-sync) · [honesty](#honesty) · [host_scope](#host_scope) · [Hub](#hub) · [Human Coordinator](#human-coordinator)
 
-**I** — [in flight](#in-flight) · [in_local_networks](#in_local_networks) · [Inference Sharing](#inference-sharing) · [`instructions.json:<set_key>.primary`](#instructionsjsonset_keyprimary) · [interaction pattern (A–E)](#interaction-pattern-ae) · [is_connected](#is_connected)
+**I** — [in flight](#in-flight) · [in_local_networks](#in_local_networks) · [`include_group_knowledge`](#include_group_knowledge) · [Inference Sharing](#inference-sharing) · [`instructions.json:<set_key>.primary`](#instructionsjsonset_keyprimary) · [interaction pattern (A–E)](#interaction-pattern-ae) · [is_connected](#is_connected)
 
 **K** — [knowledge](#knowledge) · [knowledge base](#knowledge-base) · [knowledge commit](#knowledge-commit) · [knowledge_extraction_cancelled](#knowledge_extraction_cancelled) · [KV snapshot](#kv-snapshot)
 
@@ -604,6 +604,18 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Met in:** code, rules, screen
 - **Meaning:** `agent_profiles.<id>.history.archive_include_groups` in `privacy_rules.json`, beside `preserve_on_reset`, read the same way (the profile, then the global `dpc_agent.history`); false by default, and `firewall.validate_config` accepts a bool only. Shown as "Include group sessions" in Agent Permissions → Session History. True lets the owner's turns read the **session archives** of every group conversation whose `metadata.json` agents map lists this agent under this node; it is the agent's side of the permission, the agents map the group's, and both must allow. A group with no `metadata.json`, an unreadable one or an empty agents map is not included. It changes nothing on a turn that is not the owner's. The name, Mike's word, 2026-11-07; the rule, Mike's call, 2026-11-09 (review by Johnny and Zcode).
 - **Defined in:** [decisions/048 — Session archives](decisions/048-memory-layer-audience.md#session-archives), [`firewall.py`](../dpc-client/core/dpc_client_core/firewall.py)
+
+### group knowledge
+
+- **Met in:** code, rules, screen
+- **Meaning:** The knowledge commits a group chat approved, kept beside the group's history in `conversations/<group folder>/knowledge/<topic>_<commit_id>.md` instead of `~/.dpc/knowledge` and `personal.json`; each member node writes its own copy, chained within the group's folder. A turn in that group reads them when this node is in the group's members and the agent is listed under this node in its agents map, whatever **`layer_audience`** says, and never another group's knowledge; the owner's doors read the knowledge of every group whose agents map lists the agent, while **`include_group_knowledge`** is true; a stranger's turn and a Discord bridge read none. Indexed into those agents as `group/<group_id>/<file>`, never a memory layer. Shown as the "Group knowledge" list in the group's settings, with "Show in folder". Leaving or deleting the group moves the folder to a retired `<group folder>.merged-<date>/knowledge`, which a person opens and no agent reads. The term, Mike's word, 2026-12-08.
+- **Defined in:** [decisions/056](decisions/056-a-groups-approved-knowledge-commit-is-kept-beside-its-history.md), [`group_knowledge.py`](../dpc-client/core/dpc_client_core/dpc_agent/group_knowledge.py)
+
+### `include_group_knowledge`
+
+- **Met in:** code, rules, screen
+- **Meaning:** `agent_profiles.<id>.memory.include_group_knowledge` in `privacy_rules.json`, beside `layer_audience` and `own_node_group`, read the way **`archive_include_groups`** is (the profile, then the global `dpc_agent.memory`); true by default, and `firewall.validate_config` accepts a bool only. Shown as "Include group knowledge" in Agent Permissions → Session History, next to "Include group sessions". True lets the owner's turns read the **group knowledge** of every group whose agents map lists this agent under this node; a turn in a group reads that group's knowledge whatever it says. It is not `archive_include_groups`, the history permission of the archive tools. The default, Mike's call, 2026-12-08.
+- **Defined in:** [decisions/056 — Decision 5](decisions/056-a-groups-approved-knowledge-commit-is-kept-beside-its-history.md#decision), [`firewall.py`](../dpc-client/core/dpc_client_core/firewall.py)
 
 ### knowledge commit
 

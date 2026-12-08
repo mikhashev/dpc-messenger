@@ -323,3 +323,45 @@ def retire_orphan(orphan: Path, stamp: str) -> Optional[Path]:
             return None
     logger.warning("Could not find a free retirement name for %s", orphan)
     return None
+
+
+def retire_group_knowledge(store_dir: Path, stamp: str) -> Optional[Path]:
+    """Move a group store's `knowledge/` out before the store is deleted (ADR-056 D8).
+
+    The node keeps what its group approved when it leaves or the group is deleted:
+    the folder goes to `<store name>.merged-<stamp>/knowledge` beside the store, a
+    name every store lookup, group loader and the integrity check already skip, so
+    no agent reads it again. Returns the moved folder; None when there is nothing to
+    keep (no folder, no `.md` in it) or the move failed (logged).
+    """
+    knowledge = store_dir / "knowledge"
+    try:
+        if not knowledge.is_dir() or not any(knowledge.rglob("*.md")):
+            return None
+    except OSError as exc:
+        logger.warning("Could not read %s: %s", knowledge, exc)
+        return None
+    for attempt in range(100):
+        suffix = f"{RETIRED_MARKER}{stamp}" + (f"-{attempt}" if attempt else "")
+        target = store_dir.with_name(store_dir.name + suffix)
+        try:
+            target.mkdir()  # exclusive: never into an existing folder
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            logger.warning("Could not retire %s: %s", knowledge, exc)
+            return None
+        try:
+            moved = Path(shutil.move(str(knowledge), str(target / "knowledge")))
+        except OSError as exc:
+            logger.warning("Could not retire %s: %s", knowledge, exc)
+            try:
+                target.rmdir()
+            except OSError:
+                pass
+            return None
+        logger.info("Retired group knowledge %s/knowledge -> %s/knowledge",
+                    store_dir.name, target.name)
+        return moved
+    logger.warning("Could not find a free retirement name for %s", knowledge)
+    return None

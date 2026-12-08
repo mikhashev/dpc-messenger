@@ -37,6 +37,10 @@ export const knowledgeVoteStatus = writable<{
     message: string;
 } | null>(null);
 
+// A commit approved in a group (ADR-056): the group's Group knowledge list reloads
+// when this names its conversation_id.
+export const groupKnowledgeChanged = writable<{ conversation_id: string; proposal_id?: string } | null>(null);
+
 // Knowledge extraction failure (Phase 4)
 export const extractionFailure = writable<ExtractionFailureEvent | null>(null);
 

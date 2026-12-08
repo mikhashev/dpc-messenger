@@ -315,6 +315,9 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "set_group_reasoning_effort",
     # Knowledge
     "vote_knowledge_commit",
+    # Group knowledge (ADR-056): a member reads its group's approved commits
+    "list_group_knowledge",
+    "get_group_knowledge_commit",
     # Telegram
     "get_telegram_status",
     "send_to_telegram",
@@ -465,6 +468,8 @@ READ_ONLY_COMMANDS: frozenset = frozenset({
     "get_conversation_transcription",
     "get_groups",
     "get_group_chat_context",
+    "list_group_knowledge",
+    "get_group_knowledge_commit",
     "get_telegram_status",
     "get_session_archive_info",
     "list_agents",

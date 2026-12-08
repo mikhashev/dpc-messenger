@@ -65,6 +65,11 @@
         max_archived_sessions: number;
         archive_include_groups?: boolean;
       };
+      // ADR-056: true when absent; the owner's turns read the agent's groups' knowledge.
+      memory?: {
+        include_group_knowledge?: boolean;
+        [key: string]: unknown;
+      };
     };
     agent_profiles?: Record<string, {
       _comment?: string;
@@ -83,6 +88,11 @@
         preserve_on_reset: boolean;
         max_archived_sessions: number;
         archive_include_groups?: boolean;
+      };
+      // ADR-056: true when absent; the owner's turns read the agent's groups' knowledge.
+      memory?: {
+        include_group_knowledge?: boolean;
+        [key: string]: unknown;
       };
     }>;
     file_transfer?: {

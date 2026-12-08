@@ -146,7 +146,7 @@ import { agentsList, agentCreated, agentUpdated, agentDeleted, agentProfiles, ag
 import { onCardLeaseUpdated } from './services/cardLease';
 import { addStopNote, clearStopNotes, isStopNote } from './utils/stopNotes';
 import { telegramEnabled, telegramConnected, telegramStatus, telegramError, telegramLinkedChats, telegramMessages, telegramMessageReceived, telegramVoiceReceived, telegramImageReceived, telegramFileReceived, agentTelegramLinked, agentTelegramUnlinked, agentHistoryUpdated } from './services/telegram';
-import { personalContext, contextUpdated, peerContextUpdated, knowledgeCommitProposal, knowledgeCommitResult, knowledgeVoteStatus, extractionFailure, extractionCancelled, extractionFallback, tokenWarning, integrityWarnings, votingConversationId } from './services/knowledge';
+import { personalContext, contextUpdated, peerContextUpdated, knowledgeCommitProposal, knowledgeCommitResult, knowledgeVoteStatus, extractionFailure, extractionCancelled, extractionFallback, tokenWarning, integrityWarnings, votingConversationId, groupKnowledgeChanged } from './services/knowledge';
 import { historyRestored, newSessionProposal, newSessionResult, conversationReset, conversationSettings, conversationSettingsChanged, conversationDeleted } from './services/session';
 import type { MusicComment } from './utils/musicComments';
 import type { PrepReport } from './utils/musicLyricsPrep';
@@ -181,7 +181,7 @@ export { groupChats, groupTextReceived, groupFileReceived, groupInviteReceived, 
 export { rejectedRecords, rejectedRecordsMeta, upsertRejectedRecord, replaceRejectedRecords, loadRejectedRecords };
 export { agentsList, agentCreated, agentUpdated, agentDeleted, agentProfiles, agentProgress, agentProgressClear, agentLiveTools, agentLiveAgentIds, agentStopNotes, agentTextChunk, agentChatMessage, userMessageConfirmed, sleepStateChanged, sleepProgress, sleepAgentStates, agentTurns };
 export { telegramEnabled, telegramConnected, telegramStatus, telegramError, telegramLinkedChats, telegramMessages, telegramMessageReceived, telegramVoiceReceived, telegramImageReceived, telegramFileReceived, agentTelegramLinked, agentTelegramUnlinked, agentHistoryUpdated };
-export { personalContext, contextUpdated, peerContextUpdated, knowledgeCommitProposal, knowledgeCommitResult, knowledgeVoteStatus, extractionFailure, extractionCancelled, extractionFallback, tokenWarning, integrityWarnings, votingConversationId };
+export { personalContext, contextUpdated, peerContextUpdated, knowledgeCommitProposal, knowledgeCommitResult, knowledgeVoteStatus, extractionFailure, extractionCancelled, extractionFallback, tokenWarning, integrityWarnings, votingConversationId, groupKnowledgeChanged };
 export { historyRestored, newSessionProposal, newSessionResult, conversationReset, conversationSettings, conversationSettingsChanged, conversationDeleted };
 
 // A group event whose author node (or the node owning the agent that wrote it) is blocked.
@@ -459,6 +459,11 @@ export async function connectToCoreService() {
                     console.log("Knowledge commit approved:", message.payload?.proposal_id, message.payload?.conversation_id);
                     // Refresh personal context after approval
                     sendCommand("get_personal_context");
+                    // A group commit lives in the group's folder (ADR-056): its list reloads
+                    const approvedIn = message.payload?.conversation_id;
+                    if (typeof approvedIn === "string" && approvedIn.startsWith("group-")) {
+                        groupKnowledgeChanged.set({ conversation_id: approvedIn, proposal_id: message.payload?.proposal_id });
+                    }
                 } else if (message.event === "knowledge_vote_deferred") {
                     console.log("Knowledge vote deferred:", message.payload?.proposal_id, message.payload?.conversation_id);
                     knowledgeVoteStatus.set({
@@ -2107,6 +2112,15 @@ async function loadGroupsOnce(): Promise<void> {
 }
 
 // Conversation settings (v0.21.0 - per-conversation persistence)
+// Group knowledge (ADR-056): a member's read of its group's approved commits
+export async function listGroupKnowledge(groupId: string): Promise<any> {
+    return sendCommand('list_group_knowledge', { group_id: groupId });
+}
+
+export async function getGroupKnowledgeCommit(groupId: string, commitId: string): Promise<any> {
+    return sendCommand('get_group_knowledge_commit', { group_id: groupId, commit_id: commitId });
+}
+
 export async function getConversationSettings(conversationId: string): Promise<any> {
     return sendCommand('get_conversation_settings', {
         conversation_id: conversationId

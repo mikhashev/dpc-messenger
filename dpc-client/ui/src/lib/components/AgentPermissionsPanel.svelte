@@ -7,6 +7,7 @@
   import { voiceMemoryNote } from '$lib/utils/voiceMemoryExtra';
   import { MUSIC_TOOL_CATEGORY, categoryOwnerOnly, OWNER_ONLY_BADGE, OWNER_ONLY_HINT, type PermissionCategory } from '$lib/utils/musicToolPermissions';
   import { ownNodeGroupOptions, withOwnNodeGroup, ownNodeGroupLabel } from '$lib/utils/ownNodeGroup';
+  import { includeGroupKnowledge, withIncludeGroupKnowledge } from '$lib/utils/groupKnowledge';
   import { openPath } from '@tauri-apps/plugin-opener';
   import { onMount } from 'svelte';
 
@@ -22,6 +23,13 @@
   export let conversationId: string = '';  // agent_id used as conversation_id for archive commands
   // The firewall's top-level node_groups, for the own_node_group picker (ADR-053 step 7).
   export let nodeGroups: Record<string, string[]> | null = null;
+
+  // ADR-056 Decision 5: absent means true, so the box is set from the helper, not bound.
+  function setIncludeGroupKnowledge(value: boolean) {
+    if (!editSettings) return;
+    editSettings.memory = withIncludeGroupKnowledge(editSettings.memory, value);
+    editSettings = editSettings;  // Trigger reactivity
+  }
 
   function chooseOwnNodeGroup(name: string) {
     if (!editSettings) return;
@@ -841,6 +849,27 @@
               <span>Include group sessions</span>
             </label>
             <p class="help-text-small">On your own turns the archive tools also read the sessions of group chats this agent is in. In a group with another person's node the agent reads only that group's sessions every current member was in.</p>
+          </div>
+
+          <div class="setting-item">
+            <label>
+              {#if editMode && editSettings}
+                <input
+                  type="checkbox"
+                  id="agent-memory-include-group-knowledge"
+                  checked={includeGroupKnowledge(editSettings.memory)}
+                  on:change={(e) => setIncludeGroupKnowledge(e.currentTarget.checked)}
+                />
+              {:else}
+                <input
+                  type="checkbox"
+                  checked={includeGroupKnowledge(displaySettings.memory)}
+                  disabled
+                />
+              {/if}
+              <span>Include group knowledge</span>
+            </label>
+            <p class="help-text-small">On your own turns the agent also reads the knowledge commits approved in the group chats it is in. A turn in a group reads that group's knowledge whatever this box says, and never another group's.</p>
           </div>
 
           {#if (editMode ? editSettings?.history?.preserve_on_reset : (displaySettings.history?.preserve_on_reset ?? true))}

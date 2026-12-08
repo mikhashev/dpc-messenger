@@ -9,6 +9,7 @@
   import { createEventDispatcher } from 'svelte';
   import { getConversationSettings, nodeStatus, setConversationPersistHistory, updateGroupTopic } from '$lib/coreService';
   import { voiceMemoryNote } from '$lib/utils/voiceMemoryExtra';
+  import GroupKnowledgeList from './GroupKnowledgeList.svelte';
   import { logAction } from '$lib/utils/actionLog';
   import {
     GROUP_SETTINGS_WINDOW,
@@ -523,6 +524,9 @@
           </div>
         {/if}
 
+        <!-- Group knowledge: the commits this group approved (ADR-056) -->
+        <GroupKnowledgeList groupId={group.group_id} nameOf={getMemberName} />
+
         <!-- Danger zone: Leave (member) or Delete (creator) -->
         <div class="section danger-zone">
           <div class="section-header">
@@ -531,12 +535,13 @@
           {#if isCreator}
             <p class="danger-hint">
               Deleting the group removes its messages and data for every member.
+              Each member keeps a copy of the group knowledge, moved out of the group's folder.
             </p>
             <button class="btn-danger" on:click={(e) => { logAction('delete', group?.group_id, e); handleDeleteGroup(); }}>Delete group</button>
           {:else}
             <p class="danger-hint">
               Leaving deletes this group's history and received files from this device only.
-              Other members keep theirs.
+              Other members keep theirs. The group knowledge is kept, moved out of the group's folder.
             </p>
             <button class="btn-danger" on:click={(e) => { logAction('leave_group', group?.group_id, e); handleLeaveGroup(); }}>Leave group</button>
           {/if}

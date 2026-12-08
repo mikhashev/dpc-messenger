@@ -99,6 +99,85 @@ def group_knowledge_files(knowledge_dir: Path) -> List[Path]:
             if f.is_file() and f.suffix.lower() == ".md"]
 
 
+def _frontmatter_text(text: str) -> Tuple[str, str]:
+    """(frontmatter, body) of a commit file; ("", text) when it has none."""
+    if not text.startswith("---\n"):
+        return "", text
+    end = text.find("\n---\n", 4)
+    if end == -1:
+        return "", text
+    return text[4:end], text[end + 5:].lstrip("\n")
+
+
+def _frontmatter_list(frontmatter: str, key: str) -> List[str]:
+    """The `  - item` lines under a top-level `key:` line. The commit_integrity
+    parser keeps no list opened by a bare `key:`, so approved_by is read here."""
+    items: List[str] = []
+    inside = False
+    for line in frontmatter.split("\n"):
+        if inside:
+            if line.startswith("  - "):
+                items.append(line[4:].strip().strip('"'))
+                continue
+            if line.startswith("  ") and line.strip() == "[]":
+                continue
+            inside = False
+        if line.rstrip() == f"{key}:":
+            inside = True
+    return items
+
+
+def list_commits(knowledge_dir: Path) -> List[Dict[str, Any]]:
+    """The commits of a group's knowledge folder for the Group knowledge list
+    (ADR-056 Decision 9): topic, timestamp, author, approved_by, commit_id, path;
+    newest first, by (timestamp, commit_id) as the chain orders them."""
+    from dpc_protocol.commit_integrity import parse_markdown_with_frontmatter
+    from dpc_client_core.consensus_manager import _instant
+    found: List[Tuple[Any, str, Dict[str, Any]]] = []
+    for path in group_knowledge_files(knowledge_dir):
+        try:
+            meta, _ = parse_markdown_with_frontmatter(path)
+            frontmatter, _ = _frontmatter_text(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            log.warning("Group knowledge file %s could not be read: %s", path.name, e)
+            continue
+        commit_id = str(meta.get("commit_id") or "")
+        if not commit_id:
+            continue
+        timestamp = meta.get("timestamp", "")
+        found.append((_instant(timestamp), commit_id, {
+            "commit_id": commit_id,
+            "topic": str(meta.get("topic", "")),
+            "timestamp": str(timestamp),
+            "author": str(meta.get("author", "")),
+            "approved_by": _frontmatter_list(frontmatter, "approved_by"),
+            "file_name": path.name,
+            "path": str(path),
+        }))
+    found.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [entry for _, _, entry in found]
+
+
+def read_commit(knowledge_dir: Path, commit_id: str) -> Optional[Dict[str, Any]]:
+    """One commit of a group's knowledge folder: its path and markdown body (the
+    frontmatter left out, the list shows it). None when no top-level file of the
+    folder carries this commit id, or the file resolves outside the folder."""
+    from dpc_client_core.consensus_manager import find_commit_file
+    from dpc_client_core.conversation_paths import is_file_inside
+    if not isinstance(commit_id, str) or not commit_id.startswith("commit-"):
+        return None
+    path = find_commit_file(knowledge_dir, commit_id)
+    if path is None or path.suffix.lower() != ".md" or not is_file_inside(path, [knowledge_dir]):
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as e:
+        log.warning("Group knowledge file %s could not be read: %s", path.name, e)
+        return None
+    _, body = _frontmatter_text(text)
+    return {"commit_id": commit_id, "file_name": path.name, "path": str(path), "content": body}
+
+
 def readable_groups(message_source: Optional[str], conversation_id: Optional[str], *,
                     this_node_id: Optional[str], agent_id: str,
                     include_group_knowledge: bool = True,

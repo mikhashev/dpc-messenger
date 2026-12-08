@@ -43,6 +43,15 @@ def is_valid_group_id(value) -> bool:
     return isinstance(value, str) and GROUP_ID_RE.fullmatch(value) is not None
 
 
+def _knowledge_files(knowledge: Path) -> List[Path]:
+    """The top-level .md files of a group's knowledge folder: what was indexed."""
+    try:
+        return [f for f in sorted(knowledge.iterdir())
+                if f.is_file() and f.suffix.lower() == ".md"]
+    except OSError:
+        return []
+
+
 def _note_effort(group_id: str, old: Optional[str], new: Optional[str], source: str) -> None:
     """A transition. Call only where `new` is the value the room ends up holding."""
     if old == new:
@@ -347,6 +356,11 @@ class GroupManager:
             # named as backups, not as the group, and they exist to survive
             # exactly this kind of sweep.
             base_resolved = self.conversations_dir.resolve()
+            # Read before the folders go: the agents whose indexes hold this
+            # group's rows, and the files those rows name (ADR-056 D8).
+            agent_ids = self._agents_under_this_node(group_id)
+            forgotten: List[str] = []
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
             for conv_dir in conversation_paths.existing_store_dirs(
                 self.conversations_dir, group_id
             ):
@@ -361,10 +375,31 @@ class GroupManager:
                         group_id,
                     )
                     continue
-                shutil.rmtree(conv_dir)
+                agent_ids |= self._agents_in_metadata(conv_dir)
+                knowledge = conv_dir / "knowledge"
+                names = [f.name for f in _knowledge_files(knowledge)]
+                holds_commits = knowledge.is_dir() and any(knowledge.rglob("*.md"))
+                if holds_commits and conversation_paths.retire_group_knowledge(conv_dir, stamp) is None:
+                    # The commits could not be moved: keep them where they are
+                    # rather than delete them; the rest of the folder goes.
+                    logger.error(
+                        "Group %s: knowledge/ could not be retired, kept in %s",
+                        group_id, conv_dir.name,
+                    )
+                    for child in list(conv_dir.iterdir()):
+                        if child.name == "knowledge":
+                            continue
+                        if child.is_dir() and not child.is_symlink():
+                            shutil.rmtree(child)
+                        else:
+                            child.unlink()
+                else:
+                    shutil.rmtree(conv_dir)
+                forgotten.extend(names)
                 logger.info(
                     "Deleted conversation folder %s for group %s", conv_dir.name, group_id
                 )
+            self._forget_group_rows(group_id, agent_ids, forgotten)
 
             # Also clean up legacy files if they still exist (shouldn't after migration)
             legacy_file = self._get_legacy_group_path(group_id)
@@ -379,6 +414,72 @@ class GroupManager:
 
         except Exception as e:
             logger.error("Error deleting group files for %s: %s", group_id, e)
+
+    def _agents_under_this_node(self, group_id: str) -> set:
+        """The agent ids the held group lists under this node."""
+        group = self._groups.get(group_id)
+        ids = (group.agents or {}).get(self.node_id) if group else None
+        return {a for a in ids if isinstance(a, str)} if isinstance(ids, list) else set()
+
+    def _agents_in_metadata(self, conv_dir: Path) -> set:
+        """The agent ids a store's metadata.json lists under this node: what the
+        indexer read when it wrote the group's rows."""
+        try:
+            with open(conv_dir / "metadata.json", encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            return set()
+        agents = meta.get("agents") if isinstance(meta, dict) else None
+        ids = agents.get(self.node_id) if isinstance(agents, dict) else None
+        return {a for a in ids if isinstance(a, str)} if isinstance(ids, list) else set()
+
+    def _forget_group_rows(self, group_id: str, agent_ids: set, file_names: List[str]) -> None:
+        """Drop the group's rows from these agents' indexes (ADR-056 D8), so no hint
+        points at a file that has left the group folder.
+
+        Queued on each agent's index writer and not waited for: the callers run on
+        the event loop, and a wait there would stop it for as long as that agent's
+        queue is busy. Besides the files just retired, any key the index still holds
+        under `group/<id>/` goes too (a file deleted earlier by hand).
+        """
+        from dpc_client_core.dpc_agent.index_keys import GROUP_PREFIX, group_key
+        from dpc_client_core.dpc_agent.index_writer import writer_for
+
+        agents_dir = self.dpc_home / "agents"
+        named = {group_key(group_id, n) for n in file_names}
+        prefix = f"{GROUP_PREFIX}/{group_id}/"
+        for agent_id in sorted(agent_ids):
+            # An agents map comes from a synced roster: only a plain folder name.
+            if not agent_id or Path(agent_id).name != agent_id or agent_id in (".", ".."):
+                continue
+            agent_root = agents_dir / agent_id
+            index_dir = agent_root / "state" / "memory_index"
+            if not index_dir.is_dir():
+                continue
+
+            def _forget(agent_root=agent_root, index_dir=index_dir) -> int:
+                from dpc_client_core.dpc_agent.index_meta import read_meta
+                from dpc_client_core.dpc_agent.indexing_pipeline import forget_in_index
+                hashes = read_meta(index_dir / "index_meta.json").get("file_hashes")
+                held = {k for k in hashes if isinstance(k, str) and k.startswith(prefix)} \
+                    if isinstance(hashes, dict) else set()
+                keys = sorted(named | held)
+                if not keys:
+                    return 0
+                return forget_in_index(agent_root, keys)
+
+            def _done(future, agent_id=agent_id) -> None:
+                try:
+                    removed = future.result()
+                except Exception as e:
+                    logger.warning("Group %s rows not removed from %s's index: %s",
+                                   group_id, agent_id, e)
+                    return
+                if removed:
+                    logger.info("Removed %d row(s) of group %s from %s's index",
+                                removed, group_id, agent_id)
+
+            writer_for(index_dir).submit(_forget).add_done_callback(_done)
 
     # --- Deleted Groups Registry (v0.20.0) ---
 
