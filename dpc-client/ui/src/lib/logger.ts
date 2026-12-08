@@ -37,6 +37,10 @@ const RELAY_MAX_PER_SECOND = 50;
 // transport. Sending these is what closes the loop.
 const NEVER_RELAY = ['Error parsing message'];
 
+// Audit lines ([UIAction]) are exempt from per-second relay throttling and
+// pre-connect buffer eviction by lower-priority logs so UI actions cannot be swallowed.
+const THROTTLE_EXEMPT_CONTEXTS = new Set(['UIAction']);
+
 // A third brake, on size. A logged object is stringified whole, and the relay
 // is a message to a backend that reads at most 10 MiB per message: on
 // 2026-10-28 a logged group history went past that, the backend closed the
@@ -58,7 +62,12 @@ function relay(level: LogLevel, context: string, message: string) {
     if (NEVER_RELAY.some((needle) => message.includes(needle))) return;
     message = clipForRelay(message);
 
+    const exempt = THROTTLE_EXEMPT_CONTEXTS.has(context);
     if (_sendFn) {
+        if (exempt) {
+            try { _sendFn(level, context, message); } catch { /* ignore */ }
+            return;
+        }
         const now = Date.now();
         if (now - _windowStartedAt >= 1000) {
             // Report what the previous window swallowed, so a throttled flood
@@ -85,6 +94,12 @@ function relay(level: LogLevel, context: string, message: string) {
     } else {
         if (_buffer.length < MAX_BUFFER) {
             _buffer.push({ level, context, message });
+        } else if (exempt) {
+            const evictIdx = _buffer.findIndex((entry) => !THROTTLE_EXEMPT_CONTEXTS.has(entry.context));
+            if (evictIdx !== -1) {
+                _buffer.splice(evictIdx, 1);
+                _buffer.push({ level, context, message });
+            }
         }
     }
 }

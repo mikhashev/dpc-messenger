@@ -105,6 +105,7 @@
     canDeleteFile,
     canRevealFile,
     currentId,
+    cycleRepeat,
     dropIndex,
     formatTime,
     hiddenEntries,
@@ -164,6 +165,7 @@
     togglePlay,
     unhideTrack,
   } from '$lib/services/music';
+  import { logAction } from '$lib/utils/actionLog';
 
   let { open = $bindable(false), minimised = $bindable(false) }: { open?: boolean; minimised?: boolean } = $props();
 
@@ -792,7 +794,21 @@
 
   /** The slider is let go: write the last value now (the drag writes are throttled). */
   function onVolumeEnd(e: Event) {
-    setVolume(parseFloat((e.currentTarget as HTMLInputElement).value), true);
+    const val = parseFloat((e.currentTarget as HTMLInputElement).value);
+    logAction('music_volume', `${Math.round(val * 100)}%`, e);
+    setVolume(val, true);
+  }
+
+  function handleToggleShuffle(e?: Event) {
+    const next = !p.shuffle;
+    logAction('music_shuffle', next ? 'on' : 'off', e);
+    setShuffle(next);
+  }
+
+  function handleCycleRepeat(e?: Event) {
+    const next = cycleRepeat(p.repeat);
+    logAction('music_repeat', next, e);
+    cycleRepeatMode();
   }
 
   // -- keyboard: only while focus is inside this window, never while typing --------
@@ -837,10 +853,10 @@
       prevTrack();
     } else if (e.shiftKey && kl === 's') {
       e.preventDefault();
-      setShuffle(!p.shuffle);
+      handleToggleShuffle(e);
     } else if (e.shiftKey && kl === 'r') {
       e.preventDefault();
-      cycleRepeatMode();
+      handleCycleRepeat(e);
     } else if (k === 'ArrowLeft' || k === 'ArrowRight') {
       if (!loaded) return;
       e.preventDefault();
@@ -956,7 +972,7 @@
     class:small
     class:on={p.shuffle}
     aria-pressed={p.shuffle}
-    onclick={() => setShuffle(!p.shuffle)}
+    onclick={handleToggleShuffle}
     title="Shuffle (Shift+S)"
   >{#if small}{@render icon('shuffle')}<span class="sr-only">Shuffle {p.shuffle ? 'on' : 'off'}</span>{:else}Shuffle{/if}</button>
   <button
@@ -964,7 +980,7 @@
     class="mode-btn"
     class:small
     class:on={p.repeat !== 'off'}
-    onclick={cycleRepeatMode}
+    onclick={handleCycleRepeat}
     title="{repeatLabel(p.repeat)} (Shift+R)"
   >{#if small}{@render icon(p.repeat === 'one' ? 'repeat-one' : 'repeat')}<span class="sr-only">{repeatLabel(p.repeat)}</span>{:else}{repeatLabel(p.repeat)}{/if}</button>
 {/snippet}

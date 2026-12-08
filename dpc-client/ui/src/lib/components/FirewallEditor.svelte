@@ -10,6 +10,7 @@
   import InferenceSharingEditor from './InferenceSharingEditor.svelte';
   import type { ComputeRules } from './inferenceSharing';
   import { confirmAsync } from '$lib/utils/dialog';
+  import { logAction } from '$lib/utils/actionLog';
   import { PROVED_CONNECTION_ALLOW_VALUES, provedConnectionEntry, setProvedConnectionRule } from '$lib/fileTransferPermission';
   import { rememberedEntryLine, withCurrentRemembered, type RememberedEntry } from '$lib/extractionConsent';
   import {
@@ -2205,9 +2206,10 @@
             <div class="permission-request" style="margin: 1rem 0;">
               <button
                 class="btn btn-edit"
-                on:click={async () => {
+                on:click={async (e) => {
                   const { requestNotificationPermission } = await import('$lib/notificationService');
                   const granted = await requestNotificationPermission();
+                  logAction('request_notification_permission', 'os_notifications', e, granted ? 'granted' : 'denied');
                   if (granted) {
                     alert('Notification permission granted!');
                   } else {

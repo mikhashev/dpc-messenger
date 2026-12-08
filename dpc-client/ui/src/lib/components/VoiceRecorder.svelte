@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { logAction } from '$lib/utils/actionLog';
   import {
     cancelBrowserRecordingSession,
     cancelTauriRecording,
@@ -126,6 +127,7 @@
       timerInterval = setInterval(() => {
         recordingDuration = Math.floor((Date.now() - (recordingStartTime || Date.now())) / 1000);
         if (recordingDuration >= maxDuration) {
+          logAction('voice_record_stop', isTauri ? 'tauri' : 'browser', 'programmatic', 'max_duration');
           stopRecording();
         }
       }, 1000);
@@ -191,6 +193,7 @@
         recordingDuration++;
         if (session) session.duration = recordingDuration;
         if (recordingDuration >= maxDuration) {
+          logAction('voice_record_stop', isTauri ? 'tauri' : 'browser', 'programmatic', 'max_duration');
           stopRecording();
         }
       }, 1000);
@@ -372,7 +375,7 @@
   {#if !isRecording}
     <button
       class="mic-button"
-      onmousedown={startRecording}
+      onmousedown={(e) => { if (!isRecording && !isStopping) logAction('voice_record_start', isTauri ? 'tauri' : 'browser', e); startRecording(); }}
       disabled={disabled}
       title="Record voice message"
     >
@@ -389,7 +392,7 @@
       </div>
       <button
         class="stop-button"
-        onmousedown={stopRecording}
+        onmousedown={(e) => { if (isRecording) logAction('voice_record_stop', isTauri ? 'tauri' : 'browser', e); stopRecording(); }}
         title="Stop recording"
       >
         <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
@@ -398,7 +401,7 @@
       </button>
       <button
         class="cancel-button"
-        onmousedown={cancelRecording}
+        onmousedown={(e) => { if (isRecording || activeRecordingPath !== null) logAction('voice_record_cancel', isTauri ? 'tauri' : 'browser', e); cancelRecording(); }}
         title="Cancel recording"
       >
         <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">

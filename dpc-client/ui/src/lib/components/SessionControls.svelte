@@ -240,7 +240,7 @@
     <button
       class="btn-markdown-toggle"
       class:active={enableMarkdown}
-      onclick={() => enableMarkdown = !enableMarkdown}
+      onclick={(e) => { enableMarkdown = !enableMarkdown; logAction('toggle_markdown', enableMarkdown ? 'enabled' : 'disabled', e); }}
       title={enableMarkdown ? 'Disable markdown rendering in chat messages' : 'Enable markdown rendering in chat messages'}
     >
       {enableMarkdown ? 'Markdown' : 'Text'}
