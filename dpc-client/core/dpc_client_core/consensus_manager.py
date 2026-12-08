@@ -19,6 +19,8 @@ from dpc_protocol.knowledge_commit import (
 )
 from dpc_protocol.pcm_core import PCMCore, PersonalContext
 
+from .action_ledger import record_and_log
+
 logger = logging.getLogger(__name__)
 
 
@@ -174,6 +176,20 @@ class ConsensusManager:
             'payload': proposal.to_dict()
         })
 
+        record_and_log(
+            logger,
+            who=self.node_id or "local",
+            surface="p2p",
+            action="propose_commit",
+            target=proposal.proposal_id,
+            correlation_id=proposal.proposal_id,
+            outcome="ok",
+            meta={
+                "participants_count": len(proposal.participants),
+                "required_dissenter": proposal.required_dissenter,
+            },
+        )
+
         # Start deadline timer
         asyncio.create_task(self._handle_vote_deadline(proposal.proposal_id))
 
@@ -230,6 +246,16 @@ class ConsensusManager:
 
         # Record vote
         session.votes[self.node_id] = vote_obj
+        record_and_log(
+            logger,
+            who=self.node_id or "local",
+            surface="p2p",
+            action="cast_vote",
+            target=proposal_id,
+            correlation_id=proposal_id,
+            outcome="ok",
+            meta={"vote": vote, "is_required_dissent": is_required_dissent},
+        )
 
         # Broadcast vote if function provided. Signed and carrying its own
         # conversation, for the reasons VOTE_NEW_SESSION is: the vote is relayed
@@ -945,7 +971,7 @@ class ConsensusManager:
 
         logger.info(
             "COMMIT_ACK from %s for commit %s (%d/%d participants confirmed)",
-            ack_node_id[:20], commit_id[:12], len(acked), len(expected)
+            ack_node_id, commit_id[:12], len(acked), len(expected)
         )
 
         if expected and expected.issubset(acked):
@@ -1240,12 +1266,12 @@ class ConsensusManager:
             if payload.get('vote') not in VOTE_VALUES:
                 logger.warning(
                     "Discarding vote from %s: %r is not a vote value",
-                    sender_node_id[:20], payload.get('vote'),
+                    sender_node_id, payload.get('vote'),
                 )
                 return
             if payload.get('vote') == "abstain" and not (payload.get('comment') or "").strip():
                 logger.warning(
-                    "Discarding abstention from %s: no reason given", sender_node_id[:20],
+                    "Discarding abstention from %s: no reason given", sender_node_id,
                 )
                 return
 

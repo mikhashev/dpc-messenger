@@ -32,6 +32,7 @@ from .firewall import (
     onward_sharing_refusal,
 )
 from .node_ledger import ENGINE_FIELDS, NodeLedger, default_ledger, response_counts, tariff_amount_for, usage_row
+from .action_ledger import record_and_log
 from .guest_vendor_quota import guest_vendor_quota_refusal
 
 logger = logging.getLogger(__name__)
@@ -833,7 +834,19 @@ class P2PCoordinator:
         over = "no connection of record" if connection_type is None else repr(connection_type)
         logger.warning(
             "Peer %s refused for %s: the request arrived over %s, and the peer's "
-            "key is proved only on direct TLS (ADR-041 D2)", door, peer_id, over,
+            "key is proved only on direct TLS (ADR-041 D2)", peer_id, door, over,
+        )
+        record_and_log(
+            logger,
+            level=logging.WARNING,
+            who=peer_id,
+            surface="p2p",
+            action=f"refuse_unproved_{door}",
+            target=door,
+            correlation_id=request_id,
+            outcome="denied",
+            reason="identity_unproved",
+            meta={"connection_type": connection_type},
         )
         error_response = build_response(
             request_id=request_id,
@@ -1422,6 +1435,17 @@ class P2PCoordinator:
 
         if not self.service.firewall.can_request_transcription(peer_id, model):
             logger.warning("Access denied: %s cannot request transcription%s", peer_id, f" for model {model}" if model else "")
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=peer_id,
+                surface="p2p",
+                action="remote_transcription",
+                target=model or provider or "default",
+                correlation_id=request_id,
+                outcome="denied",
+                reason="firewall_denied",
+            )
             error_response = create_remote_transcription_response(
                 request_id=request_id,
                 error=f"Access denied: You are not authorized to request transcription" + (f" for model {model}" if model else "")
@@ -1433,6 +1457,8 @@ class P2PCoordinator:
             return
 
         temp_audio_path = None
+        started_at = datetime.now(timezone.utc)
+        t0 = time.monotonic()
         try:
             logger.info("Running transcription for %s (model: %s, provider: %s, language: %s, task: %s)",
                        peer_id, model or 'default', provider or 'default', language, task)
@@ -1483,6 +1509,42 @@ class P2PCoordinator:
                 ask["check"] = the_peer_is_still_there
                 result = await transcribe_with_route(provider_instance, temp_audio_path, **overrides, **ask)
             logger.info("Transcription completed successfully for %s", peer_id)
+            serving_alias = provider_alias_to_use or "whisper"
+            served_model = model or getattr(provider_instance, "model", None) or provider_alias_to_use
+            try:
+                self._record_peer_call(
+                    peer_id=peer_id,
+                    request_id=request_id,
+                    serving_alias=serving_alias,
+                    result={
+                        "response": result.get("text", ""),
+                        "prompt_tokens": 0,
+                        "response_tokens": 0,
+                        "thinking_tokens": 0,
+                        "counts_source": "ours",
+                    },
+                    model=served_model,
+                    started_at=started_at,
+                    duration_s=max(0.0, time.monotonic() - t0),
+                )
+            except Exception as ledger_err:
+                logger.warning("NodeLedger write failed for peer transcription %s: %s", peer_id, ledger_err)
+            describe_rule = getattr(self.service.firewall, "describe_transcription_allow_rule", None)
+            allow_rule = describe_rule(peer_id, model) if callable(describe_rule) else None
+            record_and_log(
+                logger,
+                who=peer_id,
+                surface="p2p",
+                action="remote_transcription",
+                target=serving_alias,
+                correlation_id=request_id,
+                outcome="ok",
+                meta={
+                    "rule": allow_rule,
+                    "model": served_model,
+                    "audio_duration_s": result.get("duration"),
+                },
+            )
 
             success_response = create_remote_transcription_response(
                 request_id=request_id,
@@ -1529,9 +1591,9 @@ class P2PCoordinator:
         # the same thing whether it asked or was notified.
         filtered_providers, reason = self.service.menu_for_peer(peer_id)
 
-        logger.debug("Sending %d providers to %s", len(filtered_providers), peer_id[:20])
+        logger.debug("Sending %d providers to %s", len(filtered_providers), peer_id)
         if not filtered_providers and reason:
-            logger.info("Answering %s with an empty menu: %s", peer_id[:20], reason)
+            logger.info("Answering %s with an empty menu: %s", peer_id, reason)
 
         response = create_providers_response(filtered_providers)
         try:

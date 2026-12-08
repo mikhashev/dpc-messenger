@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, asdict, field
 
 from dpc_client_core import conversation_paths
+from dpc_client_core.action_ledger import record_and_log
 from dpc_client_core.conversation_monitor import BOUNDARY_CLOCK_SKEW, parse_moment
 
 logger = logging.getLogger(__name__)
@@ -538,6 +539,15 @@ class GroupManager:
             group.agent_names[node_id] = agent_names
         group.version += 1
         self._save_group(group_id)
+        record_and_log(
+            logger,
+            who=node_id or "local",
+            surface="p2p",
+            action="group_set_node_agents",
+            target=group_id,
+            outcome="ok",
+            meta={"agent_ids": list(agent_ids), "version": group.version},
+        )
 
     def update_topic(self, group_id: str, topic: str) -> Optional[GroupMetadata]:
         """Update a group's topic/description."""
@@ -547,6 +557,15 @@ class GroupManager:
         group.topic = topic
         group.version += 1
         self._save_group(group_id)
+        record_and_log(
+            logger,
+            who="local",
+            surface="p2p",
+            action="group_update_topic",
+            target=group_id,
+            outcome="ok",
+            meta={"version": group.version, "topic_len": len(topic or "")},
+        )
         return group
 
     def set_group_reasoning_effort(self, group_id: str, effort: Optional[str]) -> Optional[GroupMetadata]:

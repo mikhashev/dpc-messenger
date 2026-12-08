@@ -17,6 +17,8 @@ import logging
 import uuid
 from typing import Any, Dict, List, Optional
 
+from .action_ledger import record_and_log
+
 logger = logging.getLogger(__name__)
 
 _TIMEOUT_SEARCH = 10.0   # seconds to wait for SKILLS_CATALOG response
@@ -225,7 +227,33 @@ class SkillCoordinator:
         }
         try:
             await self.p2p_manager.send_message_to_peer(sender_node_id, response)
+            record_and_log(
+                logger,
+                who=sender_node_id,
+                surface="p2p",
+                action="skill_search_disclosure",
+                target="skills_catalog",
+                correlation_id=request_id,
+                outcome="ok",
+                meta={
+                    "rule": "skill.sharing.shareable",
+                    "returned_count": len(skills),
+                    "skill_names": [s.get("name") for s in skills if s.get("name")][:25],
+                    "tags": list(tags) if tags else [],
+                },
+            )
         except Exception as e:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=sender_node_id,
+                surface="p2p",
+                action="skill_search_disclosure",
+                target="skills_catalog",
+                correlation_id=request_id,
+                outcome="error",
+                reason=type(e).__name__,
+            )
             logger.error("Error sending SKILLS_CATALOG to %s: %s", sender_node_id, e, exc_info=True)
 
     # ------------------------------------------------------------------
@@ -251,11 +279,23 @@ class SkillCoordinator:
             if manifest and manifest.sharing and manifest.sharing.shareable:
                 content = skill_store.load_skill_content(skill_name)
 
+        allowed_content = content is not None
         if content is None:
             logger.info(
                 "SKILL_REQUEST denied: skill '%s' not found or not shareable (peer %s)",
                 skill_name,
                 sender_node_id,
+            )
+            record_and_log(
+                logger,
+                level=logging.INFO,
+                who=sender_node_id,
+                surface="p2p",
+                action="skill_disclosure",
+                target=skill_name,
+                correlation_id=request_id,
+                outcome="denied",
+                reason="not_found_or_not_shareable",
             )
             # Send empty response so peer's future doesn't hang
             content = ""
@@ -270,7 +310,33 @@ class SkillCoordinator:
         }
         try:
             await self.p2p_manager.send_message_to_peer(sender_node_id, response)
+            if allowed_content:
+                record_and_log(
+                    logger,
+                    who=sender_node_id,
+                    surface="p2p",
+                    action="skill_disclosure",
+                    target=skill_name,
+                    correlation_id=request_id,
+                    outcome="ok",
+                    meta={
+                        "rule": "skill.sharing.shareable",
+                        "chars": len(content),
+                    },
+                )
         except Exception as e:
+            if allowed_content:
+                record_and_log(
+                    logger,
+                    level=logging.WARNING,
+                    who=sender_node_id,
+                    surface="p2p",
+                    action="skill_disclosure",
+                    target=skill_name,
+                    correlation_id=request_id,
+                    outcome="error",
+                    reason=type(e).__name__,
+                )
             logger.error("Error sending SKILL_DATA to %s: %s", sender_node_id, e, exc_info=True)
 
     # ------------------------------------------------------------------

@@ -2345,6 +2345,61 @@ class ContextFirewall:
         # Not authorized
         return False
 
+    def describe_context_allow_rules(
+        self, peer_id: str, resource_prefix: str = "personal.json"
+    ) -> List[str]:
+        """Return matching allow rules in `nodes`/`groups` for audit attribution."""
+        matched: set[str] = set()
+
+        def _collect(scope: str, scope_key: str, entries: Dict[str, Any]) -> None:
+            if not isinstance(entries, dict):
+                return
+            for pattern, value in entries.items():
+                if str(pattern).startswith("_"):
+                    continue
+                if not isinstance(value, str) or value.lower() != "allow":
+                    continue
+                parts = str(pattern).split(":", 1)
+                if len(parts) != 2:
+                    continue
+                file_pattern = parts[0]
+                file_matched = False
+                if file_pattern.startswith("@"):
+                    group_name = file_pattern[1:]
+                    for gp in self.file_groups.get(group_name, ()):
+                        if fnmatch.fnmatch(resource_prefix, gp):
+                            file_matched = True
+                            break
+                elif fnmatch.fnmatch(resource_prefix, file_pattern):
+                    file_matched = True
+                if file_matched:
+                    matched.add(f"{scope}:{scope_key}:{pattern}")
+
+        node_entries = (self.rules.get("nodes") or {}).get(peer_id, {})
+        _collect("node", peer_id, node_entries)
+        for gn in self._get_groups_for_node(peer_id):
+            group_entries = (self.rules.get("groups") or {}).get(gn, {})
+            _collect("group", gn, group_entries)
+        return sorted(matched)
+
+    def describe_transcription_allow_rule(
+        self, requester_node_id: str, model: Optional[str] = None
+    ) -> Optional[str]:
+        """Return the firewall rule name authorizing remote transcription, or None."""
+        if not self.transcription_enabled:
+            return None
+        model_ok = not (model and self.transcription_allowed_models) or (
+            model in self.transcription_allowed_models
+        )
+        if not model_ok:
+            return None
+        if requester_node_id in self.transcription_allowed_nodes:
+            return "transcription.allowed_nodes"
+        for group in self._get_groups_for_node(requester_node_id):
+            if group in self.transcription_allowed_groups:
+                return f"transcription.allowed_groups:{group}"
+        return None
+
     def can_request_transcription(self, requester_node_id: str, model: str = None) -> bool:
         """
         Checks if a peer can request remote transcription on this node.

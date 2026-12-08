@@ -514,7 +514,10 @@ async def test_an_unknown_link_ping_at_an_old_node_is_a_router_warning_and_the_l
             await _until(lambda: "SEND_TEXT" in old.received)
             await asyncio.sleep(THRESHOLD)
 
-        assert any(r.getMessage() == "Unknown P2P message command: LINK_PING" for r in caplog.records)
+        assert any(
+            r.getMessage().startswith("Unknown P2P message command: LINK_PING from ")
+            for r in caplog.records
+        )
         assert not old.closed.is_set()
         assert target in manager.peers and lost == []
     finally:

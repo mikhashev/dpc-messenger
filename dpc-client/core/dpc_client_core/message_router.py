@@ -6,6 +6,7 @@ Routes incoming P2P messages to appropriate handlers based on command type.
 
 import logging
 from typing import Dict, Optional, Any
+from .action_ledger import record_and_log
 from .message_handlers import MessageHandler
 
 logger = logging.getLogger(__name__)
@@ -72,7 +73,17 @@ class MessageRouter:
         command = message.get("command")
 
         if command not in self._handlers:
-            logger.warning("Unknown P2P message command: %s", command)
+            logger.warning("Unknown P2P message command: %s from %s", command, sender_node_id)
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=sender_node_id or "unknown",
+                surface="p2p",
+                action="unknown_command",
+                target=str(command or "none"),
+                outcome="ignored",
+                reason="unregistered_command",
+            )
             return None
 
         handler = self._handlers[command]

@@ -1,8 +1,10 @@
 """Handler for FILE_OFFER command with image/voice/file metadata - P2P attachment transfers."""
 
+import logging
 from typing import Dict, Any, Optional
 from pathlib import Path
 from . import MessageHandler
+from ..action_ledger import record_and_log
 
 
 class FileOfferHandler(MessageHandler):
@@ -223,6 +225,23 @@ class FileOfferHandler(MessageHandler):
             self.logger.warning(
                 f"{transfer_type} transfer denied by firewall from {sender_node_id}: {denial_reason}"
             )
+            record_and_log(
+                self.logger,
+                level=logging.WARNING,
+                who=sender_node_id,
+                surface="p2p",
+                action="file_offer",
+                target=filename or str(transfer_id),
+                correlation_id=transfer_id,
+                outcome="denied",
+                reason=str(denial_reason or "firewall_denied")[:120],
+                meta={
+                    "rule": f"file_transfer.{decision.basis}",
+                    "size_bytes": size_bytes,
+                    "mime_type": mime_type,
+                    "group_id": group_id,
+                },
+            )
             # Send FILE_CANCEL (rejected). `denial_reason` is the prose behind the
             # `firewall_denied` word (rule, size limit or MIME type), so the sender
             # can tell the user why; an older peer ignores the field.
@@ -240,6 +259,23 @@ class FileOfferHandler(MessageHandler):
                 await file_requests.offer_refused(
                     open_request, sender_node_id, str(denial_reason or "firewall_denied"))
             return None
+
+        record_and_log(
+            self.logger,
+            who=sender_node_id,
+            surface="p2p",
+            action="file_offer",
+            target=filename or str(transfer_id),
+            correlation_id=transfer_id,
+            outcome="ok" if not awaiting_permission else "attempt",
+            meta={
+                "rule": f"file_transfer.{decision.basis}",
+                "decision": decision.outcome,
+                "size_bytes": size_bytes,
+                "mime_type": mime_type,
+                "group_id": group_id,
+            },
+        )
 
         # A group file this node already has comes back on every relay of a
         # full mesh. Refused out loud, so the relaying node frees its upload:

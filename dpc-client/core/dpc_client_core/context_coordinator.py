@@ -12,6 +12,8 @@ from typing import Dict, Optional
 from dataclasses import asdict
 from dpc_protocol.pcm_core import PersonalContext
 
+from .action_ledger import record_and_log
+
 logger = logging.getLogger(__name__)
 
 
@@ -179,6 +181,13 @@ class ContextCoordinator:
 
         # Convert to dict for JSON serialization
         context_dict = asdict(filtered_context)
+        disclosed_fields = sorted(k for k, v in context_dict.items() if v)
+        describe_rules = getattr(self.firewall, "describe_context_allow_rules", None)
+        rules = (
+            describe_rules(peer_id, "personal.json")
+            if callable(describe_rules)
+            else []
+        )
 
         # Send response back to peer with request_id
         response = {
@@ -192,8 +201,34 @@ class ContextCoordinator:
 
         try:
             await self.p2p_manager.send_message_to_peer(peer_id, response)
+            record_and_log(
+                logger,
+                who=peer_id,
+                surface="p2p",
+                action="context_disclosure",
+                target="personal.json",
+                correlation_id=request_id,
+                outcome="ok",
+                meta={
+                    "rules": rules,
+                    "fields": disclosed_fields,
+                    "has_query": bool(query),
+                },
+            )
             logger.debug("Sent filtered context response to %s", peer_id)
         except Exception as e:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=peer_id,
+                surface="p2p",
+                action="context_disclosure",
+                target="personal.json",
+                correlation_id=request_id,
+                outcome="error",
+                reason=type(e).__name__,
+                meta={"rules": rules, "fields": disclosed_fields},
+            )
             logger.error("Error sending context response to %s: %s", peer_id, e, exc_info=True)
 
     async def handle_device_context_request(
@@ -211,10 +246,17 @@ class ContextCoordinator:
             request_id: Unique request ID for response matching
         """
         logger.debug("Handling device context request from %s (request_id: %s)", peer_id, request_id)
+        describe_rules = getattr(self.firewall, "describe_context_allow_rules", None)
+        rules = (
+            describe_rules(peer_id, "device_context.json")
+            if callable(describe_rules)
+            else []
+        )
 
         # Check if device context is available
         if not self.service.device_context:
             logger.debug("Device context not available, sending empty response")
+            disclosed_sections: list[str] = []
             response = {
                 "command": "DEVICE_CONTEXT_RESPONSE",
                 "payload": {
@@ -229,6 +271,7 @@ class ContextCoordinator:
                 device_context=self.service.device_context,
                 peer_id=peer_id
             )
+            disclosed_sections = sorted(filtered_device_context.keys())
 
             logger.debug("Device context filtered by firewall for %s", peer_id)
 
@@ -243,8 +286,34 @@ class ContextCoordinator:
 
         try:
             await self.p2p_manager.send_message_to_peer(peer_id, response)
+            record_and_log(
+                logger,
+                who=peer_id,
+                surface="p2p",
+                action="device_context_disclosure",
+                target="device_context.json",
+                correlation_id=request_id,
+                outcome="ok",
+                meta={
+                    "rules": rules,
+                    "sections": disclosed_sections,
+                    "available": bool(self.service.device_context),
+                },
+            )
             logger.debug("Sent filtered device context response to %s", peer_id)
         except Exception as e:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=peer_id,
+                surface="p2p",
+                action="device_context_disclosure",
+                target="device_context.json",
+                correlation_id=request_id,
+                outcome="error",
+                reason=type(e).__name__,
+                meta={"rules": rules, "sections": disclosed_sections},
+            )
             logger.error("Error sending device context response to %s: %s", peer_id, e, exc_info=True)
 
     def resolve_context_response(self, request_id: str, context: PersonalContext):

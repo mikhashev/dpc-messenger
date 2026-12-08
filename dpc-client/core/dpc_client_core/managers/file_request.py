@@ -77,6 +77,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from ..action_ledger import record_and_log
 from ..conversation_paths import is_file_inside, store_files_dirs
 
 logger = logging.getLogger(__name__)
@@ -436,7 +437,7 @@ class FileRequests:
             })
         except Exception as e:  # noqa: BLE001 - a dropped peer is a peer that did not answer
             logger.info("FILE_REQUEST %s could not reach %s: %s",
-                        request.request_id[:8], node_id[:20], e)
+                        request.request_id[:8], node_id, e)
             request.asking = None
             if node_id not in request.silent:
                 request.silent.append(node_id)
@@ -680,12 +681,12 @@ class FileRequests:
         if verdict == FILE_REJECTED:
             reason, note = FILE_SIGNATURE_REJECTED_REASON, _OFFERED_ANOTHER_FILE
             logger.warning("FILE_REQUEST %s: the description %s offered does not hold; refused",
-                           request.request_id[:8], node_id[:20])
+                           request.request_id[:8], node_id)
         else:
             reason, note = NO_ANSWER_REASON, _CERTIFICATE_WITHHELD
             logger.warning("FILE_REQUEST %s: no certificate for %s came from %s within %.0fs; "
                            "asking the next peer", request.request_id[:8], str(author)[:20],
-                           node_id[:20], self.answer_timeout_s)
+                           node_id, self.answer_timeout_s)
         # The request moves on before the transfer leaves the table, so the
         # leaving reads as no failure of the request (`transfer_ended`).
         request.transfer_id = None
@@ -699,7 +700,7 @@ class FileRequests:
     async def offer_mismatched(self, request: OpenRequest, node_id: str, why: str) -> None:
         """The offer from `node_id` was refused as another file: ask the next peer."""
         logger.warning("FILE_REQUEST %s: %s offered another file (%s); refused",
-                       request.request_id[:8], node_id[:20], why)
+                       request.request_id[:8], node_id, why)
         request.declined[node_id] = _OFFERED_ANOTHER_FILE
         if node_id in request.silent:
             request.silent.remove(node_id)
@@ -723,7 +724,7 @@ class FileRequests:
         out) ends it again, so the refusal is still reported.
         """
         logger.warning("FILE_REQUEST %s: the offer %s made was refused here (%s)",
-                       request.request_id[:8], node_id[:20], reason)
+                       request.request_id[:8], node_id, reason)
         request.declined[node_id] = reason
         request.refused.add(node_id)
         if node_id in request.silent:
@@ -753,7 +754,7 @@ class FileRequests:
         if request is None or request.transfer_id != transfer_id:
             return
         logger.warning("FILE_REQUEST %s: the file %s sent does not match the record's hash",
-                       request.request_id[:8], node_id[:20])
+                       request.request_id[:8], node_id)
         request.transfer_id = None
         request.holder = None
         request.declined[node_id] = _OFFERED_ANOTHER_FILE
@@ -928,7 +929,7 @@ class FileRequests:
                 "payload": {"request_id": request_id, "reason": reason, **extra},
             })
         except Exception as e:  # noqa: BLE001 - the requester times out instead
-            logger.debug("Could not answer FILE_REQUEST %s to %s: %s", request_id[:8], node_id[:20], e)
+            logger.debug("Could not answer FILE_REQUEST %s to %s: %s", request_id[:8], node_id, e)
 
     def _served_description(self, attachment: Dict[str, Any], group_id: Optional[str],
                             requester: str) -> Optional[Dict[str, Any]]:
@@ -944,11 +945,22 @@ class FileRequests:
         if not request_id:
             return
         if self._too_many(node_id):
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=node_id,
+                surface="p2p",
+                action="file_request",
+                target=request_id,
+                correlation_id=request_id,
+                outcome="rate_limited",
+                reason="too_many_requests",
+            )
             await self._decline(node_id, request_id, BUSY_REASON, retry_after_sec=60)
             return
         found = self._served_attachment(node_id, payload)
         if found is None:
-            logger.info("FILE_REQUEST %s from %s: not served", request_id[:8], node_id[:20])
+            logger.info("FILE_REQUEST %s from %s: not served", request_id[:8], node_id)
             await self._decline(node_id, request_id, NOT_HELD_REASON)
             return
         record, att, path = found
@@ -960,12 +972,12 @@ class FileRequests:
             # or a record that points at another file of that name): the same
             # answer as no file at all.
             logger.warning("FILE_REQUEST %s from %s: %s does not hash to its record's hash; "
-                           "not served", request_id[:8], node_id[:20], att.get("filename"))
+                           "not served", request_id[:8], node_id, att.get("filename"))
             await self._decline(node_id, request_id, NOT_HELD_REASON)
             return
         if wait is not None:
             logger.info("FILE_REQUEST %s from %s: %s was offered to it within %ds; busy",
-                        request_id[:8], node_id[:20], att.get("filename"), int(SAME_FILE_INTERVAL_S))
+                        request_id[:8], node_id, att.get("filename"), int(SAME_FILE_INTERVAL_S))
             await self._decline(node_id, request_id, BUSY_REASON, retry_after_sec=wait)
             return
         group_id = payload.get("group_id")
@@ -1001,11 +1013,24 @@ class FileRequests:
                 file_description=self._served_description(att, group_id, node_id),
             )
             self._served[(node_id, str(path))] = time.monotonic()
-            logger.info("FILE_REQUEST %s from %s: offering %s", request_id[:8], node_id[:20],
+            logger.info("FILE_REQUEST %s from %s: offering %s", request_id[:8], node_id,
                         att.get("filename"))
+            record_and_log(
+                logger,
+                who=node_id,
+                surface="p2p",
+                action="file_request_disclosure",
+                target=att.get("filename") or path.name,
+                correlation_id=request_id,
+                outcome="ok",
+                meta={
+                    "rule": "group_membership" if group_id else "direct_conversation",
+                    "group_id": group_id,
+                },
+            )
         except MaxConcurrentTransfersExceeded:
             await self._decline(node_id, request_id, BUSY_REASON)
         except Exception as e:  # noqa: BLE001 - one request's failure is its own answer
             logger.warning("FILE_REQUEST %s from %s: could not offer %s: %s",
-                           request_id[:8], node_id[:20], att.get("filename"), e)
+                           request_id[:8], node_id, att.get("filename"), e)
             await self._decline(node_id, request_id, NOT_HELD_REASON)
