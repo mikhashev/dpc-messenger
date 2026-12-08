@@ -32,6 +32,7 @@ from ..managers.llama_server_supervisor import (
     TakenOutOfTheCardQueue,
     a_card_borrow,
     card_queue_refusal_in,
+    current_card_hold,
     description_key,
     engine_refusal_in,
     keep_turn_description,
@@ -1630,6 +1631,14 @@ class DpcLlmAdapter:
         carries the image again, and with a card-borrow each ask would be two swaps. The key leaves
         out the user's text, which only guides the same look at the same picture.
         """
+        hold = current_card_hold()
+        if hold is not None and hold.taken_out:
+            target = provider_alias or hold.alias or "vision"
+            raise TakenOutOfTheCardQueue(
+                f"'{target}': a person's Stop took this request out of the queue for the card",
+                target,
+                "",
+            )
         key = description_key(images, "pre_analysis", provider_alias)
         kept = turn_description(key)
         if kept is not None:
@@ -1637,8 +1646,13 @@ class DpcLlmAdapter:
             return kept
         try:
             # Build analysis prompt
+            lead = (
+                f"Analyze these {len(images)} images in detail (describe each image clearly in order)."
+                if len(images) > 1
+                else "Analyze this image in detail."
+            )
             analysis_prompt = (
-                f"Analyze this image in detail. The user asked: {user_message}\n\n"
+                f"{lead} The user asked: {user_message}\n\n"
                 "Provide a comprehensive description that includes:\n"
                 "- What objects, text, or UI elements are visible\n"
                 "- Any error messages or important text\n"
