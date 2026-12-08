@@ -294,6 +294,10 @@ def waiting_for_the_card_at_most(wait_s: float, why: str):
 # alias meets the refusal, whatever the call is.
 _CARD_BORROW: contextvars.ContextVar = contextvars.ContextVar("dpc_card_borrow", default=False)
 _A_DESCRIPTION_WOULD_LOSE_PARKED = "stopping it for a description would drop its parked conversations"
+# Hard per-turn cap on mid-turn card borrows (ADR-044 amendment, 2026-12-08; provisional
+# pending idle warm-load measurement). Multiple calls in the same round reuse the active
+# borrow and count as 1 borrow.
+MAX_CARD_BORROWS_PER_TURN = 2
 
 
 @contextlib.contextmanager
@@ -811,7 +815,7 @@ class _CardHold:
     the call was a gateway's (amendment 2026-11-13, point 2)."""
 
     __slots__ = ("kind", "agent_id", "conversation_id", "caller", "alias", "live", "arrival", "accepted_at",
-                 "wait_s", "admitted", "borrow", "descriptions", "taken_out")
+                 "wait_s", "admitted", "borrow", "borrows_used", "descriptions", "taken_out")
 
     def __init__(self, kind: str, agent_id: Optional[str], conversation_id: Optional[str],
                  caller: Optional[str] = None):
@@ -826,6 +830,7 @@ class _CardHold:
         self.wait_s = swap_policy()[1]
         self.admitted = False
         self.borrow: Optional["_CardBorrow"] = None
+        self.borrows_used: int = 0
         self.descriptions: Dict[str, Any] = {}
         self.taken_out = False
 
@@ -923,6 +928,7 @@ def _hold_takes_the_borrow(hold: _CardHold, alias: str, behind: "_CardPlace") ->
     way_back = _QueuedRequest(place, way_back=True)
     place.requests.append(way_back)
     hold.borrow = _CardBorrow(alias, way_back)
+    hold.borrows_used += 1
     _CARD_HOLDS.setdefault(alias, []).append(hold)
 
 
@@ -2948,20 +2954,20 @@ class LlamaServerSupervisor:
         return None
 
     def _description_may_not_stop(self, holder: "LlamaServerSupervisor") -> bool:
-        """A description never stops an engine that drops what it parked, whoever it stands on
-        (Mike's call, 2026-11-04, until the session-files measurement). The one place to change it:
-        the call marked `a_card_borrow`, and only that; an ordinary request swaps as it did."""
-        return _CARD_BORROW.get() and holder.DROPS_PARKED_ON_STOP
+        """Lifted for `a_card_borrow` by ADR-044 amendment (2026-12-08) after live KV-snapshot
+        measurement confirmed Strata restores mid-turn context (`live_saved`, gated by
+        `worth_saving`, with `parked_dropped` reported honestly on stop)."""
+        return False
 
     def _why_no_card_borrow(self, holder: "LlamaServerSupervisor") -> Optional[str]:
-        """Rule 9's second sentence: a request's description may give up the request's own alias,
-        through the queue, within its one deadline, on a stop that loses no parked conversations.
-        None when this call may; otherwise the end of the refusal's "why", which is empty for a call
-        that was never a candidate. Another child on the card would be stopped too, or would refuse
-        after this one went. A place already in line waits for this very hold, so a wait behind it
-        is a wait on itself (`_this_request_stands_elsewhere_on_the_card`). Who else stands on the
-        alias is not asked here: that is busy for someone else, and `_free_the_card` waits for it
-        within the deadline, never forcing it."""
+        """Rule 9's second sentence: a request's auxiliary call inside `a_card_borrow()` may give
+        up the request's own alias, through the queue, within its one deadline and per-turn borrow
+        budget. None when this call may; otherwise the end of the refusal's "why", which is empty
+        for a call that was never a candidate. Another child on the card would be stopped too, or
+        would refuse after this one went. A place already in line waits for this very hold, so a
+        wait behind it is a wait on itself (`_this_request_stands_elsewhere_on_the_card`). Who else
+        stands on the alias is not asked here: that is busy for someone else, and `_free_the_card`
+        waits for it within the deadline, never forcing it."""
         hold = _CARD_HOLD.get()
         if not _CARD_BORROW.get() or hold is None:
             return ""
@@ -2969,6 +2975,11 @@ class LlamaServerSupervisor:
             return ", and it has already given up its own alias for a description"
         if hold.alias != holder.alias or holder._draining:
             return ""
+        if hold.borrows_used >= MAX_CARD_BORROWS_PER_TURN:
+            return (
+                f", and this turn has reached the limit of {MAX_CARD_BORROWS_PER_TURN} card borrow(s) "
+                "(batch multiple items in one call)"
+            )
         if self._description_may_not_stop(holder):
             return f", and {_A_DESCRIPTION_WOULD_LOSE_PARKED}"
         others = [other.alias for other, _state in self._blocking_holders() if other is not holder]

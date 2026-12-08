@@ -25,6 +25,7 @@ from typing import List, Optional
 
 from ...managers.llama_server_supervisor import (
     a_card_borrow,
+    current_card_hold,
     description_key,
     keep_turn_description,
     turn_description,
@@ -39,6 +40,7 @@ log = logging.getLogger(__name__)
 # NOT guard decode memory (a 60 MP JPEG can weigh ~1 MB): that is guarded by pixels
 # in utils/image_utils.py (MAX_DECODE_PIXELS).
 _MAX_READ_AND_SEND_MB = 20
+_MAX_BATCH_IMAGES = 20
 _TOOL_TIMEOUT_S = 300
 _SUPPORTED_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 
@@ -91,82 +93,79 @@ def _guess_mime(path: Path) -> str:
     }.get(path.suffix.lower(), "image/png")
 
 
-async def describe_image(
-    ctx: ToolContext,
-    image_path: str,
-    question: Optional[str] = None,
-    model: Optional[str] = None,
-) -> str:
-    """
-    Look at an image and return a description, or answer a question about it.
+def _turn_stopped(ctx: ToolContext) -> bool:
+    """Whether the user pressed Stop/Kill on this turn or a Stop pulled the hold from the queue."""
+    hold = current_card_hold()
+    if hold is not None and hold.taken_out:
+        return True
+    for name in ("turn_stop_event", "turn_kill_event"):
+        event = getattr(ctx, name, None)
+        try:
+            if event is not None and event.is_set():
+                return True
+        except Exception:
+            continue
+    return False
 
-    Runs the configured local vision model over the image (offline, GPU, no
-    API cost) and returns the result inline — unlike transcribe_audio, the
-    description is meant to be reasoned over immediately, and is short enough
-    (~1-3 KB) to return directly.
 
-    Args:
-        ctx: Tool context
-        image_path: Relative (sandbox) or absolute (firewall-checked) path
-        question: Optional specific question. Omit for a full description.
-        model: Vision provider alias. Default: the agent's own model if it
-            supports vision, else the global vision provider.
+def _build_vision_prompt(question: Optional[str]) -> str:
+    if question and question.strip():
+        return (
+            "Look at this image and answer the question precisely, grounding your "
+            f"answer in what is actually visible.\n\nQuestion: {question.strip()}"
+        )
+    return (
+        "Analyze this image in detail. Provide a comprehensive description:\n"
+        "- What objects, text, or UI elements are visible\n"
+        "- Any error messages or important text\n"
+        "- Layout and structure if it's a screenshot\n"
+        "- Any other relevant details for understanding the image"
+    )
 
-    Returns:
-        JSON string with image_path, model, question, description
-    """
-    dpc_service = getattr(ctx, "dpc_service", None)
-    llm_manager = getattr(dpc_service, "llm_manager", None) if dpc_service else None
-    if llm_manager is None:
-        return "⚠️ Vision unavailable: no LLM manager in this context."
 
+def _prepare_image(ctx: ToolContext, raw_path: str):
+    """Validate, resolve, and base64-encode an image file without touching the GPU."""
     try:
-        source = _resolve_file_path(ctx, image_path, require_write=False)
+        source = _resolve_file_path(ctx, raw_path, require_write=False)
     except PermissionError as e:
-        return f"⚠️ Access denied: {e}"
+        return None, None, None, f"⚠️ Access denied: {e}"
 
     if not source.exists():
-        return f"⚠️ File not found: {image_path}"
+        return None, None, None, f"⚠️ File not found: {raw_path}"
     if not source.is_file():
-        return f"⚠️ Not a file: {image_path}"
+        return None, None, None, f"⚠️ Not a file: {raw_path}"
     if source.suffix.lower() not in _SUPPORTED_EXT:
         return (
-            f"⚠️ Unsupported image type '{source.suffix}'. "
-            f"Supported: {', '.join(sorted(_SUPPORTED_EXT))}"
+            None,
+            None,
+            None,
+            f"⚠️ Unsupported image type '{source.suffix}'. Supported: {', '.join(sorted(_SUPPORTED_EXT))}",
         )
 
     size_mb = source.stat().st_size / (1024 * 1024)
     if size_mb > _MAX_READ_AND_SEND_MB:
-        return f"⚠️ Image too large ({size_mb:.1f} MB > {_MAX_READ_AND_SEND_MB} MB)."
+        return None, None, None, f"⚠️ Image too large ({size_mb:.1f} MB > {_MAX_READ_AND_SEND_MB} MB)."
 
     try:
         image_b64 = base64.b64encode(source.read_bytes()).decode("ascii")
     except OSError as e:
-        return f"⚠️ Failed to read image: {e}"
+        return None, None, None, f"⚠️ Failed to read image: {e}"
 
-    mime_type = _guess_mime(source)
+    return source, image_b64, _guess_mime(source), None
 
-    if question and question.strip():
-        prompt = (
-            "Look at this image and answer the question precisely, grounding your "
-            f"answer in what is actually visible.\n\nQuestion: {question.strip()}"
-        )
-    else:
-        prompt = (
-            "Analyze this image in detail. Provide a comprehensive description:\n"
-            "- What objects, text, or UI elements are visible\n"
-            "- Any error messages or important text\n"
-            "- Layout and structure if it's a screenshot\n"
-            "- Any other relevant details for understanding the image"
-        )
 
-    ctx.emit_progress(f"Looking at {source.name}...")
-
-    # An explicit `model` is the caller's override; without one, 2026-09-18's rule applies.
-    alias = model if model else _resolve_vision_alias(ctx, llm_manager)
-
-    # Asked once per turn while the swap is on (ADR-044, the card queue, rule 9). By the picture's
-    # bytes and the question: another question is another look, and a re-rendered file a new picture.
+async def _query_one_prepared(
+    llm_manager,
+    alias: Optional[str],
+    source: Path,
+    image_b64: str,
+    mime_type: str,
+    question: Optional[str],
+    prompt: str,
+    *,
+    with_borrow: bool,
+) -> str:
+    """Query `llm_manager` (or return turn-cached result) for one prepared image."""
     images = [{"base64": image_b64, "mime_type": mime_type}]
     key = description_key(images, "describe_image", alias, str(source), prompt)
     kept = turn_description(key)
@@ -175,12 +174,18 @@ async def describe_image(
         return kept
 
     try:
-        # The wait for the card ends before the tool times out, so that no thread is left in line
-        # with this turn's hold after the turn has gone on without it.
-        with a_card_borrow(), waiting_for_the_card_at_most(_TOOL_TIMEOUT_S, "the tool's own timeout"):
+        if with_borrow:
+            with a_card_borrow(), waiting_for_the_card_at_most(_TOOL_TIMEOUT_S, "the tool's own timeout"):
+                meta = await llm_manager.query(
+                    prompt=prompt,
+                    provider_alias=alias,
+                    images=images,
+                    return_metadata=True,
+                )
+        else:
             meta = await llm_manager.query(
                 prompt=prompt,
-                provider_alias=alias,  # None → auto-select the global vision provider
+                provider_alias=alias,
                 images=images,
                 return_metadata=True,
             )
@@ -218,6 +223,109 @@ async def describe_image(
     return described
 
 
+async def describe_image(
+    ctx: ToolContext,
+    image_path: Optional[str] = None,
+    question: Optional[str] = None,
+    model: Optional[str] = None,
+    image_paths: Optional[List[str]] = None,
+) -> str:
+    """
+    Look at one or more images and return descriptions, or answer a question about them.
+
+    Runs the configured local vision model over the image(s) (offline, GPU, no
+    API cost) and returns the result inline. Pass `image_paths` when inspecting
+    several images so all of them run in a single GPU swap.
+
+    Args:
+        ctx: Tool context
+        image_path: Relative (sandbox) or absolute (firewall-checked) path
+        question: Optional specific question. Omit for a full description.
+        model: Vision provider alias. Default: the agent's own model if it
+            supports vision, else the global vision provider.
+        image_paths: List of paths to describe in one GPU borrow (at most 20).
+
+    Returns:
+        JSON string with description(s)
+    """
+    if image_path is not None and image_paths is not None:
+        return "⚠️ describe_image: give either image_path or image_paths, not both."
+
+    dpc_service = getattr(ctx, "dpc_service", None)
+    llm_manager = getattr(dpc_service, "llm_manager", None) if dpc_service else None
+    if llm_manager is None:
+        return "⚠️ Vision unavailable: no LLM manager in this context."
+
+    prompt = _build_vision_prompt(question)
+    # An explicit `model` is the caller's override; without one, 2026-09-18's rule applies.
+    alias = model if model else _resolve_vision_alias(ctx, llm_manager)
+
+    if image_paths is None:
+        if not isinstance(image_path, str) or not image_path.strip():
+            return "⚠️ describe_image: give image_path or image_paths."
+        source, image_b64, mime_type, err = _prepare_image(ctx, image_path)
+        if err:
+            return err
+        ctx.emit_progress(f"Looking at {source.name}...")
+        return await _query_one_prepared(
+            llm_manager, alias, source, image_b64, mime_type, question, prompt, with_borrow=True,
+        )
+
+    if not isinstance(image_paths, list) or not image_paths:
+        return "⚠️ describe_image: image_paths must be a non-empty list of paths."
+    if len(image_paths) > _MAX_BATCH_IMAGES:
+        return f"⚠️ describe_image: at most {_MAX_BATCH_IMAGES} images can be described in one call (got {len(image_paths)})."
+    cleaned_paths: List[str] = []
+    for raw in image_paths:
+        if not isinstance(raw, str) or not raw.strip():
+            return "⚠️ describe_image: every entry in image_paths must be a non-empty string."
+        cleaned_paths.append(raw)
+
+    prepared: List[tuple] = []
+    valid_indices: List[int] = []
+    for i, raw in enumerate(cleaned_paths):
+        source, image_b64, mime_type, err = _prepare_image(ctx, raw)
+        prepared.append((raw, source, image_b64, mime_type, err))
+        if err is None:
+            valid_indices.append(i)
+
+    outcomes: List[Optional[dict]] = [None] * len(cleaned_paths)
+    for i, (raw, _s, _b, _m, err) in enumerate(prepared):
+        if err is not None:
+            outcomes[i] = {"image_path": raw, "error": err}
+
+    stopped = False
+    skipped = 0
+    total_valid = len(valid_indices)
+    if valid_indices:
+        with a_card_borrow(), waiting_for_the_card_at_most(_TOOL_TIMEOUT_S, "the tool's own timeout"):
+            for pos, i in enumerate(valid_indices, 1):
+                if _turn_stopped(ctx):
+                    stopped = True
+                    skipped = total_valid - pos + 1
+                    break
+                raw, source, image_b64, mime_type, _err = prepared[i]
+                ctx.emit_progress(f"Looking at {source.name} ({pos}/{total_valid})...")
+                text = await _query_one_prepared(
+                    llm_manager, alias, source, image_b64, mime_type, question, prompt, with_borrow=False,
+                )
+                if text.startswith("⚠️ "):
+                    outcomes[i] = {"image_path": str(source), "error": text}
+                else:
+                    outcomes[i] = json.loads(text)
+                if pos < total_valid and _turn_stopped(ctx):
+                    stopped = True
+                    skipped = total_valid - pos
+                    break
+
+    results = [item for item in outcomes if item is not None]
+    payload: dict = {"results": results}
+    if stopped:
+        payload["stopped"] = True
+        payload["skipped"] = skipped
+    return json.dumps(payload, ensure_ascii=False)
+
+
 # ---------------------------------------------------------------------------
 # Tool Registry Export
 # ---------------------------------------------------------------------------
@@ -230,13 +338,12 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "describe_image",
                 "description": (
-                    "Look at an image file (png/jpg/jpeg/webp/gif/bmp) and get a text "
-                    "description, or answer a specific question about it, using the local "
-                    "vision model (offline, GPU, no API cost). Use this to inspect your own "
-                    "output — a rendered ComfyUI preview, an exported chart, a rasterized "
-                    "SVG, a screenshot — and reason over what is actually visible. The full "
-                    "description is returned inline as JSON. This is the pull-side "
-                    "counterpart to a human pasting a screenshot into chat."
+                    "Look at one or more image files (png/jpg/jpeg/webp/gif/bmp) and get text "
+                    "descriptions, or answer a specific question about them, using the local "
+                    "vision model (offline, GPU, no API cost). Prefer passing `image_paths` when "
+                    "inspecting multiple images so all of them run in a single GPU swap. Use this "
+                    "to inspect your own output — rendered ComfyUI previews, exported charts, "
+                    "rasterized SVGs, screenshots — and reason over what is actually visible."
                 ),
                 "parameters": {
                     "type": "object",
@@ -244,15 +351,23 @@ def get_tools() -> List[ToolEntry]:
                         "image_path": {
                             "type": "string",
                             "description": (
-                                "Path to the image. Relative paths resolve to the agent "
+                                "Path to a single image. Relative paths resolve to the agent "
                                 "sandbox; absolute paths require extended-path read access "
-                                "in the firewall."
+                                "in the firewall. Give either `image_path` or `image_paths`."
+                            ),
+                        },
+                        "image_paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "List of image paths to describe in one GPU borrow (at most 20). "
+                                "Give either `image_path` or `image_paths`."
                             ),
                         },
                         "question": {
                             "type": "string",
                             "description": (
-                                "Optional specific question to answer about the image "
+                                "Optional specific question to answer about the image(s) "
                                 "(e.g. 'does this icon match a brain-with-circuits motif?'). "
                                 "Omit for a full general description."
                             ),
@@ -266,7 +381,7 @@ def get_tools() -> List[ToolEntry]:
                             ),
                         },
                     },
-                    "required": ["image_path"],
+                    "required": [],
                 },
             },
             handler=describe_image,
@@ -279,10 +394,32 @@ def get_tools() -> List[ToolEntry]:
 # ADR-053 (Mike's answer to Q3, #138): describe_image spends the GPU card, so it asks the
 # owner when someone else asked for the turn, and the card states the cost.
 def _describe_image_approval(ctx: ToolContext, args: dict):
-    from ..owner_approval import Ask, GPU_CARD_COST_LINE, clip
+    from ..owner_approval import Ask, GPU_CARD_COST_LINE, Refuse, clip
+    image_path = args.get("image_path")
+    image_paths = args.get("image_paths")
+    if image_path is not None and image_paths is not None:
+        return Refuse("⚠️ describe_image: give either image_path or image_paths, not both.")
     question = str(args.get("question") or "")
-    return Ask(clip(f"describe the image {args.get('image_path') or '(none named)'}"
-                    + (f", asking: {question}" if question else "")), cost=GPU_CARD_COST_LINE)
+    q_suffix = f", asking: {question}" if question else ""
+    if image_paths is not None:
+        if not isinstance(image_paths, list) or not image_paths:
+            return Refuse("⚠️ describe_image: image_paths must be a non-empty list of paths.")
+        if len(image_paths) > _MAX_BATCH_IMAGES:
+            return Refuse(
+                f"⚠️ describe_image: at most {_MAX_BATCH_IMAGES} images can be described in one call "
+                f"(got {len(image_paths)})."
+            )
+        if any(not isinstance(p, str) or not p.strip() for p in image_paths):
+            return Refuse("⚠️ describe_image: every entry in image_paths must be a non-empty string.")
+        cleaned = [p.strip() for p in image_paths]
+        return Ask(
+            clip(f"describe {len(cleaned)} images ({', '.join(cleaned)}){q_suffix}"),
+            cost=GPU_CARD_COST_LINE,
+        )
+    return Ask(
+        clip(f"describe the image {image_path or '(none named)'}{q_suffix}"),
+        cost=GPU_CARD_COST_LINE,
+    )
 
 
 _get_vision_tools_unflagged = get_tools

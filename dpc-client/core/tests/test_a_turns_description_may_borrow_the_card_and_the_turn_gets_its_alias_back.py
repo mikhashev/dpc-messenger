@@ -247,23 +247,23 @@ class TestTheBorrow:
 
 
 class TestWhatKeepsTheRefusal:
-    """Each of these is today's refusal, at once, with the holder as it was."""
+    """Each of these is today's refusal, at once, with the holder as it was (swap off, peer,
+    background call, another child on the card, waiting queue, past deadline)."""
 
     @pytest.mark.asyncio
-    async def test_a_strata_holder_is_not_stopped_and_the_refusal_says_why(self, tmp_path, swaps):
+    async def test_a_strata_holder_is_borrowed_and_returned_with_parked_dropped(self, tmp_path, swaps):
         strata_holder = _strata(tmp_path / "a", A)
         a, b, blind, eyes, manager = _pair(tmp_path, holder=strata_holder)
+        _engine_reports_parked(a, 2)
         await a.ensure_running()
 
-        started = time.monotonic()
         agent, answer = await _a_picture_turn(tmp_path, manager)
 
-        assert time.monotonic() - started < 10, "swap_wait_s is 60: it did not wait"
         assert answer == "the answer" and agent._last_trace.get("turn_end") is None
-        assert FAILED in blind.saw[0] and "would drop its parked conversations" in blind.saw[0]
-        assert "would wait on itself" in blind.saw[0]
-        assert swaps == [] and b._proc is None
-        _untouched(a)
+        assert DESCRIPTION in blind.saw[0] and FAILED not in blind.saw[0]
+        assert eyes.looks == 1
+        assert swaps == [(A, B), (B, A)]
+        assert _alive(a) and not _alive(b)
 
     @pytest.mark.asyncio
     async def test_a_call_that_is_not_a_description_is_refused_as_before(self, tmp_path, swaps):
@@ -1263,14 +1263,19 @@ class TestTheDescriptionIsKeptForTheTurn:
 
     @pytest.mark.asyncio
     async def test_a_refusal_is_kept_for_the_turn_too(self, tmp_path, swaps):
-        strata_holder = _strata(tmp_path / "a", A)
-        a, _b, blind, eyes, manager = _pair(tmp_path, rounds=3, holder=strata_holder)
+        a, _b, blind, eyes, manager = _pair(tmp_path, rounds=3)
+        other = _llama("other llama")
+        _ACTIVE_SUPERVISORS["other llama"] = other
         await a.ensure_running()
+        await other.ensure_running()
 
         await _a_picture_turn(tmp_path, manager)
 
         assert eyes.asked == 1 and eyes.looks == 0 and all(FAILED in sent for sent in blind.saw)
+        assert all("'other llama' is on the card too" in sent for sent in blind.saw)
+        assert swaps == []
         _untouched(a)
+        _untouched(other)
 
     @pytest.mark.asyncio
     async def test_a_vendor_s_passing_failure_is_asked_again_next_round(self, tmp_path):
@@ -1330,12 +1335,10 @@ class TestTheDescriptionIsKeptForTheTurn:
 
 
 class TestAStrataHolderTheRequestDoesNotStandOn:
-    """A description never stops a Strata holder (Mike's call, 2026-11-04, until the session-files
-    measurement), also where the request does not stand on it: the refusal in the words of the
-    Strata-holder refusal, the turn goes on, and what is parked stays. Only a call marked as a
-    description: an ordinary request's swap and a person's group image are as they were."""
-
-    PARKED = "stopping it for a description would drop its parked conversations"
+    """By ADR-044 amendment (2026-12-08), a call inside `a_card_borrow()` swaps out an idle
+    Strata holder cleanly (reporting `parked_dropped` honestly, with `worth_saving` gating the
+    live save) both when standing on it and when standing on nothing (cloud agent / childless alias).
+    With swapping off, the ordinary refusal still holds."""
 
     def _a_strata_holder(self, tmp_path):
         holder = _strata(tmp_path / "s", "the strata holder")
@@ -1344,23 +1347,19 @@ class TestAStrataHolderTheRequestDoesNotStandOn:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("alias", [None, A], ids=["a cloud agent", "a turn whose alias has no child"])
-    async def test_a_description_is_refused_and_the_strata_holder_stays(self, tmp_path, swaps, alias):
+    async def test_a_description_swaps_out_an_idle_strata_holder(self, tmp_path, swaps, alias):
         _a, b, _blind, _eyes, _manager = _pair(tmp_path)
         holder = self._a_strata_holder(tmp_path)
+        _engine_reports_parked(holder, 1)
         await holder.ensure_running()
-        started = time.monotonic()
         async with card_held_for(alias, "accepted_request", conversation_id="c"):
-            with base_mod.a_card_borrow(), pytest.raises(CardHeldError) as raised:
+            with base_mod.a_card_borrow():
                 await asyncio.wait_for(b.ensure_running(), 10)
-        assert time.monotonic() - started < 5, "swap_wait_s is 60: refused at once"
-        message = str(raised.value)
-        assert self.PARKED in message and "strata alias 'the strata holder'" in message
-        assert "would wait on itself" not in message, "this request does not stand on it"
-        assert swaps == [] and b._proc is None and _in_line() == []
-        _untouched(holder)
+        assert swaps == [("the strata holder", B)] and base_mod.last_swap()["parked_dropped"] is True
+        assert _alive(b) and not _alive(holder)
 
     @pytest.mark.asyncio
-    async def test_a_cloud_agent_s_turn_goes_on_with_a_failed_description(self, tmp_path, swaps):
+    async def test_a_cloud_agent_s_turn_borrows_from_an_idle_strata_holder(self, tmp_path, swaps):
         _a, b, _blind, eyes, manager = _pair(tmp_path)
         holder = self._a_strata_holder(tmp_path)
         await holder.ensure_running()
@@ -1380,13 +1379,13 @@ class TestAStrataHolderTheRequestDoesNotStandOn:
         )
 
         assert answer == "the answer" and agent._last_trace.get("turn_end") is None
-        assert FAILED in saw[0] and self.PARKED in saw[0]
-        assert eyes.asked == 1 and eyes.looks == 0
-        assert swaps == [] and b._proc is None
-        _untouched(holder)
+        assert DESCRIPTION in saw[0] and FAILED not in saw[0]
+        assert eyes.asked == 1 and eyes.looks == 1
+        assert swaps == [("the strata holder", B)] and base_mod.last_swap()["parked_dropped"] is True
+        assert _alive(b) and not _alive(holder)
 
     @pytest.mark.asyncio
-    async def test_the_tool_comes_back_with_the_refusal_and_the_strata_holder_stays(self, tmp_path, swaps):
+    async def test_the_tool_borrows_from_an_idle_strata_holder(self, tmp_path, swaps):
         base_mod.bind_owner_loop(asyncio.get_running_loop())
         _a, b, _blind, _eyes, manager = _pair(tmp_path)
         holder = self._a_strata_holder(tmp_path)
@@ -1400,12 +1399,11 @@ class TestAStrataHolderTheRequestDoesNotStandOn:
         async with card_held_for(None, "accepted_request", conversation_id="c"):
             answer = await describe_image(ToolContext(agent_root=agent.agent_root, dpc_service=service), name)
 
-        assert answer.startswith("⚠️ Vision query failed:") and self.PARKED in answer
-        assert swaps == [] and b._proc is None
-        _untouched(holder)
+        assert json.loads(answer)["description"] == DESCRIPTION
+        assert swaps == [("the strata holder", B)] and _alive(b) and not _alive(holder)
 
     @pytest.mark.asyncio
-    async def test_a_strata_alias_that_took_the_card_while_the_description_waited_is_not_stopped_either(
+    async def test_a_strata_alias_that_took_the_card_while_the_description_waited_is_swapped_next(
         self, tmp_path, swaps,
     ):
         # In line behind the Strata alias, with a llama-server child on the card when it asked.
@@ -1426,30 +1424,10 @@ class TestAStrataHolderTheRequestDoesNotStandOn:
         await _until(lambda: _in_line() == ["the strata holder", B])
         await slot.__aexit__(None, None, None)
         await asyncio.wait_for(waiting, 10)
+        await asyncio.wait_for(asking, 10)
 
-        with pytest.raises(CardHeldError, match=self.PARKED):
-            await asyncio.wait_for(asking, 10)
-        assert swaps == [(A, "the strata holder")] and b._proc is None
-        _untouched(s)
-
-    @pytest.mark.asyncio
-    async def test_with_a_strata_holder_on_the_card_it_does_not_wait_in_line_to_be_refused(self, tmp_path, swaps):
-        _a, b, _blind, _eyes, _manager = _pair(tmp_path)
-        holder = self._a_strata_holder(tmp_path)
-        g = _strata(tmp_path / "g", G)
-        _ACTIVE_SUPERVISORS[G] = g
-        await holder.ensure_running()
-        slot = holder.call_slot()
-        await slot.__aenter__()
-        waiting = _request(g, conversation_id="owner")
-        await _until(lambda: _in_line() == [G])
-        started = time.monotonic()
-        async with card_held_for(None, "accepted_request", conversation_id="cloud"):
-            with base_mod.a_card_borrow(), pytest.raises(CardHeldError, match=self.PARKED):
-                await asyncio.wait_for(b.ensure_running(), 10)
-        assert time.monotonic() - started < 5 and _in_line() == [G]
-        await slot.__aexit__(None, None, None)
-        await asyncio.wait_for(waiting, 10)
+        assert swaps == [(A, "the strata holder"), ("the strata holder", B)]
+        assert _alive(b) and not _alive(s)
 
     @pytest.mark.asyncio
     async def test_a_description_asking_for_the_alias_it_gave_up_still_takes_the_way_back(self, tmp_path, swaps):
@@ -1469,7 +1447,7 @@ class TestAStrataHolderTheRequestDoesNotStandOn:
         async with card_held_for(None, "accepted_request", conversation_id="cloud"):
             with base_mod.a_card_borrow():
                 await asyncio.wait_for(b.ensure_running(), 10)
-        assert swaps == [(A, B)], "DROPS_PARKED_ON_STOP decides"
+        assert swaps == [(A, B)], "idle llama-server holder swaps cleanly"
 
     @pytest.mark.asyncio
     async def test_with_the_swap_off_the_refusal_is_today_s(self, tmp_path, settings, swaps):
@@ -1478,9 +1456,8 @@ class TestAStrataHolderTheRequestDoesNotStandOn:
         holder = self._a_strata_holder(tmp_path)
         await holder.ensure_running()
         async with card_held_for(None, "accepted_request", conversation_id="cloud"):
-            with base_mod.a_card_borrow(), pytest.raises(CardHeldError, match="swapping is off") as raised:
+            with base_mod.a_card_borrow(), pytest.raises(CardHeldError, match="swapping is off"):
                 await asyncio.wait_for(b.ensure_running(), 5)
-        assert self.PARKED not in str(raised.value)
         _untouched(holder)
 
     @pytest.mark.asyncio
@@ -1494,7 +1471,6 @@ class TestAStrataHolderTheRequestDoesNotStandOn:
 
     @pytest.mark.asyncio
     async def test_a_person_s_group_image_is_no_marked_description_and_still_swaps_it_out(self, tmp_path, swaps):
-        # Not touched by the call: what a group image does in this case, written down.
         _a, b, _blind, _eyes, manager = _pair(tmp_path)
         holder = self._a_strata_holder(tmp_path)
         await holder.ensure_running()
@@ -1507,10 +1483,9 @@ class TestAStrataHolderTheRequestDoesNotStandOn:
         assert swaps == [("the strata holder", B)] and base_mod.last_swap()["parked_dropped"] is True
 
     @pytest.mark.asyncio
-    async def test_a_picture_turn_on_a_childless_alias_is_refused_the_look_and_its_own_round_still_swaps(
+    async def test_a_picture_turn_on_a_childless_alias_borrows_from_strata_and_gets_its_alias(
         self, tmp_path, swaps,
     ):
-        # The description stops nothing; the turn's own model call is an ordinary request, not changed.
         a, b, blind, eyes, manager = _pair(tmp_path)
         holder = self._a_strata_holder(tmp_path)
         await holder.ensure_running()
@@ -1518,8 +1493,8 @@ class TestAStrataHolderTheRequestDoesNotStandOn:
         agent, answer = await _a_picture_turn(tmp_path, manager)
 
         assert answer == "the answer" and agent._last_trace.get("turn_end") is None
-        assert FAILED in blind.saw[0] and self.PARKED in blind.saw[0]
-        assert eyes.looks == 0 and swaps == [("the strata holder", A)]
+        assert DESCRIPTION in blind.saw[0] and FAILED not in blind.saw[0]
+        assert eyes.looks == 1 and swaps == [("the strata holder", B), (B, A)]
         assert _alive(a) and not _alive(holder)
 
 
@@ -1557,10 +1532,12 @@ class TestTheTool:
     @pytest.mark.asyncio
     async def test_a_refused_look_comes_back_as_the_tool_s_failure_and_the_turn_goes_on(self, tmp_path, swaps):
         base_mod.bind_owner_loop(asyncio.get_running_loop())
-        strata_holder = _strata(tmp_path / "a", A)
-        a, _b, blind, eyes, manager = _pair(tmp_path, rounds=2, holder=strata_holder)
+        a, _b, blind, _eyes, manager = _pair(tmp_path, rounds=2)
+        other = _llama("other llama")
+        _ACTIVE_SUPERVISORS["other llama"] = other
         blind.tool = "look"
         await a.ensure_running()
+        await other.ensure_running()
         agent = _agent(tmp_path, manager, provider_alias=A)
         (agent.agent_root).mkdir(parents=True, exist_ok=True)
         (agent.agent_root / "render.png").write_bytes(base64.b64decode(PIXEL))
@@ -1575,7 +1552,147 @@ class TestTheTool:
         answer = await asyncio.wait_for(agent.process("look at your render", "chat", message_source="ui"), 30)
 
         assert answer == "the answer"
-        assert answers[0].startswith("⚠️ Vision query failed:") and "parked conversations" in answers[0]
+        assert answers[0].startswith("⚠️ Vision query failed:") and "'other llama' is on the card too" in answers[0]
         assert swaps == []
         _untouched(a)
+        _untouched(other)
         await _finish()
+
+
+class TestBorrowBudgetAndReuseAndWorthSaving:
+    """ADR-044 amendment (2026-12-08): same-round borrow reuse, per-turn borrow budget, and
+    worth_saving gating on Strata card-borrow stops."""
+
+    @pytest.mark.asyncio
+    async def test_same_round_reuse_counts_as_one_borrow_and_no_extra_swap(self, tmp_path, swaps):
+        a = _strata(tmp_path / "a", A)
+        _a, b, _blind, _eyes, _manager = _pair(tmp_path, holder=a)
+        await a.ensure_running()
+
+        async with card_held_for(A, "accepted_request", conversation_id="c") as hold:
+            with base_mod.a_card_borrow():
+                await asyncio.wait_for(b.ensure_running(), 10)
+                await asyncio.wait_for(b.ensure_running(), 10)
+                await asyncio.wait_for(b.ensure_running(), 10)
+                assert hold.borrows_used == 1
+                assert swaps == [(A, B)]
+            await asyncio.wait_for(a.ensure_running(), 10)
+
+        assert hold.borrows_used == 1
+        assert swaps == [(A, B), (B, A)]
+        assert _alive(a) and not _alive(b)
+
+    @pytest.mark.asyncio
+    async def test_per_turn_borrow_budget_enforced_and_resets_next_turn(self, tmp_path, swaps):
+        a = _strata(tmp_path / "a", A)
+        _a, b, _blind, _eyes, _manager = _pair(tmp_path, holder=a)
+        await a.ensure_running()
+
+        async with card_held_for(A, "accepted_request", conversation_id="c") as hold:
+            for expected_used in range(1, base_mod.MAX_CARD_BORROWS_PER_TURN + 1):
+                with base_mod.a_card_borrow():
+                    await asyncio.wait_for(b.ensure_running(), 10)
+                await asyncio.wait_for(a.ensure_running(), 10)
+                assert hold.borrows_used == expected_used
+
+            with base_mod.a_card_borrow(), pytest.raises(CardHeldError) as raised:
+                await asyncio.wait_for(b.ensure_running(), 5)
+
+            assert f"limit of {base_mod.MAX_CARD_BORROWS_PER_TURN} card borrow(s)" in str(raised.value)
+            assert _alive(a) and not _alive(b)
+
+        # Next turn gets a fresh budget
+        async with card_held_for(A, "accepted_request", conversation_id="c") as next_hold:
+            with base_mod.a_card_borrow():
+                await asyncio.wait_for(b.ensure_running(), 10)
+            await asyncio.wait_for(a.ensure_running(), 10)
+            assert next_hold.borrows_used == 1
+
+    @pytest.mark.asyncio
+    async def test_strata_borrow_runs_save_live_conversation_gated_by_worth_saving(
+        self, tmp_path, monkeypatch, swaps,
+    ):
+        from dpc_client_core.managers import kv_snapshots as _kv
+
+        a = _strata(tmp_path / "a", A)
+        _a, b, _blind, _eyes, _manager = _pair(tmp_path, holder=a)
+        snap_dir = tmp_path / "kv-snaps"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        a.config["slot_save_path"] = str(snap_dir)
+
+        worth_calls = []
+
+        async def _fake_slot_to_save():
+            return 0, 32000, None
+
+        save_calls = []
+
+        async def _fake_slot_action(slot_id, action, filename, timeout):
+            if action == "save":
+                save_calls.append((slot_id, filename))
+                (snap_dir / filename).write_bytes(b"kv-bytes")
+                return 200, {"n_saved": 32000}
+            return 200, {}
+
+        monkeypatch.setattr(a, "_kv_folder", lambda: snap_dir)
+        monkeypatch.setattr(a, "_kv_folder_off_this_launch", lambda: False)
+        monkeypatch.setattr(a, "_kv_slot_to_save", _fake_slot_to_save)
+        monkeypatch.setattr(a, "_slot_action", _fake_slot_action)
+        monkeypatch.setattr(a, "_kv_cold_rate", lambda _tokens: asyncio.sleep(0, result=(7000.0, 1)))
+        monkeypatch.setattr(_kv, "alias_sizes", lambda *a_, **kw: {
+            "floor_bytes": 0, "bytes_per_token": 16000.0, "checkpoint_bytes": 0.0,
+        })
+        monkeypatch.setattr(_kv, "folder_rates", lambda _f: {"write_bps": 100e6, "read_bps": 100e6})
+        monkeypatch.setattr(_kv, "note_save", lambda *a_, **kw: None)
+
+        conv_id = "chat_worth_saving_test"
+        _kv.note_clearable(conv_id)
+
+        def _record_call():
+            a.port = a.port or 18080
+            seq = _kv.note_engine_call(
+                A,
+                caller_kind="agent",
+                agent_id="agent_1",
+                conversation_id=conv_id,
+                prefix=("p" * 64, 4),
+                at=time.time(),
+            )
+            _kv.mark_sent(A, seq)
+
+        # Arm 1: worth_saving returns False -> skipped, no disk write, borrow still succeeds.
+        def _not_worth(*args, **kwargs):
+            worth_calls.append(False)
+            return False, "too small"
+
+        monkeypatch.setattr(_kv, "worth_saving", _not_worth)
+        await a.ensure_running()
+        _record_call()
+        async with card_held_for(A, "accepted_request", agent_id="agent_1", conversation_id=conv_id):
+            with base_mod.a_card_borrow():
+                await asyncio.wait_for(b.ensure_running(), 10)
+            await asyncio.wait_for(a.ensure_running(), 10)
+
+        assert worth_calls == [False]
+        assert save_calls == []
+        swap_1 = base_mod.last_swap()
+        assert swap_1 is not None and swap_1["from"] == B  # last swap back was B -> A
+
+        # Arm 2: worth_saving returns True -> saved during borrow swap-out.
+        def _worth_it(*args, **kwargs):
+            worth_calls.append(True)
+            return True, "faster than cold prefill"
+
+        monkeypatch.setattr(_kv, "worth_saving", _worth_it)
+        _record_call()
+        async with card_held_for(A, "accepted_request", agent_id="agent_1", conversation_id=conv_id):
+            with base_mod.a_card_borrow():
+                await asyncio.wait_for(b.ensure_running(), 10)
+                swap_out = base_mod.last_swap()
+                assert swap_out["from"] == A and swap_out["to"] == B
+                assert swap_out["live_saved"] is not None
+                assert swap_out["live_saved"]["outcome"] == _kv.SAVED
+            await asyncio.wait_for(a.ensure_running(), 10)
+
+        assert worth_calls == [False, True]
+        assert len(save_calls) == 1

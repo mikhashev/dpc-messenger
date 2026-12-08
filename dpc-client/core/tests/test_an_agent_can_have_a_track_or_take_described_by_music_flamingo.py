@@ -390,10 +390,11 @@ async def test_card_borrow_with_real_supervisors_llama_swaps_and_strata_refuses_
 
             # 2. Under a StrataSupervisor hold (DROPS_PARKED_ON_STOP = True):
             #    - Cache hit succeeds immediately without touching the GPU.
-            #    - Cache miss (refresh=True) refuses cleanly with CardHeldError / failed message
-            #      without deadlocking and without LeaseWouldWaitOnItself.
+            #    - Cache miss (refresh=True) borrows the card cleanly (flash -> music_flamingo -> flash)
+            #      reporting parked_dropped honestly, without CardHeldError or LeaseWouldWaitOnItself.
             holder = _strata(tmp_path / "strata-holder", "flash")
             b2 = _llama("music_flamingo")
+            b2.EXCLUSIVE_ON_THE_CARD = True
             _ACTIVE_SUPERVISORS["flash"] = holder
             _ACTIVE_SUPERVISORS["music_flamingo"] = b2
             await holder.ensure_running()
@@ -403,25 +404,158 @@ async def test_card_borrow_with_real_supervisors_llama_swaps_and_strata_refuses_
             ctx2 = make_ctx(dpc_home, svc2)
             reg2 = registry_for(ctx2)
 
-            async with card_held_for("flash", "accepted_request", agent_id=AGENT, conversation_id=CHAT):
+            async with card_held_for("flash", "accepted_request", agent_id=AGENT, conversation_id=CHAT) as hold2:
                 cached_out = await call(reg2, ctx2, "music_describe_track", take_id=take["id"])
                 assert "vocals: female" in cached_out
                 assert "cached: yes" in cached_out
                 assert describer2.calls == []
 
                 miss_out = await call(reg2, ctx2, "music_describe_track", take_id=take["id"], refresh=True)
-                assert miss_out.startswith("⚠️ describing take ")
-                assert "failed:" in miss_out
-                assert "CardHeldError" in miss_out
-                assert "dropped" in miss_out or "parked" in miss_out
-                assert "LeaseWouldWaitOnItself" not in miss_out
-                assert holder._proc is not None and holder._proc.returncode is None
+                assert "vocals: female" in miss_out
+                assert "cached: no" in miss_out
+                assert "CardHeldError" not in miss_out and "LeaseWouldWaitOnItself" not in miss_out
+                assert len(describer2.calls) == 2
+                assert base_mod.last_swap()["parked_dropped"] is True
+                assert hold2.borrows_used == 1
+                await asyncio.wait_for(holder.ensure_running(), 5)
             await holder.stop()
+            await b2.stop()
     finally:
         _ACTIVE_SUPERVISORS.clear()
         base_mod.bind_local_engine_settings(None)
         assert base_mod._CARD_QUEUE == []
         assert base_mod._CARD_HOLDS == {}
+
+
+@pytest.mark.asyncio
+async def test_music_describe_batch_runs_in_single_borrow_with_progress_and_dedup(tmp_path, monkeypatch):
+    dpc_home = tmp_path / "dpc-batch"
+    install_fake_engine(dpc_home)
+    monkeypatch.setattr(base_mod, "DPC_HOME", dpc_home)
+    monkeypatch.setattr(base_mod, "resolve_binary", lambda config: Path("llama-server.exe"))
+    monkeypatch.setattr(base_mod, "_total_vram_mib", lambda: None)
+    monkeypatch.setattr(base_mod, "_free_vram_mib", lambda **_: 30000)
+    monkeypatch.setattr(base_mod, "_LAST_SWAP", None)
+    monkeypatch.setattr(base_mod, "_SWAP_POLL_S", 0.005)
+    monkeypatch.setattr(mp_describe, "ffmpeg_window_decoder", lambda *a, **k: _copy_decoder())
+    free_env(monkeypatch)
+
+    swaps = []
+    real_note = LlamaServerSupervisor._note_swap
+
+    def _rec_swap(self, holder, *args, **kwargs):
+        swaps.append((holder.alias, self.alias))
+        real_note(self, holder, *args, **kwargs)
+
+    monkeypatch.setattr(LlamaServerSupervisor, "_note_swap", _rec_swap)
+
+    from dpc_client_core.settings import Settings
+    settings = Settings(tmp_path / "settings")
+    settings.set_local_engine_swap(True, 60, 0)
+    base_mod.bind_local_engine_settings(settings)
+    _ACTIVE_SUPERVISORS.clear()
+
+    try:
+        async with Rig(dpc_home, start_runner=False) as rig:
+            wav1 = _write_wav(dpc_home / "music" / "generated" / "b1.wav", freq=440.0)
+            wav2 = _write_wav(dpc_home / "music" / "generated" / "b2.wav", freq=520.0)
+            wav3 = _write_wav(dpc_home / "music" / "generated" / "b3.wav", freq=660.0)
+            t1 = await rig.library.register_generated(str(wav1), job_id="job_" + "1" * 16, lineage={"variant": 1})
+            t2 = await rig.library.register_generated(str(wav2), job_id="job_" + "2" * 16, lineage={"variant": 1})
+            rig.library._entries[t1["id"]]["content_hash"] = "sha256:" + "1" * 64
+            rig.library._entries[t1["id"]]["duration_s"] = 10.0
+            rig.library._entries[t2["id"]]["content_hash"] = "sha256:" + "2" * 64
+            rig.library._entries[t2["id"]]["duration_s"] = 10.0
+            _job, take = _create_failed_qa_unpromoted_take(
+                rig, wav3, content_hash="sha256:" + "3" * 64, duration_s=10.0,
+            )
+
+            holder = _strata(tmp_path / "strata-batch", "flash")
+            b = _llama("music_flamingo")
+            b.EXCLUSIVE_ON_THE_CARD = True
+            _ACTIVE_SUPERVISORS["flash"] = holder
+            _ACTIVE_SUPERVISORS["music_flamingo"] = b
+            await holder.ensure_running()
+
+            describer = _FakeDescriber(supervisor=b)
+            svc = _DescribingService(dpc_home, rig, Person(True), {"music_flamingo": describer})
+            progress = []
+            ctx = make_ctx(dpc_home, svc)
+            ctx.emit_progress_fn = progress.append
+            reg = registry_for(ctx)
+
+            async with card_held_for("flash", "accepted_request", agent_id=AGENT, conversation_id=CHAT) as hold:
+                # Duplicate t1 in track_ids is deduplicated; all 3 items run inside 1 card borrow.
+                out = await call(
+                    reg, ctx, "music_describe_track",
+                    track_ids=[t1["id"], t1["id"], t2["id"]],
+                    take_ids=[take["id"]],
+                )
+                assert f"track {t1['id']}" in out
+                assert f"track {t2['id']}" in out
+                assert f"take {take['id']}" in out
+                assert out.count("vocals: female") == 3
+                assert out.count("---") == 2
+                assert len(describer.calls) == 6  # 2 prompts per item x 3 unique items
+                assert hold.borrows_used == 1
+                assert swaps == [("flash", "music_flamingo")]
+                await asyncio.wait_for(holder.ensure_running(), 5)
+
+            assert swaps == [("flash", "music_flamingo"), ("music_flamingo", "flash")]
+            assert any("(1/3)" in p for p in progress)
+            assert any("(2/3)" in p for p in progress)
+            assert any("(3/3)" in p for p in progress)
+            await holder.stop()
+            await b.stop()
+    finally:
+        _ACTIVE_SUPERVISORS.clear()
+        base_mod.bind_local_engine_settings(None)
+        assert base_mod._CARD_QUEUE == []
+        assert base_mod._CARD_HOLDS == {}
+
+
+@pytest.mark.asyncio
+async def test_music_describe_batch_validation_and_stop_mid_batch(home):
+    calls = []
+    stop_event = asyncio.Event()
+
+    class _BatchSpyService:
+        async def describe_music_track(self, track_id=None, refresh=False):
+            calls.append(track_id)
+            stop_event.set()
+            return {
+                "status": "ok",
+                "track_id": track_id,
+                "description": {
+                    "cached": False, "model": "music-flamingo", "alias": "music_flamingo",
+                    "whole": True, "windows": [], "answer": ANSWER, "caveat": mp_describe.CAVEAT,
+                },
+            }
+
+        async def describe_music_take(self, take_id=None, refresh=False):
+            calls.append(take_id)
+            return {"status": "ok"}
+
+    ctx = make_ctx(home, _BatchSpyService())
+    ctx.turn_stop_event = stop_event
+    reg = registry_for(ctx)
+
+    for bad_args in (
+        {"track_ids": []},
+        {"track_ids": "trk_1"},
+        {"track_ids": ["trk_1", ""]},
+        {"track_id": "trk_1", "track_ids": ["trk_2"]},
+        {"take_id": "take_1", "take_ids": ["take_2"]},
+        {"track_ids": [f"trk_{i}" for i in range(music_tools._DESCRIBE_BATCH_MAX + 1)]},
+    ):
+        direct = music_tools.music_describe_track.__wrapped__(ctx, **bad_args)
+        assert direct.startswith("⚠️ music_describe_track:"), (bad_args, direct)
+    assert calls == []
+
+    # Stop pressed during first item skips remaining items in the batch cleanly.
+    out = await call(reg, ctx, "music_describe_track", track_ids=["trk_a", "trk_b", "trk_c"])
+    assert calls == ["trk_a"]
+    assert "Stopped by user — skipped remaining 2 item(s)." in out
 
 
 @pytest.mark.asyncio
@@ -509,6 +643,28 @@ async def test_adr053_flags_and_cross_chat_isolation(tmp_path, monkeypatch):
         out_group = await _exec(reg_foreign, ctx_foreign, "music_describe_track", take_id=take_group["id"])
         assert len(person.asked) == 1
         assert "vocals: female" in out_group
+
+        # Batch ADR-053 isolation: mixing in-chat and out-of-chat track refuses neutrally with 0 cards
+        person.asked.clear()
+        mixed_refuse = await asyncio.to_thread(
+            music_tools._describe_approval, ctx_foreign, {"track_ids": [trk_group, trk_dm]},
+        )
+        assert isinstance(mixed_refuse, Refuse) and "not_your_job" in mixed_refuse.text
+        out_mixed = await _exec(reg_foreign, ctx_foreign, "music_describe_track",
+                                track_ids=[trk_group, trk_dm])
+        assert "not_your_job" in out_mixed and person.asked == []
+
+        # Batch of multiple in-chat items raises 1 Ask card with GPU cost and runs all items
+        batch_ask = await asyncio.to_thread(
+            music_tools._describe_approval, ctx_foreign,
+            {"track_ids": [trk_group], "take_ids": [take_group["id"]]},
+        )
+        assert isinstance(batch_ask, Ask) and batch_ask.cost == GPU_CARD_COST_LINE
+        assert "2 music items" in batch_ask.details
+        out_batch = await _exec(reg_foreign, ctx_foreign, "music_describe_track",
+                                track_ids=[trk_group], take_ids=[take_group["id"]])
+        assert len(person.asked) == 1
+        assert f"track {trk_group}" in out_batch and f"take {take_group['id']}" in out_batch
 
         # 2. Multi-node group on OWNER turn: still refuses out-of-chat track & take neutrally
         person.asked.clear()

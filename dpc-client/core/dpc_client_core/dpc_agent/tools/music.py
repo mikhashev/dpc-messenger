@@ -1092,27 +1092,94 @@ def music_get_lyrics(ctx: ToolContext, track_id: str) -> str:
     return head + "):\n" + "\n".join(lines)
 
 
-def _describe_track_validate(track_id: Any = None, take_id: Any = None, refresh: Any = False) -> tuple:
-    """Validate arguments for `music_describe_track`.
+_DESCRIBE_BATCH_MAX = 20
 
-    Returns `(kind, target_id, refresh_bool, None)` on success, or
-    `(None, None, False, error_message)` on invalid arguments.
+
+def _describe_targets_validate(
+    track_id: Any = None,
+    take_id: Any = None,
+    track_ids: Any = None,
+    take_ids: Any = None,
+    refresh: Any = False,
+) -> tuple:
+    """Validate single or batch arguments for `music_describe_track`.
+
+    Returns `(targets, refresh_bool, is_batch, None)` on success where `targets` is an ordered
+    deduplicated list of `(kind, target_id)` pairs, or `(None, False, False, error_message)` on
+    invalid arguments.
     """
     if not isinstance(refresh, bool):
-        return None, None, False, "⚠️ music_describe_track: refresh must be true or false."
+        return None, False, False, "⚠️ music_describe_track: refresh must be true or false."
     if track_id is not None and not isinstance(track_id, str):
-        return None, None, False, "⚠️ music_describe_track: track_id must be a string."
+        return None, False, False, "⚠️ music_describe_track: track_id must be a string."
     if take_id is not None and not isinstance(take_id, str):
-        return None, None, False, "⚠️ music_describe_track: take_id must be a string."
+        return None, False, False, "⚠️ music_describe_track: take_id must be a string."
     tid = track_id.strip() if isinstance(track_id, str) else ""
     kid = take_id.strip() if isinstance(take_id, str) else ""
     if tid and kid:
-        return None, None, False, "⚠️ music_describe_track: give either track_id or take_id, not both."
-    if tid:
-        return "track", tid, refresh, None
-    if kid:
-        return "take", kid, refresh, None
-    return None, None, False, "⚠️ music_describe_track: give track_id or take_id."
+        return None, False, False, "⚠️ music_describe_track: give either track_id or take_id, not both."
+    if track_id is not None and track_ids is not None:
+        return None, False, False, "⚠️ music_describe_track: give either track_id or track_ids, not both."
+    if take_id is not None and take_ids is not None:
+        return None, False, False, "⚠️ music_describe_track: give either take_id or take_ids, not both."
+
+    def _clean_list(raw: Any, field: str) -> tuple:
+        if raw is None:
+            return [], None
+        if not isinstance(raw, list):
+            return None, f"⚠️ music_describe_track: {field} must be a list of strings."
+        out: List[str] = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                return None, f"⚠️ music_describe_track: every entry in {field} must be a non-empty string."
+            out.append(item.strip())
+        return out, None
+
+    tids_list, err = _clean_list(track_ids, "track_ids")
+    if err:
+        return None, False, False, err
+    kids_list, err = _clean_list(take_ids, "take_ids")
+    if err:
+        return None, False, False, err
+
+    targets: List[tuple] = []
+    seen: set = set()
+    raw_pairs = (
+        ([("track", tid)] if tid else [])
+        + ([("take", kid)] if kid else [])
+        + [("track", t) for t in tids_list]
+        + [("take", k) for k in kids_list]
+    )
+    for pair in raw_pairs:
+        if pair not in seen:
+            seen.add(pair)
+            targets.append(pair)
+
+    if not targets:
+        if track_ids is not None or take_ids is not None:
+            return None, False, False, "⚠️ music_describe_track: give track_id, take_id, track_ids, or take_ids."
+        return None, False, False, "⚠️ music_describe_track: give track_id or take_id."
+    if len(targets) > _DESCRIBE_BATCH_MAX:
+        return (
+            None,
+            False,
+            False,
+            f"⚠️ music_describe_track: at most {_DESCRIBE_BATCH_MAX} items can be described in one call "
+            f"(got {len(targets)}).",
+        )
+    is_batch = track_ids is not None or take_ids is not None or len(targets) > 1
+    return targets, refresh, is_batch, None
+
+
+def _describe_track_validate(track_id: Any = None, take_id: Any = None, refresh: Any = False) -> tuple:
+    """Validate single-target arguments for `music_describe_track`."""
+    targets, do_refresh, _is_batch, err = _describe_targets_validate(
+        track_id=track_id, take_id=take_id, refresh=refresh,
+    )
+    if err:
+        return None, None, False, err
+    kind, tid = targets[0]
+    return kind, tid, do_refresh, None
 
 
 def _format_description(target_label: str, answer: Dict[str, Any]) -> str:
@@ -1159,33 +1226,71 @@ def _format_description(target_label: str, answer: Dict[str, Any]) -> str:
 
 @_guarded("music_describe_track", timeout_s=DESCRIBE_SERVICE_CALL_TIMEOUT_S)
 def music_describe_track(ctx: ToolContext, track_id: Optional[str] = None,
-                         take_id: Optional[str] = None, refresh: bool = False) -> str:
-    """Hear what a library track or generated take sounds like via Music Flamingo (description only)."""
-    kind, tid, do_refresh, err = _describe_track_validate(track_id, take_id, refresh)
+                         take_id: Optional[str] = None, refresh: bool = False,
+                         track_ids: Optional[List[str]] = None,
+                         take_ids: Optional[List[str]] = None) -> str:
+    """Hear what library tracks or generated takes sound like via Music Flamingo (description only)."""
+    targets, do_refresh, is_batch, err = _describe_targets_validate(
+        track_id=track_id, take_id=take_id, track_ids=track_ids, take_ids=take_ids, refresh=refresh,
+    )
     if err:
         return err
-    target_label = f"{kind} {tid}"
-    doing = f"describing {target_label}"
     if _chat_scoped_music(ctx):
-        if kind == "track":
-            refused = _verify_track_in_this_chat(ctx, tid, doing)
-        else:
-            _take, refused = _verify_take_in_this_chat(ctx, tid, doing)
+        for kind, tid in targets:
+            doing = f"describing {kind} {tid}"
+            if kind == "track":
+                refused = _verify_track_in_this_chat(ctx, tid, doing)
+            else:
+                _take, refused = _verify_take_in_this_chat(ctx, tid, doing)
+            if refused:
+                return refused
+
+    from ...managers.llama_server_supervisor import a_card_borrow, waiting_for_the_card_at_most
+
+    if not is_batch and len(targets) == 1:
+        kind, tid = targets[0]
+        target_label = f"{kind} {tid}"
+        doing = f"describing {target_label}"
+        method = "describe_music_track" if kind == "track" else "describe_music_take"
+        key = "track_id" if kind == "track" else "take_id"
+        with a_card_borrow(), waiting_for_the_card_at_most(DESCRIBE_TOOL_TIMEOUT_S, "the tool's own timeout"):
+            answer = _service_call(
+                ctx, method,
+                timeout=DESCRIBE_SERVICE_CALL_TIMEOUT_S,
+                **{key: tid, "refresh": do_refresh},
+            )
+        refused = _error_text(answer, doing)
         if refused:
             return refused
-    method = "describe_music_track" if kind == "track" else "describe_music_take"
-    key = "track_id" if kind == "track" else "take_id"
-    from ...managers.llama_server_supervisor import a_card_borrow, waiting_for_the_card_at_most
+        return _format_description(target_label, answer)
+
+    parts: List[str] = []
+    deadline = time.monotonic() + DESCRIBE_SERVICE_CALL_TIMEOUT_S
+    total = len(targets)
     with a_card_borrow(), waiting_for_the_card_at_most(DESCRIBE_TOOL_TIMEOUT_S, "the tool's own timeout"):
-        answer = _service_call(
-            ctx, method,
-            timeout=DESCRIBE_SERVICE_CALL_TIMEOUT_S,
-            **{key: tid, "refresh": do_refresh},
-        )
-    refused = _error_text(answer, doing)
-    if refused:
-        return refused
-    return _format_description(target_label, answer)
+        for idx, (kind, tid) in enumerate(targets, 1):
+            hold = current_card_hold()
+            if _turn_stopped(ctx) or (hold is not None and hold.taken_out):
+                parts.append(f"Stopped by user — skipped remaining {total - idx + 1} item(s).")
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 1.0:
+                parts.append(
+                    f"⚠️ music_describe_track: time budget exhausted — skipped remaining {total - idx + 1} item(s)."
+                )
+                break
+            ctx.emit_progress(f"Describing {kind} {tid} ({idx}/{total})...")
+            method = "describe_music_track" if kind == "track" else "describe_music_take"
+            key = "track_id" if kind == "track" else "take_id"
+            answer = _service_call(ctx, method, timeout=rem, **{key: tid, "refresh": do_refresh})
+            target_label = f"{kind} {tid}"
+            refused = _error_text(answer, f"describing {target_label}")
+            parts.append(refused if refused else _format_description(target_label, answer))
+            hold = current_card_hold()
+            if idx < total and (_turn_stopped(ctx) or (hold is not None and hold.taken_out)):
+                parts.append(f"Stopped by user — skipped remaining {total - idx} item(s).")
+                break
+    return "\n\n---\n\n".join(parts)
 
 
 @_guarded("music_playlist_add")
@@ -1498,17 +1603,24 @@ def get_tools() -> List[ToolEntry]:
                {"track_id": {"type": "string", "description": "A library track id."}},
                ["track_id"], music_get_lyrics),
         _entry("music_describe_track",
-               "Describe what a library track (track_id) or generated take (take_id, including unpromoted "
-               "takes) sounds like using Music Flamingo: vocals, genre, instruments, mood, BPM, key, time "
-               "signature, and style. Description only — never a quality score or ranking. On a cache miss "
-               "this uses ~9.5 GB VRAM on the GPU (cached descriptions return immediately without using the "
-               "GPU; on a local LLM engine, a cache miss swaps the engine out mid-turn or is refused on "
-               "Strata if parked conversations would be dropped).",
+               "Describe what library tracks (track_id or track_ids) or generated takes (take_id or "
+               "take_ids, including unpromoted takes) sound like using Music Flamingo: vocals, genre, "
+               "instruments, mood, BPM, key, time signature, and style. Description only — never a quality "
+               "score or ranking. Prefer passing a list (track_ids / take_ids) when inspecting several "
+               "items so they run in a single GPU swap. On a cache miss this borrows the GPU (~9.5 GB VRAM) "
+               "and restores the turn's model afterwards (cached descriptions return immediately without "
+               "using the GPU).",
                {"track_id": {"type": "string",
-                             "description": "A library track id (give track_id or take_id, not both)."},
+                             "description": "A single library track id (give track_id or take_id, not both)."},
                 "take_id": {"type": "string",
-                            "description": "A music take id, including unpromoted takes (give track_id or "
-                                           "take_id, not both)."},
+                            "description": "A single music take id, including unpromoted takes (give "
+                                           "track_id or take_id, not both)."},
+                "track_ids": {"type": "array", "items": {"type": "string"},
+                              "description": "List of library track ids to describe in one GPU borrow "
+                                             "(at most 20)."},
+                "take_ids": {"type": "array", "items": {"type": "string"},
+                             "description": "List of music take ids to describe in one GPU borrow "
+                                            "(at most 20)."},
                 "refresh": {"type": "boolean", "default": False,
                             "description": "Re-run Music Flamingo instead of reading the cached description."}},
                [], music_describe_track, timeout_sec=DESCRIBE_TOOL_TIMEOUT_S),
@@ -1588,27 +1700,36 @@ def _lyrics_approval(ctx: ToolContext, args: Dict[str, Any]):
 
 def _describe_approval(ctx: ToolContext, args: Dict[str, Any]):
     from ..owner_approval import Ask, GPU_CARD_COST_LINE, Refuse
-    kind, tid, do_refresh, err = _describe_track_validate(
-        args.get("track_id"), args.get("take_id"), args.get("refresh", False)
+    targets, do_refresh, _is_batch, err = _describe_targets_validate(
+        track_id=args.get("track_id"),
+        take_id=args.get("take_id"),
+        track_ids=args.get("track_ids"),
+        take_ids=args.get("take_ids"),
+        refresh=args.get("refresh", False),
     )
     if err:
         return Refuse(err)
-    target_label = f"{kind} {tid}"
-    doing = f"describing {target_label}"
     try:
-        if kind == "track":
-            refused = _verify_track_in_this_chat(ctx, tid, doing)
-        else:
-            _take, refused = _verify_take_in_this_chat(ctx, tid, doing)
+        for kind, tid in targets:
+            doing = f"describing {kind} {tid}"
+            if kind == "track":
+                refused = _verify_track_in_this_chat(ctx, tid, doing)
+            else:
+                _take, refused = _verify_take_in_this_chat(ctx, tid, doing)
+            if refused:
+                return Refuse(refused)
     except _Unavailable as exc:
         return Refuse(f"⚠️ music_describe_track: {exc}.")
     except TimeoutError:
         return Refuse(f"⚠️ music_describe_track: the music service did not answer within "
                       f"{int(SERVICE_CALL_TIMEOUT_S)} s.")
-    if refused:
-        return Refuse(refused)
     suffix = " [refresh]" if do_refresh else ""
-    return Ask(f"describe music {target_label} (chat {_chat_label(ctx)}){suffix}",
+    if len(targets) == 1:
+        kind, tid = targets[0]
+        return Ask(f"describe music {kind} {tid} (chat {_chat_label(ctx)}){suffix}",
+                   cost=GPU_CARD_COST_LINE)
+    listed = ", ".join(f"{k} {t}" for k, t in targets)
+    return Ask(f"describe {len(targets)} music items ({listed}) (chat {_chat_label(ctx)}){suffix}",
                cost=GPU_CARD_COST_LINE)
 
 
