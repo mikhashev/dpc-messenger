@@ -370,6 +370,12 @@ async def test_a_screenshot_not_to_be_saved_never_touches_the_disk(node):
     await _chunk(node, "t-1", len(pieces) - 1, pieces[-1])
 
     assert [c["hash"] for c in node.wire.commands("FILE_COMPLETE")] == ["none"]
-    assert not any(p.is_file() for p in node.tmp.rglob("*"))
+    files_on_disk = [p for p in node.tmp.rglob("*") if p.is_file()]
+    ledger_dir = node.tmp / "ledger"
+    assert [p for p in files_on_disk if not p.is_relative_to(ledger_dir)] == []
+    for ledger_file in files_on_disk:
+        raw = ledger_file.read_bytes()
+        assert data not in raw
+        assert IMAGE_METADATA["thumbnail_base64"].encode("utf-8") not in raw
     [message] = node.api.named("new_p2p_message")
     assert "file_path" not in message["attachments"][0]

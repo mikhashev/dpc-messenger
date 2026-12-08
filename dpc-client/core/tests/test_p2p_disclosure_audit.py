@@ -528,3 +528,49 @@ async def test_file_offer_already_received_and_rejected_description():
     assert rej_rows[0]["reason"] == "file_description_rejected"
     assert rej_rows[1]["meta"]["repeats"] == 1
     _assert_no_forbidden_keys(rows)
+
+
+@pytest.mark.asyncio
+async def test_file_offer_audit_tolerates_missing_basis_and_audit_errors(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    ftm = SimpleNamespace(
+        file_requests=None,
+        active_transfers={},
+        _file_transfer_decision=AsyncMock(
+            return_value=SimpleNamespace(outcome=FILE_TRANSFER_DENY, reason="blocked")
+        ),
+    )
+    p2p_mgr = SimpleNamespace(send_message_to_peer=AsyncMock())
+    svc = SimpleNamespace(
+        file_transfer_manager=ftm,
+        p2p_manager=p2p_mgr,
+        peer_metadata={},
+        group_manager=SimpleNamespace(get_group=lambda gid: None),
+        local_api=SimpleNamespace(broadcast_event=AsyncMock()),
+    )
+    handler = FileOfferHandler(svc)
+    payload = {
+        "transfer_id": "t-nobasis-1",
+        "filename": "secret.bin",
+        "size_bytes": 32,
+        "hash": "h",
+        "mime_type": "application/octet-stream",
+        "chunk_size": 32,
+    }
+
+    # 1. Decision object without `.basis` falls back to "file_transfer" and still sends FILE_CANCEL
+    await handler.handle(PEER_FULL, payload)
+    assert p2p_mgr.send_message_to_peer.await_count == 1
+    rows = _rows()
+    assert len(rows) == 1
+    assert rows[0]["meta"]["rule"] == "file_transfer"
+
+    # 2. Audit exception never aborts FILE_CANCEL reply to peer
+    def _boom(*a, **k):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(handler._get_denial_collapser(), "record_and_log", _boom)
+    await handler.handle(PEER_FULL, {**payload, "transfer_id": "t-auditerr-2"})
+    assert p2p_mgr.send_message_to_peer.await_count == 2
+    assert p2p_mgr.send_message_to_peer.await_args.args[1]["command"] == "FILE_CANCEL"

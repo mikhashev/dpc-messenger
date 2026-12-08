@@ -37,6 +37,16 @@ class FileOfferHandler(MessageHandler):
         """Flush buffered repeated denial rows on shutdown."""
         return self._get_denial_collapser().flush_all()
 
+    def _audit_file_offer(self, *, collapsed: bool, **kwargs: Any) -> None:
+        """Record a file_offer ledger row without letting audit I/O break protocol replies."""
+        try:
+            if collapsed:
+                self._get_denial_collapser().record_and_log(self.logger, **kwargs)
+            else:
+                record_and_log(self.logger, **kwargs)
+        except Exception as err:
+            self.logger.warning("Failed to record file_offer audit row: %s", err)
+
     @property
     def command_name(self) -> str:
         return "FILE_OFFER"
@@ -231,7 +241,9 @@ class FileOfferHandler(MessageHandler):
         decision = await file_transfer_manager._file_transfer_decision(
             sender_node_id, filename, size_bytes, mime_type
         )
-        denial_reason = decision.reason
+        denial_reason = getattr(decision, "reason", None)
+        decision_basis = getattr(decision, "basis", None)
+        firewall_rule = f"file_transfer.{decision_basis}" if decision_basis else "file_transfer"
         # A sender no rule names: every kind of offer waits for the user's answer
         awaiting_permission = decision.outcome == FILE_TRANSFER_ASK
 
@@ -240,8 +252,8 @@ class FileOfferHandler(MessageHandler):
             self.logger.warning(
                 f"{transfer_type} transfer denied by firewall from {sender_node_id}: {denial_reason}"
             )
-            self._get_denial_collapser().record_and_log(
-                self.logger,
+            self._audit_file_offer(
+                collapsed=True,
                 level=logging.WARNING,
                 who=sender_node_id,
                 surface="p2p",
@@ -251,7 +263,7 @@ class FileOfferHandler(MessageHandler):
                 outcome="denied",
                 reason=str(denial_reason or "firewall_denied")[:120],
                 meta={
-                    "rule": f"file_transfer.{decision.basis}",
+                    "rule": firewall_rule,
                     "size_bytes": size_bytes,
                     "mime_type": mime_type,
                     "group_id": group_id,
@@ -306,8 +318,8 @@ class FileOfferHandler(MessageHandler):
             from ..managers.file_transfer_manager import FILE_SIGNATURE_REJECTED_REASON
             self.logger.warning(f"Offer {transfer_id} of {filename} from {sender_node_id}: "
                                 f"its file description is rejected ({why}); refused")
-            self._get_denial_collapser().record_and_log(
-                self.logger,
+            self._audit_file_offer(
+                collapsed=True,
                 level=logging.WARNING,
                 who=sender_node_id,
                 surface="p2p",
@@ -317,7 +329,7 @@ class FileOfferHandler(MessageHandler):
                 outcome="denied",
                 reason="file_description_rejected",
                 meta={
-                    "rule": f"file_transfer.{decision.basis}",
+                    "rule": firewall_rule,
                     "detail": str(why or "rejected")[:120],
                     "size_bytes": size_bytes,
                     "mime_type": mime_type,
@@ -359,8 +371,8 @@ class FileOfferHandler(MessageHandler):
                 )
                 return None
 
-        record_and_log(
-            self.logger,
+        self._audit_file_offer(
+            collapsed=False,
             who=sender_node_id,
             surface="p2p",
             action="file_offer",
@@ -368,7 +380,7 @@ class FileOfferHandler(MessageHandler):
             correlation_id=transfer_id,
             outcome="ok" if not awaiting_permission else "attempt",
             meta={
-                "rule": f"file_transfer.{decision.basis}",
+                "rule": firewall_rule,
                 "decision": decision.outcome,
                 "size_bytes": size_bytes,
                 "mime_type": mime_type,
