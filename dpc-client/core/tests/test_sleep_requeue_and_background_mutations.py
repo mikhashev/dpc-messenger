@@ -173,9 +173,9 @@ async def test_synthesis_requeues_without_rerunning_phase1_or_holding_lock(
         "queue_snapshot",
         lambda: {
             "closed": False,
-            "free": not card_busy["busy"],
-            "holders": [{"state": "generating"}] if card_busy["busy"] else [],
-            "waiters": [{"alias": "chat_model"}] if card_busy["busy"] else [],
+            "free": False,
+            "holders": [{"state": "running", "busy": card_busy["busy"]}],
+            "waiters": [{"client": "chat_model"}] if card_busy["busy"] else [],
         },
     )
 
@@ -536,3 +536,177 @@ async def test_service_delete_briefs_and_emit_sleep_event_audit_without_legacy_d
         "sleep_state_changed",
     ]
     assert "morning_brief" not in (ledger_rows[1].get("meta") or {})
+
+
+def test_card_is_free_for_sleep_real_holder_shapes(monkeypatch: pytest.MonkeyPatch):
+    from dpc_client_core.managers import card_lease
+
+    cases = [
+        ({"closed": False, "holders": [{"state": "running", "busy": False}], "waiters": []}, True),
+        ({"closed": False, "holders": [{"state": "running", "busy": True}], "waiters": []}, False),
+        ({"closed": False, "holders": [], "waiters": []}, True),
+        ({"closed": False, "holders": [{"state": "running", "busy": False}], "waiters": [{"client": "x"}]}, False),
+        ({"closed": True, "holders": [], "waiters": []}, False),
+    ]
+    for snap, expected in cases:
+        monkeypatch.setattr(card_lease, "queue_snapshot", lambda s=snap: s)
+        assert sleep_pipeline._card_is_free_for_sleep() is expected
+
+
+@pytest.mark.asyncio
+async def test_wait_timeout_counts_as_attempt_and_succeeds_on_later_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    conv_dir, agent_root = _setup_agent_with_archive(tmp_path, "agent_timeout_ok")
+    monkeypatch.setattr(sleep_pipeline, "_CARD_FREE_WAIT_MAX_S", 0.015)
+
+    busy_state = {"busy": True}
+    from dpc_client_core.managers import card_lease
+
+    monkeypatch.setattr(
+        card_lease,
+        "queue_snapshot",
+        lambda: {
+            "closed": False,
+            "free": False,
+            "holders": [{"state": "running", "busy": busy_state["busy"]}],
+            "waiters": [],
+        },
+    )
+
+    outcomes: List[str] = []
+    orig_wait = sleep_pipeline._wait_for_card_free
+
+    async def _spy_wait(*a, **k):
+        res = await orig_wait(*a, **k)
+        outcomes.append(res)
+        if len(outcomes) == 2:
+            busy_state["busy"] = False
+        return res
+
+    monkeypatch.setattr(sleep_pipeline, "_wait_for_card_free", _spy_wait)
+
+    class _LLM:
+        default_provider = "local_sleep"
+        providers = {"local_sleep": SimpleNamespace(model="local-qwen")}
+
+        def __init__(self):
+            self.phase1_calls = 0
+            self.synth_attempts = 0
+
+        async def query(self, prompt: str, provider_alias=None, **kwargs) -> str:
+            if "Synthesize across" in prompt or "morning_brief" in prompt:
+                self.synth_attempts += 1
+                if self.synth_attempts == 1:
+                    raise EngineCountError("busy") from CardQueueRefusal(
+                        "card held by turn", "chat_model", "llama"
+                    )
+                return _valid_synthesis_reply()
+            self.phase1_calls += 1
+            return _valid_phase1_reply()
+
+        def count_tokens(self, text: str, model: str) -> int:
+            return max(1, len(text) // 4)
+
+        def alias_context_window(self, alias: str) -> int:
+            return 32768
+
+    llm = _LLM()
+    result = await run_sleep(conv_dir, llm, agent_id="agent_timeout_ok")
+    assert result["status"] == "completed"
+    assert llm.phase1_calls == 1
+    assert llm.synth_attempts == 2
+    assert outcomes == ["timeout", "timeout", "free"]
+    ev_rows = _read_jsonl(agent_root / "logs" / "events.jsonl")
+    completed = [r for r in ev_rows if r["data"]["action"] == "sleep_completed"][-1]
+    assert completed["data"]["synthesis_requeues"] == 3
+
+
+@pytest.mark.asyncio
+async def test_wait_exhausts_all_requeue_windows_and_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    conv_dir, agent_root = _setup_agent_with_archive(tmp_path, "agent_timeout_fail")
+    monkeypatch.setattr(sleep_pipeline, "_CARD_FREE_WAIT_MAX_S", 0.01)
+
+    from dpc_client_core.managers import card_lease
+
+    monkeypatch.setattr(
+        card_lease,
+        "queue_snapshot",
+        lambda: {
+            "closed": False,
+            "free": False,
+            "holders": [{"state": "running", "busy": True}],
+            "waiters": [],
+        },
+    )
+
+    class _AlwaysRefuseLLM:
+        default_provider = "local_sleep"
+        providers = {"local_sleep": SimpleNamespace(model="local-qwen")}
+
+        async def query(self, prompt: str, provider_alias=None, **kwargs) -> str:
+            if "Synthesize across" in prompt or "morning_brief" in prompt:
+                raise EngineCountError("busy") from CardQueueRefusal(
+                    "card held by turn", "chat_model", "llama"
+                )
+            return _valid_phase1_reply()
+
+        def count_tokens(self, text: str, model: str) -> int:
+            return max(1, len(text) // 4)
+
+        def alias_context_window(self, alias: str) -> int:
+            return 32768
+
+    result = await run_sleep(
+        conv_dir, _AlwaysRefuseLLM(), agent_id="agent_timeout_fail"
+    )
+    assert result["status"] == "error"
+    assert not sleep_pipeline._SLEEP_PIPELINE_LOCK.locked()
+    ev_rows = _read_jsonl(agent_root / "logs" / "events.jsonl")
+    failed = [r for r in ev_rows if r["data"]["action"] == "sleep_failed"][-1]
+    assert failed["data"]["synthesis_requeues"] == sleep_pipeline.SYNTHESIS_CARD_REQUEUE_MAX
+
+
+@pytest.mark.asyncio
+async def test_closed_card_queue_aborts_immediately_without_burning_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    conv_dir, agent_root = _setup_agent_with_archive(tmp_path, "agent_closed_abort")
+
+    from dpc_client_core.managers import card_lease
+
+    monkeypatch.setattr(
+        card_lease,
+        "queue_snapshot",
+        lambda: {"closed": True, "free": False, "holders": [], "waiters": []},
+    )
+
+    class _RefuseOnceLLM:
+        default_provider = "local_sleep"
+        providers = {"local_sleep": SimpleNamespace(model="local-qwen")}
+
+        def __init__(self):
+            self.synth_attempts = 0
+
+        async def query(self, prompt: str, provider_alias=None, **kwargs) -> str:
+            if "Synthesize across" in prompt or "morning_brief" in prompt:
+                self.synth_attempts += 1
+                raise CardQueueRefusal("card busy", "chat_model", "llama")
+            return _valid_phase1_reply()
+
+        def count_tokens(self, text: str, model: str) -> int:
+            return max(1, len(text) // 4)
+
+        def alias_context_window(self, alias: str) -> int:
+            return 32768
+
+    llm = _RefuseOnceLLM()
+    result = await run_sleep(conv_dir, llm, agent_id="agent_closed_abort")
+    assert result["status"] == "error"
+    assert llm.synth_attempts == 1
+    assert not sleep_pipeline._SLEEP_PIPELINE_LOCK.locked()
+    ev_rows = _read_jsonl(agent_root / "logs" / "events.jsonl")
+    failed = [r for r in ev_rows if r["data"]["action"] == "sleep_failed"][-1]
+    assert failed["data"]["synthesis_requeues"] == 1

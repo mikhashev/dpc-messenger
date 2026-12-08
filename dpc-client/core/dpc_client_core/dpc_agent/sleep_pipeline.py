@@ -78,7 +78,7 @@ def _requeueable_card_refusal(exc: BaseException):
 
 
 def _card_is_free_for_sleep() -> bool:
-    """True when no waiter stands in the card queue and no holder is non-idle."""
+    """True when the card queue is open, has no waiters, and no holder is busy."""
     from ..managers import card_lease
 
     snap = card_lease.queue_snapshot()
@@ -87,13 +87,14 @@ def _card_is_free_for_sleep() -> bool:
     if snap.get("waiters"):
         return False
     holders = snap.get("holders") or []
-    return all(h.get("state") == "idle" for h in holders)
+    return not any(h.get("busy") for h in holders)
 
 
-async def _wait_for_card_free(timeout_s: float = _CARD_FREE_WAIT_MAX_S) -> bool:
-    """Wait until the GPU card is free for sleep synthesis, or False on close/timeout."""
+async def _wait_for_card_free(timeout_s: Optional[float] = None) -> str:
+    """Wait until the GPU card is free (`"free"`), closed (`"closed"`), or timed out (`"timeout"`)."""
     from ..managers import card_lease
 
+    effective_timeout = _CARD_FREE_WAIT_MAX_S if timeout_s is None else float(timeout_s)
     loop = asyncio.get_running_loop()
     changed = asyncio.Event()
 
@@ -108,19 +109,22 @@ async def _wait_for_card_free(timeout_s: float = _CARD_FREE_WAIT_MAX_S) -> bool:
         if _SYNTHESIS_REQUEUE_MIN_DELAY_S > 0:
             await asyncio.sleep(_SYNTHESIS_REQUEUE_MIN_DELAY_S)
 
-        deadline = loop.time() + max(0.0, float(timeout_s))
+        deadline = loop.time() + max(0.0, effective_timeout)
         while True:
             snap = card_lease.queue_snapshot()
             if snap.get("closed"):
-                return False
+                return "closed"
             if _card_is_free_for_sleep():
-                return True
+                return "free"
             remaining = deadline - loop.time()
             if remaining <= 0:
-                return False
+                return "timeout"
             changed.clear()
+            snap = card_lease.queue_snapshot()
+            if snap.get("closed"):
+                return "closed"
             if _card_is_free_for_sleep():
-                return True
+                return "free"
             try:
                 await asyncio.wait_for(
                     changed.wait(), timeout=min(_CARD_FREE_POLL_S, remaining)
@@ -1695,7 +1699,7 @@ async def run_sleep(
                 if most_recent_finding else "(no analyzable session)"
             )
 
-            for synthesis_attempt in range(SYNTHESIS_CARD_REQUEUE_MAX + 1):
+            while True:
                 try:
                     if progress_callback:
                         await progress_callback(total, total, "synthesizing", "")
@@ -1890,49 +1894,56 @@ async def run_sleep(
                     break
                 except Exception as synth_exc:
                     refusal = _requeueable_card_refusal(synth_exc)
-                    if refusal is None or synthesis_attempt >= SYNTHESIS_CARD_REQUEUE_MAX:
+                    if refusal is None or synthesis_requeues >= SYNTHESIS_CARD_REQUEUE_MAX:
                         raise
-                    synthesis_requeues += 1
                     from .events import record_background_mutation
 
-                    record_background_mutation(
-                        action="sleep_synthesis_deferred",
-                        outcome="attempt",
-                        agent_id=resolved_agent_id,
-                        agent_root=resolved_agent_root,
-                        target=(
-                            f"group:{group_id}"
-                            if group_id
-                            else (resolved_agent_id or str(conversation_dir))
-                        ),
-                        reason=str(refusal),
-                        meta={
-                            "attempt": synthesis_attempt + 1,
-                            "max_attempts": SYNTHESIS_CARD_REQUEUE_MAX,
-                            "group_id": group_id,
-                        },
-                        logger_obj=log,
-                    )
-                    if progress_callback:
-                        try:
-                            await progress_callback(total, total, "requeued", "")
-                        except Exception:
-                            pass
-                    log.info(
-                        "Sleep synthesis deferred (%d/%d) on %s due to card queue refusal (%s); releasing pipeline lock",
-                        synthesis_attempt + 1,
-                        SYNTHESIS_CARD_REQUEUE_MAX,
-                        resolved_agent_id,
-                        refusal,
-                    )
-                    if lock_held:
-                        _SLEEP_PIPELINE_LOCK.release()
-                        lock_held = False
-                    freed = await _wait_for_card_free()
-                    if not freed:
-                        raise
-                    await _SLEEP_PIPELINE_LOCK.acquire()
-                    lock_held = True
+                    defer_reason = str(refusal)
+                    while True:
+                        synthesis_requeues += 1
+                        record_background_mutation(
+                            action="sleep_synthesis_deferred",
+                            outcome="attempt",
+                            agent_id=resolved_agent_id,
+                            agent_root=resolved_agent_root,
+                            target=(
+                                f"group:{group_id}"
+                                if group_id
+                                else (resolved_agent_id or str(conversation_dir))
+                            ),
+                            reason=defer_reason,
+                            meta={
+                                "attempt": synthesis_requeues,
+                                "max_attempts": SYNTHESIS_CARD_REQUEUE_MAX,
+                                "group_id": group_id,
+                            },
+                            logger_obj=log,
+                        )
+                        if progress_callback:
+                            try:
+                                await progress_callback(total, total, "requeued", "")
+                            except Exception:
+                                pass
+                        log.info(
+                            "Sleep synthesis deferred (%d/%d) on %s (%s); releasing pipeline lock",
+                            synthesis_requeues,
+                            SYNTHESIS_CARD_REQUEUE_MAX,
+                            resolved_agent_id,
+                            defer_reason,
+                        )
+                        if lock_held:
+                            _SLEEP_PIPELINE_LOCK.release()
+                            lock_held = False
+                        wait_status = await _wait_for_card_free()
+                        if wait_status == "free":
+                            await _SLEEP_PIPELINE_LOCK.acquire()
+                            lock_held = True
+                            break
+                        if wait_status == "closed":
+                            raise
+                        if synthesis_requeues >= SYNTHESIS_CARD_REQUEUE_MAX:
+                            raise
+                        defer_reason = "card wait timeout"
 
             extracted_relations = result.get("extracted_relations", [])
             if extracted_relations and gliner_entities:
