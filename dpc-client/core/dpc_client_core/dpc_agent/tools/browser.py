@@ -41,12 +41,12 @@ from urllib.parse import unquote as _unquote, urlparse as _urlparse
 
 from .registry import ToolEntry, ToolContext
 from ...managers.llama_server_supervisor import (
+    BackgroundCallSkipped,
     CardHeldError,
     CardQueueRefusal,
     TakenOutOfTheCardQueue,
-    a_card_borrow,
+    a_background_call,
     current_card_hold,
-    waiting_for_the_card_at_most,
 )
 from dpc_client_core.camoufox_binary import CamoufoxBinaryMissing
 
@@ -1916,6 +1916,28 @@ def _turn_stopped(ctx: Any = None) -> bool:
     return False
 
 
+def _truncated_snapshot_notice(kept_chars: int, total_chars: int, reason: str) -> str:
+    """Explicit explanation for the agent when a snapshot fell back to Phase 1 truncation."""
+    return (
+        f"[Page snapshot truncated to {kept_chars} of {total_chars} chars "
+        f"(no summary: {reason}). All clickable refs are kept. "
+        f"To see the rest: scroll, read the page in parts, or call browser_snapshot(raw=True).]"
+    )
+
+
+def _phase1_fallback(
+    prose: str,
+    actionable: list[str],
+    max_chars: int,
+    total_chars: int,
+    reason: str,
+) -> str:
+    truncated = _truncate_snapshot(prose, max_chars)
+    notice = _truncated_snapshot_notice(len(truncated), total_chars, reason)
+    body = f"{truncated}\n{notice}" if truncated else notice
+    return _rejoin_with_actionable(body, actionable)
+
+
 async def _llm_summarize_snapshot(
     snapshot_text: str,
     user_task: str | None,
@@ -1926,21 +1948,22 @@ async def _llm_summarize_snapshot(
 ) -> str:
     """Phase 2 summarization: route an oversized snapshot + the agent's
     current task through the LLM Manager (same path Sleep Consolidation
-    uses) inside `a_card_borrow()` + `waiting_for_the_card_at_most()` so
-    an auxiliary local or remote model can extract just the relevant
-    elements. Falls back to `_truncate_snapshot` (always preserving
-    separated actionable lines) when llm_manager is None, when the turn
-    is stopped, when card borrowing is refused or the turn budget is
-    spent, when the auxiliary call raises or outruns
-    `SNAPSHOT_SUMMARIZE_TIMEOUT_SEC`, or when the model returns an
-    empty string. No-op when `snapshot_text` already fits under
-    `max_chars`."""
-    if len(snapshot_text) <= max_chars:
+    uses) inside `a_background_call("snapshot_summarize")` so the
+    summarizer runs only when already loaded on the card or remote,
+    without swapping out the turn's model (~35 s). Falls back to Phase 1
+    truncation with an explicit reason notice (preserving clickable refs)
+    when llm_manager is None, stopped, unloaded, timed out, or raises."""
+    total_chars = len(snapshot_text)
+    if total_chars <= max_chars:
         return snapshot_text
     actionable, prose = _split_actionable_lines(snapshot_text)
-    if llm_manager is None or _turn_stopped(ctx):
-        return _rejoin_with_actionable(
-            _truncate_snapshot(prose, max_chars), actionable,
+    if llm_manager is None:
+        return _phase1_fallback(
+            prose, actionable, max_chars, total_chars, "no summarizer model is configured",
+        )
+    if _turn_stopped(ctx):
+        return _phase1_fallback(
+            prose, actionable, max_chars, total_chars, "the turn was stopped by user",
         )
     if user_task:
         prompt = _LLM_EXTRACT_WITH_TASK.format(
@@ -1949,10 +1972,7 @@ async def _llm_summarize_snapshot(
     else:
         prompt = _LLM_EXTRACT_NO_TASK.format(snapshot=prose)
     try:
-        with a_card_borrow(), waiting_for_the_card_at_most(
-            SNAPSHOT_SUMMARIZE_TIMEOUT_SEC,
-            "the snapshot summarizer's timeout",
-        ):
+        with a_background_call("snapshot_summarize"):
             response = await asyncio.wait_for(
                 llm_manager.query(prompt, provider_alias=provider_alias),
                 timeout=SNAPSHOT_SUMMARIZE_TIMEOUT_SEC,
@@ -1960,35 +1980,46 @@ async def _llm_summarize_snapshot(
         extracted = (response or "").strip()
         if extracted:
             return _rejoin_with_actionable(
-                _summary_notice(len(snapshot_text), len(extracted), provider_alias)
+                _summary_notice(total_chars, len(extracted), provider_alias)
                 + extracted,
                 actionable,
             )
-        return _rejoin_with_actionable(
-            _truncate_snapshot(prose, max_chars), actionable,
+        return _phase1_fallback(
+            prose, actionable, max_chars, total_chars, "the summarizer returned an empty response",
         )
     except asyncio.TimeoutError:
         log.warning(
             "snapshot summarization exceeded %ss, falling back to truncation",
             SNAPSHOT_SUMMARIZE_TIMEOUT_SEC,
         )
-        return _rejoin_with_actionable(
-            _truncate_snapshot(prose, max_chars), actionable,
+        return _phase1_fallback(
+            prose, actionable, max_chars, total_chars,
+            f"the summarizer timed out after {SNAPSHOT_SUMMARIZE_TIMEOUT_SEC} s",
         )
     except TakenOutOfTheCardQueue:
         log.info(
             "snapshot summarization stopped by user while waiting for the card, falling back to truncation"
         )
-        return _rejoin_with_actionable(
-            _truncate_snapshot(prose, max_chars), actionable,
+        return _phase1_fallback(
+            prose, actionable, max_chars, total_chars, "the turn was stopped by user",
+        )
+    except BackgroundCallSkipped as exc:
+        log.info(
+            "snapshot summarization skipped (%s), falling back to truncation",
+            exc,
+        )
+        return _phase1_fallback(
+            prose, actionable, max_chars, total_chars,
+            "the summarizer model is not loaded on the GPU and a model swap would cost ~35 s",
         )
     except (CardQueueRefusal, CardHeldError) as exc:
         log.info(
             "snapshot summarization skipped (%s), falling back to truncation",
             exc,
         )
-        return _rejoin_with_actionable(
-            _truncate_snapshot(prose, max_chars), actionable,
+        return _phase1_fallback(
+            prose, actionable, max_chars, total_chars,
+            "the summarizer model is not loaded on the GPU and a model swap would cost ~35 s",
         )
     except Exception as exc:
         log.warning(
@@ -1996,8 +2027,9 @@ async def _llm_summarize_snapshot(
             type(exc).__name__,
             exc,
         )
-        return _rejoin_with_actionable(
-            _truncate_snapshot(prose, max_chars), actionable,
+        return _phase1_fallback(
+            prose, actionable, max_chars, total_chars,
+            f"the summarizer failed ({type(exc).__name__})",
         )
 
 

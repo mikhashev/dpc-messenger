@@ -254,6 +254,7 @@ def peer_being_served() -> Optional[str]:
 _BACKGROUND_CALLS = {
     "self_reflection_confirmation": "The extraction goes on and treats this conversation as general.",
     "skill_reflection": "This reflection ends, and the next long task that uses a skill reflects.",
+    "snapshot_summarize": "The browser snapshot falls back to Phase 1 truncation with clickable refs preserved.",
 }
 _BACKGROUND_CALL: contextvars.ContextVar = contextvars.ContextVar("dpc_background_call", default=None)
 
