@@ -40,6 +40,14 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import unquote as _unquote, urlparse as _urlparse
 
 from .registry import ToolEntry, ToolContext
+from ...managers.llama_server_supervisor import (
+    CardHeldError,
+    CardQueueRefusal,
+    TakenOutOfTheCardQueue,
+    a_card_borrow,
+    current_card_hold,
+    waiting_for_the_card_at_most,
+)
 from dpc_client_core.camoufox_binary import CamoufoxBinaryMissing
 
 log = logging.getLogger(__name__)
@@ -1891,25 +1899,46 @@ _LLM_EXTRACT_NO_TASK = (
 )
 
 
+def _turn_stopped(ctx: Any = None) -> bool:
+    """Whether the user pressed Stop/Kill on this turn or Stop took the hold out of line."""
+    hold = current_card_hold()
+    if hold is not None and hold.taken_out:
+        return True
+    if ctx is None:
+        return False
+    for name in ("turn_stop_event", "turn_kill_event"):
+        event = getattr(ctx, name, None)
+        try:
+            if event is not None and event.is_set():
+                return True
+        except Exception:
+            pass
+    return False
+
+
 async def _llm_summarize_snapshot(
     snapshot_text: str,
     user_task: str | None,
     llm_manager: Any,
     provider_alias: str | None = None,
     max_chars: int = SNAPSHOT_SUMMARIZE_THRESHOLD,
+    ctx: Any = None,
 ) -> str:
     """Phase 2 summarization: route an oversized snapshot + the agent's
     current task through the LLM Manager (same path Sleep Consolidation
-    uses) so an auxiliary model can extract just the task-relevant
-    elements. Falls back to `_truncate_snapshot` when llm_manager is
-    None, when the auxiliary call raises or outruns
+    uses) inside `a_card_borrow()` + `waiting_for_the_card_at_most()` so
+    an auxiliary local or remote model can extract just the relevant
+    elements. Falls back to `_truncate_snapshot` (always preserving
+    separated actionable lines) when llm_manager is None, when the turn
+    is stopped, when card borrowing is refused or the turn budget is
+    spent, when the auxiliary call raises or outruns
     `SNAPSHOT_SUMMARIZE_TIMEOUT_SEC`, or when the model returns an
     empty string. No-op when `snapshot_text` already fits under
     `max_chars`."""
     if len(snapshot_text) <= max_chars:
         return snapshot_text
     actionable, prose = _split_actionable_lines(snapshot_text)
-    if llm_manager is None:
+    if llm_manager is None or _turn_stopped(ctx):
         return _rejoin_with_actionable(
             _truncate_snapshot(prose, max_chars), actionable,
         )
@@ -1920,10 +1949,14 @@ async def _llm_summarize_snapshot(
     else:
         prompt = _LLM_EXTRACT_NO_TASK.format(snapshot=prose)
     try:
-        response = await asyncio.wait_for(
-            llm_manager.query(prompt, provider_alias=provider_alias),
-            timeout=SNAPSHOT_SUMMARIZE_TIMEOUT_SEC,
-        )
+        with a_card_borrow(), waiting_for_the_card_at_most(
+            SNAPSHOT_SUMMARIZE_TIMEOUT_SEC,
+            "the snapshot summarizer's timeout",
+        ):
+            response = await asyncio.wait_for(
+                llm_manager.query(prompt, provider_alias=provider_alias),
+                timeout=SNAPSHOT_SUMMARIZE_TIMEOUT_SEC,
+            )
         extracted = (response or "").strip()
         if extracted:
             return _rejoin_with_actionable(
@@ -1942,8 +1975,30 @@ async def _llm_summarize_snapshot(
         return _rejoin_with_actionable(
             _truncate_snapshot(prose, max_chars), actionable,
         )
-    except Exception:
-        return _truncate_snapshot(snapshot_text, max_chars)
+    except TakenOutOfTheCardQueue:
+        log.info(
+            "snapshot summarization stopped by user while waiting for the card, falling back to truncation"
+        )
+        return _rejoin_with_actionable(
+            _truncate_snapshot(prose, max_chars), actionable,
+        )
+    except (CardQueueRefusal, CardHeldError) as exc:
+        log.info(
+            "snapshot summarization skipped (%s), falling back to truncation",
+            exc,
+        )
+        return _rejoin_with_actionable(
+            _truncate_snapshot(prose, max_chars), actionable,
+        )
+    except Exception as exc:
+        log.warning(
+            "snapshot summarization failed (%s: %s), falling back to truncation",
+            type(exc).__name__,
+            exc,
+        )
+        return _rejoin_with_actionable(
+            _truncate_snapshot(prose, max_chars), actionable,
+        )
 
 
 class _PinnedThread:
@@ -6698,7 +6753,7 @@ async def _maybe_summarize_snapshot(
             getattr(dpc_service, "llm_manager", None), compute_host, agent_id)
     return await _llm_summarize_snapshot(
         snapshot_text, None, llm_manager,
-        provider_alias=provider, max_chars=threshold,
+        provider_alias=provider, max_chars=threshold, ctx=ctx,
     )
 
 
