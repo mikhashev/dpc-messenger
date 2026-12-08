@@ -1976,6 +1976,9 @@ async def compact_tool_history_llm(
 
     rounds_to_compact = set(tool_round_starts[:-keep_recent])
     if _turn_stopped(stop_event, kill_event):
+        hold = current_card_hold()
+        if hold is not None and hold.borrow is not None:
+            hold.taken_out = True
         raise TakenOutOfTheCardQueue("stopped by user before compaction", "", "")
 
     result: List[Dict[str, Any]] = []
@@ -2005,6 +2008,9 @@ async def compact_tool_history_llm(
                     content = tool_output_of(msg)  # a summary of the output, not of an old context line
                     if len(content) > _KEEP_ASIS_CHARS:
                         if _turn_stopped(stop_event, kill_event):
+                            hold = current_card_hold()
+                            if hold is not None and hold.borrow is not None:
+                                hold.taken_out = True
                             raise TakenOutOfTheCardQueue("stopped by user during compaction", "", "")
                         if failure is not None:  # no more paid calls after a failure, and no marks
                             unfinished.add(parent_round)

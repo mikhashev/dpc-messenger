@@ -369,3 +369,36 @@ async def test_stop_mid_compaction_batch_skips_remaining_results_and_skips_strat
     assert swaps == [(A, B)] and _alive(b) and not _alive(a), "Strata must not reload after Stop"
     assert not any("Compaction failed" in m for m in progress)
     await b.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_event_only_mid_compaction_borrow_skips_strata_reload(
+    tmp_path, monkeypatch, swaps,
+):
+    base_mod.bind_owner_loop(asyncio.get_running_loop())
+    a, b, turn_engine, compactor, manager = _compaction_pair(tmp_path, rounds=11, tool="big_tool")
+    monkeypatch.setattr(loop_mod, "load_agent_config", lambda _name: _cfg(B))
+    await a.ensure_running()
+
+    agent = _agent(tmp_path, manager, provider_alias=A)
+    _tool(agent, "big_tool", lambda ctx, n=0: f"result-{n}: " + ("Z" * 8000))
+    stop = asyncio.Event()
+    progress = []
+
+    async def stop_event_during_first_summary(call_idx):
+        if call_idx == 1:
+            stop.set()  # no leave_card_queue(): simulates Stop via stop_event alone
+
+    compactor.during = stop_event_during_first_summary
+
+    answer = await asyncio.wait_for(
+        agent.process("work", "chat", message_source="ui", stop_event=stop,
+                      emit_progress=lambda msg, *a_, **kw: progress.append(str(msg))),
+        30,
+    )
+
+    assert agent._last_trace.get("turn_end") == "stopped" and "Stopped by user" in answer
+    assert compactor.completed == 1, "remaining 2 large results must not run after stop_event"
+    assert swaps == [(A, B)] and _alive(b) and not _alive(a), "Strata must not reload for closing call"
+    assert not any("Compaction failed" in m for m in progress)
+    await b.stop()

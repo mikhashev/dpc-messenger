@@ -3093,6 +3093,8 @@ async def run_llm_loop(
             if ((stop_event and stop_event.is_set())
                     or (kill_event and kill_event.is_set())
                     or (_compaction_hold is not None and _compaction_hold.taken_out)):
+                if _compaction_hold is not None and _compaction_hold.borrow is not None:
+                    _compaction_hold.taken_out = True
                 log.info("Agent stopped by user during compaction before round %d", round_idx)
                 llm_trace["stopped_by_user"] = True
                 llm_trace["accumulated_tool_calls"] = list(_accumulated_tool_calls)
