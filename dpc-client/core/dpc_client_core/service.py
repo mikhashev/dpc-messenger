@@ -9794,25 +9794,36 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         return {"status": "success", "reasoning_effort": effort}
 
     def _group_chat_kind(self, group_id: str) -> Dict[str, Any]:
-        """The group's kind for this node's owner, by the first agent's own node group
-        when one is set (ADR-049 Decision 1); the mark as stored."""
-        from .dpc_agent.chat_kind import chat_audience, chat_kind
+        """The group's kind for its header (ADR-049 Decision 8): the narrowest kind among
+        this node's agents in the group, each with its own `own_node_group` (Mike #123,
+        option B), so the label never says less than some agent's turn there is. A group
+        with no agent of this node is judged with no own nodes. The mark as stored."""
+        from .dpc_agent.chat_kind import (
+            DISCORD_BRIDGE, GROUP_WITH_OTHER_NODES, chat_audience, chat_kind,
+        )
         group = self.group_manager.get_group(group_id)
         audience = chat_audience(group_id)
-        own: frozenset = frozenset()
-        try:
-            name = None
-            rules = getattr(self.firewall, "rules", None) or {}
-            for profile in (rules.get("agent_profiles") or {}).values():
-                name = ((profile or {}).get("memory") or {}).get("own_node_group") if isinstance(profile, dict) else None
-                if name:
-                    break
-            if name:
-                own = frozenset((getattr(self.firewall, "node_groups", None) or {}).get(name) or ())
-        except Exception:
-            own = frozenset()
         this_node = getattr(self.group_manager, "node_id", None) or getattr(self.p2p_manager, "node_id", None)
-        return {"kind": chat_kind("group", group, this_node, own, audience), "audience": audience}
+        rules = getattr(self.firewall, "rules", None) or {}
+        node_groups = getattr(self.firewall, "node_groups", None) or {}
+        profiles = rules.get("agent_profiles") or {}
+        agent_ids = []
+        try:
+            agent_ids = [a for a in ((getattr(group, "agents", None) or {}).get(this_node) or [])
+                         if isinstance(a, str) and not a.startswith("ext:")]
+        except Exception:
+            agent_ids = []
+
+        def own_nodes_of(agent_id: str) -> frozenset:
+            profile = profiles.get(agent_id) if isinstance(profiles, dict) else None
+            memory = (profile or {}).get("memory") if isinstance(profile, dict) else None
+            name = memory.get("own_node_group") if isinstance(memory, dict) else None
+            return frozenset(node_groups.get(name) or ()) if isinstance(name, str) else frozenset()
+
+        rank = {DISCORD_BRIDGE: 0, GROUP_WITH_OTHER_NODES: 1}
+        kinds = [chat_kind("group", group, this_node, own_nodes_of(a), audience) for a in agent_ids]             or [chat_kind("group", group, this_node, frozenset(), audience)]
+        kind = min(kinds, key=lambda k: rank.get(k, 2))
+        return {"kind": kind, "audience": audience}
 
     async def get_group_audience(self, group_id: str) -> Dict[str, Any]:
         """The group's audience mark (`private`, `shared` or None) and the kind it gives."""

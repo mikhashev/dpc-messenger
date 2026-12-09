@@ -162,6 +162,14 @@ agent does for that group.
    `tools/music.py` does with `is_multi_node_group` today; the header says so for a group marked
    `private`. Decided for now by the absence of a case (#112), to be reopened when one is named.
 
+## Implementation notes
+
+- **Decision 6, built 2026-12-10:** no lesson is drawn from a turn that is not the owner's at
+  all; writing it to the chat's folder waits on the per-chat records of Decision 5, which Mike
+  keeps for a separate session (2026-10-26). The outcome counters are kept as before.
+- **Decision 9:** browser, `browse_page(use_auth)` and `list_auth_domains` follow the room;
+  ComfyUI history is not changed yet (`tools/comfyui.py` belongs to the second developer).
+
 ## Not in this ADR
 
 - **Redaction of personal data** before a model the node does not own is ADR-050. It protects

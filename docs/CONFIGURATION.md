@@ -2120,8 +2120,8 @@ Beside its `personal.json:` rules, a node group's rules under `groups.<node grou
 entries for this node's agents. `"memory_layers:L5"`, `"memory_layers:L6"` and
 `"memory_layers:EXT"` set to `allow` open that layer, in a chat group holding a member of the
 node group, of every agent whose own mark (`agent_profiles.<id>.memory.layer_audience`) is
-`shared`. `"skills:shareable": "allow"` is to open the skills marked `sharing.shareable: true`
-(ADR-049 Decision 6, not built yet: the entry is accepted on save and does nothing so far).
+`shared`. `"skills:shareable": "allow"` opens the skills marked `sharing.shareable: true`
+(listed in the prompt and loadable by `execute_skill`); without it such a chat sees no skill.
 In a room with several other nodes a layer opens only when every node group of every one of
 them allows it; the owner's own node group (`own_node_group`) takes no part, a node in no
 node group opens nothing, and the same entries under `nodes.<id>` can only narrow (`deny`).

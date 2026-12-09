@@ -581,6 +581,28 @@ class DpcAgent:
                                       getattr(firewall, "node_groups", None) or {})
         return cls, layers
 
+    def turn_skill_visibility(self, message_source: Optional[str],
+                              conversation_id: Optional[str], cls: str) -> str:
+        """Which skills this turn may see (ADR-049 Decision 6): all on the owner's class,
+        the ones marked shareable where every other node's node groups allow them, else
+        none."""
+        from .chat_kind import SKILLS_ALL, SKILLS_NONE, chat_audience, room_skill_visibility
+        if cls == OWNER_TURN:
+            return SKILLS_ALL
+        if message_source != "group" or not conversation_id:
+            return SKILLS_NONE
+        gm = getattr(getattr(self, "_service", None), "group_manager", None)
+        try:
+            group = gm.get_group(conversation_id) if gm is not None else None
+        except Exception:
+            group = None
+        _name, own, _why = self._own_nodes()
+        firewall = getattr(self, "_firewall", None)
+        return room_skill_visibility(cls, group, self._this_node_id(), own,
+                                     chat_audience(conversation_id),
+                                     getattr(firewall, "rules", None) or {},
+                                     getattr(firewall, "node_groups", None) or {})
+
     def open_groups(self, message_source: Optional[str],
                     conversation_id: Optional[str]) -> frozenset:
         """The groups whose knowledge this turn may read (ADR-056 Decision 4), from this
@@ -908,6 +930,8 @@ class DpcAgent:
         audience_class, layers_open = self.turn_audience(message_source, conversation_id)
         # Group knowledge is decided by where the turn is, not by its class (ADR-056).
         groups_open = self.open_groups(message_source, conversation_id)
+        # Which skills the room may see (ADR-049 Decision 6).
+        skills_visible = self.turn_skill_visibility(message_source, conversation_id, audience_class)
         # Who asked decides what the agent may do (ADR-053), a separate axis from the room.
         turn_asker = self.resolve_asker(Asker.from_record(asker), message_source, sender_node_id)
         if not turn_asker.is_owner:
@@ -1000,6 +1024,7 @@ class DpcAgent:
             recall_results=recall_results,
             open_layers=layers_open,
             open_groups=groups_open,
+            skill_visibility=skills_visible,
             owner_only_withheld=(self._owner_only_names_for_prompt()
                                  if audience_class != OWNER_TURN else None),
         )
@@ -1110,6 +1135,7 @@ class DpcAgent:
                 turn_class=audience_class,
                 open_layers=layers_open,
                 open_groups=groups_open,
+                skill_visibility=skills_visible,
                 # Who asked (ADR-053): the gate in ToolRegistry.execute reads it.
                 asker=turn_asker,
                 # Where this run came from, for anything that has to ask a person
@@ -1195,7 +1221,10 @@ class DpcAgent:
 
         # Phase 3: Skill Write phase — record outcomes, optionally reflect
         used_skills = self.skill_reflector.record_outcome(trace, usage)
-        if used_skills and usage.get("rounds", 0) >= REFLECTION_ROUNDS_THRESHOLD:
+        # No lesson is drawn from a turn that is not the owner's: skills/ holds what every
+        # chat may be shown, and such a turn's material is its room's (ADR-049 Decision 6).
+        if (used_skills and usage.get("rounds", 0) >= REFLECTION_ROUNDS_THRESHOLD
+                and audience_class == OWNER_TURN):
             asyncio.ensure_future(
                 self.skill_reflector.reflect_async(
                     skill_name=used_skills[0],

@@ -18,6 +18,36 @@ if TYPE_CHECKING:
     from ..tools.registry import ToolContext, ToolEntry
 
 
+def _skill_closed_to_this_turn(ctx: "ToolContext", skill_name: str) -> Optional[str]:
+    """Why this turn may not load the skill (ADR-049 Decision 6), or None. A bare context
+    (no visibility computed) is not gated."""
+    visibility = getattr(ctx, "skill_visibility", None)
+    if visibility in (None, "all"):
+        return None
+    if visibility == "shareable" and ctx.skill_store is not None:
+        try:
+            shareable = {s.get("name") for s in ctx.skill_store.list_shareable_skills()}
+        except Exception:
+            shareable = set()
+        if skill_name in shareable:
+            return None
+        return (f"⚠️ Not loaded: '{skill_name}' is not marked shareable, and only shared skills "
+                f"are used in a chat with another person's node.")
+    return ("⚠️ Not loaded: no skill is used in this chat; the node groups of the other nodes "
+            "in it do not allow shared skills.")
+
+
+def _execute_skill_approval(ctx: "ToolContext", args: Dict[str, Any]):
+    """The owner's card for a foreign asker (ADR-053), after the room's rule: a skill this
+    turn may not load is refused before any card."""
+    from ..owner_approval import Ask, Refuse, clip
+    name = str(args.get("skill_name") or "")
+    closed = _skill_closed_to_this_turn(ctx, name)
+    if closed:
+        return Refuse(closed)
+    return Ask(clip(f"skill_name: {name}" + chr(10) + f"request: {args.get('request') or ''}"))
+
+
 def _execute_skill(ctx: "ToolContext", skill_name: str, request: str = "") -> str:
     """
     Load a skill strategy and return its instructions.
@@ -26,6 +56,9 @@ def _execute_skill(ctx: "ToolContext", skill_name: str, request: str = "") -> st
     """
     if ctx.skill_store is None:
         return "⚠️ Skill store not available on this agent"
+    closed = _skill_closed_to_this_turn(ctx, skill_name)
+    if closed:
+        return closed
 
     body = ctx.skill_store.load_skill_body(skill_name)
     if body is None:
@@ -517,4 +550,5 @@ _get_skill_tools_unflagged = get_tools
 def get_tools() -> "List[ToolEntry]":  # noqa: F811
     from .registry import mark_owner_approval
     return mark_owner_approval(_get_skill_tools_unflagged(),
-                               {"execute_skill": None, "import_skill_from_agent": None})
+                               {"execute_skill": _execute_skill_approval,
+                                "import_skill_from_agent": None})

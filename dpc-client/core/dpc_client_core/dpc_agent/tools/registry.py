@@ -353,6 +353,9 @@ class ToolContext:
     # The groups whose knowledge this turn may read (ADR-056 Decision 4,
     # DpcAgent.open_groups), computed once per turn. None: no group row, no group file.
     open_groups: Optional[frozenset] = None
+    # Which skills this turn may see (ADR-049 Decision 6, chat_kind.SKILLS_*): "all",
+    # "shareable" or "none". None on a bare context: not gated.
+    skill_visibility: Optional[str] = None
 
     # Who asked for this turn (agent.Asker, ADR-053): a separate axis from the room. A
     # flagged tool (ToolEntry.owner_approval_for_others) asks the owner first when the

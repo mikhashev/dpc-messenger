@@ -734,15 +734,22 @@ def _build_skills_section(
     skill_store: Optional[Any],
     allowed_tools: Optional[set] = None,
     all_tools: Optional[Dict[str, bool]] = None,
+    visibility: Optional[str] = None,
 ) -> str:
     """Build the Available Skills section for the system prompt semi-stable block.
 
-    A skill whose tools this agent cannot call is still listed, with the reason.
+    A skill whose tools this agent cannot call is still listed, with the reason. The
+    turn's visibility (ADR-049 Decision 6) narrows the list: "none" lists nothing,
+    "shareable" only the skills marked `sharing.shareable: true`; None or "all" lists
+    every skill.
     """
-    if skill_store is None:
+    if skill_store is None or visibility == "none":
         return ""
     try:
         skills = skill_store.list_skills()
+        if visibility == "shareable":
+            shareable = {s.get("name") for s in skill_store.list_shareable_skills()}
+            skills = [s for s in skills if s.get("name") in shareable]
         if not skills:
             return ""
         lines = [
@@ -1228,6 +1235,7 @@ def build_llm_messages(
     open_layers: Optional[frozenset] = None,
     owner_only_withheld: Optional[set] = None,
     open_groups: Optional[frozenset] = None,
+    skill_visibility: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Build the full LLM message context for a task.
@@ -1401,7 +1409,8 @@ def build_llm_messages(
         semi_stable_parts.append(capabilities_section)
 
     # Available skills (skill router — Read phase of Memento-Skills loop)
-    skills_section = _build_skills_section(skill_store, allowed_tools, all_tools)
+    skills_section = _build_skills_section(skill_store, allowed_tools, all_tools,
+                                           visibility=skill_visibility)
     if skills_section:
         semi_stable_parts.append(skills_section)
 

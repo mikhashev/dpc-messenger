@@ -194,3 +194,49 @@ def room_open_layers(marked_shared: Any, group: Optional[Any], this_node_id: Opt
         if not opened:
             break
     return frozenset(opened)
+
+
+# What skills a turn may see (ADR-049 Decision 6), code words only.
+SKILLS_ALL = "all"              # the owner's class: every skill
+SKILLS_SHAREABLE = "shareable"  # a room whose node groups allow it: skills marked shareable
+SKILLS_NONE = "none"            # a stranger, or a room whose node groups do not
+
+
+def node_allows_shareable_skills(node_id: str, rules: Any, node_groups: Any) -> bool:
+    """Whether every node group listing the node holds `"skills:shareable": "allow"` and
+    its own `nodes.<id>` entry does not deny it; a node in no node group is shown none."""
+    from ..firewall import SHAREABLE_SKILLS_ENTRY
+    rules = rules if isinstance(rules, dict) else {}
+    names = _node_groups_of(node_id, node_groups)
+    if not names:
+        return False
+    for name in names:
+        entries = (rules.get("groups") or {}).get(name) or {}
+        if not isinstance(entries, dict) or entries.get(SHAREABLE_SKILLS_ENTRY) != "allow":
+            return False
+    own_entries = (rules.get("nodes") or {}).get(node_id) or {}
+    return not (isinstance(own_entries, dict) and own_entries.get(SHAREABLE_SKILLS_ENTRY) == "deny")
+
+
+def room_skill_visibility(turn_class: str, group: Optional[Any], this_node_id: Optional[str],
+                          own_nodes: Any, audience: Optional[str], rules: Any,
+                          node_groups: Any) -> str:
+    """SKILLS_ALL, SKILLS_SHAREABLE or SKILLS_NONE for a turn (ADR-049 Decision 6, Mike #112:
+    by default nobody has access). The other-node class sees the skills marked shareable
+    only when every other node in the room allows them; a Discord bridge, an unknown group
+    and an empty roster see none; a group of own nodes marked `shared` has no other node to
+    ask and sees the shareable ones."""
+    from .agent import OWNER_TURN, OTHER_NODE_TURN
+    if turn_class == OWNER_TURN:
+        return SKILLS_ALL
+    if turn_class != OTHER_NODE_TURN or group is None or getattr(group, "is_discord_bridge", False):
+        return SKILLS_NONE
+    members = set(getattr(group, "members", None) or [])
+    if not members:
+        return SKILLS_NONE
+    others = members - {this_node_id} - set(own_nodes or ())
+    if not others:
+        return SKILLS_SHAREABLE if audience == "shared" else SKILLS_NONE
+    if all(node_allows_shareable_skills(n, rules, node_groups) for n in others):
+        return SKILLS_SHAREABLE
+    return SKILLS_NONE
