@@ -568,8 +568,18 @@ class DpcAgent:
             from .chat_kind import chat_audience
             audience = chat_audience(conversation_id)
         _name, own, _why = self._own_nodes()
-        cls = turn_class(message_source, group, self._this_node_id(), own, audience)
-        return cls, open_layers(cls, layer_audience(self._memory_settings()))
+        this_node = self._this_node_id()
+        cls = turn_class(message_source, group, this_node, own, audience)
+        layers = open_layers(cls, layer_audience(self._memory_settings()))
+        if cls == OTHER_NODE_TURN and message_source == "group":
+            # The node groups of the other nodes in the room narrow the agent's own
+            # marks (ADR-049 Decision 3).
+            from .chat_kind import room_open_layers
+            firewall = getattr(self, "_firewall", None)
+            layers = room_open_layers(layers, group, this_node, own, audience,
+                                      getattr(firewall, "rules", None) or {},
+                                      getattr(firewall, "node_groups", None) or {})
+        return cls, layers
 
     def open_groups(self, message_source: Optional[str],
                     conversation_id: Optional[str]) -> frozenset:

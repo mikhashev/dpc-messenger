@@ -309,6 +309,22 @@ def _split_tool_setting(name: str) -> Optional[Tuple[str, str]]:
     return None
 
 
+# ADR-049 Decision 3 and 6: the entries a node group's (or a node's) rules use for an agent.
+AGENT_LAYER_ENTRY = "memory_layers"
+AGENT_LAYERS = ("L5", "L6", "EXT")
+SHAREABLE_SKILLS_ENTRY = "skills:shareable"
+
+
+def _agent_entry_error(resource_path: str) -> str:
+    """Why an entry for an agent is malformed, or "" (other entries are not judged here)."""
+    head, _, part = str(resource_path).partition(":")
+    if head == AGENT_LAYER_ENTRY and part not in AGENT_LAYERS:
+        return f"'{resource_path}' names no memory layer (one of {', '.join(AGENT_LAYERS)})"
+    if head == "skills" and resource_path != SHAREABLE_SKILLS_ENTRY:
+        return f"'{resource_path}' is not '{SHAREABLE_SKILLS_ENTRY}'"
+    return ""
+
+
 class ContextFirewall:
     """
     Parses and evaluates privacy_rules.json to control access to context data.
@@ -2786,9 +2802,17 @@ class ContextFirewall:
                 if not isinstance(config_dict['groups'], dict):
                     errors.append("'groups' section must be a dictionary")
                 else:
+                    known_node_groups = {
+                        name for name in (config_dict.get('node_groups') or {})
+                        if isinstance(name, str) and not name.startswith('_')}
                     for group_name, rules in config_dict['groups'].items():
                         if group_name.startswith('_'):
                             continue  # Skip comments
+                        # A typo here used to close everything without a word (ADR-049
+                        # Decision 3): a node group's rules need the node group.
+                        if group_name not in known_node_groups:
+                            errors.append(f"Rules for group '{group_name}': no node group of that "
+                                          f"name in 'node_groups'")
                         if not isinstance(rules, dict):
                             errors.append(f"Rules for group '{group_name}' must be a dictionary")
                         else:
@@ -2797,6 +2821,9 @@ class ContextFirewall:
                                     continue
                                 if action not in ['allow', 'deny']:
                                     errors.append(f"Invalid action for group '{group_name}': '{resource_path} = {action}' (should be 'allow' or 'deny')")
+                                agent_entry = _agent_entry_error(resource_path)
+                                if agent_entry:
+                                    errors.append(f"Group '{group_name}': {agent_entry}")
 
             # Validate ai_scopes section
             if 'ai_scopes' in config_dict:

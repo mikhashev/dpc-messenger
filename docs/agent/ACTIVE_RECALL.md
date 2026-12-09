@@ -570,7 +570,7 @@ rows whose path is no longer granted, and skips the vector channel on a stale in
 **Audience (ADR-048).** `memory_search` asks the turn's open layers (§6.1) before any index
 opens: with none open it refuses in one line ("memory_search answers only the owner; this turn
 came from …, and no memory layer is open to it"); otherwise it drops the rows of closed layers, by the same key prefixes, before it
-counts and cuts. A group with another node therefore gets no rows by default (L6 was `shared` until 2026-11-09); mark `L6` shared and it gets `L6/` rows. The refusal says the layers are closed, and a non-owner turn with no open layer logs one INFO line naming its class.
+counts and cuts. A group with another node therefore gets no rows by default (L6 was `shared` until 2026-11-09); mark `L6` shared, and list it for the node groups of the other nodes (`"memory_layers:L6": "allow"`, ADR-049), and it gets `L6/` rows. The refusal says the layers are closed, and a non-owner turn with no open layer logs one INFO line naming its class.
 
 **What `memory_search` prints (step 2 of the board card, 2026-11-09).** The key is the
 document's identity in the index (§3.2), not a path; the address (§10) is what `read_file`

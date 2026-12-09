@@ -778,6 +778,7 @@ def test_validate_config_with_nested_comments():
     from dpc_client_core.firewall import ContextFirewall
 
     config = {
+        "node_groups": {"test_group": ["dpc-node-test-123"]},
         "nodes": {
             "dpc-node-test-123": {
                 "_comment": "Test node with comment",

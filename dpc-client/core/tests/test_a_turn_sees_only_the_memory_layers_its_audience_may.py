@@ -62,11 +62,12 @@ class _Groups:
         return list(self._g.values())
 
 
-def _rules(tmp_path, memory=None, node_groups=None):
+def _rules(tmp_path, memory=None, node_groups=None, groups=None):
     rules = tmp_path / "privacy_rules.json"
     rules.write_text(json.dumps({
         "dpc_agent": {"enabled": True},
         "node_groups": node_groups if node_groups is not None else {"home-boxes": [LINUX]},
+        "groups": groups or {},
         "agent_profiles": {PROFILE: {
             "human_knowledge_access": True,
             "personal_context_access": True,
@@ -302,7 +303,10 @@ async def _turn(w, monkeypatch, agent, source, conversation_id):
 @pytest.mark.asyncio
 async def test_a_mixed_group_turn_gets_l6_hints_and_no_l5_hint(world, monkeypatch, tmp_path):
     _index(world)
-    fw = _rules(tmp_path, memory={"layer_audience": {"L6": "shared"}})
+    # Since ADR-049 the other node's node group must list the layer too (Decision 3).
+    fw = _rules(tmp_path, memory={"layer_audience": {"L6": "shared"}},
+                node_groups={"home-boxes": [LINUX], "colleagues": [OTHER]},
+                groups={"colleagues": {"memory_layers:L6": "allow"}})
     agent = _agent(world, fw, _Groups(_group([THIS, OTHER], gid="group-m")))
     seen = await _turn(world, monkeypatch, agent, "group", "group-m")
     assert "Shared Note" in seen["tail"]
@@ -347,10 +351,22 @@ async def test_a_group_of_own_nodes_gets_l5_back(world, monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_marking_l5_shared_brings_its_hints_back_to_a_mixed_group(world, monkeypatch, tmp_path):
     _index(world)
-    fw = _rules(tmp_path, memory={"layer_audience": {"L5": "shared"}})
+    fw = _rules(tmp_path, memory={"layer_audience": {"L5": "shared"}},
+                node_groups={"home-boxes": [LINUX], "colleagues": [OTHER]},
+                groups={"colleagues": {"memory_layers:L5": "allow"}})
     agent = _agent(world, fw, _Groups(_group([THIS, OTHER], gid="group-m")))
     seen = await _turn(world, monkeypatch, agent, "group", "group-m")
     assert "Own Note" in seen["tail"]
+
+
+@pytest.mark.asyncio
+async def test_a_shared_mark_opens_nothing_while_the_other_node_is_in_no_node_group(
+        world, monkeypatch, tmp_path):
+    _index(world)
+    fw = _rules(tmp_path, memory={"layer_audience": {"L5": "shared", "L6": "shared"}})
+    agent = _agent(world, fw, _Groups(_group([THIS, OTHER], gid="group-m")))
+    seen = await _turn(world, monkeypatch, agent, "group", "group-m")
+    assert "Own Note" not in seen["tail"] and "Shared Note" not in seen["tail"]
 
 
 @pytest.mark.asyncio

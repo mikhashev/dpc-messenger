@@ -138,3 +138,59 @@ def set_chat_audience(conversation_id: str, audience: Optional[str]) -> None:
             pass
         raise
     log.info("Chat %s: audience set to %s", conversation_id, audience or "none (the roster decides)")
+
+
+def _node_groups_of(node_id: str, node_groups: Any) -> list:
+    """The names of the node groups that list `node_id` (comment keys skipped)."""
+    names = []
+    for name, ids in (node_groups or {}).items():
+        if isinstance(name, str) and not name.startswith("_") and isinstance(ids, (list, tuple, set)):
+            if node_id in ids:
+                names.append(name)
+    return names
+
+
+def node_open_layers(node_id: str, rules: Any, node_groups: Any) -> frozenset:
+    """The agent layers a node may be shown (ADR-049 Decision 3): those every node group
+    listing it allows by `"memory_layers:<layer>": "allow"`, less any its own entry in
+    `nodes.<id>` denies. A node in no node group may be shown nothing; a node's own entry
+    narrows and never widens."""
+    from ..firewall import AGENT_LAYER_ENTRY, AGENT_LAYERS
+    rules = rules if isinstance(rules, dict) else {}
+    names = _node_groups_of(node_id, node_groups)
+    if not names:
+        return frozenset()
+    allowed = set(AGENT_LAYERS)
+    for name in names:
+        entries = (rules.get("groups") or {}).get(name) or {}
+        allowed &= {layer for layer in AGENT_LAYERS
+                    if isinstance(entries, dict) and entries.get(f"{AGENT_LAYER_ENTRY}:{layer}") == "allow"}
+    own_entries = (rules.get("nodes") or {}).get(node_id) or {}
+    if isinstance(own_entries, dict):
+        allowed -= {layer for layer in AGENT_LAYERS
+                    if own_entries.get(f"{AGENT_LAYER_ENTRY}:{layer}") == "deny"}
+    return frozenset(allowed)
+
+
+def room_open_layers(marked_shared: Any, group: Optional[Any], this_node_id: Optional[str],
+                     own_nodes: Any, audience: Optional[str], rules: Any,
+                     node_groups: Any) -> frozenset:
+    """The layers a turn of a group with other nodes opens (ADR-049 Decision 3, Mike's C):
+    the layers the agent marks `shared`, narrowed by every node that is not this node or
+    an own node. A Discord bridge, a group that cannot be found and an empty roster open
+    nothing; a group of own nodes marked `shared` has no other node to ask, and the
+    agent's marks alone decide there."""
+    if group is None or getattr(group, "is_discord_bridge", False):
+        return frozenset()
+    members = set(getattr(group, "members", None) or [])
+    if not members:
+        return frozenset()
+    others = members - {this_node_id} - set(own_nodes or ())
+    opened = set(marked_shared or ())
+    if not others:
+        return frozenset(opened) if audience == "shared" else frozenset()
+    for node in others:
+        opened &= node_open_layers(node, rules, node_groups)
+        if not opened:
+            break
+    return frozenset(opened)
