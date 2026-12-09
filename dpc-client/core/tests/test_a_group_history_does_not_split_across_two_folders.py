@@ -148,7 +148,7 @@ def test_consolidation_never_deletes_the_folder_it_emptied(tmp_path):
 
     consolidate_conversation_stores(tmp_path, GROUP, "work")
 
-    retired = [d for d in tmp_path.iterdir() if cp.RETIRED_MARKER in d.name]
+    retired = [d for d in tmp_path.iterdir() if cp.MERGED_MARKER in d.name]
     assert len(retired) == 1, "the emptied folder is renamed, not removed"
     kept = json.loads((retired[0] / "history.json").read_text(encoding="utf-8"))["messages"]
     assert kept, "the folded-in folder keeps its own copy of the history"
@@ -170,7 +170,7 @@ def test_consolidation_moves_payload_but_never_overwrites(tmp_path):
     assert canonical == cp.resolve_store_dir(tmp_path, GROUP, "work")
     assert (canonical / "orphan-only.bin").exists()
     assert (canonical / "settings.json").read_text(encoding="utf-8") == "canonical wins"
-    retired = [d for d in tmp_path.iterdir() if cp.RETIRED_MARKER in d.name][0]
+    retired = [d for d in tmp_path.iterdir() if cp.MERGED_MARKER in d.name][0]
     assert (retired / "settings.json").exists(), "the colliding file stays with the orphan"
 
 
@@ -190,7 +190,7 @@ def test_consolidation_does_nothing_when_there_is_one_store(tmp_path):
     _store(tmp_path, f"{GROUP}-work", [_msg("c", "2026-08-23T11:50:11+00:00", "new")])
 
     assert consolidate_conversation_stores(tmp_path, GROUP, "work")["merged"] == 0
-    assert not [d for d in tmp_path.iterdir() if cp.RETIRED_MARKER in d.name]
+    assert not [d for d in tmp_path.iterdir() if cp.MERGED_MARKER in d.name]
 
 
 def test_a_message_arriving_twice_is_not_stored_twice(tmp_path):
@@ -212,7 +212,7 @@ def test_retiring_never_renames_onto_an_existing_path(tmp_path):
     succeed on POSIX when it is an empty directory — so a free name is found
     first, on every platform."""
     orphan = _store(tmp_path, GROUP, [])
-    taken = tmp_path / f"{GROUP}{cp.RETIRED_MARKER}20260824"
+    taken = tmp_path / f"{GROUP}{cp.MERGED_MARKER}20260824"
     taken.mkdir()
 
     retired = cp.retire_orphan(orphan, "20260824")
@@ -261,7 +261,7 @@ def test_deleting_a_group_removes_every_store_it_has(tmp_path):
     conversations = home / "conversations"
     _store(conversations, GROUP, [_msg("a", "2026-08-04T11:21:51+00:00", "old")])
     _store(conversations, f"{GROUP}-work", [_msg("c", "2026-08-23T11:50:11+00:00", "new")])
-    backup = _store(conversations, f"{GROUP}-work{cp.RETIRED_MARKER}20260801", [])
+    backup = _store(conversations, f"{GROUP}-work{cp.MERGED_MARKER}20260801", [])
 
     manager = GroupManager(home, "dpc-node-me")
     manager._groups[GROUP] = GroupMetadata(group_id=GROUP, name="work")

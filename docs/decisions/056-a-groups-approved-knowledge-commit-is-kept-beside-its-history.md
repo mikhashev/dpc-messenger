@@ -323,6 +323,15 @@ separate index would need the same filters plus a second source in each reader.
   commit can carry different rosters, and nothing compares them. The roster's ownerless state
   (GROUP-ROSTER-HAS-NO-OWNER) carries over into who counts as a member, as it already does
   for every other group gate.
+- **Negative:** commits groups approved before this record stay in `~/.dpc/knowledge` and
+  `personal.json`: nothing in those files names their chat, and guessing it from who signed
+  would file some into the wrong group. Decision 1 does not hold for them, they are not in a
+  group's list, and a turn in a group with another node does not see them (Mike's call,
+  2026-12-09).
+- **Negative:** a node on a build before this record files a group commit as personal
+  knowledge and signs it without `conversation_id`; the other nodes cannot find the commit
+  for that signature and log a WARNING saying a node needs updating. GROUP_CHAT asks for
+  every node of a group to be updated before its first commit (Mike's call, 2026-12-09).
 - **Negative:** until catch-up exists (Q1), a member that missed a commit proposes the next
   one with the parent its own folder holds; on the other nodes that commit becomes a second
   root of the group's chain, with no warning at apply or at startup.
@@ -475,8 +484,11 @@ Anti, Ark and Johnny reviewed the three slices. Fixed:
   after a commit that is not a group's; the Agent Permissions box shows the global value
   when the profile has none.
 
-Not changed: a live store folder cannot contain `.merged-` or `_history`, because a slug is
+Not changed: a live store folder cannot contain `.merged-`, `.retired-` or `_history`, because a slug is
 `[a-z0-9-]` (`conversation_paths.slugify`). The case of read paths against index keys in
 `corpus_stats` concerns every layer's reads, not group rows alone, and is not examined
-here. The name of the retired folder, the commits groups approved before this record, and a
-node on an older build in a group wait on Mike.
+here. Mike's calls the same day: the retired folder is `<group folder>.retired-<date>`, a word
+of its own beside `.merged-` (a folded-in store), and every reader skips both
+(`conversation_paths.is_merged_or_retired`); commits approved before this record stay
+personal; a node on an older build is answered by a WARNING and a line in GROUP_CHAT
+(Consequences).

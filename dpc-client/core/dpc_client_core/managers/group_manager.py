@@ -262,12 +262,12 @@ class GroupManager:
         if self.conversations_dir.exists():
             for conv_dir in self.conversations_dir.iterdir():
                 # Only process directories that look like group IDs.
-                # Exclude legacy _history-suffixed dirs and retired consolidation backups.
+                # Exclude legacy _history-suffixed dirs, merged and retired folders.
                 if (
                     not conv_dir.is_dir()
                     or not conv_dir.name.startswith("group-")
                     or conv_dir.name.endswith("_history")
-                    or conversation_paths.RETIRED_MARKER in conv_dir.name.lower()
+                    or conversation_paths.is_merged_or_retired(conv_dir.name)
                 ):
                     continue
 
@@ -351,9 +351,9 @@ class GroupManager:
             # Every store folder, not just the canonical one: a group split
             # across two by the old name-dependent path would otherwise leave
             # half of itself behind, and that half would become the store again
-            # the next time the group was re-created. Folders already retired by
-            # a consolidation (`…merged-<date>`) are deliberately left: they are
-            # named as backups, not as the group, and they exist to survive
+            # the next time the group was re-created. Merged and retired folders
+            # (`….merged-<date>`, `….retired-<date>`) are deliberately left: they
+            # are named as backups, not as the group, and they exist to survive
             # exactly this kind of sweep.
             base_resolved = self.conversations_dir.resolve()
             # Read before the folders go: the agents whose indexes hold this
@@ -395,7 +395,8 @@ class GroupManager:
                         # under its live name it would stay the group's store, and a
                         # group re-created with this id would chain onto its commits
                         # (Zcode's review). If even that fails, nothing is deleted.
-                        retired = conversation_paths.retire_orphan(conv_dir, stamp)
+                        retired = conversation_paths.retire_orphan(
+                            conv_dir, stamp, conversation_paths.RETIRED_MARKER)
                         if retired is None:
                             logger.error(
                                 "Group %s: knowledge/ could not be retired; %s is kept whole "

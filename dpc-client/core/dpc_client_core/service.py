@@ -1730,7 +1730,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         if conversations_dir.is_dir():
             for conv_dir in sorted(conversations_dir.iterdir(), key=lambda d: d.name.lower()):
                 if (conv_dir.name.startswith("group-")
-                        and conversation_paths.RETIRED_MARKER not in conv_dir.name
+                        and not conversation_paths.is_merged_or_retired(conv_dir.name)
                         and (conv_dir / "knowledge").is_dir()):
                     folders.append((f"conversations/{conv_dir.name}/knowledge",
                                     conv_dir / "knowledge"))

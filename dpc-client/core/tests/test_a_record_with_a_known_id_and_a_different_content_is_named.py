@@ -582,7 +582,7 @@ def test_a_split_folders_record_of_a_known_id_with_different_content_is_kept(
     assert row["repair_count"] == 1 and row["live_count"] == 0 and row["sync_count"] == 0
     assert row["transport_node_id"] is None
     assert row["text"] == "transfer denied", "the row's text is the arriving copy's"
-    retired = [d for d in tmp_path.iterdir() if cp.RETIRED_MARKER in d.name]
+    retired = [d for d in tmp_path.iterdir() if cp.MERGED_MARKER in d.name]
     assert len(retired) == 1, "the emptied folder is renamed, not removed"
     kept = json.loads(
         (retired[0] / "history.json").read_text(encoding="utf-8"))["messages"]

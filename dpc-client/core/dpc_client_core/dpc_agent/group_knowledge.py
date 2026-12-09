@@ -94,7 +94,7 @@ def unreadable_group_stores(base: Optional[Path] = None) -> bool:
         return False
     for d in dirs:
         name = d.name.lower()
-        if (name.startswith("group-") and conversation_paths.RETIRED_MARKER not in name
+        if (name.startswith("group-") and not conversation_paths.is_merged_or_retired(name)
                 and (d / KNOWLEDGE_DIR_NAME).is_dir() and group_metadata(d) is None):
             return True
     return False

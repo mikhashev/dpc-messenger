@@ -56,8 +56,20 @@ logger = logging.getLogger(__name__)
 
 SLUG_MAX_LEN = 20
 
-# A folder retired by `retire_orphan` keeps its content and stops being a store.
-RETIRED_MARKER = ".merged-"
+# Two kinds of folder keep their content and stop being a store, each named by its
+# own word so that renaming one never changes the other's skip list:
+# `retire_orphan` folds a split store into the canonical one and marks the rest
+# `.merged-<date>`; `retire_group_knowledge` keeps a left or deleted group's
+# knowledge in `.retired-<date>` (ADR-056 Decision 8; the word, Mike's call 2026-12-09).
+MERGED_MARKER = ".merged-"
+RETIRED_MARKER = ".retired-"
+_SET_ASIDE_MARKERS = (MERGED_MARKER, RETIRED_MARKER)
+
+
+def is_merged_or_retired(name: str) -> bool:
+    """Is this folder name a merged or a retired one, which no store lookup takes?"""
+    lowered = name.lower()
+    return any(marker in lowered for marker in _SET_ASIDE_MARKERS)
 
 # Legacy layout: `{conversation_id}_history` directories from the pre-v0.21.0
 # format. `GroupManager.load_from_disk` already skips them and so do we.
@@ -126,7 +138,7 @@ def is_store_dir_name(name: str, conversation_id: str) -> bool:
     """Whether `name` is a folder holding this conversation's store."""
     lowered = name.lower()
     cid = conversation_id.lower()
-    if lowered.endswith(_LEGACY_SUFFIX) or RETIRED_MARKER in lowered:
+    if lowered.endswith(_LEGACY_SUFFIX) or is_merged_or_retired(lowered):
         return False
     if lowered == cid:
         return True
@@ -299,7 +311,7 @@ def adopt_payload(orphan: Path, canonical: Path, skip: Tuple[str, ...] = ()) -> 
     return moved
 
 
-def retire_orphan(orphan: Path, stamp: str) -> Optional[Path]:
+def retire_orphan(orphan: Path, stamp: str, marker: str = MERGED_MARKER) -> Optional[Path]:
     """Rename a folded-in folder so it stops being a store, keeping its content.
 
     Deliberately not a delete: the folder held the only copy of a history for
@@ -310,7 +322,7 @@ def retire_orphan(orphan: Path, stamp: str) -> Optional[Path]:
     if not orphan.exists():
         return None
     for attempt in range(100):
-        suffix = f"{RETIRED_MARKER}{stamp}" + (f"-{attempt}" if attempt else "")
+        suffix = f"{marker}{stamp}" + (f"-{attempt}" if attempt else "")
         target = orphan.with_name(orphan.name + suffix)
         if target.exists():
             continue
@@ -329,7 +341,7 @@ def retire_group_knowledge(store_dir: Path, stamp: str) -> Optional[Path]:
     """Move a group store's `knowledge/` out before the store is deleted (ADR-056 D8).
 
     The node keeps what its group approved when it leaves or the group is deleted:
-    the folder goes to `<store name>.merged-<stamp>/knowledge` beside the store, a
+    the folder goes to `<store name>.retired-<stamp>/knowledge` beside the store, a
     name every store lookup, group loader and the integrity check already skip, so
     no agent reads it again. Returns the moved folder; None when there is nothing to
     keep (no folder, no `.md` in it) or the move failed (logged).

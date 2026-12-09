@@ -1,6 +1,6 @@
 """ADR-056 Decision 8, leaving or deletion: before group_manager removes a group's
 folder (leave, delete, a creator's GROUP_DELETE), the folder's knowledge/ is moved to
-a retired `<store>.merged-<date>` folder, which no agent reads, and the group's rows
+a retired `<store>.retired-<date>` folder, which no agent reads, and the group's rows
 leave the indexes of the agents the group lists under this node.
 """
 
@@ -269,3 +269,17 @@ def test_the_left_groups_rows_are_gone_and_another_groups_rows_stay(home, manage
     assert key_a not in _keys(root) and key_b in _keys(root)
     rows = _text_row_keys(root)
     assert key_a not in rows and key_b in rows
+
+
+def test_a_retired_folder_is_named_retired_not_merged(home, manager):
+    # Two words, two actions (Mike's call 2026-12-09): .retired- for a left group's
+    # knowledge, .merged- for a folded-in store; every store lookup skips both.
+    store = hold(manager, GA)
+    write_commit(store, GA, "commit-1111")
+    remove(manager, "leave", GA)
+    (folder,) = retired(home, GA)
+    assert ".retired-" in folder.name and ".merged-" not in folder.name
+    for name in (folder.name, folder.name.replace(".retired-", ".merged-")):
+        assert conversation_paths.is_merged_or_retired(name)
+        assert not conversation_paths.is_store_dir_name(name, GA)
+    assert not conversation_paths.is_merged_or_retired(store.name)

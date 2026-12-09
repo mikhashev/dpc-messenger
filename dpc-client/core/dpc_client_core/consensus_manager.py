@@ -1089,7 +1089,18 @@ class ConsensusManager:
             markdown_manager = MarkdownKnowledgeManager()
         markdown_path = find_commit_file(markdown_manager.knowledge_dir, commit_id)
         if markdown_path is None:
-            logger.debug("record_commit_signature: no markdown file found for commit %s", commit_id[:12])
+            if conversation_id is None:
+                # A sender that names no chat is on a build before ADR-056: a group
+                # commit it signed is in that group's folder here, so the signature
+                # is lost. Said, so the owner learns a node needs updating.
+                logger.warning(
+                    "COMMIT_SIGNED from %s for commit %s names no chat and ~/.dpc/knowledge "
+                    "holds no such commit: a node on a build before group knowledge "
+                    "(ADR-056) signing a group commit? The signature is not recorded; "
+                    "update every node of the group", signer_node_id, commit_id[:12])
+            else:
+                logger.debug("record_commit_signature: no markdown file found for commit %s",
+                             commit_id[:12])
             return False
 
         try:

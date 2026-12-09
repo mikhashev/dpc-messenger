@@ -324,6 +324,28 @@ async def test_a_group_commit_signed_without_conversation_id_is_not_found_in_the
 
 
 @pytest.mark.asyncio
+async def test_a_lost_signature_from_an_older_node_is_a_warning_and_a_named_group_miss_is_not(
+        home, monkeypatch, caplog):
+    """Mike's call 2026-12-09 (Q2 A): the owner is told a node needs updating."""
+    _group(home, GROUP)
+    manager = _manager(home, monkeypatch)
+    commit = _commit()
+    assert await manager._apply_commit(commit) is True
+    signer, key = _identity(home / "peers")
+    from dpc_protocol.commit_integrity import CommitSigner
+    signature = CommitSigner(signer, key).sign_commit(commit.commit_hash)
+    with caplog.at_level(logging.DEBUG, logger="dpc_client_core.consensus_manager"):
+        await manager.record_commit_signature(commit.commit_id, commit.commit_hash, signer, signature)
+    warned = [r for r in caplog.records if r.levelno == logging.WARNING and "names no chat" in r.getMessage()]
+    assert len(warned) == 1 and "update every node of the group" in warned[0].getMessage()
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="dpc_client_core.consensus_manager"):
+        await manager.record_commit_signature("commit-ffffffffffffffff", commit.commit_hash,
+                                              signer, signature, conversation_id=GROUP)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("sent, passed", [(GROUP, GROUP), (None, None), (12, None)])
 async def test_the_commit_signed_handler_passes_the_conversation_id_on(sent, passed):
     calls = []
@@ -404,8 +426,8 @@ async def test_the_startup_integrity_check_reads_each_group_folder_on_its_own(ho
     manager = _manager(home, monkeypatch)
     for c in (_commit(), _commit(GROUP_2, content="other"), _commit(PEER, content="mine")):
         assert await manager._apply_commit(c) is True
-    # Neighbours that are not a group's knowledge: a retired copy and a 1:1 store.
-    for name in (f"{GROUP}.merged-20261208", PEER):
+    # Neighbours that are not a group's knowledge: a retired copy, a merged one, a 1:1 store.
+    for name in (f"{GROUP}.retired-20261208", f"{GROUP}.merged-20261208", PEER):
         _write_card(home / "conversations" / name / "knowledge", "t", "commit-1111111111111111",
                     "2026-12-08T10:00:00+00:00")
     real = integrity.verify_markdown_integrity
