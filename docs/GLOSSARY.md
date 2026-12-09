@@ -31,7 +31,7 @@ has, grep before you coin.
 
 Every term, alphabetically; a leading underscore or backtick is ignored for the order.
 
-**A** — [accepted_request](#accepted_request) · [action ledger](#action-ledger) · [action row](#action-row) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
+**A** — [accepted_request](#accepted_request) · [action ledger](#action-ledger) · [action row](#action-row) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`audience`](#audience) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
 
 **B** — [background call](#background-call) · [`before_message_id`](#before_message_id) · [billing](#billing) · [Block / Unblock](#block--unblock) · [`block_peer` / `unblock_peer`](#block_peer--unblock_peer) · [`blocked_nodes`](#blocked_nodes) · [board / backlog](#board--backlog) · [bridge](#bridge) · [burst](#burst) · [bytes_per_second](#bytes_per_second)
 
@@ -53,9 +53,9 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **L** — [`last_attempt`](#last_attempt) · [launcher / launcher_kind](#launcher--launcher_kind) · [`layer_audience`](#layer_audience) · [lease line](#lease-line) · [`level_guard`](#level_guard) · [`limit` (local API)](#limit-local-api) · [lineage](#lineage) · [`link_ping`](#link_ping) · [`LINK_PING`, `LINK_PONG`](#link_ping-link_pong) · [`link_silence_timeout`](#link_silence_timeout) · [`list_cached_peers`](#list_cached_peers) · [live-history boundary](#live-history-boundary) · [local engine swap](#local-engine-swap) · [`local_addresses`](#local_addresses) · [`lyrics_prep`](#lyrics_prep)
 
-**M** — [Match sections](#match-sections) · [`MAX_HELLO_FRAME_BYTES`](#max_hello_frame_bytes) · [max_output_tokens](#max_output_tokens) · [`max_proved_connections_per_ip`](#max_proved_connections_per_ip) · [memory layers (L1–L7)](#memory-layers-l1l7) · [memory limit per command](#memory-limit-per-command) · [memory system](#memory-system) · [mention](#mention) · [mention_depth](#mention_depth) · [menu row / menu](#menu-row--menu) · [message signing / preimage](#message-signing--preimage) · [message source](#message-source) · [`mmproj_kind`](#mmproj_kind) · [model child](#model-child) · [model download consent](#model-download-consent) · [model files folder](#model-files-folder) · [month summary](#month-summary) · [morning brief](#morning-brief) · [mp.lineage/1](#mplineage1) · [mp.qa/1](#mpqa1) · [mp.qc/1](#mpqc1) · [music job `variants`](#music-job-variants) · [music QA gate](#music-qa-gate) · [music_* tools](#music_-tools)
+**M** — [Match sections](#match-sections) · [`MAX_HELLO_FRAME_BYTES`](#max_hello_frame_bytes) · [max_output_tokens](#max_output_tokens) · [`max_proved_connections_per_ip`](#max_proved_connections_per_ip) · [memory layers (L1–L7)](#memory-layers-l1l7) · [memory limit per command](#memory-limit-per-command) · [memory system](#memory-system) · [`memory_layers:` / `skills:shareable`](#memory_layers--skillsshareable) · [mention](#mention) · [mention_depth](#mention_depth) · [menu row / menu](#menu-row--menu) · [message signing / preimage](#message-signing--preimage) · [message source](#message-source) · [`mmproj_kind`](#mmproj_kind) · [model child](#model-child) · [model download consent](#model-download-consent) · [model files folder](#model-files-folder) · [month summary](#month-summary) · [morning brief](#morning-brief) · [mp.lineage/1](#mplineage1) · [mp.qa/1](#mpqa1) · [mp.qc/1](#mpqc1) · [music job `variants`](#music-job-variants) · [music QA gate](#music-qa-gate) · [music_* tools](#music_-tools)
 
-**N** — [network](#network) · [New Session](#new-session) · [no_answer](#no_answer) · [node](#node) · [node ledger](#node-ledger) · [node_id](#node_id) · [not_held / busy / not_the_requested_file](#not_held--busy--not_the_requested_file) · [not_offered / upload_limit](#not_offered--upload_limit)
+**N** — [network](#network) · [New Session](#new-session) · [no_answer](#no_answer) · [node](#node) · [node group](#node-group) · [node ledger](#node-ledger) · [node_id](#node_id) · [not_held / busy / not_the_requested_file](#not_held--busy--not_the_requested_file) · [not_offered / upload_limit](#not_offered--upload_limit)
 
 **O** — [observation debt](#observation-debt) · [observation shelf](#observation-shelf) · [Observed / Inferred](#observed--inferred) · [on_reasoning](#on_reasoning) · [origin](#origin) · [output limit](#output-limit) · [output_includes_thinking](#output_includes_thinking) · [own / burn](#own--burn) · [owner_approval_for_others](#owner_approval_for_others) · [owner_only](#owner_only) · [`own_node_group`](#own_node_group)
 
@@ -591,6 +591,25 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Met in:** code, rules
 - **Meaning:** `agent_profiles.<id>.memory.own_node_group` in `privacy_rules.json`: the name of a group in the top-level `node_groups` that lists the owner's own nodes (his Linux node, an old PC). A chat group whose every member is this node or a node of that group, and which is not a Discord bridge, counts as the owner; an empty roster or a group that cannot be found never does. Absent means no own nodes besides this one. Save refuses a name that is not in `node_groups`, and at startup each agent logs one line naming the group it uses (or why none) and how every chat group resolves. The roster it reads has no owner (GROUP-ROSTER-HAS-NO-OWNER): a member list a peer changed changes the answer. Mike's call (a2), 2026-11-08 (review by Zcode, Johnny, Ark); the name, Mike's word, 2026-11-08.
 - **Defined in:** [decisions/048](decisions/048-memory-layer-audience.md), [`agent.py`](../dpc-client/core/dpc_client_core/dpc_agent/agent.py)
+
+### node group
+
+- **Met in:** rules, screen
+- **Meaning:** A named list of node ids in the top-level `node_groups` of `privacy_rules.json` (`friends`, `colleagues`, `family`), with its rules under `groups.<node group>`: what of `personal.json` and the device context a member may receive, and since ADR-049 which of an agent's memory layers and shared skills open in a chat holding that node (**`memory_layers:` / `skills:shareable`**). A layer opens in such a chat only when every node group of the other nodes in it allows it and the agent marks it `shared` (**`layer_audience`**); the owner's own node group (**`own_node_group`**) takes no part. The review's word *category* means this.
+- **Defined in:** [CONFIGURATION — Firewall rules](CONFIGURATION.md#firewall-rules-privacy_rulesjson), [decisions/049](decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md)
+
+### `memory_layers:` / `skills:shareable`
+
+- **Met in:** rules
+- **Meaning:** The two entries a **node group**'s rules use for an agent (ADR-049): `"memory_layers:L5"`, `"memory_layers:L6"`, `"memory_layers:EXT"` open that layer of every agent whose own mark is `shared`, and `"skills:shareable": "allow"` opens the skills marked `sharing.shareable: true`; under `nodes.<id>` the same entries can only narrow. Names by the review's consensus and Mike's word, 2026-12-09 (#114).
+- **Defined in:** [decisions/049](decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md)
+
+### `audience`
+
+- **Term note:** (`private`, `shared`)
+- **Met in:** rules, screen
+- **Meaning:** A chat group's own mark, set in Group Settings and kept in that chat's `settings.json` on this node only, never synced: `private` gives the chat the owner's class (every layer, as a 1:1 chat), `shared` the class of a group with another node, empty the rule by its members. Trust, not security: the owner sets it, peers change the roster. Named on 2026-11-09 with the words of **`layer_audience`**.
+- **Defined in:** [decisions/049](decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md)
 
 ### session archive
 

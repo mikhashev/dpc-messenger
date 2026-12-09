@@ -188,9 +188,9 @@ THE-GROUP-GATE-READS-THE-MEMBER-LIST-WHILE-THE-AGENTS-MAP-STILL-NAMES-NODES-THAT
   became private on 2026-11-09, Mike's call (a), review by Zcode and Johnny, because L6
   is the owner's curated knowledge and team knowledge was to have a store of its own.
   That store is [ADR-056](056-a-groups-approved-knowledge-commit-is-kept-beside-its-history.md),
-  group knowledge (2026-12-08); ADR-049 stays reserved for the group `audience` field (see
-  [ADR-053](053-who-asked-decides-what-an-agent-may-do.md), Decision 5, and the open board
-  card A-GROUP-HAS-NO-AUDIENCE-OF-ITS-OWN-SO-ITS-PRIVACY-FOLLOWS-ITS-ROSTER). A group with
+  group knowledge (2026-12-08). The group `audience` field and the node groups' rights on agent
+  layers are [ADR-049](049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md),
+  accepted 2026-12-09. A group with
   another node now opens no layer by default, and the turn logs one INFO line saying
   so. Ark counted 5 of 400 L6 file names that look personal; a per-file audience is the
   Teams-era answer. Marking L6 shared stays possible per agent.

@@ -1,7 +1,7 @@
 ---
 adr: 049
 title: "A chat's audience is the node groups in it, bounded by the agent's own marks"
-status: proposed
+status: accepted
 date: 2026-12-09
 axis: collective, honesty
 deciders: [Mike]
@@ -15,10 +15,9 @@ session: "DPC Project group chat, 2026-12-09, #66-#100 — A-GROUP-HAS-NO-AUDIEN
 
 # ADR-049 — Chat audience
 
-> **Proposed, 2026-12-09.** Mike asked for this draft before any code (#78, answer 1). What is
-> under *Decided* is his; everything under *Decision (proposed)* is the design as revised after
-> review by Ark (#106), Johnny (#107) and Zcode (#110), and the names are the review's consensus
-> (*Names*), Mike's to confirm. Nothing here is built. ADR-049 was reserved for this on 2026-11-09 (ADR-048, Consequences).
+> **Accepted, 2026-12-09 (Mike, DPC Project #115).** The draft (#102) was revised after review
+> by Ark (#106), Johnny (#107) and Zcode (#110); the names are the review's consensus, and Mike
+> confirmed the skills entry (#114). Nothing here is built yet; the code follows in steps. ADR-049 was reserved for this on 2026-11-09 (ADR-048, Consequences).
 
 ## Context and Problem Statement
 
@@ -92,7 +91,7 @@ agent does for that group.
   question 1). They stay closed while another node is in the room, whatever the chat's mark
   (Decision 9), until someone names what they are for there.
 
-## Decision (proposed)
+## Decision
 
 1. **One function computes a chat's kind and a turn's audience.** It returns the chat's kind from
    the door, the roster, the Discord-bridge flag and the chat's `audience` mark (Decision 2), and
@@ -245,8 +244,8 @@ Ark (#106), Johnny (#107) and Zcode (#110):
 | The prompt for a closed turn | `memory/system_prompt.shared.md` | CC, Johnny, Zcode / Ark |
 | `teams.json` | dropped: there is no team object | all four |
 
-The node group's entry for skills, `"skills:shareable": "allow"`, follows the same shape and is
-Mike's to confirm with the rest.
+The node group's entry for skills, `"skills:shareable": "allow"`, follows the same shape; Mike
+chose it over `"memory_layers:skills"` (skills are not a memory layer), #114.
 
 ## Closes
 
