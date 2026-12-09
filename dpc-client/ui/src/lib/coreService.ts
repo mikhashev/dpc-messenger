@@ -1230,6 +1230,9 @@ export async function connectToCoreService() {
                     // adds nothing, so the whole group is asked for instead.
                     groupChats.update(map => mergeGroupEvent(map, message.payload));
                     if (!get(groupChats).has(message.payload.group_id)) void loadGroups();
+                    // A roster change can change the chat's kind (ADR-049 Decision 8): an
+                    // event that does not carry it asks for it.
+                    else if (!('kind' in (message.payload || {}))) void refreshGroupKind(message.payload.group_id);
                 }
                 else if (message.event === "group_member_left") {
                     console.log("Group member left:", message.payload);
@@ -2141,6 +2144,30 @@ export async function updateGroupTopic(groupId: string, topic: string): Promise<
 
 export async function setGroupReasoningEffort(groupId: string, effort: string): Promise<any> {
     return sendCommand('set_group_reasoning_effort', { group_id: groupId, reasoning_effort: effort });
+}
+
+/** Ask the backend for a group's kind and merge it into groupChats (ADR-049). */
+export async function refreshGroupKind(groupId: string): Promise<void> {
+    try {
+        const r = await sendCommand('get_group_audience', { group_id: groupId });
+        if (r && r.status === 'success') {
+            groupChats.update(map => mergeGroupEvent(map, {
+                group_id: groupId, kind: r.kind, audience: r.audience, roster_kind: r.roster_kind,
+            } as any));
+        }
+    } catch (e) {
+        console.warn('Could not read the kind of group', groupId, e);
+    }
+}
+
+/** The group's kind and its local audience mark (ADR-049): {kind, audience, roster_kind}. */
+export async function getGroupAudience(groupId: string): Promise<any> {
+    return sendCommand('get_group_audience', { group_id: groupId });
+}
+
+/** Set the group's audience mark on this node only: 'private', 'shared', or '' for the roster. */
+export async function setGroupAudience(groupId: string, audience: string): Promise<any> {
+    return sendCommand('set_group_audience', { group_id: groupId, audience });
 }
 
 export async function deleteConversation(conversationId: string): Promise<any> {

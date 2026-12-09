@@ -170,7 +170,8 @@ async def test_set_group_audience_stores_the_mark_and_answers_the_kind(home):
     service, events = _service(_group(ME, FRIEND))
     assert (await service.get_group_audience(GID))["kind"] == ck.GROUP_WITH_OTHER_NODES
     answer = await service.set_group_audience(GID, "private")
-    assert answer == {"status": "success", "kind": ck.PERSONAL_GROUP, "audience": "private"}
+    assert answer == {"status": "success", "kind": ck.PERSONAL_GROUP, "audience": "private",
+                      "roster_kind": ck.GROUP_WITH_OTHER_NODES}
     assert events and events[0][0] == "group_updated" and events[0][1]["kind"] == ck.PERSONAL_GROUP
     cleared = await service.set_group_audience(GID, "")
     assert cleared["audience"] is None and cleared["kind"] == ck.GROUP_WITH_OTHER_NODES
@@ -182,3 +183,16 @@ async def test_set_group_audience_refuses_a_bad_value_and_an_unknown_group(home)
     assert (await service.set_group_audience(GID, "public"))["status"] == "error"
     assert (await service.set_group_audience("group-ffffffffffff", "private"))["status"] == "error"
     assert ck.chat_audience(GID) is None
+
+
+@pytest.mark.asyncio
+async def test_get_groups_carries_each_groups_kind_without_putting_it_in_the_record(home):
+    from dpc_client_core.managers.group_manager import GroupMetadata
+    record = GroupMetadata.from_dict({"group_id": GID, "name": "g", "members": [ME, FRIEND]})
+    service, _ = _service(record)
+    service.group_manager.get_all_groups = lambda: [record]
+    ck.set_chat_audience(GID, "private")
+    (group,) = (await service.get_groups())["groups"]
+    assert group["kind"] == ck.PERSONAL_GROUP and group["audience"] == "private"
+    assert group["roster_kind"] == ck.GROUP_WITH_OTHER_NODES
+    assert "audience" not in record.to_dict()

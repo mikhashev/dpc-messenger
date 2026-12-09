@@ -259,6 +259,11 @@ export interface GroupChat {
     agent_names?: Record<string, Record<string, string>>; // node_id -> {agent_id -> name}
     version?: number;
     reasoning_effort?: string;
+    // Local to this node, never synced (ADR-049): the chat's kind as the backend computed it,
+    // the group's own audience mark, and the kind without the mark.
+    kind?: string;
+    audience?: 'private' | 'shared' | null;
+    roster_kind?: string;
 }
 
 // --- Node / Connection Status ---

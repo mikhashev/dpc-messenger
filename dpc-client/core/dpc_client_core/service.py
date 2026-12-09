@@ -8670,7 +8670,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
     async def get_groups(self) -> Dict[str, Any]:
         """Get all groups this node belongs to."""
-        groups = [g.to_dict() for g in self.group_manager.get_all_groups()]
+        groups = []
+        for g in self.group_manager.get_all_groups():
+            record = g.to_dict()
+            try:
+                # Local, never in the synced record: the kind for the header (ADR-049).
+                record.update(self._group_chat_kind(g.group_id))
+            except Exception:
+                logger.debug("No chat kind for %s", g.group_id, exc_info=True)
+            groups.append(record)
         return {"status": "success", "groups": groups}
 
     async def set_group_agents(self, group_id: str, agent_ids: list = None) -> Dict[str, Any]:
@@ -9821,9 +9829,14 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             return frozenset(node_groups.get(name) or ()) if isinstance(name, str) else frozenset()
 
         rank = {DISCORD_BRIDGE: 0, GROUP_WITH_OTHER_NODES: 1}
-        kinds = [chat_kind("group", group, this_node, own_nodes_of(a), audience) for a in agent_ids]             or [chat_kind("group", group, this_node, frozenset(), audience)]
-        kind = min(kinds, key=lambda k: rank.get(k, 2))
-        return {"kind": kind, "audience": audience}
+
+        def narrowest(mark: Optional[str]) -> str:
+            kinds = [chat_kind("group", group, this_node, own_nodes_of(a), mark) for a in agent_ids]                 or [chat_kind("group", group, this_node, frozenset(), mark)]
+            return min(kinds, key=lambda k: rank.get(k, 2))
+
+        # roster_kind: the kind without the mark, which the owner's logged-in tools follow
+        # (Decision 9), so the header can say what a `private` mark does not open.
+        return {"kind": narrowest(audience), "audience": audience, "roster_kind": narrowest(None)}
 
     async def get_group_audience(self, group_id: str) -> Dict[str, Any]:
         """The group's audience mark (`private`, `shared` or None) and the kind it gives."""

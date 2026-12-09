@@ -12,8 +12,10 @@
     deleteGroup,
     addGroupMember,
     removeGroupMember,
+    proposeNewSession,
   } from '$lib/coreService';
   import { confirmAsync } from '$lib/utils/dialog';
+  import { asksNewSessionOnAdd, NEW_SESSION_ON_ADD_QUESTION } from '$lib/utils/chatKind';
 
   // ---------------------------------------------------------------------------
   // Props
@@ -129,6 +131,18 @@
   export async function handleGroupAddMember(event: CustomEvent<{ group_id: string; node_id: string }>) {
     const { group_id, node_id } = event.detail;
     try {
+      // ADR-049 Decision 8: a personal group's history was written with every layer open;
+      // ask before the new node syncs it.
+      if (asksNewSessionOnAdd(get(groupChats).get(group_id)?.kind)) {
+        const fresh = await confirmAsync(NEW_SESSION_ON_ADD_QUESTION, { title: 'New member', kind: 'warning' });
+        if (fresh) {
+          const result = await proposeNewSession(group_id);
+          if (result?.status === 'error') {
+            alert(`New Session not started, so the node was not added: ${result.message || 'unknown error'}`);
+            return;
+          }
+        }
+      }
       await addGroupMember(group_id, node_id);
     } catch (e) {
       console.error('Failed to add group member:', e);
