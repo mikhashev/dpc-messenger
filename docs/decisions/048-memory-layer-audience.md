@@ -237,6 +237,15 @@ tools and `run_shell`, whose working directory is now checked on such a turn eve
 call names none. The chat's own `files/` under `~/.dpc/conversations/` is outside the agent
 directory and keeps its rule. Owner and own-node turns change nothing.
 
+**The code caught up with Decision 1 the same day.** `memory/system_prompt.md`, which Decision 1
+puts in L5, was loaded before the L5 check; a turn with L5 closed now takes the default prompt
+(a separate prompt for such turns is ADR-049's, Mike's answer 2 in #78). The other channels the
+2026-12-09 audit found (Anti #69, Zcode #71) close beside it: chat_history keeps the thinking and
+tool calls of earlier turns from a turn that is not the owner's, the Runtime context of such a
+turn lists only the deferred tasks of its own chat, browser_collect and browser_switch_tab refuse
+the owner's logged-in page to a foreign asker as browser_snapshot does, and the git tools refuse a
+path, ref, file or name that starts with `-` and put a path after `--`.
+
 **Cost.** In a group with another node the agent cannot read, write or run anything in its
 own folder; a report made in a 1:1 chat reaches that group only through the owner. Which
 folder of the agent's a group may open, by its node categories, is ADR-049's.

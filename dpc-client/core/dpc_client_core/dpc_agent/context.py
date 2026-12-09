@@ -149,11 +149,15 @@ def _build_user_content(task: Dict[str, Any]) -> Any:
     return parts
 
 
-def _deferred_tasks_digest(agent_root: pathlib.Path, *, limit: int = 5) -> Optional[List[Dict[str, Any]]]:
+def _deferred_tasks_digest(agent_root: pathlib.Path, *, limit: int = 5,
+                           only_conversation: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
     """Pending wake-ups this agent has queued for itself, newest deadline first.
 
     Reads the same file the task queue persists to, so a restart does not make
-    the agent forget what it is waiting on.
+    the agent forget what it is waiting on. `only_conversation`, on a turn that is not
+    the owner's, keeps the wake-ups that answer in that chat: the queue is one of the
+    stores that mix every chat (`state/`), and a 1:1 reminder reached a group's prompt
+    (Anti #69, Zcode #71).
     """
     try:
         path = agent_root / "state" / "task_queue.json"
@@ -167,6 +171,8 @@ def _deferred_tasks_digest(agent_root: pathlib.Path, *, limit: int = 5) -> Optio
     pending = [
         t for t in (data.get("tasks") or [])
         if isinstance(t, dict) and t.get("status") == "pending"
+        and (only_conversation is None
+             or (t.get("data") or {}).get("_reply_conversation_id") == only_conversation)
     ]
     if not pending:
         return None
@@ -500,6 +506,7 @@ def _build_runtime_section(
     session_state: Optional[Dict[str, Any]] = None,
     billing_model: Optional[str] = None,
     provider_facts: Optional[Dict[str, Any]] = None,
+    owner_turn: bool = True,
 ) -> str:
     """Build the runtime context section.
 
@@ -527,7 +534,8 @@ def _build_runtime_section(
     # agent cannot tell that deferring is possible at all — schedule_task was
     # enabled for a month and used once — and cannot see that the check it is
     # about to schedule is already queued.
-    deferred = _deferred_tasks_digest(agent_root)
+    deferred = _deferred_tasks_digest(
+        agent_root, only_conversation=None if owner_turn else str(task.get("id") or ""))
     if deferred:
         runtime_data["deferred_tasks"] = deferred
 
@@ -1292,7 +1300,12 @@ def build_llm_messages(
     MAX_SYSTEM_PROMPT_BYTES = 100_000
     if system_prompt is None:
         custom_prompt_path = agent_root / "memory" / "system_prompt.md"
-        if custom_prompt_path.exists():
+        # It is L5 (ADR-048 Decision 1 names it), so a turn with L5 closed takes the
+        # default prompt: Warren's own read whole in a group with another node (Zcode #71).
+        # A separate prompt for such turns is ADR-049's (Mike #78, answer 2).
+        if open_layers is not None and "L5" not in open_layers:
+            custom_prompt_path = None
+        if custom_prompt_path is not None and custom_prompt_path.exists():
             try:
                 size = custom_prompt_path.stat().st_size
                 if size > MAX_SYSTEM_PROMPT_BYTES:
@@ -1398,7 +1411,9 @@ def build_llm_messages(
         turn_parts.append(recall_text)
     turn_parts.append(
         _build_runtime_section(agent_root, task, session_state, billing_model=billing_model,
-                               provider_facts=provider_facts))
+                               provider_facts=provider_facts,
+                               owner_turn=open_layers is None
+                               or frozenset({"L5", "L6", "EXT"}) <= open_layers))
     turn_parts.append(_build_sandbox_paths_section(sandbox_read_only, sandbox_read_write)
                       if ext_open else EXTENDED_ACCESS_CLOSED)
     turn_parts.extend(_build_recent_sections(memory, task_id=task.get("id", "")))

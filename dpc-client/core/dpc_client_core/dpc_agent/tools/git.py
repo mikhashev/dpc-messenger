@@ -166,6 +166,21 @@ def _run_git_external(repo_path: str, args: List[str], timeout: int = 30) -> Dic
         return {"success": False, "error": f"Git error: {e}"}
 
 
+def _option_refusal(**named) -> Optional[str]:
+    """The refusal of a path, ref, file or name that starts with `-`, else None.
+
+    Git reads such a word as an option: `path="--all"` made git_log show every branch's
+    history past the closed-layer check, which judged it as a file name, and `--output=`
+    writes a file. A pathspec also goes after `--`; a ref, a remote or a tag name has no
+    such slot, so the word is refused outright."""
+    for label, value in named.items():
+        for word in ([value] if isinstance(value, str) else (value or [])):
+            if isinstance(word, str) and word.startswith("-"):
+                return (f"⚠️ Not run: {label} {word!r} starts with '-', which git reads as an "
+                        f"option, not a name.")
+    return None
+
+
 def _closed_git_read(ctx: ToolContext, path: str, repo_path: Optional[str],
                      whole_repo: bool = False) -> Optional[str]:
     """The refusal of a git read this turn may not make (ADR-048), else None.
@@ -300,13 +315,13 @@ def git_diff(ctx: ToolContext, path: str = ".", staged: bool = False, repo_path:
     Returns:
         Git diff output
     """
-    refusal = _closed_git_read(ctx, path, repo_path)
+    refusal = _option_refusal(path=path) or _closed_git_read(ctx, path, repo_path)
     if refusal:
         return refusal
     args = ["diff"]
     if staged:
         args.append("--staged")
-    args.append(path)
+    args += ["--", path]
 
     if repo_path is not None:
         result = _run_git_external(repo_path, args)
@@ -342,13 +357,14 @@ def git_log(ctx: ToolContext, path: str = ".", count: int = 10, repo_path: Optio
     Returns:
         Git log output with full commit subjects and bodies
     """
-    refusal = _closed_git_read(ctx, path, repo_path)
+    refusal = (_option_refusal(path=path, branch=branch)
+               or _closed_git_read(ctx, path, repo_path))
     if refusal:
         return refusal
     args = ["log", f"-{count}", "--format=%C(yellow)%h%C(reset) %C(cyan)%D%C(reset)%n%s%n%b"]
     if branch:
         args.append(branch)
-    args.append(path)
+    args += ["--", path]
 
     if repo_path is not None:
         result = _run_git_external(repo_path, args)
@@ -383,14 +399,14 @@ def git_add(ctx: ToolContext, files: List[str], path: str = ".", repo_path: Opti
     if not files:
         return "⚠️ No files specified"
 
-    refusal = _closed_git_write(ctx, path, repo_path)
+    refusal = _option_refusal(file=files) or _closed_git_write(ctx, path, repo_path)
     if refusal:
         return refusal
     if repo_path is not None:
         ctx.validate_extended_path(repo_path, require_write=True)
-        result = _run_git_external(repo_path, ["add"] + files)
+        result = _run_git_external(repo_path, ["add", "--"] + files)
     else:
-        result = _run_git(ctx, ["add"] + files, cwd=path)
+        result = _run_git(ctx, ["add", "--"] + files, cwd=path)
 
     if not result["success"]:
         return f"⚠️ Git add failed: {result.get('error', 'Unknown error')}"
@@ -520,7 +536,7 @@ def git_checkout(ctx: ToolContext, branch: str, create: bool = False, path: str 
     if repo_path is not None and create:
         return "⚠️ Cannot create new branches in external repositories (create=True not allowed with repo_path)"
 
-    refusal = _closed_git_write(ctx, path, repo_path)
+    refusal = _option_refusal(branch=branch) or _closed_git_write(ctx, path, repo_path)
     if refusal:
         return refusal
 
@@ -554,7 +570,7 @@ def git_merge(ctx: ToolContext, branch: str, no_ff: bool = False, path: str = ".
     Returns:
         Result message (includes conflict details if merge failed)
     """
-    refusal = _closed_git_write(ctx, path, repo_path)
+    refusal = _option_refusal(branch=branch) or _closed_git_write(ctx, path, repo_path)
     if refusal:
         return refusal
     args = ["merge"]
@@ -595,7 +611,7 @@ def git_tag(ctx: ToolContext, name: str, message: Optional[str] = None, path: st
     Returns:
         Result message
     """
-    refusal = _closed_git_write(ctx, path, repo_path)
+    refusal = _option_refusal(name=name) or _closed_git_write(ctx, path, repo_path)
     if refusal:
         return refusal
     if message:
@@ -640,7 +656,7 @@ def git_reset(
     Returns:
         Result message
     """
-    refusal = _closed_git_write(ctx, path, None)
+    refusal = _option_refusal(ref=ref) or _closed_git_write(ctx, path, None)
     if refusal:
         return refusal
     if files:
@@ -722,7 +738,8 @@ def git_push(ctx: ToolContext, repo_path: str, remote: str = "origin", branch: O
     Returns:
         Result message
     """
-    refusal = _closed_git_write(ctx, ".", repo_path)
+    refusal = (_option_refusal(remote=remote, branch=branch)
+               or _closed_git_write(ctx, ".", repo_path))
     if refusal:
         return refusal
     ctx.validate_extended_path(repo_path, require_write=True)

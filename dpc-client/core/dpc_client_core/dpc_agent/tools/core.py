@@ -1122,6 +1122,13 @@ def chat_history(ctx: ToolContext, limit: int = 0, offset: int = -1, include_int
     Returns:
         Conversation messages with role, sender, timestamp, and content
     """
+    if (include_internals or include_tool_calls) and _not_owner(ctx) is not None:
+        # Thinking and tool calls stay on this node: a peer's copy of the group record
+        # carries neither (service: "the calls are the owner's"), and this turn's answer
+        # goes to every member (Anti #69, Mike #77).
+        return ("⚠️ Not read: this turn is not the owner's, and the thinking and tool calls "
+                "of earlier turns stay on the owner's node. Read the history without "
+                "include_internals and include_tool_calls.")
     try:
         limit = int(limit) if limit is not None else 0
         offset = int(offset) if offset is not None else -1

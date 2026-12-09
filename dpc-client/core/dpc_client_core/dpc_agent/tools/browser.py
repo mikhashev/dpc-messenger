@@ -7830,6 +7830,11 @@ async def browser_switch_tab(ctx: ToolContext, index: int) -> str:
     session = _get_session_or_error(agent_id)
     if session is None:
         return _NO_SESSION_MSG
+    # Another tab of a window logged in as the owner is the owner's page too: its
+    # address is a read (Zcode #71), refused like browser_snapshot's.
+    refusal = await _owner_page_read_refusal(ctx, session, "browser_switch_tab")
+    if refusal:
+        return refusal
     lock = _get_session_lock(agent_id)
     async with lock:
         try:
@@ -7840,6 +7845,9 @@ async def browser_switch_tab(ctx: ToolContext, index: int) -> str:
                 agent_id, type(e).__name__, str(e).split(chr(10))[0],
             )
             return f"⚠️ Switch tab failed: {type(e).__name__}: {e}"
+    late = await _owner_page_read_refusal(ctx, session, "browser_switch_tab")
+    if late:
+        return late
     try:
         url = new_page.url
     except Exception:
@@ -7951,6 +7959,10 @@ async def browser_collect(
     session = _get_session_or_error(agent_id)
     if session is None:
         return _NO_SESSION_MSG
+    # It reads the page as browser_snapshot does, so it refuses as that one does (Zcode #71).
+    refusal = await _owner_page_read_refusal(ctx, session, "browser_collect")
+    if refusal:
+        return refusal
     lock = _get_session_lock(agent_id)
     async with lock:
         try:
@@ -7965,6 +7977,9 @@ async def browser_collect(
                 agent_id, type(e).__name__, str(e).split(chr(10))[0],
             )
             return f"⚠️ Collect failed: {type(e).__name__}: {e}"
+    late = await _owner_page_read_refusal(ctx, session, "browser_collect")
+    if late:
+        return late
     from ..loop import TOOL_RESULT_CHAR_CAP as cap
     if isinstance(result, dict) and result.get("error"):
         return f"⚠️ {result['error']}"
