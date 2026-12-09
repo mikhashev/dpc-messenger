@@ -10,6 +10,8 @@ group chat and posts under the tag it registered. File name is historical.
 Usage:
     python cc_group_chat_bridge.py --list                    # list available groups
     python cc_group_chat_bridge.py --group GROUP_ID --last 5 # show last 5 messages
+    python cc_group_chat_bridge.py --group GROUP_ID --unread # what this tag has not read yet
+    python cc_group_chat_bridge.py --group GROUP_ID --since 120  # every message after #120
     python cc_group_chat_bridge.py --group GROUP_ID --send "hello"  # post as this bridge's tag
     python cc_group_chat_bridge.py --group GROUP_ID --mentions      # mentions of that tag
     python cc_group_chat_bridge.py --group GROUP_ID --as TAG --send "hi"  # pick a tag
@@ -22,6 +24,15 @@ Usage:
 The group block (chat_context) is what an embedded agent woken in the group gets:
 name, topic, participants and the rest of the group's metadata. A [MENTION] line is
 followed by a [CHAT_CONTEXT] line carrying it; --chat-context asks the backend for it.
+A plain read prints it too, once: when it changed since this tag last saw it, on the
+first read of an agent session (DPC_BRIDGE_SESSION, else CLAUDE_CODE_SESSION_ID), or,
+with no session id, when it was last shown more than CHAT_CONTEXT_GAP_S ago.
+
+Read cursor: every read remembers, per group and tag (READ_STATE_FILE under
+DPC_HOME), the newest message up to which the tag has seen everything. --unread
+prints what came after it, oldest first, at most --last (default UNREAD_CAP) per
+read, and says how many remain. A --last window that starts after the cursor says
+how many messages it skipped and leaves the cursor where it was.
 
 A [MENTION] line or a history line marked [--mention-depth N] is answered at
 depth N, so the count two bridges pass each other is not reset to 0 at every
@@ -378,7 +389,11 @@ def _load_depth_state() -> dict:
 def _write_depth_state(state: dict) -> None:
     """Temp file + os.replace, so a reader never sees half a file. A failed write
     is said on stderr and does not stop the read or the send that caused it."""
-    path = _depth_state_path()
+    _write_json_state(_depth_state_path(), state, "mention_depth")
+
+
+def _write_json_state(path: Path, state: dict, what: str) -> None:
+    """Temp file + os.replace; a failed write is a stderr line, never a failed read."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
@@ -393,7 +408,7 @@ def _write_depth_state(state: dict) -> None:
                 pass
             raise
     except OSError as e:
-        print(f"[WARN] could not record mention_depth in {path}: {e}", file=sys.stderr)
+        print(f"[WARN] could not record {what} in {path}: {e}", file=sys.stderr)
 
 
 def _fresh_entry(entry, now: float):
@@ -486,6 +501,161 @@ def _remember_history_line(group_id: str, msg: dict, names: list, node_id: str) 
         return
     for tag in _tags_mentioned(msg, names):
         _remember_reply_depth(group_id, tag, depth, _moment(msg.get("timestamp")))
+
+
+# --- what this tag has read, and the group block it last saw ------------------
+#
+# A read never drops messages silently, and the group's description (its rules)
+# reaches an external agent on a plain read, not only on a mention.
+
+READ_STATE_FILE = "group_bridge_reads.json"
+
+# The most --unread prints in one read when no --last is given; the rest waits for
+# the next --unread, which continues from where this one stopped.
+UNREAD_CAP = 50
+
+# With no agent session id to tell a new session by, a block not shown for this
+# long is shown again: long enough not to repeat in a working session, short
+# enough that the next day's session sees it.
+CHAT_CONTEXT_GAP_S = 4 * 3600
+
+
+def _read_state_path() -> Path:
+    return _dpc_home() / READ_STATE_FILE
+
+
+def _load_read_state() -> dict:
+    """{group_id: {tag_lower: {...}}}; {} when absent or unreadable."""
+    try:
+        state = json.loads(_read_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _read_entry(state: dict, group_id: str, tag: str) -> dict:
+    """The tag's entry in the group, created empty when absent."""
+    per_group = state.get(group_id)
+    if not isinstance(per_group, dict):
+        per_group = state[group_id] = {}
+    entry = per_group.get(tag.lower())
+    if not isinstance(entry, dict):
+        entry = per_group[tag.lower()] = {}
+    return entry
+
+
+def _msg_number(msg: dict):
+    """The group's own #N of a record (msg_index), or None."""
+    num = msg.get("msg_index") if isinstance(msg, dict) else None
+    return num if isinstance(num, int) and not isinstance(num, bool) and num > 0 else None
+
+
+def _cursor_of(msg: dict) -> dict:
+    return {"id": msg.get("id"), "msg_index": _msg_number(msg)}
+
+
+def _position_after(messages: list, cursor) -> object:
+    """The index just after the cursor's message in `messages`; None when there is
+    no cursor or its message is no longer in the live history (a session reset
+    archived it). Found by id: #N restarts after a reset, an id does not."""
+    if not isinstance(cursor, dict):
+        return None
+    cid = cursor.get("id")
+    if cid:
+        for i in range(len(messages) - 1, -1, -1):
+            if messages[i].get("id") == cid:
+                return i + 1
+        return None
+    num = cursor.get("msg_index")
+    if isinstance(num, int):
+        for i in range(len(messages) - 1, -1, -1):
+            if _msg_number(messages[i]) == num:
+                return i + 1
+    return None
+
+
+def _label(msg: dict) -> str:
+    num = _msg_number(msg)
+    return f"#{num}" if num else "a message without a number"
+
+
+def select_window(messages: list, cursor, mode: str, n=None, since=None) -> dict:
+    """Which records a read prints, and what it must say about the rest.
+
+    mode "last": the newest n. mode "unread": the records after the cursor, oldest
+    first, at most n. mode "since": the records numbered above `since`, at most n.
+    Returns {"start", "end", "notes", "advance"}: the slice, lines to print before
+    the history, and whether the cursor may move to the window's last record — only
+    when nothing between the cursor and the window's end goes unshown."""
+    total = len(messages)
+    pos = _position_after(messages, cursor)
+    notes = []
+    had_cursor = isinstance(cursor, dict) and (cursor.get("id") or cursor.get("msg_index"))
+    if mode == "last":
+        start = max(0, total - (n or 10))
+        if pos is not None and pos < start:
+            notes.append(f"[UNREAD] {start - pos} message(s) between your last read "
+                         f"({_label(messages[pos - 1])}) and this window are not shown; "
+                         f"read them with --unread")
+            return {"start": start, "end": total, "notes": notes, "advance": False}
+        return {"start": start, "end": total, "notes": notes, "advance": True}
+    if mode == "since":
+        start = next((i for i, m in enumerate(messages)
+                      if (_msg_number(m) or 0) > (since or 0)), total)
+    elif pos is not None:
+        start = pos
+    else:
+        start = max(0, total - (n or UNREAD_CAP))
+        notes.append(
+            f"[UNREAD] your last read ({_label(cursor)}) is no longer in the live history "
+            f"(a session reset archives it), so the last {total - start} are shown"
+            if had_cursor else
+            f"[UNREAD] no read recorded for this tag in this group yet; the last "
+            f"{total - start} are shown")
+        return {"start": start, "end": total, "notes": notes, "advance": True}
+    end = min(total, start + (n or UNREAD_CAP))
+    if end < total:
+        notes.append(f"[UNREAD] {total - end} newer message(s) not shown in this read "
+                     f"(up to {_label(messages[-1])}); run --unread again")
+    if start >= total:
+        notes.append("[UNREAD] nothing new since your last read"
+                     + (f" ({_label(messages[pos - 1])})" if pos else ""))
+    # A --since window that starts after the cursor leaves a gap behind it.
+    advance = mode == "unread" or pos is None or start <= pos
+    return {"start": start, "end": end, "notes": notes, "advance": advance}
+
+
+def _agent_session() -> str:
+    return os.environ.get("DPC_BRIDGE_SESSION") or os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+
+
+def _context_digest(ctx) -> str:
+    import hashlib
+    return hashlib.sha256(json.dumps(ctx, sort_keys=True, ensure_ascii=False)
+                          .encode("utf-8")).hexdigest()[:16]
+
+
+def chat_context_reason(entry: dict, ctx, now: float = None, session: str = None):
+    """Why a plain read prints the group block now, or None when it need not."""
+    if not ctx:
+        return None
+    now = time.time() if now is None else now
+    session = _agent_session() if session is None else session
+    held = entry.get("ctx_hash")
+    if held != _context_digest(ctx):
+        return "changed since your last read" if held else "first read"
+    if session:
+        return None if entry.get("ctx_session") == session else "first read of this session"
+    shown = entry.get("ctx_shown_at")
+    if not isinstance(shown, (int, float)) or now - shown >= CHAT_CONTEXT_GAP_S:
+        return f"not shown for over {CHAT_CONTEXT_GAP_S // 3600} h"
+    return None
+
+
+def note_chat_context_shown(entry: dict, ctx, now: float = None, session: str = None) -> None:
+    entry["ctx_hash"] = _context_digest(ctx)
+    entry["ctx_session"] = _agent_session() if session is None else session
+    entry["ctx_shown_at"] = time.time() if now is None else now
 
 
 def _depth_for_send(group_id: str, tag: str, explicit) -> tuple:
@@ -1134,7 +1304,13 @@ def _build_parser() -> argparse.ArgumentParser:
                     "scan for mentions of this bridge's tag, post under it")
     parser.add_argument("--list", action="store_true", help="List available groups")
     parser.add_argument("--group", type=str, help="Group ID to interact with")
-    parser.add_argument("--last", type=int, default=10, help="Last N messages")
+    parser.add_argument("--last", type=int, default=None,
+                        help="Last N messages (default 10); with --unread or --since, the "
+                             "most one read prints")
+    parser.add_argument("--unread", action="store_true",
+                        help="The messages this tag has not read yet, oldest first")
+    parser.add_argument("--since", type=int, default=None, metavar="N",
+                        help="The messages numbered above #N, oldest first")
     parser.add_argument("--mentions", action="store_true",
                         help="Show mentions of this bridge's tag")
     parser.add_argument("--send", type=str, help="Send a response as this bridge's name")
@@ -1241,9 +1417,28 @@ def main(argv=None):
         name = _resolve_identity(args.group, args.as_name)
         sys.exit(_send_and_consume(args.group, text, name, args.mention_depth))
 
-    messages = read_history(args.group, last_n=args.last)
+    if args.unread and args.since is not None:
+        print("Error: --unread and --since are two cursors; give one", file=sys.stderr)
+        sys.exit(2)
+    messages = read_history(args.group)
     canonical = _canonical_group_id(args.group)
-    # One round trip carries both the block (--chat-context) and the counter.
+    names = _identity_names(args.group, args.as_name)
+    # The cursor belongs to one tag; with several registered and no --as, a read
+    # still prints, but keeps no cursor and says why.
+    tag = names[0] if len(names) == 1 else ""
+    if not tag and args.unread:
+        print(f"[ERROR] several tags registered on this node for {args.group}: "
+              f"{', '.join(names)} — pass --as to read what that tag has not read",
+              file=sys.stderr)
+        sys.exit(2)
+    state = _load_read_state()
+    entry = _read_entry(state, canonical, tag) if tag else {}
+    mode = "unread" if args.unread else ("since" if args.since is not None else "last")
+    if not tag:
+        print(f"[UNREAD] no read cursor kept: several tags are registered here "
+              f"({', '.join(names)}); pass --as TAG")
+    window = select_window(messages, entry.get("cursor"), mode, args.last, args.since)
+    # One round trip carries both the block and the counter.
     reason, inner = "", None
     try:
         inner = _fetch_chat_replies([canonical]).get(canonical)
@@ -1254,25 +1449,42 @@ def main(argv=None):
         reason = f"backend not reached: {detail}"
         if args.chat_context:
             print(f"[WARN] no chat_context: backend not reached ({detail})", file=sys.stderr)
+    ctx = inner.get("chat_context") if inner else None
     if args.chat_context:
-        line = _format_chat_context(inner.get("chat_context") if inner else None)
+        line = _format_chat_context(ctx)
         print(line or f"[CHAT_CONTEXT] none for {canonical}")
-    print(f"[CC Group Bridge] {len(messages)} messages (last {args.last})\n")
+        if ctx and tag:
+            note_chat_context_shown(entry, ctx)
+    elif tag:
+        why = chat_context_reason(entry, ctx)
+        if why:
+            print(f"[CHAT_CONTEXT] ({why}) {json.dumps(ctx, ensure_ascii=False)}")
+            note_chat_context_shown(entry, ctx)
+    shown_msgs = messages[window["start"]:window["end"]]
+    what = {"last": f"last {args.last or 10}", "unread": f"unread for {tag or 'this bridge'}",
+            "since": f"after #{args.since}"}[mode]
+    print(f"[CC Group Bridge] {len(shown_msgs)} messages ({what})\n")
     print(format_token_usage((inner or {}).get("token_usage"), reason), flush=True)
+    for note in window["notes"]:
+        print(note)
 
     node_id = _get_node_id()
-    names = _identity_names(args.group, args.as_name)
     if args.mentions:
-        mentions = find_mentions(messages, names=names)
+        mentions = find_mentions(shown_msgs, names=names)
         print(_mentions_banner(names, len(mentions)))
         shown = mentions
     else:
-        shown = list(enumerate(messages))
+        shown = list(enumerate(shown_msgs))
     group_dir = _find_group_dir(args.group)
     for i, msg in shown:
         print(format_message(i, msg, node_id, group_dir=group_dir))
         _remember_history_line(canonical, msg, names, node_id)
-
+    # Mentions-only reads print a selection, so they move no cursor.
+    if tag and not args.mentions and window["advance"] and shown_msgs:
+        entry["cursor"] = _cursor_of(shown_msgs[-1])
+        entry["read_at"] = time.time()
+    if tag:
+        _write_json_state(_read_state_path(), state, "the read cursor")
 
 if __name__ == "__main__":
     main()

@@ -217,7 +217,9 @@ agent-chat bridge but reads from group history files and sends via
 |---------|--------------|
 | `uv run python cc_group_chat_bridge.py --list` | List available group chats. With `--chat-context`, each group's block follows its line. |
 | `uv run python cc_group_chat_bridge.py --group GROUP_ID --chat-context` | Print the group's `chat_context` block — the one an embedded agent woken there is given ([GROUP_CHAT.md](../GROUP_CHAT.md#group-metadata-injection)) — as one `[CHAT_CONTEXT]` line, asked from the backend with `get_group_chat_context`, then the history. |
-| `uv run python cc_group_chat_bridge.py --group GROUP_ID --last 10` | Dump the last 10 messages from a group, after one `[TOKENS]` line (below). |
+| `uv run python cc_group_chat_bridge.py --group GROUP_ID --unread` | Print the messages this tag has not read yet, oldest first, at most 50 per read (`--last N` sets the cap); a line says how many newer ones remain. **The poll to use.** |
+| `uv run python cc_group_chat_bridge.py --group GROUP_ID --since N` | Print every message numbered above `#N`, oldest first. |
+| `uv run python cc_group_chat_bridge.py --group GROUP_ID --last 10` | Dump the last 10 messages from a group, after one `[TOKENS]` line (below). When messages arrived between your last read and this window, an `[UNREAD]` line says how many were not shown. |
 | `uv run python cc_group_chat_bridge.py --group GROUP_ID --send "text"` | Post a response to the group under this bridge's tag. |
 | `uv run python cc_group_chat_bridge.py --group GROUP_ID --send-file path` | Send from file (backtick-safe). |
 | `uv run python cc_group_chat_bridge.py --group GROUP_ID --mentions` | Show only mentions of this bridge's tag, matched as a whole word (`@CC_mike`, not `@CC` or `@CC_mike2`). |
@@ -236,6 +238,22 @@ prints `[INFO] posting as <tag>` before `[SENT]`. With several tags
 registered and no `--as`, `--send` refuses with exit code 2 and lists them;
 `--mentions` scans for all of them and its banner names every tag scanned
 (`No mentions of @CC_mike found.` / `=== 2 mention(s) of @CC_mike ===`).
+
+**What a read remembers.** Every read keeps, per group and tag, the newest
+message up to which the tag has seen everything (`~/.dpc/group_bridge_reads.json`).
+`--unread` continues from there, so a burst of more than ten messages between two
+polls is never dropped; a `--last N` window that starts past it prints `[UNREAD] K
+message(s) between your last read (#a) and this window are not shown` and leaves the
+mark where it was. A `--mentions` read moves nothing. After a session reset the
+mark's message is archived; `--unread` then says so and shows the newest ones.
+
+**The group block on a plain read.** A read prints the group's `[CHAT_CONTEXT]` line
+— its description, where the room's rules live, its participants and the rest —
+when it changed since this tag last saw it (`(changed since your last read)`), on the
+first read of an agent session (`(first read of this session)`; the session is
+`DPC_BRIDGE_SESSION`, else Claude Code's `CLAUDE_CODE_SESSION_ID`), or, with no
+session id, when it was last shown more than four hours ago. A harness without a
+session variable of its own sets `DPC_BRIDGE_SESSION` once per session.
 
 **The `[TOKENS]` line: the group's token counter.** Every read (`--last N`,
 `--mentions`) prints it right after the `[CC Group Bridge] …` header, and
@@ -417,7 +435,7 @@ have this step.)
 
 **Behavior each fire (group chat):**
 
-1. Run `uv run python cc_group_chat_bridge.py --group <group_id> --last 10`.
+1. Run `uv run python cc_group_chat_bridge.py --group <group_id> --unread`.
 2. Same scan and response logic, against the tag you registered.
 3. Respond via `--send "..."` or `--send-file path` for markdown content.
 
@@ -453,7 +471,7 @@ only; a 1:1 chat needs Path A.
    listens for every tag registered in the group instead of just this
    bridge's.
 3. On each `[MENTION]` (or JSON event), have your harness read the chat with
-   `--last 10` (as in Path A) and, if the mention needs a reply, send it with
+   `--unread` (as in Path A) and, if the mention needs a reply, send it with
    `--send "..."` or `--send-file path`.
 4. Without `--once`, the listener runs until you stop it (Ctrl-C, exit 0)
    and reconnects with backoff if the backend restarts — so unlike Path A's
@@ -465,7 +483,7 @@ only; a 1:1 chat needs Path A.
 No scheduler and no long-running subprocess: a human starts a session in the
 harness and asks it to check the chat ("read the chat"). The agent then runs
 the same poll command as Path A —
-`cc_group_chat_bridge.py --group <group_id> --last 10` (or the agent-chat
+`cc_group_chat_bridge.py --group <group_id> --unread` (or the agent-chat
 bridge's `--last 10 --full` for a 1:1 chat) — and, if a reply is warranted,
 sends it the same way. This satisfies "a scheduler or the ability to wait" by
 substituting a person for the timer: cheapest to set up for a second harness
