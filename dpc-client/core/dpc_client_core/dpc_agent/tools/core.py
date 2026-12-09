@@ -135,6 +135,33 @@ def _not_owner(ctx: ToolContext) -> Optional[tuple]:
     return audience
 
 
+# The folder of each chat in the agent's sandbox (ADR-049 Decision 4): named by the chat's
+# conversation_id, the id resolve_store_dir is keyed by, never its slug, so a renamed group
+# keeps one folder.
+CHATS_DIR = "chats"
+
+
+def chat_folder(ctx: ToolContext) -> Optional[Path]:
+    """This turn's chat folder in the sandbox, `chats/<conversation_id>/`, or None when
+    the turn names no chat or its id is not safe as a folder name. Never creates it."""
+    from dpc_client_core import conversation_paths
+    conv = getattr(ctx, "conversation_id", None)
+    if not isinstance(conv, str) or not conv or not conversation_paths.is_safe_conversation_id(conv):
+        return None
+    return ctx.agent_root / CHATS_DIR / conv
+
+
+def _in_own_chat_folder(ctx: ToolContext, rel_parts: tuple) -> bool:
+    """Is this path inside this turn's own chat folder? Case is ignored where the file
+    system ignores it (os.path.normcase), and only there."""
+    import os
+    conv = getattr(ctx, "conversation_id", None)
+    return (isinstance(conv, str) and bool(conv) and len(rel_parts) >= 2
+            and os.path.normcase(rel_parts[0]) == os.path.normcase(CHATS_DIR)
+            and os.path.normcase(rel_parts[1]) == os.path.normcase(conv)
+            and chat_folder(ctx) is not None)
+
+
 def _current_tool_results(ctx: ToolContext, rel_parts: tuple) -> bool:
     """Is this path the current turn's own tool-output directory (loop.TOOL_OUTPUT_DIR)?"""
     turn = getattr(ctx, "tool_output_turn", None)
@@ -172,6 +199,9 @@ def closed_to_this_turn(ctx: ToolContext, resolved: Path) -> Optional[str]:
         if cls == STRANGER_TURN:
             return (f"this turn is not the owner's; {shown} is inside the agent's own "
                     f"directory, which only the owner's turns open")
+        if _in_own_chat_folder(ctx, rel_parts):
+            # What the agent makes for this chat stays here (ADR-049 Decision 4).
+            return None
         top = (rel_parts[0] if rel_parts else "").lower()  # Windows paths ignore case
         if top in _L5_DIRS:
             if "L5" in layers:
@@ -180,9 +210,11 @@ def closed_to_this_turn(ctx: ToolContext, resolved: Path) -> Optional[str]:
         if top in _MIXED_DIRS or top.startswith(_MIXED_PREFIXES):
             return (f"this turn is not the owner's; {shown} is one of the agent's stores "
                     f"that mix private memory with the rest")
+        own = chat_folder(ctx)
+        hint = (f"; this chat's own folder is {CHATS_DIR}/{own.name}/" if own is not None else "")
         return (f"this turn is not the owner's; {shown} is in the agent's own directory, "
                 f"which a group with another node does not open (its files are the "
-                f"owner's work)")
+                f"owner's work){hint}")
     try:
         resolved.relative_to((_dpc_home() / "knowledge").resolve())
         in_shared = True

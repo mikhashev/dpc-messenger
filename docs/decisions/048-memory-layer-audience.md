@@ -246,6 +246,8 @@ turn lists only the deferred tasks of its own chat, browser_collect and browser_
 the owner's logged-in page to a foreign asker as browser_snapshot does, and the git tools refuse a
 path, ref, file or name that starts with `-` and put a path after `--`.
 
+**Since ADR-049 Decision 4** the chat's own folder, `chats/<conversation_id>/`, opens there too.
+
 **Cost.** In a group with another node the agent cannot read, write or run anything in its
 own folder; a report made in a 1:1 chat reaches that group only through the owner. Which
 folder of the agent's a group may open, by its node categories, is ADR-049's.
