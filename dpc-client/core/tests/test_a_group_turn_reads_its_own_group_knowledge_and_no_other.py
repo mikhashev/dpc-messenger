@@ -335,10 +335,13 @@ def test_run_shell_names_another_group_s_folder_as_closed(world, tmp_path, monke
     own = world.files[MIXED]
     other = world.files[SECOND]
     in_mixed = _ctx(world, fw, "group", MIXED)
-    assert "group knowledge" in shell._closed_shell_path(in_mixed, f'type "{other}"')
+    # Outside the agent root: a mixed room opens nothing in it (ADR-048 Amendment 1).
+    cwd = tmp_path / "cwd-outside"
+    cwd.mkdir()
+    assert "group knowledge" in shell._closed_shell_path(in_mixed, f'type "{other}"', str(cwd))
     # Its own group's folder too: a command cannot be told a read from a write, and
     # agents never write there (Decision 7); read_file reads it (Anti's review).
-    assert "read_file" in shell._closed_shell_path(in_mixed, f'type "{own}"')
+    assert "read_file" in shell._closed_shell_path(in_mixed, f'type "{own}"', str(cwd))
     # An owner-class one-node group turn is gated too.
     assert "group knowledge" in shell._closed_shell_path(_ctx(world, fw, "group", SOLO),
                                                          f'type "{own}"')

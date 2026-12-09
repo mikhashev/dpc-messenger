@@ -7,7 +7,8 @@ now follow the file gate: on such a turn a write in the agent's own repository i
 refused, a repository of its own below the root is written only where the file gate
 would open it, and an external repository follows the extended-path rule. Owner turns
 are unchanged. The reads with a repo_path (git_diff, git_log, git_branch) take the same
-gate.
+gate. Since ADR-048 Amendment 1 (2026-12-09) the file gate opens nothing in the agent root
+to a group with another node, so no repository below the root is written there either.
 """
 
 from __future__ import annotations
@@ -63,34 +64,30 @@ def _refused(answer):
 @pytest.mark.parametrize("who", ["stranger", "mixed"])
 @pytest.mark.parametrize("path", [".", "work", "memory"])
 def test_a_git_write_in_the_agent_s_own_repository_is_refused(repos, ran, tool, who, path):
-    if tool == "git_init" and path == "work" and who == "mixed":
-        pytest.skip("init in an open work folder makes a repository of its own (next test)")
     ctx = stranger(repos) if who == "stranger" else mixed(repos)
     _refused(WRITES[tool](ctx, path=path))
     assert ran == []
 
 
 @pytest.mark.parametrize("tool", list(WRITES))
-def test_a_mixed_group_writes_in_a_repository_of_its_own_and_it_is_logged(repos, ran, tool, caplog):
-    import logging
-    with caplog.at_level(logging.INFO, logger="dpc_client_core.dpc_agent.tools.core"):
-        answer = WRITES[tool](mixed(repos), path="workrepo")
-    assert not answer.startswith("⚠️"), answer
-    assert ran
-    assert any("non-owner turn wrote with git in workrepo" in r.getMessage() for r in caplog.records)
-
-
-@pytest.mark.parametrize("tool", list(WRITES))
-def test_a_stranger_writes_in_no_repository_below_the_root(repos, ran, tool):
-    _refused(WRITES[tool](stranger(repos), path="workrepo"))
+@pytest.mark.parametrize("who", ["stranger", "mixed"])
+def test_no_repository_below_the_root_is_written_by_a_stranger_or_a_mixed_group(
+        repos, ran, tool, who):
+    ctx = stranger(repos) if who == "stranger" else mixed(repos)
+    _refused(WRITES[tool](ctx, path="workrepo"))
     assert ran == []
 
 
-def test_git_init_opens_a_new_work_folder_to_a_mixed_group_but_not_memory(repos, ran):
-    assert not git_mod.git_init(mixed(repos), path="work/new").startswith("⚠️")
-    assert not git_mod.git_init(mixed(repos), path="work").startswith("⚠️")
-    _refused(git_mod.git_init(mixed(repos), path="memory/sub"))
-    _refused(git_mod.git_init(mixed(repos), path="."))
+@pytest.mark.parametrize("tool", list(WRITES))
+def test_the_owner_still_writes_in_a_repository_of_its_own(repos, ran, tool):
+    assert not WRITES[tool](owner(repos), path="workrepo").startswith("⚠️")
+    assert ran
+
+
+def test_git_init_opens_no_folder_to_a_mixed_group(repos, ran):
+    for path in ("work/new", "work", "memory/sub", "."):
+        _refused(git_mod.git_init(mixed(repos), path=path))
+    assert ran == []
 
 
 @pytest.mark.parametrize("tool", WITH_REPO_PATH)

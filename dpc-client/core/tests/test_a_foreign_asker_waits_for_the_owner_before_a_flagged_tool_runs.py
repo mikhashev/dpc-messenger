@@ -4,6 +4,9 @@ The room still decides what the agent may say (ADR-048); the asker decides wheth
 flagged tool runs at once or goes to the owner as a card first. These run the real gate
 (`ToolRegistry.execute` -> `owner_approval.open_gate`) and the real card machinery
 (`tools.core._await_schedule_approval`) against a recording service.
+
+Since ADR-048 Amendment 1 (2026-12-09) a mixed room opens nothing in the agent root but the turn's
+tool results, so the write scenarios run in `state/tool_results/<turn>/`.
 """
 import asyncio
 import time
@@ -21,6 +24,8 @@ from dpc_client_core.dpc_agent.tools.registry import ToolContext, ToolRegistry
 THIS_NODE = "dpc-node-this-0000"
 OWN_NODE = "dpc-node-laptop-0001"
 FRIEND_NODE = "dpc-node-friend-0002"
+TURN = "20261209T010203Z-abcdef12"  # the turn id the loop names its tool results folder by
+TR = f"state/tool_results/{TURN}"  # the one place in the agent root a mixed room opens
 
 
 class _LocalApi:
@@ -74,11 +79,12 @@ def quick_ttl(monkeypatch):
 def _ctx(tmp_path, service, asker, *, chat="group-friends", turn_class=OTHER_NODE_TURN,
          telegram="", source="group"):
     root = tmp_path / "agent_ark"
-    root.mkdir(exist_ok=True)
+    (root / TR).mkdir(parents=True, exist_ok=True)
     ctx = ToolContext(agent_root=root, message_source=source, turn_class=turn_class,
                       open_layers=frozenset(), asker=asker, conversation_id=chat,
                       conversation_title="Friends", dpc_service=service,
                       reply_telegram_chat_id=telegram or None)
+    ctx.tool_output_turn = TURN
     ctx._event_loop = asyncio.get_running_loop()
     return ctx
 
@@ -95,7 +101,7 @@ FRIEND = Asker(ASKER_HUMAN, "Miron", FRIEND_NODE, is_owner=False, verified=True)
 async def test_a_friends_write_shows_one_card_naming_him_and_unanswered_writes_nothing(registry, tmp_path):
     service = _Service("none")
     ctx = _ctx(tmp_path, service, FRIEND)
-    result = await _run(registry, "write_file", {"path": "notes.txt", "content": "hello"}, ctx)
+    result = await _run(registry, "write_file", {"path": f"{TR}/notes.txt", "content": "hello"}, ctx)
 
     assert len(service.requests) == 1
     card = service.requests[0]
@@ -105,8 +111,8 @@ async def test_a_friends_write_shows_one_card_naming_him_and_unanswered_writes_n
     assert card["asker"]["node_id"] == FRIEND_NODE
     assert card["asker"]["kind"] == "human"
     assert card["conversation_id"] == "group-friends"
-    assert str((ctx.agent_root / "notes.txt").resolve()) in card["details"]
-    assert not (ctx.agent_root / "notes.txt").exists()
+    assert str((ctx.agent_root / TR / "notes.txt").resolve()) in card["details"]
+    assert not (ctx.agent_root / TR / "notes.txt").exists()
     assert "not in focus" in result
 
 
@@ -114,8 +120,8 @@ async def test_a_friends_write_shows_one_card_naming_him_and_unanswered_writes_n
 async def test_an_approved_call_runs_once(registry, tmp_path):
     service = _Service("approve")
     ctx = _ctx(tmp_path, service, FRIEND)
-    result = await _run(registry, "write_file", {"path": "notes.txt", "content": "hello"}, ctx)
-    assert (ctx.agent_root / "notes.txt").read_text(encoding="utf-8") == "hello"
+    result = await _run(registry, "write_file", {"path": f"{TR}/notes.txt", "content": "hello"}, ctx)
+    assert (ctx.agent_root / TR / "notes.txt").read_text(encoding="utf-8") == "hello"
     assert "✓" in result or "Wrote" in result or "wrote" in result.lower()
     assert not owner_approval.owner_approved_this_call(), "the mark ends with the call"
 
@@ -124,8 +130,8 @@ async def test_an_approved_call_runs_once(registry, tmp_path):
 async def test_a_refused_call_writes_nothing_and_says_the_owner_refused(registry, tmp_path):
     service = _Service("refuse")
     ctx = _ctx(tmp_path, service, FRIEND)
-    result = await _run(registry, "write_file", {"path": "notes.txt", "content": "x"}, ctx)
-    assert not (ctx.agent_root / "notes.txt").exists()
+    result = await _run(registry, "write_file", {"path": f"{TR}/notes.txt", "content": "x"}, ctx)
+    assert not (ctx.agent_root / TR / "notes.txt").exists()
     assert "refused it for Miron" in result
 
 
@@ -134,9 +140,9 @@ async def test_the_owner_asking_in_the_same_mixed_group_gets_no_card(registry, t
     service = _Service("none")
     mike = Asker(ASKER_HUMAN, "Mike", THIS_NODE, is_owner=True, verified=True)
     ctx = _ctx(tmp_path, service, mike)  # the room is still other_node (ADR-048 unchanged)
-    await _run(registry, "write_file", {"path": "notes.txt", "content": "mine"}, ctx)
+    await _run(registry, "write_file", {"path": f"{TR}/notes.txt", "content": "mine"}, ctx)
     assert service.requests == []
-    assert (ctx.agent_root / "notes.txt").read_text(encoding="utf-8") == "mine"
+    assert (ctx.agent_root / TR / "notes.txt").read_text(encoding="utf-8") == "mine"
 
 
 def _agent_with_own_group(tmp_path):
@@ -159,7 +165,7 @@ async def test_a_node_in_the_agents_own_node_group_gets_no_card(registry, tmp_pa
     assert asker.is_owner
     service = _Service("none")
     ctx = _ctx(tmp_path, service, asker)
-    await _run(registry, "write_file", {"path": "notes.txt", "content": "laptop"}, ctx)
+    await _run(registry, "write_file", {"path": f"{TR}/notes.txt", "content": "laptop"}, ctx)
     assert service.requests == []
 
 
@@ -169,7 +175,7 @@ async def test_a_foreign_agent_card_says_agent(registry, tmp_path):
     bot = peer_post_asker(FRIEND_NODE, "FriendBot", "verified", True, THIS_NODE)
     assert bot.kind == ASKER_AGENT
     ctx = _ctx(tmp_path, service, bot)
-    await _run(registry, "write_file", {"path": "n.txt", "content": "x"}, ctx)
+    await _run(registry, "write_file", {"path": f"{TR}/n.txt", "content": "x"}, ctx)
     assert service.requests[0]["asker"]["kind"] == "agent"
 
 
@@ -183,7 +189,7 @@ async def test_an_unverified_post_is_foreign_even_when_it_claims_an_own_node(reg
         assert "not verified" in asker.label()
     service = _Service("none")
     ctx = _ctx(tmp_path, service, asker)
-    await _run(registry, "write_file", {"path": "n.txt", "content": "x"}, ctx)
+    await _run(registry, "write_file", {"path": f"{TR}/n.txt", "content": "x"}, ctx)
     assert "not verified" in service.requests[0]["asker"]["label"]
 
 
@@ -192,7 +198,7 @@ async def test_with_no_interface_and_no_telegram_a_foreign_call_is_refused_at_on
     service = _Service("none", attached=False)
     ctx = _ctx(tmp_path, service, FRIEND)
     started = time.monotonic()
-    result = await _run(registry, "write_file", {"path": "n.txt", "content": "x"}, ctx)
+    result = await _run(registry, "write_file", {"path": f"{TR}/n.txt", "content": "x"}, ctx)
     assert time.monotonic() - started < 0.5
     assert "nobody could be asked" in result
     assert service.requests == []
@@ -227,10 +233,10 @@ async def _wait_for(predicate, timeout=2.0):
 @pytest.mark.asyncio
 async def test_while_a_card_is_up_a_second_flagged_call_in_that_chat_is_refused_at_once(registry, tmp_path):
     service = _Service("none")
-    first = asyncio.ensure_future(_run(registry, "write_file", {"path": "a.txt", "content": "x"},
+    first = asyncio.ensure_future(_run(registry, "write_file", {"path": f"{TR}/a.txt", "content": "x"},
                                        _ctx(tmp_path, service, FRIEND)))
     await _wait_for(lambda: len(service.requests) == 1)
-    second = await _run(registry, "write_file", {"path": "b.txt", "content": "x"},
+    second = await _run(registry, "write_file", {"path": f"{TR}/b.txt", "content": "x"},
                         _ctx(tmp_path, service, FRIEND))
     assert "already waiting for the owner in this chat" in second
     assert len(service.requests) == 1, "the screen shows one card"
@@ -240,12 +246,12 @@ async def test_while_a_card_is_up_a_second_flagged_call_in_that_chat_is_refused_
 @pytest.mark.asyncio
 async def test_two_cards_across_the_process_and_a_third_chat_is_refused(registry, tmp_path):
     service = _Service("none")
-    a = asyncio.ensure_future(_run(registry, "write_file", {"path": "a.txt", "content": "x"},
+    a = asyncio.ensure_future(_run(registry, "write_file", {"path": f"{TR}/a.txt", "content": "x"},
                                    _ctx(tmp_path, service, FRIEND, chat="group-a")))
-    b = asyncio.ensure_future(_run(registry, "write_file", {"path": "b.txt", "content": "x"},
+    b = asyncio.ensure_future(_run(registry, "write_file", {"path": f"{TR}/b.txt", "content": "x"},
                                    _ctx(tmp_path, service, FRIEND, chat="group-b")))
     await _wait_for(lambda: len(service.requests) == 2)
-    third = await _run(registry, "write_file", {"path": "c.txt", "content": "x"},
+    third = await _run(registry, "write_file", {"path": f"{TR}/c.txt", "content": "x"},
                        _ctx(tmp_path, service, FRIEND, chat="group-c"))
     assert "another approval is already waiting for the owner" in third
     assert "at most 2" in third
@@ -260,9 +266,9 @@ async def test_an_approval_that_comes_after_the_call_timed_out_starts_nothing(re
     result = await asyncio.get_running_loop().run_in_executor(
         None, lambda: owner_approval.run_with_call_deadline(
             time.monotonic() - 1, registry.execute, "write_file",
-            {"path": "late.txt", "content": "x"}, ctx=ctx))
+            {"path": f"{TR}/late.txt", "content": "x"}, ctx=ctx))
     assert service.requests, "the card was shown"
-    assert not (ctx.agent_root / "late.txt").exists()
+    assert not (ctx.agent_root / TR / "late.txt").exists()
     assert "after this call had already timed out" in result
 
 
@@ -285,7 +291,7 @@ async def test_a_group_turn_with_no_asker_is_foreign(registry, tmp_path):
     service = _Service("none")
     ctx = _ctx(tmp_path, service, None)
     ctx.asker = None  # an old caller or a stored row without an asker (D-g)
-    await _run(registry, "write_file", {"path": "n.txt", "content": "x"}, ctx)
+    await _run(registry, "write_file", {"path": f"{TR}/n.txt", "content": "x"}, ctx)
     assert len(service.requests) == 1
 
 

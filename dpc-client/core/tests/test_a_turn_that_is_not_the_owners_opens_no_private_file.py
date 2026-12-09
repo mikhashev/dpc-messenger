@@ -159,32 +159,33 @@ def test_a_mixed_group_opens_no_memory_and_no_mixed_store(world, path):
     _refused(read_file(mixed(world), path), SCRATCH)
 
 
-def test_a_mixed_group_reads_a_work_file_and_it_is_logged(world, caplog):
-    with caplog.at_level(logging.INFO, logger=core_mod.log.name):
-        answer = read_file(mixed(world), "work/notes.txt")
-    assert WORK in answer
-    lines = [r.getMessage() for r in caplog.records]
-    assert any("non-owner turn opened work/notes.txt" in m for m in lines), lines
-    assert not any(WORK in m for m in lines)
+def test_a_mixed_group_reads_no_work_file_either(world):
+    # ADR-048 Amendment 1 (2026-12-09): work folders held copies of private files.
+    _refused(read_file(mixed(world), "work/notes.txt"), WORK)
 
 
-def test_a_mixed_group_s_search_of_the_root_skips_and_counts_what_it_may_not_open(world):
-    answer = search_files(mixed(world), "MARK")
-    assert WORK in answer and SCRATCH not in answer and RESULT in answer
-    # memory, knowledge, five mixed stores and the other turn's result
-    assert "9 files skipped: this turn is not the owner's" in answer, answer
+def test_a_mixed_group_lists_and_searches_nothing_in_the_agent_directory(world):
+    _refused(list_dir(mixed(world), "."))
+    _refused(list_dir(mixed(world), ".", recursive=True))
+    _refused(list_dir(mixed(world), "work"))
+    _refused(search_files(mixed(world), "MARK"), WORK, SCRATCH)
+    _refused(search_files(mixed(world), "MARK", path="work"), WORK)
 
 
-def test_a_mixed_group_s_recursive_listing_leaves_out_what_it_may_not_open(world):
-    answer = list_dir(mixed(world), ".", recursive=True)
-    assert "notes.txt" in answer and "scratchpad.md" not in answer and "bm25" not in answer
-    assert "entries not listed" in answer
+def test_a_mixed_group_writes_nothing_in_the_agent_directory(world):
+    _refused(write_file(mixed(world), "work/new.txt", "x"))
+    assert not (world.root / "work" / "new.txt").exists()
+
+
+def test_a_mixed_group_still_reads_its_own_turn_s_tool_results(world):
+    assert RESULT in read_file(mixed(world), f"state/tool_results/{TURN}/r1-0.txt")
 
 
 def test_l5_marked_shared_opens_the_memory_to_a_mixed_group_but_not_the_mixed_stores(world):
     ctx = mixed(world, layers=frozenset({"L5", "L6"}))
     assert SCRATCH in read_file(ctx, "memory/scratchpad.md")
     _refused(read_file(ctx, "logs/tools.jsonl"), SCRATCH)
+    _refused(read_file(ctx, "work/notes.txt"), WORK)  # L5 shared opens memory, not work
 
 
 def test_an_extended_path_is_closed_to_a_mixed_group_while_ext_is_private(world):
@@ -234,6 +235,7 @@ def test_the_owner_s_turn_opens_everything_as_before(world):
     ctx = owner(world)
     assert SCRATCH in read_file(ctx, "memory/scratchpad.md")
     assert SCRATCH in read_file(ctx, "logs/tools.jsonl")
+    assert WORK in read_file(ctx, "work/notes.txt")
     assert EXT in read_file(ctx, str(world.ext))
     assert SHARED in read_file(ctx, str(world.shared))
     answer = search_files(ctx, "MARK")
@@ -330,8 +332,9 @@ def test_git_reads_of_the_agent_directory_are_closed_to_turns_that_are_not_the_o
     _refused(git_mod.git_log(mixed(world), "memory"))
     _refused(git_mod.git_log(stranger(world), "work"))
     _refused(git_mod.git_diff(mixed(world), ".", repo_path=str(world.ext_root)))
+    _refused(git_mod.git_log(mixed(world), "work"))  # ADR-048 Amendment 1
     assert not ran
-    assert "ok" in git_mod.git_log(mixed(world), "work")
+    assert "ok" in git_mod.git_log(owner(world), "work")
     assert "ok" in git_mod.git_status(owner(world))
     assert len(ran) == 2
 
@@ -352,3 +355,18 @@ def test_validate_extended_path_answers_every_source_as_before(world, source):
             ctx.validate_extended_path(str(world.ext))
     else:
         assert ctx.validate_extended_path(str(world.ext)) == world.ext.resolve()
+
+
+# -- run_shell's directory on a turn that is not the owner's (ADR-048 Amendment 1) --------
+
+
+@pytest.mark.parametrize("command", ["dir /b /s", "dir /b /s scratchpad*", "type work\notes.txt"])
+def test_run_shell_in_the_agent_directory_is_closed_to_a_mixed_group_and_a_stranger(world, command):
+    from dpc_client_core.dpc_agent.tools.shell import _closed_shell_path
+    for ctx in (mixed(world), stranger(world)):
+        assert "not the owner's" in _closed_shell_path(ctx, command), command
+
+
+def test_run_shell_with_no_path_is_not_closed_on_the_owner_s_turn(world):
+    from dpc_client_core.dpc_agent.tools.shell import _closed_shell_path
+    assert _closed_shell_path(owner(world), "dir /b /s") == ""

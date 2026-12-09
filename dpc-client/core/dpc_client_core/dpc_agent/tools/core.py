@@ -146,8 +146,9 @@ def closed_to_this_turn(ctx: ToolContext, resolved: Path) -> Optional[str]:
 
     Strangers (telegram, discord, no source): nothing in the agent root but this
     turn's own tool results, no extended path, no shared knowledge. A group with
-    another node: the agent's memory unless L5 is marked shared, the mixed stores
-    always, extended paths and shared knowledge as their marks say. Owner and
+    another node: in the agent root only this turn's tool results and, when L5 is
+    marked shared, the agent's memory (ADR-048 Amendment 1: work folders held copies
+    of private files); extended paths and shared knowledge as their marks say. Owner and
     own-node turns: nothing is closed here. A group's knowledge folder (ADR-056) is
     open only to a turn that may read that group, whatever its class.
     """
@@ -172,12 +173,16 @@ def closed_to_this_turn(ctx: ToolContext, resolved: Path) -> Optional[str]:
             return (f"this turn is not the owner's; {shown} is inside the agent's own "
                     f"directory, which only the owner's turns open")
         top = (rel_parts[0] if rel_parts else "").lower()  # Windows paths ignore case
-        if top in _L5_DIRS and "L5" not in layers:
+        if top in _L5_DIRS:
+            if "L5" in layers:
+                return None
             return f"this turn is not the owner's; {shown} is in the agent's private memory"
         if top in _MIXED_DIRS or top.startswith(_MIXED_PREFIXES):
             return (f"this turn is not the owner's; {shown} is one of the agent's stores "
                     f"that mix private memory with the rest")
-        return None
+        return (f"this turn is not the owner's; {shown} is in the agent's own directory, "
+                f"which a group with another node does not open (its files are the "
+                f"owner's work)")
     try:
         resolved.relative_to((_dpc_home() / "knowledge").resolve())
         in_shared = True

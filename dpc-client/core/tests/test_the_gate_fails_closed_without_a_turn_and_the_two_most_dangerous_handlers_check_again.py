@@ -7,8 +7,13 @@
   card. Each handler now checks again: a foreign asker runs only with the gate's per-call mark.
 - `resolve_asker` returned a stored record with `is_owner: true` as it was. The flag is now
   recomputed from the node, the verdict and the own node group, every time.
+
+Since ADR-048 Amendment 1 (2026-12-09) a mixed room opens nothing in the agent root, the default
+working directory included, so the foreign run_shell scenarios run in a granted extended path
+(EXT open) passed as `cwd`.
 """
 import types
+from pathlib import Path
 
 import pytest
 
@@ -58,9 +63,22 @@ def test_the_registrys_default_context_is_not_marked_internal(tmp_path):
 
 # -- the second check of run_shell and comfyui_submit -----------------------------------------
 
+def _granted(tmp_path):
+    """A granted extended path beside the agent root, never inside it."""
+    granted = (tmp_path / "granted").resolve()
+    granted.mkdir(exist_ok=True)
+    return granted
+
+
 def _foreign_ctx(tmp_path, asker=FRIEND):
-    return ToolContext(agent_root=tmp_path, message_source="group", turn_class=OTHER_NODE_TURN,
-                       open_layers=frozenset(), asker=asker)
+    granted = _granted(tmp_path)
+    firewall = types.SimpleNamespace(
+        is_extended_path_allowed=lambda path, require_write=False, profile_name=None:
+            str(Path(path).resolve()).startswith(str(granted)))
+    root = tmp_path / "agent_ark"
+    root.mkdir(exist_ok=True)
+    return ToolContext(agent_root=root, message_source="group", turn_class=OTHER_NODE_TURN,
+                       open_layers=frozenset({"EXT"}), asker=asker, firewall=firewall)
 
 
 def _owner_ctx(tmp_path):
@@ -77,7 +95,7 @@ def shell_runs(monkeypatch):
 
 
 def test_run_shell_called_directly_for_a_foreign_asker_refuses(tmp_path, shell_runs):
-    result = shell.run_shell(_foreign_ctx(tmp_path), "echo hi")
+    result = shell.run_shell(_foreign_ctx(tmp_path), "echo hi", cwd=str(_granted(tmp_path)))
     assert result.startswith("⚠️") and "Miron" in result and "not the owner" in result
     assert shell_runs == []
 
@@ -85,10 +103,10 @@ def test_run_shell_called_directly_for_a_foreign_asker_refuses(tmp_path, shell_r
 def test_run_shell_runs_for_a_foreign_asker_with_the_gates_approval_of_this_call(tmp_path, shell_runs):
     token = owner_approval._CALL_MARK.set(owner_approval.MARK_APPROVED)
     try:
-        assert shell.run_shell(_foreign_ctx(tmp_path), "echo hi") == "ran"
+        assert shell.run_shell(_foreign_ctx(tmp_path), "echo hi", cwd=str(_granted(tmp_path))) == "ran"
     finally:
         owner_approval._CALL_MARK.reset(token)
-    assert shell.run_shell(_foreign_ctx(tmp_path), "echo hi").startswith("⚠️"), \
+    assert shell.run_shell(_foreign_ctx(tmp_path), "echo hi", cwd=str(_granted(tmp_path))).startswith("⚠️"), \
         "the mark is per call"
 
 
@@ -97,7 +115,7 @@ def test_run_shell_runs_for_the_owner(tmp_path, shell_runs):
 
 
 def test_a_tier_two_command_keeps_its_fixed_refusal_for_a_foreign_asker(tmp_path, shell_runs):
-    result = shell.run_shell(_foreign_ctx(tmp_path), "shutdown /s /t 0")
+    result = shell.run_shell(_foreign_ctx(tmp_path), "shutdown /s /t 0", cwd=str(_granted(tmp_path)))
     assert result.startswith("⛔") and shell_runs == []
 
 

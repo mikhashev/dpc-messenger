@@ -2985,7 +2985,9 @@ def _closed_shell_path(ctx: ToolContext, command: str, cwd: str = "") -> str:
         return closed_to_this_turn(ctx, target) or ""
 
     base = os.path.expanduser(cwd) if cwd else str(root)
-    if cwd:
+    # The default directory too: a group with another node opens nothing in the agent
+    # root (ADR-048 Amendment 1), and `dir /b /s` names no path a word check could see.
+    if cwd or not_owner:
         try:
             why = reason_for(Path(base).resolve())
         except (OSError, ValueError):

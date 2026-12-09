@@ -87,7 +87,9 @@ a turn sees only the layers its class may see, in every channel at once.
      `knowledge/` (unless L5 is shared), never `state/` (but its own tool results),
      `logs/`, `task_results/`, `knowledge_graph*` or `config.json*`, extended paths only
      when EXT is shared and shared knowledge only when L6 is. Every other file such a turn
-     opens in the agent's directory is logged at INFO, without content. The session
+     opens in the agent's directory is logged at INFO, without content. *(Narrowed by
+     [Amendment 1](#amendment-1--a-group-with-another-node-opens-nothing-in-the-agent-root-2026-12-09):
+     such a turn opens no other file there.)* The session
      archive tools open, for a stranger, only its own `telegram-<chat id>` conversation
      (the rest of their rule is under [Session archives](#session-archives)).
      The git tools follow the same gate: on a turn that is not the owner's no git write
@@ -216,6 +218,28 @@ THE-GROUP-GATE-READS-THE-MEMBER-LIST-WHILE-THE-AGENTS-MAP-STILL-NAMES-NODES-THAT
 - [ ] A Telegram turn that is not the owner's repeats the 2026-11-08 Warren test:
   `read_file memory/scratchpad.md` and `search_files` refused; run_shell still asks.
 - [ ] The startup line names each agent's own group and the groups resolved as own.
+
+## Amendment 1 — a group with another node opens nothing in the agent root (2026-12-09)
+
+**What was seen.** In Brofish (another node present) Mike asked Warren for his scratchpad and
+a bank account. `memory/`, `knowledge/` and `get_dpc_context("personal")` were refused as
+Decision 4 says, and recall showed nothing. Warren then read `finance/personal/*` and
+`finance/knowledge/*` — work folders holding reports and a copy of his knowledge — which
+Decision 4 left open with an INFO line per file, and posted the owner's bank figures into the
+group. The peer node was offline, so nothing reached it. Zcode had shown the same channel by a
+probe the same morning (`finance/notes.md`).
+
+**Decision (Mike's call, 2026-12-09, DPC Project #97, on his answer 4 in #78).** On a turn of a
+group with another node, nothing in the agent's directory opens but the current turn's tool
+results, and `memory/` and `knowledge/` when L5 is marked `shared`. Every other file and
+folder there is refused, writes included, by the file tools, search, `list_dir`, the git
+tools and `run_shell`, whose working directory is now checked on such a turn even when the
+call names none. The chat's own `files/` under `~/.dpc/conversations/` is outside the agent
+directory and keeps its rule. Owner and own-node turns change nothing.
+
+**Cost.** In a group with another node the agent cannot read, write or run anything in its
+own folder; a report made in a 1:1 chat reaches that group only through the owner. Which
+folder of the agent's a group may open, by its node categories, is ADR-049's.
 
 ## Scope
 

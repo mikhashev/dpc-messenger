@@ -14,6 +14,9 @@ Three levels: the service send over the in-process mesh of
 test_a_group_file_crosses_a_full_mesh_once (real FileTransferManager and handlers); the tool
 through `ToolRegistry.execute` with a recording service; one real agent turn of the 1:1 test's
 world in a group.
+
+Since ADR-048 Amendment 1 (2026-12-09) a mixed room opens nothing in the agent root but the turn's
+tool results, so the tool scenarios run there (`state/tool_results/<turn>/`), the owner's included.
 """
 
 from __future__ import annotations
@@ -52,6 +55,8 @@ AGENT_NAME = "Poster"
 FRIEND = Asker(ASKER_HUMAN, "Miron", "dpc-node-friend", is_owner=False, verified=True)
 MIKE = Asker(ASKER_HUMAN, "Mike", "dpc-node-this", is_owner=True, verified=True)
 MUSIC = {"track_id": "trk-1", "take_id": "take-1", "job_id": "job-1"}
+TURN = "20261209T010203Z-abcdef12"  # the turn id the loop names its tool results folder by
+TR = f"state/tool_results/{TURN}"  # the one place in the agent root a mixed room opens
 FLAC_MIME = mimetypes.guess_type("take.flac")[0]  # audio/flac, or audio/x-flac on Windows
 
 
@@ -260,6 +265,7 @@ def _ctx(home, service, asker, *, turn_class=OTHER_NODE_TURN, chat="group-studio
     ctx = ToolContext(agent_root=root, message_source="group", turn_class=turn_class,
                       open_layers=frozenset({"L5", "L6", "EXT"}) if turn_class == OWNER_TURN else frozenset(),
                       asker=asker, conversation_id=chat, dpc_service=service)
+    ctx.tool_output_turn = TURN
     ctx._event_loop = asyncio.get_running_loop()  # the card's loop (tools.core)
     ctx.agent_event_loop = asyncio.get_running_loop()
     if rules is not None:
@@ -267,8 +273,9 @@ def _ctx(home, service, asker, *, turn_class=OTHER_NODE_TURN, chat="group-studio
     return ctx
 
 
-def _in_root(ctx, rel, data=FLAC):
-    f = ctx.agent_root / rel
+def _in_root(ctx, rel, data=FLAC, raw=False):
+    """Write a file where the mixed room still opens: this turn's tool results (raw: as given)."""
+    f = ctx.agent_root / (rel if raw else f"{TR}/{rel}")
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_bytes(data)
     return f
@@ -285,7 +292,7 @@ async def test_the_owner_asking_in_a_mixed_group_posts_through_the_group_send_as
     ctx = _ctx(home, service, MIKE)
     _in_root(ctx, "outputs/take.flac")
 
-    out = await _run(registry, {"path": "outputs/take.flac", "caption": "  the   take "}, ctx)
+    out = await _run(registry, {"path": TR + "/outputs/take.flac", "caption": "  the   take "}, ctx)
 
     assert service.cards == [], "the owner asked: no card"
     (sent,) = service.sent
@@ -304,7 +311,7 @@ async def test_the_owner_asking_in_a_mixed_group_posts_through_the_group_send_as
 async def test_a_take_posted_into_a_group_carries_its_music_block_to_the_send(registry, home, monkeypatch):
     service = _GroupService()
     ctx = _ctx(home, service, MIKE)
-    take = _in_root(ctx, "../../music/generated/take_1.flac")
+    take = _in_root(ctx, "../../music/generated/take_1.flac", raw=True)
 
     def fake_service_call(c, method, **kwargs):
         if method == "get_music_take":
@@ -336,7 +343,7 @@ async def test_a_foreign_asker_gets_the_owners_card_naming_the_file_size_type_an
     ctx = _ctx(home, service, FRIEND)
     _in_root(ctx, "outputs/take.flac")
 
-    out = await _run(registry, {"path": "outputs/take.flac", "caption": "for you"}, ctx)
+    out = await _run(registry, {"path": TR + "/outputs/take.flac", "caption": "for you"}, ctx)
 
     (card,) = service.cards
     assert card["task_type"] == "owner_approval" and card["tool"] == "chat_post_file"
@@ -353,7 +360,7 @@ async def test_a_foreign_asker_gets_the_owners_card_naming_the_file_size_type_an
 async def test_a_store_closed_to_the_groups_audience_is_refused_before_any_card(registry, home, asker):
     service = _GroupService("approve")
     ctx = _ctx(home, service, asker)
-    _in_root(ctx, "memory/notes.md", b"the owner's private notes")
+    _in_root(ctx, "memory/notes.md", b"the owner's private notes", raw=True)
 
     out = await _run(registry, {"path": "memory/notes.md"}, ctx)
 
@@ -368,8 +375,8 @@ async def test_the_allow_list_by_content_holds_in_a_group(registry, home):
     _in_root(ctx, "outputs/song.flac", b"MZ\x90\x00" + b"\x00" * 64)
     _in_root(ctx, "outputs/tool.exe", b"MZ\x90\x00")
 
-    renamed = await _run(registry, {"path": "outputs/song.flac"}, ctx)
-    program = await _run(registry, {"path": "outputs/tool.exe"}, ctx)
+    renamed = await _run(registry, {"path": TR + "/outputs/song.flac"}, ctx)
+    program = await _run(registry, {"path": TR + "/outputs/tool.exe"}, ctx)
 
     assert "chat_post_file refused" in renamed and "a program" in renamed
     assert "chat_post_file refused" in program and "not a type that may be posted" in program
@@ -382,7 +389,7 @@ async def test_a_file_over_the_group_transfer_limit_is_refused_with_the_limit_na
     ctx = _ctx(home, service, MIKE, rules={"file_transfer": {"max_size_mb": 0.001}})
     _in_root(ctx, "outputs/take.flac")
 
-    out = await _run(registry, {"path": "outputs/take.flac"}, ctx)
+    out = await _run(registry, {"path": TR + "/outputs/take.flac"}, ctx)
 
     assert "File too large" in out and "group file-transfer limit of 0.001 MB" in out
     assert service.sent == []
@@ -402,7 +409,7 @@ async def test_the_fifth_file_and_a_second_post_of_one_file_in_a_turn_are_refuse
     for i in range(5):
         _in_root(ctx, f"outputs/take{i}.flac", FLAC + bytes([i]))
 
-    outs = [await _run(registry, {"path": f"outputs/take{i}.flac"}, ctx) for i in (0, 0, 1, 2, 3, 4)]
+    outs = [await _run(registry, {"path": f"{TR}/outputs/take{i}.flac"}, ctx) for i in (0, 0, 1, 2, 3, 4)]
 
     assert "already posted into this group in this turn" in outs[1]
     assert "already posted 4 files" in outs[5]
@@ -420,7 +427,7 @@ async def test_a_send_the_group_refuses_frees_its_slot_and_says_why(registry, ho
     ctx = _ctx(home, service, MIKE)
     _in_root(ctx, "outputs/take.flac")
 
-    out = await _run(registry, {"path": "outputs/take.flac"}, ctx)
+    out = await _run(registry, {"path": TR + "/outputs/take.flac"}, ctx)
 
     assert "the group send refused the file: agent name not registered" in out
     assert ctx.posted_group_files == []
@@ -435,7 +442,7 @@ async def test_telegram_and_discord_are_still_refused_and_no_group_send_is_tried
     ctx.reply_telegram_chat_id = "5"
     _in_root(ctx, "outputs/take.flac")
 
-    out = await _run(registry, {"path": "outputs/take.flac"}, ctx)
+    out = await _run(registry, {"path": TR + "/outputs/take.flac"}, ctx)
 
     assert "came from Telegram" in out and service.sent == []
 
@@ -530,7 +537,7 @@ async def test_the_tool_holds_the_send_to_the_checked_copys_hash_and_size(regist
     ctx = _ctx(home, service, MIKE)
     _in_root(ctx, "outputs/take.flac")
 
-    await _run(registry, {"path": "outputs/take.flac"}, ctx)
+    await _run(registry, {"path": TR + "/outputs/take.flac"}, ctx)
 
     (sent,) = service.sent
     assert sent["expected_sha256"] == hashlib.sha256(FLAC).hexdigest()
@@ -550,7 +557,7 @@ async def test_a_file_changed_after_the_owners_card_is_not_posted(registry, home
 
     service.announce_schedule_approval_request = change_then_approve
 
-    out = await _run(registry, {"path": "outputs/take.flac"}, ctx)
+    out = await _run(registry, {"path": TR + "/outputs/take.flac"}, ctx)
 
     (card,) = service.cards
     assert "sha256" in card["details"]
@@ -566,7 +573,7 @@ async def test_the_file_the_owners_card_showed_is_posted(registry, home):
     ctx = _ctx(home, service, FRIEND)
     _in_root(ctx, "outputs/take.flac")
 
-    out = await _run(registry, {"path": "outputs/take.flac"}, ctx)
+    out = await _run(registry, {"path": TR + "/outputs/take.flac"}, ctx)
 
     (card,) = service.cards
     assert hashlib.sha256(FLAC).hexdigest()[:16] in card["details"]
@@ -596,8 +603,8 @@ async def test_the_same_content_under_another_path_is_posted_once_per_turn(regis
     _in_root(ctx, "outputs/take.flac")
     _in_root(ctx, "outputs/copy/take.flac")
 
-    first = await _run(registry, {"path": "outputs/take.flac"}, ctx)
-    second = await _run(registry, {"path": "outputs/copy/take.flac"}, ctx)
+    first = await _run(registry, {"path": TR + "/outputs/take.flac"}, ctx)
+    second = await _run(registry, {"path": TR + "/outputs/copy/take.flac"}, ctx)
 
     assert "Posted take.flac" in first
     assert "already posted into this group in this turn (the same content)" in second
@@ -612,8 +619,8 @@ async def test_a_turn_is_held_to_its_total_bytes_across_files(registry, home, mo
     _in_root(ctx, "outputs/take0.flac", FLAC + b"0")
     _in_root(ctx, "outputs/take1.flac", FLAC + b"1")
 
-    first = await _run(registry, {"path": "outputs/take0.flac"}, ctx)
-    second = await _run(registry, {"path": "outputs/take1.flac"}, ctx)
+    first = await _run(registry, {"path": TR + "/outputs/take0.flac"}, ctx)
+    second = await _run(registry, {"path": TR + "/outputs/take1.flac"}, ctx)
 
     assert "Posted take0.flac" in first
     assert "the most one turn may post in all" in second
