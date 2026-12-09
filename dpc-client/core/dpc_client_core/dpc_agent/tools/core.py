@@ -264,9 +264,33 @@ def note_non_owner_open(ctx: ToolContext, resolved: Path, how: str = "opened") -
              ctx.agent_root.name, getattr(ctx, "message_source", None))
 
 
+def owner_setting_reason(resolved: Path) -> Optional[str]:
+    """Why an agent may not change this file on any turn, or None (ADR-049, Zcode #120):
+    the firewall's rules and a chat's settings.json, which holds the chat's audience
+    mark. Only the owner sets those; the owner's own turn does not change that, since
+    the turn is the agent's, not the owner's hand."""
+    try:
+        home = _dpc_home().resolve()
+        target = resolved.resolve()
+    except (OSError, ValueError):
+        return None
+    import os
+    def same(a: Path, b: Path) -> bool:
+        return os.path.normcase(str(a)) == os.path.normcase(str(b))
+    if same(target, home / "privacy_rules.json"):
+        return f"{target} holds the firewall's rules, which only the owner changes"
+    if (os.path.normcase(target.name) == os.path.normcase("settings.json")
+            and same(target.parent.parent, home / "conversations")):
+        return (f"{target} holds a chat's settings, its audience mark among them, which only "
+                f"the owner changes")
+    return None
+
+
 def gate_path(ctx: ToolContext, resolved: Path, how: str = "opened") -> Path:
     """`resolved` if this turn may open it (noting a non-owner open), else PermissionError."""
     reason = closed_to_this_turn(ctx, resolved)
+    if not reason and how in ("wrote", "deleted"):
+        reason = owner_setting_reason(resolved)
     if reason:
         agent_id = getattr(getattr(ctx, "agent_root", None), "name", None) or "unknown"
         record_and_log(

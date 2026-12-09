@@ -6274,6 +6274,9 @@ async def browse_page(
         Page content as markdown
     """
     if use_auth:
+        room = _room_login_refusal(ctx, "browse_page")
+        if room:
+            return room
         # Contract: ctx.agent_root is ~/.dpc/agents/{agent_id}/ (see
         # dpc_agent.utils.get_agent_root). Last path component IS the
         # agent_id. If the agent storage layout changes, this derivation
@@ -6970,6 +6973,24 @@ def _reevaluates_mark(handler):
     return wrapper
 
 
+def _room_login_refusal(ctx: ToolContext, tool: str, session: Any = None) -> Optional[str]:
+    """Why a tool may not act under the owner's login in this room, or None (ADR-049
+    Decision 9): in a group where a node that is not one of the owner's is present, a window
+    logged in as the owner (a scoped, not anonymous session) is neither read nor driven,
+    whoever asked and whatever the chat's audience mark says. `session` None means the call
+    itself would log in (browse_page with use_auth)."""
+    if session is not None and (not getattr(session, "_etld1s", None)
+                                or getattr(session, "_anonymous", False)):
+        return None
+    from ..owner_approval import is_multi_node_group
+    if not is_multi_node_group(ctx):
+        return None
+    log.info("%s refused: a node that is not the owner's is in this room, and the page is "
+             "logged in as the owner", tool)
+    return (f"⚠️ {tool} was not run: another person's node is in this chat, and nothing logged "
+            f"in as the owner is used here, whoever asks. Use it in a chat of the owner's own.")
+
+
 def _owner_page_refusal(ctx: ToolContext, session: Any, tool: str) -> Optional[str]:
     """Why a read-only tool may not read this page for this turn's asker, or None (Zcode #154).
 
@@ -6981,6 +7002,9 @@ def _owner_page_refusal(ctx: ToolContext, session: Any, tool: str) -> Optional[s
     approval for it (Zcode #176)."""
     if not getattr(session, "_etld1s", None) or getattr(session, "_anonymous", False):
         return None
+    room = _room_login_refusal(ctx, tool, session)
+    if room:
+        return room
     from ..owner_approval import asker_is_owner, turn_asker
     if asker_is_owner(ctx):
         return None
@@ -7118,6 +7142,9 @@ async def browser_navigate(ctx: ToolContext, url: str) -> str:
     session = _get_session_or_error(agent_id)
     if session is None:
         return _NO_SESSION_MSG
+    room = _room_login_refusal(ctx, "browser_navigate", session)
+    if room:
+        return room
     lock = _get_session_lock(agent_id)
     async with lock:
         try:
@@ -7207,6 +7234,9 @@ async def browser_scroll(
     session = _get_session_or_error(agent_id)
     if session is None:
         return _NO_SESSION_MSG
+    room = _room_login_refusal(ctx, "browser_scroll", session)
+    if room:
+        return room
     lock = _get_session_lock(agent_id)
     async with lock:
         try:
@@ -7232,6 +7262,9 @@ async def browser_click(
     session = _get_session_or_error(agent_id)
     if session is None:
         return _NO_SESSION_MSG
+    room = _room_login_refusal(ctx, "browser_click", session)
+    if room:
+        return room
     lock = _get_session_lock(agent_id)
     async with lock:
         try:
@@ -7287,6 +7320,9 @@ async def browser_fill(
     session = _get_session_or_error(agent_id)
     if session is None:
         return _NO_SESSION_MSG
+    room = _room_login_refusal(ctx, "browser_fill", session)
+    if room:
+        return room
     lock = _get_session_lock(agent_id)
     async with lock:
         try:
@@ -7414,6 +7450,9 @@ async def browser_select(
     session = _get_session_or_error(agent_id)
     if session is None:
         return _NO_SESSION_MSG
+    room = _room_login_refusal(ctx, "browser_select", session)
+    if room:
+        return room
     named_by = {"value": value, "label": label, "index": index}
     given = [name for name in _SELECT_CRITERIA if named_by[name] is not None]
     if len(given) != 1:
@@ -7450,6 +7489,9 @@ async def browser_wait_for(
     session = _get_session_or_error(agent_id)
     if session is None:
         return _NO_SESSION_MSG
+    room = _room_login_refusal(ctx, "browser_wait_for", session)
+    if room:
+        return room
     lock = _get_session_lock(agent_id)
     async with lock:
         try:
@@ -7796,6 +7838,9 @@ async def browser_download(
     session = _get_session_or_error(agent_id)
     if session is None:
         return _NO_SESSION_MSG
+    room = _room_login_refusal(ctx, "browser_download", session)
+    if room:
+        return room
     try:
         target_dir = _resolve_download_dir(ctx, directory)
     except (PermissionError, ValueError, OSError) as e:

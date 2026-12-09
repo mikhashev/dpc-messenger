@@ -248,9 +248,9 @@ path, ref, file or name that starts with `-` and put a path after `--`.
 
 **Since ADR-049 Decision 4** the chat's own folder, `chats/<conversation_id>/`, opens there too.
 
-**Cost.** In a group with another node the agent cannot read, write or run anything in its
-own folder; a report made in a 1:1 chat reaches that group only through the owner. Which
-folder of the agent's a group may open, by its node categories, is ADR-049's.
+**Cost.** In a group with another node the agent reads, writes and runs nothing in its own
+folder outside its tool results and, since ADR-049, its chat folder; a report made in a 1:1
+chat reaches that group only through the owner.
 
 ## Scope
 

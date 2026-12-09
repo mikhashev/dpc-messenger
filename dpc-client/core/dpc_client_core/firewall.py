@@ -2796,6 +2796,11 @@ class ContextFirewall:
                                     continue
                                 if action not in ['allow', 'deny']:
                                     errors.append(f"Invalid action for node '{node_id}': '{resource_path} = {action}' (should be 'allow' or 'deny')")
+                                # A node's entry is the one way to narrow a node group for one
+                                # node; a typo in it would narrow nothing (Zcode #120).
+                                agent_entry = _agent_entry_error(resource_path)
+                                if agent_entry:
+                                    errors.append(f"Node '{node_id}': {agent_entry}")
 
             # Validate groups section
             if 'groups' in config_dict:

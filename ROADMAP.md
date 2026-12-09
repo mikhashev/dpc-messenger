@@ -27,15 +27,15 @@ measured both from git and found the number had no source.
 
 | axis | decisions | board entries | awaiting observation |
 |---|---|---|---|
-| **collective** | ADR-031 accepted · ADR-032 accepted · ADR-036 accepted · ADR-037 accepted · ADR-038 accepted · ADR-042 accepted · ADR-047 accepted · ADR-048 accepted · ADR-049 accepted · ADR-050 proposed · ADR-051 accepted · ADR-053 accepted · ADR-054 accepted · ADR-056 implemented | 287 | 97 |
+| **collective** | ADR-031 accepted · ADR-032 accepted · ADR-036 accepted · ADR-037 accepted · ADR-038 accepted · ADR-042 accepted · ADR-047 accepted · ADR-048 accepted · ADR-049 accepted · ADR-050 proposed · ADR-051 accepted · ADR-053 accepted · ADR-054 accepted · ADR-056 implemented | 295 | 101 |
 | **knowledge** | ADR-028 accepted · ADR-029 accepted · ADR-030 implemented · ADR-033 implemented · ADR-034 accepted · ADR-043 proposed · ADR-045 accepted · ADR-046 accepted · ADR-048 accepted · ADR-051 accepted · ADR-056 implemented | 280 | 67 |
 | **network** | ADR-040 accepted · ADR-041 accepted · ADR-044 implemented · ADR-045 accepted · ADR-046 accepted · ADR-047 accepted · ADR-050 proposed · ADR-052 implemented · ADR-053 accepted · ADR-054 accepted | 438 | 103 |
-| **honesty** | ADR-027 proposed · ADR-039 accepted · ADR-041 accepted · ADR-042 accepted · ADR-049 accepted · ADR-055 accepted | 474 | 110 |
+| **honesty** | ADR-027 proposed · ADR-039 accepted · ADR-041 accepted · ADR-042 accepted · ADR-049 accepted · ADR-055 accepted | 482 | 114 |
 | **reach** | ADR-035 accepted · ADR-043 proposed | 160 | 44 |
 
-**Observation debt: 384 under an axis + 19 in entries that carry none = 403.** Work finished and never seen working; per axis it says which direction is running ahead of its evidence.
+**Observation debt: 388 under an axis + 19 in entries that carry none = 407.** Work finished and never seen working; per axis it says which direction is running ahead of its evidence.
 
-Not yet placed: 130 of 1617 board entries carry no axis, and a guessed one would report coverage this does not have.
+Not yet placed: 130 of 1625 board entries carry no axis, and a guessed one would report coverage this does not have.
 
 Rendered from `docs/decisions/*.md` front matter and `backlog.md`. Nothing here is written by hand; correct it at the source and re-run `uv run python tools/backlog/build.py --roadmap`.
 
@@ -204,12 +204,12 @@ External Agent Bridge validates that non-embedded AI can participate as a full t
 
 | # | Feature | Complexity | Description |
 |---|---------|------------|-------------|
-| 1 | **Persistent Team Management** | Medium | Team objects (`~/.dpc/teams.json`), UI sidebar, auto-firewall integration |
-| 2 | **Team Firewall Presets** | Low | Pre-configured policies (Work Team, Study Group, Full Trust) |
+| 1 | **Persistent Team Management** | — | Dropped by [ADR-049](docs/decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md): there is no team object. What the owner shares with whom is a node group's rights (`node_groups`, `groups.<node group>`), and the work happens in chat groups |
+| 2 | **Team Firewall Presets** | Low | A preset is a named set of a node group's rights ([ADR-049](docs/decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md), Decision 3): which memory layers (`memory_layers:<layer>`) and shared skills (`skills:shareable`) open to its members, beside its `personal.json` rules |
 | 3 | **Team Invite & Onboarding** | Medium | Short-lived invite codes, QR sharing, auto-connect workflow |
-| 4 | **Group knowledge** (was Team Knowledge Repository) | High | Replaced by [ADR-056](docs/decisions/056-a-groups-approved-knowledge-commit-is-kept-beside-its-history.md): a commit approved in a group is kept in that group's folder, `conversations/<group folder>/knowledge/`, on each member node, listed in Group Settings with Show in folder. No team object and no separate sync protocol: each node writes the commit it voted on. What a team is stays open |
+| 4 | **Group knowledge** (was Team Knowledge Repository) | High | Replaced by [ADR-056](docs/decisions/056-a-groups-approved-knowledge-commit-is-kept-beside-its-history.md): a commit approved in a group is kept in that group's folder, `conversations/<group folder>/knowledge/`, on each member node, listed in Group Settings with Show in folder. No team object and no separate sync protocol: each node writes the commit it voted on. There is no team object ([ADR-049](docs/decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md)) |
 | 5 | **Knowledge Commit Templates** | Low | Pre-defined formats (Meeting Notes, Decisions, Postmortems) |
-| 6 | **Team AI Assistants** | Medium | Agents reading a group's collective knowledge: built as group knowledge ([ADR-056](docs/decisions/056-a-groups-approved-knowledge-commit-is-kept-beside-its-history.md)), read by the group's own turns and, with `include_group_knowledge`, the owner's; no `team_id` |
+| 6 | **Team AI Assistants** | Medium | Agents reading a group's collective knowledge: built as group knowledge ([ADR-056](docs/decisions/056-a-groups-approved-knowledge-commit-is-kept-beside-its-history.md)), read by the group's own turns and, with `include_group_knowledge`, the owner's; no `team_id`, since there is no team object (ADR-049) |
 | 7 | **Team Compute Pools** | Medium | Auto-discovery, load balancing, "Team Compute" panel |
 | 8 | **DPC Agent Team Integration** | Medium | Agent tasks across team context, multi-peer coordination |
 | 9 | **Shared Knowledge Search** | Medium | P2P knowledge query between trusted peers — stateless pull model reusing shared inference pattern. ADR-017 accepted, research complete. Graph federation (ADR-024 Phase 3) extends to subgraph query shipping. See `ideas/dpc-research/p2p-knowledge-discovery/` |

@@ -106,9 +106,9 @@ agent does for that group.
    | 1:1 with an agent, the owner's Telegram, an external agent | owner | all |
    | personal group (every member this node or an own node), or a group marked `private` | owner | all |
    | group with another node, or a group marked `shared` | other node | Decision 3 |
-   | Discord bridge | other node | Decision 3 |
+   | Discord bridge | other node | none: Discord users are in no node group, whatever the marks (stricter than ADR-048, which opened the layers marked `shared`) |
    | a stranger's Telegram, Discord, no source | stranger | none |
-   | 1:1 with another person's node | other node | Decision 3 |
+   | 1:1 with another person's node | — | no agent turn runs there today (no such message source); if one is added it takes the other-node class and Decision 3 |
 
 2. **The chat's `audience` mark.** In Group Settings, stored in the chat's `settings.json` beside
    `live_history_boundary`, so `GROUP_SYNC` never carries or changes it (a test sends one with
@@ -131,7 +131,9 @@ agent does for that group.
    id `conversation_paths.resolve_store_dir` uses, so a renamed group keeps one folder (Ark #106).
    On a turn of the other-node class it is the one folder of the sandbox that opens, besides the
    turn's own tool results, for reading and writing; `chat_post_file` posts from it. What the
-   agent made elsewhere reaches the group only through the owner.
+   agent made elsewhere reaches the group only through the owner. Whether the agent can use the
+   folder there depends on its tools too: with no profile of its own, `write_file` and
+   `chat_post_file` are not offered on such a turn (Zcode #120).
 5. **What the agent writes stays with its chat.** The scratchpad, the dialogue summary, the
    deferred tasks and the recent tools/progress/events lines are kept per chat, with one common
    part written only on the owner's turns (the 2026-10-26 sketch on the scratchpad card). A chat of

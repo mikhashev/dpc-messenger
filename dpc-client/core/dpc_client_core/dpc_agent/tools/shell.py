@@ -2920,6 +2920,26 @@ def _closed_path_candidates(word: str, here: str, windows: bool) -> list:
         return []
 
 
+def _named_owner_setting(command: str, cwd: str, ctx: ToolContext, reason_of) -> str:
+    """The first owner-only setting a command names by a literal path, as a refusal, or ""."""
+    windows = _on_windows()
+    base = os.path.expanduser(cwd) if cwd else str(Path(ctx.agent_root).resolve())
+    env = _child_environment()
+    walk = _Cwd(base)
+    for segment in (seg.strip() for seg in _split_segments(_normalize_command(command))):
+        here = walk.here
+        view = _expand_for_path_check(segment, env, windows, here)
+        for word in view.words:
+            for target in _closed_path_candidates(word.text, here, windows):
+                why = reason_of(target)
+                if why:
+                    return why + "; read it with read_file"
+        move = _cd_move(view.text)
+        if move is not None and not (windows and _is_bare_cd(view.text)):
+            walk.apply(move)
+    return ""
+
+
 def _closed_shell_path(ctx: ToolContext, command: str, cwd: str = "") -> str:
     """Why this command may not run on this turn because it names a path the turn may not
     open (ADR-053 2.7, ADR-048), or "".
@@ -2930,9 +2950,15 @@ def _closed_shell_path(ctx: ToolContext, command: str, cwd: str = "") -> str:
     extended path: an ungranted one is the sandbox gate's (Tier 1) to answer. Not inside
     `validate_extended_path`: Active Recall reaches that with a context that has no source
     (`DpcAgent._extended_path_allowed`), and a turn check there would drop its hits."""
-    from .core import _not_owner, closed_to_this_turn, _dpc_home
+    from .core import _not_owner, closed_to_this_turn, _dpc_home, owner_setting_reason
     if ctx is None:
         return ""
+    # The firewall's rules and a chat's settings.json are the owner's to change, on every
+    # turn (ADR-049, Zcode #120): a command naming one is refused, read or write alike,
+    # since a command cannot be told a read from a write; read_file still reads them.
+    setting = _named_owner_setting(command, cwd, ctx, owner_setting_reason)
+    if setting:
+        return setting
     # A group's knowledge folder is closed to a turn that may not read that group,
     # whatever its class (ADR-056 Decision 7); a bare context computed no open groups.
     open_groups = getattr(ctx, "open_groups", None)

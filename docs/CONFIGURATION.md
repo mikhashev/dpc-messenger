@@ -2114,6 +2114,29 @@ This section moved here from `CLAUDE.md` on 2026-11-15. Access control file form
 }
 ```
 
+### A node group's rights over the agents' memory and skills (ADR-049)
+
+Beside its `personal.json:` rules, a node group's rules under `groups.<node group>` hold two
+entries for this node's agents. `"memory_layers:L5"`, `"memory_layers:L6"` and
+`"memory_layers:EXT"` set to `allow` open that layer, in a chat group holding a member of the
+node group, of every agent whose own mark (`agent_profiles.<id>.memory.layer_audience`) is
+`shared`. `"skills:shareable": "allow"` is to open the skills marked `sharing.shareable: true`
+(ADR-049 Decision 6, not built yet: the entry is accepted on save and does nothing so far).
+In a room with several other nodes a layer opens only when every node group of every one of
+them allows it; the owner's own node group (`own_node_group`) takes no part, a node in no
+node group opens nothing, and the same entries under `nodes.<id>` can only narrow (`deny`).
+
+```json
+"node_groups": {"colleagues": ["dpc-node-colleague-1"]},
+"groups": {"colleagues": {"memory_layers:L6": "allow", "skills:shareable": "allow"}},
+"nodes": {"dpc-node-colleague-1": {"memory_layers:L6": "deny"}}
+```
+
+Saving refuses a `groups.<name>` with no node group of that name in `node_groups` (a typo used
+to close everything without a word), a `memory_layers:` entry naming no layer and a `skills:`
+entry other than `skills:shareable`, under `groups` and under `nodes` alike. The agent itself
+writes neither this file nor a chat's `settings.json`, on any turn.
+
 ### `blocked_nodes` keeps a node out, and wins over every allow
 
 A node id in it gets no

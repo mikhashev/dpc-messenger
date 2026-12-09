@@ -9,6 +9,10 @@
 - The local wake line read a stored `is_owner`; it now computes the verdict from the node.
 - A schedule from a turn with no task id dropped its wake address; it now answers in the
   turn's conversation, or is refused when the turn has neither.
+
+Since ADR-049 Decision 9 (2026-12-09) nothing logged in as the owner is used in a group with
+another person's node, whoever asks; the foreign asker here is a stranger's Telegram turn,
+the one door where the owner's approval of such a page still applies.
 """
 import json
 import logging
@@ -19,7 +23,7 @@ import pytest
 
 from dpc_client_core.dpc_agent import loop as agent_loop
 from dpc_client_core.dpc_agent.agent import (
-    ASKER_HUMAN, OTHER_NODE_TURN, Asker, DpcAgent,
+    ASKER_HUMAN, OTHER_NODE_TURN, STRANGER_TURN, Asker, DpcAgent,
 )
 from dpc_client_core.dpc_agent.tools import browser
 from dpc_client_core.dpc_agent.tools import core as tools_core
@@ -35,7 +39,7 @@ def _ctx(tmp_path, asker):
     if asker.is_owner:
         return ToolContext(agent_root=root, message_source="ui", turn_class="owner",
                            open_layers=frozenset({"L5", "L6", "EXT"}), asker=asker)
-    return ToolContext(agent_root=root, message_source="group", turn_class=OTHER_NODE_TURN,
+    return ToolContext(agent_root=root, message_source="telegram", turn_class=STRANGER_TURN,
                        open_layers=frozenset(), asker=asker)
 
 

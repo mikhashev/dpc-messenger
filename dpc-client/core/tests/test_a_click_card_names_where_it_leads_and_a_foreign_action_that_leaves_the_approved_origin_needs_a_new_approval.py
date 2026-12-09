@@ -6,12 +6,16 @@
 - After an action that moved the page, the per-navigation mark is re-read: a foreign turn's
   action that left the origin the owner approved needs a fresh approval before the page can
   be read; the owner's own action resets the mark as owner.
+
+Since ADR-049 Decision 9 (2026-12-09) nothing logged in as the owner is used in a group with
+another person's node, whoever asks; the foreign asker here is a stranger's Telegram turn,
+the one door where the owner's approval of such a page still applies.
 """
 from concurrent.futures import Future
 
 import pytest
 
-from dpc_client_core.dpc_agent.agent import ASKER_HUMAN, OTHER_NODE_TURN, Asker
+from dpc_client_core.dpc_agent.agent import ASKER_HUMAN, OTHER_NODE_TURN, STRANGER_TURN, Asker
 from dpc_client_core.dpc_agent.tools import browser
 from dpc_client_core.dpc_agent.tools.registry import ToolContext
 
@@ -27,7 +31,7 @@ def _ctx(tmp_path, asker):
     if asker.is_owner:
         return ToolContext(agent_root=root, message_source="ui", turn_class="owner",
                            open_layers=frozenset({"L5", "L6", "EXT"}), asker=asker)
-    return ToolContext(agent_root=root, message_source="group", turn_class=OTHER_NODE_TURN,
+    return ToolContext(agent_root=root, message_source="telegram", turn_class=STRANGER_TURN,
                        open_layers=frozenset(), asker=asker)
 
 

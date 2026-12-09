@@ -632,3 +632,18 @@ def test_the_per_turn_total_is_200_mb_and_the_tool_says_so():
     assert chat_files.MAX_BYTES_PER_TURN == 200 * 1024 * 1024
     (entry,) = chat_files.get_tools()
     assert "200 MB in all per turn" in entry.schema["description"]
+
+
+@pytest.mark.asyncio
+async def test_a_file_in_the_chats_own_folder_is_posted_and_one_in_another_chats_is_not(registry, home):
+    """ADR-049 Decision 4: chats/<conversation_id>/ is what a mixed room makes and posts from."""
+    service = _GroupService()
+    ctx = _ctx(home, service, MIKE)
+    _in_root(ctx, "chats/group-studio/take.flac", raw=True)
+    _in_root(ctx, "chats/group-other/take.flac", raw=True)
+
+    out = await _run(registry, {"path": "chats/group-studio/take.flac"}, ctx)
+    assert "Posted take.flac" in out and len(service.sent) == 1
+
+    refused = await _run(registry, {"path": "chats/group-other/take.flac"}, ctx)
+    assert refused.startswith("⚠️") and len(service.sent) == 1

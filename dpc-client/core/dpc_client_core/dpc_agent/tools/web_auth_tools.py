@@ -41,6 +41,12 @@ async def list_auth_domains(ctx: ToolContext) -> str:
     # agent_id. If the agent storage layout changes, this derivation
     # must move to a helper there — track via grep on `agent_root.name`.
     # (Same contract as browser.browse_page use_auth path.)
+    # Which sites the agent can open as the owner is not told in a room with another
+    # person's node, whoever asks (ADR-049 Decision 9).
+    from .browser import _room_login_refusal
+    room = _room_login_refusal(ctx, "list_auth_domains")
+    if room:
+        return room
     agent_id = ctx.agent_root.name
 
     # Lazy import so the tool module stays importable when web_auth's
