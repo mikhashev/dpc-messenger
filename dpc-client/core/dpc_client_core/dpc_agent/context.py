@@ -149,6 +149,11 @@ def _build_user_content(task: Dict[str, Any]) -> Any:
     return parts
 
 
+# The prompt a turn with L5 closed reads in place of memory/system_prompt.md (ADR-049
+# Decision 7, the name by the review's consensus, 2026-12-09).
+SHARED_SYSTEM_PROMPT_FILE = "system_prompt.shared.md"
+
+
 def _deferred_tasks_digest(agent_root: pathlib.Path, *, limit: int = 5,
                            only_conversation: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
     """Pending wake-ups this agent has queued for itself, newest deadline first.
@@ -1300,11 +1305,13 @@ def build_llm_messages(
     MAX_SYSTEM_PROMPT_BYTES = 100_000
     if system_prompt is None:
         custom_prompt_path = agent_root / "memory" / "system_prompt.md"
-        # It is L5 (ADR-048 Decision 1 names it), so a turn with L5 closed takes the
-        # default prompt: Warren's own read whole in a group with another node (Zcode #71).
-        # A separate prompt for such turns is ADR-049's (Mike #78, answer 2).
+        # It is L5 (ADR-048 Decision 1 names it), so a turn with L5 closed does not read
+        # it: Warren's own was read whole in a group with another node (Zcode #71). Such a
+        # turn reads memory/system_prompt.shared.md instead, when there is one, and the
+        # default prompt otherwise (ADR-049 Decision 7); the two are alternatives, never
+        # joined.
         if open_layers is not None and "L5" not in open_layers:
-            custom_prompt_path = None
+            custom_prompt_path = agent_root / "memory" / SHARED_SYSTEM_PROMPT_FILE
         if custom_prompt_path is not None and custom_prompt_path.exists():
             try:
                 size = custom_prompt_path.stat().st_size

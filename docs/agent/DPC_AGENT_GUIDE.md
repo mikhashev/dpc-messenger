@@ -577,7 +577,10 @@ All agent data is stored in `~/.dpc/agents/{agent_id}/`:
 │   ├── memory/
 │   │   ├── scratchpad.md         # Working memory
 │   │   ├── identity.md           # Self-understanding
-│   │   └── dialogue_summary.md   # Conversation summaries
+│   │   ├── dialogue_summary.md   # Conversation summaries
+│   │   ├── system_prompt.md      # Optional own prompt; read only where L5 is open (ADR-048)
+│   │   └── system_prompt.shared.md  # Optional prompt for turns with L5 closed (ADR-049)
+│   ├── chats/<conversation_id>/   # A chat's own folder; the only one a group with another node opens (ADR-049)
 │   ├── knowledge/                 # Knowledge base
 │   │   ├── _index.md             # Topic index
 │   │   └── [topic].md            # Topic files
