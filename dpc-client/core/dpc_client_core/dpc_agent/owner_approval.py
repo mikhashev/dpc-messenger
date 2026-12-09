@@ -180,6 +180,8 @@ def is_multi_node_group(ctx: Any) -> bool:
             own_nodes = frozenset(own_fn()[1] or ())
         except Exception:
             own_nodes = frozenset()
+    # The roster, not the chat's audience mark: the owner's logged-in tools follow who is
+    # in the room (ADR-049 Decision 9), so no audience is passed.
     return turn_class("group", group, this_node, own_nodes) != OWNER_TURN
 
 

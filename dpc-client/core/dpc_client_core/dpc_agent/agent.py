@@ -92,26 +92,18 @@ _CLASS_NOT_GIVEN = object()     # _get_allowed_tools: classify the turn itself
 
 def turn_class(message_source: Optional[str], group: Optional[Any] = None,
                this_node_id: Optional[str] = None,
-               own_nodes: Optional[Any] = None) -> str:
+               own_nodes: Optional[Any] = None,
+               audience: Optional[str] = None) -> str:
     """Whose turn this is: OWNER_TURN, OTHER_NODE_TURN or STRANGER_TURN.
 
-    A group is the owner's only when every member is this node or one of its own
-    nodes and it is not a Discord bridge. The class comes from the members, not
-    from who wrote the mention: the answer goes to all of them. An empty roster or
-    a group that cannot be found is never the owner's.
+    The class of the chat's kind (ADR-049 Decision 1, `chat_kind`): a group is the
+    owner's when its `audience` mark says `private`, or, unmarked, when every member is
+    this node or one of its own nodes; never when it is a Discord bridge. Without a mark
+    the class comes from the members, not from who wrote the mention: the answer goes to
+    all of them. An empty roster or a group that cannot be found is never the owner's.
     """
-    if is_owner_caller(message_source):
-        return OWNER_TURN
-    if message_source != "group":
-        return STRANGER_TURN
-    if group is None or getattr(group, "is_discord_bridge", False) or not this_node_id:
-        return OTHER_NODE_TURN
-    members = set(getattr(group, "members", None) or [])
-    if not members:
-        return OTHER_NODE_TURN
-    if members <= {this_node_id} | set(own_nodes or ()):
-        return OWNER_TURN
-    return OTHER_NODE_TURN
+    from .chat_kind import chat_kind, class_of_kind
+    return class_of_kind(chat_kind(message_source, group, this_node_id, own_nodes, audience))
 
 
 def layer_audience(memory_settings: Optional[Dict[str, Any]]) -> Dict[str, str]:
@@ -566,14 +558,17 @@ class DpcAgent:
         """(turn class, open layers) of a turn, from its source, its conversation's
         members and this agent's marks, read now (a save applies to the next turn)."""
         group = None
+        audience = None
         if message_source == "group" and conversation_id:
             gm = getattr(getattr(self, "_service", None), "group_manager", None)
             try:
                 group = gm.get_group(conversation_id) if gm is not None else None
             except Exception:
                 group = None
+            from .chat_kind import chat_audience
+            audience = chat_audience(conversation_id)
         _name, own, _why = self._own_nodes()
-        cls = turn_class(message_source, group, self._this_node_id(), own)
+        cls = turn_class(message_source, group, self._this_node_id(), own, audience)
         return cls, open_layers(cls, layer_audience(self._memory_settings()))
 
     def open_groups(self, message_source: Optional[str],
@@ -658,15 +653,20 @@ class DpcAgent:
             gm = getattr(getattr(self, "_service", None), "group_manager", None)
             groups = list(gm.get_all_groups()) if gm is not None else []
             own_groups, other_groups = [], []
+            from .chat_kind import chat_audience
             for g in groups:
-                cls = turn_class("group", g, this_node, own)
+                audience = chat_audience(g.group_id)
+                cls = turn_class("group", g, this_node, own, audience)
                 label = f"{g.group_id} ({getattr(g, 'name', '') or '-'}"
                 if cls == OWNER_TURN:
-                    own_groups.append(label + ": every member is this node"
-                                      + (f" or in '{name}')" if own else ")"))
+                    own_groups.append(label + (": marked private)" if audience == "private" else
+                                               ": every member is this node"
+                                               + (f" or in '{name}')" if own else ")")))
                 else:
                     if getattr(g, "is_discord_bridge", False):
                         reason = "a Discord bridge"
+                    elif audience == "shared":
+                        reason = "marked shared"
                     elif not g.members:
                         reason = "no members"
                     elif not this_node:

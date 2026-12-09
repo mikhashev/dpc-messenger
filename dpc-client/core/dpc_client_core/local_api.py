@@ -313,6 +313,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "get_group_chat_context",  # the external agent's bridge
     "update_group_topic",
     "set_group_reasoning_effort",
+    "get_group_audience",  # ADR-049: the chat's kind and its local audience mark
+    "set_group_audience",
     # Knowledge
     "vote_knowledge_commit",
     # Group knowledge (ADR-056): a member reads its group's approved commits

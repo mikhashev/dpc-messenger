@@ -9793,6 +9793,51 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         })
         return {"status": "success", "reasoning_effort": effort}
 
+    def _group_chat_kind(self, group_id: str) -> Dict[str, Any]:
+        """The group's kind for this node's owner, by the first agent's own node group
+        when one is set (ADR-049 Decision 1); the mark as stored."""
+        from .dpc_agent.chat_kind import chat_audience, chat_kind
+        group = self.group_manager.get_group(group_id)
+        audience = chat_audience(group_id)
+        own: frozenset = frozenset()
+        try:
+            name = None
+            rules = getattr(self.firewall, "rules", None) or {}
+            for profile in (rules.get("agent_profiles") or {}).values():
+                name = ((profile or {}).get("memory") or {}).get("own_node_group") if isinstance(profile, dict) else None
+                if name:
+                    break
+            if name:
+                own = frozenset((getattr(self.firewall, "node_groups", None) or {}).get(name) or ())
+        except Exception:
+            own = frozenset()
+        this_node = getattr(self.group_manager, "node_id", None) or getattr(self.p2p_manager, "node_id", None)
+        return {"kind": chat_kind("group", group, this_node, own, audience), "audience": audience}
+
+    async def get_group_audience(self, group_id: str) -> Dict[str, Any]:
+        """The group's audience mark (`private`, `shared` or None) and the kind it gives."""
+        if not self.group_manager.get_group(group_id):
+            return {"status": "error", "message": f"Group {group_id} not found"}
+        return {"status": "success", **self._group_chat_kind(group_id)}
+
+    async def set_group_audience(self, group_id: str, audience: Optional[str] = None) -> Dict[str, Any]:
+        """Set the group's audience mark on this node only (ADR-049 Decision 2): `private`
+        (the owner's class, every layer), `shared` (a group with other nodes), or empty to
+        let the roster decide. Kept in the chat's settings.json, never synced."""
+        from .dpc_agent.chat_kind import AUDIENCE_VALUES, set_chat_audience
+        if not self.group_manager.get_group(group_id):
+            return {"status": "error", "message": f"Group {group_id} not found"}
+        value = (audience or "").strip().lower() or None
+        if value is not None and value not in AUDIENCE_VALUES:
+            return {"status": "error", "message": f"Invalid audience: {audience}"}
+        try:
+            set_chat_audience(group_id, value)
+        except (OSError, ValueError) as e:
+            return {"status": "error", "message": f"Failed to set audience: {e}"}
+        result = self._group_chat_kind(group_id)
+        await self.local_api.broadcast_event("group_updated", {"group_id": group_id, **result})
+        return {"status": "success", **result}
+
     async def leave_group(self, group_id: str) -> Dict[str, Any]:
         """Leave a group and notify remaining members."""
         try:
