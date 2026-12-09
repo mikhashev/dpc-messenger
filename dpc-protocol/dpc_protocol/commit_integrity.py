@@ -357,11 +357,35 @@ def parse_markdown_with_frontmatter(markdown_path: Path) -> Tuple[Dict[str, Any]
     frontmatter = {}
     current_key = None
     current_list = None
+    # A top-level `key:` with nothing after it: the writer puts signatures,
+    # participants, approved_by and group as a block under such a line. Its
+    # first indented line says whether the block is a mapping or a list; a
+    # top-level line in its place means the value was empty (`parent_commit: `).
+    pending = None
 
     for line in frontmatter_text.split('\n'):
         line = line.rstrip()
 
         if not line or line.startswith('#'):
+            continue
+
+        if pending is not None:
+            if line.startswith(' '):
+                stripped = line.strip()
+                frontmatter[pending] = [] if stripped == '[]' or stripped.startswith('- ') else {}
+                current_key = pending
+                current_list = frontmatter[pending] if isinstance(frontmatter[pending], list) else None
+                pending = None
+                if stripped in ('[]', '{}'):
+                    continue
+            else:
+                frontmatter[pending] = ''
+                pending = None
+
+        if not line.startswith(' ') and line.endswith(':') and ': ' not in line:
+            pending = line[:-1].strip()
+            current_key = None
+            current_list = None
             continue
 
         # List item
@@ -423,6 +447,9 @@ def parse_markdown_with_frontmatter(markdown_path: Path) -> Tuple[Dict[str, Any]
                 if v.startswith('"') and v.endswith('"'):
                     v = v[1:-1]
                 frontmatter[current_key][k] = v
+
+    if pending is not None:
+        frontmatter[pending] = ''
 
     return frontmatter, markdown_content
 

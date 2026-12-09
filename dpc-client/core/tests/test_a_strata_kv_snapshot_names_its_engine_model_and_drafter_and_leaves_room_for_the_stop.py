@@ -245,7 +245,8 @@ class TestTheStopLeftRoomFor:
         sup._verify_vram_released = slow_release
         await sup.stop()
 
-        assert sup._kv_loaded_stop_s >= 0.2
+        # 50 ms of slack: on Windows a 0.2 s asyncio.sleep can read 0.187 s on time.monotonic.
+        assert sup._kv_loaded_stop_s >= 0.15
         assert sup._expected_stop_s() == sup._kv_loaded_stop_s
 
     @pytest.mark.asyncio
