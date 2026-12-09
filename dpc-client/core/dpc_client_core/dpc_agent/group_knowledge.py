@@ -83,6 +83,23 @@ def iter_groups(base: Optional[Path] = None) -> Iterator[Tuple[str, Path, Dict[s
         yield meta["group_id"], d, meta
 
 
+def unreadable_group_stores(base: Optional[Path] = None) -> bool:
+    """Is there a live group folder holding knowledge whose metadata.json cannot be read?
+    iter_groups skips it, so the rows of its group would look deleted."""
+    from dpc_client_core import conversation_paths
+    base = base if base is not None else conversations_dir()
+    try:
+        dirs = [d for d in base.iterdir() if d.is_dir()]
+    except OSError:
+        return False
+    for d in dirs:
+        name = d.name.lower()
+        if (name.startswith("group-") and conversation_paths.RETIRED_MARKER not in name
+                and (d / KNOWLEDGE_DIR_NAME).is_dir() and group_metadata(d) is None):
+            return True
+    return False
+
+
 def groups_listing_agent(this_node_id: Optional[str], agent_id: str,
                          base: Optional[Path] = None) -> List[Tuple[str, Path]]:
     """(group id, knowledge dir) of every group whose agents map lists this agent under
@@ -171,7 +188,7 @@ def read_commit(knowledge_dir: Path, commit_id: str) -> Optional[Dict[str, Any]]
         return None
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as e:
+    except (OSError, ValueError) as e:  # ValueError: a file that is not UTF-8
         log.warning("Group knowledge file %s could not be read: %s", path.name, e)
         return None
     _, body = _frontmatter_text(text)
@@ -231,14 +248,38 @@ def in_group_knowledge(resolved: Path, base: Optional[Path] = None) -> bool:
 
 
 def holds_group_knowledge(resolved: Path, base: Optional[Path] = None) -> bool:
-    """Is `resolved` a folder a group's knowledge folder lies under, within the DPC home
-    (the home, conversations/, or a group's folder)? A git repository there would write
-    into it."""
+    """Is `resolved` a folder a group's knowledge folder lies under, or may come to lie
+    under: conversations/, a group's folder, the DPC home or any folder above it? A git
+    repository there would write into it. Structural, so a group whose first commit is
+    still to come is covered too (Anti's review)."""
     base = (base if base is not None else conversations_dir()).resolve()
-    if resolved in (base, base.parent):
-        return any(True for _ in base.glob(f"group-*/{KNOWLEDGE_DIR_NAME}"))
-    if resolved.parent == base and resolved.name.lower().startswith("group-"):
-        return (resolved / KNOWLEDGE_DIR_NAME).exists()
+    if resolved == base or resolved in base.parents:
+        return True
+    return resolved.parent == base and resolved.name.lower().startswith("group-")
+
+
+def holds_closed_group_knowledge(resolved: Path, open_groups: frozenset,
+                                 base: Optional[Path] = None, *,
+                                 above_home: bool = False) -> bool:
+    """Does a walk of `resolved` (a recursive grep, a git read of a repository there)
+    reach the knowledge folder of a group not in `open_groups`? conversations/, a
+    group's folder and the DPC home count; a folder above the home only with
+    `above_home` (a git repository spanning the home), not for a shell command, where
+    the user's home is an everyday working directory. A folder the group id cannot be
+    read for counts as closed."""
+    base = (base if base is not None else conversations_dir()).resolve()
+    if resolved in (base, base.parent) or (above_home and resolved in base.parents):
+        candidates = list(base.glob(f"group-*/{KNOWLEDGE_DIR_NAME}"))
+    elif resolved.parent == base and resolved.name.lower().startswith("group-"):
+        candidates = [resolved / KNOWLEDGE_DIR_NAME]
+    else:
+        return False
+    for knowledge in candidates:
+        if not knowledge.is_dir():
+            continue
+        meta = group_metadata(knowledge.parent)
+        if meta is None or meta["group_id"] not in open_groups:
+            return True
     return False
 
 
@@ -259,14 +300,15 @@ def group_of_knowledge_path(resolved: Path, base: Optional[Path] = None) -> Opti
 def readable_group_file(resolved: Path, open_groups: Optional[frozenset],
                         base: Optional[Path] = None) -> bool:
     """May a turn with these open groups read `resolved` as group knowledge? Only a
-    top-level .md of the knowledge folder of an open group, what the indexer admits."""
+    top-level .md of the knowledge folder of an open group, what the indexer admits, and
+    that folder itself (a recursive listing names it)."""
     if not open_groups:
         return False
     found = _store_of(resolved, base)
     if found is None:
         return False
     _root, rel = found
-    if len(rel) != 3 or not rel[2].lower().endswith(".md"):
+    if len(rel) != 2 and (len(rel) != 3 or not rel[2].lower().endswith(".md")):
         return False
     group_id = group_of_knowledge_path(resolved, base)
     return group_id is not None and group_id in open_groups

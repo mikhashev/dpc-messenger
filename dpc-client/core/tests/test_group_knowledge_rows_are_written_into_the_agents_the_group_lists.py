@@ -207,7 +207,7 @@ async def test_a_group_commit_applied_from_a_peer_reaches_the_indexes(home, monk
             consensus_manager=SimpleNamespace(
                 _apply_commit=_apply, on_commit_ack=None,
                 peer_proposal_roster=lambda cid, sender: [THIS, OTHER]),
-            knowledge_service=SimpleNamespace(judged_proposal=lambda pid: True,
+            knowledge_service=SimpleNamespace(judged_proposal=lambda pid, conversation_id=None: True,
                                               start_group_reindex=lambda c: reindexed.append(c.commit_id)),
             pcm_core=SimpleNamespace(load_context=lambda: SimpleNamespace(commit_history=[])),
             pending_certificate_requests=set(),

@@ -457,11 +457,12 @@ export async function connectToCoreService() {
                     votingConversationId.set(message.payload?.conversation_id ?? null);
                 } else if (message.event === "knowledge_commit_approved") {
                     console.log("Knowledge commit approved:", message.payload?.proposal_id, message.payload?.conversation_id);
-                    // Refresh personal context after approval
-                    sendCommand("get_personal_context");
-                    // A group commit lives in the group's folder (ADR-056): its list reloads
+                    // A group commit lives in the group's folder, not in personal.json (ADR-056):
+                    // its list reloads; any other commit refreshes the personal context
                     const approvedIn = message.payload?.conversation_id;
-                    if (typeof approvedIn === "string" && approvedIn.startsWith("group-")) {
+                    if (typeof approvedIn !== "string" || !approvedIn.startsWith("group-")) {
+                        sendCommand("get_personal_context");
+                    } else {
                         groupKnowledgeChanged.set({ conversation_id: approvedIn, proposal_id: message.payload?.proposal_id });
                     }
                 } else if (message.event === "knowledge_vote_deferred") {

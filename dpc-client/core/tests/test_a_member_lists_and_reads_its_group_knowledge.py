@@ -1,5 +1,5 @@
 """ADR-056 Decision 9: the local API lists a group's approved commits and reads one,
-for a group this node is a member of (the membership GROUP_HISTORY_REQUEST asks).
+for a group this node holds, a member or not (the owner, on their own disk).
 Both commands are reads: in READ_ONLY_COMMANDS, so they write no action row.
 """
 
@@ -115,15 +115,16 @@ async def test_another_groups_commit_is_not_read_through_this_group(manager):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", COMMANDS)
-async def test_a_group_this_node_is_not_a_member_of_is_refused(manager, command):
+async def test_a_group_that_removed_this_node_is_still_listed(manager, command):
+    # A creator's removal keeps the group and its knowledge here, and the owner's agents
+    # still read it (Decision 4): the owner's own list does not refuse it (Anti's review).
     store = hold(manager, GA)
     write_commit(store, GA, "commit-1111")
     manager.get_group(GA).members.remove(THIS)
     svc = _service(manager)
     args = (GA,) if command == "list_group_knowledge" else (GA, "commit-1111")
     result = await getattr(svc, command)(*args)
-    assert result["status"] == "error" and "not a member" in result["message"]
-    assert "commits" not in result and "content" not in result
+    assert result["status"] == "success"
 
 
 @pytest.mark.asyncio

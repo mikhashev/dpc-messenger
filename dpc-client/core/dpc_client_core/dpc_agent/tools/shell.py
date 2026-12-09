@@ -2947,18 +2947,21 @@ def _closed_shell_path(ctx: ToolContext, command: str, cwd: str = "") -> str:
         knowledge = None
 
     def group_reason(target: Path) -> Optional[str]:
-        """For a path in a group's knowledge folder: "" when open to this turn, the
-        refusal when not; None for any other path."""
+        """For a path in a group's knowledge folder, or one whose walk reaches a closed
+        group's: the refusal; None for any other path. An open group's folder is
+        refused too: a command cannot be told a read from a write, agents never write
+        there (Decision 7), and read_file and search_files read it (Anti's review)."""
         if open_groups is None:
             return None
-        from ..group_knowledge import group_of_knowledge_path, in_group_knowledge
-        if not in_group_knowledge(target):
-            return None
-        group_id = group_of_knowledge_path(target)
-        if group_id is not None and group_id in open_groups:
-            return ""
-        return (f"{target} is the group knowledge of a group this turn may not read "
-                f"(only its own group's, or on the owner's turns the groups that list this agent)")
+        from ..group_knowledge import holds_closed_group_knowledge, in_group_knowledge
+        if in_group_knowledge(target):
+            return (f"{target} is group knowledge, in a folder run_shell does not reach "
+                    f"(a group commit is written by a vote); read it with read_file")
+        if holds_closed_group_knowledge(target, open_groups):
+            return (f"{target} holds the group knowledge of a group this turn may not read "
+                    f"(only its own group's, or on the owner's turns the groups that list "
+                    f"this agent)")
+        return None
 
     def reason_for(target: Path) -> str:
         closed_group = group_reason(target)

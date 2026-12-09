@@ -377,25 +377,45 @@ class GroupManager:
                     continue
                 agent_ids |= self._agents_in_metadata(conv_dir)
                 knowledge = conv_dir / "knowledge"
-                names = [f.name for f in _knowledge_files(knowledge)]
-                holds_commits = knowledge.is_dir() and any(knowledge.rglob("*.md"))
-                if holds_commits and conversation_paths.retire_group_knowledge(conv_dir, stamp) is None:
-                    # The commits could not be moved: keep them where they are
-                    # rather than delete them; the rest of the folder goes.
-                    logger.error(
-                        "Group %s: knowledge/ could not be retired, kept in %s",
-                        group_id, conv_dir.name,
-                    )
-                    for child in list(conv_dir.iterdir()):
-                        if child.name == "knowledge":
-                            continue
-                        if child.is_dir() and not child.is_symlink():
-                            shutil.rmtree(child)
-                        else:
-                            child.unlink()
-                else:
-                    shutil.rmtree(conv_dir)
+                try:
+                    names = [f.name for f in _knowledge_files(knowledge)]
+                    holds_commits = knowledge.is_dir() and any(knowledge.rglob("*.md"))
+                except OSError as e:
+                    logger.warning("Group %s: knowledge/ in %s not readable: %s",
+                                   group_id, conv_dir.name, e)
+                    names, holds_commits = [], True  # keep it rather than delete unread
+                # Counted before anything is removed: a delete that fails half-way
+                # (a locked file on Windows) must still drop the rows (Anti's review).
                 forgotten.extend(names)
+                try:
+                    if holds_commits and conversation_paths.retire_group_knowledge(
+                            conv_dir, stamp) is None:
+                        # The commits could not be moved out. Retire the whole folder
+                        # under the retired name instead and empty it but for them: left
+                        # under its live name it would stay the group's store, and a
+                        # group re-created with this id would chain onto its commits
+                        # (Zcode's review). If even that fails, nothing is deleted.
+                        retired = conversation_paths.retire_orphan(conv_dir, stamp)
+                        if retired is None:
+                            logger.error(
+                                "Group %s: knowledge/ could not be retired; %s is kept whole "
+                                "and stays a store of the group", group_id, conv_dir.name)
+                            continue
+                        for child in list(retired.iterdir()):
+                            if child.name == "knowledge":
+                                continue
+                            if child.is_dir() and not child.is_symlink():
+                                shutil.rmtree(child)
+                            else:
+                                child.unlink()
+                        logger.warning("Group %s: %s retired whole as %s, its knowledge kept",
+                                       group_id, conv_dir.name, retired.name)
+                        continue
+                    shutil.rmtree(conv_dir)
+                except OSError as e:
+                    logger.error("Group %s: folder %s not fully deleted: %s",
+                                 group_id, conv_dir.name, e)
+                    continue
                 logger.info(
                     "Deleted conversation folder %s for group %s", conv_dir.name, group_id
                 )

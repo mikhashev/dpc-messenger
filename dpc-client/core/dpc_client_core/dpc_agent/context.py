@@ -46,6 +46,26 @@ log = logging.getLogger(__name__)
 
 FAISS_TOP_K = 10
 BM25_TOP_K = 10
+# How far a channel is searched past its quota to fill it with rows the turn may see:
+# ten rows of a closed group above the one of its own would otherwise empty the pool
+# (Zcode's review of ADR-056, 2026-12-09).
+VISIBLE_FETCH_CAP = 400
+
+
+def search_visible(search, k: int, visible=None, cap: int = VISIBLE_FETCH_CAP) -> list:
+    """`search(n)` -> [(meta, score)], kept to the rows `visible(meta)` admits, searched
+    again four times wider while fewer than `k` are kept and the channel had more to
+    give. Without `visible`, one search of `k`."""
+    results = search(k)
+    if visible is None:
+        return results
+    fetched = k
+    kept = [r for r in results if visible(r[0])]
+    while len(kept) < k and len(results) >= fetched and fetched < cap:
+        fetched = min(fetched * 4, cap)
+        results = search(fetched)
+        kept = [r for r in results if visible(r[0])]
+    return kept[:k]
 GRAPH_MAX_HOPS = 1
 
 # How long a turn waits for Active Recall before it goes on without hints. The loop
@@ -216,13 +236,25 @@ def _recall_queries(
     return _human_text, _context_text
 
 
+def _row_predicate(open_layers: Optional[frozenset],
+                   open_groups: Optional[frozenset]) -> Callable[[Dict], bool]:
+    """The turn's row filter for the recall channels: active_recall.may_see_row."""
+    from .active_recall import may_see_row
+    return lambda meta: may_see_row(meta, open_layers, open_groups)
+
+
 def _recall_candidates(
     agent_root: pathlib.Path,
     human_text: str,
     context_text: str,
     embedding_provider: Optional[Any],
+    visible: Optional[Callable[[Dict], bool]] = None,
 ) -> list:
     """Search every channel for this turn's queries and fuse them. Writes no record.
+
+    `visible(meta)`, when given, is the turn's row predicate (active_recall.may_see_row
+    bound to its open layers and groups): each channel fills its quota with rows it
+    admits, and the graph is seeded from those only.
 
     Each channel fails alone: a vector failure (the model not cached included) keeps
     BM25, a graph failure keeps both. What was injected is recorded by
@@ -278,12 +310,14 @@ def _recall_candidates(
                 with _timed("encode"):
                     q1_vec = _np.array(embedding_provider.embed(human_text), dtype=_np.float32)
                 with _timed("search"):
-                    q1_results = backend.vector.search(q1_vec, FAISS_TOP_K)
+                    q1_results = search_visible(
+                        lambda n: backend.vector.search(q1_vec, n), FAISS_TOP_K, visible)
             if context_text:
                 with _timed("encode"):
                     q2_vec = _np.array(embedding_provider.embed(context_text), dtype=_np.float32)
                 with _timed("search"):
-                    q2_results = backend.vector.search(q2_vec, FAISS_TOP_K)
+                    q2_results = search_visible(
+                        lambda n: backend.vector.search(q2_vec, n), FAISS_TOP_K, visible)
             faiss_results = q1_results + q2_results
             log.debug("Active Recall vector: %d results (Q1=%d + Q2=%d) — %s",
                       len(faiss_results), len(q1_results), len(q2_results),
@@ -302,7 +336,9 @@ def _recall_candidates(
     try:
         with _timed("bm25"):
             if backend.text.load():
-                keyword_results = backend.text.search(human_text or context_text, BM25_TOP_K)
+                keyword_results = search_visible(
+                    lambda n: backend.text.search(human_text or context_text, n),
+                    BM25_TOP_K, visible)
                 log.debug("Active Recall text: %d results — %s", len(keyword_results),
                           [m.get("source_file", "?") for m, _ in keyword_results])
     except Exception:
@@ -356,6 +392,7 @@ async def recall_off_loop(
     embedding_provider: Optional[Any],
     memory_system_enabled: bool = True,
     active_recall_enabled: bool = True,
+    visible: Optional[Callable[[Dict], bool]] = None,
 ) -> list:
     """This turn's fused Active Recall candidates, searched in a worker thread.
 
@@ -385,7 +422,8 @@ async def recall_off_loop(
     def _run() -> list:
         started.set()
         try:
-            results = _recall_candidates(agent_root, queries[0], queries[1], embedding_provider)
+            results = _recall_candidates(agent_root, queries[0], queries[1], embedding_provider,
+                                         visible=visible)
         finally:
             _recall_running.discard(key)
         if late.is_set():
@@ -1301,8 +1339,9 @@ def build_llm_messages(
     if recall_results is None:
         _queries = _recall_queries(task, conversation_history, session_state,
                                    memory_system_enabled, active_recall_enabled)
-        recall_results = (_recall_candidates(agent_root, _queries[0], _queries[1],
-                                             embedding_provider) if _queries else [])
+        recall_results = (_recall_candidates(
+            agent_root, _queries[0], _queries[1], embedding_provider,
+            visible=_row_predicate(open_layers, open_groups)) if _queries else [])
     if recall_results:
         try:
             from .active_recall import get_recall_block
@@ -1476,7 +1515,7 @@ def build_llm_messages(
         name = _section_name(_p)
         if "ACTIVE RECALL" in _p or "RECALL HINTS" in _p:
             import re as _re
-            _files = _re.findall(r'\[(?:EXT|L\d+)\]\s*(\S+?)[:,]', _p)
+            _files = _re.findall(r'\[(?:EXT|L\d+|(?i:group))\]\s*(\S+?)[:,]', _p)
             if _files:
                 name = f"Active Recall ({', '.join(_files)})"
         _context_breakdown.append({"name": name, "tokens": estimate_tokens(_p)})

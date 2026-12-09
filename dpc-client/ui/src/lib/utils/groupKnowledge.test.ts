@@ -63,7 +63,7 @@ describe('the Group knowledge list (ADR-056 Decision 9)', () => {
     expect(list).toContain('<h3>Group knowledge</h3>');
     expect(list).toContain('Show in folder');
     expect(list).toContain('await revealInFolder(entry.path, revealItemInDir)');
-    expect(list).toContain('refreshesGroup($groupKnowledgeChanged, groupId)');
+    expect(list).toContain('refreshesGroup(event, id)');
   });
 });
 
@@ -73,6 +73,22 @@ describe('include_group_knowledge in Agent Permissions (ADR-056 Decision 5)', ()
     expect(includeGroupKnowledge({})).toBe(true);
     expect(includeGroupKnowledge({ include_group_knowledge: true })).toBe(true);
     expect(includeGroupKnowledge({ include_group_knowledge: false })).toBe(false);
+  });
+
+  it('resolves the profile value, else the global one, else true', () => {
+    const on = { include_group_knowledge: true };
+    const off = { include_group_knowledge: false };
+    expect(includeGroupKnowledge({}, undefined)).toBe(true);
+    expect(includeGroupKnowledge({}, {})).toBe(true);
+    expect(includeGroupKnowledge({}, off)).toBe(false);
+    expect(includeGroupKnowledge(undefined, off)).toBe(false);
+    expect(includeGroupKnowledge({}, on)).toBe(true);
+    expect(includeGroupKnowledge(on, off)).toBe(true);
+    expect(includeGroupKnowledge(off, on)).toBe(false);
+    expect(includeGroupKnowledge(off, {})).toBe(false);
+    expect(includeGroupKnowledge(off, null)).toBe(false);
+    expect(includeGroupKnowledge(on, null)).toBe(true);
+    expect(includeGroupKnowledge({ include_group_knowledge: 'no' }, off)).toBe(false);
   });
 
   it('writes the bool into the memory block and keeps the other keys', () => {

@@ -177,6 +177,17 @@ def _closed_git_read(ctx: ToolContext, path: str, repo_path: Optional[str],
     """
     from pathlib import Path
     from .core import _not_owner, closed_to_this_turn, note_non_owner_open
+    open_groups = getattr(ctx, "open_groups", None)
+    if repo_path is not None and open_groups is not None:
+        # Every turn, the owner's too (ADR-056 Decision 7): a repository in or above a
+        # closed group's knowledge folder shows it in its log and diffs (Anti's review).
+        from ..group_knowledge import holds_closed_group_knowledge
+        repo = Path(repo_path).expanduser().resolve()
+        reason = closed_to_this_turn(ctx, repo)
+        if not reason and holds_closed_group_knowledge(repo, open_groups, above_home=True):
+            reason = (f"{repo} holds the group knowledge of a group this turn may not read")
+        if reason:
+            return f"⚠️ Access denied: {reason}"
     if _not_owner(ctx) is None:
         return None
     if repo_path is not None:

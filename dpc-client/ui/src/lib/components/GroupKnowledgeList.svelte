@@ -7,6 +7,7 @@
 -->
 
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { getGroupKnowledgeCommit, groupKnowledgeChanged, listGroupKnowledge } from '$lib/coreService';
   import { revealInFolder } from '$lib/utils/revealInFolder';
@@ -25,15 +26,19 @@
   let listError = $state('');
   let openId = $state<string | null>(null);
   let content = $state('');
+  let contentLoading = $state(false);
   let contentError = $state('');
   let revealError = $state<Record<string, string>>({});
 
+  let loadSeq = 0;  // only the newest request may write: a stale answer writes nothing
+
   async function load(id: string) {
+    const seq = ++loadSeq;
     loading = true;
     listError = '';
     try {
       const result = await listGroupKnowledge(id);
-      if (id !== groupId) return;  // the window moved to another group meanwhile
+      if (seq !== loadSeq || id !== groupId) return;  // another request or group took over
       if (result?.status === 'success') {
         entries = newestFirst(result.commits || []);
       } else {
@@ -41,33 +46,40 @@
         listError = result?.message || 'Could not read the group knowledge';
       }
     } catch (e) {
+      if (seq !== loadSeq || id !== groupId) return;
       listError = `Could not read the group knowledge: ${e}`;
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 
   async function toggle(entry: GroupKnowledgeEntry) {
-    if (openId === entry.commit_id) {
+    const key = entry.file_name;
+    if (openId === key) {
       openId = null;
       return;
     }
-    openId = entry.commit_id;
+    const forGroup = groupId;
+    openId = key;
     content = '';
     contentError = '';
+    contentLoading = true;
     try {
-      const result = await getGroupKnowledgeCommit(groupId, entry.commit_id);
-      if (openId !== entry.commit_id) return;
+      const result = await getGroupKnowledgeCommit(forGroup, entry.commit_id);
+      if (openId !== key || groupId !== forGroup) return;
       if (result?.status === 'success') content = result.content || '';
       else contentError = result?.message || 'Could not read the commit';
     } catch (e) {
+      if (openId !== key || groupId !== forGroup) return;
       contentError = `Could not read the commit: ${e}`;
+    } finally {
+      if (openId === key) contentLoading = false;
     }
   }
 
   async function showInFolder(entry: GroupKnowledgeEntry) {
     const failure = await revealInFolder(entry.path, revealItemInDir);
-    revealError = { ...revealError, [entry.commit_id]: failure || '' };
+    revealError = { ...revealError, [entry.file_name]: failure || '' };
   }
 
   $effect(() => {
@@ -77,8 +89,15 @@
     if (id) load(id);
   });
 
+  // React to a NEW store event only: the store keeps the last one, and a group switch must
+  // not replay it (the first effect already loads on a switch).
+  let lastEvent: unknown = $groupKnowledgeChanged;  // an event already in the store before mount is not new
   $effect(() => {
-    if (refreshesGroup($groupKnowledgeChanged, groupId)) load(groupId);
+    const event = $groupKnowledgeChanged;
+    if (event === lastEvent) return;
+    lastEvent = event;
+    const id = untrack(() => groupId);
+    if (refreshesGroup(event, id)) load(id);
   });
 </script>
 
@@ -95,9 +114,9 @@
     <p class="hint">No knowledge commit approved in this group yet.</p>
   {/if}
   <ul class="commit-list">
-    {#each entries as entry (entry.commit_id)}
+    {#each entries as entry (entry.file_name)}
       <li class="commit">
-        <button class="commit-row" onclick={() => toggle(entry)} aria-expanded={openId === entry.commit_id}>
+        <button class="commit-row" onclick={() => toggle(entry)} aria-expanded={openId === entry.file_name}>
           <span class="topic">{entry.topic || entry.file_name}</span>
           <span class="meta">
             {commitDateLabel(entry.timestamp)} · by {entry.author ? nameOf(entry.author) : 'unknown'}
@@ -106,15 +125,15 @@
         </button>
         <div class="commit-actions">
           <button class="btn-reveal" onclick={() => showInFolder(entry)} title={entry.path}>Show in folder</button>
-          {#if revealError[entry.commit_id]}
-            <span class="hint error">{revealError[entry.commit_id]}</span>
+          {#if revealError[entry.file_name]}
+            <span class="hint error">{revealError[entry.file_name]}</span>
           {/if}
         </div>
-        {#if openId === entry.commit_id}
+        {#if openId === entry.file_name}
           {#if contentError}
             <p class="hint error">{contentError}</p>
           {:else}
-            <pre class="commit-text">{content || '...'}</pre>
+            <pre class="commit-text">{contentLoading ? '...' : content || '(empty)'}</pre>
           {/if}
         {/if}
       </li>

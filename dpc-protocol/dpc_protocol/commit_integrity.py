@@ -402,9 +402,13 @@ def parse_markdown_with_frontmatter(markdown_path: Path) -> Tuple[Dict[str, Any]
                     except ValueError:
                         frontmatter[key] = value
                 else:
-                    # Remove quotes if present
-                    if value.startswith('"') and value.endswith('"'):
-                        value = value[1:-1]
+                    # A double-quoted value is the writer's _quoted (JSON escapes are
+                    # YAML's): decode it, so a topic holding a quote reads back whole.
+                    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+                        try:
+                            value = json.loads(value)
+                        except json.JSONDecodeError:
+                            value = value[1:-1]
                     frontmatter[key] = value
 
                 current_key = key

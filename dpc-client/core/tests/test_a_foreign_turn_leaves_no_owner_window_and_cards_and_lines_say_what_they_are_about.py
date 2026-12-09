@@ -187,7 +187,7 @@ async def test_the_owners_card_for_a_peer_commit_shows_the_first_lines_of_its_en
     service = SimpleNamespace(
         consensus_manager=SimpleNamespace(_apply_commit=AsyncMock(return_value=True),
                                           peer_proposal_roster=lambda c, s: [ME, PEER]),
-        knowledge_service=SimpleNamespace(judged_proposal=lambda pid: False),
+        knowledge_service=SimpleNamespace(judged_proposal=lambda pid, conversation_id=None: False),
         pcm_core=SimpleNamespace(load_context=lambda: SimpleNamespace(commit_history=[])),
         pending_certificate_requests=set(),
         p2p_manager=SimpleNamespace(node_id=ME, peers={PEER: object()},

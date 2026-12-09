@@ -33,6 +33,54 @@ def _quoted(value: Any) -> str:
     return json.dumps("" if value is None else str(value), ensure_ascii=False)
 
 
+def _requote_free_text(frontmatter_text: str) -> str:
+    """The frontmatter with every top-level `key: value` line YAML cannot read on its
+    own written as a quoted scalar. Files written before the free-text fields were
+    quoted hold a topic such as `ADR-056: Group knowledge`, and one such line made
+    the whole block unreadable: the parser answered {} and a colleague's signature
+    rewrote the file with nothing but `signatures:` (Anti's review, 2026-12-09)."""
+    lines = []
+    for line in frontmatter_text.split("\n"):
+        key, sep, value = line.partition(": ")
+        if (sep and key and not line.startswith((" ", "#", "-"))
+                and value.strip() and not value.lstrip().startswith(('"', "'", "[", "{"))):
+            try:
+                ok = isinstance(yaml.safe_load(line), dict)
+            except yaml.YAMLError:
+                ok = False
+            if not ok:
+                line = f"{key}: {_quoted(value.strip())}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+# Identity and free-text fields read as the text the writer put there, never as what
+# YAML 1.1 makes of it: an unquoted `12345` is an int, `Yes` a bool, and ` # rest` a
+# comment that cuts the value (Zcode's review, 2026-12-09).
+_STRING_FIELDS = ("topic", "commit_id", "commit_hash", "parent_commit", "content_hash")
+
+
+def _raw_string_fields(frontmatter_text: str) -> Dict[str, str]:
+    """The `_STRING_FIELDS` of a frontmatter as written: a double-quoted value decoded,
+    any other value verbatim; a field without a value is left out."""
+    found: Dict[str, str] = {}
+    for line in frontmatter_text.split("\n"):
+        if line.startswith((" ", "#", "-")):
+            continue
+        key, sep, value = line.rstrip("\r").partition(": ")
+        if not sep or key not in _STRING_FIELDS or key in found:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                value = value[1:-1]
+        if value:
+            found[key] = value
+    return found
+
+
 class MarkdownKnowledgeManager:
     """Manages markdown files for knowledge topics (Claude Code pattern)"""
 
@@ -483,11 +531,11 @@ class MarkdownKnowledgeManager:
         # Convert frontmatter to YAML-style format
         lines.append("# Commit Identification")
         if 'topic' in frontmatter:
-            lines.append(f"topic: {frontmatter['topic']}")
+            lines.append(f"topic: {_quoted(frontmatter['topic'])}")
         if 'commit_id' in frontmatter:
             lines.append(f"commit_id: {frontmatter['commit_id']}")
         if 'commit_hash' in frontmatter:
-            lines.append(f"commit_hash: {frontmatter['commit_hash']}")
+            lines.append(f"commit_hash: {_quoted(frontmatter['commit_hash'])}")
         if 'parent_commit' in frontmatter:
             # `or ""`: YAML reads an empty parent back as None, and a re-render
             # (a colleague's signature arriving) wrote "None" as a parent id.
@@ -497,7 +545,7 @@ class MarkdownKnowledgeManager:
         # Integrity Verification
         lines.append("# Integrity Verification")
         if 'content_hash' in frontmatter:
-            lines.append(f"content_hash: {frontmatter['content_hash']}")
+            lines.append(f"content_hash: {_quoted(frontmatter['content_hash'])}")
         # canonical_json removed from new files (ADR-009/S34).
         # Was: base64-encoded canonical JSON for commit_hash tamper-detection.
         # Not needed for solo extraction (no multi-party voting).
@@ -679,13 +727,19 @@ class MarkdownKnowledgeManager:
                 # Skip title line and any following blank lines
                 markdown_content = markdown_content[first_newline + 1:].lstrip('\n')
 
-        # Parse YAML frontmatter
+        # Parse YAML frontmatter. A file written before the free-text fields were
+        # quoted is read again with them quoted rather than as nothing at all.
         try:
             frontmatter = yaml.safe_load(frontmatter_text)
-            if frontmatter is None:
-                frontmatter = {}
         except yaml.YAMLError:
+            try:
+                frontmatter = yaml.safe_load(_requote_free_text(frontmatter_text))
+            except yaml.YAMLError:
+                frontmatter = {}
+        if not isinstance(frontmatter, dict):
             frontmatter = {}
+        if frontmatter:
+            frontmatter.update(_raw_string_fields(frontmatter_text))
 
         return frontmatter, markdown_content
 

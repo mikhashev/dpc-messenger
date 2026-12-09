@@ -1744,11 +1744,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
                 if result['valid']:
                     folder_verified += 1
+                    # A broken chain leaves the file valid (CHECK 5 is a warning), and
+                    # the per-folder check exists to find exactly that (Anti's review).
+                    reported = [w for w in result['warnings'] if w.get('type') == 'missing_parent']
                 else:
-                    folder_issues += len(result['warnings'])
-                    for w in result['warnings']:
-                        w.setdefault('folder', label)
-                    warnings.extend(result['warnings'])
+                    reported = result['warnings']
+                folder_issues += len(reported)
+                for w in reported:
+                    w.setdefault('folder', label)
+                warnings.extend(reported)
             verified_count += folder_verified
             logger.info("Knowledge integrity, %s: %d commits verified, %d issues",
                         label, folder_verified, folder_issues)
@@ -9165,16 +9169,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         return reply
 
     def _group_knowledge_folder(self, group_id: Any):
-        """(knowledge folder, None) of a group this node is a member of, else
-        (None, refusal) — the membership GROUP_HISTORY_REQUEST asks (ADR-056 D9)."""
+        """(knowledge folder, None) of a group this node holds, else (None, refusal)
+        (ADR-056 D9). Held, not a member of: the caller is the owner, on their own disk, and
+        a node a creator removed keeps the group and its knowledge, which the owner's
+        agents still read (Decision 4) — the list must not refuse what they read."""
         from .managers.group_manager import is_valid_group_id
-        from .message_handlers.group_access import may_share_group
         if not is_valid_group_id(group_id):
             return None, {"status": "error", "message": f"Not a group id: {group_id!r}"}
-        this_node = getattr(self.p2p_manager, "node_id", None)
-        if not may_share_group(self.group_manager, group_id, this_node):
+        if self.group_manager is None or self.group_manager.get_group(group_id) is None:
             return None, {"status": "error",
-                          "message": f"This node is not a member of group {group_id}"}
+                          "message": f"This node holds no group {group_id}"}
         try:
             folder = conversation_paths.group_knowledge_dir(_dpc_home() / "conversations", group_id)
         except ValueError as e:

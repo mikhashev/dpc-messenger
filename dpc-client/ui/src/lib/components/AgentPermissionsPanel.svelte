@@ -23,6 +23,7 @@
   export let conversationId: string = '';  // agent_id used as conversation_id for archive commands
   // The firewall's top-level node_groups, for the own_node_group picker (ADR-053 step 7).
   export let nodeGroups: Record<string, string[]> | null = null;
+  export let globalMemory: Record<string, unknown> | null = null;  // global dpc_agent.memory, the fallback for an agent profile that does not set a key
 
   // ADR-056 Decision 5: absent means true, so the box is set from the helper, not bound.
   function setIncludeGroupKnowledge(value: boolean) {
@@ -857,13 +858,13 @@
                 <input
                   type="checkbox"
                   id="agent-memory-include-group-knowledge"
-                  checked={includeGroupKnowledge(editSettings.memory)}
+                  checked={includeGroupKnowledge(editSettings.memory, globalMemory)}
                   on:change={(e) => setIncludeGroupKnowledge(e.currentTarget.checked)}
                 />
               {:else}
                 <input
                   type="checkbox"
-                  checked={includeGroupKnowledge(displaySettings.memory)}
+                  checked={includeGroupKnowledge(displaySettings.memory, globalMemory)}
                   disabled
                 />
               {/if}

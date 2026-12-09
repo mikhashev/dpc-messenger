@@ -35,7 +35,7 @@ from .skill_store import SkillStore
 from .skill_reflection import SkillReflector, REFLECTION_ROUNDS_THRESHOLD
 from .context import (
     CONTEXT_ROUND_RESERVE_TOKENS, _mark_morning_brief_consumed, build_llm_messages,
-    context_reserve_of, recall_off_loop, text_of_messages,
+    context_reserve_of, recall_off_loop, text_of_messages, _row_predicate,
 )
 from .sent_annotations import SentAnnotationStore
 from .loop import (
@@ -588,7 +588,12 @@ class DpcAgent:
                 include = firewall.get_include_group_knowledge(
                     getattr(self, "_firewall_profile", None))
             except Exception:
-                include = True
+                # Fail closed, like the gate below: one rule for every failure here
+                # (Johnny's review). It closes only the owner doors; a group's own
+                # turn ignores the flag.
+                log.warning("Agent %s: include_group_knowledge not readable; owner turns "
+                            "open no group this turn", self.agent_root.name, exc_info=True)
+                include = False
         try:
             from .group_knowledge import readable_groups
             return readable_groups(message_source, conversation_id,
@@ -955,6 +960,7 @@ class DpcAgent:
         recall_results = await recall_off_loop(
             self.agent_root, task, prior_history, session_state, self._embedding_provider,
             memory_system_enabled=memory_system, active_recall_enabled=active_recall,
+            visible=_row_predicate(layers_open, groups_open),
         )
 
         messages, cap_info = build_llm_messages(

@@ -145,13 +145,19 @@ def group_block(store_dir: Path, group_id: str) -> Optional[Dict[str, Any]]:
         logger.warning("Group %s: no readable metadata.json for the commit's group block (%s)",
                        group_id, e)
         return None
+    if not isinstance(data, dict):
+        logger.warning("Group %s: metadata.json is not an object; no group block", group_id)
+        return None
+    members = data.get("members")
+    if not isinstance(members, list):
+        members = []
     try:
         version = int(data.get("version", 1))
     except (TypeError, ValueError):
         version = 1
     return {
         "group_id": str(data.get("group_id") or group_id),
-        "members": [str(m) for m in (data.get("members") or [])],
+        "members": [str(m) for m in members],
         "version": version,
     }
 
@@ -1092,8 +1098,15 @@ class ConsensusManager:
             # Confirm commit_hash matches what's in the file
             # str(): yaml turns an all-digit hash into an integer, and comparing
             # that against the received string always mismatches (see S61).
-            stored_hash = str(frontmatter.get('commit_hash', ''))
-            if stored_hash and stored_hash != commit_hash:
+            stored_hash = str(frontmatter.get('commit_hash') or '')
+            if not stored_hash:
+                # An unreadable frontmatter parses as {}: rewriting the file from it
+                # would keep only `signatures:` and drop the commit's identity.
+                logger.warning(
+                    "record_commit_signature: %s holds no readable commit_hash; the "
+                    "signature from %s is not recorded", markdown_path.name, signer_node_id)
+                return False
+            if stored_hash != commit_hash:
                 logger.warning(
                     "record_commit_signature: commit_hash mismatch for %s (stored=%s, received=%s)",
                     commit_id[:12], stored_hash[:12], commit_hash[:12]

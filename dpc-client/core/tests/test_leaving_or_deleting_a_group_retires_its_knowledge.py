@@ -145,19 +145,37 @@ def test_a_second_leave_on_the_same_day_takes_the_next_free_name(home, manager):
     assert [p.name for p in (second / "knowledge").iterdir()] == ["harbour_commit-2222.md"]
 
 
-def test_commits_that_cannot_be_moved_stay_in_place_and_are_not_deleted(home, manager, monkeypatch):
+def test_commits_that_cannot_be_moved_out_are_retired_with_the_whole_folder(home, manager,
+                                                                           monkeypatch):
+    # Left under its live name the folder would stay the group's store, and a group
+    # re-created with this id would chain onto its commits (Zcode's review).
     store = hold(manager, GA)
-    path = write_commit(store, GA, "commit-1111")
+    body = write_commit(store, GA, "commit-1111").read_bytes()
     monkeypatch.setattr(conversation_paths, "retire_group_knowledge", lambda d, s: None)
 
     remove(manager, "leave", GA)
 
-    assert path.is_file()
-    assert [p.name for p in store.iterdir()] == ["knowledge"]
-    # No metadata.json: no loader takes the folder for the group again.
+    assert not store.exists()
+    (folder,) = retired(home, GA)
+    assert [p.name for p in folder.iterdir()] == ["knowledge"]
+    assert (folder / "knowledge" / "harbour_commit-1111.md").read_bytes() == body
+    assert conversation_paths.existing_store_dirs(home / "conversations", GA) == []
     fresh = GroupManager(home, node_id=THIS)
     fresh.load_from_disk()
     assert fresh.get_group(GA) is None
+
+
+def test_a_folder_that_cannot_be_retired_at_all_is_kept_whole(home, manager, monkeypatch):
+    store = hold(manager, GA)
+    path = write_commit(store, GA, "commit-1111")
+    monkeypatch.setattr(conversation_paths, "retire_group_knowledge", lambda d, s: None)
+    monkeypatch.setattr(conversation_paths, "retire_orphan", lambda d, s: None)
+
+    remove(manager, "leave", GA)
+
+    assert path.is_file()
+    assert (store / "metadata.json").is_file()  # nothing deleted, not even the rest
+    assert retired(home, GA) == []
 
 
 def test_no_agent_reads_a_retired_folder(home, manager):

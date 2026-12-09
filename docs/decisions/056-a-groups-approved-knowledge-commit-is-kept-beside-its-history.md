@@ -106,7 +106,7 @@ or `personal.json`.** The name is **group knowledge** (Mike, #20).
    folder. `MarkdownKnowledgeManager` is constructed with that folder, so a group commit
    does not create or touch `~/.dpc/knowledge`. When `resolve_store_dir` refuses the id
    (`ValueError`, an unsafe id), the commit is not written anywhere: one WARNING naming the
-   commit and the reason, a `knowledge_commit_failed` event to the UI, and no fallback to
+   commit and the reason, a `knowledge_commit_apply_failed` event to the UI, and no fallback to
    `~/.dpc/knowledge`, which would put a group's text into the owner's private layer.
    Commits from 1:1 chats with peers, agent chats, `local_ai` and Telegram are written to
    `~/.dpc/knowledge` as today.
@@ -155,8 +155,10 @@ or `personal.json`.** The name is **group knowledge** (Mike, #20).
      knowledge of every group whose `agents` map lists the agent under this node, while
      `include_group_knowledge` is true (**default true**, Mike #32: these commits sit in L6
      today and the owner's turns see them there). They do not ask for this node in
-     `members`, so the owner keeps reading a copy left by a group he has left, where one is
-     left (Decision 8).
+     `members`, so the owner's agents keep reading the knowledge of a group whose creator
+     removed this node: the group and its folder stay here, history kept (`group_handler`).
+     Leaving or deleting the group retires the folder instead (Decision 8), and no agent
+     reads a retired folder.
    - **A stranger's turn** sees none.
    - The gate reads this node's own `metadata.json`, as every group gate does; two nodes
      whose `agents` maps differ can answer differently for the same commit (Consequences).
@@ -215,9 +217,13 @@ or `personal.json`.** The name is **group knowledge** (Mike, #20).
 7. **Files.** `read_file` opens top-level `conversations/<X>/knowledge/*.md` under
    Decision 4, by a rule of the same form as `reads_own_chat_files` (`tools/archive.py`):
    no extended path and no `human_knowledge_access` needed. Agents never write there:
-   `write_file`, `edit_file` and the git tools refuse the folder on every turn (C1: a group
-   commit is made by a vote, not by an agent). The `run_shell` closed-path gate lists those
-   folders on a turn the rule closes them to.
+   `write_file` (every writing tool passes `validate_extended_path(require_write=True)`;
+   there is no `edit_file`) and the git tools refuse the folder on every turn (C1: a group
+   commit is made by a vote, not by an agent). `run_shell` refuses a command naming a path
+   in any group's knowledge folder, open or closed, because a command cannot be told a read
+   from a write; and one naming `conversations/`, a group's folder or the DPC home while a
+   closed group's knowledge lies under it. A recursive `list_dir`, `search_files` and a git
+   read skip or refuse a closed group's files on the owner's turns too (Amendment 1).
 8. **Peers.** Each node applies the commit it voted on and writes its own copy into its
    own folder for the group.
    - `COMMIT_SIGNED` gains an optional `conversation_id`, so `record_commit_signature` finds
@@ -243,8 +249,8 @@ or `personal.json`.** The name is **group knowledge** (Mike, #20).
    approved, newest first; opening an entry shows the file; **Show in folder** reveals the
    file in the system's file manager through the same `revealInFolder` the music player
    uses (Mike, #35). Built in the same change, because Personal Context no longer lists new
-   group commits. New local API commands list a group's commits and read one, under the
-   same membership check. Personal Context is unchanged and keeps the 424 commits it lists
+   group commits. New local API commands list a group's commits and read one, for any
+   group this node holds, a member or not (Amendment 1). Personal Context is unchanged and keeps the 424 commits it lists
    today; the check that they are in place is made on `~/.dpc/knowledge`.
 10. **What stays.** The 424 files in `~/.dpc/knowledge` are not moved or rewritten: no
     file names its chat, and a guess by content would file some of them in the wrong
@@ -311,33 +317,39 @@ separate index would need the same filters plus a second source in each reader.
   group commit in the logs of 2026-11-30..12-08 had one participant.
 - **Neutral:** the `group` block and the read gate come from each node's own
   `metadata.json`. Two nodes whose `agents` maps differ can let the same commit be read on
-  one and not the other; the gate fails closed. The roster's ownerless state
+  one and not the other; the gate fails closed. The `agents` map is this node's own
+  record, not part of the commit or of a signed roster. The `group` block is written from
+  the writing node's `metadata.json` and lies outside the hash, so two nodes' copies of one
+  commit can carry different rosters, and nothing compares them. The roster's ownerless state
   (GROUP-ROSTER-HAS-NO-OWNER) carries over into who counts as a member, as it already does
   for every other group gate.
+- **Negative:** until catch-up exists (Q1), a member that missed a commit proposes the next
+  one with the parent its own folder holds; on the other nodes that commit becomes a second
+  root of the group's chain, with no warning at apply or at startup.
 
 ## Confirmation
 
-- [ ] A commit approved in a group is in `conversations/<group>/knowledge/`, not in
+- [x] A commit approved in a group is in `conversations/<group>/knowledge/`, not in
   `~/.dpc/knowledge`; `personal.json` is byte-identical before and after; `~/.dpc/knowledge`
   gets no new file.
-- [ ] A turn in that group with another node, default marks, finds it through Active
+- [x] A turn in that group with another node, default marks, finds it through Active
   Recall and `memory_search`. Two tests, one per detector: with `human_knowledge_access`
   off (the `source_layer` branch) and with no layer open (the `layer_of` branch); both fail
   before the change.
-- [ ] A turn in DPC Project (a group of this node only, owner class) does not find a commit
+- [x] A turn in DPC Project (a group of this node only, owner class) does not find a commit
   of Neon Margolus Lab.
-- [ ] The same commit is not found from a second group with another node, from a Discord
+- [x] The same commit is not found from a second group with another node, from a Discord
   bridge, nor by a stranger; it is found from the owner's 1:1 with an agent of that group,
   and not with `include_group_knowledge` false.
-- [ ] Two groups each approve a topic of the same name: both are found, each in its group.
-- [ ] After a restart the group rows are still in the index and the first sync re-embeds
+- [x] Two groups each approve a topic of the same name: both are found, each in its group.
+- [x] After a restart the group rows are still in the index and the first sync re-embeds
   no L6 document.
-- [ ] A new commit carries `conversation_id` and the `group` block, both still there after a
+- [x] A new commit carries `conversation_id` and the `group` block, both still there after a
   colleague's `COMMIT_SIGNED` is recorded; `compute_commit_hash` gives the hash it gave
   before the change for the same commit.
-- [ ] `verify_markdown_integrity` on a group commit whose parent is in the same group
+- [x] `verify_markdown_integrity` on a group commit whose parent is in the same group
   passes CHECK 5.
-- [ ] An `APPLY_KNOWLEDGE_COMMIT` naming another group than the one whose roster approved
+- [x] An `APPLY_KNOWLEDGE_COMMIT` naming another group than the one whose roster approved
   it is refused; a second delivery of an applied commit is not written again.
 - [ ] The 424 files in `~/.dpc/knowledge` are untouched and the L6 sweep reads only them.
 - [ ] Live, two nodes in one group: one commit, a copy on each node, readable from the
@@ -395,6 +407,7 @@ separate index would need the same filters plus a second source in each reader.
 | Leaving or deletion: `knowledge/` retired, the group's index rows forgotten | Done | `f2770f00` |
 | Local API (`list_group_knowledge`, `get_group_knowledge_commit`), UI list with Show in folder, flag in Agent Permissions | Done | `f2770f00` |
 | Docs (GLOSSARY, CONFIGURATION, GROUP_CHAT), ROADMAP Track 2 | Done | `f2770f00` |
+| Review of the implementation: fixes (Amendment 1) | Done, in review | — |
 | Live two-node check | Pending | — |
 
 ## Open Questions
@@ -419,3 +432,51 @@ separate index would need the same filters plus a second source in each reader.
   the apply owner card.
 - `ideas/team-management-agents.md`, `ideas/dpc-research/e2ee-agent-mesh-trust-boundary.md`
   §3 (gitignored).
+
+## Amendment 1 — review of the implementation (2026-12-09)
+
+Anti, Ark and Johnny reviewed the three slices. Fixed:
+
+- **Frontmatter.** `topic`, `commit_hash` and `content_hash` are written quoted. A topic
+  holding `: ` made the YAML block unreadable, the parser answered `{}`, and a colleague's
+  `COMMIT_SIGNED` rewrote the file with nothing but `signatures:`. 55 of the 424 files in
+  `~/.dpc/knowledge` hold such a topic; the parser now reads them again with the line
+  quoted, and `record_commit_signature` refuses a file with no readable `commit_hash`. In
+  any file, `topic` and the ids are read as written, so an old unquoted `12345`, `Yes` or
+  `a # b` is no longer an int, a bool or a cut value (Zcode).
+- **Apply.** The roster check holds for every chat, not only groups: a group commit sent
+  under the 1:1's id would have landed in `personal.json`. A judged proposal counts only in
+  the chat it was voted in, so a commit relabelled to a group with the same roster asks the
+  owner (ADR-053). A commit id not derived from its hash is refused.
+- **Gates.** Decision 7 as written above: `run_shell`, recursive `list_dir`,
+  `search_files` and git reads on the owner's turns.
+- **Cut, then filter.** `memory_search` and the recall channels took their top rows and
+  then dropped the ones the turn may not see: ten rows of a closed group above one of its
+  own answered nothing (Zcode). Each channel now searches wider until its quota holds rows
+  the turn may see (up to 400), and the graph is seeded from those only. The rule is one
+  predicate, `may_see_row`; the places that apply it are more than one.
+- **Startup.** CHECK 5 (`missing_parent`) is reported for a file that otherwise verifies;
+  before, a valid file's warnings were dropped, so the per-folder check could not find a
+  broken chain. The startup sync keeps the group rows it holds when this node's id is not
+  known or the groups could not be read, instead of removing them as deleted files.
+- **Leaving.** A delete that fails half-way (a locked file) still drops the group's rows.
+  When `knowledge/` cannot be moved out, the whole folder is retired under the retired name
+  and emptied but for it; before, it stayed under its live name as the group's store, and a
+  group re-created with that id would chain onto its commits (Zcode). If that fails too,
+  nothing is deleted and the folder stays a store, with an ERROR in the log.
+- **Startup rows.** A group folder whose `metadata.json` cannot be read keeps the rows of
+  the groups not seen that pass, instead of their being removed as deleted files.
+- **Smaller.** An empty topic's file is found by its id; `COMMIT_SIGNED` naming a group is
+  relayed without a live session; `read_commit` survives a file that is not UTF-8;
+  `group_block` survives a `metadata.json` that is not an object; an unreadable
+  `include_group_knowledge` closes the owner's doors like a failed gate; the local list
+  shows a group this node holds after its creator removed it (Decision 4); the UI list
+  ignores a stale answer, keys entries by file name, and asks for `personal.json` only
+  after a commit that is not a group's; the Agent Permissions box shows the global value
+  when the profile has none.
+
+Not changed: a live store folder cannot contain `.merged-` or `_history`, because a slug is
+`[a-z0-9-]` (`conversation_paths.slugify`). The case of read paths against index keys in
+`corpus_stats` concerns every layer's reads, not group rows alone, and is not examined
+here. The name of the retired folder, the commits groups approved before this record, and a
+node on an older build in a group wait on Mike.

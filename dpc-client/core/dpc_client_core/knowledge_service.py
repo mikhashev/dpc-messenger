@@ -28,7 +28,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .consensus_manager import ConsensusManager, group_knowledge_dir, is_group_commit
+from .consensus_manager import (
+    ConsensusManager, find_commit_file, group_knowledge_dir, is_group_commit,
+)
 from .conversation_monitor import ConversationMonitor, Message as ConvMessage
 from . import ai_chats, conversation_paths, knowledge_routing
 from dpc_protocol.pcm_core import PCMCore
@@ -712,6 +714,10 @@ class KnowledgeService:
                     )
                 return drift
 
+            # Read before the vote: the vote that decides closes the session.
+            voted_session = self.consensus_manager.sessions.get(proposal_id)
+            voted_chat = (getattr(voted_session.proposal, "conversation_id", None)
+                          if voted_session is not None else None)
             success = await self.consensus_manager.cast_vote(
                 proposal_id=proposal_id,
                 vote=vote,
@@ -723,6 +729,10 @@ class KnowledgeService:
                 # Whether this node judged the text decides whether it signs the
                 # commit later: a signature is a judgement, not a receipt.
                 self._judged_proposals[proposal_id] = vote != "abstain"
+                # And in which chat: a commit relabelled to another chat is not the one
+                # judged here (Anti's review, ADR-056 D8).
+                if voted_chat is not None:
+                    self._judged_chats()[proposal_id] = voted_chat
                 return {"status": "success", "message": f"Vote cast: {vote}"}
 
             # "Not found or expired" was the answer to three different
@@ -912,13 +922,27 @@ class KnowledgeService:
             )
         return {"status": "error", "reason": reason, "message": message}
 
-    def judged_proposal(self, proposal_id: str) -> bool:
+    def judged_proposal(self, proposal_id: str, conversation_id: Optional[str] = None) -> bool:
         """Did this node judge that proposal's text, rather than abstain?
 
         A proposal it never voted on counts as unjudged: silence is not a
-        reading either.
+        reading either. With `conversation_id`, also in that chat: the commit's
+        chat is outside its hash, so a peer could relabel it.
         """
-        return bool(getattr(self, "_judged_proposals", {}).get(proposal_id, False))
+        if not bool(getattr(self, "_judged_proposals", {}).get(proposal_id, False)):
+            return False
+        if conversation_id is None:
+            return True
+        # A vote succeeds only on a live session, whose chat is recorded with it.
+        return self._judged_chats().get(proposal_id) == conversation_id
+
+    def _judged_chats(self) -> Dict[str, Optional[str]]:
+        """proposal_id -> the chat its proposal named when this node voted."""
+        store = getattr(self, "_judged_in_chat", None)
+        if store is None:
+            store = {}
+            self._judged_in_chat = store
+        return store
 
     def _pending_vote_store(self) -> Dict[str, Dict[str, Any]]:
         """The deferred votes, tolerating a service built without __init__."""
@@ -1816,8 +1840,11 @@ class KnowledgeService:
         except ValueError as e:
             logger.warning("Group commit %s not indexed: %s", commit.commit_id, e)
             return
+        # The file as written, found by its id: the name depends on how the writer
+        # spelled an empty topic.
         safe_topic = MarkdownKnowledgeManager.sanitize_filename(commit.topic or "knowledge")
-        commit_path = folder / f"{safe_topic}_{commit.commit_id}.md"
+        commit_path = (find_commit_file(folder, commit.commit_id)
+                       or folder / f"{safe_topic}_{commit.commit_id}.md")
         group_id = commit.conversation_id
         commit_id = commit.commit_id
 
@@ -1846,9 +1873,10 @@ class KnowledgeService:
             markdown_file = f"knowledge/{safe_topic}_{commit.commit_id}.md"
             if is_group:
                 # ADR-056: the file is in the group's folder, relative to the home.
-                markdown_file = (
-                    f"conversations/{group_knowledge_dir(commit.conversation_id).parent.name}"
-                    f"/knowledge/{safe_topic}_{commit.commit_id}.md")
+                folder = group_knowledge_dir(commit.conversation_id)
+                found = find_commit_file(folder, commit.commit_id)
+                name = found.name if found is not None else f"{safe_topic}_{commit.commit_id}.md"
+                markdown_file = f"conversations/{folder.parent.name}/knowledge/{name}"
             self.pending_results[commit.proposal_id] = {
                 "status": "approved",
                 "commit_id": commit.commit_id,

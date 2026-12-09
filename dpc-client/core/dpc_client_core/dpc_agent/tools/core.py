@@ -508,7 +508,9 @@ def list_dir(ctx: ToolContext, path: str = ".", recursive: bool = False) -> str:
 
         items = []
         closed = 0
-        gated = _not_owner(ctx) is not None
+        # The owner's turn too: a group's knowledge folder is closed to it unless the
+        # group is open (ADR-056 Decision 7), and a walk reaches it (Anti's review).
+        gated = _not_owner(ctx) is not None or getattr(ctx, "open_groups", None) is not None
         if recursive:
             for item in dir_path.rglob("*"):
                 if gated and closed_to_this_turn(ctx, item):
@@ -1289,6 +1291,12 @@ def memory_search(ctx: ToolContext, query: str, top_k: int = 5) -> str:
         if not is_model_cached(candidate_model):
             embedding_unavailable_model = candidate_model
 
+        # Each channel fills top_k with rows this turn may see: cut first and filter
+        # after, ten rows of a closed group above one of its own answered nothing
+        # (Zcode's review of ADR-056).
+        from ..active_recall import may_see_row as _may_see
+        from ..context import search_visible
+        visible = lambda meta: _may_see(meta, layers, groups)  # noqa: E731
         vector_results = []
         vector_stale = False
         vector_ran = False
@@ -1312,7 +1320,8 @@ def memory_search(ctx: ToolContext, query: str, top_k: int = 5) -> str:
                     vector_skipped = "stale index"
                 else:
                     qvec = np.array(provider.embed(query), dtype=np.float32)
-                    vector_results = backend.vector.search(qvec, top_k)
+                    vector_results = search_visible(
+                        lambda n: backend.vector.search(qvec, n), top_k, visible)
                     vector_ran = True
             except ModelNotCachedError as e:
                 log.info("Vector search skipped: embedding model %s not cached", e.model_name)
@@ -1325,7 +1334,8 @@ def memory_search(ctx: ToolContext, query: str, top_k: int = 5) -> str:
         text_results = []
         text_ran = False
         if backend.text.load():
-            text_results = backend.text.search(query, top_k)
+            text_results = search_visible(
+                lambda n: backend.text.search(query, n), top_k, visible)
             text_ran = True
 
         if not vector_results and not text_results and not vector_stale:
@@ -2902,7 +2912,9 @@ def search_files(ctx: ToolContext, pattern: str, path: str = "", max_results: in
         first_unread = None
         files_not_searched = 0
         closed_files = 0  # files this turn may not open (ADR-048), skipped unread
-        gated = _not_owner(ctx) is not None
+        # The owner's turn too: a group's knowledge folder is closed to it unless the
+        # group is open (ADR-056 Decision 7), and a walk reaches it (Anti's review).
+        gated = _not_owner(ctx) is not None or getattr(ctx, "open_groups", None) is not None
 
         candidates = _iter_search_candidates(search_dir, include_pattern)
         for file_path, rel_path in candidates:

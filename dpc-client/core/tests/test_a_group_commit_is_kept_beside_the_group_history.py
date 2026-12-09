@@ -473,7 +473,7 @@ def _apply_handler(rosters):
     service = SimpleNamespace(
         consensus_manager=SimpleNamespace(_apply_commit=_apply, peer_proposal_roster=_roster,
                                           on_commit_ack=_ack),
-        knowledge_service=SimpleNamespace(judged_proposal=lambda proposal_id: True),
+        knowledge_service=SimpleNamespace(judged_proposal=lambda proposal_id, conversation_id=None: True),
         pcm_core=SimpleNamespace(load_context=lambda: SimpleNamespace(commit_history=[])),
         pending_certificate_requests=set(),
         p2p_manager=SimpleNamespace(node_id=ME, peers={PEER: object()},

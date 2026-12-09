@@ -52,9 +52,19 @@ export function refreshesGroup(event: { conversation_id?: string | null } | null
   return !!event && !!groupId && event.conversation_id === groupId;
 }
 
-/** The switch as the panel shows it: absent means true (Mike's call, ADR-056 #32). */
-export function includeGroupKnowledge(memory: Record<string, unknown> | null | undefined): boolean {
-  return !memory || memory.include_group_knowledge !== false;
+/**
+ * The switch as the panel shows it, resolved as the backend does: the profile's value if it
+ * is a boolean, else the global `dpc_agent.memory` value, else true (Mike's call, ADR-056 #32).
+ */
+export function includeGroupKnowledge(
+  memory: Record<string, unknown> | null | undefined,
+  globalMemory?: Record<string, unknown> | null,
+): boolean {
+  const own = memory?.include_group_knowledge;
+  if (typeof own === 'boolean') return own;
+  const inherited = globalMemory?.include_group_knowledge;
+  if (typeof inherited === 'boolean') return inherited;
+  return true;
 }
 
 /** The memory block with the switch set. */

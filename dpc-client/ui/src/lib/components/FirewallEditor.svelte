@@ -2384,6 +2384,7 @@
               archiveInfo={selectedAgentId !== 'default' ? archiveInfo : null}
               conversationId={selectedAgentId !== 'default' ? selectedAgentId : ''}
               nodeGroups={(editMode ? editedRules : rules)?.node_groups ?? null}
+              globalMemory={selectedAgentId === 'default' ? null : ((editMode ? editedRules : rules)?.dpc_agent?.memory ?? null)}
             />
           </div>
         {:else if selectedTab === 'peers'}

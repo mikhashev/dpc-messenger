@@ -642,13 +642,24 @@ class DpcAgentManager:
                             # file_hashes this pass does not collect is removed below as a
                             # deleted file, which is also how a group the agent was taken out
                             # of loses its rows.
+                            # Did this pass read the groups? When not (no node id yet, an
+                            # error), the rows already held are kept below rather than
+                            # removed as deleted files until the next pass (Ark's review).
+                            groups_collected = False
+                            readable_group_ids: set = set()
+                            some_group_unreadable = False
                             try:
                                 from dpc_client_core.dpc_agent.group_knowledge import (
-                                    group_knowledge_files, groups_listing_agent,
+                                    group_knowledge_files, groups_listing_agent, iter_groups,
+                                    unreadable_group_stores,
                                 )
                                 from dpc_client_core.dpc_agent.index_keys import GROUP_LAYER, group_key
-                                group_dirs = groups_listing_agent(
-                                    self._this_node_for_group_knowledge(), agent_root.name)
+                                _this_node = self._this_node_for_group_knowledge()
+                                if not _this_node:
+                                    raise RuntimeError("this node's id is not known yet")
+                                group_dirs = groups_listing_agent(_this_node, agent_root.name)
+                                readable_group_ids = {gid for gid, _d, _m in iter_groups()}
+                                some_group_unreadable = unreadable_group_stores()
                                 for _gid, _gdir in group_dirs:
                                     for f in group_knowledge_files(_gdir):
                                         if self._stop_event.is_set():
@@ -661,9 +672,10 @@ class DpcAgentManager:
                                         collected.append((key, doc_text, meta, GROUP_LAYER))
                                         _claim(f)
                                         group_count += 1
+                                groups_collected = True
                             except Exception as e:
-                                log.warning("[%s] group knowledge not collected this pass: %s",
-                                            self.agent_id, e)
+                                log.warning("[%s] group knowledge not collected this pass, its "
+                                            "rows kept: %s", self.agent_id, e)
 
                             if self.firewall:
                                 try:
@@ -760,6 +772,19 @@ class DpcAgentManager:
                                     unchanged.append(source_file)
                                 else:
                                     to_embed.append((source_file, doc_text, meta))
+                            if not needs_full_rebuild and (not groups_collected
+                                                           or some_group_unreadable):
+                                # Not read this pass: kept. With every group read, a row
+                                # goes only when its group is gone or no longer lists the
+                                # agent; with one folder's metadata unreadable, a row of a
+                                # group not seen this pass may be that folder's, and stays.
+                                from dpc_client_core.dpc_agent.index_keys import group_of_key
+                                for f, h in old_hashes.items():
+                                    gid = group_of_key(f)
+                                    if (f not in new_hashes and gid is not None
+                                            and (not groups_collected
+                                                 or gid not in readable_group_ids)):
+                                        new_hashes[f] = h
                             removed_files = [f for f in old_hashes if f not in new_hashes]
 
                             t_start = time.monotonic()

@@ -83,7 +83,7 @@ def _apply_handler(groups=None, resolver=True):
         consensus_manager=consensus,
         # A commit this node voted on: an unjudged one waits for an owner card (ADR-053 point 3,
         # tests/test_knowledge_from_a_peer_waits_for_the_owner_...).
-        knowledge_service=SimpleNamespace(judged_proposal=lambda proposal_id: True),
+        knowledge_service=SimpleNamespace(judged_proposal=lambda proposal_id, conversation_id=None: True),
         pcm_core=SimpleNamespace(load_context=lambda: SimpleNamespace(commit_history=[])),
         pending_certificate_requests=set(),
         p2p_manager=SimpleNamespace(node_id=ME, peers={PEER: object()},

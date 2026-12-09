@@ -70,7 +70,7 @@ def _handler(policy, judged=False):
 
     service = SimpleNamespace(
         consensus_manager=SimpleNamespace(_apply_commit=_apply, peer_proposal_roster=roster),
-        knowledge_service=SimpleNamespace(judged_proposal=lambda pid: judged),
+        knowledge_service=SimpleNamespace(judged_proposal=lambda pid, conversation_id=None: judged),
         pcm_core=SimpleNamespace(load_context=lambda: SimpleNamespace(commit_history=[])),
         pending_certificate_requests=set(),
         p2p_manager=SimpleNamespace(node_id=ME, peers={PEER: object()}, send_message_to_peer=AsyncMock(),

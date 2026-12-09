@@ -260,6 +260,17 @@ class CommitSignedHandler(MessageHandler):
         dedup_key = f"cs:{commit_id}:{signer_node_id}"
         if dedup_key not in self.service._processed_message_ids:
             self.service._processed_message_ids.add(dedup_key)
+            # A sender that names the group (ADR-056) needs no live session to be
+            # found by: after a restart there is none. Only a group naming both.
+            group = (self.service.group_manager.get_group(conversation_id)
+                     if is_group_commit(conversation_id) and getattr(
+                         self.service, "group_manager", None) else None)
+            members = getattr(group, "members", None) or ()
+            if (group is not None and sender_node_id in members
+                    and self.service.p2p_manager.node_id in members):
+                await self._relay_to_group("COMMIT_SIGNED", payload, sender_node_id,
+                                           conversation_id)
+                return None
             for sess in self.service.consensus_manager.sessions.values():
                 conv_id = getattr(sess.proposal, 'conversation_id', '')
                 if (conv_id and conv_id.startswith("group-")
@@ -485,12 +496,12 @@ class ApplyKnowledgeCommitHandler(MessageHandler):
                 )
                 return None
 
-            # ADR-056 Decision 8: a group commit is filed into the group it names, and
-            # the hash does not cover that name, so its roster must be that group's
-            # here — the check a proposal passes — or a peer in two groups could file
-            # one group's commit into the other.
-            if is_group_commit(commit.conversation_id) and (
-                    set(commit.participants or ()) != set(roster)):
+            # ADR-056 Decision 8: a commit is filed by the chat it names, and the hash
+            # does not cover that name, so its roster must be that chat's roster here —
+            # the check a proposal passes. A group's or a 1:1's alike: a peer in two
+            # chats with this node could otherwise file a group commit into
+            # personal.json under the 1:1's id, or into another group (Anti's review).
+            if set(commit.participants or ()) != set(roster):
                 self.logger.warning(
                     "Refused APPLY_KNOWLEDGE_COMMIT %s from %s for %s: its roster %s is not "
                     "this group's roster here %s",
@@ -511,6 +522,15 @@ class ApplyKnowledgeCommitHandler(MessageHandler):
                     await ack(commit)
                 return None
 
+            # The id names the file and answers "already applied": one not derived from
+            # the hash would write a second copy that no chain or integrity check finds.
+            commit_hash = getattr(commit, "commit_hash", "") or ""
+            if not commit_hash or commit.commit_id != f"commit-{commit_hash[:16]}":
+                self.logger.warning(
+                    "Refused APPLY_KNOWLEDGE_COMMIT %s from %s: the commit id is not the one "
+                    "its hash gives", commit_id[:12], sender_node_id[:20])
+                return None
+
             provenance = commit.verify_provenance()
 
             if provenance.is_rejected:
@@ -526,7 +546,8 @@ class ApplyKnowledgeCommitHandler(MessageHandler):
             knowledge_service = getattr(self.service, "knowledge_service", None)
             judged_here = bool(
                 knowledge_service
-                and knowledge_service.judged_proposal(getattr(commit, "proposal_id", "") or "")
+                and knowledge_service.judged_proposal(getattr(commit, "proposal_id", "") or "",
+                                                      commit.conversation_id)
             )
             # ADR-053 point 3: a commit this node never voted on is applied only after the
             # owner says so; a refusal, no answer or nobody to ask leaves it unapplied, and
