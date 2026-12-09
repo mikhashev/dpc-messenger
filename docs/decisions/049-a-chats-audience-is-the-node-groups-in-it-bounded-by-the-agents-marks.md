@@ -1,6 +1,6 @@
 ---
 adr: 049
-title: "A chat's audience is the node categories in it, bounded by the agent's own marks"
+title: "A chat's audience is the node groups in it, bounded by the agent's own marks"
 status: proposed
 date: 2026-12-09
 axis: collective, honesty
@@ -32,8 +32,8 @@ Roadmap, ADRs, board, code and logs found missing (#85, corrected by Anti #87 an
 1. **The owner cannot see which kind a chat is.** The class exists only in a startup log line.
 2. **A chat has no audience of its own.** A group of the owner's nodes cannot be marked a team
    chat, nor a group with a friend personal (card `A-GROUP-HAS-NO-AUDIENCE-…`, 2026-11-09).
-3. **The firewall's node categories never reach the agent.** `node_groups` (`friends`,
-   `colleagues`, `family`) and `groups.<category>` decide what `personal.json` and the device
+3. **The firewall's node groups never reach the agent.** `node_groups` (`friends`,
+   `colleagues`, `family`) and `groups.<node group>` decide what `personal.json` and the device
    context a peer receives, and compute, transcription and files; an agent's layers, skills and
    folder are named nowhere there. `ai_scopes` filter only the Local AI Chat and were written for
    a file layout the product never creates (card `A-SCOPE-EXISTS-FOR-EVERY-AUDIENCE-AND-ATTACHES-TO-NO-CONVERSATION`,
@@ -50,7 +50,7 @@ agent does for that group.
 ## Decision Drivers
 
 - The rule Mike gave on 2026-11-09 (card above): only the owner and his nodes — everything open;
-  another node in a firewall category — what that category is allowed; a node in no category —
+  another node in a firewall node group — what that node group is allowed; a node in no node group —
   maximum restrictions.
 - One function decides a turn's open layers, and every reader asks it: prompt sections, Active
   Recall, `memory_search`, file tools, git, `run_shell`, and the UI's mark (Zcode #89). A second
@@ -71,8 +71,8 @@ agent does for that group.
 - **Adding another node to a personal group asks whether to start a New Session before the
   sync** (#78, answer 5).
 - **The three kinds of chat** (#82).
-- **Category rights on agent layers live in both places, and a layer opens only when both allow
-  it**: the category in the firewall and the agent's own mark, the agent's mark the upper bound
+- **Node-group rights on agent layers live in both places, and a layer opens only when both allow
+  it**: the node group in the firewall and the agent's own mark, the agent's mark the upper bound
   (#92, option C).
 - **The agent root closes to a group with another node now**, before this ADR (#97; ADR-048
   Amendment 1).
@@ -84,7 +84,7 @@ agent does for that group.
 
 1. **One function computes a turn's audience.** `agent.turn_audience` returns the class and the
    open layers from, in order: the chat's `audience` mark (Decision 2), then the roster and the
-   firewall categories (Decision 3). Every reader listed under *Decision Drivers* already reads
+   firewall node groups (Decision 3). Every reader listed under *Decision Drivers* already reads
    its result; nothing else computes layers.
 2. **The chat's `audience` mark.** In Group Settings, beside the reasoning effort, stored in the
    group's local settings. `private` gives the owner class (every layer, as a 1:1 chat);
@@ -92,11 +92,11 @@ agent does for that group.
    It is not an intersection: the mark sets the class (Johnny, 2026-11-09). The ADR says plainly
    that `private` on a group is trust, not security: it opens L5 to a chat whose roster a peer
    can change.
-3. **Category rights, the narrower wins (C).** `groups.<category>` in `privacy_rules.json` gains
+3. **Node-group rights, the narrower wins (C).** `groups.<node group>` in `privacy_rules.json` gains
    entries naming agent layers beside its `personal.json:` patterns (the entry's spelling is open
    question 1). On a turn of a group with another node a layer opens only when (a) the agent's
-   `layer_audience` marks it `shared` and (b) every category of every other node in the room
-   lists it. A node in no category lists nothing, so its presence opens nothing. Example: L6
+   `layer_audience` marks it `shared` and (b) every node group of every other node in the room
+   lists it. A node in no node group lists nothing, so its presence opens nothing. Example: L6
    listed for `colleagues`; Ark marks L6 `shared`, Warren keeps it `private`: in a group with a
    colleague Ark's L6 opens and Warren's does not.
 4. **The chat's own folder.** Each chat gets a folder in the agent's directory (open question 2
@@ -116,7 +116,7 @@ agent does for that group.
 7. **The prompt for a closed turn.** An optional second prompt file in `memory/` (open question 3
    names it) is used on a turn with L5 closed; absent, the default prompt.
 8. **The chat's kind on screen.** The chat header shows *personal chat*, *personal group* or
-   *group with other nodes: <categories>*, computed by Decision 1's function through one local
+   *group with other nodes: <node groups>*, computed by Decision 1's function through one local
    API call, with a test that the label equals the class. Adding another node to a group whose
    class is personal asks *start a New Session before the sync?*; the label changes when the
    roster does.
@@ -137,8 +137,8 @@ agent does for that group.
 
 - **Bind the audience to `ai_scopes`.** Rejected: they reach only `execute_ai_query` and filter
   `personal.json` and the device context, nothing of the agent (Anti #87, Zcode #89).
-- **Category rights only in the firewall (A) / only on the agent (B).** Rejected for C (#92): A
-  opens one agent's L6 with another's; B needs every agent edited for each new category.
+- **Node-group rights only in the firewall (A) / only on the agent (B).** Rejected for C (#92): A
+  opens one agent's L6 with another's; B needs every agent edited for each new node group.
 - **Keep the agent root open and log the reads.** Rejected by what Brofish showed (Amendment 1).
 
 ## Consequences
@@ -146,17 +146,17 @@ agent does for that group.
 - A team chat stops being a different agent by accident: what it may see is written in two
   places the owner can read, and the header says which kind the chat is.
 - An agent in a group with other nodes still has no scratchpad, identity or brief there unless
-  L5 is marked `shared` *and* every category in the room lists L5; its own chat note (Decision 5)
+  L5 is marked `shared` *and* every node group in the room lists L5; its own chat note (Decision 5)
   is what it writes instead.
 - Two places to configure (Decision 3); a Team Firewall Preset (ROADMAP Track 2, row 2) becomes a
-  named set of category rights.
-- `teams.json` (ROADMAP Track 2, row 1) would be a third object beside categories and groups; open
+  named set of node-group rights.
+- `teams.json` (ROADMAP Track 2, row 1) would be a third object beside node groups and chat groups; open
   question 4.
 
 ## Confirmation
 
 - [ ] A group with a node in `colleagues`, L6 listed for `colleagues`: Ark (L6 `shared`) answers
-  from L6, Warren (L6 `private`) does not; with a node in no category beside it, neither does.
+  from L6, Warren (L6 `private`) does not; with a node in no node group beside it, neither does.
 - [ ] A group marked `private` of the owner's nodes plus a friend: every layer opens and the
   header says *personal group*; marked `shared`, the header says *group with other nodes*.
 - [ ] A note written by `update_scratchpad` in 1:1 is absent from a group turn's prompt; a note
@@ -167,16 +167,42 @@ agent does for that group.
 
 ## Open questions (to Mike, each with an example)
 
-1. **How a category names an agent layer.** Example: `groups.colleagues` today holds
-   `"personal.json:profile.name"`. **A.** `"agent:L6"` (CC's pick: reads as *the agent's L6*,
-   beside `personal.json:`). **B.** `"layer:L6"`. **C.** a separate key `groups.colleagues.agent_layers: ["L6"]`
-   (a list, not a pattern; the file's shape changes).
-2. **The chat's folder in the agent directory.** Example: Warren's work for Brofish. **A.**
-   `chats/<conversation id>/` (CC's pick). **B.** `work/<conversation id>/`.
-3. **The prompt file for a closed turn.** **A.** `memory/system_prompt.shared.md` (CC's pick:
-   the word of `layer_audience`). **B.** `memory/group_prompt.md`.
-4. **`teams.json`.** **A.** Drop the row: a team is a node category plus its groups (CC's pick).
-   **B.** Keep it as a name over a category and its groups.
+Built from the words the project has (GLOSSARY, CONFIGURATION, `rg` over the repository and the
+working layer, 2026-12-09). The review's *category* is not one of them: the firewall's word is
+**node group** (`node_groups`, 179 hits; *category* 0 in GLOSSARY, CONFIGURATION and
+`firewall.py`), so this text uses it, and a GLOSSARY row for it lands with this ADR.
+
+1. **The rule that opens an agent layer to a node group.** Today a node group's rules are
+   `"<file>:<path>": "allow"` (`"personal.json:profile.name": "allow"`) or a setting's dotted name
+   (`"file_transfer.allow"`). Example: a friend in `colleagues`; Ark marks L6 `shared`.
+   - **A. `"memory_layers:L6": "allow"` (CC's pick).** For: *memory layers* is the GLOSSARY
+     term, and the `<thing>:<part>` shape is the one `personal.json:` rules already have; the same
+     rule works under `nodes.<id>`. Against: a pattern prefix that names no file.
+   - **B. `"layer_audience.L6": "allow"`.** For: the agent's own mark has that name, so both halves
+     of the rule read alike. Against: one key name then means two things, a mark on the agent and
+     a grant in a node group.
+2. **The chat's folder in the agent's sandbox.** GLOSSARY: `conversation_id` is the code's word,
+   *chat* the screen's. Example: what Warren makes for Game Dev Studio.
+   - **A. `conversations/<conversation_id>/` (CC's pick).** For: the code's word, as in
+     `~/.dpc/conversations/<conversation folder>`. Against: two folders named `conversations`, one
+     in the DPC home and one in each sandbox.
+   - **B. `chats/<conversation_id>/`.** For: no clash. Against: the screen's word on a folder the
+     code owns, which GLOSSARY keeps apart.
+3. **The prompt for a turn with L5 closed.** Example: Warren's `memory/system_prompt.md` says how
+   to run the owner's money; for a group with other nodes he gets a prompt without that.
+   - **A. `memory/system_prompt.shared.md` (CC's pick).** For: `shared` is the value of
+     `layer_audience` for what such a turn may see; beside the file it replaces. Against: it sits
+     in `memory/`, which such a turn's file tools cannot open: it reaches the prompt and nowhere
+     else, and the ADR says so.
+   - **B. Rename: `system_prompt.md` becomes the shared prompt and a new `system_prompt.private.md`
+     holds the owner's.** For: the default is the safe one. Against: every agent's existing prompt
+     changes meaning at once.
+4. **`teams.json`** (ROADMAP Track 2, row 1; *team* has no GLOSSARY row). Example: "team
+   Balloonist" = node group `colleagues` + the chat group Game Dev Studio.
+   - **A. Drop the row: a team is a node group plus its chat groups (CC's pick).** For: no third
+     object to keep in step. Against: no single name for the team on screen.
+   - **B. Keep `teams.json` as a name over a node group and its chat groups.** For: one name in
+     the UI. Against: a third object that can disagree with the other two.
 
 ## Closes
 
