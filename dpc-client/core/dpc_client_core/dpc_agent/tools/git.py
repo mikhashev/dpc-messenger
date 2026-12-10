@@ -546,6 +546,7 @@ def git_checkout(ctx: ToolContext, branch: str, create: bool = False, path: str 
     args.append(branch)
 
     if repo_path is not None:
+        ctx.validate_extended_path(repo_path, require_write=True)  # as its siblings do (Anti #127)
         result = _run_git_external(repo_path, args)
     else:
         result = _run_git(ctx, args, cwd=path)

@@ -8,7 +8,8 @@
   import { voteStatusAppliesTo } from '$lib/utils/voteStatusIdentity';
   import { writable, get } from "svelte/store";
   import { voiceMemoryNote } from "$lib/utils/voiceMemoryExtra";
-  import { chatKindLabel, chatKindNote } from '$lib/utils/chatKind';
+  import { chatKindHeading, chatKindLabel, chatKindNote } from '$lib/utils/chatKind';
+  import GroupAudienceSelect from '$lib/components/GroupAudienceSelect.svelte';
   import { connectionStatus, nodeStatus, sendCommand, resetReconnection, connectToCoreService, knowledgeCommitProposal, knowledgeVoteStatus, personalContext, tokenWarning, extractionFailure, extractionFallback, availableProviders, peerProviders, unreadMessageCounts, resetUnreadCount, setActiveChat, newSessionProposal, proposeNewSession, voteNewSession, defaultProviders, providersList, groupChats, listAgents, agentsList, sleepStateChanged, sleepProgress, sleepAgentStates, tokenUsageUpdated, setGroupReasoningEffort, setGroupAudience, updateAgentConfig, blockedNodeIds, loadGroups, noticeToast } from "$lib/coreService";
   import ComfyUIFailureToast from "$lib/components/ComfyUIFailureToast.svelte";
   import { loadBlockedNodes, resetBlockedNodesLoad, blockPeer, unblockPeer } from "$lib/services/blockedPeers";
@@ -793,7 +794,7 @@
     if (!n) return;
     const ms = n.duration && n.duration > 0 ? n.duration : 10000;
     agentToastMessage = n.message;
-    agentToastType = 'info';
+    agentToastType = n.kind ?? 'info';
     agentToastDuration = ms;
     showAgentToast = true;
     setTimeout(() => { showAgentToast = false; agentToastDuration = null; }, ms);
@@ -1242,17 +1243,8 @@
             </div>
             <!-- ADR-049 Decision 8: the chat's kind, computed by the backend, and the local mark. -->
             <div class="group-effort" title={chatKindNote($groupChats.get(activeChatId)?.kind, $groupChats.get(activeChatId)?.roster_kind, $groupChats.get(activeChatId)?.audience)}>
-              <span class="group-effort-label">{chatKindLabel($groupChats.get(activeChatId)?.kind)}:</span>
-              <select
-                class="group-effort-select"
-                title="Who this group is for, on this node only. By members: personal when every node is yours, otherwise a group with other nodes. Private: your agents see all their memory here, though nothing logged in as you is used while another person's node is in the group. Shared: agents see only what the node groups of the other nodes allow."
-                value={$groupChats.get(activeChatId)?.audience || ''}
-                onchange={(e: Event) => setGroupAudience(activeChatId, (e.currentTarget as HTMLSelectElement).value)}
-              >
-                <option value="">By members</option>
-                <option value="private">Private</option>
-                <option value="shared">Shared</option>
-              </select>
+              <span class="group-effort-label">{chatKindHeading($groupChats.get(activeChatId)?.kind, $groupChats.get(activeChatId)?.node_groups)}:</span>
+              <GroupAudienceSelect groupId={activeChatId} className="group-effort-select" />
             </div>
             {#if chatKindNote($groupChats.get(activeChatId)?.kind, $groupChats.get(activeChatId)?.roster_kind, $groupChats.get(activeChatId)?.audience)}
               <div class="group-topic">{chatKindNote($groupChats.get(activeChatId)?.kind, $groupChats.get(activeChatId)?.roster_kind, $groupChats.get(activeChatId)?.audience)}</div>
@@ -1279,6 +1271,12 @@
                   <option value={option.value}>{option.label}</option>
                 {/each}
               </select>
+            </div>
+          {/if}
+
+          {#if !chatHeaderCollapsed && isActuallyAIChat && isAgentChatHeader}
+            <div class="group-effort">
+              <span class="group-effort-label">{chatKindLabel('personal_chat')}</span>
             </div>
           {/if}
 

@@ -190,9 +190,10 @@ def test_a_select_card_names_the_option_and_the_form_action(tmp_path, session):
 
 def test_the_three_action_tools_carry_these_card_builders():
     entries = {e.name: e for e in browser.get_tools()}
-    assert entries["browser_click"].approval_check is browser._browser_click_approval
-    assert entries["browser_fill"].approval_check is browser._browser_fill_approval
-    assert entries["browser_select"].approval_check is browser._browser_select_approval
+    # Each behind the room's refusal (ADR-049 Decision 9), which comes first.
+    assert entries["browser_click"].approval_check.inner is browser._browser_click_approval
+    assert entries["browser_fill"].approval_check.inner is browser._browser_fill_approval
+    assert entries["browser_select"].approval_check.inner is browser._browser_select_approval
 
 
 # -- the mark is re-read after an action that moves the page ----------------------------------

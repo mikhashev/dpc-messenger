@@ -133,4 +133,13 @@ _get_web_auth_tools_unflagged = get_tools
 
 def get_tools() -> List[ToolEntry]:  # noqa: F811
     from .registry import mark_owner_approval
-    return mark_owner_approval(_get_web_auth_tools_unflagged(), {"list_auth_domains": None})
+    from .browser import _room_login_refusal
+
+    def _list_auth_domains_approval(ctx, args):
+        # The room before the card (ADR-049 Decision 9, Anti #127).
+        from ..owner_approval import Refuse
+        refusal = _room_login_refusal(ctx, "list_auth_domains")
+        return Refuse(refusal) if refusal else None
+
+    return mark_owner_approval(_get_web_auth_tools_unflagged(),
+                               {"list_auth_domains": _list_auth_domains_approval})

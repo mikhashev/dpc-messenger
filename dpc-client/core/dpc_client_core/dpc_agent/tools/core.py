@@ -275,14 +275,35 @@ def owner_setting_reason(resolved: Path) -> Optional[str]:
     except (OSError, ValueError):
         return None
     import os
+    import sys
+
+    def fold(p: Path) -> str:
+        # macOS volumes ignore case too, and normcase leaves it there (Anti #127).
+        text = os.path.normcase(str(p))
+        return text.casefold() if sys.platform in ("darwin", "win32") else text
+
     def same(a: Path, b: Path) -> bool:
-        return os.path.normcase(str(a)) == os.path.normcase(str(b))
+        return fold(a) == fold(b)
     if same(target, home / "privacy_rules.json"):
         return f"{target} holds the firewall's rules, which only the owner changes"
-    if (os.path.normcase(target.name) == os.path.normcase("settings.json")
+    if (fold(Path(target.name)) == fold(Path("settings.json"))
             and same(target.parent.parent, home / "conversations")):
         return (f"{target} holds a chat's settings, its audience mark among them, which only "
                 f"the owner changes")
+    return None
+
+
+def _second_name_reason(resolved: Path) -> Optional[str]:
+    """Why a write may not go to this file: it has another name somewhere (a hard link),
+    which the resolved path cannot see; through one, a chat folder rewrote the firewall's
+    rules (Zcode #128). None for a new file or one with one name."""
+    try:
+        links = resolved.stat().st_nlink
+    except (OSError, ValueError):
+        return None
+    if links > 1:
+        return (f"{resolved} has {links} names (a hard link), and a file with another name is "
+                f"not written through this one")
     return None
 
 
@@ -290,7 +311,7 @@ def gate_path(ctx: ToolContext, resolved: Path, how: str = "opened") -> Path:
     """`resolved` if this turn may open it (noting a non-owner open), else PermissionError."""
     reason = closed_to_this_turn(ctx, resolved)
     if not reason and how in ("wrote", "deleted"):
-        reason = owner_setting_reason(resolved)
+        reason = owner_setting_reason(resolved) or _second_name_reason(resolved)
     if reason:
         agent_id = getattr(getattr(ctx, "agent_root", None), "name", None) or "unknown"
         record_and_log(

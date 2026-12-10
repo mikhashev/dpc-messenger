@@ -17,7 +17,7 @@ session: "DPC Project group chat, 2026-12-09, #66-#100 — A-GROUP-HAS-NO-AUDIEN
 
 > **Accepted, 2026-12-09 (Mike, DPC Project #115).** The draft (#102) was revised after review
 > by Ark (#106), Johnny (#107) and Zcode (#110); the names are the review's consensus, and Mike
-> confirmed the skills entry (#114). Nothing here is built yet; the code follows in steps. ADR-049 was reserved for this on 2026-11-09 (ADR-048, Consequences).
+> confirmed the skills entry (#114). Built in steps from 2026-12-09; what is not built is listed under *Implementation notes*. ADR-049 was reserved for this on 2026-11-09 (ADR-048, Consequences).
 
 ## Context and Problem Statement
 
@@ -167,8 +167,19 @@ agent does for that group.
 - **Decision 6, built 2026-12-10:** no lesson is drawn from a turn that is not the owner's at
   all; writing it to the chat's folder waits on the per-chat records of Decision 5, which Mike
   keeps for a separate session (2026-10-26). The outcome counters are kept as before.
-- **Decision 9:** browser, `browse_page(use_auth)` and `list_auth_domains` follow the room;
-  ComfyUI history is not changed yet (`tools/comfyui.py` belongs to the second developer).
+- **Decision 9:** browser (every window with a saved login, `browse_page` with `use_auth` or a
+  scoped `keep_open`), `list_auth_domains` and their approval cards follow the room, and a late
+  result of an earlier turn is not told there. ComfyUI is not changed yet: `comfyui_check`,
+  `comfyui_wait`, `comfyui_queue_status` and `comfyui_diagnose` still answer in a mixed room,
+  and `comfyui_convert` writes its output without the file gate (Zcode #128); both are on the
+  board, and Confirmation item 9 stays open.
+- **The owner's settings files.** Write tools refuse `privacy_rules.json` and a chat's
+  `settings.json`, and any file with a second name (a hard link). `run_shell` refuses a command
+  naming `privacy_rules` or a DPC-home `settings.json` anywhere in its text, and one that runs
+  in or moves into the DPC home or a chat folder. That check reads the command's text only: a
+  script or a variable that builds the path is not seen, which is why `run_shell` stays off in
+  groups by default.
+- **Decision 5** (per-chat records) is not built: Mike keeps it for a separate session.
 
 ## Not in this ADR
 

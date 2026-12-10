@@ -171,7 +171,7 @@ async def test_set_group_audience_stores_the_mark_and_answers_the_kind(home):
     assert (await service.get_group_audience(GID))["kind"] == ck.GROUP_WITH_OTHER_NODES
     answer = await service.set_group_audience(GID, "private")
     assert answer == {"status": "success", "kind": ck.PERSONAL_GROUP, "audience": "private",
-                      "roster_kind": ck.GROUP_WITH_OTHER_NODES}
+                      "roster_kind": ck.GROUP_WITH_OTHER_NODES, "node_groups": [], "own_nodes": []}
     assert events and events[0][0] == "group_updated" and events[0][1]["kind"] == ck.PERSONAL_GROUP
     cleared = await service.set_group_audience(GID, "")
     assert cleared["audience"] is None and cleared["kind"] == ck.GROUP_WITH_OTHER_NODES

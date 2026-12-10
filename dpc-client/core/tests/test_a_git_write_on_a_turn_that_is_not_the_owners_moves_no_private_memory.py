@@ -104,10 +104,24 @@ def test_git_push_takes_the_extended_path_rule(repos, ran):
     assert ran == []
 
 
-def test_ext_shared_opens_an_external_checkout_to_a_mixed_group(repos, ran):
-    ctx = mixed(repos, layers=frozenset({"L6", "EXT"}))
+def _grant_write(ctx, monkeypatch):
+    """The extended path granted read-write (the fixture grants it read-only)."""
+    monkeypatch.setattr(type(ctx), "validate_extended_path", lambda self, p, require_write=False: None)
+    return ctx
+
+
+def test_ext_shared_opens_an_external_checkout_to_a_mixed_group(repos, ran, monkeypatch):
+    ctx = _grant_write(mixed(repos, layers=frozenset({"L6", "EXT"})), monkeypatch)
     assert not git_mod.git_checkout(ctx, "main", repo_path=str(repos.ext_root)).startswith("⚠️")
     assert ran
+
+
+def test_a_checkout_in_a_read_only_extended_path_is_refused(repos, ran):
+    """git_checkout writes the working tree, so it asks for write access as its siblings do
+    (Anti #127): before, a read-only grant was enough."""
+    with pytest.raises(PermissionError):
+        git_mod.git_checkout(owner(repos), "main", repo_path=str(repos.ext_root))
+    assert ran == []
 
 
 @pytest.mark.parametrize("read", [
@@ -129,6 +143,7 @@ def test_the_owner_s_git_writes_run_as_before(repos, ran, tool):
     assert ran
 
 
-def test_the_owner_s_external_checkout_runs_as_before(repos, ran):
-    assert not git_mod.git_checkout(owner(repos), "main", repo_path=str(repos.ext_root)).startswith("⚠️")
+def test_the_owner_s_external_checkout_runs_with_a_write_grant(repos, ran, monkeypatch):
+    ctx = _grant_write(owner(repos), monkeypatch)
+    assert not git_mod.git_checkout(ctx, "main", repo_path=str(repos.ext_root)).startswith("⚠️")
     assert ran

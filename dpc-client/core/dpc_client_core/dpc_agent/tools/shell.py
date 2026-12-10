@@ -2920,10 +2920,51 @@ def _closed_path_candidates(word: str, here: str, windows: bool) -> list:
         return []
 
 
+# Words whose mere presence in a command refuses it (Anti #127, Zcode #128): parsing a
+# command's paths missed a quoted `powershell -c "..."`, a redirect glued to its target, a
+# glob and a relative name created after a cd. A command cannot be told a read from a
+# write, so the files' names refuse it outright; read_file still reads them.
+_OWNER_SETTING_WORDS = ("privacy_rules",)
+# settings.json is a common name elsewhere (an editor's, an engine's), so it refuses only
+# beside a word of the DPC home.
+_CHAT_SETTINGS_WORD = "settings.json"
+_DPC_HOME_WORDS = (".dpc", "conversations")
+
+
 def _named_owner_setting(command: str, cwd: str, ctx: ToolContext, reason_of) -> str:
-    """The first owner-only setting a command names by a literal path, as a refusal, or ""."""
+    """The first owner-only setting a command names, as a refusal, or "". By the words of
+    the two files anywhere in the command, by a literal path to them, and by a working
+    directory that is the DPC home or a chat folder under conversations/, where a bare
+    name creates one."""
+    from .core import _dpc_home
+    lowered = (command or "").casefold()
+    for word in _OWNER_SETTING_WORDS:
+        if word in lowered:
+            return (f"the command names '{word}', the owner's settings, which only the owner "
+                    f"changes; read it with read_file")
+    if _CHAT_SETTINGS_WORD in lowered and any(w in lowered for w in _DPC_HOME_WORDS):
+        return (f"the command names a chat's {_CHAT_SETTINGS_WORD} in the DPC home, which only "
+                f"the owner changes; read it with read_file")
+    try:
+        home = _dpc_home().resolve()
+    except Exception:
+        home = None
+
+    def owners_dir(folder: Path) -> bool:
+        if home is None:
+            return False
+        try:
+            f = folder.resolve()
+        except (OSError, ValueError):
+            return False
+        same = lambda a, b: os.path.normcase(str(a)) == os.path.normcase(str(b))  # noqa: E731
+        return same(f, home) or same(f.parent, home / "conversations")
+
     windows = _on_windows()
     base = os.path.expanduser(cwd) if cwd else str(Path(ctx.agent_root).resolve())
+    if owners_dir(Path(base)):
+        return (f"the command runs in {base}, which holds the owner's settings; run it "
+                f"elsewhere")
     env = _child_environment()
     walk = _Cwd(base)
     for segment in (seg.strip() for seg in _split_segments(_normalize_command(command))):
@@ -2937,6 +2978,9 @@ def _named_owner_setting(command: str, cwd: str, ctx: ToolContext, reason_of) ->
         move = _cd_move(view.text)
         if move is not None and not (windows and _is_bare_cd(view.text)):
             walk.apply(move)
+            if walk.here and owners_dir(Path(walk.here)):
+                return (f"the command moves into {walk.here}, which holds the owner's settings; "
+                        f"run it elsewhere")
     return ""
 
 

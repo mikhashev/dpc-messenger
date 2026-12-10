@@ -129,6 +129,7 @@ import { blockedNodeIds, loadBlockedNodes } from './services/blockedPeers';
 import { blockedIdsFromRules } from './utils/blockedPeers';
 import { isBlockedAuthor } from './utils/blockedRuns';
 import { mergeGroupEvent } from './utils/groupEvents';
+import { kindFieldsOf } from './utils/chatKind';
 import { showNotificationIfBackground } from './notificationService';
 import { fileSendTimeoutFor, getLocalFileSize } from './fileSendTimeout';
 import { fileSendFields } from './utils/pendingAttachment';
@@ -640,6 +641,8 @@ export async function connectToCoreService() {
                 else if (message.event === "firewall_rules_updated") {
                     console.log("Firewall rules updated, triggering AI scope and provider list reload");
                     firewallRulesUpdated.set(message.payload);
+                    // Node groups decide a room's kind: re-read every held group's.
+                    if (get(groupChats).size > 0) void loadGroups();
                     // A broadcast without `blocked_nodes` of its own does not say the list is empty.
                     if (blockedIdsFromRules(message.payload) === null) {
                         void loadBlockedNodes(sendCommand, true);
@@ -1221,6 +1224,10 @@ export async function connectToCoreService() {
 
                     // Auto-add to groupChats store (can be refined with accept/decline later)
                     groupChats.update(map => mergeGroupEvent(map, message.payload));
+                    // A new room has a new kind (ADR-049); the invite may not carry it.
+                    if (message.payload?.group_id && !('kind' in message.payload)) {
+                        void refreshGroupKind(message.payload.group_id);
+                    }
                 }
                 else if (message.event === "group_updated") {
                     console.log("Group updated:", message.payload?.group_id);
@@ -1244,6 +1251,8 @@ export async function connectToCoreService() {
                         members: message.payload.remaining_members,
                         version: message.payload.version,
                     }));
+                    // A node leaving can change the kind (ADR-049 Decision 8).
+                    if (message.payload?.group_id) void refreshGroupKind(message.payload.group_id);
                 }
                 else if (message.event === "group_deleted") {
                     console.log("Group deleted:", message.payload);
@@ -2146,28 +2155,47 @@ export async function setGroupReasoningEffort(groupId: string, effort: string): 
     return sendCommand('set_group_reasoning_effort', { group_id: groupId, reasoning_effort: effort });
 }
 
+// One counter per group: every kind request and every audience set takes the next number,
+// and an answer that is not the latest of its group is dropped, so a slow read cannot
+// overwrite the result of a set made after it.
+const groupKindSeq = new Map<string, number>();
+const nextKindSeq = (groupId: string): number => {
+    const n = (groupKindSeq.get(groupId) ?? 0) + 1;
+    groupKindSeq.set(groupId, n);
+    return n;
+};
+
 /** Ask the backend for a group's kind and merge it into groupChats (ADR-049). */
 export async function refreshGroupKind(groupId: string): Promise<void> {
+    const seq = nextKindSeq(groupId);
     try {
         const r = await sendCommand('get_group_audience', { group_id: groupId });
+        if (groupKindSeq.get(groupId) !== seq) return;
         if (r && r.status === 'success') {
-            groupChats.update(map => mergeGroupEvent(map, {
-                group_id: groupId, kind: r.kind, audience: r.audience, roster_kind: r.roster_kind,
-            } as any));
+            groupChats.update(map => mergeGroupEvent(map, { group_id: groupId, ...kindFieldsOf(r) } as any));
         }
     } catch (e) {
         console.warn('Could not read the kind of group', groupId, e);
     }
 }
 
-/** The group's kind and its local audience mark (ADR-049): {kind, audience, roster_kind}. */
+/** The group's kind and its local audience mark (ADR-049): {kind, audience, roster_kind, node_groups, own_nodes}. */
 export async function getGroupAudience(groupId: string): Promise<any> {
     return sendCommand('get_group_audience', { group_id: groupId });
 }
 
-/** Set the group's audience mark on this node only: 'private', 'shared', or '' for the roster. */
+/** Set the group's audience mark on this node only: 'private', 'shared', or '' for the roster.
+ *  A success is merged into groupChats here; an older read still in flight is dropped. */
 export async function setGroupAudience(groupId: string, audience: string): Promise<any> {
-    return sendCommand('set_group_audience', { group_id: groupId, audience });
+    const seq = nextKindSeq(groupId);
+    const r = await sendCommand('set_group_audience', { group_id: groupId, audience });
+    if (groupKindSeq.get(groupId) === seq) {
+        nextKindSeq(groupId);  // reads that began while the set was in flight are older than its answer
+        if (r && r.status === 'success') {
+            groupChats.update(map => mergeGroupEvent(map, { group_id: groupId, ...kindFieldsOf(r) } as any));
+        }
+    }
+    return r;
 }
 
 export async function deleteConversation(conversationId: string): Promise<any> {

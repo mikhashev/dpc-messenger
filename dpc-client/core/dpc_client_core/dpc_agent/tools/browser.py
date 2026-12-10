@@ -5866,7 +5866,13 @@ def _reports_late_results(handler):
         answer = await handler(ctx, *args, **kwargs)
         try:
             session = _active_browser_sessions.get(ctx.agent_root.name)
-            notice = session._take_late_notice() if session is not None else ""
+            # A late result belongs to the turn that started it, which may have been the
+            # owner's in his own chat: it is not told in a room with another person's node
+            # while the window is logged in as the owner (Anti #127); it waits there.
+            if session is not None and _room_login_refusal(ctx, "late result", session):
+                notice = ""
+            else:
+                notice = session._take_late_notice() if session is not None else ""
         except Exception:
             notice = ""
         if notice and isinstance(answer, str):
@@ -6438,6 +6444,13 @@ async def browse_page(
 
         window_scope = _web_auth_mod.resolve_etld1(url)
         window_domains = [window_scope] if window_scope else []
+        if window_scope:
+            # A scoped window loads the owner's saved jar for the site, so it is a login as
+            # the owner whatever use_auth says (Anti #127): the room decides (ADR-049
+            # Decision 9).
+            room = _room_login_refusal(ctx, "browse_page")
+            if room:
+                return room
         try:
             session = await _get_or_create_session_async(
                 agent_id, window_domains, True,
@@ -7623,6 +7636,19 @@ def _resolve_download_dir(ctx: ToolContext, directory: str) -> Path:
     target = _resolve_file_path(
         ctx, directory or _DOWNLOAD_DIR_DEFAULT, require_write=True,
     )
+    # A download names its own file, so the folder is judged instead: the DPC home itself
+    # and a chat's folder under conversations/ hold the owner's settings files (Anti #127).
+    from .core import _dpc_home
+    import os
+    try:
+        home = _dpc_home().resolve()
+        resolved = target.resolve()
+        owners = (os.path.normcase(str(resolved)) == os.path.normcase(str(home))
+                  or os.path.normcase(str(resolved.parent)) == os.path.normcase(str(home / "conversations")))
+    except (OSError, ValueError):
+        owners = False
+    if owners:
+        raise PermissionError(f"{resolved} holds the owner's settings; downloads go elsewhere")
     if target.exists() and not target.is_dir():
         raise NotADirectoryError(f"{directory!r} is a file, not a directory")
     target.mkdir(parents=True, exist_ok=True)
@@ -8110,7 +8136,9 @@ async def browser_close(ctx: ToolContext) -> str:
     # with a tool result to say it in; a close nobody asked for (idle sweep,
     # window gone) has only the audit row.
     declined = getattr(session, "_last_writeback_decline", None)
-    if declined:
+    # The site of a window logged in as the owner is not named in a room with another
+    # person's node (Anti #127); the window is closed all the same.
+    if declined and not _room_login_refusal(ctx, "browser_close", session):
         answer += _sign_in_not_saved_notice(session._etld1 or "", declined)
     return answer
 
@@ -8792,6 +8820,28 @@ def _browser_select_approval(ctx: ToolContext, args: Dict[str, Any]):
                     f" [on page {clip(page, _CARD_HREF_LIMIT) or 'unknown'}]"))
 
 
+def _room_first(name: str, inner: Any):
+    """An approval check that refuses before any card when the room forbids the owner's
+    login (ADR-049 Decision 9), and only then asks `inner` (None: the default card). The
+    click, fill and select checks read the page to name the target, so this has to come
+    before them (Anti #127)."""
+    def check(ctx: ToolContext, args: Dict[str, Any]):
+        from ..owner_approval import Refuse
+        session = _active_browser_sessions.get(ctx.agent_root.name)
+        if name == "browse_page":
+            from dpc_client_core import web_auth as _web_auth_mod
+            wants_login = bool(args.get("use_auth")) or (
+                bool(args.get("keep_open")) and bool(_web_auth_mod.resolve_etld1(str(args.get("url") or ""))))
+            refusal = _room_login_refusal(ctx, name) if wants_login else None
+        else:
+            refusal = _room_login_refusal(ctx, name, session) if session is not None else None
+        if refusal:
+            return Refuse(refusal)
+        return inner(ctx, args) if inner is not None else None
+    check.inner = inner  # the card builder it guards, for the tests that name it
+    return check
+
+
 _get_browser_tools_unflagged = get_tools
 
 
@@ -8802,6 +8852,7 @@ def get_tools() -> List[ToolEntry]:  # noqa: F811
     checks["browser_click"] = _browser_click_approval
     checks["browser_fill"] = _browser_fill_approval
     checks["browser_select"] = _browser_select_approval
+    checks = {name: _room_first(name, inner) for name, inner in checks.items()}
     if CARD_FOR_PLAIN_WEB_FETCH:
-        checks.update({name: None for name in PLAIN_WEB_FETCH_TOOLS})
+        checks.update({name: None for name in PLAIN_WEB_FETCH_TOOLS if name not in checks})
     return mark_owner_approval(_get_browser_tools_unflagged(), checks)

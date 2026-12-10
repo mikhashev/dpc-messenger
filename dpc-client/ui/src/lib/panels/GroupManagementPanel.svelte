@@ -13,9 +13,13 @@
     addGroupMember,
     removeGroupMember,
     proposeNewSession,
+    refreshGroupKind,
+    noticeToast,
   } from '$lib/coreService';
   import { confirmAsync } from '$lib/utils/dialog';
-  import { asksNewSessionOnAdd, NEW_SESSION_ON_ADD_QUESTION } from '$lib/utils/chatKind';
+  import {
+    ADD_WITHOUT_NEW_SESSION_QUESTION, decideAddMember, NEW_SESSION_ON_ADD_QUESTION, newSessionOutcome,
+  } from '$lib/utils/chatKind';
 
   // ---------------------------------------------------------------------------
   // Props
@@ -46,6 +50,8 @@
           newMap.set(groupId, result.group);
           return newMap;
         });
+        // The backend returns the kind with the new group; ask when an older one did not.
+        if (!('kind' in result.group)) void refreshGroupKind(groupId);
 
         chatHistories.update(h => {
           if (!h.has(groupId)) {
@@ -132,15 +138,18 @@
     const { group_id, node_id } = event.detail;
     try {
       // ADR-049 Decision 8: a personal group's history was written with every layer open;
-      // ask before the new node syncs it.
-      if (asksNewSessionOnAdd(get(groupChats).get(group_id)?.kind)) {
+      // ask before a node that is not one of ours syncs it.
+      const g = get(groupChats).get(group_id);
+      if (decideAddMember(g?.kind, g?.own_nodes, node_id) === 'ask-new-session') {
         const fresh = await confirmAsync(NEW_SESSION_ON_ADD_QUESTION, { title: 'New member', kind: 'warning' });
         if (fresh) {
-          const result = await proposeNewSession(group_id);
-          if (result?.status === 'error') {
-            alert(`New Session not started, so the node was not added: ${result.message || 'unknown error'}`);
+          const outcome = newSessionOutcome(await proposeNewSession(group_id));
+          if (!outcome.proceed) {
+            noticeToast.set({ title: 'New member', message: outcome.message, kind: 'warning', duration: 12000 });
             return;
           }
+        } else if (!(await confirmAsync(ADD_WITHOUT_NEW_SESSION_QUESTION, { title: 'New member', kind: 'warning' }))) {
+          return;
         }
       }
       await addGroupMember(group_id, node_id);

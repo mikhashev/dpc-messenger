@@ -264,6 +264,8 @@ export interface GroupChat {
     kind?: string;
     audience?: 'private' | 'shared' | null;
     roster_kind?: string;
+    node_groups?: string[];  // node groups of the other nodes in the room
+    own_nodes?: string[];    // node ids that are own nodes for every agent of this node here
 }
 
 // --- Node / Connection Status ---

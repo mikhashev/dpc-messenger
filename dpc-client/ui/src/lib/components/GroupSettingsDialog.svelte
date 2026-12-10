@@ -10,6 +10,7 @@
   import { getConversationSettings, nodeStatus, setConversationPersistHistory, updateGroupTopic } from '$lib/coreService';
   import { voiceMemoryNote } from '$lib/utils/voiceMemoryExtra';
   import GroupKnowledgeList from './GroupKnowledgeList.svelte';
+  import GroupAudienceSelect from './GroupAudienceSelect.svelte';
   import { logAction } from '$lib/utils/actionLog';
   import {
     GROUP_SETTINGS_WINDOW,
@@ -358,6 +359,16 @@
                 {/if}
               </span>
             </label>
+          </div>
+        </div>
+
+        <!-- Audience mark (ADR-049 Decision 8): the same control as the chat header -->
+        <div class="section">
+          <div class="section-header">
+            <h3>Audience</h3>
+          </div>
+          <div class="toggle-row">
+            <GroupAudienceSelect groupId={group.group_id} className="audience-select" />
           </div>
         </div>
 
@@ -1002,6 +1013,13 @@
   .btn-danger:hover {
     background: #f38ba8;
     color: #1e1e2e;
+  }
+  .toggle-row :global(.audience-select) {
+    background: #1e1e2e;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 4px;
+    padding: 4px 8px;
   }
   .topic-char-count {
     font-size: 0.7rem;

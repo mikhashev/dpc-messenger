@@ -2801,6 +2801,13 @@ class ContextFirewall:
                                 agent_entry = _agent_entry_error(resource_path)
                                 if agent_entry:
                                     errors.append(f"Node '{node_id}': {agent_entry}")
+                                elif (action == 'allow' and (
+                                        str(resource_path).startswith(AGENT_LAYER_ENTRY + ":")
+                                        or resource_path == SHAREABLE_SKILLS_ENTRY)):
+                                    # A node's entry only narrows a node group (ADR-049
+                                    # Decision 3); an allow there would read as a grant.
+                                    errors.append(f"Node '{node_id}': '{resource_path}' can only be "
+                                                  f"'deny' under a node; grant it in a node group")
 
             # Validate groups section
             if 'groups' in config_dict:

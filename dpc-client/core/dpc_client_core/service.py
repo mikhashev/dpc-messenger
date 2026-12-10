@@ -8663,7 +8663,13 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "payload": group.to_dict()
             })
 
-            return {"status": "success", "group": group.to_dict()}
+            record = group.to_dict()
+            try:
+                # Local, never in the synced record: the new group's kind (ADR-049).
+                record.update(self._group_chat_kind(group.group_id))
+            except Exception:
+                logger.debug("No chat kind for new group %s", group.group_id, exc_info=True)
+            return {"status": "success", "group": record}
         except Exception as e:
             logger.error("Error creating group: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
@@ -9834,9 +9840,21 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             kinds = [chat_kind("group", group, this_node, own_nodes_of(a), mark) for a in agent_ids]                 or [chat_kind("group", group, this_node, frozenset(), mark)]
             return min(kinds, key=lambda k: rank.get(k, 2))
 
+        # own_nodes: the nodes every agent here counts as its own, so adding one does not
+        # change the kind (the New Session question is skipped for it). node_groups: the
+        # node groups of the nodes that are not own, for the header's label.
+        owns = [own_nodes_of(a) for a in agent_ids]
+        own_all = frozenset.intersection(*owns) if owns else frozenset()
+        members = set(getattr(group, "members", None) or []) if group is not None else set()
+        others = members - {this_node} - set(own_all)
+        groups_of_others = sorted({name for name, ids in node_groups.items()
+                                   if isinstance(name, str) and not name.startswith("_")
+                                   and isinstance(ids, (list, tuple, set))
+                                   and others & set(ids)})
         # roster_kind: the kind without the mark, which the owner's logged-in tools follow
         # (Decision 9), so the header can say what a `private` mark does not open.
-        return {"kind": narrowest(audience), "audience": audience, "roster_kind": narrowest(None)}
+        return {"kind": narrowest(audience), "audience": audience, "roster_kind": narrowest(None),
+                "node_groups": groups_of_others, "own_nodes": sorted(own_all)}
 
     async def get_group_audience(self, group_id: str) -> Dict[str, Any]:
         """The group's audience mark (`private`, `shared` or None) and the kind it gives."""
@@ -9851,6 +9869,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         from .dpc_agent.chat_kind import AUDIENCE_VALUES, set_chat_audience
         if not self.group_manager.get_group(group_id):
             return {"status": "error", "message": f"Group {group_id} not found"}
+        if audience is not None and not isinstance(audience, str):
+            return {"status": "error", "message": f"Invalid audience: {audience!r}"}
         value = (audience or "").strip().lower() or None
         if value is not None and value not in AUDIENCE_VALUES:
             return {"status": "error", "message": f"Invalid audience: {audience}"}

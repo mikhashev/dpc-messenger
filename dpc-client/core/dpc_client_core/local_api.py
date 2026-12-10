@@ -469,6 +469,7 @@ READ_ONLY_COMMANDS: frozenset = frozenset({
     "get_hf_config",
     "get_conversation_transcription",
     "get_groups",
+    "get_group_audience",  # ADR-049: asked after every roster change
     "get_group_chat_context",
     "list_group_knowledge",
     "get_group_knowledge_commit",

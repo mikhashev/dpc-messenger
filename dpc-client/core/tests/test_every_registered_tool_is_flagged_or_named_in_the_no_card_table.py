@@ -123,13 +123,18 @@ def test_the_loop_adds_the_wait_to_a_flagged_calls_clock():
 
 
 def test_browse_page_asks_with_the_owners_login_and_as_a_plain_fetch(registry, tmp_path):
-    from dpc_client_core.dpc_agent.owner_approval import Ask
+    from dpc_client_core.dpc_agent.owner_approval import Ask, Refuse
     from dpc_client_core.dpc_agent.tools import browser
     check = registry._entries["browse_page"].approval_check
-    ctx = ToolContext(agent_root=tmp_path, message_source="group", turn_class="other_node",
+    # A stranger's Telegram turn: the one door where the owner's login is still asked for.
+    ctx = ToolContext(agent_root=tmp_path, message_source="telegram", turn_class="stranger",
                       asker=Asker(ASKER_HUMAN, "Miron", "dpc-node-friend", False, True))
     with_login = check(ctx, {"url": "https://shop.example", "use_auth": "shop.example"})
     assert isinstance(with_login, Ask) and "logged in as the owner" in with_login.details
+    # A group with another node: refused before any card (ADR-049 Decision 9).
+    group_ctx = ToolContext(agent_root=tmp_path, message_source="group", turn_class="other_node",
+                            asker=Asker(ASKER_HUMAN, "Miron", "dpc-node-friend", False, True))
+    assert isinstance(check(group_ctx, {"url": "https://shop.example", "use_auth": "shop.example"}), Refuse)
     # Mike, AI Studio group #148: a plain fetch sends a model-chosen URL out; it asks too.
     assert browser.CARD_FOR_PLAIN_WEB_FETCH is True
     assert isinstance(check(ctx, {"url": "https://example.com"}), Ask)

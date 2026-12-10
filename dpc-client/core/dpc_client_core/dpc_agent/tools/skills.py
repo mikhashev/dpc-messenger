@@ -37,6 +37,25 @@ def _skill_closed_to_this_turn(ctx: "ToolContext", skill_name: str) -> Optional[
             "in it do not allow shared skills.")
 
 
+def _visible_skill_names(ctx: "ToolContext") -> Optional[set]:
+    """The skill names this turn may see, or None for all (ADR-049 Decision 6)."""
+    visibility = getattr(ctx, "skill_visibility", None)
+    if visibility in (None, "all"):
+        return None
+    if visibility == "shareable" and ctx.skill_store is not None:
+        try:
+            return {s.get("name") for s in ctx.skill_store.list_shareable_skills()}
+        except Exception:
+            return set()
+    return set()
+
+
+# What another agent of this device has, and that it exists at all, is the owner's to tell
+# (Anti #127, Zcode #128): not on a turn that may not see every skill.
+_OTHER_AGENTS_CLOSED = ("⚠️ Not listed: the agents of this device and their skills are not shown "
+                        "in a chat with another person's node.")
+
+
 def _execute_skill_approval(ctx: "ToolContext", args: Dict[str, Any]):
     """The owner's card for a foreign asker (ADR-053), after the room's rule: a skill this
     turn may not load is refused before any card."""
@@ -62,7 +81,8 @@ def _execute_skill(ctx: "ToolContext", skill_name: str, request: str = "") -> st
 
     body = ctx.skill_store.load_skill_body(skill_name)
     if body is None:
-        available = ctx.skill_store.list_skill_names()
+        visible = _visible_skill_names(ctx)
+        available = [n for n in ctx.skill_store.list_skill_names() if visible is None or n in visible]
         return (
             f"⚠️ Skill '{skill_name}' not found. "
             f"Available skills: {', '.join(available) if available else 'none installed'}"
@@ -77,6 +97,8 @@ def _execute_skill(ctx: "ToolContext", skill_name: str, request: str = "") -> st
 
 def _list_local_agents(ctx: "ToolContext") -> str:
     """List all registered agents on this device."""
+    if _visible_skill_names(ctx) is not None:
+        return _OTHER_AGENTS_CLOSED
     try:
         from ..utils import AgentRegistry
         registry = AgentRegistry()
@@ -99,6 +121,8 @@ def _list_local_agents(ctx: "ToolContext") -> str:
 
 def _list_agent_skills(ctx: "ToolContext", agent_id: str, tags: Optional[str] = None) -> str:
     """List shareable skills of another local agent."""
+    if _visible_skill_names(ctx) is not None:
+        return _OTHER_AGENTS_CLOSED
     try:
         from ..utils import get_agent_root, AgentRegistry
         from ..skill_store import SkillStore
@@ -158,6 +182,11 @@ def _list_my_skills(ctx: "ToolContext") -> str:
         return f"⚠️ Skill store not available on agent {own_id}"
 
     skills = ctx.skill_store.list_skills()
+    visible = _visible_skill_names(ctx)
+    if visible is not None:
+        skills = [s for s in skills if s.get("name") in visible]
+        if not skills:
+            return f"Agent {own_id}: no skill is shown in this chat."
     if not skills:
         return (
             f"Agent {own_id}: no skills installed. "
@@ -265,6 +294,9 @@ def _kill_my_process(ctx: "ToolContext", pid: Any) -> str:
 
 def _import_skill_from_agent(ctx: "ToolContext", agent_id: str, skill_name: str) -> str:
     """Copy a shareable skill from another local agent into this agent's skill store."""
+    if _visible_skill_names(ctx) is not None:
+        return ("⚠️ Not imported: skills are written only on a turn that sees every skill "
+                "(Zcode #128).")
     # Firewall check (per-agent profile if available)
     firewall = getattr(ctx, "firewall", None)
     _profile = getattr(getattr(ctx, "_agent", None), "_firewall_profile", None)
