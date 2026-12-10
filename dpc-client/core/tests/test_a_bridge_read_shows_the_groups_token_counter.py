@@ -112,4 +112,5 @@ async def test_the_reply_carries_token_usage_beside_an_unchanged_chat_context():
 async def test_a_failure_building_the_counter_leaves_the_reply_whole():
     svc, _ = _service()          # its monitor has no history to read
     reply = await svc.get_group_chat_context(GID)
-    assert reply == {"status": "success", "chat_context": svc._group_chat_context(GID)}
+    assert reply == {"status": "success", "chat_context": svc._group_chat_context(GID),
+                     "room": svc._group_room(GID)}

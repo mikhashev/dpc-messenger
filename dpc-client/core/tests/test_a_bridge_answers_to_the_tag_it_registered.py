@@ -239,6 +239,11 @@ def _without_tokens_line(out: str) -> str:
     assert len(tokens) == 1, out
     assert lines[tokens[0]].startswith("[TOKENS] unknown (backend not reached"), out
     del lines[tokens[0]]
+    # The [ROOM] line too (ADR-049 Amendment 1): with no backend it says to treat the room as
+    # one with another person's node.
+    rooms = [i for i, line in enumerate(lines) if line.startswith("[ROOM] ")]
+    assert len(rooms) == 1 and "treat it as a room with another person's node" in lines[rooms[0]], out
+    del lines[rooms[0]]
     return "\n".join(lines)
 
 

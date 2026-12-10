@@ -595,6 +595,18 @@ def _log_error_under_ok(command: str, result, envelope: str = "OK") -> None:
     )
 
 
+# ADR-049 Amendment 1: the group bridge reads a group's block and posts into it, and needs
+# nothing else; a client that names itself `group_bridge` or `group_bridge:<tag>` is held to
+# these two. The name is the client's own word, so this guards against a mistake or an
+# instruction the bridge picked up, not against code holding the token.
+GROUP_BRIDGE_COMMANDS: frozenset = frozenset({"get_group_chat_context", "send_group_agent_message"})
+
+
+def is_group_bridge_client(client_name: str) -> bool:
+    """Whether a client label is the group bridge's (`group_bridge` or `group_bridge:<tag>`)."""
+    return client_name == "group_bridge" or client_name.startswith("group_bridge:")
+
+
 def _normalize_client_name(raw: Any) -> str:
     """Clean a client label declared in the WS auth frame (`ui`, `cli`, `group_bridge:Anti`, ...)."""
     if not isinstance(raw, str):
@@ -1103,6 +1115,31 @@ class LocalApiServer:
                         )
                         recorded = True
                         raise ValueError(f"Unknown or non-async command: {command}")
+
+                    if is_group_bridge_client(client_name):
+                        if command not in GROUP_BRIDGE_COMMANDS:
+                            logger.warning(
+                                "Refused command '%s' from the group bridge '%s' (%s): a bridge "
+                                "may call only %s", command, client_name, remote,
+                                ", ".join(sorted(GROUP_BRIDGE_COMMANDS)),
+                            )
+                            target, agent_id, meta = _extract_command_metadata(str(command), payload, remote)
+                            self._record_action_event(
+                                who=client_name,
+                                action=str(command),
+                                outcome="denied",
+                                target=target,
+                                correlation_id=str(command_id),
+                                agent_id=agent_id,
+                                reason="group_bridge_command",
+                                meta=meta,
+                                log_level=logging.WARNING,
+                            )
+                            recorded = True
+                            raise ValueError(f"the group bridge may not call {command}")
+                        if command == "send_group_agent_message" and isinstance(payload, dict):
+                            # Set here and never taken from the client (ADR-049 Amendment 1).
+                            payload["from_bridge"] = True
 
                     # ui_log is handled directly here — never dispatched to CoreService
                     if command == "ui_log":

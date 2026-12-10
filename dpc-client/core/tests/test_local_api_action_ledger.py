@@ -149,9 +149,10 @@ async def test_client_identity_propagation_auth_failure_and_dispatch_paths(tmp_p
     with caplog.at_level(logging.INFO, logger="dpc_client_core.local_api"):
         await server._handler(legacy_ws)
 
-    # 3. Named bridge & UI clients across inline, secret read, slow, and own-response
+    # 3. A named bridge client (the 1:1 agent bridge; the group bridge is held to two commands,
+    #    ADR-049 Amendment 1) across inline, secret read, slow, and own-response
     bridge_ws = _FakeWS([
-        json.dumps({"id": "a1", "command": "auth", "token": "tok", "client": "group_bridge:Anti"}),
+        json.dumps({"id": "a1", "command": "auth", "token": "tok", "client": "agent_bridge:Anti"}),
         json.dumps({
             "id": "cid-msg",
             "command": "send_group_agent_message",
@@ -195,14 +196,14 @@ async def test_client_identity_propagation_auth_failure_and_dispatch_paths(tmp_p
     assert actions["c-bad"]["reason"] == "disallowed_command"
 
     msg_row = actions["cid-msg"]
-    assert msg_row["who"] == "group_bridge:Anti"
+    assert msg_row["who"] == "agent_bridge:Anti"
     assert msg_row["target"] == "group-123"
     assert msg_row["outcome"] == "ok"
     assert msg_row["meta"]["as_name"] == "Anti"
     assert msg_row["meta"]["payload_keys"] == ["agent_name", "group_id", "text"]
 
     sec_row = actions["cid-secret"]
-    assert sec_row["who"] == "group_bridge:Anti"
+    assert sec_row["who"] == "agent_bridge:Anti"
     assert sec_row["action"] == "get_providers_config"
     assert sec_row["meta"]["secret_read"] is True
 
@@ -220,10 +221,10 @@ async def test_client_identity_propagation_auth_failure_and_dispatch_paths(tmp_p
     assert secret_val not in raw_ledger
     assert private_body not in caplog.text
     assert secret_val not in caplog.text
-    assert "Local API client 'group_bridge:Anti' authenticated" in caplog.text
-    assert "Local API client 'group_bridge:Anti' connected" in caplog.text
-    assert "Local API client 'group_bridge:Anti' disconnected" in caplog.text
-    assert "cid-slow-err" in caplog.text and "group_bridge:Anti" in caplog.text
+    assert "Local API client 'agent_bridge:Anti' authenticated" in caplog.text
+    assert "Local API client 'agent_bridge:Anti' connected" in caplog.text
+    assert "Local API client 'agent_bridge:Anti' disconnected" in caplog.text
+    assert "cid-slow-err" in caplog.text and "agent_bridge:Anti" in caplog.text
 
 
 @pytest.mark.asyncio

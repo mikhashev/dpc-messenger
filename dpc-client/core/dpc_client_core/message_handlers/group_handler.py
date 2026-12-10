@@ -863,6 +863,8 @@ class GroupTextHandler(MessageHandler):
                 cc_name, group_id)
 
         chat_context = self._group_chat_context(group_id) if woken else None
+        room_of = getattr(self.service, "_group_room", None)
+        room = room_of(group_id) if woken and callable(room_of) else None
         for tag in sorted(woken):
             # Broadcast event — the MCP server bridge subscribes and queues it.
             # `agent_tag` says which name was matched: with several external agents
@@ -881,6 +883,8 @@ class GroupTextHandler(MessageHandler):
                 "mention_depth": reply_depth,
                 # The block the embedded agent above gets.
                 "chat_context": chat_context,
+                # The room the external agent reads (ADR-049 Amendment 1); printed as [ROOM].
+                "room": room,
                 # Who asked (ADR-053), as an approval card names it; for the bridge to read.
                 "asker": asker.card_fields(),
             })

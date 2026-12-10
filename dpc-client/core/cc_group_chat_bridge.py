@@ -210,10 +210,21 @@ def list_groups(with_chat_context: bool = False) -> list:
             except Exception:
                 groups.append({"group_id": d.name, "name": d.name, "members": 0})
                 canonical_ids.append(d.name)
-    if with_chat_context and groups:
-        contexts = fetch_chat_contexts(canonical_ids)
+    if groups:
+        # One round trip: the room of every group (ADR-049 Amendment 1), and the block on request.
+        try:
+            replies = _fetch_chat_replies(canonical_ids)
+            why = ""
+        except Exception as e:
+            replies, why = {}, f"backend not reached: {str(e) or type(e).__name__}"
+            if with_chat_context:
+                print(f"[WARN] no chat_context: {why}", file=sys.stderr)
         for g, gid in zip(groups, canonical_ids):
-            g["chat_context"] = contexts.get(gid)
+            inner = replies.get(gid)
+            g["room"] = inner.get("room") if inner else None
+            g["room_reason"] = why or ("" if inner else "the backend gave no reply")
+            if with_chat_context:
+                g["chat_context"] = inner.get("chat_context") if inner else None
     return groups
 
 
@@ -877,6 +888,23 @@ def format_token_usage(usage, reason: str = "") -> str:
     return "[TOKENS] " + " · ".join(parts)
 
 
+def format_room(room, reason: str = "") -> str:
+    """The [ROOM] line (ADR-049 Amendment 1): who is in the room, by its roster and not by its
+    audience mark, and the rule an external agent follows there. Printed on every read, beside
+    each mention and per group in --list; with no room it says to treat the room
+    as one with another person's node, so a missing line never reads as "nothing to watch".
+    Not before a send: the agent would read it after posting, and the backend's tag rule is
+    what stops a post into the wrong room (Anti #172)."""
+    if not isinstance(room, dict) or not room.get("kind"):
+        return (f"[ROOM] unknown ({reason or 'the backend sent no room'}) — treat it as a room "
+                f"with another person's node")
+    groups = [str(g) for g in (room.get("node_groups") or [])]
+    where = f" (node groups: {', '.join(groups)})" if groups else ""
+    mark = f" [audience mark: {room['audience']}]" if room.get("audience") else ""
+    rule = str(room.get("rule") or "")
+    return f"[ROOM] {room['kind']}{where}{mark}" + (f" — {rule}" if rule else "")
+
+
 def _format_chat_context(ctx) -> str:
     """One line carrying the group block as JSON, "" when there is none."""
     return f"[CHAT_CONTEXT] {json.dumps(ctx, ensure_ascii=False)}" if ctx else ""
@@ -993,6 +1021,8 @@ async def listen_for_mentions(group_id: str, names: list, all_tags: bool = False
                     if not as_json:
                         print(format_token_usage(payload.get("token_usage"),
                                                  "the mention carried no token_usage"), flush=True)
+                        print(format_room(payload.get("room"), "the mention carried no room"),
+                              flush=True)
                     # --all-tags prints other tags' mentions too; only ours leave a hint.
                     tag = str(payload.get("agent_tag") or "")
                     if tag.lower() in names_lower:
@@ -1388,6 +1418,7 @@ def main(argv=None):
                 removed = ("  [REMOVED: this node is not on its roster, cannot post]"
                            if g.get("on_roster") is False else "")
                 print(f"  {g['group_id']} — {g['name']} ({g['members']} members){removed}")
+                print(f"    {format_room(g.get('room'), g.get('room_reason', ''))}")
                 if g.get("chat_context"):
                     print(f"    {_format_chat_context(g['chat_context'])}")
         sys.exit(0)
@@ -1464,7 +1495,9 @@ def main(argv=None):
     what = {"last": f"last {args.last or 10}", "unread": f"unread for {tag or 'this bridge'}",
             "since": f"after #{args.since}"}[mode]
     print(f"[CC Group Bridge] {len(shown_msgs)} messages ({what})\n")
-    print(format_token_usage((inner or {}).get("token_usage"), reason), flush=True)
+    print(format_token_usage((inner or {}).get("token_usage"), reason))
+    print(format_room((inner or {}).get("room"), reason or ("" if inner else "the backend gave no reply")),
+          flush=True)
     for note in window["notes"]:
         print(note)
 

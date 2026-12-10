@@ -163,7 +163,8 @@ async def test_the_bridge_can_ask_for_the_block():
     assert "get_group_chat_context" in ALLOWED_COMMANDS
     svc, _ = _service()
     reply = await svc.get_group_chat_context(GID)
-    assert reply == {"status": "success", "chat_context": svc._group_chat_context(GID)}
+    assert reply == {"status": "success", "chat_context": svc._group_chat_context(GID),
+                     "room": svc._group_room(GID)}, "the room beside the block (ADR-049 Amendment 1)"
     assert (await svc.get_group_chat_context("group-ffffffffffff"))["status"] == "error"
 
 
@@ -195,17 +196,18 @@ def test_a_mention_line_is_followed_by_the_block(bridge, scripted, capsys):  # n
 
 def test_list_groups_can_carry_each_groups_block(bridge, monkeypatch):  # noqa: F811
     ctx = {"chat_type": "group", "chat_name": "1234"}
+    room = {"kind": "personal_group", "rule": "only the owner's own nodes are in this room"}
     asked = []
 
     def fetch(ids):
-        asked.extend(ids)
-        return {BRIDGE_GROUP: ctx}
+        asked.append(list(ids))
+        return {BRIDGE_GROUP: {"chat_context": ctx, "room": room}}
 
-    monkeypatch.setattr(bridge, "fetch_chat_contexts", fetch)
-    assert "chat_context" not in bridge.list_groups()[0]
-    assert asked == []
+    monkeypatch.setattr(bridge, "_fetch_chat_replies", fetch)
+    plain = bridge.list_groups()[0]
+    assert "chat_context" not in plain and plain["room"] == room, "every list carries the room"
     groups = bridge.list_groups(with_chat_context=True)
-    assert asked == [BRIDGE_GROUP], "the backend must be asked by the canonical id"
+    assert asked == [[BRIDGE_GROUP], [BRIDGE_GROUP]], "the backend must be asked by the canonical id"
     assert groups[0]["chat_context"] == ctx
 
 
