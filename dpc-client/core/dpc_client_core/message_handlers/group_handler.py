@@ -850,10 +850,13 @@ class GroupTextHandler(MessageHandler):
         # verify is of unknown kind (ADR-053 D-a, Zcode's review): it may name an agent, whose
         # turn then has a foreign asker, but it does not speak for every agent at once.
         mention_all = "all" in mention_names and not is_agent_post and verification == "verified"
+        room_of = getattr(self.service, "_group_room", None)
+        room_kind = ((room_of(group_id) or {}) if callable(room_of) else {}).get("kind")
         woken, warn = external_agents_to_wake(
             allowed_agents, mention_names, cc_name,
             mention_all=mention_all,
             sender_name=sender_lower,
+            fallback_allowed=room_kind in (None, "personal_group"),
         )
         if warn:
             self.logger.warning(

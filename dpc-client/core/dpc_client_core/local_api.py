@@ -604,7 +604,8 @@ GROUP_BRIDGE_COMMANDS: frozenset = frozenset({"get_group_chat_context", "send_gr
 
 def is_group_bridge_client(client_name: str) -> bool:
     """Whether a client label is the group bridge's (`group_bridge` or `group_bridge:<tag>`)."""
-    return client_name == "group_bridge" or client_name.startswith("group_bridge:")
+    name = client_name.lower()
+    return name == "group_bridge" or name.startswith("group_bridge:")
 
 
 def _normalize_client_name(raw: Any) -> str:
@@ -1140,6 +1141,8 @@ class LocalApiServer:
                         if command == "send_group_agent_message" and isinstance(payload, dict):
                             # Set here and never taken from the client (ADR-049 Amendment 1).
                             payload["from_bridge"] = True
+                    elif command == "send_group_agent_message" and isinstance(payload, dict):
+                        payload.pop("from_bridge", None)
 
                     # ui_log is handled directly here — never dispatched to CoreService
                     if command == "ui_log":

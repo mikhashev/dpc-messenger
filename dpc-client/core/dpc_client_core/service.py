@@ -439,7 +439,7 @@ def _agent_wake_model_key(service: Any, agent_id: str, loaded_aliases: Set[str])
 
 
 def external_agents_to_wake(allowed_agents, mention_names, cc_display_name,
-                            mention_all=False, sender_name=""):
+                            mention_all=False, sender_name="", fallback_allowed=True):
     """Which external agents on this node a mention wakes, and whether to warn.
 
     Called from both mention paths — the one for a message this node sends and
@@ -447,7 +447,9 @@ def external_agents_to_wake(allowed_agents, mention_names, cc_display_name,
     diverged on the same input before.
 
     `warn` is true when the answer comes from the display name because nothing is
-    registered for this node in this group.
+    registered for this node in this group. `fallback_allowed` False (a room with another
+    person's node, ADR-049 Amendment 1) wakes no display name: the post it would answer
+    with is refused there, so the harness would spend a turn on another node's text.
     """
     registered = {a[len(EXTERNAL_AGENT_PREFIX):].lower()
                   for a in allowed_agents if a.startswith(EXTERNAL_AGENT_PREFIX)}
@@ -456,7 +458,7 @@ def external_agents_to_wake(allowed_agents, mention_names, cc_display_name,
         woken = set(registered) if mention_all else (registered & set(mention_names))
         return {t for t in woken if t != sender}, False
     cc = (cc_display_name or "").lower()
-    if cc and cc != sender and (mention_all or cc in mention_names):
+    if fallback_allowed and cc and cc != sender and (mention_all or cc in mention_names):
         return {cc}, True
     return set(), False
 
@@ -8999,9 +9001,12 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 group_id, text, sender_name, aid, trigger_message_id,
                 mention_depth=mention_depth, asker=asker))
 
+        room_of = getattr(self, "_group_room", None)
+        room_kind = ((room_of(group_id) or {}) if callable(room_of) else {}).get("kind")
         woken, warn = external_agents_to_wake(
             allowed_agents, mentions, self.get_cc_display_name(),
             mention_all=mention_all, sender_name=sender_lower,
+            fallback_allowed=room_kind in (None, "personal_group"),
         )
         if warn:
             logger.warning(
@@ -9934,14 +9939,28 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         rank = {DISCORD_BRIDGE: 0, GROUP_WITH_OTHER_NODES: 1}
 
+        def no_agent_own_nodes() -> frozenset:
+            # A group with no embedded agent of this node is judged by the own node group every
+            # local profile names, when they agree; otherwise with no own nodes (Anti #177).
+            if not isinstance(profiles, dict):
+                return frozenset()
+            named = set()
+            for profile in profiles.values():
+                memory = profile.get("memory") if isinstance(profile, dict) else None
+                name = memory.get("own_node_group") if isinstance(memory, dict) else None
+                named.add(name if isinstance(name, str) and name else None)
+            if len(named) != 1 or None in named:
+                return frozenset()
+            return frozenset(node_groups.get(next(iter(named))) or ())
+
         def narrowest(mark: Optional[str]) -> str:
-            kinds = [chat_kind("group", group, this_node, own_nodes_of(a), mark) for a in agent_ids]                 or [chat_kind("group", group, this_node, frozenset(), mark)]
+            kinds = [chat_kind("group", group, this_node, own_nodes_of(a), mark) for a in agent_ids]                 or [chat_kind("group", group, this_node, no_agent_own_nodes(), mark)]
             return min(kinds, key=lambda k: rank.get(k, 2))
 
         # own_nodes: the nodes every agent here counts as its own, so adding one does not
         # change the kind (the New Session question is skipped for it). node_groups: the
         # node groups of the nodes that are not own, for the header's label.
-        owns = [own_nodes_of(a) for a in agent_ids]
+        owns = [own_nodes_of(a) for a in agent_ids] or [no_agent_own_nodes()]
         own_all = frozenset.intersection(*owns) if owns else frozenset()
         members = set(getattr(group, "members", None) or []) if group is not None else set()
         others = members - {this_node} - set(own_all)

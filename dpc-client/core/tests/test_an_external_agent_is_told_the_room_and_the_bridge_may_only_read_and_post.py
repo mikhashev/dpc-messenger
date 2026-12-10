@@ -289,3 +289,55 @@ def test_the_bridge_prints_the_room_and_a_missing_room_reads_as_a_mixed_one():
     missing = bridge.format_room(None, "backend not reached: refused")
     assert missing.startswith("[ROOM] unknown (backend not reached: refused)")
     assert "treat it as a room with another person's node" in missing
+
+
+# -- Anti's review, #177 ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("allowed,fallback,woken", [
+    ([], False, set()),            # a mixed room with nothing registered: the display name sleeps
+    ([], True, {"cc"}),            # the owner's own nodes: the transitional name still wakes
+    (["ext:CC"], False, {"cc"}),   # a registered tag wakes in a mixed room
+])
+def test_the_display_name_is_not_woken_where_its_post_would_be_refused(allowed, fallback, woken):
+    from dpc_client_core.service import external_agents_to_wake
+    got, _warn = external_agents_to_wake(allowed, {"cc"}, "CC", fallback_allowed=fallback)
+    assert got == woken
+    all_got, _ = external_agents_to_wake(allowed, set(), "CC", mention_all=True, fallback_allowed=fallback)
+    assert all_got == woken, "@all follows the same rule"
+
+
+@pytest.mark.parametrize("client", ["Group_Bridge:CC", "GROUP_BRIDGE"])
+def test_the_bridge_label_ignores_case(client):
+    assert is_group_bridge_client(client) is True
+
+
+@pytest.mark.asyncio
+async def test_from_bridge_sent_by_another_client_is_dropped(tmp_path):
+    core = _Core()
+    server = LocalApiServer(core, port=0, action_ledger=ActionLedger(tmp_path / "ledger"))
+    server._auth_token = "tok"
+    ws = _FakeWS(_frames("ui", ("send_group_agent_message",
+                                {"group_id": GID, "agent_name": "Ark", "text": "hi", "from_bridge": True})))
+    await server._handler(ws)
+    await asyncio.sleep(0.05)
+    assert core.calls == [("send_group_agent_message", False)]
+
+
+LAPTOP = "dpc-node-" + "b" * 32
+
+
+@pytest.mark.parametrize("profiles,kind", [
+    ({"agent_a": {"memory": {"own_node_group": "mine"}}, "agent_b": {"memory": {"own_node_group": "mine"}}},
+     ck.PERSONAL_GROUP),                                   # every profile names the same own group
+    ({"agent_a": {"memory": {"own_node_group": "mine"}}, "agent_b": {"memory": {"own_node_group": "other"}}},
+     ck.GROUP_WITH_OTHER_NODES),                           # profiles disagree: strict
+    ({"agent_a": {"memory": {"own_node_group": "mine"}}, "agent_b": {"memory": {}}},
+     ck.GROUP_WITH_OTHER_NODES),                           # one profile names none: strict
+    ({}, ck.GROUP_WITH_OTHER_NODES),                       # no profile: strict
+])
+def test_a_group_with_no_embedded_agent_takes_the_own_group_every_profile_names(home, profiles, kind):
+    group = _group(ME, LAPTOP, agents={ME: ["ext:CC"]})
+    service = _service(group)
+    service.firewall = SimpleNamespace(rules={"agent_profiles": profiles},
+                                       node_groups={"mine": [LAPTOP], "other": []})
+    assert service._group_chat_kind(GID)["roster_kind"] == kind
