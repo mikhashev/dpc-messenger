@@ -2402,6 +2402,26 @@ _UNCLAIMED_DIR_NAME = "unclaimed"
 _UNCLAIMED_NOTE = "unclaimed: no tool call was waiting for this download"
 
 
+# A ref the model writes without its @ ("e9", " @e9 ") is still the ref: no HTML
+# tag is named e<digits>, and read as a CSS selector it matched nothing while the
+# action waited out its whole timeout (Johnny on twirpx.com, 2026-12-10).
+_BARE_REF_RE = re.compile(r"@?(e\d+)")
+# How long an action gives a CSS selector that matches nothing to appear before
+# it refuses, instead of the 25-30 s Playwright's wait would take.
+_ABSENT_SELECTOR_GRACE_MS = 3000
+
+
+def _as_ref_or_selector(value: Any) -> str:
+    """`@eN` for a ref however it was written, else the selector unpadded."""
+    text = str(value or "").strip()
+    match = _BARE_REF_RE.fullmatch(text)
+    return f"@{match.group(1)}" if match else text
+
+
+def _is_ref(target: str) -> bool:
+    return str(target).startswith("@e")
+
+
 def _window_is_starved(facts: dict) -> bool:
     """True when the frame count says the window is not being painted. A
     reading that never arrived decides nothing: the ordinary click stands."""
@@ -4207,8 +4227,9 @@ class AuthBrowser:
         Returns how the click was delivered, for the answer to say.
         """
         self._require_open()
+        ref_or_selector = _as_ref_or_selector(ref_or_selector)
         url = self._page.url
-        mode = "ref" if ref_or_selector.startswith("@e") else "css"
+        mode = "ref" if _is_ref(ref_or_selector) else "css"
         locator = None
         facts: dict = {}
         starved = False
@@ -4221,7 +4242,7 @@ class AuthBrowser:
                 else min(timeout, _CLICK_WAIT_CEILING_MS)
             )
         try:
-            locator = self._resolve_ref(ref_or_selector)
+            locator = self._action_locator(ref_or_selector)
             facts = self._click_target_facts(locator)
             starved = _window_is_starved(facts)
             log.info(
@@ -4299,7 +4320,7 @@ class AuthBrowser:
         acting: see `_ACTION_DESTINATION_JS`. Raises on a stale ref or a page that
         cannot answer; the card reads that as "destination unknown"."""
         self._require_open()
-        locator = self._resolve_ref(ref_or_selector)
+        locator = self._resolve_ref(_as_ref_or_selector(ref_or_selector))
         return locator.evaluate(
             _ACTION_DESTINATION_JS, intent, timeout=_CLICK_PROBE_TIMEOUT_MS,
         ) or {}
@@ -4496,6 +4517,7 @@ class AuthBrowser:
         hashed and its first bytes are read; nothing parses or runs it.
         """
         self._require_open()
+        ref_or_selector = _as_ref_or_selector(ref_or_selector)
         target_dir = Path(directory)
         # Read now, not as a default: the cap is a module-level setting and a
         # value frozen at definition would ignore every later change to it.
@@ -4835,16 +4857,17 @@ class AuthBrowser:
         read plus the wait fit inside the tool's own limit; when it times out
         the engine's call log rides on the exception."""
         self._require_open()
+        ref_or_selector = _as_ref_or_selector(ref_or_selector)
         url = self._page.url
         text_length = len(text)
-        mode = "ref" if ref_or_selector.startswith("@e") else "css"
+        mode = "ref" if _is_ref(ref_or_selector) else "css"
         wait_ms = (
             _FILL_WAIT_CEILING_MS if timeout <= 0
             else min(timeout, _FILL_WAIT_CEILING_MS)
         )
         locator = None
         try:
-            locator = self._resolve_ref(ref_or_selector)
+            locator = self._action_locator(ref_or_selector)
             locator.fill(text, timeout=wait_ms)
         except Exception as exc:
             call_log = ""
@@ -4888,9 +4911,10 @@ class AuthBrowser:
         label, value or count of siblings comes back through here.
         """
         self._require_open()
+        ref_or_selector = _as_ref_or_selector(ref_or_selector)
         url = self._page.url
-        mode = "ref" if ref_or_selector.startswith("@e") else "css"
-        locator = self._resolve_ref(ref_or_selector)
+        mode = "ref" if _is_ref(ref_or_selector) else "css"
+        locator = self._action_locator(ref_or_selector)
         probe = locator.evaluate(_SELECT_PROBE_JS) or {}
         row = {"selector": ref_or_selector, "mode": mode, "by": by}
         tag = str(probe.get("tag") or "")
@@ -5048,10 +5072,12 @@ class AuthBrowser:
 
     def wait_for(self, ref_or_selector: str, timeout: int = 30000) -> None:
         """Wait for an element to become visible. Accepts a `@eN` ref
-        or CSS selector."""
+        or CSS selector. A selector that matches nothing yet is waited for:
+        appearing is what this call is for."""
         self._require_open()
+        ref_or_selector = _as_ref_or_selector(ref_or_selector)
         url = self._page.url
-        mode = "ref" if ref_or_selector.startswith("@e") else "css"
+        mode = "ref" if _is_ref(ref_or_selector) else "css"
         timeout = (
             _WAIT_FOR_CEILING_MS if timeout <= 0
             else min(timeout, _WAIT_FOR_CEILING_MS)
@@ -5441,7 +5467,8 @@ class AuthBrowser:
         agent to take a fresh snapshot instead of waiting out a timeout on
         a locator that can never match."""
         self._require_open()
-        if ref_or_selector.startswith("@e"):
+        ref_or_selector = _as_ref_or_selector(ref_or_selector)
+        if _is_ref(ref_or_selector):
             node = self._last_refs.get(ref_or_selector)
             if node is None:
                 raise ValueError(
@@ -5472,6 +5499,33 @@ class AuthBrowser:
                 self._check_ref_identity(ref_or_selector, node, locator)
             return locator
         return self._page.locator(ref_or_selector)
+
+    def _action_locator(self, ref_or_selector: str):
+        """`_resolve_ref` for a click, fill or select. A CSS selector that matches
+        nothing gets `_ABSENT_SELECTOR_GRACE_MS` to appear and is then refused with
+        a ValueError, rather than waiting out the action's whole timeout for an
+        error that does not say the selector is wrong. A count that fails decides
+        nothing; the action speaks."""
+        locator = self._resolve_ref(ref_or_selector)
+        if _is_ref(_as_ref_or_selector(ref_or_selector)):
+            return locator
+        try:
+            present = locator.count()
+        except Exception:
+            return locator
+        if present:
+            return locator
+        try:
+            locator.first.wait_for(state="attached", timeout=_ABSENT_SELECTOR_GRACE_MS)
+        except Exception as exc:
+            if not _is_timeout(exc):
+                raise
+            raise ValueError(
+                f"selector {ref_or_selector!r} matches nothing on this page "
+                f"(waited {_ABSENT_SELECTOR_GRACE_MS // 1000}s) — call "
+                "browser_snapshot() and use its @eN ref"
+            ) from None
+        return locator
 
     def close(self) -> None:
         """Release browser resources. Safe to call multiple times.
@@ -8777,11 +8831,12 @@ def is_secret_fill_target(agent_id: str, ref_or_selector: str) -> bool:
     and falls back to secret field/selector attribute heuristics when the target is
     a CSS selector or a snapshot node whose accessible name signals a secret.
     """
-    target = str(ref_or_selector or "").strip()
+    # "e9" is the ref @e9: read as a selector it would skip the snapshot's secret flag.
+    target = _as_ref_or_selector(ref_or_selector)
     if not target:
         return False
     session = _active_browser_sessions.get(agent_id) if agent_id else None
-    if target.startswith("@e"):
+    if _is_ref(target):
         refs = getattr(session, "_last_refs", None) if session is not None else None
         node = refs.get(target) if isinstance(refs, dict) else None
         if isinstance(node, dict):
