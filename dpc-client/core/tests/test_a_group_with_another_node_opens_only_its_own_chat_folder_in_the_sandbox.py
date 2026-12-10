@@ -39,9 +39,12 @@ def test_another_spelling_of_the_folder_is_its_own_only_where_case_is_ignored(wo
     from dpc_client_core.dpc_agent.tools import core as core_mod
     ctx = _mixed(world)
     parts = ("CHATS", CHAT.upper(), "a.md")
-    monkeypatch.setattr("os.path.normcase", ntpath.normcase)
+    # Take both functions before patching: os.path IS posixpath on Linux, so the first
+    # patch would otherwise replace the function the second one restores.
+    case_ignored, case_kept = ntpath.normcase, posixpath.normcase
+    monkeypatch.setattr("os.path.normcase", case_ignored)
     assert core_mod._in_own_chat_folder(ctx, parts) is True
-    monkeypatch.setattr("os.path.normcase", posixpath.normcase)
+    monkeypatch.setattr("os.path.normcase", case_kept)
     assert core_mod._in_own_chat_folder(ctx, parts) is False
     assert core_mod._in_own_chat_folder(ctx, ("chats", CHAT, "a.md")) is True
 
