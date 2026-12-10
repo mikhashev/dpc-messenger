@@ -70,10 +70,10 @@ GRAPH_MAX_HOPS = 1
 
 # How long a turn waits for Active Recall before it goes on without hints. The loop
 # serves everyone else meanwhile; a run past the bound finishes in its worker and its
-# result is dropped. In this node's log, 2026-10-28..11-07, 195 turns spent 0.1-9.0 s
-# from the firewall line to the recall line, most near 4 s; the card's stalls were
-# 14.8 s and 53 s.
-_RECALL_WAIT_SEC = 10.0
+# result is dropped. 120 s, the embedding child's own query limit: a cold bge-m3 child
+# took 9.5-9.8 s live on 2026-12-10 and one turn lost its hints at 10 s; waiting a
+# minute or more for them beats going without (Mike's call, 2026-12-10).
+_RECALL_WAIT_SEC = 120.0
 # Daemon workers, so a run that outlives its turn never holds the process exit; one
 # run per agent at a time, so a stuck run cannot pile more behind it.
 _RECALL_WORKERS = 2

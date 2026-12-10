@@ -240,3 +240,12 @@ transcription can be cancelled. Each model's memory is visible on its own.
 Starts on a busy machine or with a cold disk, anything on Linux or macOS, the packaged
 build's `sys.executable`, and whether the agent tool runs its transcription on a loop of its
 own. Anti's measurements were not repeated by CC.
+
+## Amendment 1, 2026-12-10: a turn waits up to 120 s for Active Recall
+
+Observed live on 2026-12-10: a cold bge-m3 child on the CPU answered Active Recall in 9.5 to
+9.8 s, not the 5.3 to 5.6 s above, and one of two turns lost its hints at the 10 s bound. The
+bound (`_RECALL_WAIT_SEC` in `dpc_agent/context.py`) is now 120 s, the child's own query limit:
+waiting a minute or more for vector results beats going without them, and the child still
+exits 30 s after it answers (Mike's call, 2026-12-10). The S4 criterion reads "within its
+bound".

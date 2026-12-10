@@ -568,15 +568,23 @@ def test_a_query_beside_two_bulk_passes_still_waits_for_one_request(child_mode, 
     assert at == running_now + 1, f"ahead of the other pass's queued request: {order}"
 
 
+def test_a_turn_waits_for_recall_as_long_as_the_child_may_take_to_answer():
+    # A cold child measured 9.5-9.8 s live and the old 10 s bound dropped a turn's hints; the turn
+    # now waits as long as the child's own query limit (ADR-055 Amendment 1).
+    assert context_mod._RECALL_WAIT_SEC >= emc.QUERY_TIMEOUT_S
+    assert context_mod._RECALL_WAIT_SEC > 10.0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_bulk", [False, True])
 async def test_active_recall_answers_within_its_bound_on_a_cold_child(child_mode, monkeypatch, with_bulk):
     # Scaled: a 1.5 s load stands for bge-m3's 5.3-5.6 s start; a bulk pass of 48 texts at 0.25 s
-    # each (1 s per request of four) would hold a query behind it for 12 s without the priority,
-    # past the real 10 s bound kept here.
+    # each (1 s per request of four) would hold a query behind it for 12 s without the priority;
+    # the turn must come back well inside that, though the bound itself is now 120 s.
     monkeypatch.setenv("DPC_FAKE_EMBED_LOAD_S", "1.5")
     monkeypatch.setenv("DPC_FAKE_EMBED_SLOW_S", "0.25")
-    assert context_mod._RECALL_WAIT_SEC == 10.0
+    assert context_mod._RECALL_WAIT_SEC == 120.0
+    ahead_of_the_bulk = 10.0
     provider = Provider()
     agent_root = child_mode.logs.parent / "agent"
     agent_root.mkdir()
@@ -599,7 +607,7 @@ async def test_active_recall_answers_within_its_bound_on_a_cold_child(child_mode
         got = await context_mod.recall_off_loop(agent_root, {"id": "t1"}, [], {}, provider)
         took = time.monotonic() - started
         assert got, f"Active Recall gave no hints (took {took:.1f} s)"
-        assert took < context_mod._RECALL_WAIT_SEC
+        assert took < ahead_of_the_bulk
         if bulk is not None:
             assert not bulk.done(), "the turn did not wait for the whole index"
     finally:
