@@ -696,6 +696,41 @@ async def test_a_card_child_that_dies_releases_the_lease_and_the_pass_ends_on_th
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("load_s,bound_s,on_card", [(1.5, 0.5, False), (0.3, 5.0, True)])
+async def test_a_card_load_past_its_own_bound_ends_the_stint_and_one_in_time_says_how_long_it_took(
+        child_mode, fast, monkeypatch, caplog, load_s, bound_s, on_card):
+    # Zcode #154: the load runs inside the granted use, so an owner who asks for the card waits for
+    # it; its own bound keeps that wait short.
+    caplog.set_level(logging.INFO)
+    monkeypatch.setenv("DPC_FAKE_GLINER_LOAD_S", str(load_s))
+    monkeypatch.setattr(gmc, "CARD_LOAD_TIMEOUT_S", bound_s)
+    base_mod.bind_owner_loop(asyncio.get_running_loop())
+    found = await asyncio.wait_for(asyncio.to_thread(extract, "cuda", texts(STINT)), PASS_BOUND)
+    lease = card_lease.lease_named(HOLDER)
+    await until(lambda: not lease.granted, 10)
+    assert holding() == []
+    said = [r.getMessage() for r in caplog.records]
+    if on_card:
+        assert devices(found)[0] == "cuda"
+        assert any("start and load" in m for m in said), said
+    else:
+        assert devices(found) == ["cpu"] * STINT
+        assert not gmc._CARD_CHILD.is_running
+        assert any("did not load within" in r.getMessage() for r in caplog.records
+                   if r.levelno == logging.WARNING)
+    await nothing_left()
+
+
+def test_the_auto_guess_is_said_once_with_its_reason(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(gmc, "_CARD_SEEN", None)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    assert gmc._card_seen() is False and gmc._card_seen() is False
+    said = [r.getMessage() for r in caplog.records if "auto device" in r.getMessage()]
+    assert said == ["GLiNER: auto device stays on the CPU (CUDA_VISIBLE_DEVICES hides the card)"]
+
+
+@pytest.mark.asyncio
 async def test_a_card_child_that_finds_no_card_keeps_gliner_on_the_cpu(child_mode, fast, monkeypatch):
     monkeypatch.setenv("DPC_FAKE_GLINER_MODE", "no_cuda")
     base_mod.bind_owner_loop(asyncio.get_running_loop())

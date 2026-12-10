@@ -30,6 +30,7 @@ import os
 import shutil
 import sys
 import threading
+import time
 import weakref
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -55,6 +56,10 @@ DEFAULT_GLINER_CHILD_IDLE_S = 30.0
 #: A first call loads the model inside the child: Anti measured 7.9-9.5 s warm; a cold disk is slower.
 LOAD_TIMEOUT_S = 300.0
 PREDICT_TIMEOUT_S = 120.0
+#: The card child loads inside a granted card use, under the lease's device lock: an owner who asks
+#: for the card waits for the load. Bounded apart from LOAD_TIMEOUT_S so that wait stays short; a
+#: load past it ends the stint and the pass goes on on the CPU (Zcode #154, option A).
+CARD_LOAD_TIMEOUT_S = 90.0
 #: What reaching the card costs once per stint: the card child's start to its first answer
 #: (ADR-055 Consequences, Anti: 8.4-9.5 s, the upper figure). Counted by the lease's worth rule.
 CARD_CHILD_START_S = 9.5
@@ -153,6 +158,10 @@ def _card_seen() -> bool:
         else:
             seen = shutil.which("nvidia-smi") is not None
     _CARD_SEEN = seen
+    log.info("GLiNER: auto device %s (%s)", "may use the card" if seen else "stays on the CPU",
+             "CUDA_VISIBLE_DEVICES hides the card" if os.environ.get("CUDA_VISIBLE_DEVICES", None) in ("-1", "")
+             else "torch in the backend" if sys.modules.get("torch") is not None
+             else "nvidia-smi on the PATH" if seen else "no nvidia-smi on the PATH")
     return seen
 
 
@@ -249,11 +258,15 @@ def _card_child_up() -> None:
         if _CARD_CHILD is None:
             _CARD_CHILD = _make_child(CARD_CHILD_NAME, cpu_only=False, idle_s=0.0)
         child = _CARD_CHILD
+    started = time.monotonic()
     try:
         reply, _ = child.call("load", {"model_name": GLINER_MODEL_NAME, "device": "cuda"},
-                              timeout=LOAD_TIMEOUT_S)
+                              timeout=CARD_LOAD_TIMEOUT_S)
     except ChildError as exc:
         child.stop(stop_kind="swap")
+        if isinstance(exc, ChildTimeoutError):
+            log.warning("GLiNER: the card child did not load within %.0f s; the stint ends and the "
+                        "pass goes on on the CPU", CARD_LOAD_TIMEOUT_S)
         if isinstance(exc, ChildLoadError) and exc.details.get("no_cuda"):
             _NO_CARD = True
             log.warning("GLiNER: the card child found no card in torch; GLiNER stays on the CPU "
@@ -265,7 +278,9 @@ def _card_child_up() -> None:
     answered = child.generation
     if answered is not None:
         _ANSWERED[child] = answered
-    log.info("GLiNER model child pid %s holds the model on the card under the card lease", child.pid)
+    log.info("GLiNER model child pid %s holds the model on the card under the card lease "
+             "(start and load %.1f s; the worth rule counts %.1f s)",
+             child.pid, time.monotonic() - started, CARD_CHILD_START_S)
 
 
 def _card_child_down() -> None:
