@@ -208,6 +208,7 @@
   let regionSignal = $state(0);
   let regionRequest = $state<{ id: number; start: number; end: number } | null>(null);
   let draftRegion = $state<{ start: number; end: number } | null>(null);
+  let dismissSignal = $state(0);
   function pickRegion(start: number, end: number) {
     draftRegion = { start, end };
     regionRequest = { id: (regionRequest?.id ?? 0) + 1, start, end };
@@ -425,6 +426,7 @@
           {regionSignal}
           onseek={seekComment}
           onregion={pickRegion}
+          ondraftaway={() => (dismissSignal += 1)}
         />
       </div>
       <span class="time">{formatTime(duration || null)}</span>
@@ -444,6 +446,7 @@
         {loaded}
         onseek={seekComment}
         {regionRequest}
+        {dismissSignal}
         onclose={() => (draftRegion = null)}
         label="COMMENTS ON {takeLetter(current)}"
       />

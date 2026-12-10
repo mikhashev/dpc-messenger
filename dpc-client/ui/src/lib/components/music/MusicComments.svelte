@@ -44,6 +44,7 @@
     loaded = false,
     openSignal = 0,
     regionRequest = null,
+    dismissSignal = 0,
     onclose = () => {},
     onseek = (t: number) => seekTo(t, 'ui'),
     label = 'COMMENTS',
@@ -56,6 +57,9 @@
     openSignal?: number;
     /** A region picked on the waveform: opens the form with Start and End filled (a new `id` each time). */
     regionRequest?: { id: number; start: number; end: number } | null;
+    /** Bumped by the parent when a click on the waveform lands outside the draft region: a new,
+     *  still empty form closes (its draft goes with it); a form with text or an edit stays. */
+    dismissSignal?: number;
     /** The form went away (saved, cancelled, another track): the waveform's draft region goes too. */
     onclose?: () => void;
     onseek?: (seconds: number) => void;
@@ -142,6 +146,16 @@
     await tick();
     textEl?.focus();
   }
+
+  let lastDismiss = untrack(() => dismissSignal);
+  $effect(() => {
+    const n = dismissSignal;
+    if (n === lastDismiss) return;
+    lastDismiss = n;
+    untrack(() => {
+      if (form && form.id === null && !form.text.trim() && !busy) cancel();
+    });
+  });
 
   let lastSignal = untrack(() => openSignal);
   $effect(() => {

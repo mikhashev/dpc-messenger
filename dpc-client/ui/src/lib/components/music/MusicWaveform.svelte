@@ -26,11 +26,14 @@
     hitMarker,
     rulerNeedsRedraw,
     normalizeRegion,
+    outsideDraft,
     resamplePeaks,
+    seekTarget,
     tickTimes,
     timeToX,
     xToTime,
     DRAG_THRESHOLD_PX,
+    MIN_DRAG_REGION_S,
   } from '$lib/utils/musicWaveform';
   import { loadPeaks, type TrackPeaks } from '$lib/services/musicPeaks';
   import CommentMarkers from './CommentMarkers.svelte';
@@ -52,6 +55,7 @@
     regionSignal = 0,
     onseek,
     onregion,
+    ondraftaway,
   }: {
     trackId?: string | null;
     comments?: MusicComment[];
@@ -66,6 +70,8 @@
     regionSignal?: number;
     onseek: (seconds: number) => void;
     onregion: (start: number, end: number) => void;
+    /** A click landed outside the draft region: the caller may let the draft go. */
+    ondraftaway?: () => void;
   } = $props();
 
   let status = $state<'empty' | 'loading' | 'ready' | 'failed'>('empty');
@@ -391,23 +397,23 @@
     downX = null;
     dragFrom = dragTo = null;
     if (stage.hasPointerCapture(e.pointerId)) stage.releasePointerCapture(e.pointerId);
-    const region = dragToRegion(from, x, total, width);
+    const region = dragToRegion(from, x, total, width, MIN_DRAG_REGION_S);
     if (region) {
       regionMode = false;
       onregion(region.start, region.end);
       return;
     }
-    if (Math.abs(x - from) >= DRAG_THRESHOLD_PX) return; // a drag too short to be a region: nothing
-    if (regionMode) {
+    // Anything shorter is a click, wherever the pointer went in between: it seeks.
+    if (regionMode && Math.abs(x - from) < DRAG_THRESHOLD_PX) {
       const r = defaultRegionAt(xToTime(x, total, width));
       regionMode = false;
       if (r) onregion(r.start, r.end);
       return;
     }
+    const at = xToTime(x, total, width);
+    if (outsideDraft(at, draft)) ondraftaway?.();
     if (!seekable) return;
-    const id = hitMarker(x, comments, total, width);
-    const c = id ? comments.find(m => m.id === id) : null;
-    onseek(c ? c.t_start : xToTime(x, total, width));
+    onseek(seekTarget(x, comments, total, width));
   }
 
   function onPointerCancel() {

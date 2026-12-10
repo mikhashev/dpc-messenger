@@ -106,6 +106,38 @@ export function dragToRegion(
     return normalizeRegion(xToTime(x0, duration, width), xToTime(x1, duration, width), duration, minLength);
 }
 
+/** The shortest drag that makes a region from a click. A hand that moves a few pixels while it
+ *  clicks to seek made a sub-second region and opened the comment form instead of seeking. */
+export const MIN_DRAG_REGION_S = 1;
+
+/** Where a click at `x` px seeks: a point marker's time when it is within reach, a region's start
+ *  when the click is on that region's left edge, else the time under the pointer. Inside a region's
+ *  band the click seeks where it lands: snapping to the start there made the inside unreachable. */
+export function seekTarget(
+    x: number,
+    comments: Pick<MusicComment, 'id' | 't_start' | 't_end'>[],
+    duration: number,
+    width: number,
+    tolerance = MARKER_HIT_PX,
+): number {
+    const at = xToTime(x, duration, width);
+    if (!(duration > 0) || !(width > 0)) return at;
+    const reach = Math.max(tolerance, MARKER_MIN_HIT_PX / 2);
+    let best: { t: number; d: number; point: boolean } | null = null;
+    for (const c of comments) {
+        const d = Math.abs(x - timeToX(c.t_start, duration, width));
+        if (d > reach) continue;
+        const point = c.t_end == null;
+        if (!best || (point && !best.point) || (point === best.point && d < best.d)) best = { t: c.t_start, d, point };
+    }
+    return best ? best.t : at;
+}
+
+/** Whether `t` lies outside a draft region (a click there lets the draft go). */
+export function outsideDraft(t: number, draft: { start: number; end: number } | null): boolean {
+    return !!draft && (t < draft.start || t > draft.end);
+}
+
 /** The comment under the pointer at `x` px, or null. A point wins over a region and the
  *  nearer point over a farther one; of several regions the narrowest wins. Every marker is hit
  *  across at least `MARKER_MIN_HIT_PX`: a `tolerance` under half of it is raised to half of it, and

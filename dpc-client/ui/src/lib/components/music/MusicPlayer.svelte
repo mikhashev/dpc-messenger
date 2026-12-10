@@ -487,6 +487,7 @@
   let regionSignal = $state(0);
   let regionRequest = $state<{ id: number; start: number; end: number } | null>(null);
   let draftRegion = $state<{ start: number; end: number } | null>(null);
+  let dismissSignal = $state(0);
   function pickRegion(start: number, end: number) {
     draftRegion = { start, end };
     regionRequest = { id: (regionRequest?.id ?? 0) + 1, start, end };
@@ -1162,6 +1163,7 @@
                     {regionSignal}
                     onseek={(t) => seekTo(t, 'ui')}
                     onregion={pickRegion}
+                    ondraftaway={() => (dismissSignal += 1)}
                   />
                 </div>
                 <span class="time">{formatTime(shownDuration || null)}</span>
@@ -1189,7 +1191,7 @@
 
             <MusicLyrics entry={cur} currentTime={loaded ? p.currentTime : 0} duration={shownDuration} {loaded} />
 
-            <MusicComments trackId={cur?.id ?? null} currentTime={loaded ? p.currentTime : 0} duration={shownDuration} {loaded} openSignal={commentSignal} {regionRequest} onclose={() => (draftRegion = null)} />
+            <MusicComments trackId={cur?.id ?? null} currentTime={loaded ? p.currentTime : 0} duration={shownDuration} {loaded} openSignal={commentSignal} {regionRequest} {dismissSignal} onclose={() => (draftRegion = null)} />
 
             <MusicEvolution trackId={cur?.id ?? null} />
 

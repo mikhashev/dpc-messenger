@@ -8,7 +8,10 @@ import {
     hitMarker,
     MARKER_HIT_PX,
     MARKER_MIN_HIT_PX,
+    MIN_DRAG_REGION_S,
     normalizeRegion,
+    outsideDraft,
+    seekTarget,
     resamplePeaks,
     tickTimes,
     timeToX,
@@ -186,5 +189,39 @@ describe('ruler redraw on duration change', () => {
     it('never draws for an unusable duration', () => {
         expect(rulerNeedsRedraw(183.4, 0)).toBe(false);
         expect(rulerNeedsRedraw(0, NaN)).toBe(false);
+    });
+});
+
+// Mike, 2026-12-10: with a region selected, clicking to seek misbehaved and the selection stayed.
+describe('a click on the waveform seeks', () => {
+    // 120 s over 1200 px: 10 px per second
+    const cs = [
+        { id: 'p', t_start: 30, t_end: null },
+        { id: 'r', t_start: 60, t_end: 90 },
+    ];
+    it('a hand that moves a few pixels while clicking still clicks: no sub-second region', () => {
+        // 6 px on a 181 s track 1300 px wide is under a second
+        expect(dragToRegion(200, 206, 181, 1300, MIN_DRAG_REGION_S)).toBeNull();
+        expect(dragToRegion(200, 215, 181, 1300, MIN_DRAG_REGION_S)).toEqual({
+            start: xToTime(200, 181, 1300), end: xToTime(215, 181, 1300),
+        });
+    });
+    it('inside a region the click seeks where it lands, on its left edge to its start', () => {
+        expect(seekTarget(750, cs, 120, 1200)).toBe(75);
+        expect(seekTarget(603, cs, 120, 1200)).toBe(60);
+        expect(seekTarget(950, cs, 120, 1200)).toBe(95);
+    });
+    it('a point marker within reach still wins, over a region edge too', () => {
+        expect(seekTarget(304, cs, 120, 1200)).toBe(30);
+        const both = [{ id: 'r', t_start: 60, t_end: 90 }, { id: 'q', t_start: 60.5, t_end: null }];
+        expect(seekTarget(602, both, 120, 1200)).toBe(60.5);
+    });
+    it('a click outside the draft lets it go, a click inside keeps it', () => {
+        const draft = { start: 12.5, end: 64.3 };
+        expect(outsideDraft(70, draft)).toBe(true);
+        expect(outsideDraft(5, draft)).toBe(true);
+        expect(outsideDraft(30, draft)).toBe(false);
+        expect(outsideDraft(64.3, draft)).toBe(false);
+        expect(outsideDraft(70, null)).toBe(false);
     });
 });
