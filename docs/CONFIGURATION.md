@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 173 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 174 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -771,8 +771,9 @@ An empty default means the key is written blank and the feature stays off until 
 
 | Key | Default | Notes |
 |---|---|---|
-| `model_child` | `false` | Run background models (Whisper; later GLiNER and bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false by default until S4 keeps the in-process path |
+| `model_child` | `false` | Run background models (Whisper and GLiNER; later bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false by default until S4 keeps the in-process path |
 | `whisper_idle_s` | `30` | Exit an idle Whisper model child (and its CPU twin unless cpu_idle_unload_s is set) after this many seconds without calls (ADR-055 D2); 0 = never |
+| `gliner_idle_s` | `30` | Exit an idle GLiNER model child after this many seconds without calls (ADR-055 D2); the card child exits when its stint ends; 0 = never |
 
 #### `[comfyui]`
 
@@ -1119,6 +1120,18 @@ exit for both the Whisper alias child and its CPU twin unless `cpu_idle_unload_s
 the provider entry in `providers.json`. Per-provider child RPC timeouts can be overridden
 on a `local_whisper` entry with `load_timeout_s` (default `300` s, minimum `1` s) and
 `transcribe_timeout_s` (default `max(600.0, audio_s * 6.0 + 300.0)` s, minimum `1` s).
+
+The same switch moves GLiNER, the knowledge graph's entity model (ADR-055 S3). Small work
+runs in a CPU child started with the card hidden (`CUDA_VISIBLE_DEVICES=-1`), which exits
+after `[background_models] gliner_idle_s` seconds without calls (`30` by default, `0` =
+never); `[knowledge_graph] gliner_idle_unload_s` then applies only to the in-process path. A
+sleep pass large enough to repay a card child's start (about 9.5 s, counted on top of the 10 s
+of CPU work a stint needs) takes GLiNER's card lease and starts a card child, which exits when
+the pass ends or when an owner's request waits for the card. `[knowledge_graph] gliner_device`
+keeps its meaning: `cpu` never asks for the card. A child that dies is logged at WARNING and
+started again on the next text; after three deaths in ten minutes it is paused for ten minutes
+and the UI shows a notice. Turning the switch off stops the children once the pass in flight
+ends.
 
 *Anything written between the markers above is replaced by
 `tools/config_reference.py`, which builds the tables from the inline comments in

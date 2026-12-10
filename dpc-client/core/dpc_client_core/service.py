@@ -1155,6 +1155,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         set_embedding_idle_unload_source(self.settings.get_embedding_idle_unload_s)
         from .dpc_agent.knowledge_graph import set_gliner_idle_unload_source
         set_gliner_idle_unload_source(self.settings.get_gliner_idle_unload_s)
+        from .dpc_agent import gliner_model_child
+        gliner_model_child.set_model_child_source(self.settings.get_background_models_model_child)
+        gliner_model_child.set_child_idle_source(self.settings.get_background_models_gliner_idle_s)
+        gliner_model_child.set_circuit_open_listener(self._on_model_child_circuit_open)
         self.llm_manager = LLMManager(home / PROVIDERS_CONFIG)
         from .providers.whisper_provider import (
             set_circuit_open_listener,
@@ -4104,11 +4108,13 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     def _on_model_child_circuit_open(
         self, model_name: str, death_count: int, cooldown_s: float, _log_tail: str
     ) -> None:
-        """Notify connected UI clients when a Whisper model child crashes repeatedly (ADR-055 D4)."""
+        """Notify connected UI clients when a model child (Whisper, GLiNER) crashes repeatedly
+        (ADR-055 D4)."""
+        gliner = str(model_name).startswith("gliner")
         self._schedule_ui_broadcast(
             "notice_toast",
             {
-                "title": "Voice Transcription Paused",
+                "title": "Entity Extraction Paused" if gliner else "Voice Transcription Paused",
                 "message": (
                     f"{model_name} restarted {death_count} times and is paused for "
                     f"{int(round(cooldown_s))}s. Check the model child log for details."

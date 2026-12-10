@@ -64,11 +64,13 @@ class BackgroundModelLease:
     card only for bulk work. `to_gpu` and `to_cpu` move the client's loaded model and raise when they
     cannot; both are called under `device_lock`. The figures are seconds per item: `gpu_s_per_item`
     (a conservative start, replaced by what each compute call on the card measures),
-    `cpu_s_per_item` (for the worth), and `move_s` for one move."""
+    `cpu_s_per_item` (for the worth), and `move_s` for one move. `start_s` is a one-off cost of
+    reaching the card at all: a model child started for the stint (ADR-055 D5, S3) pays its process
+    start and load before its first item; an in-process model pays nothing (0, the default)."""
 
     def __init__(self, holder: str, *, kind: str, engine: str, display: str, vram_mib: Optional[int],
                  to_gpu: Callable[[], None], to_cpu: Callable[[], None],
-                 gpu_s_per_item: float, cpu_s_per_item: float, move_s: float):
+                 gpu_s_per_item: float, cpu_s_per_item: float, move_s: float, start_s: float = 0.0):
         self.holder = holder
         self.kind = kind
         self.engine = engine
@@ -78,6 +80,7 @@ class BackgroundModelLease:
         self._to_cpu = to_cpu
         self.cpu_s_per_item = float(cpu_s_per_item)
         self.move_s = float(move_s)
+        self.start_s = max(0.0, float(start_s))
         self._gpu_s_per_item = float(gpu_s_per_item)
         # Held around every compute call and every move: no compute runs mid-move.
         self.device_lock = threading.RLock()
@@ -131,6 +134,9 @@ class BackgroundModelLease:
         when an owner's request waits. None (unknown) when nothing is on the card or moving there."""
         if not self._on_gpu and self._held is None:
             return None
+        if not self._on_gpu:
+            # Granted and still reaching the card: a card child's start (0 in-process) and the way off.
+            return self.start_s + self.move_s
         left = 0.0
         computing = self._computing
         if computing is not None:
@@ -141,11 +147,14 @@ class BackgroundModelLease:
     # -- bulk work --
 
     def expected_s(self, items: int) -> float:
-        """How long a stint of `items` holds the card when nobody waits: items on the card plus two moves."""
-        return max(0, int(items)) * self._gpu_s_per_item + 2 * self.move_s
+        """How long a stint of `items` holds the card when nobody waits: items on the card plus two
+        moves, plus the start of a card child when the model has to be started for the stint."""
+        return max(0, int(items)) * self._gpu_s_per_item + 2 * self.move_s + self.start_s
 
     def worth_the_card(self, items: int) -> bool:
-        return max(0, int(items)) * self.cpu_s_per_item >= MIN_GPU_WORTH_S
+        """The CPU work must reach `MIN_GPU_WORTH_S` on top of what reaching the card costs once
+        (`start_s`), so a card child's start is never spent on a batch the CPU finishes as fast."""
+        return max(0, int(items)) * self.cpu_s_per_item >= MIN_GPU_WORTH_S + self.start_s
 
     @contextlib.contextmanager
     def stint(self, what: str, items: int) -> Iterator[str]:
@@ -250,6 +259,14 @@ class BackgroundModelLease:
             self._on_gpu = False
 
     # -- letting go --
+
+    def let_go(self, why: str) -> None:
+        """Leave the card now, outside a compute call or inside one (the device lock is an RLock):
+        what a client calls when the thing on the card is gone, such as a model child that died on
+        it (ADR-052 L8, ADR-055 D5). A no-op when nothing is held."""
+        with self.device_lock:
+            if self._held is not None or self._on_gpu:
+                self._let_go_locked(why)
 
     def _off_the_card_locked(self, why: str) -> bool:
         """Move the model to the CPU (the caller holds the device lock). False when the move failed:

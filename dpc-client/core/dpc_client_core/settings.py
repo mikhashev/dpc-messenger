@@ -153,11 +153,14 @@ def _check_model_files_dir(raw: str) -> Path:
 # ADR-052, item 7's carrier (Mike, 2026-11-23). {(section, key): (default, comment)}
 _SEEDED_KEYS: Dict[tuple, tuple] = {
     ('background_models', 'model_child'): (
-        'false', 'Run background models (Whisper; later GLiNER and bge-m3) in an isolated child process '
+        'false', 'Run background models (Whisper and GLiNER; later bge-m3) in an isolated child process '
                  'that exits when idle to return memory (ADR-055); false by default until S4 keeps the in-process path'),
     ('background_models', 'whisper_idle_s'): (
         '30', 'Exit an idle Whisper model child (and its CPU twin unless cpu_idle_unload_s is set) '
               'after this many seconds without calls (ADR-055 D2); 0 = never'),
+    ('background_models', 'gliner_idle_s'): (
+        '30', 'Exit an idle GLiNER model child after this many seconds without calls (ADR-055 D2); '
+              'the card child exits when its stint ends; 0 = never'),
     ('memory', 'idle_unload_s'): (
         '300', 'Unload the embedding model (frees RAM/VRAM) after this many idle seconds; 0 = never'),
     ('knowledge_graph', 'gliner_idle_unload_s'): (
@@ -623,8 +626,9 @@ class Settings:
         }
 
         self._config['background_models'] = {
-            'model_child': _SEEDED_KEYS[('background_models', 'model_child')][0],  # Run background models (Whisper; later GLiNER and bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false by default until S4 keeps the in-process path
-            'whisper_idle_s': _SEEDED_KEYS[('background_models', 'whisper_idle_s')][0]  # Exit an idle Whisper model child (and its CPU twin unless cpu_idle_unload_s is set) after this many seconds without calls (ADR-055 D2); 0 = never
+            'model_child': _SEEDED_KEYS[('background_models', 'model_child')][0],  # Run background models (Whisper and GLiNER; later bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false by default until S4 keeps the in-process path
+            'whisper_idle_s': _SEEDED_KEYS[('background_models', 'whisper_idle_s')][0],  # Exit an idle Whisper model child (and its CPU twin unless cpu_idle_unload_s is set) after this many seconds without calls (ADR-055 D2); 0 = never
+            'gliner_idle_s': _SEEDED_KEYS[('background_models', 'gliner_idle_s')][0]  # Exit an idle GLiNER model child after this many seconds without calls (ADR-055 D2); the card child exits when its stint ends; 0 = never
         }
 
         # Background models and where they run. Each keeps its own device key, so
@@ -1072,34 +1076,59 @@ class Settings:
         """The node-level background-model keys in one read, as the settings form
         shows them (A-NODE-HAS-NO-ONE-SWITCH-THAT-KEEPS-ITS-BACKGROUND-MODELS-OFF-THE-GPU):
         where the embedding model runs, where the GLiNER entity model runs, which
-        store the agent graphs use, plus ADR-055 `[background_models]` `model_child` and
-        `whisper_idle_s`. `embedding_device` is handed to the memory module once
+        store the agent graphs use, plus ADR-055 `[background_models]` `model_child`,
+        `whisper_idle_s` and `gliner_idle_s`. `embedding_device` is handed to the memory module once
         at service start, so a written value is in force at the next start; the two
         `[knowledge_graph]` keys are read at each graph open, and the GLiNER model, once
         loaded, stays where it is for the process (`_get_gliner_model` warns and ignores
-        a later device); `model_child` takes effect on the next Whisper load and
-        `whisper_idle_s` on the next idle schedule — the form says so per key."""
+        a later device); `model_child` takes effect on the next Whisper load and the next
+        GLiNER pass, `whisper_idle_s` on the next idle schedule and `gliner_idle_s` on the next
+        GLiNER pass — the form says so per key."""
         return {
             "embedding_device": self.get_embedding_device(),
             "gliner_device": self.get_gliner_device(),
             "backend": self.get_kg_backend(),
             "model_child": self.get_background_models_model_child(),
             "whisper_idle_s": self.get_background_models_whisper_idle_s(),
+            "gliner_idle_s": self.get_background_models_gliner_idle_s(),
         }
+
+    @staticmethod
+    def _idle_seconds_text(key: str, value: Any) -> str:
+        """A `[background_models] *_idle_s` value as config text; ValueError naming `key` unless it
+        is a finite number >= 0 (0 = never), given as a number or as non-empty text."""
+        message = f"{key} must be a non-negative number (0 = never)."
+        if isinstance(value, bool) or value is None:
+            raise ValueError(message)
+        try:
+            if isinstance(value, str):
+                stripped = value.strip()
+                if not stripped:
+                    raise ValueError(value)
+                val = float(stripped)
+            elif isinstance(value, (int, float)):
+                val = float(value)
+            else:
+                raise TypeError(value)
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(message) from exc
+        return _figure_text(val)
 
     def set_background_model_settings(
         self, embedding_device: Optional[str] = None, gliner_device: Optional[str] = None,
         backend: Optional[str] = None, model_child: Any = _UNSET,
-        whisper_idle_s: Any = _UNSET,
+        whisper_idle_s: Any = _UNSET, gliner_idle_s: Any = _UNSET,
     ) -> None:
         """Write the node-level background-model keys; a left-out key keeps its stored value.
 
         ValueError, one sentence, and nothing written, unless each given value is one its
         reader knows: `embedding_device` auto, cpu, cuda or mps; `gliner_device` auto, cpu
         or cuda (no mps — the reader's set, not a guess); `backend` sqlite or grafeo;
-        `model_child` bool; `whisper_idle_s` finite number >= 0 (0 = never). The readers
-        fall back silently on an unknown stored value, so the writer is where a typo is
-        stopped."""
+        `model_child` bool; `whisper_idle_s` and `gliner_idle_s` finite numbers >= 0 (0 = never).
+        The readers fall back silently on an unknown stored value, so the writer is where a typo
+        is stopped."""
         writes: List[tuple] = []
         if embedding_device is not None:
             if (not isinstance(embedding_device, str)
@@ -1120,23 +1149,11 @@ class Settings:
                 raise ValueError("model_child must be true or false.")
             writes.append(('background_models', 'model_child', 'true' if model_child else 'false'))
         if whisper_idle_s is not _UNSET:
-            if isinstance(whisper_idle_s, bool) or whisper_idle_s is None:
-                raise ValueError("whisper_idle_s must be a non-negative number (0 = never).")
-            try:
-                if isinstance(whisper_idle_s, str):
-                    stripped = whisper_idle_s.strip()
-                    if not stripped:
-                        raise ValueError(whisper_idle_s)
-                    val = float(stripped)
-                elif isinstance(whisper_idle_s, (int, float)):
-                    val = float(whisper_idle_s)
-                else:
-                    raise TypeError(whisper_idle_s)
-                if not math.isfinite(val) or val < 0:
-                    raise ValueError(whisper_idle_s)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("whisper_idle_s must be a non-negative number (0 = never).") from exc
-            writes.append(('background_models', 'whisper_idle_s', _figure_text(val)))
+            writes.append(('background_models', 'whisper_idle_s',
+                           self._idle_seconds_text('whisper_idle_s', whisper_idle_s)))
+        if gliner_idle_s is not _UNSET:
+            writes.append(('background_models', 'gliner_idle_s',
+                           self._idle_seconds_text('gliner_idle_s', gliner_idle_s)))
         for section, key, text in writes:
             self.set(section, key, text)
 
@@ -2220,6 +2237,21 @@ class Settings:
                 raise ValueError(raw)
         except (TypeError, ValueError):
             logger.warning("[background_models] whisper_idle_s is unreadable (%r); using %s", raw, default)
+            return float(default)
+        return value if value > 0 else 0.0
+
+    def get_background_models_gliner_idle_s(self) -> float:
+        """`[background_models] gliner_idle_s`: seconds after the last GLiNER call before an idle
+        GLiNER model child exits (`30` by default, 0 = never; ADR-055 D2, S3). The in-process
+        model keeps `[knowledge_graph] gliner_idle_unload_s`."""
+        default = _SEEDED_KEYS[('background_models', 'gliner_idle_s')][0]
+        raw = self.get('background_models', 'gliner_idle_s', default)
+        try:
+            value = float(str(raw).strip())
+            if not math.isfinite(value):
+                raise ValueError(raw)
+        except (TypeError, ValueError):
+            logger.warning("[background_models] gliner_idle_s is unreadable (%r); using %s", raw, default)
             return float(default)
         return value if value > 0 else 0.0
 

@@ -386,6 +386,10 @@ class ModelChild:
         """Exit immediately with `swap` when idle and the card is requested; False if busy."""
         return self._stop_impl(stop_kind="swap", only_if_idle=True)
 
+    def stop_if_idle(self, stop_kind: Optional[str] = "idle_unload") -> bool:
+        """Stop now when no call is running or queued (a failed load); False when siblings wait."""
+        return self._stop_impl(stop_kind=stop_kind, only_if_idle=True)
+
     def check_idle(self) -> bool:
         """Stop with `idle_unload` when idle timeout has elapsed (supports manual clocks)."""
         return self._stop_impl(

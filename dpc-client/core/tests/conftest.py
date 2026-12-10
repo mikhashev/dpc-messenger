@@ -273,6 +273,20 @@ def _the_hosts_ram_is_unknown_unless_a_test_says(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _gliner_model_child_sources_are_dropped(monkeypatch):
+    """ADR-055 S3: a `CoreService` started in another test wires GLiNER's switch, idle and notice
+    sources onto module state; each test starts with the code defaults (the switch off). Not
+    imported for a test that never does."""
+    import sys
+
+    module = sys.modules.get("dpc_client_core.dpc_agent.gliner_model_child")
+    if module is not None:
+        monkeypatch.setattr(module, "_model_child_source", None)
+        monkeypatch.setattr(module, "_child_idle_source", None)
+        monkeypatch.setattr(module, "_circuit_open_listener", None)
+
+
+@pytest.fixture(autouse=True)
 def _engine_prestart_resources_ok_unless_a_test_says(monkeypatch):
     """Keep host RAM/commit/CPU load out of unrelated engine start unit tests."""
     from dpc_client_core.managers import engine_prestart

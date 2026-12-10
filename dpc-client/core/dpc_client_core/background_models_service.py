@@ -11,6 +11,7 @@ Responsibilities:
   `memory.embedding_device` copies were migrated into it once and retired
   (THE-AGENT-PROFILE-COPIES-OF-EMBEDDING-DEVICE-STILL-DECIDE-WHILE-THE-FORM-SAYS-AUTO)
 - get/save of [knowledge_graph] gliner_device and backend
+- get/save of [background_models] model_child, whisper_idle_s and gliner_idle_s (ADR-055)
 - the one-startup migration of those profile copies (migrate_profile_embedding_devices)
 
 NOT in scope (stays where it is):
@@ -19,6 +20,8 @@ NOT in scope (stays where it is):
 """
 
 import logging
+import sys
+import threading
 from typing import Any, Dict
 
 from .dpc_agent.memory import loaded_embedding_device
@@ -165,7 +168,8 @@ class BackgroundModelsService:
         Returns:
             Dict with status and message
         """
-        known = {"embedding_device", "gliner_device", "backend", "model_child", "whisper_idle_s"}
+        known = {"embedding_device", "gliner_device", "backend", "model_child", "whisper_idle_s",
+                 "gliner_idle_s"}
         try:
             unknown = set(config) - known - {"status"}
             if unknown:
@@ -176,6 +180,17 @@ class BackgroundModelsService:
             self.settings.set_background_model_settings(
                 **{k: v for k, v in config.items() if k != "status"})
             stored = self.settings.get_background_model_settings()
+            if not stored.get("model_child"):
+                # ADR-055 D2: a settings change that replaces the GLiNER model children stops them
+                # (after any pass in flight); the module is loaded only where they can exist. The
+                # stop waits for the exits, so it runs beside the reply, never on the read loop.
+                child_mod = sys.modules.get("dpc_client_core.dpc_agent.gliner_model_child")
+                if child_mod is not None and child_mod.has_children():
+                    threading.Thread(
+                        target=child_mod.stop_children_when_idle,
+                        args=("[background_models] model_child turned off",),
+                        name="gliner-model-child-stop", daemon=True,
+                    ).start()
             await self.local_api.broadcast_event("background_model_config_updated", stored)
             return {
                 "status": "success",

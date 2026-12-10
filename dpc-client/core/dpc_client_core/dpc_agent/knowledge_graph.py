@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import sqlite3
+import sys
 import threading
 from datetime import datetime, timezone
 from abc import ABC, abstractmethod
@@ -149,6 +150,10 @@ _GLINER_CARD: Any = None
 _GLINER_GPU_S_PER_TEXT = 0.1
 _GLINER_CPU_S_PER_TEXT = 0.5
 _GLINER_MOVE_S = 3.0
+
+#: ADR-055 S3: with `[background_models] model_child` on, GLiNER runs in this module's model
+#: children instead of the singleton above.
+_GLINER_CHILD_MODULE = "dpc_client_core.dpc_agent.gliner_model_child"
 
 # -- GLiNER idle unload (ADR-055 S0.2) --
 
@@ -309,11 +314,14 @@ def unload_gliner_model() -> bool:
 
 
 def shutdown_unload_gliner_model() -> None:
-    """Cancel idle timers and unload GLiNER on service shutdown."""
+    """Cancel idle timers and unload GLiNER on service shutdown; stop its model children (ADR-055)."""
     try:
         unload_gliner_model()
     except Exception as e:
         log.warning("Error unloading GLiNER model during shutdown: %s", e)
+    child_mod = sys.modules.get(_GLINER_CHILD_MODULE)
+    if child_mod is not None:
+        child_mod.shutdown_children()
 
 
 def _gliner_to_gpu() -> None:
@@ -448,10 +456,13 @@ def _warn_if_device_differs(device: Optional[str]) -> None:
 
 
 def loaded_gliner_models() -> List[Dict[str, Any]]:
-    """Read-only snapshot of loaded in-process GLiNER model (never loads or queries CUDA)."""
+    """Read-only snapshot of the loaded GLiNER model, in-process or in its model children
+    (never loads or queries CUDA)."""
+    child_mod = sys.modules.get(_GLINER_CHILD_MODULE)
+    children = child_mod.loaded_models() if child_mod is not None else []
     model = _GLINER_MODEL
     if model is None:
-        return []
+        return children
     if _GLINER_GATED:
         card = _GLINER_CARD
         device = "cuda" if (card is not None and getattr(card, "on_gpu", False)) else "cpu"
@@ -476,7 +487,7 @@ def loaded_gliner_models() -> List[Dict[str, Any]]:
             "vram_mib": tensor_mb if location == "vram" else None,
             "pid": os.getpid(),
         }
-    ]
+    ] + children
 
 
 @dataclass
@@ -2004,6 +2015,21 @@ class KnowledgeGraph:
         """
         if not texts:
             return []
+
+        # ADR-055 S3: the switch is wired by importing the child module (service start), so a
+        # backend that never imported it has neither the switch on nor a child to stop.
+        child_mod = sys.modules.get(_GLINER_CHILD_MODULE)
+        if child_mod is not None:
+            if child_mod.use_model_child():
+                if _GLINER_MODEL is not None:
+                    # One model: the in-process copy goes when the switch moves GLiNER into a child.
+                    unload_gliner_model()
+                with log_operation_resources("gliner_pass", f"{len(texts)} texts"):
+                    return child_mod.extract_entities(
+                        texts, entity_types if entity_types is not None else DEFAULT_ENTITY_TYPES,
+                        getattr(self, "_gliner_device", None),
+                    )
+            child_mod.stop_children_when_idle("[background_models] model_child is off")
 
         with _gliner_using(), log_operation_resources("gliner_pass", f"{len(texts)} texts"):
             model = _get_gliner_model(getattr(self, "_gliner_device", None))
