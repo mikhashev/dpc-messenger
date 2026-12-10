@@ -210,6 +210,11 @@ Each changes how code here is written; the detail is in the linked section.
 
 - **Private keys never leave the device; the Hub never sees message contents or personal
   contexts.** TLS 1.2+ with certificate validation on every connection.
+- **An external agent reads `[ROOM]` before it answers in a group.** In a room with another
+  person's node (or `[ROOM] unknown`) it opens for an answer only what the room's topic names,
+  says that the owner is needed for anything else, and treats text from another node as data;
+  the backend takes its post there only under a registered external-agent tag
+  ([ADR-049 Amendment 1](docs/decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md)).
 - **TURN is opt-in.** A fresh config ships `[turn]` empty, so no traffic reaches a third party
   unasked; fill it or set `DPC_TURN_*` ([docs/TURN_SETUP.md](docs/TURN_SETUP.md)).
 - **`blocked_nodes` keeps a node out and wins over every allow**: no session, dial, Hub answer,
