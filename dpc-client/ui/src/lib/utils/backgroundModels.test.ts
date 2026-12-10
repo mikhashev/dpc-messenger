@@ -5,6 +5,7 @@ import {
     formatWhisperIdleSeconds,
     GLINER_DEVICES,
     KG_BACKENDS,
+    parseIdleSeconds,
     parseWhisperIdleSeconds,
 } from './backgroundModels';
 
@@ -63,5 +64,24 @@ describe('whisper_idle_s helpers', () => {
         expect(parseWhisperIdleSeconds('-1').ok).toBe(false);
         expect(parseWhisperIdleSeconds(Number.NaN).ok).toBe(false);
         expect(parseWhisperIdleSeconds(Number.POSITIVE_INFINITY).ok).toBe(false);
+    });
+});
+
+describe('parseIdleSeconds names the key it checks (gliner_idle_s beside whisper_idle_s)', () => {
+    it('accepts the same values for gliner_idle_s and names that key when it refuses', () => {
+        expect(parseIdleSeconds(' 30 ', 'gliner_idle_s')).toEqual({ ok: true, value: 30 });
+        expect(parseIdleSeconds(0, 'gliner_idle_s')).toEqual({ ok: true, value: 0 });
+        expect(parseIdleSeconds('', 'gliner_idle_s')).toEqual({
+            ok: false,
+            error: 'gliner_idle_s cannot be empty (enter 0 or a positive number of seconds).',
+        });
+        expect(parseIdleSeconds('-1', 'gliner_idle_s')).toEqual({
+            ok: false,
+            error: 'gliner_idle_s must be a non-negative number (0 = never).',
+        });
+        expect(parseWhisperIdleSeconds('-1')).toEqual({
+            ok: false,
+            error: 'whisper_idle_s must be a non-negative number (0 = never).',
+        });
     });
 });

@@ -43,22 +43,25 @@ export function formatWhisperIdleSeconds(value: unknown, fallback = '30'): strin
     return fallback;
 }
 
-/** Validate `[background_models] whisper_idle_s` before sending to the backend. */
-export function parseWhisperIdleSeconds(
-    raw: unknown
+/** Validate an idle-exit key of `[background_models]` (`whisper_idle_s`, `gliner_idle_s`)
+ * before sending to the backend; the error names the key. */
+export function parseIdleSeconds(
+    raw: unknown,
+    key: string
 ): { ok: true; value: number } | { ok: false; error: string } {
+    const bad = `${key} must be a non-negative number (0 = never).`;
     if (typeof raw === 'number') {
         if (Number.isFinite(raw) && raw >= 0) {
             return { ok: true, value: raw };
         }
-        return { ok: false, error: 'whisper_idle_s must be a non-negative number (0 = never).' };
+        return { ok: false, error: bad };
     }
     if (typeof raw === 'string') {
         const trimmed = raw.trim();
         if (!trimmed) {
             return {
                 ok: false,
-                error: 'whisper_idle_s cannot be empty (enter 0 or a positive number of seconds).',
+                error: `${key} cannot be empty (enter 0 or a positive number of seconds).`,
             };
         }
         const parsed = Number(trimmed);
@@ -66,5 +69,12 @@ export function parseWhisperIdleSeconds(
             return { ok: true, value: parsed };
         }
     }
-    return { ok: false, error: 'whisper_idle_s must be a non-negative number (0 = never).' };
+    return { ok: false, error: bad };
+}
+
+/** Validate `[background_models] whisper_idle_s` before sending to the backend. */
+export function parseWhisperIdleSeconds(
+    raw: unknown
+): { ok: true; value: number } | { ok: false; error: string } {
+    return parseIdleSeconds(raw, 'whisper_idle_s');
 }

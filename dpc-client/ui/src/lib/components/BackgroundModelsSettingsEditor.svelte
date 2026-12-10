@@ -16,6 +16,7 @@
     formatWhisperIdleSeconds,
     GLINER_DEVICES,
     KG_BACKENDS,
+    parseIdleSeconds,
     parseWhisperIdleSeconds,
   } from '$lib/utils/backgroundModels';
   import { hfStateOf } from '$lib/utils/featureKeys';
@@ -33,6 +34,7 @@
     backend: 'sqlite',
     model_child: false,
     whisper_idle_s: '30',
+    gliner_idle_s: '30',
   };
 
   // Where the embedding model runs right now: the loaded provider's device, or
@@ -71,6 +73,7 @@
           backend: allowedValue(bm.backend, KG_BACKENDS, 'sqlite'),
           model_child: Boolean(bm.model_child),
           whisper_idle_s: formatWhisperIdleSeconds(bm.whisper_idle_s, '30'),
+          gliner_idle_s: formatWhisperIdleSeconds(bm.gliner_idle_s, '30'),
         };
         embeddingDeviceInUse = typeof bm.embedding_device_in_use === 'string'
           ? bm.embedding_device_in_use
@@ -110,6 +113,12 @@
       bmSaved = false;
       return;
     }
+    const parsedGlinerIdle = parseIdleSeconds(bmDraft.gliner_idle_s, 'gliner_idle_s');
+    if (!parsedGlinerIdle.ok) {
+      bmError = parsedGlinerIdle.error;
+      bmSaved = false;
+      return;
+    }
     bmBusy = true;
     bmError = '';
     try {
@@ -120,6 +129,7 @@
           backend: bmDraft.backend,
           model_child: bmDraft.model_child,
           whisper_idle_s: parsedIdle.value,
+          gliner_idle_s: parsedGlinerIdle.value,
         },
       });
       if (r?.status === 'success') {
@@ -234,9 +244,10 @@
               disabled={bmBusy}
             />
             <span class="field-hint">
-              Runs local Whisper in an isolated child process that exits when idle to return memory
-              (ADR-055; off by default until S4). Takes effect on the next Whisper model load —
-              an already-loaded model keeps its current mode until it unloads or the backend restarts.
+              Runs local Whisper and GLiNER (entity extraction) in isolated child processes that
+              exit when idle to return memory (ADR-055; bge-m3 follows in S4; off by default until
+              then). Whisper takes it on its next model load — an already-loaded model keeps its
+              current mode until it unloads or the backend restarts; GLiNER on its next extraction pass.
             </span>
           </div>
           <div class="form-row">
@@ -253,6 +264,22 @@
               Seconds after a transcription before an idle Whisper model child (and its CPU twin,
               unless cpu_idle_unload_s is set) exits; 0 = never. Takes effect immediately for the
               next idle timer scheduled after a transcription finishes — no restart needed.
+            </span>
+          </div>
+          <div class="form-row">
+            <label for="bm-gliner-idle-s">GLiNER: exit after N s idle (0 = never)</label>
+            <input
+              id="bm-gliner-idle-s"
+              type="text"
+              inputmode="decimal"
+              bind:value={bmDraft.gliner_idle_s}
+              disabled={bmBusy}
+              placeholder="30"
+            />
+            <span class="field-hint">
+              Seconds after the last entity extraction before the idle GLiNER model child on the CPU
+              exits; 0 = never. The card child exits when its stint ends, whatever this says. Holds
+              from the next idle wait — no restart needed.
             </span>
           </div>
           <button class="btn-save" on:click={saveBackgroundModels} disabled={bmBusy || loading}>
