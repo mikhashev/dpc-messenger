@@ -4,6 +4,7 @@ ADR-049 Decision 9: while a node that is not one of the owner's is in the room, 
 ComfyUI queue, history and server log are not shown, whoever asks: comfyui_check,
 comfyui_wait, comfyui_queue_status and comfyui_diagnose refuse, except check, wait and
 diagnose on a job this agent started in this chat; diagnose then leaves the server log out.
+comfyui_progress shows only the running job of this chat there (Mike #150).
 
 comfyui_convert wrote its output wherever output_path named, the DPC home included. Both its
 paths now pass the file tools' gate on every turn, the owner's too.
@@ -145,6 +146,46 @@ async def test_diagnose_on_this_chats_job_leaves_the_server_log_out_beside_anoth
     assert ("LOG-LINE-MARK" in result) is logs_shown
     assert bool(fetched) is logs_shown
     assert ("Server logs not shown" in result) is (not logs_shown)
+
+
+class _Ws:
+    """A ComfyUI WebSocket that reports two sampler steps of `prompt_id`, then the end."""
+
+    def __init__(self, prompt_id):
+        self.events = [
+            {"type": "progress", "data": {"value": 1, "max": 4, "prompt_id": prompt_id}},
+            {"type": "progress", "data": {"value": 2, "max": 4, "prompt_id": prompt_id}},
+        ]
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def recv(self):
+        if self.events:
+            return json.dumps(self.events.pop(0))
+        await asyncio.sleep(10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("members,running,shown", [
+    ([ME, FRIEND], "p-owner", False),   # beside another node, someone else's job is running
+    ([ME, FRIEND], "p-here", True),     # beside another node, this chat's job is running
+    ([ME], "p-owner", True),            # the owner's own nodes only: shown as before
+])
+async def test_progress_beside_another_node_shows_only_this_chats_running_job(
+        tmp_path, jobs, monkeypatch, members, running, shown):
+    import websockets
+    jobs["p-here"] = _job("p-here")
+    monkeypatch.setattr(websockets, "connect", lambda *a, **k: _Ws(running))
+    ctx = _room_ctx(tmp_path, members)
+    ctx.agent_event_loop = asyncio.get_running_loop()
+    result = await asyncio.get_running_loop().run_in_executor(
+        None, lambda: comfyui.comfyui_progress(ctx, timeout=3))
+    assert ("step 1/4" in result) is shown, result
+    assert (ROOM in result) is (not shown), result
 
 
 # -- comfyui_convert -------------------------------------------------------------

@@ -1389,6 +1389,8 @@ def comfyui_progress(ctx: ToolContext, timeout: int = 10, api_url: str = DEFAULT
     is the *minimum* listen window once a step is seen; a hard cap
     (HARD_CAP) bounds the wait so it never hangs even between slow steps.
     """
+    from ..owner_approval import is_multi_node_group
+    room_closed = is_multi_node_group(ctx)
     loop = ctx.agent_event_loop
     if loop is None:
         return "Error: no event loop available."
@@ -1459,6 +1461,13 @@ def comfyui_progress(ctx: ToolContext, timeout: int = 10, api_url: str = DEFAULT
                 return f"Error: cannot connect to ComfyUI WebSocket: {e}"
             events.append(f"(connection closed: {e})")
 
+        # ADR-049 Decision 9 (Mike #150): beside another person's node only the progress of a
+        # job started in this chat is shown; the running job may be anyone's.
+        if room_closed and not _job_of_this_chat(ctx, cur_prompt_id, api_url):
+            log.info("comfyui_progress refused: the running job is not one of this chat's, "
+                     "and a node that is not the owner's is in this room")
+            return ("⚠️ comfyui_progress was not shown: another person's node is in this chat, and "
+                    "the job running on ComfyUI is not one started in this chat.")
         timing = _format_progress_timing(prog_samples, api_url, cur_prompt_id)
         if timing:
             # We have a real step/ETA: drop the heartbeat noise so the agent
