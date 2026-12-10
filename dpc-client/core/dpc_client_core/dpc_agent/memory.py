@@ -22,6 +22,7 @@ import logging
 import os
 import pathlib
 import re
+import sys
 import threading
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
@@ -369,6 +370,11 @@ KNOWN_EMBEDDING_DIMENSIONS = {"BAAI/bge-m3": 1024}
 _singleton_providers: Dict[str, "EmbeddingProvider"] = {}
 _singleton_lock = threading.Lock()
 
+#: ADR-055 S4: with `[background_models] model_child` on, the model runs in this module's model
+#: children instead of in this process. The service imports it at start (and wires the switch), so a
+#: process that never did has neither the switch on nor a child to stop.
+_EMBEDDING_CHILD_MODULE = "dpc_client_core.dpc_agent.embedding_model_child"
+
 DEFAULT_IDLE_UNLOAD_S: float = 300.0
 _embedding_idle_unload_fn: Optional[Callable[[], float]] = None
 
@@ -380,7 +386,8 @@ def set_embedding_idle_unload_source(source: Optional[Callable[[], float]]) -> N
 
 
 def shutdown_unload_embedding_models() -> None:
-    """Cancel idle timers and unload all singleton embedding providers on service shutdown."""
+    """Cancel idle timers and unload all singleton embedding providers on service shutdown; stop
+    their model children (ADR-055 S4)."""
     with _singleton_lock:
         providers = list(_singleton_providers.values())
     for provider in providers:
@@ -389,6 +396,9 @@ def shutdown_unload_embedding_models() -> None:
         except Exception as e:
             log.warning("Error unloading embedding model %s during shutdown: %s",
                         getattr(provider, "model_name", "?"), e)
+    child_mod = sys.modules.get(_EMBEDDING_CHILD_MODULE)
+    if child_mod is not None:
+        child_mod.shutdown_children()
 
 #: The node's `[memory] embedding_device` from config.ini, handed over once by the
 #: service at start (`set_node_embedding_device`) — the only source of the setting:
@@ -485,13 +495,17 @@ def loaded_embedding_device() -> Optional[str]:
         for provider in _singleton_providers.values():
             if provider._model is not None:
                 return provider.device
-    return None
+    child_mod = sys.modules.get(_EMBEDDING_CHILD_MODULE)
+    return child_mod.device_in_use() if child_mod is not None else None
 
 
 def loaded_embedding_models() -> List[Dict[str, Any]]:
-    """Read-only snapshot of loaded in-process embedding models (never resolves auto/torch)."""
+    """Read-only snapshot of the loaded embedding models, in-process or in their model children
+    (never resolves auto/torch)."""
     with _singleton_lock:
         providers = list(_singleton_providers.values())
+    child_mod = sys.modules.get(_EMBEDDING_CHILD_MODULE)
+    children = child_mod.loaded_models() if child_mod is not None else []
     pid = os.getpid()
     models: List[Dict[str, Any]] = []
     for provider in providers:
@@ -523,7 +537,7 @@ def loaded_embedding_models() -> List[Dict[str, Any]]:
                 "pid": pid,
             }
         )
-    return models
+    return models + children
 
 
 def _embedding_cache_root() -> pathlib.Path:
@@ -712,6 +726,10 @@ class EmbeddingProvider:
     def device(self) -> str:
         if self._device:
             return self._device
+        child_mod = sys.modules.get(_EMBEDDING_CHILD_MODULE)
+        if child_mod is not None and child_mod.use_model_child():
+            # In a model child the backend never imports torch to resolve auto (ADR-055 D7).
+            return child_mod.device_label(self)
         try:
             import torch
             if torch.cuda.is_available():
@@ -968,6 +986,11 @@ class EmbeddingProvider:
         batch starts on."""
         with self._using():
             uncached = self.uncached(texts)
+            child_mod = self._model_child()
+            if child_mod is not None:
+                with child_mod.stint(self, what, uncached) as device:
+                    yield device
+                return
             if uncached == 0:
                 if self._card is not None:
                     yield self._card.device
@@ -997,6 +1020,20 @@ class EmbeddingProvider:
         with card.compute(items) as device, self._gpu_semaphore:
             self._load_model()
             yield device
+
+    def _model_child(self):
+        """The model child module when `[background_models] model_child` moves this model there
+        (ADR-055 S4), else None. One model: switching on drops the in-process copy; switching off
+        stops this model's children once the calls in flight end."""
+        child_mod = sys.modules.get(_EMBEDDING_CHILD_MODULE)
+        if child_mod is None:
+            return None
+        if child_mod.use_model_child():
+            if self._model is not None:
+                self.unload()
+            return child_mod
+        child_mod.stop_children_when_idle("[background_models] model_child is off", self.model_name)
+        return None
 
     def _load_model(self):
         if self._model is not None:
@@ -1104,7 +1141,13 @@ class EmbeddingProvider:
                 if isinstance(val, int) and not isinstance(val, bool) and val > 0:
                     return val
             return None
-        return KNOWN_EMBEDDING_DIMENSIONS.get(self.model_name)
+        known = KNOWN_EMBEDDING_DIMENSIONS.get(self.model_name)
+        if known is None:
+            # A model child that loaded this model said its width (ADR-055 S4).
+            child_mod = sys.modules.get(_EMBEDDING_CHILD_MODULE)
+            if child_mod is not None:
+                known = child_mod.known_dimensions(self.model_name)
+        return known
 
     def _counted_on_the_cpu(self, device: Optional[str] = None):
         """The compute call as CPU work for the card lease's contention reading (ADR-052 L12 point 3):
@@ -1117,6 +1160,19 @@ class EmbeddingProvider:
             cache = _get_disk_cache()
             # Read once: the instance is shared and another caller may restate the window.
             window = int(self.max_tokens)
+            child_mod = self._model_child()
+            if child_mod is not None:
+                # A model child (ADR-055 S4): the cache and the known width answer first, so a
+                # cached query starts no child (D2); a miss is a query ahead of bulk work (D3).
+                dims = self.known_dimensions()
+                if dims is None:
+                    dims = child_mod.dimensions(self)
+                cached = cache.get(text, self.model_name, window, dims)
+                if cached is not None:
+                    return cached.tolist()
+                vector = child_mod.encode(self, [text], query=True)[0]
+                cache.put(text, self.model_name, window, vector)
+                return vector.tolist()
             dims = (self._loaded_dimensions() if self._model is not None
                     else KNOWN_EMBEDDING_DIMENSIONS.get(self.model_name))
             if dims is None:
@@ -1166,11 +1222,17 @@ class EmbeddingProvider:
         with self._using():
             cache = _get_disk_cache()
             window = int(self.max_tokens)
-            dimensions = (self._loaded_dimensions() if self._model is not None
-                          else KNOWN_EMBEDDING_DIMENSIONS.get(self.model_name))
-            if dimensions is None:
-                self._load_model()
-                dimensions = self._loaded_dimensions()
+            child_mod = self._model_child()
+            if child_mod is not None:
+                dimensions = self.known_dimensions()
+                if dimensions is None:
+                    dimensions = child_mod.dimensions(self)
+            else:
+                dimensions = (self._loaded_dimensions() if self._model is not None
+                              else KNOWN_EMBEDDING_DIMENSIONS.get(self.model_name))
+                if dimensions is None:
+                    self._load_model()
+                    dimensions = self._loaded_dimensions()
             results: List[Optional[List[float]]] = [None] * len(texts)
             misses: List[tuple] = []
             for i, text in enumerate(texts):
@@ -1182,8 +1244,12 @@ class EmbeddingProvider:
             if misses:
                 import numpy as np
                 miss_texts = [t for _, t in misses]
-                with self._compute(len(miss_texts)) as device, self._counted_on_the_cpu(device):
-                    vectors = self._encode_within_memory(miss_texts)
+                if child_mod is not None:
+                    # Bulk work in a model child, a few texts per request (ADR-055 S4, D3).
+                    vectors = child_mod.encode(self, miss_texts, query=False)
+                else:
+                    with self._compute(len(miss_texts)) as device, self._counted_on_the_cpu(device):
+                        vectors = self._encode_within_memory(miss_texts)
                 for (idx, text), vec in zip(misses, vectors):
                     # Rounded to float32 here as in the cache, so hit and miss agree.
                     vec = np.asarray(vec, dtype=np.float32)
@@ -1200,6 +1266,10 @@ class EmbeddingProvider:
     @property
     def dimensions(self) -> int:
         with self._using():
+            child_mod = self._model_child()
+            if child_mod is not None:
+                known = self.known_dimensions()
+                return known if known is not None else child_mod.dimensions(self)
             self._load_model()
             # sentence-transformers 5.4 renamed it and warns on the old name.
             dim = getattr(self._model, "get_embedding_dimension", None) \

@@ -1172,6 +1172,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         gliner_model_child.set_model_child_source(self.settings.get_background_models_model_child)
         gliner_model_child.set_child_idle_source(self.settings.get_background_models_gliner_idle_s)
         gliner_model_child.set_circuit_open_listener(self._on_model_child_circuit_open)
+        from .dpc_agent import embedding_model_child
+        embedding_model_child.set_model_child_source(self.settings.get_background_models_model_child)
+        embedding_model_child.set_child_idle_source(self.settings.get_background_models_embedding_idle_s)
+        embedding_model_child.set_circuit_open_listener(self._on_model_child_circuit_open)
         self.llm_manager = LLMManager(home / PROVIDERS_CONFIG)
         from .providers.whisper_provider import (
             set_circuit_open_listener,
@@ -4121,8 +4125,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     def _on_model_child_circuit_open(
         self, model_name: str, death_count: int, cooldown_s: float, _log_tail: str
     ) -> None:
-        """Notify connected UI clients when a model child (Whisper, GLiNER) crashes repeatedly
-        (ADR-055 D4)."""
+        """Notify connected UI clients when a model child (Whisper, GLiNER, the embedding model)
+        crashes repeatedly (ADR-055 D4)."""
         from .dpc_agent.gliner_model_child import CARD_CHILD_NAME
 
         name = str(model_name)
@@ -4133,6 +4137,17 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             message = (f"{name} restarted {death_count} times; the card is not used for entity "
                        f"extraction for {cooldown}s and the work goes on on the CPU. Check the "
                        f"model child log for details.")
+        elif name.startswith("embedding:") and name.endswith(":cuda"):
+            # Only the card is lost: indexing goes on in the embedding model's steady child (D5).
+            title = "Memory Indexing Off the Card"
+            message = (f"{name} restarted {death_count} times; the card is not used for memory "
+                       f"indexing for {cooldown}s and the work goes on on the CPU. Check the "
+                       f"model child log for details.")
+        elif name.startswith("embedding:"):
+            title = "Memory Search Paused"
+            message = (f"{name} restarted {death_count} times and is paused for {cooldown}s; "
+                       f"memory search answers from text only meanwhile. Check the model child "
+                       f"log for details.")
         else:
             title = "Entity Extraction Paused" if name.startswith("gliner") else "Voice Transcription Paused"
             message = (f"{name} restarted {death_count} times and is paused for {cooldown}s. "

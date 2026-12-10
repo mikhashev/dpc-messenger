@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 174 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 175 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -771,9 +771,10 @@ An empty default means the key is written blank and the feature stays off until 
 
 | Key | Default | Notes |
 |---|---|---|
-| `model_child` | `false` | Run background models (Whisper and GLiNER; later bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false by default until S4 keeps the in-process path |
+| `model_child` | `false` | Run background models (Whisper, GLiNER and bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false keeps the in-process path |
 | `whisper_idle_s` | `30` | Exit an idle Whisper model child (and its CPU twin unless cpu_idle_unload_s is set) after this many seconds without calls (ADR-055 D2); 0 = never |
 | `gliner_idle_s` | `30` | Exit an idle GLiNER model child after this many seconds without calls (ADR-055 D2); the card child exits when its stint ends; 0 = never |
+| `embedding_idle_s` | `30` | Exit an idle embedding model (bge-m3) child after this many seconds without calls (ADR-055 D2); the card child exits when its stint ends; 0 = never |
 
 #### `[comfyui]`
 
@@ -1113,7 +1114,7 @@ is set (`0` or positive seconds), local Whisper checks audio duration (falling b
 `[voice_messages] max_size_mb` bounds the voice transcription request before provider routing.
 
 **Background model child (`[background_models]` and per-provider `local_whisper` timeouts):**
-`[background_models] model_child` defaults to `false` until ADR-055 S4 (keep the in-process
+`[background_models] model_child` defaults to `false` (keep the in-process
 path unless enabled in `config.ini` or Sidebar -> Background Models). When enabled,
 `[background_models] whisper_idle_s` (`30` s by default, `0` = never) controls idle child
 exit for both the Whisper alias child and its CPU twin unless `cpu_idle_unload_s` is set on
@@ -1132,6 +1133,20 @@ keeps its meaning: `cpu` never asks for the card. A child that dies is logged at
 started again on the next text; after three deaths in ten minutes it is paused for ten minutes
 and the UI shows a notice. Turning the switch off stops the children once the pass in flight
 ends.
+
+The same switch moves the embedding model (bge-m3) behind agent memory, retrieval and Active
+Recall (ADR-055 S4). The disk cache and the known vector width stay in the backend, so a cached
+query starts no child. A miss runs in a steady child started with the card hidden (on the CPU,
+or on MPS where `auto` finds it), which exits after `[background_models] embedding_idle_s`
+seconds without calls (`30` by default, `0` = never); `[memory] idle_unload_s` then applies only
+to the in-process path. A query goes ahead of bulk work: an index pass sends its texts a few at
+a time, so a chat turn waits for one of those requests at most, and Active Recall keeps its 10 s
+bound on a cold child. An index pass large enough to repay a card child's start (about 6 s,
+counted on top of the 10 s of CPU work a stint needs) takes the embedding model's card lease
+and starts a card child, which exits when the pass ends or when an owner's request waits for
+the card. `[memory] embedding_device` keeps its meaning. A child that dies is logged at WARNING
+and started again on the next call; a model not on disk opens the download consent without
+starting a child.
 
 *Anything written between the markers above is replaced by
 `tools/config_reference.py`, which builds the tables from the inline comments in

@@ -1436,7 +1436,7 @@ line under each agent in the sidebar; the open chat shows no line of its own (Mi
 
 - **Term note:** (`model_child`)
 - **Met in:** rules
-- **Meaning:** A child process of the backend that holds one background model (Whisper, bge-m3 or GLiNER) and nothing else. It starts on the first call that needs the model and exits after 30 s without calls, or at once when the card is asked for and it is idle, so its memory goes back to the system. `model_child` is its **launcher** word. Built for Whisper (S2) and GLiNER (S3) behind `[background_models] model_child`, off by default; bge-m3 is S4. Not a local **engine**, which serves chat models. Mike's call, 2026-12-03.
+- **Meaning:** A child process of the backend that holds one background model (Whisper, bge-m3 or GLiNER) and nothing else. It starts on the first call that needs the model and exits after 30 s without calls, or at once when the card is asked for and it is idle, so its memory goes back to the system. `model_child` is its **launcher** word. Built for Whisper (S2), GLiNER (S3) and bge-m3 (S4) behind `[background_models] model_child`, off by default. Not a local **engine**, which serves chat models. Mike's call, 2026-12-03.
 - **Defined in:** [decisions/055 — D1 and D2](decisions/055-each-background-model-runs-in-its-own-process-that-exits-when-idle.md#d1-what-is-a-child)
 
 ### conversation_id / chat
