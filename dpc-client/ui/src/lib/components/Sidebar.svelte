@@ -445,6 +445,7 @@
     onOpenAgentBoard,
     onOpenAgentMap,
     onOpenMusicPlayer,
+    onOpenVideoPlayer,
     onConnectPeer,
     onResetUnreadCount,
     onGetPeerDisplayName,
@@ -489,6 +490,7 @@
     onOpenAgentBoard?: () => void;
     onOpenAgentMap?: () => void;
     onOpenMusicPlayer?: () => void;
+    onOpenVideoPlayer?: () => void;
     onConnectPeer: () => void;
     onResetUnreadCount: (peerId: string) => void;
     onGetPeerDisplayName: (peerId: string) => string;
@@ -1057,6 +1059,13 @@
           <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
           <span class="agent-map-label">MUSIC PLAYER</span>
           {#if $musicButtonSummary}<span class="agent-map-summary music-player-summary" title={$musicButtonSummary}><MarqueeText text={$musicButtonSummary} /></span>{/if}
+        </button>
+      {/if}
+      {#if onOpenVideoPlayer}
+        <button type="button" class="btn-agent-map btn-video-player" onclick={onOpenVideoPlayer} title="The Video Player is not built yet: the button opens a note that says so">
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="15" height="14" rx="2"></rect><path d="M17 10l5-3v10l-5-3z"></path></svg>
+          <span class="agent-map-label">VIDEO PLAYER</span>
+          <span class="agent-map-summary">not built yet</span>
         </button>
       {/if}
       <ul>

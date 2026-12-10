@@ -34,6 +34,7 @@
   import NetworkSettingsEditor from "$lib/components/NetworkSettingsEditor.svelte";
   import AgentMap from "$lib/components/AgentMap.svelte";
   import MusicPlayer from "$lib/components/music/MusicPlayer.svelte";
+  import VideoPlayer from "$lib/components/video/VideoPlayer.svelte";
   import { musicWindowRequests } from "$lib/services/music";
   import ScheduleApprovalDialog from "$lib/components/ScheduleApprovalDialog.svelte";
   import ProviderSelector from "$lib/components/ProviderSelector.svelte";
@@ -197,6 +198,8 @@
   // closing or minimising the window, or switching chats, does not stop playback.
   let showMusicPlayer = $state(false);
   let musicPlayerMinimised = $state(false);
+  // The Video Player: a stub window until the player is built.
+  let showVideoPlayer = $state(false);
   // A chat bubble's "Open in player" (services/music.ts openTrackInPlayer) asks for the window.
   $effect(() => {
     if ($musicWindowRequests > 0) { showMusicPlayer = true; musicPlayerMinimised = false; }
@@ -1161,6 +1164,7 @@
       onOpenAgentBoard={openAgentBoard}
       onOpenAgentMap={() => showAgentMap = true}
       onOpenMusicPlayer={() => { showMusicPlayer = true; musicPlayerMinimised = false; }}
+      onOpenVideoPlayer={() => (showVideoPlayer = true)}
       onConnectPeer={handleConnectPeer}
       onResetUnreadCount={resetUnreadCount}
       onGetPeerDisplayName={getPeerDisplayName}
@@ -1716,6 +1720,7 @@
 <AgentMap bind:open={showAgentMap} />
 
 <MusicPlayer bind:open={showMusicPlayer} bind:minimised={musicPlayerMinimised} />
+<VideoPlayer bind:open={showVideoPlayer} />
 
 <!-- Token Warning Toast (Phase 2) -->
 {#if showTokenWarning}
