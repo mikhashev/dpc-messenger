@@ -246,8 +246,11 @@ class BackgroundModelLease:
             try:
                 yield device
             finally:
+                # A let-go inside the call (the thing on the card died or hung, ADR-055 S3) voids
+                # the measurement: that wait, and any CPU fallback after it, is no card figure.
+                still_on_the_card = self._computing is not None
                 self._computing = None
-                if device == "cuda" and items > 0:
+                if device == "cuda" and items > 0 and still_on_the_card:
                     measured = (time.monotonic() - since) / items
                     # Half the last figure, half the new: a stable estimate that follows the card.
                     self._gpu_s_per_item = 0.5 * self._gpu_s_per_item + 0.5 * measured
@@ -282,6 +285,7 @@ class BackgroundModelLease:
         return True
 
     def _let_go_locked(self, why: str) -> None:
+        self._computing = None
         moved = self._off_the_card_locked(why)
         held, self._held = self._held, None
         if held is not None:

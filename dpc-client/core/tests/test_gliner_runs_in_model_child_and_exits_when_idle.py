@@ -15,8 +15,10 @@ import logging
 import os
 import subprocess
 import sys
+import contextlib
 import time
 import types
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -81,7 +83,13 @@ def pids(found):
 
 
 def loads(path: Path):
-    return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    return [line for line in lines if line.startswith("load ")]
+
+
+def text_lengths(path: Path):
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    return [int(line.split()[1]) for line in lines if line.startswith("text ")]
 
 
 def wait_until(condition, bound=10.0):
@@ -152,6 +160,9 @@ def child_mode(monkeypatch, tmp_path):
     monkeypatch.setenv("DPC_FAKE_GLINER_LOG", str(log_file))
     monkeypatch.delenv("DPC_FAKE_GLINER_MODE", raising=False)
     monkeypatch.delenv("DPC_FAKE_GLINER_SLOW_S", raising=False)
+    monkeypatch.delenv("DPC_FAKE_GLINER_LOAD_S", raising=False)
+    monkeypatch.delenv("DPC_FAKE_GLINER_NOTE_TEXT", raising=False)
+    monkeypatch.setattr(gmc, "_ANSWERED", weakref.WeakKeyDictionary())
     existing_pp = os.environ.get("PYTHONPATH", "")
     monkeypatch.setenv("PYTHONPATH", f"{CORE_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(CORE_ROOT))
     yield SimpleNamespace(state=state, loads=log_file, logs=tmp_path / "logs")
@@ -618,6 +629,7 @@ async def test_a_stint_starts_a_card_child_that_exits_when_the_stint_ends(child_
     assert not _pid_exists(card_pid)
     assert not gmc._STEADY.is_running, "the CPU child was never needed"
     assert loads(child_mode.loads) == [f"load {card_pid} cuda 0"], "the card child sees the card"
+    assert gmc._CARD._gpu_s_per_item < kg._GLINER_GPU_S_PER_TEXT, "card calls that ran are measured"
     assert holding() == []
     await nothing_left()
 
@@ -674,6 +686,8 @@ async def test_a_card_child_that_dies_releases_the_lease_and_the_pass_ends_on_th
     base_mod.bind_owner_loop(asyncio.get_running_loop())
     found = await asyncio.wait_for(asyncio.to_thread(extract, "cuda", texts(STINT)), PASS_BOUND)
     assert devices(found) == ["cpu"] * STINT, "the text that killed it is tried again on the CPU"
+    assert gmc._CARD._gpu_s_per_item == kg._GLINER_GPU_S_PER_TEXT, \
+        "the dead child's wait and the CPU retry are not a card figure"
     lease = card_lease.lease_named(HOLDER)
     await until(lambda: not lease.granted, 10)
     assert holding() == []
@@ -715,3 +729,161 @@ def test_the_card_guess_reads_a_hidden_card_without_importing_torch(monkeypatch)
     monkeypatch.setattr(gmc, "_CARD_SEEN", None)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     assert gmc._card_seen() is False
+
+
+# -- review of c8fc7df4: each finding, its input and a neighbouring one --------------------------
+
+
+class _Released:
+    def __init__(self):
+        self.why = []
+
+    def release(self, why):
+        self.why.append(why)
+
+
+def _card_lease_on_the_card(monkeypatch):
+    monkeypatch.setattr(card_lease, "an_owner_waits_for_the_card", lambda lease=None: False)
+    lease = BackgroundModelLease(
+        "test:measure", kind="ner", engine="gliner", display="t", vram_mib=None,
+        to_gpu=lambda: None, to_cpu=lambda: None,
+        gpu_s_per_item=0.1, cpu_s_per_item=0.5, move_s=1.0, start_s=9.5)
+    lease._lease = _Released()
+    lease._held = contextlib.ExitStack()
+    lease._on_gpu = True
+    return lease
+
+
+def test_a_let_go_inside_a_card_compute_leaves_the_card_figure_alone(monkeypatch):
+    """Finding 1: a dead or hung card child's wait, and the CPU retry after it, are no card time."""
+    lease = _card_lease_on_the_card(monkeypatch)
+    with lease.compute(1) as device:
+        assert device == "cuda"
+        time.sleep(0.2)
+        lease.let_go("the card child died")
+        time.sleep(0.1)
+    assert lease._gpu_s_per_item == 0.1
+    assert lease._lease.why == ["the card child died"] and not lease.on_gpu
+    assert lease._eta() is None
+
+
+def test_a_card_compute_that_ends_on_the_card_is_still_measured(monkeypatch):
+    lease = _card_lease_on_the_card(monkeypatch)
+    with lease.compute(1):
+        time.sleep(0.2)
+    # Half the old figure, half the new (at least 0.2 s, less one 15.6 ms Windows tick).
+    assert lease._gpu_s_per_item > 0.14
+
+
+def test_a_text_queued_behind_the_first_load_waits_for_that_load(child_mode, monkeypatch):
+    """Finding 2: the sibling's call was given the predict time alone while the load still ran."""
+    monkeypatch.setattr(gmc, "PREDICT_TIMEOUT_S", 0.5)
+    monkeypatch.setenv("DPC_FAKE_GLINER_LOAD_S", "1.5")
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    try:
+        first = pool.submit(extract, "cpu", texts(1))
+        assert wait_until(lambda: gmc._STEADY is not None and gmc._STEADY.is_running, 20)
+        second = pool.submit(extract, "cpu", texts(1))
+        found = first.result(timeout=PASS_BOUND) + second.result(timeout=PASS_BOUND)
+    finally:
+        pool.shutdown(wait=True)
+    assert len(found) == 2 and len(set(pids(found))) == 1, "no text lost, no restart"
+    assert len(loads(child_mode.loads)) == 1
+
+
+def test_once_the_child_answered_a_hung_call_still_times_out_at_the_predict_time(
+        child_mode, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(gmc, "PREDICT_TIMEOUT_S", 0.5)
+    monkeypatch.setenv("DPC_FAKE_GLINER_SLOW_S", "5")
+    assert len(extract("cpu", texts(1))) == 1
+    started = time.monotonic()
+    assert extract("cpu", texts(1, "MODE__slow")) == []
+    assert time.monotonic() - started < 4.0, "the warm child's call got 0.5 s, not the load's time"
+    assert any("timed out" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("where", ["log_dir", "python_executable"])
+def test_a_child_that_cannot_start_is_said_once_at_warning(child_mode, tmp_path, caplog, where):
+    """Finding 3: an OSError from the start (no log folder, no interpreter) was hidden at DEBUG."""
+    caplog.set_level(logging.DEBUG, logger=gmc.log.name)
+    blocker = tmp_path / "a-file"
+    blocker.write_text("not a folder", encoding="utf-8")
+    if where == "log_dir":
+        gmc._child_overrides["log_dir"] = blocker / "logs"
+    else:
+        gmc._child_overrides["python_executable"] = str(tmp_path / "no-such-python.exe")
+    assert extract("cpu", texts(3)) == []
+    said = [r for r in caplog.records if "could not start" in r.getMessage()]
+    assert len(said) == 1 and said[0].levelno == logging.WARNING
+    assert "3 of 3" in said[0].getMessage()
+
+
+def test_an_off_pass_after_the_child_exited_stops_nothing_and_says_nothing(
+        child_mode, in_process_gliner, caplog):
+    """Finding 4: the kept supervisors made every later off pass log a stop."""
+    caplog.set_level(logging.INFO, logger=gmc.log.name)
+    pid = pids(extract("cpu", texts(1)))[0]
+    assert gmc.has_children()
+    gmc._STEADY.stop(stop_kind="idle_unload")
+    assert wait_until(lambda: not _pid_exists(pid))
+    assert not gmc.has_children(), "a kept supervisor with no process is no child"
+    child_mode.state["on"] = False
+    extract("cpu", texts(1))
+    assert not any("children stop" in r.getMessage() for r in caplog.records)
+    assert gmc.stop_children_when_idle("again") is False
+
+
+def test_an_off_pass_with_the_child_running_says_it_stops_it(child_mode, in_process_gliner, caplog):
+    caplog.set_level(logging.INFO, logger=gmc.log.name)
+    extract("cpu", texts(1))
+    child_mode.state["on"] = False
+    extract("cpu", texts(1))
+    assert sum("children stop" in r.getMessage() for r in caplog.records) == 1
+    assert not gmc.has_children()
+
+
+@pytest.mark.asyncio
+async def test_saving_the_switch_off_with_no_child_running_starts_no_stop(child_mode, host, monkeypatch):
+    pid = pids(await asyncio.to_thread(extract, "cpu", texts(1)))[0]
+    await asyncio.to_thread(gmc._STEADY.stop, "idle_unload")
+    assert wait_until(lambda: not _pid_exists(pid))
+    called = []
+    monkeypatch.setattr(gmc, "stop_children_when_idle", lambda reason: called.append(reason))
+    out = await CoreService.save_background_model_config(host, config={"model_child": False})
+    assert out["status"] == "success"
+    await asyncio.sleep(0.2)
+    assert called == []
+
+
+@pytest.mark.parametrize("length, sent", [(6000, 5000), (5000, 5000), (120, 120)])
+def test_a_text_is_cut_to_the_model_limit_before_the_pipe(child_mode, monkeypatch, length, sent):
+    """Finding 5: the whole text crossed the pipe and was cut only in the child."""
+    assert kg.GLINER_MAX_TEXT_LEN == 5000
+    monkeypatch.setenv("DPC_FAKE_GLINER_NOTE_TEXT", "1")
+    item = {"source_id": "long", "text": ("Ada Lovelace " * 1000)[:length]}
+    assert len(item["text"]) == length
+    assert len(extract("cpu", [item])) == 1
+    assert text_lengths(child_mode.loads) == [sent]
+
+
+class _Broadcasts:
+    def __init__(self):
+        self.sent = []
+
+    def _schedule_ui_broadcast(self, name, payload, **_kw):
+        self.sent.append((name, payload))
+
+
+@pytest.mark.parametrize("model_name, title, says", [
+    ("gliner:cuda", "Entity Extraction Off the Card", "goes on on the CPU"),
+    ("gliner:cpu", "Entity Extraction Paused", "is paused for 600s"),
+    ("whisper:turbo", "Voice Transcription Paused", "is paused for 600s"),
+])
+def test_the_pause_notice_names_what_is_paused(model_name, title, says):
+    """Finding 6: a paused card child stopped no extraction, yet the notice said it did."""
+    host = _Broadcasts()
+    CoreService._on_model_child_circuit_open(host, model_name, 3, 600.0, "tail")
+    [(name, payload)] = host.sent
+    assert name == "notice_toast" and payload["title"] == title
+    assert says in payload["message"] and model_name in payload["message"]

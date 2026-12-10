@@ -30,6 +30,7 @@ import os
 import shutil
 import sys
 import threading
+import weakref
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import cpu_work as _cpu_work
@@ -80,6 +81,8 @@ _SHUTTING_DOWN = False
 _CARD_SEEN: Optional[bool] = None
 #: A card child found no card in torch: the rest of this process stays on the CPU.
 _NO_CARD = False
+#: The child process generation that has answered at least once, per supervisor.
+_ANSWERED: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
 
 
 def set_model_child_source(source: Optional[Callable[[], bool]]) -> None:
@@ -259,6 +262,9 @@ def _card_child_up() -> None:
     if str(reply.get("device") or "") != "cuda":
         child.stop(stop_kind="swap")
         raise RuntimeError(f"the GLiNER card child loaded on {reply.get('device')!r}, not the card")
+    answered = child.generation
+    if answered is not None:
+        _ANSWERED[child] = answered
     log.info("GLiNER model child pid %s holds the model on the card under the card lease", child.pid)
 
 
@@ -296,19 +302,27 @@ def _card_client() -> Any:
 def _call_predict(child: Any, device: str, text: str, entity_types: List[str]) -> List[dict]:
     from .knowledge_graph import GLINER_MAX_TEXT_LEN, GLINER_MODEL_NAME, GLINER_THRESHOLD
 
-    timeout = PREDICT_TIMEOUT_S if child.is_running else LOAD_TIMEOUT_S + PREDICT_TIMEOUT_S
+    # A call queued behind a child's first load waits for that load too: until this child process
+    # has answered once, every call gets the load's time as well, not only its own.
+    generation = child.generation
+    warm = generation is not None and _ANSWERED.get(child) == generation
+    timeout = PREDICT_TIMEOUT_S if warm else LOAD_TIMEOUT_S + PREDICT_TIMEOUT_S
     reply, _ = child.call(
         "predict",
         {
             "model_name": GLINER_MODEL_NAME,
             "device": device,
-            "text": text,
+            # Cut here as the in-process path cuts: an over-long text never reaches the pipe.
+            "text": text[:GLINER_MAX_TEXT_LEN],
             "labels": list(entity_types),
             "threshold": GLINER_THRESHOLD,
             "max_len": GLINER_MAX_TEXT_LEN,
         },
         timeout=timeout,
     )
+    answered = child.generation
+    if answered is not None:
+        _ANSWERED[child] = answered
     entities = reply.get("entities")
     return entities if isinstance(entities, list) else []
 
@@ -417,6 +431,13 @@ def extract_entities(texts: List[dict], entity_types: List[str], device: Optiona
                         return []
                     kind = "out of memory" if isinstance(exc, ChildOomError) else "did not load"
                     raise RuntimeError(f"GLiNER {kind} in its model child: {exc.message}") from exc
+                except OSError as e:
+                    # The child could not be started at all (no log folder, no interpreter): every
+                    # text would fail the same way, so say it once, where it is seen, and stop.
+                    log.warning("GLiNER model child could not start (%s: %s); the rest of this pass "
+                                "(%d of %d texts) is skipped", type(e).__name__, e,
+                                len(usable) - done, len(usable))
+                    break
                 except Exception as e:
                     log.debug("GLiNER extraction failed for %s: %s", source_id, e)
                     continue
@@ -444,9 +465,15 @@ def extract_entities(texts: List[dict], entity_types: List[str], device: Optiona
     return all_entities
 
 
+def _running_children() -> List[Any]:
+    """The supervisors whose process runs now. The supervisors themselves are kept after a stop, for
+    their death history (the pause after three deaths), so a reference alone says nothing."""
+    return [child for child in (_STEADY, _CARD_CHILD) if child is not None and child.is_running]
+
+
 def has_children() -> bool:
     with _LOCK:
-        return _STEADY is not None or _CARD_CHILD is not None
+        return bool(_running_children())
 
 
 def stop_children_when_idle(reason: str) -> bool:
@@ -454,18 +481,16 @@ def stop_children_when_idle(reason: str) -> bool:
     them, ADR-055 D2). A pass in flight is never cut, so sibling calls are never failed by it."""
     global _STOP_WHEN_IDLE
     with _LOCK:
-        if _STEADY is None and _CARD_CHILD is None:
-            _STOP_WHEN_IDLE = None
-            return False
         if _ACTIVE > 0:
             _STOP_WHEN_IDLE = reason
             return False
         _STOP_WHEN_IDLE = None
-        steady, card_child = _STEADY, _CARD_CHILD
+        running = _running_children()
+        if not running:
+            return False
     log.info("GLiNER model children stop: %s", reason)
-    for child in (steady, card_child):
-        if child is not None:
-            child.stop(stop_kind="swap")
+    for child in running:
+        child.stop(stop_kind="swap")
     return True
 
 

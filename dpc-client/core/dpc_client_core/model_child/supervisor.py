@@ -242,6 +242,15 @@ class ModelChild:
             return self._state.pid if self._state and self._state.proc.poll() is None else None
 
     @property
+    def generation(self) -> Optional[int]:
+        """The number of the live child process (one more per start), or None when none runs."""
+        with self._lock:
+            state = self._state
+            if state is None or state.ended or state.stopping or state.proc.poll() is not None:
+                return None
+            return state.generation
+
+    @property
     def log_path(self) -> Path:
         safe = _SAFE_NAME_RE.sub("_", self.config.model_name).strip("_") or "model"
         base = self.config.log_dir if self.config.log_dir is not None else (dpc_home() / "logs")

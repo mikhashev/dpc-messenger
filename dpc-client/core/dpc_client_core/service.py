@@ -4110,17 +4110,23 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     ) -> None:
         """Notify connected UI clients when a model child (Whisper, GLiNER) crashes repeatedly
         (ADR-055 D4)."""
-        gliner = str(model_name).startswith("gliner")
+        from .dpc_agent.gliner_model_child import CARD_CHILD_NAME
+
+        name = str(model_name)
+        cooldown = int(round(cooldown_s))
+        if name == CARD_CHILD_NAME:
+            # Only the card is lost: the pass goes on in GLiNER's CPU child (ADR-055 D5).
+            title = "Entity Extraction Off the Card"
+            message = (f"{name} restarted {death_count} times; the card is not used for entity "
+                       f"extraction for {cooldown}s and the work goes on on the CPU. Check the "
+                       f"model child log for details.")
+        else:
+            title = "Entity Extraction Paused" if name.startswith("gliner") else "Voice Transcription Paused"
+            message = (f"{name} restarted {death_count} times and is paused for {cooldown}s. "
+                       f"Check the model child log for details.")
         self._schedule_ui_broadcast(
             "notice_toast",
-            {
-                "title": "Entity Extraction Paused" if gliner else "Voice Transcription Paused",
-                "message": (
-                    f"{model_name} restarted {death_count} times and is paused for "
-                    f"{int(round(cooldown_s))}s. Check the model child log for details."
-                ),
-                "duration": 10000,
-            },
+            {"title": title, "message": message, "duration": 10000},
         )
 
     def _on_comfyui_job_failed(self, job: Any) -> None:

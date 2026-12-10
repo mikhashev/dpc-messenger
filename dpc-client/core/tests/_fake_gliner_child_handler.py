@@ -3,7 +3,9 @@
 No model is loaded. Behaviour is chosen by `DPC_FAKE_GLINER_MODE` (read at load, inherited when
 the child starts) and by markers in a text (`MODE__crash`, `MODE__slow`, `MODE__fail`). Each answer
 names the device and pid that computed it in the entity text, `Ada@<device>@<pid>`, so a test reads
-from the results which child ran each text. `DPC_FAKE_GLINER_LOG`, when set, gets one line per load.
+from the results which child ran each text. `DPC_FAKE_GLINER_LOG`, when set, gets one line per load
+(and one per text with its length when `DPC_FAKE_GLINER_NOTE_TEXT` is set); `DPC_FAKE_GLINER_LOAD_S`
+makes a load take that long.
 """
 
 from __future__ import annotations
@@ -49,6 +51,9 @@ def _load(params: Dict[str, Any]) -> bool:
         raise ChildLoadError("synthetic load failure", details=stage)
     if mode == "no_cuda" and device == "cuda":
         raise ChildLoadError("torch in this child sees no card", details={"stage": "load", "no_cuda": True})
+    load_s = float(os.environ.get("DPC_FAKE_GLINER_LOAD_S", "0") or 0)
+    if load_s > 0:
+        time.sleep(load_s)
     _STATE["model"], _STATE["device"] = model, device
     _note(f"load {os.getpid()} {device} {os.environ.get('CUDA_VISIBLE_DEVICES', '')}")
     return False
@@ -70,6 +75,8 @@ def handle(op: str, params: Dict[str, Any], payload: bytes) -> Tuple[Dict[str, A
         _load(params)
         text = str(params.get("text") or "")
         device = _STATE["device"]
+        if os.environ.get("DPC_FAKE_GLINER_NOTE_TEXT"):
+            _note(f"text {len(text)}")
         if "MODE__crash" in text or (device == "cuda" and os.environ.get("DPC_FAKE_GLINER_MODE") == "crash_on_card"):
             os._exit(41)
         if "MODE__slow" in text:
