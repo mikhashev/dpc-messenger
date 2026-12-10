@@ -44,7 +44,7 @@
         <h2 id="video-player-title">Video Player</h2>
         <button type="button" class="close" onclick={close} aria-label="Close the Video Player">&times;</button>
       </header>
-      <p class="lead">The Video Player is not built yet.</p>
+      <p class="lead">The Video Player is planned.</p>
       <p>
         It is planned as the Music Player's twin for video: a library of your clips that you can play,
         and the same window will make new video, the way the Music Player makes music. ComfyUI is its

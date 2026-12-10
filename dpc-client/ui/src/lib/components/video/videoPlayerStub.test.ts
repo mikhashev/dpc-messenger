@@ -20,7 +20,8 @@ describe('the Video Player stub', () => {
     });
 
     it('says the player is not built and offers nothing but closing', () => {
-        expect(stub).toContain('The Video Player is not built yet.');
+        expect(stub).toContain('The Video Player is planned.');
+        expect(sidebar).toContain('<span class="agent-map-summary">planned</span>');
         expect(stub).toContain('Nothing here plays or makes video yet.');
         const markup = stub.slice(stub.indexOf('{#if open}'));
         expect(markup.match(/<button/g)?.length).toBe(1);

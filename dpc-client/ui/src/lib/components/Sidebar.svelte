@@ -1062,10 +1062,10 @@
         </button>
       {/if}
       {#if onOpenVideoPlayer}
-        <button type="button" class="btn-agent-map btn-video-player" onclick={onOpenVideoPlayer} title="The Video Player is not built yet: the button opens a note that says so">
+        <button type="button" class="btn-agent-map btn-video-player" onclick={onOpenVideoPlayer} title="The Video Player is planned: the button opens a note about it">
           <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="15" height="14" rx="2"></rect><path d="M17 10l5-3v10l-5-3z"></path></svg>
           <span class="agent-map-label">VIDEO PLAYER</span>
-          <span class="agent-map-summary">not built yet</span>
+          <span class="agent-map-summary">planned</span>
         </button>
       {/if}
       <ul>
