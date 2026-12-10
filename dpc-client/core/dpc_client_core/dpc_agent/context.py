@@ -317,18 +317,23 @@ def _recall_candidates(
         elif loaded:
             q1_results: list = []
             q2_results: list = []
-            if human_text:
-                with _timed("encode"):
-                    q1_vec = _np.array(embedding_provider.embed(human_text), dtype=_np.float32)
-                with _timed("search"):
-                    q1_results = search_visible(
-                        lambda n: backend.vector.search(q1_vec, n), FAISS_TOP_K, visible)
-            if context_text:
-                with _timed("encode"):
-                    q2_vec = _np.array(embedding_provider.embed(context_text), dtype=_np.float32)
-                with _timed("search"):
-                    q2_results = search_visible(
-                        lambda n: backend.vector.search(q2_vec, n), FAISS_TOP_K, visible)
+            # Q1 and Q2 as one turn: with the model in a model child no bulk request of an
+            # index pass slips in between them (ADR-055 S4); a no-op otherwise.
+            from .memory import EmbeddingProvider
+            with (embedding_provider.query_turn() if isinstance(embedding_provider, EmbeddingProvider)
+                  else contextlib.nullcontext()):
+                if human_text:
+                    with _timed("encode"):
+                        q1_vec = _np.array(embedding_provider.embed(human_text), dtype=_np.float32)
+                    with _timed("search"):
+                        q1_results = search_visible(
+                            lambda n: backend.vector.search(q1_vec, n), FAISS_TOP_K, visible)
+                if context_text:
+                    with _timed("encode"):
+                        q2_vec = _np.array(embedding_provider.embed(context_text), dtype=_np.float32)
+                    with _timed("search"):
+                        q2_results = search_visible(
+                            lambda n: backend.vector.search(q2_vec, n), FAISS_TOP_K, visible)
             faiss_results = q1_results + q2_results
             log.debug("Active Recall vector: %d results (Q1=%d + Q2=%d) — %s",
                       len(faiss_results), len(q1_results), len(q2_results),

@@ -141,6 +141,15 @@ def document_meta(source_file: str, path: pathlib.Path, text: str, source_layer:
     }
 
 
+def _embed_document(embedding_provider, doc_text: str):
+    """One whole document's vector for the index: bulk work, not a query (ADR-055 S4), on an
+    `EmbeddingProvider`; any other provider (a fake, a remote one) answers through `embed`."""
+    from .memory import EmbeddingProvider
+    if isinstance(embedding_provider, EmbeddingProvider):
+        return embedding_provider.embed_document(doc_text)
+    return embedding_provider.embed(doc_text)
+
+
 def index_single_file(
     path: pathlib.Path,
     embedding_provider,
@@ -163,7 +172,7 @@ def index_single_file(
     if not text:
         return 0
     doc_text, meta = document_meta(source_file_key or path.name, path, text, source_layer)
-    vector = np.array(embedding_provider.embed(doc_text), dtype=np.float32).reshape(1, -1)
+    vector = np.array(_embed_document(embedding_provider, doc_text), dtype=np.float32).reshape(1, -1)
     backend.vector.add([VectorAddItem(vector=vector, meta=meta)])
     backend.text.add([TextAddItem(text=doc_text, meta=meta)])
     return 1
@@ -214,7 +223,7 @@ def replace_file_in_index(
     new_hash: Optional[str] = None
     if text:
         doc_text, meta = document_meta(source_file_key, path, text, source_layer)
-        vector = np.array(embedding_provider.embed(doc_text), dtype=np.float32).reshape(1, -1)
+        vector = np.array(_embed_document(embedding_provider, doc_text), dtype=np.float32).reshape(1, -1)
         backend.vector.add([VectorAddItem(vector=vector, meta=meta)])
         backend.text.add([TextAddItem(text=doc_text, meta=meta)])
         new_hash = meta["doc_hash"]

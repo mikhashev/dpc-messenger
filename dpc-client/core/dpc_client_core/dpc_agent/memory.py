@@ -1187,6 +1187,25 @@ class EmbeddingProvider:
             cache.put(text, self.model_name, window, vector)
             return vector.tolist()
 
+    def embed_document(self, text: str) -> List[float]:
+        """One whole document for the index (a file written or replaced). In a model child it is bulk
+        work (ADR-055 S4): it neither goes ahead of a chat turn's query nor holds bulk passes back.
+        In-process it is `embed`."""
+        if self._model_child() is None:
+            return self.embed(text)
+        return self.embed_batch([text])[0]
+
+    @contextlib.contextmanager
+    def query_turn(self):
+        """Several queries of one turn as one (Active Recall's two): in a model child no bulk request
+        slips in between them (ADR-055 S4). Nothing on the in-process path."""
+        child_mod = sys.modules.get(_EMBEDDING_CHILD_MODULE)
+        if child_mod is None or not child_mod.use_model_child():
+            yield
+            return
+        with child_mod.query_turn(self):
+            yield
+
     def _encode_within_memory(self, texts: List[str]) -> List[List[float]]:
         """Encode, halving the batch whenever the device says it cannot hold it.
 

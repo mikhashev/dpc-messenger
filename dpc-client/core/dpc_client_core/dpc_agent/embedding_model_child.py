@@ -80,16 +80,20 @@ BULK_PRIORITY = 10
 #: (`memory.py`: 37-100 ms per 800-token chunk, up to ~7 s for a long document), on the card more.
 CPU_CHUNK = 4
 CARD_CHUNK = 16
+#: A CPU bulk request also stops at this many characters (never fewer than one text): four whole
+#: documents can each fill the window and take seconds apiece, so the count alone does not keep the
+#: wait of a query behind one request short. About one 4096-token window of prose.
+CPU_REQUEST_MAX_CHARS = 16_000
 #: A bulk pass waits at most this long for queries ahead of it before it sends its next request.
 QUERY_YIELD_MAX_S = 30.0
-#: A text is cut before the pipe at `max_tokens` times this many characters. The model truncates at
-#: `max_tokens` tokens and a token of bge-m3's vocabulary is a few characters, so the cut never reaches
-#: what the model reads; it keeps a huge document from crossing the pipe whole.
-CHARS_PER_TOKEN_CEILING = 32
-#: The model's own window when the configured one is not positive (`_apply_token_limit` keeps it).
-NATIVE_WINDOW_TOKENS = 8192
-#: The JSON budget of one request's texts, well under the frame's limit (`protocol.MAX_JSON_BYTES`).
+#: The JSON budget of one request's texts, well under the frame's limit (`protocol.MAX_JSON_BYTES`);
+#: a single text above it still goes, alone.
 MAX_REQUEST_TEXT_BYTES = 4 * 1024 * 1024
+#: The most one text may take as JSON in a request: half the frame's limit. The child's tokenizer
+#: truncates at `max_tokens` as the in-process encode does, so a text is not cut by a guess of
+#: characters per token (whitespace runs collapse, so no such guess holds); only a text above this
+#: is cut, with a WARNING, so the frame never refuses it.
+MAX_TEXT_JSON_BYTES = 8 * 1024 * 1024
 
 _model_child_source: Optional[Callable[[], bool]] = None
 _child_idle_source: Optional[Callable[[], float]] = None
@@ -237,13 +241,25 @@ def _a_load_failure(exc: ChildError) -> bool:
     return exc.details.get("stage") == "load" or isinstance(exc, (ChildNotCachedError, ChildMissingExtraError))
 
 
-def _cut(text: str, max_tokens: int) -> str:
-    window = int(max_tokens) if int(max_tokens) > 0 else NATIVE_WINDOW_TOKENS
-    return text[: window * CHARS_PER_TOKEN_CEILING]
-
-
 def _json_size(text: str) -> int:
     return len(json.dumps(text, ensure_ascii=False).encode("utf-8"))
+
+
+def _fit_the_frame(text: str) -> str:
+    """`text` whole, unless its JSON passes `MAX_TEXT_JSON_BYTES`: then cut to fit, with a WARNING.
+    The child's tokenizer reads at most `max_tokens` tokens, so the vector differs from the in-process
+    one only when those tokens lie past the cut, which takes megabytes of whitespace or escapes."""
+    size = _json_size(text)
+    if size <= MAX_TEXT_JSON_BYTES:
+        return text
+    kept = text
+    while size > MAX_TEXT_JSON_BYTES:
+        kept = kept[: max(1, int(len(kept) * MAX_TEXT_JSON_BYTES / size * 0.98))]
+        size = _json_size(kept)
+    log.warning("Embedding: a text of %d characters (%d bytes as JSON) is cut to %d characters to fit "
+                "the model child's frame; its vector is of the first %d characters",
+                len(text), _json_size(text), len(kept), len(kept))
+    return kept
 
 
 class _ModelChildren:
@@ -445,8 +461,8 @@ class _ModelChildren:
                 "model_name": self.model_name,
                 "device": device,
                 "max_tokens": int(max_tokens),
-                # Cut before the pipe: an over-long text never crosses it whole (`_cut`).
-                "texts": [_cut(t, max_tokens) for t in texts],
+                # Whole: the child's tokenizer truncates at max_tokens (`encode` fitted the frame).
+                "texts": list(texts),
             },
             priority=QUERY_PRIORITY if query else BULK_PRIORITY,
             timeout=timeout,
@@ -566,15 +582,18 @@ def _raise_for(children: _ModelChildren, steady: Any, exc: BaseException, what: 
     raise exc
 
 
-def _next_request(texts: Sequence[str], start: int, chunk: int, max_tokens: int) -> int:
-    """Where the request that begins at `start` ends: at most `chunk` texts and
-    `MAX_REQUEST_TEXT_BYTES` of JSON, and never fewer than one text."""
-    end, size = start, 0
+def _next_request(texts: Sequence[str], start: int, chunk: int,
+                  max_chars: Optional[int] = None) -> int:
+    """Where the request that begins at `start` ends: at most `chunk` texts, `MAX_REQUEST_TEXT_BYTES`
+    of JSON and `max_chars` characters when given, and never fewer than one text."""
+    end, size, chars = start, 0, 0
     while end < len(texts) and end - start < chunk:
-        nxt = _json_size(_cut(texts[end], max_tokens))
-        if end > start and size + nxt > MAX_REQUEST_TEXT_BYTES:
+        nxt = _json_size(texts[end])
+        if end > start and (size + nxt > MAX_REQUEST_TEXT_BYTES
+                            or (max_chars is not None and chars + len(texts[end]) > max_chars)):
             break
         size += nxt
+        chars += len(texts[end])
         end += 1
     return end
 
@@ -591,6 +610,7 @@ def encode(provider: Any, texts: Sequence[str], *, query: bool) -> Any:
     if not _model_is_cached(model_name):
         raise _not_cached_error(model_name)
     max_tokens = int(provider.max_tokens)
+    texts = [_fit_the_frame(t) for t in texts]
     children = children_for(model_name)
     from .memory import KNOWN_EMBEDDING_DIMENSIONS
     expected_dim = KNOWN_EMBEDDING_DIMENSIONS.get(model_name) or children.dim
@@ -607,14 +627,12 @@ def encode(provider: Any, texts: Sequence[str], *, query: bool) -> Any:
             with children.query_turn():
                 if card is not None and card.on_gpu:
                     with card.compute(len(texts)) as device:
-                        if device == "cuda":
-                            out = children.on_card(card, texts, max_tokens, query=True,
-                                                   expected_dim=expected_dim)
-                            if out is not None:
-                                return out
-                        with _cpu_work.computing_on_the_cpu(label, on_cpu=on_cpu):
-                            return children.embed_within_memory(steady, steady_device, texts, max_tokens,
-                                                                query=True, expected_dim=expected_dim)
+                        out = (children.on_card(card, texts, max_tokens, query=True,
+                                                expected_dim=expected_dim)
+                               if device == "cuda" else None)
+                    if out is not None:
+                        return out
+                # The CPU work runs outside the card's device lock (as bulk work's does).
                 with _cpu_work.computing_on_the_cpu(label, on_cpu=on_cpu):
                     return children.embed_within_memory(steady, steady_device, texts, max_tokens,
                                                         query=True, expected_dim=expected_dim)
@@ -622,17 +640,21 @@ def encode(provider: Any, texts: Sequence[str], *, query: bool) -> Any:
         done = 0
         while done < len(texts):
             children.wait_for_queries()
-            chunk = CARD_CHUNK if (card is not None and card.on_gpu) else CPU_CHUNK
-            part = texts[done:_next_request(texts, done, chunk, max_tokens)]
-            where = card.compute(len(part)) if card is not None else contextlib.nullcontext(steady_device)
-            with where as device:
-                out = None
-                if device == "cuda":
-                    out = children.on_card(card, part, max_tokens, query=False, expected_dim=expected_dim)
-                if out is None:
-                    with _cpu_work.computing_on_the_cpu(label, on_cpu=on_cpu):
-                        out = children.embed_within_memory(steady, steady_device, part, max_tokens,
-                                                           query=False, expected_dim=expected_dim)
+            if card is not None and card.on_gpu:
+                part = texts[done:_next_request(texts, done, CARD_CHUNK)]
+                with card.compute(len(part)) as device:
+                    out = (children.on_card(card, part, max_tokens, query=False, expected_dim=expected_dim)
+                           if device == "cuda" else None)
+                if out is not None:
+                    rows.append(out)
+                    done += len(part)
+                    continue
+                # The card was let go (an owner asked) or its child died: this part is split again
+                # to the CPU's size below, so a query never waits behind a card-sized CPU request.
+            part = texts[done:_next_request(texts, done, CPU_CHUNK, CPU_REQUEST_MAX_CHARS)]
+            with _cpu_work.computing_on_the_cpu(label, on_cpu=on_cpu):
+                out = children.embed_within_memory(steady, steady_device, part, max_tokens,
+                                                   query=False, expected_dim=expected_dim)
             rows.append(out)
             done += len(part)
         return np.vstack(rows)
@@ -643,6 +665,13 @@ def encode(provider: Any, texts: Sequence[str], *, query: bool) -> Any:
         with children.lock:
             children.active = max(0, children.active - 1)
         children.deferred_stop()
+
+
+@contextlib.contextmanager
+def query_turn(provider: Any) -> Iterator[None]:
+    """Several queries as one turn (`EmbeddingProvider.query_turn`): bulk work waits until it ends."""
+    with children_for(provider.model_name).query_turn():
+        yield
 
 
 def dimensions(provider: Any) -> int:

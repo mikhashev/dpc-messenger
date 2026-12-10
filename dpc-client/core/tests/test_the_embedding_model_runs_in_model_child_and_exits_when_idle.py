@@ -770,14 +770,31 @@ def test_a_vector_of_the_wrong_shape_is_an_error_and_is_not_cached(child_mode, m
     assert child_mode.cache.get("a query", MODEL, 4096, DIM + 1) is None
 
 
-@pytest.mark.parametrize("length, sent", [(300, 256), (256, 256), (100, 100)])
-def test_a_text_is_cut_before_the_pipe(child_mode, length, sent):
+@pytest.mark.parametrize("words_apart", [" ", " " * 60])
+def test_a_text_crosses_the_pipe_whole_and_the_childs_tokenizer_truncates_it(child_mode, words_apart):
+    """Review finding 4: a cut at max_tokens x 32 characters dropped text the tokenizer would have read,
+    since whitespace runs collapse; the in-process encode truncates by tokens, so the child must too."""
     provider = Provider(max_tokens=8)
-    assert 8 * emc.CHARS_PER_TOKEN_CEILING == 256
-    text = ("Ada Lovelace " * 40)[:length]
+    text = words_apart.join(["Ada"] * 200)
     provider.embed(text)
     [line] = log_lines(child_mode.log, "embed")
-    assert int(line.rsplit(" ", 1)[1]) == sent
+    assert int(line.rsplit(" ", 1)[1]) == len(text) > 8 * 32
+
+
+@pytest.mark.parametrize("length, cut", [(998, False), (1200, True)])
+def test_only_a_text_past_the_frame_budget_is_cut_and_said_at_warning(child_mode, monkeypatch, caplog,
+                                                                       length, cut):
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(emc, "MAX_TEXT_JSON_BYTES", 1000)
+    text = "a" * length  # its JSON is two quotes longer
+    Provider().embed(text)
+    [line] = log_lines(child_mode.log, "embed")
+    sent = int(line.rsplit(" ", 1)[1])
+    said = [r.getMessage() for r in caplog.records if "fit the model child's frame" in r.getMessage()]
+    if cut:
+        assert sent + 2 <= 1000 and len(said) == 1 and str(length) in said[0]
+    else:
+        assert sent == length and said == []
 
 
 def test_a_bulk_request_stays_within_its_json_budget(child_mode, monkeypatch):
@@ -788,7 +805,21 @@ def test_a_bulk_request_stays_within_its_json_budget(child_mode, monkeypatch):
     assert len(out) == len(batch)
     assert [c for _, c, _ in _requests_in_order(child_mode.log)] == [2, 2]
     # Neighbour: one text above the budget still goes, alone.
-    assert emc._next_request(["y" * 2000, "z"], 0, 4, 4096) == 1
+    assert emc._next_request(["y" * 2000, "z"], 0, 4) == 1
+
+
+@pytest.mark.parametrize("sizes, counts", [
+    ([10_000] * 4, [1, 1, 1, 1]),
+    ([3_000] * 4, [4]),
+    ([20_000, 100], [1, 1]),
+])
+def test_a_cpu_bulk_request_stops_at_its_character_cap_as_well_as_its_count(child_mode, sizes, counts):
+    """Review finding 2b: four whole documents in one CPU request can run past Active Recall's bound."""
+    assert emc.CPU_REQUEST_MAX_CHARS == 16_000
+    batch = [f"{i} " + "x" * (n - 2) for i, n in enumerate(sizes)]
+    out = Provider().embed_batch(batch)
+    assert [v[0] for v in out] == [float(n) for n in sizes]
+    assert [c for _, c, _ in _requests_in_order(child_mode.log)] == counts
 
 
 # -- switch-off and shutdown -------------------------------------------------------------------
@@ -1057,3 +1088,154 @@ def test_the_service_wires_the_embedding_switch_and_idle_sources():
     assert "embedding_model_child.set_model_child_source(self.settings.get_background_models_model_child)" in source
     assert ("embedding_model_child.set_child_idle_source("
             "self.settings.get_background_models_embedding_idle_s)") in source
+
+
+# -- review of adc298b8: each finding, its input and a neighbouring one -------------------------
+
+
+def _pid_devices(path: Path):
+    """The device each child pid loaded on, from the fake's load lines."""
+    return {int(line.split()[1]): line.split()[2] for line in log_lines(path, "load")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["owner_asks", "card_child_dies"])
+async def test_a_card_part_that_falls_back_goes_to_the_cpu_in_cpu_sized_requests_outside_the_lock(
+        child_mode, fast, monkeypatch, how):
+    """Finding 1: a card-sized part (16) went to the CPU child as one request under the device lock."""
+    base_mod.bind_owner_loop(asyncio.get_running_loop())
+    loop = asyncio.get_running_loop()
+    held_on_cpu = []
+    real_ewm = emc._ModelChildren.embed_within_memory
+
+    def spy_ewm(self, child, device, texts, max_tokens, *, query, expected_dim):
+        if device != "cuda":
+            held_on_cpu.append(self.card.device_lock._is_owned())
+        return real_ewm(self, child, device, texts, max_tokens, query=query, expected_dim=expected_dim)
+
+    monkeypatch.setattr(emc._ModelChildren, "embed_within_memory", spy_ewm)
+    dictation = {}
+    if how == "card_child_dies":
+        monkeypatch.setenv("DPC_FAKE_EMBED_MODE", "crash_on_card")
+    else:
+        w = whisper()
+        real = emc._ModelChildren.on_card
+
+        async def dictate():
+            async with w.lease.use("dictation", wait_s=PASS_BOUND):
+                pass
+
+        def spy(self, card, texts, max_tokens, *, query, expected_dim):
+            out = real(self, card, texts, max_tokens, query=query, expected_dim=expected_dim)
+            if "task" not in dictation:
+                dictation["task"] = asyncio.run_coroutine_threadsafe(dictate(), loop)
+                wait_until(lambda: waiting() == ["whisper:turbo"], 5)
+            return out
+
+        monkeypatch.setattr(emc._ModelChildren, "on_card", spy)
+    provider = Provider(device="cuda")
+    texts = docs(2 * emc.CARD_CHUNK)
+    _, out = await asyncio.wait_for(asyncio.to_thread(_bulk, provider, texts, emc.CARD_CHUNK), PASS_BOUND)
+    if "task" in dictation:
+        await asyncio.wait_for(asyncio.wrap_future(dictation["task"]), PASS_BOUND)
+    assert [v[0] for v in out] == [float(len(t)) for t in texts], "every text, in order"
+    on = _pid_devices(child_mode.log)
+    cpu_counts = [c for pid, c, _ in _requests_in_order(child_mode.log) if on.get(pid) == "cpu"]
+    assert cpu_counts and max(cpu_counts) <= emc.CPU_CHUNK, cpu_counts
+    assert held_on_cpu and not any(held_on_cpu), "the CPU work runs outside the card's device lock"
+    await until(lambda: not card_lease.lease_named(HOLDER).granted, 10)
+    await nothing_left()
+
+
+def _recall_index(agent_root: Path):
+    import json
+
+    from dpc_client_core.dpc_agent.index_meta import read_meta, write_meta
+    from dpc_client_core.dpc_agent.retrieval import VectorAddItem, make_backend_for_agent
+    from dpc_client_core.dpc_agent.retrieval.base import TextAddItem
+
+    (agent_root / "knowledge").mkdir(parents=True)
+    (agent_root / "config.json").write_text(json.dumps({"memory": {"embedding_model": MODEL}}), encoding="utf-8")
+    backend = make_backend_for_agent(agent_root, model_name=MODEL, dimensions=DIM)
+    meta = {"source_file": "knowledge/ada.md", "source_path": str(agent_root / "knowledge" / "ada.md"),
+            "source_layer": "L5", "heading": "Ada", "text": "Ada wrote the first program"}
+    backend.vector.add([VectorAddItem(vector=np.full((1, DIM), 0.25, dtype=np.float32), meta=meta)])
+    backend.text.add([TextAddItem(text="Ada wrote the first program", meta=meta)])
+    backend.save()
+    meta_path = agent_root / "state" / "memory_index" / "index_meta.json"
+    saved = read_meta(meta_path)
+    saved["header"] = {"model_name": MODEL, "dimensions": DIM, "max_tokens": 4096}
+    write_meta(meta_path, saved)
+
+
+def test_active_recalls_two_queries_go_together_ahead_of_bulk_work(child_mode, monkeypatch):
+    """Finding 2a: between Q1 and Q2 the query count fell to 0 and a bulk request slipped in."""
+    monkeypatch.setenv("DPC_FAKE_EMBED_SLOW_S", "0.3")
+    agent_root = child_mode.logs.parent / "agent"
+    _recall_index(agent_root)
+    real_search = context_mod.search_visible
+
+    def slow_search(*args, **kwargs):
+        time.sleep(0.4)  # longer than a bulk pass takes to send its next request
+        return real_search(*args, **kwargs)
+
+    monkeypatch.setattr(context_mod, "search_visible", slow_search)
+    provider = Provider()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        bulk = pool.submit(provider.embed_batch, docs(6 * emc.CPU_CHUNK, "MODE__slow"))
+        assert wait_until(lambda: len(log_lines(child_mode.log, "embed")) >= 1, 20)
+        found = context_mod._recall_candidates(agent_root, "who wrote it first", "Ada context", provider)
+        bulk.result(timeout=PASS_BOUND)
+    finally:
+        pool.shutdown(wait=True)
+    assert found
+    order = [rest for _, _, rest in _requests_in_order(child_mode.log)]
+    q1 = next(i for i, rest in enumerate(order) if "who wrote" in rest)
+    q2 = next(i for i, rest in enumerate(order) if "Ada context" in rest)
+    assert q2 == q1 + 1, f"no bulk request between Q1 and Q2: {order}"
+
+
+def test_the_query_turn_is_a_no_op_with_the_switch_off(child_mode):
+    child_mode.state["on"] = False
+    provider = Provider()
+    with provider.query_turn():
+        assert len(provider.embed("a query")) == DIM
+    assert MODEL not in emc._SETS and provider.load_calls == 1
+
+
+def test_a_document_for_the_index_is_bulk_work_not_a_query(child_mode, monkeypatch, tmp_path):
+    """Finding 6: a whole document written by a tool went to the child as a query."""
+    from dpc_client_core.dpc_agent import indexing_pipeline
+
+    seen = []
+    real = emc._ModelChildren.call_embed
+
+    def spy(self, child, device, texts, max_tokens, *, query, expected_dim):
+        seen.append(query)
+        return real(self, child, device, texts, max_tokens, query=query, expected_dim=expected_dim)
+
+    monkeypatch.setattr(emc._ModelChildren, "call_embed", spy)
+    note = tmp_path / "note.md"
+    note.write_text("# Note\nAda Lovelace wrote the first program.", encoding="utf-8")
+    added = []
+    backend = SimpleNamespace(vector=SimpleNamespace(add=added.extend), text=SimpleNamespace(add=added.extend))
+    provider = Provider()
+    assert indexing_pipeline.index_single_file(note, provider, backend) == 1
+    provider.embed("a chat query")
+    assert seen == [False, True]
+    assert added[0].vector.shape == (1, DIM) and device_of(added[0].vector[0]) == "cpu"
+
+
+def test_a_document_for_the_index_stays_in_process_with_the_switch_off(child_mode, tmp_path):
+    from dpc_client_core.dpc_agent import indexing_pipeline
+
+    child_mode.state["on"] = False
+    note = tmp_path / "note.md"
+    note.write_text("# Note\nAda Lovelace wrote the first program.", encoding="utf-8")
+    added = []
+    backend = SimpleNamespace(vector=SimpleNamespace(add=added.extend), text=SimpleNamespace(add=added.extend))
+    provider = Provider()
+    assert indexing_pipeline.index_single_file(note, provider, backend) == 1
+    assert provider.load_calls == 1 and MODEL not in emc._SETS
+    assert added[0].vector.tolist() == [[0.25] * DIM]
