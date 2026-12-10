@@ -184,7 +184,9 @@ async def test_comfyui_on_a_foreign_request_takes_no_path_outside_the_sandbox_an
     result = await _run(registry, "comfyui_convert",
                         {"input_path": str(ctx.agent_root / "in.webp"), "output_path": str(outside)}, ctx)
     assert result.startswith("⚠️ Not run:") and service.cards == []
-    result = await _run(registry, "comfyui_queue_status", {"api_url": "http://203.0.113.5:8188"}, ctx)
+    # comfyui_submit: the queue tools are closed in this room before the server is looked at.
+    result = await _run(registry, "comfyui_submit",
+                        {"prompt": "a cat", "api_url": "http://203.0.113.5:8188"}, ctx)
     assert "only the local ComfyUI server" in result and service.cards == []
 
 

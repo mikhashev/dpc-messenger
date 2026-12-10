@@ -755,6 +755,60 @@ def _is_self_wait(job: Any, alias: Optional[str]) -> bool:
     return False
 
 
+def _gated_file(ctx: ToolContext, path: str, write: bool) -> pathlib.Path:
+    """`path` through the file tools' own gate (`tools.core._resolve_file_path`: the sandbox,
+    the profile's extended paths, what is closed to the turn, the owner's settings and hard
+    links), on every turn: a relative path is the sandbox's, an absolute one inside the
+    sandbox is checked as the relative path it is. PermissionError when refused."""
+    from .core import _resolve_file_path
+    given = pathlib.Path(path).expanduser()
+    target = str(path)
+    if given.is_absolute():
+        absolute = given.resolve()
+        try:
+            target = absolute.relative_to(pathlib.Path(ctx.agent_root).resolve()).as_posix()
+        except ValueError:
+            target = str(absolute)
+    return _resolve_file_path(ctx, target, require_write=write)
+
+
+# ADR-049 Decision 9: while a node that is not one of the owner's is in the room, the owner's
+# ComfyUI queue, history and server log are not shown, whoever asks and whatever the chat's
+# audience mark says. A job started in this chat stays checkable by its id.
+_ROOM_CLOSED_TOOLS = frozenset({"comfyui_check", "comfyui_wait", "comfyui_queue_status",
+                                "comfyui_diagnose"})
+_ROOM_OWN_JOB_TOOLS = frozenset({"comfyui_check", "comfyui_wait", "comfyui_diagnose"})
+
+
+def _job_of_this_chat(ctx: ToolContext, prompt_id: str, api_url: str) -> bool:
+    """Whether `prompt_id` names a local job this agent started in this chat."""
+    if not prompt_id:
+        return False
+    from ...managers.comfyui_card import get_comfyui_coordinator, is_local_comfyui_url
+    if not is_local_comfyui_url(api_url or DEFAULT_API_URL):
+        return False
+    job = get_comfyui_coordinator().get_job(str(prompt_id))
+    agent_id, conversation_id, _ = _turn_context(ctx)
+    return (job is not None and bool(conversation_id)
+            and job.agent_id == agent_id and job.conversation_id == conversation_id)
+
+
+def _room_refusal(ctx: ToolContext, tool: str, prompt_id: str = "",
+                  api_url: str = DEFAULT_API_URL) -> Optional[str]:
+    """Why `tool` may not answer in this room, or None (ADR-049 Decision 9)."""
+    if tool not in _ROOM_CLOSED_TOOLS:
+        return None
+    from ..owner_approval import is_multi_node_group
+    if not is_multi_node_group(ctx):
+        return None
+    if tool in _ROOM_OWN_JOB_TOOLS and _job_of_this_chat(ctx, prompt_id, api_url):
+        return None
+    log.info("%s refused: a node that is not the owner's is in this room", tool)
+    return (f"⚠️ {tool} was not run: another person's node is in this chat, and the owner's "
+            f"ComfyUI queue, history and server log are not shown here, whoever asks. A job "
+            f"started in this chat can be checked by its id.")
+
+
 async def _is_prompt_in_queue(client: httpx.AsyncClient, api_url: str, prompt_id: str) -> Optional[bool]:
     """Return True if `prompt_id` is in /queue, False if confirmed absent, None on request error."""
     try:
@@ -953,6 +1007,9 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
 
 def comfyui_check(ctx: ToolContext, prompt_id: str, api_url: str = DEFAULT_API_URL) -> str:
     """Single non-blocking status check. Returns pending/done/error immediately."""
+    room = _room_refusal(ctx, "comfyui_check", prompt_id, api_url)
+    if room:
+        return room
     loop = ctx.agent_event_loop
     if loop is None:
         return "Error: no event loop available (agent_event_loop not set)."
@@ -1035,6 +1092,9 @@ def comfyui_check(ctx: ToolContext, prompt_id: str, api_url: str = DEFAULT_API_U
 
 def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: str = DEFAULT_API_URL) -> str:
     """Blocking wait for workflow completion. Agent controls timeout."""
+    room = _room_refusal(ctx, "comfyui_wait", prompt_id, api_url)
+    if room:
+        return room
     loop = ctx.agent_event_loop
     if loop is None:
         return "Error: no event loop available (agent_event_loop not set)."
@@ -1225,6 +1285,9 @@ def comfyui_queue_status(ctx: ToolContext, api_url: str = DEFAULT_API_URL) -> st
     instead of guessing from bare counts. Fast (single GET, no WS) — for the
     live step X/Y + ETA of the running job, call comfyui_progress.
     """
+    room = _room_refusal(ctx, "comfyui_queue_status", "", api_url)
+    if room:
+        return room
     loop = ctx.agent_event_loop
     if loop is None:
         return "Error: no event loop available."
@@ -1419,13 +1482,25 @@ def comfyui_convert(ctx: ToolContext, input_path: str, output_path: str = "", fp
     import shutil
     import tempfile
 
-    src = pathlib.Path(input_path)
+    # Both paths go through the file tools' gate on every turn, the owner's too: the output
+    # was written wherever it named, the DPC home included (Zcode, 2026-12-10).
+    try:
+        src = _gated_file(ctx, input_path, write=False)
+    except PermissionError as e:
+        return f"⚠️ Not run: {e}"
+    except (OSError, ValueError) as e:
+        return f"⚠️ Not run: the path {input_path} could not be checked ({e})."
     if not src.exists():
         return f"Error: input file not found: {input_path}"
 
     if not output_path:
         output_path = str(src.with_suffix(".mp4"))
-    dst = pathlib.Path(output_path)
+    try:
+        dst = _gated_file(ctx, output_path, write=True)
+    except PermissionError as e:
+        return f"⚠️ Not run: {e}"
+    except (OSError, ValueError) as e:
+        return f"⚠️ Not run: the path {output_path} could not be checked ({e})."
     dst.parent.mkdir(parents=True, exist_ok=True)
 
     tmp_dir = None
@@ -1537,6 +1612,15 @@ def comfyui_diagnose(ctx: ToolContext, prompt_id: str = "", include_logs: bool =
     """Post-failure diagnosis: parse a prompt's execution history (exception,
     failed node, traceback, timing) + optionally tail the server logs. Call after
     a render fails — NOT in a poll loop (comfyui_check is the fast poller)."""
+    room = _room_refusal(ctx, "comfyui_diagnose", prompt_id, api_url)
+    if room:
+        return room
+    logs_withheld = False
+    if include_logs:
+        from ..owner_approval import is_multi_node_group
+        # The server log is the whole server's, not this chat job's (ADR-049 Decision 9).
+        logs_withheld = is_multi_node_group(ctx)
+        include_logs = not logs_withheld
     loop = ctx.agent_event_loop
     if loop is None:
         return "Error: no event loop available (agent_event_loop not set)."
@@ -1572,6 +1656,10 @@ def comfyui_diagnose(ctx: ToolContext, prompt_id: str = "", include_logs: bool =
                     out.append(logs)
             except Exception as e:  # noqa: BLE001
                 out.append(f"(log fetch failed: {e})")
+        elif logs_withheld:
+            out.append("")
+            out.append("(Server logs not shown: another person's node is in this chat, and the "
+                       "log is the whole server's.)")
 
         return "\n".join(out)
 
@@ -1791,11 +1879,17 @@ def get_tools() -> List[ToolEntry]:
                     "properties": {
                         "input_path": {
                             "type": "string",
-                            "description": "Path to animated WEBP file from ComfyUI output.",
+                            "description": (
+                                "Path to animated WEBP file from ComfyUI output: relative to the "
+                                "sandbox, or an absolute path the agent's extended paths allow."
+                            ),
                         },
                         "output_path": {
                             "type": "string",
-                            "description": "Path for MP4 output. Default: same name with .mp4 extension.",
+                            "description": (
+                                "Path for MP4 output, under the same rule (an absolute one needs "
+                                "extended write access). Default: same name with .mp4 extension."
+                            ),
                         },
                         "fps": {
                             "type": "integer",
@@ -1868,8 +1962,6 @@ def get_tools() -> List[ToolEntry]:
 # any card. A submit runs a workflow on the GPU, so its card states the cost.
 def _comfyui_foreign_refusal(ctx: ToolContext, args: Dict[str, Any]) -> Optional[str]:
     """Why this foreign-request call is refused before any card, or None."""
-    import os
-    from .core import _resolve_file_path
     api_url = args.get("api_url")
     if api_url and api_url != DEFAULT_API_URL:
         return (f"⚠️ Not run: on a request of someone who is not the owner only the local "
@@ -1883,18 +1975,10 @@ def _comfyui_foreign_refusal(ctx: ToolContext, args: Dict[str, Any]) -> Optional
         paths.append((str(args["input_path"]), False))
     if args.get("output_path"):
         paths.append((str(args["output_path"]), True))
-    root = pathlib.Path(ctx.agent_root).resolve()
     for path, write in paths:
         try:
-            # A path inside the sandbox is checked as the relative path it is, not as an
-            # extended one (the extended-read switch does not govern the sandbox).
-            # The tools read a relative path against the process's directory, as resolve() does.
-            absolute = pathlib.Path(path).expanduser().resolve()
-            try:
-                path = absolute.relative_to(root).as_posix()
-            except ValueError:
-                path = str(absolute)
-            _resolve_file_path(ctx, path, require_write=write and os.path.isabs(path))
+            # The same gate comfyui_convert itself passes its paths through.
+            _gated_file(ctx, path, write)
         except PermissionError as e:
             return f"⚠️ Not run: {e}"
         except (OSError, ValueError) as e:
@@ -1902,10 +1986,13 @@ def _comfyui_foreign_refusal(ctx: ToolContext, args: Dict[str, Any]) -> Optional
     return None
 
 
-def _comfyui_approval(cost: str = ""):
+def _comfyui_approval(name: str = "", cost: str = ""):
     def check(ctx: ToolContext, args: Dict[str, Any]):
         from ..owner_approval import Ask, Refuse, default_details
-        refusal = _comfyui_foreign_refusal(ctx, args)
+        # The room before any card: a card would ask the owner for what is not shown here.
+        refusal = (_room_refusal(ctx, name, str(args.get("prompt_id") or ""),
+                                 str(args.get("api_url") or DEFAULT_API_URL))
+                   or _comfyui_foreign_refusal(ctx, args))
         if refusal:
             return Refuse(refusal)
         return Ask(default_details(args), cost=cost)
@@ -1932,6 +2019,6 @@ _get_comfyui_tools_unflagged = get_tools
 def get_tools() -> List[ToolEntry]:  # noqa: F811
     from .registry import mark_owner_approval
     entries = _get_comfyui_tools_unflagged()
-    checks: Dict[str, Any] = {e.name: _comfyui_approval() for e in entries}
+    checks: Dict[str, Any] = {e.name: _comfyui_approval(e.name) for e in entries}
     checks["comfyui_submit"] = _comfyui_submit_approval
     return mark_owner_approval(entries, checks)
