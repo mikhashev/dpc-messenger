@@ -82,8 +82,9 @@ CPU_CHUNK = 4
 CARD_CHUNK = 16
 #: A CPU bulk request also stops at this many characters (never fewer than one text): four whole
 #: documents can each fill the window and take seconds apiece, so the count alone does not keep the
-#: wait of a query behind one request short. About one 4096-token window of prose.
-CPU_REQUEST_MAX_CHARS = 16_000
+#: wait of a query behind one request short. Counted in UTF-8 bytes, since time follows tokens and a
+#: CJK character carries several times the tokens of a Latin one.
+CPU_REQUEST_MAX_BYTES = 16_000
 #: A bulk pass waits at most this long for queries ahead of it before it sends its next request.
 QUERY_YIELD_MAX_S = 30.0
 #: The JSON budget of one request's texts, well under the frame's limit (`protocol.MAX_JSON_BYTES`);
@@ -583,17 +584,18 @@ def _raise_for(children: _ModelChildren, steady: Any, exc: BaseException, what: 
 
 
 def _next_request(texts: Sequence[str], start: int, chunk: int,
-                  max_chars: Optional[int] = None) -> int:
+                  max_bytes: Optional[int] = None) -> int:
     """Where the request that begins at `start` ends: at most `chunk` texts, `MAX_REQUEST_TEXT_BYTES`
-    of JSON and `max_chars` characters when given, and never fewer than one text."""
-    end, size, chars = start, 0, 0
+    of JSON and `max_bytes` bytes of UTF-8 text when given, and never fewer than one text."""
+    end, size, used = start, 0, 0
     while end < len(texts) and end - start < chunk:
         nxt = _json_size(texts[end])
+        own = len(texts[end].encode("utf-8", errors="replace"))
         if end > start and (size + nxt > MAX_REQUEST_TEXT_BYTES
-                            or (max_chars is not None and chars + len(texts[end]) > max_chars)):
+                            or (max_bytes is not None and used + own > max_bytes)):
             break
         size += nxt
-        chars += len(texts[end])
+        used += own
         end += 1
     return end
 
@@ -620,6 +622,7 @@ def encode(provider: Any, texts: Sequence[str], *, query: bool) -> Any:
     steady = None
     try:
         steady = children.steady_child_for(steady_device)
+        steady_device = children.steady_device or steady_device  # a live child keeps its device
         card = children.card_client() if gated else None
         label = f"the embedding model ({model_name}) on the CPU"
         on_cpu = (children.steady_seen or steady_device) in ("cpu", "auto")
@@ -651,7 +654,7 @@ def encode(provider: Any, texts: Sequence[str], *, query: bool) -> Any:
                     continue
                 # The card was let go (an owner asked) or its child died: this part is split again
                 # to the CPU's size below, so a query never waits behind a card-sized CPU request.
-            part = texts[done:_next_request(texts, done, CPU_CHUNK, CPU_REQUEST_MAX_CHARS)]
+            part = texts[done:_next_request(texts, done, CPU_CHUNK, CPU_REQUEST_MAX_BYTES)]
             with _cpu_work.computing_on_the_cpu(label, on_cpu=on_cpu):
                 out = children.embed_within_memory(steady, steady_device, part, max_tokens,
                                                    query=False, expected_dim=expected_dim)
@@ -689,6 +692,7 @@ def dimensions(provider: Any) -> int:
     steady = None
     try:
         steady = children.steady_child_for(steady_device)
+        steady_device = children.steady_device or steady_device
         reply, _ = steady.call("load", {"model_name": model_name, "device": steady_device},
                                priority=QUERY_PRIORITY, timeout=LOAD_TIMEOUT_S)
         answered = steady.generation

@@ -813,9 +813,9 @@ def test_a_bulk_request_stays_within_its_json_budget(child_mode, monkeypatch):
     ([3_000] * 4, [4]),
     ([20_000, 100], [1, 1]),
 ])
-def test_a_cpu_bulk_request_stops_at_its_character_cap_as_well_as_its_count(child_mode, sizes, counts):
+def test_a_cpu_bulk_request_stops_at_its_byte_cap_as_well_as_its_count(child_mode, sizes, counts):
     """Review finding 2b: four whole documents in one CPU request can run past Active Recall's bound."""
-    assert emc.CPU_REQUEST_MAX_CHARS == 16_000
+    assert emc.CPU_REQUEST_MAX_BYTES == 16_000
     batch = [f"{i} " + "x" * (n - 2) for i, n in enumerate(sizes)]
     out = Provider().embed_batch(batch)
     assert [v[0] for v in out] == [float(n) for n in sizes]
@@ -1239,3 +1239,31 @@ def test_a_document_for_the_index_stays_in_process_with_the_switch_off(child_mod
     assert indexing_pipeline.index_single_file(note, provider, backend) == 1
     assert provider.load_calls == 1 and MODEL not in emc._SETS
     assert added[0].vector.tolist() == [[0.25] * DIM]
+
+
+@pytest.mark.parametrize("char, per_request", [("x", 4), ("\u4e2d", 1)])
+def test_the_cpu_cap_counts_bytes_so_cjk_text_goes_in_smaller_requests(char, per_request):
+    """Zcode #186: four Chinese texts of 4000 characters were 12954 tokens and 11 s in one request.
+    In UTF-8 bytes a CJK character weighs three, so the same texts go one per request."""
+    texts = [char * 4000] * 4
+    assert emc._next_request(texts, 0, emc.CPU_CHUNK, emc.CPU_REQUEST_MAX_BYTES) == per_request
+
+
+def test_a_request_goes_with_the_live_childs_device_not_the_one_asked(child_mode, monkeypatch):
+    """Zcode #186 point 2: 'first caller decides' logged that a later device was ignored, but the
+    request still carried it, and the child refused. The live child's own device goes now."""
+    first = Provider()
+    first.embed("one")
+    children = emc.children_for(first.model_name)
+    live = children.steady_device
+    sent = []
+    real = children.call_embed
+
+    def spy(child, device, texts, max_tokens, **kw):
+        sent.append(device)
+        return real(child, device, texts, max_tokens, **kw)
+
+    monkeypatch.setattr(children, "call_embed", spy)
+    monkeypatch.setattr(children, "route", lambda device: ("mps" if live != "mps" else "cpu", False))
+    out = Provider().embed("two")
+    assert out is not None and sent == [live]
