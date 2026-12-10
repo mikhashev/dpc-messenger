@@ -43,7 +43,8 @@ export function formatWhisperIdleSeconds(value: unknown, fallback = '30'): strin
     return fallback;
 }
 
-/** Validate an idle-exit key of `[background_models]` (`whisper_idle_s`, `gliner_idle_s`)
+/** Validate an idle-exit key of `[background_models]` (`whisper_idle_s`, `gliner_idle_s`,
+ * `embedding_idle_s`)
  * before sending to the backend; the error names the key. */
 export function parseIdleSeconds(
     raw: unknown,

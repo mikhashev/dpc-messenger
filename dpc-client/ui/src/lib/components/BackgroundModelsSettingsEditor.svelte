@@ -35,6 +35,7 @@
     model_child: false,
     whisper_idle_s: '30',
     gliner_idle_s: '30',
+    embedding_idle_s: '30',
   };
 
   // Where the embedding model runs right now: the loaded provider's device, or
@@ -74,6 +75,7 @@
           model_child: Boolean(bm.model_child),
           whisper_idle_s: formatWhisperIdleSeconds(bm.whisper_idle_s, '30'),
           gliner_idle_s: formatWhisperIdleSeconds(bm.gliner_idle_s, '30'),
+          embedding_idle_s: formatWhisperIdleSeconds(bm.embedding_idle_s, '30'),
         };
         embeddingDeviceInUse = typeof bm.embedding_device_in_use === 'string'
           ? bm.embedding_device_in_use
@@ -119,6 +121,12 @@
       bmSaved = false;
       return;
     }
+    const parsedEmbeddingIdle = parseIdleSeconds(bmDraft.embedding_idle_s, 'embedding_idle_s');
+    if (!parsedEmbeddingIdle.ok) {
+      bmError = parsedEmbeddingIdle.error;
+      bmSaved = false;
+      return;
+    }
     bmBusy = true;
     bmError = '';
     try {
@@ -130,6 +138,7 @@
           model_child: bmDraft.model_child,
           whisper_idle_s: parsedIdle.value,
           gliner_idle_s: parsedGlinerIdle.value,
+          embedding_idle_s: parsedEmbeddingIdle.value,
         },
       });
       if (r?.status === 'success') {
@@ -244,10 +253,11 @@
               disabled={bmBusy}
             />
             <span class="field-hint">
-              Runs local Whisper and GLiNER (entity extraction) in isolated child processes that
-              exit when idle to return memory (ADR-055; bge-m3 follows in S4; off by default until
-              then). Whisper takes it on its next model load — an already-loaded model keeps its
-              current mode until it unloads or the backend restarts; GLiNER on its next extraction pass.
+              Runs local Whisper, GLiNER (entity extraction) and bge-m3 (the embedding model of
+              memory search and Active Recall) in isolated child processes that exit when idle to
+              return memory (ADR-055; off by default). Whisper takes it on its next model load — an
+              already-loaded model keeps its current mode until it unloads or the backend restarts;
+              GLiNER on its next extraction pass; bge-m3 on its next embedding call.
             </span>
           </div>
           <div class="form-row">
@@ -280,6 +290,23 @@
               Seconds after the last entity extraction before the idle GLiNER model child on the CPU
               exits; 0 = never. The card child exits when its stint ends, whatever this says. Holds
               from the next idle wait — no restart needed.
+            </span>
+          </div>
+          <div class="form-row">
+            <label for="bm-embedding-idle-s">bge-m3: exit after N s idle (0 = never)</label>
+            <input
+              id="bm-embedding-idle-s"
+              type="text"
+              inputmode="decimal"
+              bind:value={bmDraft.embedding_idle_s}
+              disabled={bmBusy}
+              placeholder="30"
+            />
+            <span class="field-hint">
+              Seconds after the last embedding call (a memory search, an Active Recall query, an
+              index pass) before the idle bge-m3 model child exits; 0 = never. The card child of an
+              index pass exits when the pass ends, whatever this says. Holds from the next embedding
+              call — no restart needed.
             </span>
           </div>
           <button class="btn-save" on:click={saveBackgroundModels} disabled={bmBusy || loading}>

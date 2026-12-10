@@ -84,4 +84,18 @@ describe('parseIdleSeconds names the key it checks (gliner_idle_s beside whisper
             error: 'whisper_idle_s must be a non-negative number (0 = never).',
         });
     });
+
+    it('names embedding_idle_s when it refuses, and accepts the same values', () => {
+        expect(parseIdleSeconds('45', 'embedding_idle_s')).toEqual({ ok: true, value: 45 });
+        expect(parseIdleSeconds('0', 'embedding_idle_s')).toEqual({ ok: true, value: 0 });
+        expect(parseIdleSeconds('  ', 'embedding_idle_s')).toEqual({
+            ok: false,
+            error: 'embedding_idle_s cannot be empty (enter 0 or a positive number of seconds).',
+        });
+        expect(parseIdleSeconds('soon', 'embedding_idle_s')).toEqual({
+            ok: false,
+            error: 'embedding_idle_s must be a non-negative number (0 = never).',
+        });
+        expect(parseIdleSeconds(Number.NaN, 'embedding_idle_s').ok).toBe(false);
+    });
 });
