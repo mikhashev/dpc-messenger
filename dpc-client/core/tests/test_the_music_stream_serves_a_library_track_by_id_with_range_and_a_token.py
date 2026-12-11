@@ -440,7 +440,7 @@ async def test_ranges_does_not_open_the_door_to_other_keys_or_skip_the_token(ser
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value,expected", [(None, False), ("false", False), ("true", True), ("1", True), ("garbage", False)])
+@pytest.mark.parametrize("value,expected", [(None, True), ("false", False), ("0", False), ("true", True), ("1", True), ("garbage", False)])
 async def test_the_stream_info_says_whether_linux_may_ask_for_ranges(tmp_path, value, expected):
     class _S(_Settings):
         def get(self, section, key, fallback=None):
@@ -486,8 +486,8 @@ async def test_ranges_1_headers_are_unchanged(server):
     assert "etag" in headers and "last-modified" in headers and headers["accept-ranges"] == "bytes"
 
 
-def test_the_no_range_mode_stays_the_linux_default_until_a_linux_run_proves_it_redundant(tmp_path):
-    """The mode was kept on purpose (stream.py, "Not proven redundant"): the setting that turns Range
-    back on for Linux is off by default."""
+def test_linux_asks_for_range_by_default_since_a_linux_run_showed_it_works(tmp_path):
+    """Range is the Linux default since 2026-12-12 (stream.py): the no-Range mode did not play a
+    large 24-bit FLAC, and Range showed the duration and seeked forward on Linux."""
     from dpc_client_core.settings import Settings
-    assert Settings(tmp_path).get("music", "stream_ranges_linux") == "false"
+    assert Settings(tmp_path).get("music", "stream_ranges_linux") == "true"

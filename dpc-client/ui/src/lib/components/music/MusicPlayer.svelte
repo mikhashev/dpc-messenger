@@ -1183,7 +1183,7 @@
                 <input type="checkbox" bind:checked={settingsDraft.stream_ranges_linux} />
                 <span class="small">Track stream: byte ranges on Linux</span>
               </label>
-              <span class="muted tiny">Applies at once. Leave it off on Linux: with it on, the Linux player there shows no track length and cannot jump forward. On is for testing only; Windows and macOS are not affected.</span>
+              <span class="muted tiny">Applies at once. On by default. Off sends Linux the whole file in one answer, the older mode, in which a large FLAC may not play. Windows and macOS are not affected.</span>
             </div>
             {#if settingsError}
               <p class="field-error" role="alert">{settingsError}</p>

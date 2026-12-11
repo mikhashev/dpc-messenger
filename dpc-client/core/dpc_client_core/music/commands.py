@@ -867,9 +867,9 @@ class MusicCommandsMixin:
         return DEFAULT_STREAM_PORT
 
     def _music_stream_ranges_linux(self) -> bool:
-        """`[music] stream_ranges_linux`: the Linux UI asks the stream for `Range` only when
-        true; the default (false) asks for `ranges=0`, a plain whole-file 200."""
-        raw = self._music_config_value("stream_ranges_linux", "false")
+        """`[music] stream_ranges_linux`: the Linux UI asks the stream for `Range` when true (the
+        default); false asks for `ranges=0`, a plain whole-file 200."""
+        raw = self._music_config_value("stream_ranges_linux", "true")
         return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
     def _music_track_path(self, track_id: str) -> Optional[Path]:

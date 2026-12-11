@@ -61,7 +61,7 @@ export function emptyMusicSettings(): MusicSettings {
         yue2_device: '', yue2_max_seq: 0,
         agent_queue_max: 2, turn_jobs_max: 1, describe_alias: 'auto',
         auto_align_lyrics: true, lrclib_enabled: true,
-        export_dir: '', stream_ranges_linux: false, stream_port: 9996, poll_interval_s: 60,
+        export_dir: '', stream_ranges_linux: true, stream_port: 9996, poll_interval_s: 60,
     };
 }
 

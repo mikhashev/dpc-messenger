@@ -106,7 +106,7 @@ class TestTheCommands:
         assert config["describe_alias"] == "auto"
         assert config["auto_align_lyrics"] is True and config["lrclib_enabled"] is True
         assert config["export_dir"] == "" and config["stream_port"] == 9996
-        assert config["stream_ranges_linux"] is False and config["poll_interval_s"] == 60.0
+        assert config["stream_ranges_linux"] is True and config["poll_interval_s"] == 60.0
 
 
 class TestAnEngineFormSave:

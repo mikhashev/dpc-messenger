@@ -383,12 +383,11 @@ export function nextPlaylistName(playlists: readonly Playlist[]): string {
  *
  * - The core's track stream (`dpc_client_core/music/stream.py`): loopback HTTP with
  *   `Range` and a token, keyed by track id; `media-src` names `http://127.0.0.1:9996`.
- *   **Linux** always uses it, with `&ranges=0` (a plain whole-file 200, no Accept-Ranges;
- *   `[music] stream_ranges_linux` turns Range back on): WebKitGTK plays no audio from
- *   `asset:`, treats a `blob:` as a live stream (duration 0, no seeking forward), and on a
- *   Range source reports duration 0 and refuses forward seeks it has not buffered.
- *   Whether 36a4777a (wait for a duration before play) made the no-Range mode redundant is not
- *   proven; it stays the default until a Linux run with `stream_ranges_linux = true` says so.
+ *   **Linux** always uses it, with Range (the core's `ranges_linux`, `[music] stream_ranges_linux`,
+ *   default true): WebKitGTK plays no audio from `asset:` and treats a `blob:` as a live stream.
+ *   Range on Linux since 2026-12-12: with 36a4777a (wait for a duration before play) it shows the
+ *   duration and seeks forward, and the older `&ranges=0` mode (whole-file 200, no Accept-Ranges,
+ *   `stream_ranges_linux = false`) did not play a 51 MB 24-bit FLAC.
  * - **Windows and macOS** keep `convertFileSrc` (`asset:`) for a file under `~/.dpc`, the
  *   asset scope; a file elsewhere uses the stream.
  * - Fallback when the stream info cannot be had: Linux reads a file under `~/.dpc` into
@@ -402,7 +401,7 @@ export interface StreamInfo {
     base_url: string;
     /** The stream's per-process token. Never logged. */
     token: string;
-    /** `[music] stream_ranges_linux`: true makes Linux ask for HTTP Range; absent or false, no Range. */
+    /** `[music] stream_ranges_linux`: false makes Linux ask for `ranges=0`; true or absent, HTTP Range. */
     ranges_linux?: boolean;
 }
 
@@ -561,7 +560,7 @@ export async function trackPlaybackUrl(entry: LibraryEntry | null | undefined, e
                 }
                 // Linux without Range (unless `[music] stream_ranges_linux`): WebKitGTK reports
                 // duration 0 and refuses forward seeks on a Range source, and handles a plain 200.
-                const ranges = !env.isLinux || info.ranges_linux === true;
+                const ranges = !env.isLinux || info.ranges_linux !== false;
                 return { ok: true, url: streamTrackUrl(info, entry!.id, ranges), via: 'http', release: () => {}, mime: trackMime(entry), ranges };
             } catch (e) {
                 fallback = `stream unavailable: ${e instanceof Error ? e.message : String(e)}`;

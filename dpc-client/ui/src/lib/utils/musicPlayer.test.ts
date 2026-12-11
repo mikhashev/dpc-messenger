@@ -770,9 +770,9 @@ describe('the playback source with the core track stream (ADR-051 N8, D28)', () 
         expect(streamTrackUrl(INFO, 'trk_0000000000000001', true)).toBe(URL_1);
     });
 
-    it('Linux asks for ranges=0 unless the core says [music] stream_ranges_linux is on; Windows and macOS never do', async () => {
+    it('Linux asks for Range unless the core says [music] stream_ranges_linux is off; Windows and macOS never ask for ranges=0', async () => {
         const e = entry('/home/mike/Music/night-bus.flac');
-        expect(await trackPlaybackUrl(e, linux())).toMatchObject({ ok: true, url: URL_NO_RANGE, ranges: false });
+        expect(await trackPlaybackUrl(e, linux())).toMatchObject({ ok: true, url: URL_1, ranges: true });
         expect(await trackPlaybackUrl(e, linux({ streamInfo: async () => ({ ...INFO, ranges_linux: false }) })))
             .toMatchObject({ url: URL_NO_RANGE, ranges: false });
         expect(await trackPlaybackUrl(e, linux({ streamInfo: async () => ({ ...INFO, ranges_linux: true }) })))
@@ -796,7 +796,7 @@ describe('the playback source with the core track stream (ADR-051 N8, D28)', () 
     it('on Linux a track under ~/.dpc plays from the stream, with nothing read into a blob', async () => {
         const env = linux();
         const r = await trackPlaybackUrl(entry('/home/mike/.dpc/music/take.flac'), env);
-        expect(r).toMatchObject({ ok: true, via: 'http', url: URL_NO_RANGE, mime: 'audio/flac', ranges: false });
+        expect(r).toMatchObject({ ok: true, via: 'http', url: URL_1, mime: 'audio/flac', ranges: true });
         expect(r.ok && r.fallback).toBeFalsy();
         expect(env.readHomeFile).not.toHaveBeenCalled();
     });
@@ -805,7 +805,7 @@ describe('the playback source with the core track stream (ADR-051 N8, D28)', () 
         const e = entry('/home/mike/Music/night-bus.flac');
         const env = linux();
         expect(playbackProblem(e, env)).toBeNull();
-        expect(await trackPlaybackUrl(e, env)).toMatchObject({ ok: true, via: 'http', url: URL_NO_RANGE });
+        expect(await trackPlaybackUrl(e, env)).toMatchObject({ ok: true, via: 'http', url: URL_1 });
     });
 
     it('on Windows and macOS a track under ~/.dpc stays on asset:, and the stream is not asked', async () => {

@@ -47,7 +47,7 @@ describe('the settings card hints tell a person what to decide', () => {
             '<span class="muted tiny">How often the library looks for new files in its folders. Applies after the next backend restart.</span>'
         );
         expect(hints).toContain(
-            '<span class="muted tiny">Applies at once. Leave it off on Linux: with it on, the Linux player there shows no track length and cannot jump forward. On is for testing only; Windows and macOS are not affected.</span>'
+            '<span class="muted tiny">Applies at once. On by default. Off sends Linux the whole file in one answer, the older mode, in which a large FLAC may not play. Windows and macOS are not affected.</span>'
         );
         expect(card).toContain('<label class="field-label" for="mps-poll">Library check (seconds)</label>');
         expect(card).toContain('<span class="small">Track stream: byte ranges on Linux</span>');
