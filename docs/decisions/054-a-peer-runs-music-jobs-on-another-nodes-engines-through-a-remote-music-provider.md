@@ -560,6 +560,8 @@ minutes; it is left to the owner (Q7).
 
 Each slice runs the full core suite before it is called green.
 
+S2's lease preconditions (Q7: the music guest class, the lease ETA, the engine busy gate) are drafted in [ADR-052, Amendment 2026-12-11](052-the-card-lease-lets-every-gpu-client-in-dpc-hold-wait-for-and-yield-the-one-card.md#amendment-2026-12-11--a-guest-class-for-music-the-lease-eta-and-the-engine-busy-gate) (proposed, for review; Mike's option (a), DPC Project #64).
+
 ## Open Questions
 
 - ~~Q1. Limits~~ **Decided 2026-11-27 (#115, #117, #137):** music-class peer quotas are settings

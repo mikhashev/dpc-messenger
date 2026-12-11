@@ -3618,3 +3618,304 @@ downloaded, the card is let go at once.
 
 A repaint job does not align inside its use; it keeps the parked path. Not observed on live
 engines.
+
+## Amendment, 2026-12-11 — a guest class for music, the lease ETA and the engine busy gate
+
+**Status: proposed — for review. Nothing here is built.** Mike chose option (a) on 2026-12-11 (DPC
+Project #64): this amendment, which ADR-054 Q7 requires, is reviewed before ADR-054 S2 is coded. It
+covers the three preconditions Q7 names: generic guest classes with a typed compatibility key (Zcode
+#125), the admission rule (#119), and the lease ETA with the engine busy gate (Johnny #126, Ark #128);
+no anti-starvation (#129, ADR-054 Q8). Every claim about code carries a line read at `dev` HEAD
+`262592de`, paths under `dpc-client/core/dpc_client_core/`; `music/commands.py` has uncommitted edits
+in the tree, so its lines are HEAD's (`git show HEAD:`). Every new name is a proposal (list at the
+end); what only Mike can settle is under **Questions for Mike**.
+
+**What the lease knows of a guest today.** One kind: a lease request made inside `serving_a_peer`
+(`managers/llama_server_supervisor.py:235-246`) is `for_a_peer` (`managers/card_lease.py:913-914`).
+Four rules read that mark: the owner goes first (`_goes_before`, `card_lease.py:951-956`); the 120 s
+trip (`PEER_TRIP_S`, `:85`; the clamp in the waiter, `:921-930`; refusals at the grant, `:1674-1694`,
+behind a blocked card, `:1721-1729`, and at the deadline, `:1540-1544`); a peer asks or swaps an idle
+holder only on the owner's terms (`_may_ask`, `:1117-1126`; `_swaps_engines`, `:1603-1616`, through
+`why_a_peer_may_not_swap`, `llama_server_supervisor.py:750-776`); and every card-queue place blocks a
+peer's new use of a granted lease (`card_lease.py:995-996`). Its one caller is the transcription door
+(`p2p_coordinator.py:1515-1524`). An inference peer is never a lease waiter: its swap request takes no
+place (`_a_peers_request`, `llama_server_supervisor.py:1313-1329`). Under these rules every music call
+is refused (ADR-054 D2, item 1).
+
+### G1. Guest classes, with a typed compatibility key
+
+**The change** (names proposed):
+
+- `GuestClass`, a frozen dataclass in `card_lease.py`: `name` (a label for the log and the
+  snapshot), `admission` (`"trip"` or `"owner_load"`), `bound_s` (for `trip` the whole trip, the wait
+  and its own work; for `owner_load` the wait in line only), `admit_within_s` (`owner_load` only, G2),
+  `max_per_peer` (None: no limit). `PEER_TRIP_GUEST = GuestClass("peer trip", "trip",
+  bound_s=PEER_TRIP_S)`.
+- `acquire(..., guest=None, compat=None)`, and `use()` through its `**acquire_kw`, so
+  `SupervisedEngine.in_use` (`music/engine_base.py:924-938`) passes them with no signature change.
+  Inside `serving_a_peer` with no class given, the class is `PEER_TRIP_GUEST`; a class given outside
+  `serving_a_peer` raises `ValueError` (a class is never the owner's).
+- `_LeaseWaiter.guest`. `for_a_peer` stays, true when `guest` is set, so every reader of it is
+  unchanged (`_goes_before`, `_may_ask`, `_swaps_engines`, `an_owner_waits_for_the_card`, the
+  snapshot); the trip sites listed above read `guest.admission == "trip"` instead.
+- `compat` on `_LeaseWaiter` and `_Use` (`card_lease.py:265-277`): any hashable value, or None. The
+  lease compares it for equality and never looks inside (Zcode #125 (2): no music names in the lease).
+  None is compatible with every key, and no caller passes one today.
+- In the granted branch of `_blockers` (`card_lease.py:979-997`) a new use is also blocked by every
+  open use of the same lease whose `compat` differs from its own: blocker kind `"other_key"`, for the
+  owner's uses and a guest's alike. The same key stays re-entrant (L1).
+- `max_per_peer`: a second waiter or use of the same class from the same `peer_id` (both carry one,
+  `card_lease.py:271-277`, `:913`) is refused at once with `LeaseRefusedForPeer`. The door holds the
+  same limit over the whole call, the media transfer included, which holds no lease; the lease is the
+  backstop.
+
+**The music class**, as ADR-054's door would build it: `GuestClass("music", "owner_load",
+bound_s=<music.peer_wait_s, 1800>, admit_within_s=<G2>, max_per_peer=1)`. Its `compat` is computed by
+the door from the owner-rebuilt typed parameters (ADR-054 D3), never from call fields: for yue2.cpp
+`("yue2.cpp", backbone, frozenset of the split names Yue2Server.request_adapters gives)`
+(`music/yue2.py:726`); for acestep.cpp `("acestep.cpp",)`, since its server has no per-call boot
+options (`SupervisedEngine.start()` takes none, `music/engine_base.py:518`). It never swaps a busy
+holder (`_busy_for_the_card`, `card_lease.py:442-449`, unchanged, and G4), and the owner's requests
+always go first (`_goes_before`, unchanged).
+
+| Guest | Today | After G1 |
+|---|---|---|
+| Transcription peer | `for_a_peer`, `PEER_TRIP_S` | `PEER_TRIP_GUEST` by default: the same branches and words |
+| Inference peer | the supervisor's out-of-line request, no lease waiter | unchanged; it meets a music guest only through `why_a_peer_may_not_swap` and `_owner_lease_waiting` (`llama_server_supervisor.py:744-748`), which count owner waiters only |
+| Owner, background call, `ask_beside` | no class, no key | unchanged |
+
+**Tests** (numbered on from test 40):
+
+41. `test_a_peer_lease_without_a_class_keeps_the_peer_trip.py`: tests 8 and 37 and
+    `test_a_peers_long_transcription_is_refused_even_on_a_free_card.py` pass with no class and with
+    `PEER_TRIP_GUEST` passed explicitly, with the same refusal words; a class outside
+    `serving_a_peer` raises; on a free card a music-class request with `expected_s` None is granted
+    and a trip-class one is refused.
+42. `test_a_use_with_another_key_waits_for_the_open_uses_to_close.py`: a granted lease with one use
+    on key k1; another use on k1 is admitted at once; one on k2 waits (`other_key`) and is granted when
+    the k1 use closes. Neighbours: a use with no key beside k1 is admitted; two k1 uses open, k2 waits
+    for both; an owner's k2 use waits for a guest's k1 use as well.
+43. `test_one_call_per_peer_in_a_guest_class.py`: the same peer's second music request is refused at
+    once while another peer's waits; the same peer's transcription (trip class) is not counted.
+
+**Not changed:** L5, L5a, L6, L11 (`shares_with`), `ask_beside`, the card queue and its peers; the
+snapshot gains `guest` (the class name) beside `for_a_peer` (`card_lease.py:2079`, `:2141`).
+**Falsifier:** an existing peer-lease test changes outcome with no class given, or a new branch in
+`card_lease.py` tests an engine name.
+
+### G2. The admission rule (#119), against the lease line
+
+**The words in code terms.**
+
+- *An owner job is queued*: `an_owner_waits_for_the_card()` called with no lease
+  (`card_lease.py:820-835`): a place in `_CARD_QUEUE` (every place is an owner's; a peer takes none)
+  or an owner's lease waiter on any lease, the guest's own engine included. A background call never
+  stands in a line.
+- *The running one ends within N*: the wait estimate E of L10 (`_estimate`, `card_lease.py:1129-1194`),
+  which with no owner waiter ahead is the longest holder on the card plus the `expected_s` of earlier
+  guests. *Running* is a holder busy for the card. A warm engine with no open use is not running
+  (Johnny #126, point 3): its part of E is its yield bound when the guest may ask it (`_may_ask`: the
+  swap on and no owner waiting), else its idle hold (G3).
+- Johnny #126's fifth site, stated: a guest's new use of a granted lease is blocked by every
+  card-queue place (`card_lease.py:995-996`), because each is an owner's request waiting for that
+  lease to let go; so a resident llama-server's place keeps a guest out of a warm `music:yue2`. That
+  is rule (2), not a defect.
+
+**The rule**, in `_enter` for `admission == "owner_load"`, in place of the trip refusals at
+`card_lease.py:1674-1694` and `:1721-1729`:
+
+1. Nothing in the way: granted at once, whether its own `expected_s` is known or not.
+2. Refused at once only when E is known, is not an `upper_bound`, and exceeds `bound_s` (a bound says
+   only "at most").
+3. Otherwise into the lease line, its deadline `bound_s` (or the door's `wait_s` when shorter), behind
+   every owner waiter, owners who arrive later included (`_goes_before`, unchanged; Q8). Its own work
+   does not count against the bound: #119 bounds the wait.
+4. At the deadline, `_refusal_at_the_deadline` (`card_lease.py:1537-1544`) with the words below and
+   E as it is then.
+
+**A finding: as written, #119 (1) changes no grant.** Any call (1) admits, (2) admits too, because N
+(5 min) is under the wait limit (30 min) and the owner-first order holds in both. Proposed, pending
+Q1: N bounds the wait whose estimate is unknown. A guest behind work no figure describes (a busy
+supervisor, an acestep.cpp job, an edit) waits at most `admit_within_s`, then is refused "...; when it
+will be free is not known", instead of being held 30 minutes with no number. Default 300 s (#118:
+N = 5); key `peer_admit_within_s` in the firewall `music` section beside `peer_wait_s` (#117; neither
+is in `firewall.py:989-1007` yet). Both need Mike's yes (Q1, Q2).
+
+**The words** (`LeaseRefusedForPeer`, `card_lease.py:165-167`: no alias, holder, agent or chat,
+L3): "the owner's GPU is busy, free in about Y" (#119, #129). Proposed `_free_in_words(estimate)`
+gives Y as `_peer_wait_words` rounds (`card_lease.py:242-248`): "free in about 12 min"; "free in at
+most about 40 s" for an `upper_bound`; "when it will be free is not known" when E is unknown.
+
+**Tests** (a frozen clock throughout, per CLAUDE.md's test rule):
+
+44. `test_a_music_guest_is_admitted_by_the_owners_load.py`: (a) free card, own `expected_s` None:
+    granted; (b) an owner's use with `expected_s` 120 and 30 s elapsed: the guest waits, `wait_s` 90,
+    and is granted at the release; (c) 2000 s left, bound 1800: refused at once, "free in about 33
+    min", no holder named; neighbour 1799 s: waits; (d) 2000 s as an `upper_bound`: waits; (e) an owner
+    request arriving after the guest is granted first; (f) a card-queue place keeps the guest's new use
+    of a warm granted lease out; (g) E unknown (a busy fake supervisor): waits `admit_within_s` and is
+    refused "not known"; neighbour `admit_within_s` None (Q1 (a)): waits `bound_s`.
+45. `test_a_waiting_music_guest_blocks_no_owner_work.py`: with only a guest waiting,
+    `an_owner_waits_for_the_card()` is False and an owner's supervisor start passes it
+    (`_earlier_lease_waiter`, `llama_server_supervisor.py:2882-2891`).
+
+**Not changed:** the owner's waiters and deadlines (L4); the trip class; the swap rules (ADR-044's
+amendments of 2026-11-06 and 2026-11-18, rule 7 as amended; Q8), including `PEER_SWAP_IDLE_S`
+(`llama_server_supervisor.py:882`). **Falsifier:** a guest refused at once while E is unknown or within
+`bound_s`; or an owner request that arrived after a waiting guest is granted after it.
+
+### G3. The lease ETA
+
+L10 stands: an unknown part leaves E unknown, never 0. What changes is where the figures come from.
+
+- **A use carries its estimate** (Ark #128). `_Use` gains `expected_s` and `opened_at` (the card's
+  clock, `_clock()`, `card_lease.py:181`), set in `_proceed` from the waiter (`:1038`). Today the
+  waiter's `expected_s` leaves with the waiter at the grant (`:1016-1045`), so a running job's estimate
+  is lost (Johnny #126, point 1).
+- **`CardLease._eta()`** (`card_lease.py:415-421`): the client's `eta_s` first, unchanged for the
+  clients that give one (Whisper, `providers/whisper_provider.py:1478`; the background leases,
+  `managers/background_model_lease.py:131`). When it says None and uses are open: the longest
+  `expected_s − (now − opened_at)` among them, through `_positive` (`:207-216`), so a use with no
+  estimate, or one past it, makes the lease's ETA unknown, never 0 or negative.
+- **An idle warm engine's hold** (Johnny #126, point 3): proposed `CardLease(idle_hold_s=...)`, a
+  callback; a music engine answers `idle_stop_s − (now − _last_used)` (`_last_used` set when a use
+  ends, `music/engine_base.py:936-938`; 300 s each, `settings.py:677`, `:683`), an upper bound. Read
+  by `_estimate` only where a guest may not ask an idle lease (`card_lease.py:1157-1158`, today None)
+  and only for `owner_load`; the trip class keeps None.
+
+| In the way | Figure | Source |
+|---|---|---|
+| owner's yue2.cpp job | estimate from its params, counted down | `music_expected_s`, `music/job_schemas.py:528-548`; passed at `music/runner.py:924-925` |
+| acestep.cpp job | unknown | `music/job_schemas.py:536-538` |
+| region edit | unknown | `expected_s=None`, `music/runner.py:1491-1492` |
+| door call `yue2.synth` (one variant) | `yue2_wall_s(audio_s)`, `music/job_schemas.py:521-525` | the door passes it |
+| other door calls | unknown until measured | — |
+| Whisper | its own estimate | L10 |
+| idle warm music engine | upper bound to its idle stop | this amendment |
+| idle lease the guest may ask | yield: 1 s cheap, `yield_bound_s` for an engine | `card_lease.py:81`, `:1197-1207` |
+| busy or starting supervisor; card-queue place | unknown | L10; `card_lease.py:1181` |
+| going supervisor | its stop | `card_lease.py:1210-1220` |
+
+The sum is L10's: the holders together (the longest), the waiters ahead one after another. A yue2.cpp
+job's figure leaves out the align its use ends with (`music/runner.py:928`) and an instrumental's is
+cap-based, so it is marked an estimate. A measured fit for acestep.cpp and edits (Ark #128) would turn
+"not known" into a figure later; it is not a precondition here.
+
+**Tests:**
+
+46. `test_a_running_uses_estimate_counts_down_and_never_reads_zero.py` (Johnny #126's probe): an
+    owner's yue2 use with `expected_s` 164: the guest's `wait_s` is 164 less the elapsed time; past
+    164 it is unknown, not 0. Neighbours: a client `eta_s` wins over the use; a second open use with
+    None makes it unknown.
+47. `test_an_idle_warm_engine_reads_its_idle_stop_as_an_upper_bound.py`: swap off, a warm idle music
+    lease idle for 100 of 300 s: a music guest's E is 200, `upper_bound`; a trip guest's stays unknown;
+    swap on: the 30 s yield bound.
+
+**Changed, on purpose, if Q3 (a):** test 34 (a running music job's ETA is unknown until it has
+progress) is re-pinned: a running yue2.cpp job now has an ETA, so L12 may send a short owner file to
+the line behind a nearly finished job, and a transcription peer may wait behind one when its trip
+fits 120 s. **Falsifier:** with an owner's yue2.cpp job running, a guest's `wait_s` is None or 0.
+
+### G4. The engine busy gate
+
+**What "busy" means today.** For the card, `_busy_for_the_card` (`card_lease.py:442-449`): starting,
+draining or an open use; a music engine's `busy` is `_busy > 0`, counted inside `in_use`
+(`music/engine_base.py:432-434`, `:924-938`), the same source (L1). A busy holder is never asked or
+swapped by another holder (L6; `_yield_card` refuses, `engine_base.py:940-948`). A supervisor is busy
+by rule 1, which `why_a_peer_may_not_swap` reads (`llama_server_supervisor.py:769-770`).
+
+**What S4 does not cover: a swap inside one holder.** `use()` is re-entrant (`card_lease.py:683-695`,
+`:979-997`), and `Yue2Server.start` restarts a running server for another backbone or adapter set with
+the card kept (`music/yue2.py:914-931`, `stop("swap", keep_the_card=True)`), leaving "no job is using
+it" to its caller (`:896-898`). The callers look only at the owner's job store: the runner keeps one
+`current_job_id`, which the start by hand reads through `_music_engine_job` (`music/commands.py:1142-1149`
+at HEAD), refusing only a backbone change (`:1355-1359` at HEAD). A door call inside `in_use` is in neither.
+
+**The gate** (proposed):
+
+1. **In the lease:** G1's key. Another key waits until every open use, the owner's or a guest's,
+   closes. A guest's use with no use open and a key other than the engine's warm key
+   (`CardLease._warm_compat`: the key of the last use closed under the grant, cleared at the release)
+   restarts the owner's idle engine, so it is admitted only on the owner's terms for a peer's swap:
+   the swap on, nothing queued, no owner waiting, and 60 s since the owner's last use of that lease
+   (`CardLease._owner_use_ended_at`, stamped in `_close_now` for a use with no `peer_id`; not
+   `_owner_request_ended_at`, which a transcription peer's supervisor swap also reads and which stays
+   as it is). Otherwise the guest waits, its part of E the idle hold (G3).
+2. **In the engine,** the last line (Johnny #126, point 4): `Yue2Server.start(..., own_use=True)`
+   refuses a restart with `MusicEngineError("engine_busy")` while uses other than the caller's are
+   open (`_busy > 1` with `own_use`, `> 0` without), before `mark_starting` and `stop("swap")`. The
+   door never calls `start` outside `in_use` (ADR-054 D2). acestep.cpp needs no gate (G1).
+3. **By hand:** `start_music_engine` and `stop_music_engine` read `engine.busy` beside the job store,
+   so a peer's running call counts as an owner's job does: a backbone change by hand is refused, and
+   Stop without `force` is refused; Stop with `force` ends the call (`cancelled_by_owner`, ADR-054 D7).
+
+Supervisors: nothing new. A guest never swaps a busy supervisor (`llama_server_supervisor.py:769-770`)
+nor an idle one within `PEER_SWAP_IDLE_S` of the owner's last request (`:771-774`).
+
+**Tests:**
+
+48. `test_a_guest_never_restarts_an_engine_another_use_runs_on.py` (Johnny #126's probe): an owner's
+    job on adapter A runs (fake yue2.cpp child, pid p); a guest asks for adapter B: it waits
+    (`other_key`), and the pid stays p until the owner's use closes. Neighbours: the same adapters in
+    another order are admitted at once; another backbone with the same adapters waits.
+49. `test_a_restart_inside_a_use_is_refused_while_another_use_is_open.py`: around the lease, two uses
+    open, `start(adapters=B, own_use=True)` raises `engine_busy` and the child is untouched; with one
+    use it restarts; outside a use with one open it is refused.
+50. `test_a_guest_restarts_an_idle_warm_engine_only_on_the_owners_terms.py`: warm idle yue2.cpp on
+    key A, a guest on key B: swap off, it waits; swap on with the owner's last use 30 s ago, it waits;
+    61 s ago, admitted and restarted; an owner waiting, it waits.
+51. `test_start_and_stop_by_hand_see_a_peers_call.py`: with a door use open, a start by hand with
+    another backbone and a Stop without `force` both answer `engine_busy`.
+
+**Not changed:** L6, `_yield_card`, the idle stop, S4's lease-then-lock order (`engine_base.py:23-35`).
+**Falsifier:** in test 48 the child's pid changes before the owner's use closes, or a guest restarts
+an idle warm engine with the swap off.
+
+### Not changed by this amendment, and the order of work
+
+The owner goes first in both lines (L5a; ADR-044 rule 7 as amended), with no anti-starvation
+(ADR-054 Q8); L13 and `PEER_TRIP_S` for transcription; the inference peer's path; L4, L11 and
+`ask_beside`; the wire and the firewall checks, which are the door's (ADR-054 S2). Order: G3 first (G2's
+refusal needs its figures), then G1, G2, G4, one commit each, the full core suite before each is
+called green.
+
+### New names (all proposed)
+
+`GuestClass` (`name`, `admission` = `trip` | `owner_load`, `bound_s`, `admit_within_s`,
+`max_per_peer`), `PEER_TRIP_GUEST`, the `guest=` and `compat=` arguments, `_LeaseWaiter.guest`,
+`_LeaseWaiter.compat`, `_Use.compat`, `_Use.expected_s`, `_Use.opened_at`, the blocker kind
+`other_key`, `CardLease(idle_hold_s=)`, `CardLease._warm_compat`, `CardLease._owner_use_ended_at`,
+`_free_in_words`, `Yue2Server.start(own_use=)`, the snapshot field `guest`, the firewall key
+`music.peer_admit_within_s`. "Guest class", "compatibility key", "engine busy gate" and "lease ETA" are
+ADR-054 Q7's words (#115, #125, #126, #128) with no GLOSSARY row yet (Q4).
+
+### Questions for Mike
+
+- **Q1. What N does.** Example: the owner's acestep.cpp job runs (no figure), nothing is queued, a
+  peer asks. (a) *Literal #119:* N decides nothing and no key is added; the peer waits up to 30 min.
+  Good: exactly the words decided. Bad: a peer can wait 30 min with no number, and (1) is dead text.
+  (b) *N bounds an unknown wait:* the peer waits 5 min, then hears "busy; when it will be free is not
+  known". Good: N has a job, and the peer gets an honest answer soon. Bad: a peer behind a 10-minute
+  acestep.cpp job is refused though it would have been served. (c) *N also bounds a known wait when
+  nothing is queued:* a job ending in 12 min refuses the peer at once, though the limit is 30. Good:
+  the strictest for the owner's card. Bad: it contradicts (2). **Pick: (b).**
+- **Q2. Where N lives (300 s).** (a) the firewall `music` section, `peer_admit_within_s`, beside
+  `peer_wait_s` (#117). Good: every music-guest setting in one place, edited with the allow-lists.
+  Bad: a `privacy_rules.json` key that is about load, not consent. (b) `config.ini`
+  `[music] peer_admit_within_s`, beside `yue2_idle_stop_s`. Good: next to the engine timings. Bad:
+  splits the music-guest settings over two files, against #117. **Pick: (a).**
+- **Q3. Who reads a use's own estimate (G3).** Example: the owner dictates 30 s of audio while a
+  yue2.cpp job has 20 s left. (a) *Every waiter* (Ark #128): L12 may queue the dictation behind the job
+  instead of the CPU; a transcription peer may wait. Good: one honest figure for every client. Bad:
+  test 34 and L12's routing change. (b) *Music guests only.* Good: nothing else moves. Bad: the owner's
+  own `card_wait` keeps "unknown" for a job whose figure the lease holds. **Pick: (a).**
+- **Q4. The four words.** Example row: "guest class — the rules a peer's lease request is admitted
+  by: `trip` (a transcription's 120 s) or `owner_load` (music, #119)". (a) GLOSSARY rows for "guest
+  class", "compatibility key", "engine busy gate" and "lease ETA" with the code commit. Good: the
+  words the decision already uses. Bad: four rows. (b) Other words before the code. **Pick: (a).**
+- **Q5. A guest's adapters on an idle warm engine (G4.1).** Example: yue2.cpp sits warm on the
+  owner's voice adapter, idle; a peer asks for the instrumental adapter. (a) On the owner's peer-swap
+  terms (swap on, nothing queued, 60 s since the owner's last use). Good: the rule a peer already meets
+  for a supervisor. Bad: the owner's next job may find the engine on other adapters and restart. (b)
+  Never: the peer waits for the idle stop (up to 300 s). Good: the owner's warm engine is never
+  touched. Bad: up to 5 minutes lost per call. **Pick: (a).**
