@@ -27,8 +27,8 @@ import {
     addMusicFolder,
     alignMusicLyrics as coreAlignMusicLyrics,
     createMusicPlaylist,
-    deleteGeneratedMusicFile,
     deleteMusicPlaylist,
+    deleteMusicTrack,
     hideMusicTrack,
     listMusicFolders,
     listMusicLibrary,
@@ -37,6 +37,7 @@ import {
     removeMusicFolder,
     rescanMusicFolder,
     sendCommand,
+    setMusicFavourite,
     unhideMusicTrack,
     updateMusicPlaylist,
 } from '$lib/coreService';
@@ -44,6 +45,7 @@ import { detectWindows } from '$lib/utils/attachmentSrc';
 import { log } from '$lib/logger';
 import {
     EMPTY_QUEUE,
+    FAVOURITES_ID,
     MUSIC_UNAVAILABLE_TEXT,
     QUEUE_EMPTY_TEXT,
     currentId,
@@ -1067,13 +1069,43 @@ export async function removeMissingTracks(id?: string): Promise<MusicAnswer<{ re
     return a;
 }
 
-/** Delete a DPC-made file. The audio element lets go of the file first (Windows will not
- *  delete an open file), so deleting the track that is playing stops playback and the
- *  queue moves to the next track, not started. */
-export async function deleteGeneratedFile(id: string): Promise<MusicAnswer<{ id: string; title: string; deleted: string[] }>> {
+/** Delete a track: the file goes to the OS trash. The audio element lets go of the file first
+ *  (Windows will not move an open file), so deleting the track that is playing stops playback and
+ *  the queue moves to the next track, not started. A refusal (no trash, a file that is not in the
+ *  library's folders) leaves the track in the library; the next read puts it back in the queue's
+ *  view, and its playback is not resumed. */
+export async function deleteTrack(id: string): Promise<MusicAnswer<{
+    id: string; title: string; trashed: string[]; kept: string[]; entry_kept: boolean; other_copy: string | null;
+}>> {
     forgetInPlayback([id]);
-    const a = noteAnswer(await deleteGeneratedMusicFile(id));
+    const a = noteAnswer(await deleteMusicTrack(id));
     await loadMusicLibrary(true);
+    return a;
+}
+
+/** The heart: put a track into Favourites or take it out. Shown at once, put back when the core
+ *  refuses; the playlist the core answers replaces the local one (the first heart creates it). */
+export async function setFavourite(id: string, favourite: boolean): Promise<MusicAnswer<{ playlist: Playlist | null }>> {
+    const before = get(musicLibrary).playlists.find(p => p.id === FAVOURITES_ID);
+    const base: Playlist = before ?? {
+        schema: 'mp.playlist/1', id: FAVOURITES_ID, name: 'Favourites', track_ids: [],
+        created_at: '', updated_at: '', kind: 'user',
+    };
+    if (before || favourite) {
+        putPlaylist({
+            ...base,
+            track_ids: favourite
+                ? (base.track_ids.includes(id) ? base.track_ids : [...base.track_ids, id])
+                : base.track_ids.filter(t => t !== id),
+        });
+    }
+    const a = noteAnswer(await setMusicFavourite(id, favourite));
+    if (a.ok) {
+        if (a.data.playlist) putPlaylist(a.data.playlist);
+        return { ok: true, data: { playlist: a.data.playlist } };
+    }
+    if (before) putPlaylist(before);
+    else musicLibrary.update(l => ({ ...l, playlists: l.playlists.filter(p => p.id !== FAVOURITES_ID) }));
     return a;
 }
 

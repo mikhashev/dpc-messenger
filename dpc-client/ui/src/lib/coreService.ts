@@ -2387,9 +2387,20 @@ export function removeMissingMusic(trackId?: string): Promise<MusicAnswer<{ remo
     return callMusic(sendCommand, 'remove_missing_music_tracks', trackId ? { track_id: trackId } : {});
 }
 
-/** Delete a DPC-made file under music/generated/ and its .json sidecar, and drop the entry. */
-export function deleteGeneratedMusicFile(trackId: string): Promise<MusicAnswer<{ id: string; title: string; deleted: string[] }>> {
-    return callMusic(sendCommand, 'delete_generated_music_file', { track_id: trackId });
+/** Delete a track: its file and sidecars go to the operating system's trash and the entry is
+ *  dropped; refused when there is no trash for the file. `entry_kept` is true when the same audio
+ *  also lies at `other_copy`, so the track stays on that copy. */
+export function deleteMusicTrack(trackId: string): Promise<MusicAnswer<{
+    id: string; title: string; trashed: string[]; kept: string[]; entry_kept: boolean; other_copy: string | null;
+}>> {
+    return callMusic(sendCommand, 'delete_music_track', { track_id: trackId });
+}
+
+/** The heart: put a track into the Favourites playlist (made by the first heart) or take it out. */
+export function setMusicFavourite(
+    trackId: string, favourite: boolean,
+): Promise<MusicAnswer<{ track_id: string; favourite: boolean; playlist: Playlist | null }>> {
+    return callMusic(sendCommand, 'set_music_favourite', { track_id: trackId, favourite });
 }
 
 // --- MP3 and Opus export (Mike #210, #171; dpc_client_core/music/export.py) ---

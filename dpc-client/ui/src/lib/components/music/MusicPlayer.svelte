@@ -109,6 +109,7 @@
     dropIndex,
     formatTime,
     hiddenEntries,
+    isFavourite,
     matchesFilter,
     missingEntries,
     miniPlayerShows,
@@ -134,8 +135,8 @@
     clearQueue,
     createPlaylist,
     cycleRepeatMode,
-    deleteGeneratedFile,
     deletePlaylist,
+    deleteTrack,
     hideTrack,
     loadMusicLibrary,
     musicCurrentEntry,
@@ -159,6 +160,7 @@
     rescanFolder,
     seekBy,
     seekTo,
+    setFavourite,
     setPlaylistTracks,
     setShuffle,
     setVolume,
@@ -633,18 +635,32 @@
     else fail(a.message);
   }
 
+  // No confirmation (Mike, 2026-12-01): the file goes to the OS trash, which is the undo.
   async function deleteFileRow(entry: LibraryEntry) {
     menuId = null;
     const name = entry.source?.name ?? entry.title;
-    const playing = $musicCurrentEntry?.id === entry.id && $musicPlayback.loadedId === entry.id;
-    const yes = await confirmAsync(
-      `Delete the file "${name}" from disk? This cannot be undone.${playing ? ' It is playing now and will stop.' : ''}`,
-      { title: 'Delete file', kind: 'warning' },
-    );
-    if (!yes) return;
-    const a = await deleteGeneratedFile(entry.id);
-    if (a.ok) musicNotice(`Deleted "${name}".`);
-    else fail(a.message);
+    const a = await deleteTrack(entry.id);
+    if (!a.ok) return fail(a.message);
+    const more = [
+      a.data.entry_kept && a.data.other_copy ? ` The same audio is also at ${a.data.other_copy}, so the track stays on that copy.` : '',
+      a.data.kept.length ? ` ${a.data.kept.length === 1 ? 'A sidecar file' : `${a.data.kept.length} sidecar files`} could not be moved and stay beside it.` : '',
+    ].join('');
+    musicNotice(`Moved "${name}" to the trash.${more}`);
+  }
+
+  // The heart: one click puts the track into Favourites, the next takes it out.
+  let heartBusy = $state(false);
+  async function toggleHeart(entry: LibraryEntry, e?: Event) {
+    if (heartBusy) return;
+    const next = !isFavourite($musicLibrary.playlists, entry.id);
+    logAction('music_favourite', next ? 'on' : 'off', e);
+    heartBusy = true;
+    try {
+      const a = await setFavourite(entry.id, next);
+      if (!a.ok) fail(a.message);
+    } finally {
+      heartBusy = false;
+    }
   }
 
   function playRow(row: Row) {
@@ -986,6 +1002,23 @@
   >{#if small}{@render icon(p.repeat === 'one' ? 'repeat-one' : 'repeat')}<span class="sr-only">{repeatLabel(p.repeat)}</span>{:else}{repeatLabel(p.repeat)}{/if}</button>
 {/snippet}
 
+{#snippet heartButton(small: boolean)}
+  {#if cur}
+    {@const on = isFavourite($musicLibrary.playlists, cur.id)}
+    <button
+      type="button"
+      class="heart-btn"
+      class:small
+      class:on
+      aria-pressed={on}
+      disabled={heartBusy}
+      onclick={(e) => toggleHeart(cur, e)}
+      title={on ? 'Remove from Favourites' : 'Add to Favourites'}
+      aria-label={on ? 'Remove this track from Favourites' : 'Add this track to Favourites'}
+    ><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill={on ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" /></svg></button>
+  {/if}
+{/snippet}
+
 {#if open}
   <div
     bind:this={rootEl}
@@ -1009,6 +1042,7 @@
       {#if minimised}
         <div class="mini">
           {@render transport(true)}
+          {@render heartButton(true)}
           <!-- A long title runs like a ticker, only when it overflows (MarqueeText). -->
           <span id="music-player-title" class="mini-title" title={cur?.title ?? 'Music Player'}>
             <MarqueeText text={$musicReview.active ? 'Reviewing takes' : (cur?.title ?? 'Music Player')} title={cur?.title ?? 'Music Player'} />
@@ -1141,6 +1175,7 @@
                   {@render exportChipTag(cur)}
                   {#if curProblem}<span class="tag warn" title={curProblem.reason}>{curProblem.problem === 'missing' ? 'missing' : 'not playable yet'}</span>{/if}
                   <span class="head-actions">
+                    {@render heartButton(false)}
                     <button type="button" class="small-btn" onclick={() => openSimilar('same_style')}
                       title="A new song in the style of this track">Same style…</button>
                     <button type="button" class="small-btn" onclick={() => openSimilar('cover')}
@@ -1357,7 +1392,7 @@
                             <button type="button" class="small-btn danger" onclick={() => removeMissingRow(row.entry!)}>Remove from library</button>
                           {/if}
                           {#if canDeleteFile(row.entry)}
-                            <button type="button" class="small-btn danger" onclick={() => deleteFileRow(row.entry!)}>Delete file…</button>
+                            <button type="button" class="small-btn danger" onclick={() => deleteFileRow(row.entry!)} title="Move the file to the trash">Delete</button>
                           {/if}
                         {/if}
                       {/if}
@@ -1393,7 +1428,7 @@
                           <button type="button" class="small-btn danger" onclick={() => removeMissingRow(entry)}>Remove from library</button>
                         {/if}
                         {#if canDeleteFile(entry)}
-                          <button type="button" class="small-btn danger" onclick={() => deleteFileRow(entry)}>Delete file…</button>
+                          <button type="button" class="small-btn danger" onclick={() => deleteFileRow(entry)} title="Move the file to the trash">Delete</button>
                         {/if}
                       </span>
                     </li>
@@ -1671,6 +1706,16 @@
   }
   .mode-btn.small { padding: 4px 6px; font-size: 14px; }
   .mode-btn.on { border-color: #58a6ff; color: #58a6ff; background: #1d2a3d; }
+
+  .heart-btn {
+    display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
+    width: 32px; height: 32px; border-radius: 8px; border: 1px solid #3a3f47;
+    background: transparent; color: #c9d1d9; cursor: pointer;
+  }
+  .heart-btn.small { width: 28px; height: 28px; border-radius: 50%; }
+  .heart-btn:hover:not(:disabled) { background: #2c3036; color: #ffffff; }
+  .heart-btn.on { border-color: #d6456b; color: #ff6b8b; background: #3a1d28; }
+  .heart-btn:disabled { cursor: default; opacity: 0.6; }
 
   .section-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .section-head > .section-label { margin-right: auto; }

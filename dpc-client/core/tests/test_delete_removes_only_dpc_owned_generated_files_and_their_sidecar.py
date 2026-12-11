@@ -1,6 +1,8 @@
-"""Delete file: only inside <DPC home>/music/generated/ (resolved, so `..` and symlinks
-cannot escape), never a watched folder's file; it removes the audio and its sidecar json,
-leaves siblings alone, and drops the entry and its playlist positions."""
+"""`delete_generated_file`, the unlink path now kept only for the runner's rollback of a take that
+was never recorded (the person's Delete is `trash_track`, in its own test file): only inside
+<DPC home>/music/generated/ (resolved, so `..` and symlinks cannot escape), never a watched
+folder's file; it removes the audio and its sidecar json, leaves siblings alone, and drops the
+entry and its playlist positions."""
 
 import os
 
@@ -81,7 +83,7 @@ async def test_delete_refuses_a_symlink_that_points_out_of_generated(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_generated_file_seen_through_a_watched_music_dir_is_deletable_and_stays_gone(tmp_path):
+async def test_a_generated_file_seen_through_a_watched_music_dir_is_unlinked_and_stays_gone(tmp_path):
     home = tmp_path / "dpc"
     music = home / "music"
     lib = library(home)
@@ -104,13 +106,14 @@ async def test_a_generated_file_seen_through_a_watched_music_dir_is_deletable_an
         count = lib.list_folders()[0]["file_count"]
     finally:
         await lib.stop()
-    assert flags == (True, True, False)
+    # Both are deletable into the trash now; only the generated one may be unlinked.
+    assert flags == (True, True, True)
     assert refused.value.code == "not_owned" and song.exists()
     assert not wav.exists() and names == ["mine.mp3"] and count == 1
 
 
 @pytest.mark.asyncio
-async def test_a_track_in_an_ordinary_watched_folder_is_not_deletable(tmp_path):
+async def test_a_track_in_an_ordinary_watched_folder_is_never_unlinked(tmp_path):
     home, music = tmp_path / "dpc", tmp_path / "Music"
     lib = library(home)
     await lib.open()
@@ -121,4 +124,4 @@ async def test_a_track_in_an_ordinary_watched_folder_is_not_deletable(tmp_path):
             await lib.delete_generated_file(ids["a.mp3"])
     finally:
         await lib.stop()
-    assert flag is False and exc.value.code == "not_owned" and (music / "a.mp3").exists()
+    assert flag is True and exc.value.code == "not_owned" and (music / "a.mp3").exists()

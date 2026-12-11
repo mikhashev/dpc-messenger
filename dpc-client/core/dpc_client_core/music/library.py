@@ -23,11 +23,16 @@ flag that leaves the file alone; a hidden entry is left out of the smart lists, 
 leaves it out of the queue and a playlist's play order (the playlist keeps the id, so an
 unhide puts it back). It lives on the entry, so a rescan or a relink keeps it.
 `remove_missing` drops entries whose file is gone (never a present one), with their
-playlist positions. `delete_generated_file` deletes the audio file of a take DPC owns
-(resolved path strictly inside `<DPC home>/music/generated/`, however the entry arrived:
-the DPC home may itself be a watched folder) and its
-`<name>.json` sidecar, then drops the entry; nothing else in that folder is touched, and
-the person's own music is never deleted.
+playlist positions. `trash_track` is the person's Delete (Mike, 2026-12-01, 2026-12-03): any
+track whose file lies inside the music folder or a watched folder goes, with its `.lrc` (and a
+take's `.json`), to the operating system's trash through send2trash, then the entry is
+dropped; with no trash for that volume it is refused, never removed for good.
+`delete_generated_file` unlinks a take DPC owns (resolved path strictly inside
+`<DPC home>/music/generated/`) and its sidecars; it is no longer a command, only the
+runner's rollback of a take that was never recorded.
+
+**Favourites** (`set_favourite`): the heart. A user playlist with the fixed id
+`FAVOURITES_ID`, made by the first heart; it is not Keep, which decides a take.
 
 Files in watched folders are only read (`rb`); tags are never written.
 
@@ -124,6 +129,10 @@ NETWORK_FS_TYPES = frozenset({
 SMART_ALL_ID = "pl_smart_all"
 SMART_GENERATED_ID = "pl_smart_generated"
 _SMART_LISTS = ((SMART_ALL_ID, "All tracks", "all"), (SMART_GENERATED_ID, "Generated", "generated"))
+# The playlist the heart fills: an ordinary user playlist with a fixed id, so renaming it
+# keeps it the one the heart uses, and deleting it only makes the next heart create it again.
+FAVOURITES_ID = "pl_favourites"
+FAVOURITES_NAME = "Favourites"
 
 
 class MusicLibraryError(Exception):
@@ -256,6 +265,42 @@ def _is_network_drive(path: Path) -> bool:
             ) from exc
     fs_type = _mount_fs_type(str(path))
     return fs_type is not None and fs_type.lower() in NETWORK_FS_TYPES
+
+
+def _trash_refusal(path: Path) -> Optional[str]:
+    """Why `path` has no trash to go to, or None. Delete never removes for good: Windows
+    does that, silently, on a volume without a Recycle Bin (the shell call runs with no
+    confirmation), so a network, removable or virtual drive is refused here, before the
+    trash library is called. Elsewhere the library itself refuses a volume with no usable
+    trash directory."""
+    if _is_unc_text(str(path)):
+        return "it is on a network share"
+    if os.name == "nt":
+        drive = path.drive
+        if len(drive) == 2 and drive[1] == ":":
+            try:
+                import ctypes
+
+                kind = ctypes.windll.kernel32.GetDriveTypeW(drive + "\\")
+            except Exception:
+                return f"DPC cannot tell what kind of drive {drive} is"
+            if kind != 3:  # DRIVE_FIXED
+                return f"drive {drive} is a network, removable or virtual drive with no Recycle Bin"
+        return None
+    try:
+        if _is_network_drive(path):
+            return "it is on a network mount"
+    except MusicLibraryError as exc:
+        return exc.message
+    return None
+
+
+def _send_to_trash(path: Path) -> None:
+    """Move one file to the operating system's trash (send2trash: Recycle Bin, Finder
+    Trash, the freedesktop trash). A module function so a test can stand in for it."""
+    from send2trash import send2trash
+
+    send2trash(str(path))
 
 
 def _is_unc_text(text: str) -> bool:
@@ -1557,19 +1602,20 @@ class MusicLibrary:
 
     def list_entries(self, *, folder_id: Optional[str] = None, include_missing: bool = True) -> List[dict]:
         out = []
+        roots = self._trash_roots()
         for e in self._entries.values():
             if folder_id is not None and e.get("folder_id") != folder_id:
                 continue
             if not include_missing and e.get("missing"):
                 continue
-            out.append({**copy.deepcopy(e), "deletable": self._is_deletable(e)})
+            out.append({**copy.deepcopy(e), "deletable": self._is_deletable(e, roots)})
         return out
 
     def get_entry(self, track_id: str) -> dict:
         e = self._entries.get(track_id)
         if e is None:
             raise MusicLibraryError("unknown_track", f"no track {track_id}")
-        return {**copy.deepcopy(e), "deletable": self._is_deletable(e)}
+        return {**copy.deepcopy(e), "deletable": self._is_deletable(e, self._trash_roots())}
 
     async def content_hash_of(self, path: Path) -> str:
         """The content hash of the file at `path` now, by the same identity function and media tools the
@@ -1658,12 +1704,46 @@ class MusicLibrary:
     def _generated_root(self) -> Path:
         return (self.root / "generated").resolve()
 
-    def _is_deletable(self, e: dict) -> bool:
-        """The `deletable` flag the list responses carry: present, owned by path, file there."""
+    def _is_deletable(self, e: dict, roots: Optional[List[str]] = None) -> bool:
+        """The `deletable` flag the list responses carry: the file is there, inside the music
+        folder or a watched folder (Delete moves it to the trash)."""
         try:
-            return self._owned_file(e).is_file()
+            return self._trashable_file(e, roots).is_file()
         except (MusicLibraryError, OSError):
             return False
+
+    def _trash_roots(self) -> List[str]:
+        """Path keys of the places a Delete may take a file from: the music folder (generated
+        takes, recordings, imports) and every watched folder, resolved, so a folder reached
+        through a link still matches the resolved path of its files."""
+        keys: List[str] = []
+        for root in [self.root, *(Path(f["path"]) for f in self._folders.values())]:
+            try:
+                keys.append(path_key(str(root.resolve())))
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return keys
+
+    def _trashable_file(self, e: dict, roots: Optional[List[str]] = None) -> Path:
+        """The resolved path of an entry's audio file when it lies strictly inside the music
+        folder or a watched folder, else a refusal. A path that leaves them (`..`, a link) or
+        a file that is not audio (DPC's own records live in the music folder) is refused."""
+        raw = e.get("path")
+        if not raw or e.get("missing"):
+            raise MusicLibraryError("file_missing", "the file is already gone: use Remove from library")
+        if not Path(raw).is_absolute():
+            raise MusicLibraryError("invalid_path", "the path is not absolute, so DPC will not delete the file")
+        try:
+            target = Path(raw).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise MusicLibraryError("invalid_path", f"cannot resolve the path: {exc}")
+        key = path_key(str(target))
+        if target.suffix.lower() not in AUDIO_EXTENSIONS or not any(
+                key != r and _is_inside(key, r) for r in (roots if roots is not None else self._trash_roots())):
+            raise MusicLibraryError(
+                "outside_library",
+                f"{target.name} is outside the music folder and the watched folders, so DPC will not delete it. Hide it instead")
+        return target
 
     def _owned_file(self, e: dict) -> Path:
         """The resolved path of an entry's file when DPC owns it, else a refusal."""
@@ -1710,6 +1790,92 @@ class MusicLibrary:
         self.notify_changed("track", [track_id])
         await self.flush()
         return {"id": track_id, "title": title, "deleted": deleted}
+
+    def _sidecars_of(self, target: Path) -> List[Path]:
+        """The files that go to the trash with an audio file: its `<name>.lrc` lyrics, and, for a
+        take DPC wrote under `generated/`, its `<name>.json` record. A sidecar that another audio
+        file of the same name (`song.mp3` beside `song.flac`) still needs stays."""
+        if any(target.with_suffix(ext).is_file() for ext in AUDIO_EXTENSIONS if ext != target.suffix.lower()):
+            return []
+        roots = self._trash_roots()
+        out = []
+        for ext in (".lrc", ".json"):
+            side = target.with_suffix(ext)
+            try:
+                if not side.is_file():
+                    continue
+                resolved = side.resolve()
+                if ext == ".json" and not resolved.is_relative_to(self._generated_root()):
+                    continue
+                key = path_key(str(resolved))
+                if any(key != r and _is_inside(key, r) for r in roots):
+                    out.append(resolved)
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return out
+
+    async def trash_track(self, track_id: str) -> dict:
+        """Delete a track from the player: move its audio file, and its sidecars, to the
+        operating system's trash, then drop the entry (and its playlist positions). The trash is
+        the only undo, so a file with no trash to go to is refused, never removed for good.
+        When the same audio is also at another path (`alt_paths`) that copy stays and the entry
+        stays on it (the way a rescan promotes it). Returns `{id, title, trashed, kept,
+        entry_kept, other_copy}`; `kept` names sidecars the trash refused."""
+        e = self._entries.get(track_id)
+        if e is None:
+            raise MusicLibraryError("unknown_track", f"no track {track_id}")
+        target = self._trashable_file(e)
+        if not target.is_file():
+            raise MusicLibraryError("file_missing", "the file is not there: use Remove from library")
+        why = _trash_refusal(target)
+        if why:
+            raise MusicLibraryError("no_trash", f"there is no trash for {target.name} ({why}), so nothing was deleted")
+        sidecars = await asyncio.to_thread(self._sidecars_of, target)
+        await self._to_trash(target)
+        trashed, kept = [str(target)], []
+        for side in sidecars:
+            try:
+                await self._to_trash(side)
+                trashed.append(str(side))
+            except MusicLibraryError as exc:
+                logger.warning("music: %s stays beside the trashed %s: %s", side.name, target.name, exc.message)
+                kept.append(str(side))
+        title = e.get("title")
+        other = self._promote_other_copy(e)
+        if other is None:
+            self._delete_entry(track_id)
+        self.notify_changed("track", [track_id])
+        await self.flush()
+        return {"id": track_id, "title": title, "trashed": trashed, "kept": kept,
+                "entry_kept": other is not None, "other_copy": other}
+
+    async def _to_trash(self, path: Path) -> None:
+        """One file into the trash, or a `MusicLibraryError` that says it is still where it was."""
+        try:
+            await asyncio.to_thread(_send_to_trash, path)
+        except ImportError:
+            raise MusicLibraryError("no_trash", "the trash library (send2trash) is not installed, so nothing was deleted")
+        except OSError as exc:
+            # send2trash's own refusal: no trash directory it may write on that volume.
+            if type(exc).__name__ == "TrashPermissionError":
+                raise MusicLibraryError("no_trash", f"there is no trash DPC may use for {path.name}, so nothing was deleted: {exc}")
+            raise MusicLibraryError("delete_failed", f"could not move {path.name} to the trash: {exc}")
+        if path.exists():
+            raise MusicLibraryError("delete_failed", f"{path.name} is still there after the move to the trash")
+
+    def _promote_other_copy(self, e: dict) -> Optional[str]:
+        """After the entry's file is gone: when the same audio lies at one of its `alt_paths`,
+        make that the entry's path and return it; else None."""
+        alts = e.get("alt_paths") or []
+        while alts:
+            alt = alts.pop(0)
+            try:
+                st = os.stat(alt)
+            except OSError:
+                continue
+            self._set_path(e, alt, self._folder_of(alt), (st.st_size, st.st_mtime_ns))
+            return alt
+        return None
 
     # -- playlists ---------------------------------------------------------------
 
@@ -1772,6 +1938,33 @@ class MusicLibrary:
         self.notify_changed("playlist")
         await self.flush()
         return copy.deepcopy(pl)
+
+    async def set_favourite(self, track_id: str, favourite: bool) -> dict:
+        """The heart: put a track into the Favourites playlist, or take it out. The playlist is
+        created by the first heart. Idempotent: a track already in it is not added twice, one
+        not in it is not an error to take out. Hidden tracks and takes are ordinary entries
+        here. Returns `{track_id, favourite, playlist}` (the playlist is None when there is none)."""
+        if track_id not in self._entries:
+            raise MusicLibraryError("unknown_track", f"no track {track_id}")
+        pl = self._playlists.get(FAVOURITES_ID)
+        if pl is None:
+            if not favourite:
+                return {"track_id": track_id, "favourite": False, "playlist": None}
+            now = _now()
+            pl = {"schema": schemas.PLAYLIST, "id": FAVOURITES_ID, "name": FAVOURITES_NAME, "track_ids": [],
+                  "created_at": now, "updated_at": now, "kind": "user"}
+            self._playlists[FAVOURITES_ID] = pl
+        has = track_id in pl["track_ids"]
+        if favourite and not has:
+            pl["track_ids"].append(track_id)
+        elif not favourite and has:
+            pl["track_ids"] = [t for t in pl["track_ids"] if t != track_id]
+        else:
+            return {"track_id": track_id, "favourite": has, "playlist": copy.deepcopy(pl)}
+        pl["updated_at"] = _now()
+        self.notify_changed("playlist")
+        await self.flush()
+        return {"track_id": track_id, "favourite": favourite, "playlist": copy.deepcopy(pl)}
 
     async def delete_playlist(self, playlist_id: str) -> None:
         """Delete a playlist; its tracks stay in the library."""

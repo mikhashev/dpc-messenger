@@ -1,11 +1,14 @@
 import { describe, it, expect } from 'vitest';
 import {
+    FAVOURITES_ID,
     canDeleteFile,
     hiddenEntries,
+    isFavourite,
     missingEntries,
     playableIds,
     queueDrop,
     type LibraryEntry,
+    type Playlist,
 } from './musicPlayer';
 
 const e = (id: string, extra: Partial<LibraryEntry> = {}): LibraryEntry => ({
@@ -28,13 +31,32 @@ describe('hiding and removing tracks', () => {
         expect(missingEntries(all).map(x => x.id)).toEqual(['c', 'd']);
     });
 
-    it('offers Delete file only from the deletable flag the core sets', () => {
+    it('offers Delete (into the trash) only from the deletable flag the core sets, for any origin', () => {
         const owned = { origin: 'folder', folder_id: 'mf_1', deletable: true };
         expect(canDeleteFile(e('a', owned))).toBe(true);
         expect(canDeleteFile(e('a', { ...owned, missing: true }))).toBe(false);
         expect(canDeleteFile(e('a', { ...owned, deletable: false }))).toBe(false);
         expect(canDeleteFile(e('a'))).toBe(false);
         expect(canDeleteFile(null)).toBe(false);
+        // A take, a recording and a file of a watched folder are all offered it: the core decides.
+        for (const origin of ['generated', 'recording', 'import', 'folder']) {
+            expect(canDeleteFile(e('a', { origin, deletable: true }))).toBe(true);
+        }
+    });
+
+    it('reads the heart from membership of the Favourites playlist, and from nothing else', () => {
+        const pl = (id: string, ids: string[]): Playlist => ({
+            id, name: id, track_ids: ids, created_at: '', updated_at: '', kind: 'user',
+        });
+        const lists = [pl('pl_other', ['a', 'b']), pl(FAVOURITES_ID, ['b'])];
+        expect(FAVOURITES_ID).toBe('pl_favourites');
+        expect(isFavourite(lists, 'b')).toBe(true);
+        expect(isFavourite(lists, 'a')).toBe(false); // in another playlist only
+        expect(isFavourite([pl('pl_other', ['a'])], 'a')).toBe(false); // no Favourites yet
+        expect(isFavourite([], 'a')).toBe(false);
+        expect(isFavourite(lists, null)).toBe(false);
+        expect(isFavourite(lists, '')).toBe(false);
+        expect(isFavourite([pl(FAVOURITES_ID, ['x', 'b', 'x'])], 'x')).toBe(true); // a repeated id
     });
 
     it('takes tracks out of the queue and moves the index with them', () => {

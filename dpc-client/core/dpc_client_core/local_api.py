@@ -148,7 +148,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     # The music library (ADR-051 Phase 0): watched folders, tracks, playlists
     "list_music_folders", "add_music_folder", "remove_music_folder", "rescan_music_folder",
     "list_music_library", "get_music_track",
-    "hide_music_track", "unhide_music_track", "remove_missing_music_tracks", "delete_generated_music_file",
+    "hide_music_track", "unhide_music_track", "remove_missing_music_tracks", "delete_music_track",
+    "set_music_favourite",
     # Music jobs and takes (ADR-051): propose, watch, keep / discard. No agent tool.
     "get_music_capabilities", "get_music_engine_status", "set_music_default_engine",
     "start_music_engine", "stop_music_engine",

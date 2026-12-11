@@ -540,6 +540,14 @@ consensus 2026-11-20)") and are not decisions.
   `hide_music_track`, `unhide_music_track`, `remove_missing_music_tracks`,
   `delete_generated_music_file`; ownership is decided by the path under
   `~/.dpc/music/generated/`, not by the folder id.*
+  *Amended (Mike, 2026-12-01, send2trash 2026-12-03): Delete is offered on every track whose
+  file lies in the music folder or a watched folder, with no confirmation, and the file (with its
+  `.lrc`, and a take's `.json`) goes to the operating system's trash, never removed for good: with
+  no trash for that volume it is refused. The command is `delete_music_track`; the unlink path
+  stays only as the runner's rollback of a take that was never recorded.*
+- **The heart** (Mike, 2026-11-27): `set_music_favourite` puts the current track into a user
+  playlist, Favourites (fixed id `pl_favourites`, made by the first heart), from the full player and
+  the mini-player. It is separate from Keep, which decides a take.
 
 - **D35. YuE2 via yue2.cpp is the default music engine** (2026-11-21, #198; SPEC §12 decision
   40). **The decision is Mike's:** after the first listening pairs ("заметно лучше чем acestep",

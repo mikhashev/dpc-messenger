@@ -309,9 +309,9 @@ describe('the mini-player bar keeps its own width', () => {
 
     it('the bar box is the window corner at the bar width, pulled back into view', () => {
         const rect = { x: 1400, y: 2000, width: 700, height: 500 };
-        expect(miniPlayerRect(rect, 320, VP)).toEqual({ x: 1600 - 320, y: 900 - HEADER_HEIGHT, width: 320, height: HEADER_HEIGHT });
+        expect(miniPlayerRect(rect, 340, VP)).toEqual({ x: 1600 - 340, y: 900 - HEADER_HEIGHT, width: 340, height: HEADER_HEIGHT });
         // A narrow bar may sit further right than the whole window could.
-        expect(miniPlayerRect({ ...rect, x: 1200, y: 100 }, 320, VP).x).toBe(1200);
+        expect(miniPlayerRect({ ...rect, x: 1200, y: 100 }, 340, VP).x).toBe(1200);
     });
 
     it('the right-edge handle changes the width only, within min and the viewport edge', () => {

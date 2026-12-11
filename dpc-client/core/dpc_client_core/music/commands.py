@@ -980,11 +980,21 @@ class MusicCommandsMixin:
         except Exception as exc:
             return _error(exc)
 
-    async def delete_generated_music_file(self, track_id: str) -> Dict[str, Any]:
-        """Delete a DPC-made file under `music/generated/` (and its .json sidecar) and
-        drop its entry. Anything else is refused; this is not Keep / Discard."""
+    async def delete_music_track(self, track_id: str) -> Dict[str, Any]:
+        """Delete a track: its file (and .lrc, and a take's .json) goes to the operating
+        system's trash and the entry is dropped. A file outside the music folder and the
+        watched folders, or on a volume with no trash, is refused. Not Keep / Discard."""
         try:
-            return {"status": "ok", **await (await self._music()).delete_generated_file(track_id)}
+            return {"status": "ok", **await (await self._music()).trash_track(track_id)}
+        except Exception as exc:
+            return _error(exc)
+
+    async def set_music_favourite(self, track_id: str, favourite: bool = True) -> Dict[str, Any]:
+        """The heart: put a track into the Favourites playlist (made by the first heart), or
+        take it out with `favourite: false`. Answers the playlist as it is now."""
+        try:
+            flag = _opt_flag(favourite, "favourite", True)
+            return {"status": "ok", **await (await self._music()).set_favourite(track_id, flag)}
         except Exception as exc:
             return _error(exc)
 
@@ -2617,7 +2627,8 @@ MUSIC_COMMANDS = (
     "hide_music_track",
     "unhide_music_track",
     "remove_missing_music_tracks",
-    "delete_generated_music_file",
+    "delete_music_track",
+    "set_music_favourite",
     "get_music_capabilities",
     "get_music_engine_status",
     "set_music_default_engine",

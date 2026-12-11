@@ -65,6 +65,11 @@ export interface Playlist {
 /** The core's id of the smart list of every track (`library.py` SMART_ALL_ID). */
 export const SMART_ALL_ID = 'pl_smart_all';
 
+/** The core's id of the Favourites playlist the heart fills (`library.py` FAVOURITES_ID). It is an
+ *  ordinary user playlist: the person may rename it, and deleting it only makes the next heart
+ *  create it again. */
+export const FAVOURITES_ID = 'pl_favourites';
+
 /** Rows a long list shows before "Show more". */
 export const TRACK_ROWS_STEP = 300;
 
@@ -668,15 +673,16 @@ export const MUSIC_PLAYER_WINDOW: WindowSpec = {
 // Measured from the bar's CSS: the head pads 8 + 8 px and puts 12 px between the
 // mini part and the restore / close pair (2 x 40 px + 2); the small transport is
 // 32 + 36 + 32 px with 6 px gaps; the mini part's gaps are 8 px; the window's
-// border is 1 + 1 px. That is 224 px before the title, so 300 px leaves the title
-// about 70 px (a handful of characters at 14 px) with k / n, shuffle and repeat hidden.
+// border is 1 + 1 px; the heart is 28 px with an 8 px gap. That is 260 px before the
+// title, so 336 px leaves the title about 70 px (a handful of characters at 14 px) with
+// k / n, shuffle and repeat hidden.
 
 /** The narrowest the mini-player bar may be dragged (a smaller viewport wins). */
-export const MINI_PLAYER_MIN_WIDTH = 300;
+export const MINI_PLAYER_MIN_WIDTH = 336;
 /** At or above this width the bar shows "k / n" (about 50 px more, plus a gap). */
-export const MINI_PLAYER_POSITION_WIDTH = 370;
+export const MINI_PLAYER_POSITION_WIDTH = 406;
 /** At or above this width the bar shows shuffle and repeat too (2 x 30 px plus gaps). */
-export const MINI_PLAYER_MODES_WIDTH = 440;
+export const MINI_PLAYER_MODES_WIDTH = 476;
 
 function within(value: number, low: number, high: number): number {
     return Math.min(Math.max(value, low), Math.max(low, high));
@@ -1269,8 +1275,15 @@ export function missingEntries(entries: readonly LibraryEntry[]): LibraryEntry[]
     return entries.filter(e => !!e.missing);
 }
 
-/** Whether Delete file is offered: only the core's `deletable` flag (ownership is decided
- *  there, by path). The core checks again when the command arrives. */
+/** Whether the heart of `id` is on: the track is in the Favourites playlist. */
+export function isFavourite(playlists: readonly Playlist[], id: string | null | undefined): boolean {
+    if (!id) return false;
+    return !!playlists.find(p => p.id === FAVOURITES_ID)?.track_ids.includes(id);
+}
+
+/** Whether Delete is offered: only the core's `deletable` flag (the file is there, inside the music
+ *  folder or a watched folder). The core checks again when the command arrives; the file goes to
+ *  the operating system's trash. */
 export function canDeleteFile(entry: LibraryEntry | null | undefined): boolean {
     return !!entry && entry.deletable === true && !entry.missing;
 }

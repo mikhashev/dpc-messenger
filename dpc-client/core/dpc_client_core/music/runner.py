@@ -52,7 +52,7 @@ job store, which keeps the state machine; every store call goes through
    `<slug>_v<n>.flac`. The WAV is not kept: FLAC holds the same samples bit for bit (that
    check), decision 34 makes FLAC the library format, and a `.wav` beside the `.flac` in
    `generated/<job>/` would be a second file of the same take for a folder scan to find
-   (`<DPC home>/music` may be watched) and for `delete_generated_music_file` to leave
+   (`<DPC home>/music` may be watched) and for a Delete to leave
    behind. Its sha256 and PCM MD5 stay in the sidecar. `.part` is not an audio extension,
    so the library never sees a half-written file.
 7. **Record.** Basic Vorbis tags (title, artist, genre, date, comment, `DPC_*` ids) are written by
