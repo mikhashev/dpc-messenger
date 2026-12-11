@@ -200,21 +200,24 @@ def test_the_loops_deadline_sets_the_budget(tmp_path, monkeypatch, reading_costs
     assert "in the 15 files searched" in out
 
 
-def test_the_budget_keeps_a_margin_below_the_calls_deadline():
+def test_the_budget_keeps_a_margin_below_the_calls_deadline(monkeypatch):
     budget, secs = core_tools.walk_time_budget(60)
     assert (budget, secs) == (45.0, 60.0)  # outside a loop: the tool's own timeout
     assert core_tools.walk_time_budget(16)[0] == 11.0  # the 5 s floor wins under 20 s
 
+    # A frozen clock (CLAUDE.md): `now + 100 - now` on the real one came out one ulp over
+    # 100 in a full-suite run.
+    monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
     budget, secs = owner_approval.run_with_call_deadline(
-        time.monotonic() + 100, core_tools.walk_time_budget, 60)
-    assert 99.0 < secs <= 100.0 and abs(budget - secs * 0.75) < 1e-9  # the deadline, not 60
+        1100.0, core_tools.walk_time_budget, 60)
+    assert (budget, secs) == (75.0, 100.0)  # the deadline, not 60
 
     budget, secs = owner_approval.run_with_call_deadline(
-        time.monotonic() + 3, core_tools.walk_time_budget, 60)
-    assert budget == 0.0 and secs <= 3.0
+        1003.0, core_tools.walk_time_budget, 60)
+    assert (budget, secs) == (0.0, 3.0)
 
     budget, secs = owner_approval.run_with_call_deadline(
-        time.monotonic() - 1, core_tools.walk_time_budget, 60)
+        999.0, core_tools.walk_time_budget, 60)
     assert (budget, secs) == (0.0, 0.0)  # a deadline already gone
 
 
