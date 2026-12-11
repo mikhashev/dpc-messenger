@@ -1,4 +1,4 @@
-<!-- MusicWaveform.svelte — the waveform view of a track: bars, time ruler, playhead, comment markers. -->
+<!-- MusicWaveform.svelte — the waveform view of a track: bars, time ruler, playhead, comment markers, zoom, spectrogram. -->
 <!--
   Replaces the plain position slider on the Now playing card and in the A/B review. The core
   decodes the audio (ffmpeg) and sends `[min, max]` peaks (services/musicPeaks.ts); this draws
@@ -7,10 +7,16 @@
   line. Click seeks (`onseek`: the caller's own safe seek), a drag selects a region and opens the
   comment form on release (`onregion`); Region (R) arms a click to make a short region at that point.
 
+  Zoom (utils/musicWaveform.ts `View`): +/−/Fit, Ctrl or ⌘ + wheel or a trackpad pinch at the
+  pointer, Shift + wheel or a sideways swipe scrolls, and the overview strip under the ruler shows
+  the whole track with the visible part boxed (click or drag it to move there). Zoomed in, the
+  bars come from the core's 5 ms peaks of the visible window; the playhead turns the page while
+  it plays. Spectrogram (S) shows the core's grid (music/spectrogram.py) under the waveform, on
+  the same time axis and zoom; red marks over it are columns with clipped samples (abs >= 0.999).
+
   A real range input stays in the DOM, visually hidden while the waveform shows: arrows, Home/End
   and screen readers keep working through it. While the peaks load a skeleton shows; when they
-  cannot be made the old slider and marker strip come back with the reason. The Spectrogram is
-  planned: its button is disabled.
+  cannot be made the old slider and marker strip come back with the reason.
 -->
 
 <script lang="ts">
@@ -21,28 +27,49 @@
     barCount,
     barRect,
     chooseTicks,
+    clampView,
+    clickRegionS,
+    dragMinRegionS,
     dragToRegion,
+    followPlayhead,
     formatTimeFine,
+    fullView,
     hitMarker,
-    rulerNeedsRedraw,
+    isZoomed,
+    minSpan,
+    needsFinerPeaks,
     normalizeRegion,
     outsideDraft,
+    panView,
+    peaksForView,
+    peakWindowFor,
     resamplePeaks,
+    rulerNeedsRedraw,
     seekTarget,
-    tickTimes,
-    timeToX,
+    tickTimesIn,
     xToTime,
+    viewOfRange,
+    viewTimeToX,
+    viewXToTime,
+    zoomView,
     DRAG_THRESHOLD_PX,
-    MIN_DRAG_REGION_S,
+    WHEEL_ZOOM_STEP,
+    ZOOM_STEP,
+    type View,
   } from '$lib/utils/musicWaveform';
-  import { loadPeaks, type TrackPeaks } from '$lib/services/musicPeaks';
+  import { clippingNote, freqTicks, paletteLut, spectrogramCols, spectrogramRgba, type SpectrogramWindow } from '$lib/utils/musicSpectrogram';
+  import { loadPeaks, loadPeakWindow, loadSpectrogram, type PeakWindow, type TrackPeaks } from '$lib/services/musicPeaks';
   import CommentMarkers from './CommentMarkers.svelte';
 
   const HEIGHT = 72;
+  const SPEC_GAP = 4;
+  const SPEC_HEIGHT = 96;
   const RULER_HEIGHT = 18;
+  const OVERVIEW_HEIGHT = 16;
   const BAR_PX = 2;
   const GAP_PX = 1;
   const DEFAULT_REGION_S = 4;
+  const FETCH_DELAY_MS = 120;
 
   let {
     trackId = null,
@@ -53,6 +80,7 @@
     ariaLabel = 'Position in the track',
     draft = null,
     regionSignal = 0,
+    spectrogramSignal = 0,
     onseek,
     onregion,
     ondraftaway,
@@ -68,6 +96,8 @@
     draft?: { start: number; end: number } | null;
     /** Bumped by the parent (the R key outside this view) to toggle the region mode. */
     regionSignal?: number;
+    /** Bumped by the parent (the S key outside this view) to toggle the spectrogram. */
+    spectrogramSignal?: number;
     onseek: (seconds: number) => void;
     onregion: (start: number, end: number) => void;
     /** A click landed outside the draft region: the caller may let the draft go. */
@@ -82,6 +112,11 @@
     const id = trackId;
     data = null;
     reason = '';
+    fine = null;
+    specWin = null;
+    specStatus = 'idle';
+    viewState = null;
+    follow = true;
     if (!id) {
       status = 'empty';
       return;
@@ -121,13 +156,208 @@
     if (Number.isFinite(v)) onseek(v);
   }
 
+  // -- zoom ------------------------------------------------------------------------
+
+  let width = $state(0);
+  // The seconds the canvas shows: null is the whole track (it follows a refined duration); a
+  // zoomed view is kept inside the track as the duration or the width change.
+  let viewState = $state<View | null>(null);
+  let view = $derived(viewState && total > 0 ? clampView(viewState, total, width) : fullView(total));
+  let zoomed = $derived(isZoomed(view, total));
+  let canZoomIn = $derived(total > 0 && width > 0 && view.span > minSpan(total, width) + 1e-9);
+  // Whether the view turns its page with the playhead: false after the person scrolls it away.
+  let follow = true;
+
+  function setView(next: View) {
+    viewState = isZoomed(next, total) ? next : null;
+    const at = scrub ?? position;
+    follow = at >= next.start && at <= next.start + next.span;
+  }
+
+  function anchorTime(): number {
+    const at = scrub ?? position;
+    if (at >= view.start && at <= view.start + view.span) return at;
+    return view.start + view.span / 2;
+  }
+
+  function zoomBy(factor: number, anchor = anchorTime()) {
+    if (!(total > 0)) return;
+    setView(zoomView(view, factor, anchor, total, width));
+  }
+
+  function fit() {
+    if (!(total > 0)) return;
+    viewState = null;
+    follow = true;
+  }
+
+  function zoomToDraft() {
+    if (!draft || !(total > 0)) return;
+    setView(viewOfRange(draft.start, draft.end, total, width));
+  }
+
+  // The playhead turns the page while it plays; a jump (a seek) brings the view back to it.
+  let lastAt = 0;
+  $effect(() => {
+    const at = scrub ?? position;
+    untrack(() => {
+      const jumped = Math.abs(at - lastAt) > 1.5;
+      lastAt = at;
+      if (!isZoomed(view, total)) return;
+      const inside = at >= view.start && at <= view.start + view.span;
+      if (inside || jumped) follow = true;
+      if (!follow || inside) return;
+      const next = followPlayhead(view, at, total, width);
+      if (next.start !== view.start) viewState = next;
+    });
+  });
+
+  // -- finer peaks for a zoomed view -----------------------------------------------
+
+  let fine = $state<(PeakWindow & { span: number }) | null>(null);
+  let fineTimer: ReturnType<typeof setTimeout> | null = null;
+  let fineAsk = 0;
+  let fineShown = 0;
+
+  $effect(() => {
+    const id = trackId;
+    const v = view;
+    const w = width;
+    const d = data;
+    untrack(() => {
+      if (fineTimer) clearTimeout(fineTimer);
+      fineTimer = null;
+      if (!id || !d || !(total > 0) || !isZoomed(v, total)) return;
+      const bars = barCount(w, BAR_PX, GAP_PX);
+      if (!needsFinerPeaks(d.peaks.length, d.duration, v, bars)) return;
+      const want = peakWindowFor(v, total, fine ? { from: fine.from, to: fine.to, span: fine.span } : null);
+      if (!want) return;
+      const n = Math.max(50, Math.min(8000, Math.round((bars * (want.to - want.from)) / v.span)));
+      const ask = ++fineAsk;
+      fineTimer = setTimeout(() => {
+        loadPeakWindow(id, want.from, want.to, n).then(
+          r => {
+            // A newer answer than the one shown is kept even when the view moved on meanwhile.
+            if (ask > fineShown && id === trackId) {
+              fineShown = ask;
+              fine = { ...r, span: v.span };
+            }
+          },
+          () => {}, // the whole-track peaks stay drawn; the next scroll asks again
+        );
+      }, FETCH_DELAY_MS);
+    });
+  });
+
+  // -- spectrogram -----------------------------------------------------------------
+
+  let spec = $state(false);
+  let specStatus = $state<'idle' | 'loading' | 'ready' | 'failed'>('idle');
+  let specReason = $state('');
+  let specWin = $state<(SpectrogramWindow & { span: number }) | null>(null);
+  let specTimer: ReturnType<typeof setTimeout> | null = null;
+  let specAsk = 0;
+  let specShown = 0;
+  let specLayer: HTMLCanvasElement | null = null;
+  let clipLayer: HTMLCanvasElement | null = null;
+  let lut: Uint8ClampedArray | null = null;
+  let specBlock = $derived(spec && showWave && status !== 'empty' ? SPEC_GAP + SPEC_HEIGHT : 0);
+  let stageHeight = $derived(HEIGHT + specBlock);
+  let clipNote = $derived(spec && specWin ? clippingNote(specWin.clippedSamples) : '');
+
+  function toggleSpectrogram() {
+    if (!(total > 0) && !spec) return;
+    spec = !spec;
+  }
+
+  let lastSpecSignal = untrack(() => spectrogramSignal);
+  $effect(() => {
+    const n = spectrogramSignal;
+    if (n !== lastSpecSignal) {
+      lastSpecSignal = n;
+      untrack(toggleSpectrogram);
+    }
+  });
+
+  $effect(() => {
+    const id = trackId;
+    const on = spec;
+    const v = view;
+    const w = width;
+    const ready = status === 'ready';
+    untrack(() => {
+      if (specTimer) clearTimeout(specTimer);
+      specTimer = null;
+      if (!on || !id || !ready || !(total > 0) || !(v.span > 0) || !(w > 0)) return;
+      const want = peakWindowFor(v, total, specWin ? { from: specWin.from, to: specWin.to, span: specWin.span } : null);
+      if (!want) return;
+      const cols = spectrogramCols(want.from, want.to, w / v.span);
+      const ask = ++specAsk;
+      if (!specWin) specStatus = 'loading';
+      specTimer = setTimeout(() => {
+        loadSpectrogram(id, want.from, want.to, cols).then(
+          r => {
+            if (ask <= specShown || id !== trackId) return;
+            specShown = ask;
+            specWin = { ...r, span: v.span };
+            specStatus = 'ready';
+          },
+          (e: unknown) => {
+            if (ask !== specAsk || id !== trackId) return;
+            specReason = e instanceof Error ? e.message : String(e);
+            if (!specWin) specStatus = 'failed';
+          },
+        );
+      }, specWin ? FETCH_DELAY_MS : 0);
+    });
+  });
+
+  // The grid as an image, once per answer: a canvas `cols` wide and `rows` tall, drawn stretched
+  // over its own seconds, so it stays on the waveform's time axis at any zoom.
+  $effect(() => {
+    const s = specWin;
+    untrack(() => {
+      specLayer = clipLayer = null;
+      if (!s || s.cols <= 0 || s.rows <= 0) {
+        schedule();
+        return;
+      }
+      lut ??= paletteLut();
+      const layer = document.createElement('canvas');
+      layer.width = s.cols;
+      layer.height = s.rows;
+      const g = layer.getContext('2d');
+      if (g) {
+        const img = g.createImageData(s.cols, s.rows);
+        img.data.set(spectrogramRgba(s.grid, s.cols, s.rows, lut));
+        g.putImageData(img, 0, 0);
+        specLayer = layer;
+      }
+      if (s.clip.some(c => c > 0)) {
+        const marks = document.createElement('canvas');
+        marks.width = s.cols;
+        marks.height = 1;
+        const mg = marks.getContext('2d');
+        if (mg) {
+          const img = mg.createImageData(s.cols, 1);
+          for (let i = 0; i < s.cols; i++) {
+            if (s.clip[i] > 0) img.data.set([255, 64, 64, 255], i * 4);
+          }
+          mg.putImageData(img, 0, 0);
+          clipLayer = marks;
+        }
+      }
+      schedule();
+    });
+  });
+
   // -- canvas ----------------------------------------------------------------------
 
   let wrap = $state<HTMLDivElement | null>(null);
   let stage = $state<HTMLDivElement | null>(null);
   let canvas = $state<HTMLCanvasElement | null>(null);
   let rulerCanvas = $state<HTMLCanvasElement | null>(null);
-  let width = $state(0);
+  let overviewCanvas = $state<HTMLCanvasElement | null>(null);
   let dpr = 1;
   let layerGrey: HTMLCanvasElement | null = null;
   let layerPlayed: HTMLCanvasElement | null = null;
@@ -166,17 +396,28 @@
     return layer;
   }
 
-  /** Static layers: the bars, drawn once per size, colour or data change. */
+  /** Static layers: the bars of the view, drawn once per size, colour, data or view change. */
   function rebuildLayers() {
     layerGrey = layerPlayed = null;
+    overviewBars = [];
     if (!canvas || !data || width <= 0) return;
     dpr = Math.max(1, window.devicePixelRatio || 1);
     canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(HEIGHT * dpr);
+    canvas.height = Math.round(stageHeight * dpr);
     const n = barCount(width, BAR_PX, GAP_PX);
-    const bars = resamplePeaks(data.peaks, n);
-    // Spread the bars over the full width so the last one ends at the right edge.
-    const step = bars.length > 1 ? (width - BAR_PX) / (bars.length - 1) : BAR_PX + GAP_PX;
+    let bars;
+    let step;
+    if (!zoomed) {
+      bars = resamplePeaks(data.peaks, n);
+      // Spread the bars over the full width so the last one ends at the right edge.
+      step = bars.length > 1 ? (width - BAR_PX) / (bars.length - 1) : BAR_PX + GAP_PX;
+    } else {
+      // Zoomed: each bar covers its own slice of time, from the finer window when it covers the view.
+      const end = view.start + view.span;
+      const useFine = fine && fine.peaks.length > 0 && fine.from <= view.start + 1e-6 && fine.to >= Math.min(total, end) - 1e-6;
+      bars = useFine ? peaksForView(fine!.peaks, fine!.from, fine!.to, view, n) : peaksForView(data.peaks, 0, data.duration, view, n);
+      step = width / n;
+    }
     layerGrey = makeLayer(colors.unplayed, bars, step);
     layerPlayed = makeLayer(colors.played, bars, step);
   }
@@ -185,31 +426,27 @@
     const c = rulerCanvas;
     if (!c || width <= 0) return;
     dpr = Math.max(1, window.devicePixelRatio || 1);
-    if (!(total > 0)) {
-      c.width = Math.round(width * dpr); // resizing also clears a stale ruler
-      c.height = Math.round(RULER_HEIGHT * dpr);
-      return;
-    }
-    c.width = Math.round(width * dpr);
+    c.width = Math.round(width * dpr); // resizing also clears a stale ruler
     c.height = Math.round(RULER_HEIGHT * dpr);
+    if (!(total > 0) || !(view.span > 0)) return;
     const g = c.getContext('2d');
     if (!g) return;
     g.scale(dpr, dpr);
     g.clearRect(0, 0, width, RULER_HEIGHT);
-    const plan = chooseTicks(total, width);
+    const plan = chooseTicks(view.span, width, 64, zoomed);
     g.strokeStyle = colors.tick;
     g.fillStyle = colors.text;
     g.font = '10px system-ui, sans-serif';
     g.textBaseline = 'top';
     g.lineWidth = 1;
-    for (const t of tickTimes(total, plan)) {
-      const x = Math.min(width - 0.5, Math.max(0.5, Math.round(timeToX(t.t, total, width)) + 0.5));
+    for (const t of tickTimesIn(view.start, view.start + view.span, plan)) {
+      const x = Math.min(width - 0.5, Math.max(0.5, Math.round(viewTimeToX(t.t, view, width)) + 0.5));
       g.beginPath();
       g.moveTo(x, 0);
       g.lineTo(x, t.labelled ? 6 : 3);
       g.stroke();
       if (t.labelled) {
-        const label = formatTime(t.t);
+        const label = plan.label < 1 ? formatTimeFine(t.t) : formatTime(t.t);
         const w = g.measureText(label).width;
         const lx = Math.min(width - w, Math.max(0, x - w / 2));
         g.fillText(label, lx, 7);
@@ -217,10 +454,65 @@
     }
   }
 
+  // The overview strip (zoomed only): the whole track, the visible part boxed, the playhead.
+  let overviewBars: ReturnType<typeof resamplePeaks> = [];
+  function drawOverview() {
+    const c = overviewCanvas;
+    if (!c || width <= 0 || !zoomed || !data) return;
+    dpr = Math.max(1, window.devicePixelRatio || 1);
+    c.width = Math.round(width * dpr);
+    c.height = Math.round(OVERVIEW_HEIGHT * dpr);
+    const g = c.getContext('2d');
+    if (!g) return;
+    g.scale(dpr, dpr);
+    const n = Math.max(1, Math.floor(width / 2));
+    if (overviewBars.length !== n) overviewBars = resamplePeaks(data.peaks, n);
+    g.fillStyle = colors.unplayed;
+    g.globalAlpha = 0.7;
+    for (let i = 0; i < overviewBars.length; i++) {
+      const r = barRect(overviewBars[i], OVERVIEW_HEIGHT);
+      g.fillRect((i * width) / n, r.y, 1, r.h);
+    }
+    g.globalAlpha = 1;
+    const x0 = viewTimeToX(view.start, { start: 0, span: total }, width);
+    const x1 = viewTimeToX(view.start + view.span, { start: 0, span: total }, width);
+    g.fillStyle = colors.region;
+    g.fillRect(x0, 0, Math.max(3, x1 - x0), OVERVIEW_HEIGHT);
+    g.strokeStyle = colors.regionEdge;
+    g.lineWidth = 1;
+    g.strokeRect(Math.round(x0) + 0.5, 0.5, Math.max(3, Math.round(x1 - x0) - 1), OVERVIEW_HEIGHT - 1);
+    g.fillStyle = colors.head;
+    g.fillRect(viewTimeToX(scrub ?? position, { start: 0, span: total }, width) - 0.5, 0, 1, OVERVIEW_HEIGHT);
+  }
+
   let hoverX = $state<number | null>(null);
   let dragFrom = $state<number | null>(null);
   let dragTo = $state<number | null>(null);
   let regionMode = $state(false);
+
+  function drawSpectrogram(g: CanvasRenderingContext2D) {
+    const top = HEIGHT + SPEC_GAP;
+    g.fillStyle = '#000004';
+    g.fillRect(0, top, width, SPEC_HEIGHT);
+    const s = specWin;
+    if (s && specLayer) {
+      const x0 = viewTimeToX(s.from, view, width);
+      const x1 = viewTimeToX(s.to, view, width);
+      g.drawImage(specLayer, 0, 0, s.cols, s.rows, x0, top, x1 - x0, SPEC_HEIGHT);
+      if (clipLayer) {
+        g.imageSmoothingEnabled = false;
+        g.drawImage(clipLayer, 0, 0, s.cols, 1, x0, top, x1 - x0, 3);
+        g.imageSmoothingEnabled = true;
+      }
+      g.fillStyle = 'rgba(255,255,255,0.55)';
+      g.font = '9px system-ui, sans-serif';
+      g.textBaseline = 'middle';
+      for (const t of freqTicks(s.maxHz, SPEC_HEIGHT)) {
+        g.fillRect(0, top + t.y, 4, 1);
+        g.fillText(t.label, 6, top + t.y);
+      }
+    }
+  }
 
   function drawFrame() {
     raf = 0;
@@ -240,33 +532,42 @@
     }
     if (!layerGrey || !layerPlayed) return;
     g.drawImage(layerGrey, 0, 0);
-    const px = timeToX(scrub ?? position, total, width);
-    const pw = Math.round(px * dpr);
+    const at = scrub ?? position;
+    const px = viewTimeToX(at, view, width);
+    const pw = Math.round(Math.max(0, Math.min(width, px)) * dpr);
     if (pw > 0) g.drawImage(layerPlayed, 0, 0, pw, layerPlayed.height, 0, 0, pw, layerPlayed.height);
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (specBlock) drawSpectrogram(g);
+    const H = stageHeight;
+    const tx = (t: number) => viewTimeToX(t, view, width);
 
     const band = (a: number, b: number, edge: boolean) => {
-      const x0 = timeToX(a, total, width);
-      const x1 = timeToX(b, total, width);
+      const x0 = tx(a);
+      const x1 = tx(b);
+      if (x1 < 0 || x0 > width) return;
+      const l = Math.max(-2, x0);
+      const r = Math.min(width + 2, x1);
       g.fillStyle = colors.region;
-      g.fillRect(x0, 0, Math.max(2, x1 - x0), HEIGHT);
+      g.fillRect(l, 0, Math.max(2, r - l), H);
       if (edge) {
         g.fillStyle = colors.regionEdge;
-        g.fillRect(x0, 0, 1, HEIGHT);
-        g.fillRect(Math.max(x0, x1 - 1), 0, 1, HEIGHT);
+        if (x0 >= 0) g.fillRect(x0, 0, 1, H);
+        if (x1 <= width) g.fillRect(Math.max(x0, x1 - 1), 0, 1, H);
       }
     };
     for (const m of comments) if (m.t_end != null) band(m.t_start, m.t_end, false);
     if (draft) band(draft.start, draft.end, true);
     if (dragFrom != null && dragTo != null) {
-      const r = normalizeRegion(xToTime(dragFrom, total, width), xToTime(dragTo, total, width), total, 0);
+      const r = normalizeRegion(xToT(dragFrom), xToT(dragTo), total, 0);
       if (r) band(r.start, r.end, true);
     }
     for (const m of comments) {
       if (m.t_end != null) continue;
-      const x = Math.round(timeToX(m.t_start, total, width)) + 0.5;
+      const mx = tx(m.t_start);
+      if (mx < -4 || mx > width + 4) continue;
+      const x = Math.round(mx) + 0.5;
       g.fillStyle = colors.point;
-      g.fillRect(x - 0.5, 0, 1, HEIGHT);
+      g.fillRect(x - 0.5, 0, 1, H);
       g.beginPath();
       g.arc(x, 4, 3.5, 0, Math.PI * 2);
       g.fill();
@@ -274,11 +575,14 @@
     if (hoverX != null && dragFrom == null) {
       g.fillStyle = colors.text;
       g.globalAlpha = 0.5;
-      g.fillRect(Math.round(hoverX), 0, 1, HEIGHT);
+      g.fillRect(Math.round(hoverX), 0, 1, H);
       g.globalAlpha = 1;
     }
-    g.fillStyle = colors.head;
-    g.fillRect(Math.min(width - 2, Math.max(0, px - 1)), 0, 2, HEIGHT);
+    if (px >= -1 && px <= width + 1) {
+      g.fillStyle = colors.head;
+      g.fillRect(Math.min(width - 2, Math.max(0, px - 1)), 0, 2, H);
+    }
+    if (zoomed) drawOverview();
   }
 
   let raf = 0;
@@ -292,6 +596,9 @@
     void status;
     void colorsVersion;
     void canvas;
+    void view;
+    void fine;
+    void stageHeight;
     untrack(() => {
       rebuildLayers();
       drawRuler();
@@ -324,6 +631,8 @@
     void dragTo;
     void total;
     void colorsVersion;
+    void specWin;
+    void overviewCanvas;
     schedule();
   });
 
@@ -343,6 +652,58 @@
       mo.disconnect();
       mq?.removeEventListener?.('change', readColors);
       if (raf) cancelAnimationFrame(raf);
+      if (fineTimer) clearTimeout(fineTimer);
+      if (specTimer) clearTimeout(specTimer);
+    };
+  });
+
+  // -- wheel and pinch -------------------------------------------------------------
+  // Added by hand, not as an attribute: the listener must not be passive, or preventDefault
+  // cannot keep a Ctrl + wheel from zooming the whole webview.
+
+  function onWheel(e: WheelEvent) {
+    if (!stage || !(total > 0) || status !== 'ready') return;
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? width : 1; // lines, pages
+    const dx = e.deltaX * unit;
+    const dy = e.deltaY * unit;
+    if (e.ctrlKey || e.metaKey) {
+      // Ctrl/⌘ + wheel, and a trackpad pinch in WebView2 and WebKitGTK (sent as Ctrl + wheel).
+      e.preventDefault();
+      const factor = Math.min(ZOOM_STEP, Math.max(1 / ZOOM_STEP, Math.pow(WHEEL_ZOOM_STEP, -dy / 50)));
+      zoomBy(factor, viewXToTime(localXOf(e.clientX), view, width, total));
+    } else if (zoomed && (e.shiftKey || Math.abs(dx) > Math.abs(dy))) {
+      e.preventDefault();
+      const px = Math.abs(dx) > Math.abs(dy) ? dx : dy;
+      setView(panView(view, (px / width) * view.span, total, width));
+    }
+    // A plain vertical wheel scrolls the page, as before.
+  }
+
+  // macOS WKWebView sends a trackpad pinch as non-standard gesture events, not as a wheel.
+  let gestureScale = 1;
+  function onGestureStart(e: Event) {
+    e.preventDefault();
+    gestureScale = 1;
+  }
+  function onGestureChange(e: Event) {
+    const scale = (e as unknown as { scale?: number }).scale;
+    if (!(typeof scale === 'number' && scale > 0) || !(total > 0)) return;
+    e.preventDefault();
+    const anchor = hoverX != null ? viewXToTime(hoverX, view, width, total) : anchorTime();
+    zoomBy(scale / gestureScale, anchor);
+    gestureScale = scale;
+  }
+
+  $effect(() => {
+    const el = stage;
+    if (!el) return;
+    el.addEventListener('wheel', onWheel, { passive: false });
+    el.addEventListener('gesturestart', onGestureStart);
+    el.addEventListener('gesturechange', onGestureChange);
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('gesturestart', onGestureStart);
+      el.removeEventListener('gesturechange', onGestureChange);
     };
   });
 
@@ -351,18 +712,25 @@
   let tip = $state<{ x: number; text: string } | null>(null);
   let downX: number | null = null;
 
-  function localX(e: PointerEvent): number {
+  function localXOf(clientX: number): number {
     const r = stage!.getBoundingClientRect();
-    return Math.max(0, Math.min(r.width, e.clientX - r.left));
+    return Math.max(0, Math.min(r.width, clientX - r.left));
   }
+  function localX(e: PointerEvent): number {
+    return localXOf(e.clientX);
+  }
+  // Not zoomed, the whole-track mappings exactly as before; zoomed, the view's.
+  const xToT = (x: number) => (zoomed ? viewXToTime(x, view, width, total) : xToTime(x, total, width));
+  const hitView = () => (zoomed ? view : undefined);
 
   function updateHover(x: number) {
     hoverX = x;
-    const id = hitMarker(x, comments, total, width);
+    const id = hitMarker(x, comments, total, width, undefined, hitView());
     const c = id ? comments.find(m => m.id === id) : null;
+    const fineLabel = view.span / Math.max(1, width) < 0.05;
     const text = c
       ? `${commentTimeLabel(c, formatTime)}: ${c.text.length > 140 ? c.text.slice(0, 140) + '…' : c.text}`
-      : formatTimeFine(xToTime(x, total, width));
+      : formatTimeFine(xToT(x), fineLabel ? 2 : 1);
     tip = { x, text };
   }
 
@@ -386,8 +754,9 @@
   }
 
   function defaultRegionAt(t: number) {
-    const end = Math.min(total, t + DEFAULT_REGION_S);
-    return normalizeRegion(Math.max(0, end - DEFAULT_REGION_S), end, total);
+    const len = clickRegionS(DEFAULT_REGION_S, view, total);
+    const end = Math.min(total, t + len);
+    return normalizeRegion(Math.max(0, end - len), end, total);
   }
 
   function onPointerUp(e: PointerEvent) {
@@ -397,7 +766,7 @@
     downX = null;
     dragFrom = dragTo = null;
     if (stage.hasPointerCapture(e.pointerId)) stage.releasePointerCapture(e.pointerId);
-    const region = dragToRegion(from, x, total, width, MIN_DRAG_REGION_S);
+    const region = dragToRegion(from, x, total, width, dragMinRegionS(view, total, width), hitView());
     if (region) {
       regionMode = false;
       onregion(region.start, region.end);
@@ -405,15 +774,15 @@
     }
     // Anything shorter is a click, wherever the pointer went in between: it seeks.
     if (regionMode && Math.abs(x - from) < DRAG_THRESHOLD_PX) {
-      const r = defaultRegionAt(xToTime(x, total, width));
+      const r = defaultRegionAt(xToT(x));
       regionMode = false;
       if (r) onregion(r.start, r.end);
       return;
     }
-    const at = xToTime(x, total, width);
+    const at = xToT(x);
     if (outsideDraft(at, draft)) ondraftaway?.();
     if (!seekable) return;
-    onseek(seekTarget(x, comments, total, width));
+    onseek(seekTarget(x, comments, total, width, undefined, hitView()));
   }
 
   function onPointerCancel() {
@@ -425,6 +794,29 @@
     if (downX != null) return;
     hoverX = null;
     tip = null;
+  }
+
+  // The overview strip: a press or a drag centres the view on that point of the track.
+  let overviewDown = false;
+  function overviewTo(e: PointerEvent) {
+    const el = e.currentTarget as HTMLElement;
+    const r = el.getBoundingClientRect();
+    const t = viewXToTime(Math.max(0, Math.min(r.width, e.clientX - r.left)), fullView(total), r.width, total);
+    setView(clampView({ start: t - view.span / 2, span: view.span }, total, width));
+  }
+  function onOverviewDown(e: PointerEvent) {
+    if (e.button !== 0 || !zoomed) return;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    overviewDown = true;
+    overviewTo(e);
+  }
+  function onOverviewMove(e: PointerEvent) {
+    if (overviewDown) overviewTo(e);
+  }
+  function onOverviewUp(e: PointerEvent) {
+    overviewDown = false;
+    const el = e.currentTarget as HTMLElement;
+    if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
   }
 
   // -- Region (R) ------------------------------------------------------------------
@@ -439,13 +831,34 @@
   });
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
-    if (e.key.toLowerCase() === 'r') {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const k = e.key;
+    if (!e.shiftKey && k.toLowerCase() === 'r') {
       if (!(total > 0)) return;
       e.preventDefault();
       e.stopPropagation();
       regionMode = !regionMode;
-    } else if (e.key === 'Escape' && regionMode) {
+    } else if (!e.shiftKey && k.toLowerCase() === 's') {
+      if (!(total > 0)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      toggleSpectrogram();
+    } else if (k === '+' || k === '=') {
+      if (!canZoomIn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      zoomBy(ZOOM_STEP);
+    } else if (k === '-' || k === '_') {
+      if (!zoomed) return;
+      e.preventDefault();
+      e.stopPropagation();
+      zoomBy(1 / ZOOM_STEP);
+    } else if (k === '0') {
+      if (!zoomed) return;
+      e.preventDefault();
+      e.stopPropagation();
+      fit();
+    } else if (k === 'Escape' && regionMode) {
       e.stopPropagation();
       regionMode = false;
     }
@@ -462,19 +875,34 @@
       class:empty={status === 'empty'}
       bind:this={stage}
       role="presentation"
-      style="height:{HEIGHT}px"
+      style="height:{stageHeight}px"
       onpointerdown={onPointerDown}
       onpointermove={onPointerMove}
       onpointerup={onPointerUp}
       onpointercancel={onPointerCancel}
       onpointerleave={onPointerLeave}
     >
-      <canvas bind:this={canvas} style="width:{width}px;height:{HEIGHT}px" aria-hidden="true"></canvas>
+      <canvas bind:this={canvas} style="width:{width}px;height:{stageHeight}px" aria-hidden="true"></canvas>
       {#if status === 'loading'}<span class="skel-note">Drawing the waveform…</span>{/if}
       {#if status === 'empty'}<span class="skel-note empty-note" role="status">No track selected — pick one from the library to see its waveform.</span>{/if}
+      {#if specBlock && specStatus === 'loading'}<span class="spec-note" style="top:{HEIGHT + SPEC_GAP}px;height:{SPEC_HEIGHT}px">Computing the spectrogram…</span>{/if}
+      {#if specBlock && specStatus === 'failed'}<span class="spec-note" style="top:{HEIGHT + SPEC_GAP}px;height:{SPEC_HEIGHT}px" role="status">spectrogram unavailable: {specReason}</span>{/if}
       {#if tip && status === 'ready'}<span class="tip" style="left:{tip.x}px" class:flip={tip.x > width - 160}>{tip.text}</span>{/if}
     </div>
     <canvas class="ruler" bind:this={rulerCanvas} style="width:{width}px;height:{RULER_HEIGHT}px" aria-hidden="true"></canvas>
+    {#if zoomed && status === 'ready'}
+      <canvas
+        class="overview"
+        bind:this={overviewCanvas}
+        style="width:{width}px;height:{OVERVIEW_HEIGHT}px"
+        aria-hidden="true"
+        title="The whole track: click or drag to move the zoomed view"
+        onpointerdown={onOverviewDown}
+        onpointermove={onOverviewMove}
+        onpointerup={onOverviewUp}
+        onpointercancel={onOverviewUp}
+      ></canvas>
+    {/if}
   {/if}
 
   <input
@@ -508,8 +936,27 @@
       onclick={() => (regionMode = !regionMode)}
       title="Drag across the waveform to select a region, or press R and click for a {DEFAULT_REGION_S} s one"
     >Region <kbd>R</kbd></button>
-    <button type="button" class="tool" disabled title="planned">Spectrogram <kbd>S</kbd></button>
+    <button
+      type="button"
+      class="tool"
+      class:on={spec}
+      aria-pressed={spec}
+      disabled={!showWave || !(total > 0)}
+      onclick={toggleSpectrogram}
+      title="Show the frequencies under the waveform (up to 22 kHz): clipping is marked red at the top; a hole, a cut-off top end or a click shows in the picture"
+    >Spectrogram <kbd>S</kbd></button>
+    {#if showWave}
+      <span class="zoom" role="group" aria-label="Zoom">
+        <button type="button" class="tool" disabled={!zoomed} onclick={() => zoomBy(1 / ZOOM_STEP)} title="Zoom out (−)" aria-label="Zoom out">−</button>
+        <button type="button" class="tool" disabled={!canZoomIn} onclick={() => zoomBy(ZOOM_STEP)} title="Zoom in (+); Ctrl or ⌘ + wheel, or pinch, zooms at the pointer" aria-label="Zoom in">+</button>
+        <button type="button" class="tool" disabled={!zoomed} onclick={fit} title="Show the whole track (0)">Fit</button>
+        {#if draft}<button type="button" class="tool" onclick={zoomToDraft} title="Zoom to the selected region">Zoom to selection</button>{/if}
+        {#if zoomed}<span class="hint">×{(total / view.span).toFixed(total / view.span < 10 ? 1 : 0)} · Shift + wheel scrolls</span>{/if}
+      </span>
+    {/if}
     {#if regionMode}<span class="hint">Click or drag on the waveform</span>{/if}
+    {#if clipNote}<span class="hint clip">{clipNote}</span>{/if}
+    {#if spec && specWin?.truncated}<span class="hint">spectrogram: first 20 minutes</span>{/if}
   </div>
 </div>
 
@@ -553,7 +1000,9 @@
   }
   .skel-note { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--wf-text); }
   .empty-note { align-items: flex-end; padding: 0 8px 6px; text-align: center; pointer-events: none; }
+  .spec-note { position: absolute; left: 0; right: 0; display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--wf-text); pointer-events: none; }
   .ruler { display: block; }
+  .overview { display: block; cursor: pointer; touch-action: none; border-radius: 3px; }
   .tip {
     position: absolute;
     top: 4px;
@@ -586,7 +1035,8 @@
     border: 0;
   }
   .note { margin: 0; font-size: 12px; color: var(--wf-text); }
-  .tools { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+  .tools { display: flex; align-items: center; gap: 6px; margin-top: 2px; flex-wrap: wrap; }
+  .zoom { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; }
   .tool {
     padding: 2px 8px;
     border-radius: 6px;
@@ -602,5 +1052,6 @@
   .tool.on { border-color: var(--wf-played); color: var(--wf-played); }
   .tool kbd { font-family: inherit; font-size: 11px; opacity: 0.7; margin-left: 2px; }
   .hint { font-size: 12px; color: var(--wf-text); }
+  .hint.clip { color: #ff6b6b; }
   @keyframes wf-pulse { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 </style>

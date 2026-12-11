@@ -22,12 +22,19 @@ same track. The file is written atomically (temp file, then `os.replace`) and re
 when its version and bucket count are the canonical ones; anything else is recomputed. An entry whose
 hash is not known yet is computed but not cached.
 
+**The fine level**, for a zoomed waveform: the same decode also writes
+`<content_hash>.fine.bin`, `[min, max]` per 5 ms (`FINE_RATE` buckets a second) as signed
+bytes after a one-line JSON header. A request with `start_s`/`end_s` is served from it
+(`get_peak_window`): the window's buckets, max-pooled down to `n`. 2000 canonical buckets are
+0.12 s each on a 4 minute track, too coarse for a beat; the fine file of that track is 96 KB.
+
 Work is bounded: one ffmpeg at a time (a process-wide lock) with a timeout.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -47,6 +54,8 @@ DEFAULT_BUCKETS = 2000
 MIN_BUCKETS = 50
 MAX_BUCKETS = 8000
 PEAKS_TIMEOUT_S = 120.0
+FINE_VERSION = 1
+FINE_RATE = 200  # buckets a second: 40 samples at 8 kHz, 5 ms
 
 _lock = threading.Lock()
 _SAFE_HASH = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -103,9 +112,11 @@ def _serve(doc: Dict[str, Any], n: int, cached: bool) -> Dict[str, Any]:
     return {**doc, "peaks": peaks, "n": len(peaks), "cached": cached}
 
 
-def _decode(path: Path, tools: MediaTools) -> "array":
+def _decode(path: Path, tools: MediaTools, rate: int = SAMPLE_RATE, max_s: Optional[float] = None) -> "array":
+    """Mono signed 16-bit samples at `rate`, the first `max_s` seconds when given."""
+    limit = ["-t", str(max_s)] if max_s else []
     cmd = [tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path),
-           "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"]
+           "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(rate), *limit, "-f", "s16le", "-"]
     try:
         result = tools.runner(cmd, timeout=PEAKS_TIMEOUT_S)
     except Exception as exc:
@@ -124,9 +135,66 @@ def _decode(path: Path, tools: MediaTools) -> "array":
     return samples
 
 
+def reduce_fine(samples: "array") -> bytes:
+    """`[min, max]` per `SAMPLE_RATE // FINE_RATE` samples as interleaved signed bytes (-127..127)."""
+    step = SAMPLE_RATE // FINE_RATE
+    out = array("b")
+    for lo in range(0, len(samples), step):
+        chunk = samples[lo:lo + step]
+        out.append(max(-127, round(min(chunk) * 127 / 32768)))
+        out.append(min(127, round(max(chunk) * 127 / 32767)))
+    return out.tobytes()
+
+
 def cache_path(dpc_home_dir: Path, content_hash: str) -> Path:
     """`<hash>.json`; the hash's `kind:hex` colon becomes `-` (a colon is not a Windows file name)."""
     return music_dir_of(dpc_home_dir) / PEAKS_DIR_NAME / f"{content_hash.replace(':', '-')}.json"
+
+
+def fine_cache_path(dpc_home_dir: Path, content_hash: str) -> Path:
+    return cache_path(dpc_home_dir, content_hash).with_suffix(".fine.bin")
+
+
+def write_atomic_bytes(path: Path, data: bytes) -> None:
+    """Temp file in the same folder, then `os.replace`: a reader never sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.stem + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _fine_doc(samples: "array") -> Dict[str, Any]:
+    data = reduce_fine(samples)
+    return {"version": FINE_VERSION, "rate": FINE_RATE, "count": len(data) // 2,
+            "duration_s": round(len(samples) / SAMPLE_RATE, 3), "data": data}
+
+
+def _write_fine(path: Path, doc: Dict[str, Any]) -> None:
+    head = {k: v for k, v in doc.items() if k != "data"}
+    write_atomic_bytes(path, json.dumps(head, separators=(",", ":")).encode("utf-8") + b"\n" + doc["data"])
+
+
+def _read_fine(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        raw = path.read_bytes()
+        nl = raw.index(b"\n")
+        head = json.loads(raw[:nl].decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    data = raw[nl + 1:]
+    if (not isinstance(head, dict) or head.get("version") != FINE_VERSION or head.get("rate") != FINE_RATE
+            or head.get("count") != len(data) // 2 or len(data) % 2
+            or not isinstance(head.get("duration_s"), (int, float))):
+        return None
+    return {**head, "data": data}
 
 
 def _read_cache(path: Path, n: int = DEFAULT_BUCKETS) -> Optional[Dict[str, Any]]:
@@ -190,6 +258,69 @@ def get_peaks(path: Optional[Path], content_hash: Optional[str], dpc_home_dir: P
         if cache is not None:
             try:
                 _write_cache(cache, doc)
+                _write_fine(fine_cache_path(dpc_home_dir, content_hash), _fine_doc(samples))
             except OSError:
                 pass  # the answer is still good; it is computed again next time
     return _serve(doc, n, False)
+
+
+def _window_bound(v: Any, name: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (float("inf"), float("-inf")):
+        raise PeaksError("invalid_params", f"{name} must be a number of seconds")
+    return float(v)
+
+
+def serve_window(doc: Dict[str, Any], start_s: float, end_s: float, n: int, cached: bool) -> Dict[str, Any]:
+    """The fine buckets covering `start_s..end_s` (widened to whole buckets, cut at the end of the
+    track), max-pooled to `n`. `start_s`/`end_s` in the answer are the buckets' own bounds."""
+    rate, count = doc["rate"], doc["count"]
+    i0 = max(0, min(count, int(start_s * rate)))
+    i1 = max(i0, min(count, math.ceil(end_s * rate)))
+    vals = array("b")
+    vals.frombytes(doc["data"][2 * i0:2 * i1])
+    raw = [[vals[2 * k], vals[2 * k + 1]] for k in range(i1 - i0)]
+    pooled = resample_peaks(raw, n)
+    peaks = [[round(lo / 127, 3), round(hi / 127, 3)] for lo, hi in pooled]
+    return {"peaks": peaks, "n": len(peaks), "duration_s": doc["duration_s"], "start_s": round(i0 / rate, 3),
+            "end_s": round(i1 / rate, 3), "rate": rate, "cached": cached}
+
+
+def get_peak_window(path: Optional[Path], content_hash: Optional[str], dpc_home_dir: Path, start_s: Any,
+                    end_s: Any, n: Any = None, tools: Optional[MediaTools] = None) -> Dict[str, Any]:
+    """The waveform of `start_s..end_s` at up to 5 ms a bucket, for a zoomed view: `{peaks, n,
+    duration_s, start_s, end_s, rate, cached}`. Blocking: call it through `asyncio.to_thread`."""
+    start, end = _window_bound(start_s, "start_s"), _window_bound(end_s, "end_s")
+    if start < 0 or end <= start:
+        raise PeaksError("invalid_params", "the window must be 0 <= start_s < end_s")
+    n = clamp_buckets(n)
+    safe = content_hash and _SAFE_HASH.match(content_hash.replace(":", "-"))
+    fine = fine_cache_path(dpc_home_dir, content_hash) if safe else None
+    if fine is not None:
+        doc = _read_fine(fine)
+        if doc is not None:
+            return serve_window(doc, start, end, n, True)
+    if path is None or not Path(path).is_file():
+        raise PeaksError("no_file", "the track's file is not there")
+    found = tools or MediaTools.discover()
+    if not found.ffmpeg:
+        raise PeaksError("no_ffmpeg", "ffmpeg is not on PATH; the waveform is decoded with ffmpeg")
+    with _lock:
+        if fine is not None:
+            doc = _read_fine(fine)
+            if doc is not None:
+                return serve_window(doc, start, end, n, True)
+        samples = _decode(Path(path), found)
+        if not len(samples):
+            raise PeaksError("decode_failed", "the track has no audio to draw")
+        doc = _fine_doc(samples)
+        if fine is not None:
+            try:
+                _write_fine(fine, doc)
+                cache = cache_path(dpc_home_dir, content_hash)
+                if _read_cache(cache) is None:
+                    _write_cache(cache, {"version": PEAKS_VERSION, "n": DEFAULT_BUCKETS,
+                                         "duration_s": doc["duration_s"], "sample_rate_used": SAMPLE_RATE,
+                                         "peaks": reduce_pcm(samples, DEFAULT_BUCKETS)})
+            except OSError:
+                pass
+    return serve_window(doc, start, end, n, False)

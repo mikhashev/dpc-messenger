@@ -169,6 +169,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "get_music_stream_info",
     # Timecoded listening notes on a library track (mp.comment/1)
     "get_music_track_peaks",
+    # The player's Spectrogram (S) view (music/spectrogram.py): read-only
+    "get_music_track_spectrogram",
     # The song lineage graph (music/lineage.py, mp.lineage/1): read-only, plus an on-demand file write
     "get_music_lineage", "write_music_lineage_files",
     "list_music_comments", "add_music_comment", "update_music_comment", "delete_music_comment",
@@ -432,6 +434,7 @@ READ_ONLY_COMMANDS: frozenset = frozenset({
     "get_music_lyrics",
     "get_music_lyrics_transcript_raw",
     "get_music_track_peaks",
+    "get_music_track_spectrogram",
     "get_music_lineage",
     "list_music_comments",
     "prepare_music_lyrics",

@@ -487,6 +487,7 @@
   // -- comments (mp.comment/1): the C key and the card's Comment button open the form ---------
   let commentSignal = $state(0);
   let regionSignal = $state(0);
+  let spectrogramSignal = $state(0); // the S key: the waveform's Spectrogram view
   let regionRequest = $state<{ id: number; start: number; end: number } | null>(null);
   let draftRegion = $state<{ start: number; end: number } | null>(null);
   let dismissSignal = $state(0);
@@ -858,6 +859,10 @@
       if (!cur) return;
       e.preventDefault();
       regionSignal += 1;
+    } else if (kl === 's' && !e.shiftKey) {
+      if (!cur) return;
+      e.preventDefault();
+      spectrogramSignal += 1;
     } else if (k === ' ') {
       if (a.tagName === 'BUTTON') return; // the button presses itself
       e.preventDefault();
@@ -1196,6 +1201,7 @@
                     ariaLabel="Position in the track"
                     draft={draftRegion}
                     {regionSignal}
+                    {spectrogramSignal}
                     onseek={(t) => seekTo(t, 'ui')}
                     onregion={pickRegion}
                     ondraftaway={() => (dismissSignal += 1)}
@@ -1217,7 +1223,7 @@
                 </label>
               </div>
               {@render exportLine(cur?.id)}
-              <p class="muted tiny">Space play/pause · N next · P previous · Shift+S shuffle · Shift+R repeat · ← → seek · C comment · R region</p>
+              <p class="muted tiny">Space play/pause · N next · P previous · Shift+S shuffle · Shift+R repeat · ← → seek · C comment · R region · S spectrogram</p>
             </section>
 
             {#if similarMode && similarSource}

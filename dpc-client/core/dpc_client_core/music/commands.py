@@ -122,6 +122,7 @@ without it the answer says `dictionary.state: "missing"` and the meter and audit
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import math
 import os
@@ -152,7 +153,8 @@ from .lyrics import MusicLyrics
 from . import lyrics_align
 from . import lyrics_prep
 from . import provenance as mp_provenance
-from .peaks import PeaksError, get_peaks
+from .peaks import PeaksError, get_peak_window, get_peaks
+from .spectrogram import get_spectrogram
 from .runner import MusicJobRunner
 from . import describe as mp_describe
 from .stream import DEFAULT_STREAM_PORT, MusicStreamServer
@@ -2161,23 +2163,56 @@ class MusicCommandsMixin:
             return _error(exc)
 
     @slow_command
-    async def get_music_track_peaks(self, track_id: Any = None, n: Any = None) -> Dict[str, Any]:
+    async def get_music_track_peaks(self, track_id: Any = None, n: Any = None, start_s: Any = None,
+                                    end_s: Any = None) -> Dict[str, Any]:
         """The waveform peaks of a library track (`peaks.py`): `{status, peaks, duration_s,
         cached}`. The file is the library's own path for `track_id`; the UI never sends
         one. Slow: the first request decodes the track with ffmpeg, later ones read
-        `<DPC home>/music/peaks/<content_hash>.json`. Errors: `unknown_track`, `no_file`,
+        `<DPC home>/music/peaks/<content_hash>.json`. With `start_s` and `end_s` (a zoomed
+        view) the peaks cover that window at up to 5 ms a bucket and the answer adds the
+        window's own `start_s`/`end_s`. Errors: `unknown_track`, `no_file`,
         `no_ffmpeg`, `decode_failed`, `timeout`, `invalid_params`."""
         try:
             library = await self._music()
             entry = library.get_entry(_need_str(track_id, "track_id", "invalid_params"))
             path = library.get_track_path(entry["id"])
+            home, content_hash = self.settings.dpc_home_dir, entry.get("content_hash")
             try:
-                doc = await asyncio.to_thread(
-                    get_peaks, path, entry.get("content_hash"), self.settings.dpc_home_dir, n, library._tools)
+                if start_s is None and end_s is None:
+                    doc = await asyncio.to_thread(get_peaks, path, content_hash, home, n, library._tools)
+                else:
+                    doc = await asyncio.to_thread(
+                        get_peak_window, path, content_hash, home, start_s, end_s, n, library._tools)
             except PeaksError as exc:
                 return {"status": "error", "code": exc.code, "message": exc.message}
-            return {"status": "ok", "peaks": doc["peaks"], "duration_s": doc["duration_s"],
-                    "n": doc["n"], "cached": doc["cached"]}
+            answer = {"status": "ok", "peaks": doc["peaks"], "duration_s": doc["duration_s"],
+                      "n": doc["n"], "cached": doc["cached"]}
+            if "start_s" in doc:
+                answer.update(start_s=doc["start_s"], end_s=doc["end_s"])
+            return answer
+        except Exception as exc:
+            return _error(exc)
+
+    @slow_command
+    async def get_music_track_spectrogram(self, track_id: Any = None, start_s: Any = None, end_s: Any = None,
+                                          cols: Any = None) -> Dict[str, Any]:
+        """The spectrogram of a library track (`spectrogram.py`) for `start_s..end_s` (default
+        the whole track) in at most `cols` columns: `{status, grid, clip, cols, rows, start_s,
+        end_s, duration_s, max_hz, db_floor, clipped_samples, truncated, cached}`. `grid` is
+        base64 of `cols * rows` bytes, column after column, the lowest frequency first; `clip`
+        is base64 of one full-scale sample count per column. Slow: the first request decodes
+        the track. Errors as `get_music_track_peaks`."""
+        try:
+            library = await self._music()
+            entry = library.get_entry(_need_str(track_id, "track_id", "invalid_params"))
+            path = library.get_track_path(entry["id"])
+            try:
+                doc = await asyncio.to_thread(get_spectrogram, path, entry.get("content_hash"),
+                                              self.settings.dpc_home_dir, start_s, end_s, cols, library._tools)
+            except PeaksError as exc:
+                return {"status": "error", "code": exc.code, "message": exc.message}
+            return {"status": "ok", **doc, "grid": base64.b64encode(doc["grid"]).decode("ascii"),
+                    "clip": base64.b64encode(doc["clip"]).decode("ascii")}
         except Exception as exc:
             return _error(exc)
 
@@ -2622,6 +2657,7 @@ MUSIC_COMMANDS = (
     "list_music_library",
     "get_music_track",
     "get_music_track_peaks",
+    "get_music_track_spectrogram",
     "get_music_lineage",
     "write_music_lineage_files",
     "hide_music_track",

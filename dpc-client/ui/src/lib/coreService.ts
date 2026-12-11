@@ -2344,6 +2344,19 @@ export function getMusicTrackPeaks(trackId: string, n?: number): Promise<MusicAn
     return callMusic(sendCommand, 'get_music_track_peaks', n ? { track_id: trackId, n } : { track_id: trackId });
 }
 
+/** The peaks of `startS..endS` at up to 5 ms a bucket, for a zoomed waveform; `start_s`/`end_s` in the answer are the buckets' own bounds. */
+export function getMusicTrackPeakWindow(trackId: string, startS: number, endS: number, n: number): Promise<MusicAnswer<{ peaks: [number, number][]; duration_s: number; n: number; start_s: number; end_s: number; cached: boolean }>> {
+    return callMusic(sendCommand, 'get_music_track_peaks', { track_id: trackId, start_s: startS, end_s: endS, n });
+}
+
+/** The spectrogram of `startS..endS` (core music/spectrogram.py) in at most `cols` columns; `grid` and `clip` are base64. */
+export function getMusicTrackSpectrogram(trackId: string, startS: number, endS: number, cols: number): Promise<MusicAnswer<{
+    grid: string; clip: string; cols: number; rows: number; start_s: number; end_s: number; duration_s: number;
+    max_hz: number; db_floor: number; clipped_samples: number; truncated: boolean; cached: boolean;
+}>> {
+    return callMusic(sendCommand, 'get_music_track_spectrogram', { track_id: trackId, start_s: startS, end_s: endS, cols });
+}
+
 /** Lyrics preparation (core music/lyrics_prep.py): syllables, meter, the audit of the stress marks, the stress of each Russian word and the marked text. Read-only: nothing is stored. `choices` maps a word key to the option the person picked for an ambiguous word. */
 export function prepareMusicLyrics(
     text: string, language = 'auto', choices: Record<string, string> = {}, engine?: string,
