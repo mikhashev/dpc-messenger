@@ -1,5 +1,5 @@
 /**
- * The "Music" category of the agent permissions panel (ADR-051 D42, D43): the ten
+ * The "Music" category of the agent permissions panel (ADR-051 D42, D43): the twelve
  * `music_*` tools and `chat_post_file`, with their names as the backend registers them
  * (`dpc_agent/tools/music.py`, `tools/chat_files.py`).
  *
@@ -38,6 +38,8 @@ export const MUSIC_TOOL_CATEGORY: PermissionCategory = {
     { key: 'music_get_lyrics', label: 'Get Lyrics', desc: "A library track's lyrics from what DPC stores locally (never asks the internet)" },
     { key: 'music_describe_track', label: 'Describe Track', desc: 'Hear what a library track or generated take sounds like via Music Flamingo (~9.5 GB GPU on cache miss)' },
     { key: 'music_playlist_add', label: 'Add to Playlist', desc: 'Add library tracks to the end of one of your playlists' },
+    { key: 'music_inspect_track', label: 'Inspect Track', desc: 'What the spectrogram and loudness show of a track or take, in numbers: clipped places, top-end cut, silences, LUFS (no GPU)' },
+    { key: 'music_get_lineage', label: 'Get Lineage', desc: 'Which take was made from which: the parents and children of a track or take' },
     { key: 'chat_post_file', label: 'Post File in Chat', desc: "Post a file (an audio take plays in the message) into the agent's own 1:1 chat, when you ask for it" },
   ],
 };

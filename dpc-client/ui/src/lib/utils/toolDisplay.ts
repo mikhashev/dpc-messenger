@@ -151,6 +151,8 @@ const TOOL_DISPLAY: Record<string, ToolDisplayEntry> = {
     music_get_lyrics:   { label: 'Track lyrics',       category: 'music', argExtract: trackArg },
     music_describe_track: { label: 'Describe track',   category: 'music', argExtract: trackOrTakeArg },
     music_playlist_add: { label: 'Add to playlist',    category: 'music' },
+    music_inspect_track: { label: 'Inspect track',     category: 'music', argExtract: trackOrTakeArg },
+    music_get_lineage:  { label: 'Track lineage',      category: 'music', argExtract: trackOrTakeArg },
     chat_post_file:     { label: 'Post file in chat',  category: 'music', argExtract: pathArg },
 };
 

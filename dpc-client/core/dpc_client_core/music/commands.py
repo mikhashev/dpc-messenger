@@ -154,7 +154,7 @@ from . import lyrics_align
 from . import lyrics_prep
 from . import provenance as mp_provenance
 from .peaks import PeaksError, get_peak_window, get_peaks
-from .spectrogram import get_spectrogram
+from .spectrogram import check_window, get_spectrogram, grid_report, load_grid
 from .runner import MusicJobRunner
 from . import describe as mp_describe
 from .stream import DEFAULT_STREAM_PORT, MusicStreamServer
@@ -1609,6 +1609,82 @@ class MusicCommandsMixin:
         except Exception as exc:
             return _error(exc)
 
+    async def _music_grid_report(self, path: Optional[Path], content_hash: Optional[str], start_s: Any,
+                                 end_s: Any) -> Dict[str, Any]:
+        """`{grid: grid_report, cached}` from the spectrogram grid, or `{grid_error: {code, message}}`
+        when it cannot be read (no file, no ffmpeg, nothing decoded): said, never filled in."""
+        tools = (await self._music())._tools
+        try:
+            doc, cached = await asyncio.to_thread(load_grid, path, content_hash, self.settings.dpc_home_dir, tools)
+            return {"grid": grid_report(doc, start_s, end_s), "grid_cached": cached}
+        except PeaksError as exc:
+            return {"grid_error": {"code": exc.code, "message": exc.message}}
+
+    @staticmethod
+    def _inspect_window(start_s: Any, end_s: Any) -> None:
+        """The window check before anything is read or measured."""
+        try:
+            check_window(start_s, end_s)
+        except PeaksError as exc:
+            raise MusicJobError("invalid_params", exc.message)
+
+    @slow_command
+    async def inspect_music_track(self, track_id: Any = None, start_s: Any = None, end_s: Any = None) -> Dict[str, Any]:
+        """Agent-facing (`music_inspect_track`): what the spectrogram grid says about a library track
+        or its `start_s..end_s` (`spectrogram.grid_report`), and the track's ebur128 loudness, which is
+        of the whole track (`loudness_scope: "whole"`; cached by content hash as for the review's
+        Source). A grid or a loudness that cannot be had is `grid_error` / `loudness_error`. Not on
+        `MUSIC_COMMANDS`. Errors: `invalid_params`, `unknown_track`."""
+        try:
+            tid = _need_str(track_id, "track_id", "invalid_params")
+            self._inspect_window(start_s, end_s)
+            library = await self._music()
+            entry = library.get_entry(tid)
+            path = library.get_track_path(entry["id"])
+            out: Dict[str, Any] = {"status": "ok", "track_id": entry["id"], "loudness_scope": "whole",
+                                   **await self._music_grid_report(path, entry.get("content_hash"), start_s, end_s)}
+            try:
+                record, cached = await asyncio.to_thread(
+                    track_loudness, path, entry.get("content_hash"), self.settings.dpc_home_dir, library._tools)
+                out.update(loudness=record, loudness_source="cached" if cached else "measured")
+            except LoudnessError as exc:
+                out["loudness_error"] = str(exc)
+            return out
+        except Exception as exc:
+            return _error(exc)
+
+    @slow_command
+    async def inspect_music_take(self, take_id: Any = None, start_s: Any = None, end_s: Any = None) -> Dict[str, Any]:
+        """Agent-facing (`music_inspect_track`), as `inspect_music_track` for a take (promoted or not):
+        the grid of the take's own file, its loudness record (measured and recorded now when it has
+        none, as `measure_music_take_loudness` does) and its stage-1 QA summary. Not on
+        `MUSIC_COMMANDS`. Errors: `invalid_params`, `not_found`."""
+        try:
+            tid = _need_str(take_id, "take_id", "invalid_params")
+            self._inspect_window(start_s, end_s)
+            store = await self._music_jobs()
+            take = await asyncio.to_thread(store.get_take, tid)
+            file = take.get("file") or {}
+            path = path_of_file_uri(file.get("uri"))
+            out: Dict[str, Any] = {"status": "ok", "take_id": tid, "loudness_scope": "whole",
+                                   "qa_summary": qa_summary(take),
+                                   **await self._music_grid_report(path, file.get("content_hash"), start_s, end_s)}
+            record = take.get("loudness")
+            if isinstance(record, dict) and isinstance(record.get("lufs_i"), (int, float)):
+                out.update(loudness=record, loudness_source="take record")
+            elif path is None:
+                out["loudness_error"] = "the take has no local file to measure"
+            else:
+                try:
+                    record = await asyncio.to_thread(measure_loudness, path, (await self._music())._tools)
+                    await asyncio.to_thread(store.set_take_loudness, tid, record)
+                    out.update(loudness=record, loudness_source="measured")
+                except LoudnessError as exc:
+                    out["loudness_error"] = str(exc)
+            return out
+        except Exception as exc:
+            return _error(exc)
+
     async def _music_edit_source(self, track_id: Optional[str]) -> Optional[Dict[str, Any]]:
         """What the job store needs of an edit's track (`MusicJobStore.create_job` `source`): its kind,
         audio hash and length, from the library; None when the id is not a track."""
@@ -2699,8 +2775,9 @@ class MusicCommandsMixin:
 
 
 # The commands the UI door may call (every one is in `local_api.ALLOWED_COMMANDS`). Not listed on
-# purpose: `cancel_music_jobs_of_turn`, `get_music_take` and `check_music_job`, for the agent tools only, which call
-# them on `CoreService` directly and are kept off the UI allowlist.
+# purpose: `cancel_music_jobs_of_turn`, `get_music_take`, `check_music_job` and `inspect_music_track` /
+# `inspect_music_take`, for the agent tools only, which call them on `CoreService` directly and are kept off the
+# UI allowlist.
 MUSIC_COMMANDS = (
     "list_music_folders",
     "add_music_folder",

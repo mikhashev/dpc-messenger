@@ -15,6 +15,11 @@ names a time window and a column count; the window's columns are max-pooled down
 so a zoomed view gets 20 ms columns and the whole track fits in one canvas width. The last two
 grids read stay in memory, so scrolling a zoomed view does not reread the file. Work shares the
 peaks' lock: one ffmpeg at a time. Only the first `MAX_ANALYSED_S` seconds are analysed.
+
+**In numbers** (`grid_report`, for the agent tool `music_inspect_track`; Mike, DPC Project #58,
+2026-12-11: numbers, not a picture): the same grid read at its own 20 ms columns gives the clipped
+places (adjacent clipped columns merged), the top end (`TOP_END_RULE`) and the silent runs
+(`QUIET_RULE`); each answer carries its rule, so a reader sees the number that judged.
 """
 
 from __future__ import annotations
@@ -181,9 +186,25 @@ def get_spectrogram(path: Optional[Path], content_hash: Optional[str], dpc_home_
     truncated, cached}`; `grid` and `clip` are bytes. Blocking: call it through
     `asyncio.to_thread`. Raises `PeaksError` (the same codes as the peaks)."""
     clamp_cols(cols)
+    check_window(start_s, end_s)  # refused before any decode
+    doc, cached = load_grid(path, content_hash, dpc_home_dir, tools)
+    return serve(doc, start_s, end_s, cols, cached)
+
+
+def check_window(start_s: Any, end_s: Any) -> Tuple[float, float]:
+    """`(start, end)` of a requested window (`end` inf when not given); `PeaksError` when it is not
+    `0 <= start_s < end_s`."""
     start, end = _bound(start_s, "start_s", 0.0), _bound(end_s, "end_s", math.inf)
-    if start < 0 or end <= start:  # refused before any decode
+    if start < 0 or end <= start:
         raise PeaksError("invalid_params", "the window must be 0 <= start_s < end_s")
+    return start, end
+
+
+def load_grid(path: Optional[Path], content_hash: Optional[str], dpc_home_dir: Path,
+              tools: Optional[MediaTools] = None) -> Tuple[Dict[str, Any], bool]:
+    """`(doc, cached)`: the whole analysed grid at its own 20 ms columns (`grid` uint8 `[cols, ROWS]`,
+    `clip` uint8 `[cols]`, with `duration_s`, `clipped_samples`, `truncated`), from memory, the cache
+    file, or a fresh decode. Blocking. Raises `PeaksError`."""
     safe = bool(content_hash) and bool(_SAFE_HASH.match(content_hash.replace(":", "-")))
     cache = cache_path(dpc_home_dir, content_hash) if safe else None
     if cache is not None:
@@ -199,7 +220,7 @@ def get_spectrogram(path: Optional[Path], content_hash: Optional[str], dpc_home_
         doc = _read(cache)
     if doc is not None:
         _remember(key, doc)
-        return serve(doc, start_s, end_s, cols, True)
+        return doc, True
     if path is None or not Path(path).is_file():
         raise PeaksError("no_file", "the track's file is not there")
     found = tools or MediaTools.discover()
@@ -228,9 +249,118 @@ def get_spectrogram(path: Optional[Path], content_hash: Optional[str], dpc_home_
             cached = True
     if key:
         _remember(key, doc)
-    return serve(doc, start_s, end_s, cols, cached)
+    return doc, cached
 
 
 def _clipped_total(samples: Any) -> int:
     x = np.frombuffer(samples, dtype=np.int16)
     return int(np.count_nonzero((x >= _CLIP_INT) | (x <= -_CLIP_INT)))
+
+
+# -- what the grid says, in numbers (the agent tool `music_inspect_track`) ----------------------
+#
+# The same grid the view draws, read at its own 20 ms columns (never pooled: pooling would make a
+# short clip or a quiet stretch look wider or louder than it is).
+
+ROW_HZ = SAMPLE_RATE / 2 / ROWS      # 86.13 Hz a row
+QUIET_DB = -70.0                     # a column whose every row is below this is silent
+QUIET_MIN_S = 0.5                    # a silence is at least this long (qa.SILENCE_MIN_S)
+DROPOUT_MIN_S = 0.06                 # a shorter silent run inside the sound is a dropout from this long
+TOP_END_FLOOR_DB = -90.0             # a row "has content" in a column when it reaches this
+TOP_END_SHARE = 0.10                 # ... in at least this share of the sounding columns
+TOP_END_RULE = (f"the top edge of the highest {ROW_HZ:.0f} Hz band that reaches {TOP_END_FLOOR_DB:g} dBFS in at "
+                f"least {TOP_END_SHARE:.0%} of the columns with sound")
+QUIET_RULE = f"every {ROW_HZ:.0f} Hz band below {QUIET_DB:g} dBFS"
+
+
+def _byte_of(db: float) -> float:
+    return (db - DB_FLOOR) * 255.0 / -DB_FLOOR
+
+
+def window_columns(doc: Dict[str, Any], start_s: Any = None, end_s: Any = None) -> Tuple[int, int]:
+    """The grid columns `i0..i1` of `start_s..end_s` (default the whole analysed track), as `serve`
+    picks them. `PeaksError` for a window that is not `0 <= start_s < end_s`."""
+    start, end = check_window(start_s, end_s)
+    total = int(doc["cols"])
+    i0 = max(0, min(total, int(start * COL_RATE)))
+    i1 = max(i0, min(total, math.ceil(min(end, total / COL_RATE) * COL_RATE)))
+    return i0, i1
+
+
+def _runs(mask: np.ndarray) -> list:
+    """`[(a, b), ...]` column runs (b exclusive) where `mask` is true."""
+    if not len(mask):
+        return []
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], mask.astype(np.int8), [0]))))
+    return [(int(a), int(b)) for a, b in zip(edges[::2], edges[1::2])]
+
+
+def clipped_places(clip: np.ndarray, i0: int, i1: int) -> list:
+    """`[(start_s, end_s, samples), ...]`: adjacent clipped columns of `i0..i1` merged into one place.
+    A column counts at most 255 clipped samples, so a place's count is a lower bound when any of its
+    columns is full."""
+    part = np.asarray(clip[i0:i1], dtype=np.int64)
+    return [((i0 + a) / COL_RATE, (i0 + b) / COL_RATE, int(part[a:b].sum())) for a, b in _runs(part > 0)]
+
+
+def silent_runs(grid: np.ndarray, i0: int, i1: int, min_s: float = DROPOUT_MIN_S) -> list:
+    """`[(start_s, end_s), ...]` of `i0..i1` where every row is below `QUIET_DB`, at least `min_s` long."""
+    quiet = np.asarray(grid[i0:i1]).max(axis=1, initial=0) < _byte_of(QUIET_DB)
+    need = max(1, math.ceil(min_s * COL_RATE - 1e-9))
+    return [((i0 + a) / COL_RATE, (i0 + b) / COL_RATE) for a, b in _runs(quiet) if b - a >= need]
+
+
+def top_end_hz(grid: np.ndarray, i0: int, i1: int) -> Optional[float]:
+    """The frequency above which `i0..i1` is effectively empty (`TOP_END_RULE`): the upper edge of
+    the highest row at or above `TOP_END_FLOOR_DB` in at least `TOP_END_SHARE` of the columns that
+    have sound (silent columns are left out, so a pause does not lower it). `SAMPLE_RATE / 2` when
+    the top row passes (no cut); None when no column has sound."""
+    part = np.asarray(grid[i0:i1])
+    sounding = part[part.max(axis=1, initial=0) >= _byte_of(QUIET_DB)] if len(part) else part
+    if not len(sounding):
+        return None
+    share = (sounding >= _byte_of(TOP_END_FLOOR_DB)).mean(axis=0)
+    rows = np.flatnonzero(share >= TOP_END_SHARE)
+    if not len(rows):
+        return None
+    return round((int(rows[-1]) + 1) * ROW_HZ, 1)
+
+
+REPORT_LIST_MAX = 10                 # places and runs listed; the rest are counted
+
+
+def grid_report(doc: Dict[str, Any], start_s: Any = None, end_s: Any = None) -> Dict[str, Any]:
+    """What the grid says about `start_s..end_s` (default the whole analysed track), in numbers:
+    the window it read, the clipped places, the top end and the silent runs, each with its rule.
+    Lists keep the first `REPORT_LIST_MAX` and count the rest. `PeaksError` for a bad window."""
+    i0, i1 = window_columns(doc, start_s, end_s)
+    total = int(doc["cols"])
+    whole = i0 == 0 and i1 == total
+    clip_part = np.asarray(doc["clip"][i0:i1])
+    places = clipped_places(doc["clip"], i0, i1)
+    # The whole track has its exact count; a window sums its columns, each capped at 255.
+    samples = int(doc["clipped_samples"]) if whole else int(clip_part.astype(np.int64).sum())
+    silences, dropouts = [], []
+    for a, b in silent_runs(doc["grid"], i0, i1):
+        at_start, at_end = round(a * COL_RATE) == 0, round(b * COL_RATE) >= total
+        where = "whole" if at_start and at_end else "start" if at_start else "end" if at_end else "inside"
+        if b - a >= QUIET_MIN_S - 1e-9:
+            silences.append([round(a, 2), round(b, 2), where])
+        elif where == "inside":
+            dropouts.append([round(a, 2), round(b, 2)])
+    top = top_end_hz(doc["grid"], i0, i1)
+    return {
+        "start_s": round(i0 / COL_RATE, 2), "end_s": round(i1 / COL_RATE, 2), "whole": whole, "empty": i1 == i0,
+        "duration_s": doc["duration_s"], "truncated": bool(doc.get("truncated")),
+        # `capped`: a column holds at most 255, so a place's count (and a window's total) is a lower bound.
+        "clipped": {"samples": samples, "lower_bound": (not whole) and bool((clip_part >= 255).any()),
+                    "capped": bool((clip_part >= 255).any()),
+                    "places": [[round(a, 2), round(b, 2), n] for a, b, n in places[:REPORT_LIST_MAX]],
+                    "places_total": len(places)},
+        "top_end": {"hz": top, "no_cut": top is not None and top >= SAMPLE_RATE / 2, "max_hz": SAMPLE_RATE / 2,
+                    "rule": TOP_END_RULE},
+        "silences": {"runs": silences[:REPORT_LIST_MAX], "total": len(silences),
+                     "rule": f"{QUIET_RULE} for at least {QUIET_MIN_S:g} s"},
+        "dropouts": {"runs": dropouts[:REPORT_LIST_MAX], "total": len(dropouts),
+                     "rule": f"{QUIET_RULE} for {DROPOUT_MIN_S * 1000:.0f} ms to {QUIET_MIN_S:g} s inside the sound"},
+    }

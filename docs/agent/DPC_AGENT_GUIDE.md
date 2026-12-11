@@ -527,11 +527,13 @@ Songs and edits through the Music Player's engines. Opt-in; most calls ask the o
 | `music_check` | One look at a job: state, what holds the card, takes | ⛔ opt-in |
 | `music_wait` | Wait for a job to finish | ⛔ opt-in |
 | `music_cancel_job` | Cancel a job this agent proposed | ⛔ opt-in |
-| `music_list_takes` | A job's takes: length, loudness, QA verdict, file | ⛔ opt-in |
+| `music_list_takes` | A job's takes: length, loudness, QA verdict, file; the source track's loudness and each take's difference in LU | ⛔ opt-in |
 | `music_list_library` | Tracks and playlists of the library | ⛔ opt-in |
 | `music_get_lyrics` | Lyrics stored or found locally for a track | ⛔ opt-in |
 | `music_describe_track` | Describe a track or take with the audio model | ⛔ opt-in |
 | `music_playlist_add` | Add tracks or a take to a playlist | ⛔ opt-in |
+| `music_inspect_track` | What the spectrogram shows of a track or take, in numbers: clipped places, top-end cut, silences, loudness (no GPU) | ⛔ opt-in |
+| `music_get_lineage` | Which take was made from which: parents and children of a track or take | ⛔ opt-in |
 
 How to make and review a song with these, step by step: **[DPC_AGENT_MUSIC.md](./DPC_AGENT_MUSIC.md)**.
 

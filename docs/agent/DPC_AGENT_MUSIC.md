@@ -35,13 +35,13 @@ you read the result.
 
 ## Turning the Tools On
 
-All ten `music_*` tools are opt-in: each has `default_enabled=False`
+All twelve `music_*` tools are opt-in: each has `default_enabled=False`
 ([CONFIGURATION.md](../CONFIGURATION.md#agent-tools-default_enabled-is-required-s148)).
 The owner switches them on per agent in the **Agent Permissions** panel (Firewall Rules,
 Agent tab), category **Music Tools (generate and play music)**, or by listing the tools under
 that agent's profile in `~/.dpc/privacy_rules.json` (see
 [DPC_AGENT_GUIDE.md](DPC_AGENT_GUIDE.md#tool-access-control)). The same category lists
-`chat_post_file`, which is not one of the ten (see "What Is Not Possible Yet").
+`chat_post_file`, which is not one of the twelve (see "What Is Not Possible Yet").
 
 If `music_capabilities` is not in your tool list, the tools are off for you: say so and
 tell the owner where to switch them on. Do not look for a workaround.
@@ -58,7 +58,7 @@ tracks **you** made in **this chat**; the owner's library and playlists are clos
 
 ---
 
-## The Ten Tools
+## The Twelve Tools
 
 | Tool | Takes | Returns |
 |---|---|---|
@@ -67,11 +67,13 @@ tracks **you** made in **this chat**; the owner's library and playlists are clos
 | `music_check` | `job_id` | One look: state, progress, what holds the card, the takes when done |
 | `music_wait` | `job_id`, optional `timeout` (default 600 s, at most 900 s) | The same report, after waiting for the job to finish |
 | `music_cancel_job` | `job_id`, optional `reason` | The job's new state. Only your own job, made in this chat |
-| `music_list_takes` | `job_id` | Each take: id, variant, length, loudness (LUFS), QA verdict, library track, file |
+| `music_list_takes` | `job_id` | Each take: id, variant, length, loudness (LUFS), QA verdict, library track, file; for a job made from a library track, first the source track's loudness and true peak, and each take's difference from it in LU |
 | `music_list_library` | optional `query`, `limit` (default 50, at most 200) | JSON: tracks (id, title, artist, album, length, origin) and the person's playlists |
 | `music_get_lyrics` | `track_id` | The track's stored or local lyrics, one line per row, with source and language |
 | `music_describe_track` | `track_id` / `take_id`, or `track_ids` / `take_ids` (at most 20), `refresh` | What it sounds like: vocals, genre, instruments, mood, BPM, key, style |
 | `music_playlist_add` | `playlist_id`, `track_ids` and/or `take_id` | How many tracks were added to the end of the playlist |
+| `music_inspect_track` | `track_id` or `take_id`, optional `start_s`, `end_s` | In numbers, what the spectrogram shows: clipped places, the top end, silences and dropouts; the loudness of the whole file; a take's QA verdict. No GPU |
+| `music_get_lineage` | `track_id` or `take_id` | Its parents and children (which take was made from which), each with its job's type and date, decision and QA verdict |
 
 ---
 
@@ -186,6 +188,42 @@ check of length, clipping, true peak and silence. It is advice and never rejects
 loudness figures let you compare takes fairly. Say what you found; do not claim a take is
 good because QA passed, since QA does not judge the music.
 
+For a job made from a library track (an edit, same style, a cover, a song from its lyrics),
+the list opens with that **source track**, the one the A/B review plays as "Source":
+
+```
+source track trk_...: -11.4 LUFS integrated, true peak -0.4 dBTP (cached); "LU vs the source" below is a take's LUFS minus this (+ is louder).
+take tak_..., variant 1, 118.4 s of audio, -9.0 LUFS, +2.4 LU vs the source, QA passed, ...
+```
+
+The source is measured once with the same ebur128 and cached by its content hash; the first
+measurement of a long track may take longer than the list waits (15 s), and the line then says
+so: list the takes again. A source that cannot be measured is said, and no take is compared.
+
+### 6a. Inspecting a take
+
+`music_inspect_track` reads, in numbers, what the person sees in the player's spectrogram (S)
+under the waveform, for a take (`take_id`, also an unpromoted one) or a library track
+(`track_id`), whole or a range (`start_s`, `end_s`). It runs on the CPU only; the first call on
+a file decodes it, later ones read the cached grid.
+
+```
+take tak_..., whole file (0.00–12.00 s; spectrogram cached: yes)
+loudness (ebur128, of the whole take): -9.8 LUFS integrated, true peak 0.6 dBTP, LRA 4.1 LU (take record)
+stage-1 QA (whole take): QA failed: clipping, true_peak
+clipped: 1731 samples at 0.999 of full scale or above, in 2 place(s) (span, samples): 3.00–3.10 s (1027), 7.50–7.56 s (548) (at most 255 counted per 20 ms, so a place's count is a lower bound)
+top end: the spectrum is effectively empty above 16.1 kHz (rule: the top edge of the highest 86 Hz band that reaches -90 dBFS in at least 10% of the columns with sound)
+silences (every 86 Hz band below -70 dBFS for at least 0.5 s): 10.82–12.00 s (end)
+dropouts (every 86 Hz band below -70 dBFS for 60 ms to 0.5 s inside the sound): 6.02–6.08 s
+```
+
+Each number comes with the rule that made it. Adjacent clipped 20 ms columns are one place; ten
+places are listed and the rest counted. A top end well under 20 kHz is the kind of cut an
+encoder or an engine leaves; "no cut" means content reaches the top of the analysed band. The
+loudness is always of the whole file, also for a range, and the line says so. What cannot be
+read (no ffmpeg, no file) is said as such, never filled in. It is a measurement, not a verdict:
+say what you found and let the person listen.
+
 ### 7. The person decides
 
 Keep and Discard are the person's. In the window the takes open in the **A/B review**: A, B
@@ -196,7 +234,25 @@ to keep, discard, reject or export a take.** Tell the person the takes are ready
 (the Music Player, the job's review); do not wait for a decision you cannot read as an action.
 `decision pending` in a take line, and later `accepted` or `rejected`, is how you see it.
 
-### 8. Add to a playlist
+### 8. Which take came from which
+
+`music_get_lineage` gives the parents and children of one take or library track, from the
+same graph the player's **Evolution** view draws:
+
+```
+lineage of take tak_..., "song v1", library track trk_..., decision pending, QA passed
+parents:
+- take tak_..., "song v1", library track trk_..., decision keep, QA passed; made by job job_... (edit, regenerate_region, 2026-11-25 12:00): regenerate_region 20–30 s
+children:
+- none
+```
+
+A take of a song from text has no parent ("made from text by job ..."); an imported track is
+a root, and its children are the takes of the jobs made from it. In a turn someone other than
+the owner asked for, or a multi-node group, a parent or child from another chat is named
+without its id ("a take outside this chat"), and no discard reason is shown.
+
+### 9. Add to a playlist
 
 `music_playlist_add` appends tracks to one of **the person's** playlists. Take the playlist id
 from `music_list_library`. A `take_id` works once that take is in the library (its line shows
@@ -318,9 +374,10 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 - **No music engines on peer nodes.** A peer running your job on its engines
   ([ADR-054](../decisions/054-a-peer-runs-music-jobs-on-another-nodes-engines-through-a-remote-music-provider.md))
   is decided but not built; a job runs on this node's engines.
-- **No file posting among the ten.** `chat_post_file` is a separate tool: it can post a take
+- **No file posting among the twelve.** `chat_post_file` is a separate tool: it can post a take
   into the chat as an audio attachment, and only when the person asks for it.
-- **No scoring.** `music_describe_track` and QA describe; none of them says which take is best.
+- **No scoring.** `music_describe_track`, `music_inspect_track` and QA describe or measure; none of them says which take is best.
+- **No spectrogram picture.** `music_inspect_track` gives numbers, not the image the person sees.
 
 ---
 

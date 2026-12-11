@@ -1,10 +1,10 @@
 """
 DPC Agent — music tools for the owner's agent (ADR-051 D42-D51; ADR-052 section 3.5).
 
-Ten tools over the core music service: `music_capabilities`, `music_propose_job`,
+Twelve tools over the core music service: `music_capabilities`, `music_propose_job`,
 `music_check`, `music_wait`, `music_cancel_job`, `music_list_takes`, `music_list_library`,
-`music_get_lyrics`, `music_describe_track`, `music_playlist_add` (`chat_post_file`, the eleventh name, is its own
-module). Each is off by default. They were `owner_only` (D43); since ADR-053 each asks the
+`music_get_lyrics`, `music_describe_track`, `music_playlist_add`, `music_inspect_track`,
+`music_get_lineage` (`chat_post_file`, the thirteenth name, is its own module). Each is off by default. They were `owner_only` (D43); since ADR-053 each asks the
 owner when someone other than the owner asked for the turn (`owner_approval_for_others`, the
 registry's gate), and each checks again, per call, as a second line (`_not_owner`).
 
@@ -29,6 +29,13 @@ gives the take's own file and nothing of the job's request (D44).
   reports the job's real state.
   It reads the turn's Stop and Kill between polls (`turn_stop_event`, `turn_kill_event`, set on
   the context by the loop), and a turn has `TURN_WAIT_BUDGET_S` of waiting in all.
+- `music_inspect_track` gives in numbers what the player's spectrogram shows of a library track or a
+  take, or of a range of it (clipped places, the top end, silences and dropouts, from the same cached
+  grid), with the ebur128 loudness of the whole file and a take's stage-1 QA summary; no GPU (Mike,
+  DPC Project #58). `music_list_takes` adds the job's source track's loudness and each take's
+  difference from it (#59). `music_get_lineage` gives the parents and children of one track or take
+  from the Evolution view's builder (`music/lineage.py`, #60); in a chat-scoped turn a node of
+  another chat is named without its id.
 - No output carries elapsed seconds: they would make every poll look new to the loop guard
   (`guards._OUTPUT_KEYED_TOOLS` holds `music_wait` and `music_check`).
 
@@ -47,6 +54,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from typing import Any, Dict, Iterable, List, Optional
@@ -62,7 +70,7 @@ log = logging.getLogger(__name__)
 MUSIC_TOOL_NAMES = frozenset({
     "music_capabilities", "music_propose_job", "music_check", "music_wait", "music_cancel_job",
     "music_list_takes", "music_list_library", "music_get_lyrics", "music_describe_track",
-    "music_playlist_add",
+    "music_playlist_add", "music_inspect_track", "music_get_lineage",
 })
 
 # music_wait (D42): poll every 2 s; `timeout` 600 s by default, 900 s at most; the tool's own
@@ -86,6 +94,12 @@ PROPOSE_TOOL_TIMEOUT_S = 100
 # music_describe_track decodes audio and runs Music Flamingo on a cache miss (up to 290 s service call).
 DESCRIBE_TOOL_TIMEOUT_S = 300
 DESCRIBE_SERVICE_CALL_TIMEOUT_S = 290.0
+# music_inspect_track decodes the file and runs ebur128 on a cache miss (CPU only); a long file takes a while.
+INSPECT_TOOL_TIMEOUT_S = 120
+INSPECT_SERVICE_CALL_TIMEOUT_S = 110.0
+# music_list_takes waits this long for the source track's loudness; a longer first measurement goes on
+# in core and is cached, so the next call has it.
+SOURCE_LOUDNESS_CALL_TIMEOUT_S = 15.0
 
 # check_back's delay: the job's expected time plus Strata's cold start after it (about 23 s,
 # ADR-052 section 3.5), rounded up. A job whose time is not known (acestep.cpp) counts this.
@@ -385,7 +399,9 @@ def _job_lines(job: Dict[str, Any]) -> List[str]:
     return lines
 
 
-def _take_line(take: Dict[str, Any]) -> str:
+def _take_line(take: Dict[str, Any], source_lufs: Optional[float] = None) -> str:
+    """One take in words; with `source_lufs` (the job's source track) also its difference from it in LU."""
+    from ...music.loudness import LUFS_FLOOR
     parts = [f"take {take.get('take_id')}"]
     if take.get("variant") is not None:
         parts.append(f"variant {take['variant']}")
@@ -394,6 +410,10 @@ def _take_line(take: Dict[str, Any]) -> str:
     loud = take.get("loudness") or {}
     if isinstance(loud, dict) and loud.get("lufs_i") is not None:
         parts.append(f"{loud['lufs_i']} LUFS")
+        lufs = loud["lufs_i"]
+        if (source_lufs is not None and isinstance(lufs, (int, float)) and not isinstance(lufs, bool)
+                and lufs > LUFS_FLOOR):
+            parts.append(f"{lufs - source_lufs:+.1f} LU vs the source")
     summary = take.get("qa_summary")
     if isinstance(summary, dict) and summary.get("text"):
         parts.append(str(summary["text"]))
@@ -405,14 +425,61 @@ def _take_line(take: Dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
-def _takes_lines(ctx: ToolContext, take_ids: Iterable[str]) -> List[str]:
+def _takes_lines(ctx: ToolContext, take_ids: Iterable[str], source_lufs: Optional[float] = None) -> List[str]:
     """Each take by its id, through core (D44): its own file and metadata, nothing of the request."""
     lines = []
     for take_id in take_ids:
         answer = _service_call(ctx, "get_music_take", take_id=take_id)
         refused = _error_text(answer, f"reading take {take_id}")
-        lines.append(refused if refused else _take_line(answer["take"]))
+        lines.append(refused if refused else _take_line(answer["take"], source_lufs))
     return lines
+
+
+# The job types whose takes were made from a library track: the A/B review's "Source" (the UI's
+# `jobSourceTrackId`, musicCreate.ts).
+_SOURCE_JOB_TYPES = frozenset({"edit", *js.SONG_TYPES})
+
+
+def _source_track_id(job: Dict[str, Any]) -> Optional[str]:
+    """The job's source track: `track_id`, else `params.source_track_id`; None for a song from text."""
+    if job.get("type") not in _SOURCE_JOB_TYPES:
+        return None
+    tid = job.get("track_id") or (job.get("params") or {}).get("source_track_id")
+    return tid if isinstance(tid, str) and tid else None
+
+
+def _db_text(value: Any, unit: str) -> str:
+    return f"{value} {unit}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "not measured"
+
+
+def _source_loudness(ctx: ToolContext, track_id: str) -> tuple:
+    """`(line, source LUFS or None)`: the source track's ebur128 loudness, measured or cached by core
+    (`measure_music_track_loudness`, the review's level match). A loudness that cannot be had is said;
+    the takes are then not compared."""
+    from ...music.loudness import LUFS_FLOOR
+    head = f"source track {track_id}"
+    if _chat_scoped_music(ctx) and _verify_track_in_this_chat(ctx, track_id, f"reading {head}"):
+        return f"{head}: its loudness is not shown in this chat.", None
+    try:
+        answer = _service_call(ctx, "measure_music_track_loudness", timeout=SOURCE_LOUDNESS_CALL_TIMEOUT_S,
+                               track_id=track_id)
+    except TimeoutError:
+        return (f"{head}: loudness not measured within {int(SOURCE_LOUDNESS_CALL_TIMEOUT_S)} s (the measurement "
+                "goes on and is kept; list the takes again for it).", None)
+    if not isinstance(answer, dict) or answer.get("status") != "ok":
+        code = answer.get("code", "error") if isinstance(answer, dict) else "error"
+        message = answer.get("message", "") if isinstance(answer, dict) else str(answer)
+        return f"{head}: loudness not measured: {code}: {message}", None
+    record = answer.get("loudness") or {}
+    lufs = record.get("lufs_i")
+    how = "measured now" if answer.get("measured") else "cached"
+    if not isinstance(lufs, (int, float)) or isinstance(lufs, bool):
+        return f"{head}: loudness not measured ({how} record has no integrated loudness).", None
+    measured = f"{head}: {lufs} LUFS integrated, true peak {_db_text(record.get('true_peak_dbtp'), 'dBTP')} ({how})"
+    if lufs <= LUFS_FLOOR:
+        return (f"{measured}; at ebur128's {LUFS_FLOOR:g} LUFS floor (silent or under 0.4 s), so the takes are not "
+                "compared with it.", None)
+    return f"{measured}; \"LU vs the source\" below is a take's LUFS minus this (+ is louder).", float(lufs)
 
 
 def _job_report(ctx: ToolContext, job: Dict[str, Any]) -> str:
@@ -1017,7 +1084,7 @@ def music_cancel_job(ctx: ToolContext, job_id: str, reason: Optional[str] = None
 @_guarded("music_list_takes")
 def music_list_takes(ctx: ToolContext, job_id: str) -> str:
     """A job's takes by take_id, each with its own file and metadata (D44)."""
-    _job, refused = _get_job(ctx, job_id, doing=f"listing the takes of job {job_id}")
+    job, refused = _get_job(ctx, job_id, doing=f"listing the takes of job {job_id}")
     if refused:
         return refused
     answer = _service_call(ctx, "list_music_takes", job_id=job_id)
@@ -1027,7 +1094,11 @@ def music_list_takes(ctx: ToolContext, job_id: str) -> str:
     ids = [t.get("id") for t in answer.get("takes") or [] if t.get("id")]
     if not ids:
         return f"job {job_id} has no takes."
-    return "\n".join(_takes_lines(ctx, ids))
+    source = _source_track_id(job)
+    if not source:
+        return "\n".join(_takes_lines(ctx, ids))
+    head, source_lufs = _source_loudness(ctx, source)
+    return "\n".join([head, *_takes_lines(ctx, ids, source_lufs)])
 
 
 @_guarded("music_list_library")
@@ -1335,6 +1406,286 @@ def music_playlist_add(ctx: ToolContext, playlist_id: str, track_ids: Optional[L
     return f"added {len(added)} track(s) to playlist '{answer['playlist'].get('name')}' ({pid})."
 
 
+def _one_target(name: str, track_id: Any, take_id: Any) -> tuple:
+    """`(kind, id, None)` for exactly one of `track_id` / `take_id`, else `(None, None, refusal)`."""
+    tid = track_id.strip() if isinstance(track_id, str) else track_id
+    kid = take_id.strip() if isinstance(take_id, str) else take_id
+    if (tid is not None and not isinstance(tid, str)) or (kid is not None and not isinstance(kid, str)):
+        return None, None, f"⚠️ {name}: track_id and take_id must be strings."
+    if tid and kid:
+        return None, None, f"⚠️ {name}: give either track_id or take_id, not both."
+    if not tid and not kid:
+        return None, None, f"⚠️ {name}: give track_id or take_id."
+    return ("track", tid, None) if tid else ("take", kid, None)
+
+
+def _verify_target_in_this_chat(ctx: ToolContext, kind: str, target: str, doing: str) -> Optional[str]:
+    """None when the track or take is this agent's in this chat, else the neutral refusal."""
+    if kind == "track":
+        return _verify_track_in_this_chat(ctx, target, doing)
+    _take, refused = _verify_take_in_this_chat(ctx, target, doing)
+    return refused
+
+
+def _seconds_arg(name: str, field: str, value: Any) -> tuple:
+    """`(seconds or None, None)`, or `(None, refusal)` for a value that is not a number."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None, None
+    try:
+        number = float(value) if not isinstance(value, bool) else math.nan
+    except (TypeError, ValueError):
+        number = math.nan
+    if not math.isfinite(number):
+        return None, f"⚠️ {name}: {field} must be a number of seconds."
+    return number, None
+
+
+def _span(a: float, b: float) -> str:
+    return f"{a:.2f}–{b:.2f} s"
+
+
+def _listed(items: List[str], total: int) -> str:
+    more = total - len(items)
+    return ", ".join(items) + (f", and {more} more" if more > 0 else "")
+
+
+def _inspection_text(kind: str, target: str, answer: Dict[str, Any], range_asked: bool) -> str:
+    """`inspect_music_track` / `inspect_music_take` in plain lines: each number with the rule behind it,
+    and what could not be read said as such."""
+    label = f"library track {target}" if kind == "track" else f"take {target}"
+    grid = answer.get("grid") if isinstance(answer.get("grid"), dict) else None
+    lines = []
+    if grid is None:
+        lines.append(label)
+    elif grid.get("whole"):
+        lines.append(f"{label}, whole file ({_span(grid['start_s'], grid['end_s'])}; spectrogram cached: "
+                     f"{'yes' if answer.get('grid_cached') else 'no'})")
+    else:
+        lines.append(f"{label}, range {_span(grid['start_s'], grid['end_s'])} of {float(grid['duration_s']):.2f} s "
+                     f"(spectrogram cached: {'yes' if answer.get('grid_cached') else 'no'})")
+    ranged = (not grid.get("whole")) if grid is not None else range_asked
+    loud = answer.get("loudness")
+    if isinstance(loud, dict):
+        scope = f"of the whole {kind}" + (", not of the range" if ranged else "")
+        lines.append(f"loudness (ebur128, {scope}): {_db_text(loud.get('lufs_i'), 'LUFS')} integrated, true peak "
+                     f"{_db_text(loud.get('true_peak_dbtp'), 'dBTP')}, LRA {_db_text(loud.get('lra'), 'LU')} "
+                     f"({answer.get('loudness_source') or 'record'})")
+    else:
+        lines.append(f"loudness: not measured: {answer.get('loudness_error') or 'no record'}")
+    qa = answer.get("qa_summary")
+    if isinstance(qa, dict) and qa.get("text"):
+        lines.append(f"stage-1 QA (whole take): {qa['text']}")
+    if grid is None:
+        err = answer.get("grid_error") or {}
+        lines.append(f"spectrogram not read: {err.get('code', 'error')}: {err.get('message', '')}; no clipped "
+                     "places, top end, silences or dropouts can be given.")
+        return "\n".join(lines)
+    if grid.get("empty"):
+        lines.append(f"the range lies past the end of the analysed audio ({float(grid['duration_s']):.2f} s); "
+                     "nothing to read in it.")
+        return "\n".join(lines)
+    clipped = grid.get("clipped") or {}
+    if not clipped.get("places_total"):
+        lines.append("clipped: none (no sample at 0.999 of full scale or above)")
+    else:
+        count = f"{'at least ' if clipped.get('lower_bound') else ''}{clipped.get('samples')}"
+        places = [f"{_span(a, b)} ({n})" for a, b, n in clipped.get("places") or []]
+        capped = " (at most 255 counted per 20 ms, so a place's count is a lower bound)" if clipped.get("capped") else ""
+        lines.append(f"clipped: {count} samples at 0.999 of full scale or above, in {clipped['places_total']} "
+                     f"place(s) (span, samples): {_listed(places, clipped['places_total'])}{capped}")
+    top = grid.get("top_end") or {}
+    if top.get("hz") is None:
+        lines.append("top end: not measured: no column in it has sound")
+    elif top.get("no_cut"):
+        lines.append(f"top end: content reaches {float(top['max_hz']) / 1000:.2f} kHz, the top of the analysed "
+                     f"band: no cut (rule: {top.get('rule')})")
+    else:
+        lines.append(f"top end: the spectrum is effectively empty above {float(top['hz']) / 1000:.1f} kHz "
+                     f"(rule: {top.get('rule')})")
+    for name in ("silences", "dropouts"):
+        found = grid.get(name) or {}
+        runs = [f"{_span(r[0], r[1])}" + (f" ({r[2]})" if len(r) > 2 else "") for r in found.get("runs") or []]
+        lines.append(f"{name} ({found.get('rule')}): {_listed(runs, found.get('total') or 0) if runs else 'none'}")
+    if grid.get("truncated"):
+        lines.append("note: only the first part of a very long file is analysed; the end of it is not read.")
+    return "\n".join(lines)
+
+
+@_guarded("music_inspect_track", timeout_s=INSPECT_SERVICE_CALL_TIMEOUT_S)
+def music_inspect_track(ctx: ToolContext, track_id: Optional[str] = None, take_id: Optional[str] = None,
+                        start_s: Any = None, end_s: Any = None) -> str:
+    """In numbers, what the spectrogram and the loudness meter show of a track or a take, or a range of it."""
+    kind, target, err = _one_target("music_inspect_track", track_id, take_id)
+    if err:
+        return err
+    start, err = _seconds_arg("music_inspect_track", "start_s", start_s)
+    if err:
+        return err
+    end, err = _seconds_arg("music_inspect_track", "end_s", end_s)
+    if err:
+        return err
+    doing = f"inspecting {kind} {target}"
+    if _chat_scoped_music(ctx):
+        refused = _verify_target_in_this_chat(ctx, kind, target, doing)
+        if refused:
+            return refused
+    method = "inspect_music_track" if kind == "track" else "inspect_music_take"
+    answer = _service_call(ctx, method, timeout=INSPECT_SERVICE_CALL_TIMEOUT_S,
+                           **{f"{kind}_id": target, "start_s": start, "end_s": end})
+    refused = _error_text(answer, doing)
+    if refused:
+        return refused
+    return _inspection_text(kind, target, answer, start is not None or end is not None)
+
+
+def _when(value: Any) -> str:
+    return value[:16].replace("T", " ") if isinstance(value, str) and value else "date unknown"
+
+
+def _region_text(region: Any) -> str:
+    if not isinstance(region, dict):
+        return ""
+    a, b = region.get("t_start"), region.get("t_end")
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return f" {a:g}–{b:g} s"
+    return ""
+
+
+def _lineage_text(kind: str, target: str, doc: Dict[str, Any], focus: Optional[str],
+                  allowed_jobs: Optional[set]) -> str:
+    """The parents and children of the node `focus` of an `mp.lineage/1` document, with each job's type
+    and date. An intent node (a job's request) is stepped over: a take's parent is what its job started
+    from. With `allowed_jobs` (a chat-scoped turn) a node of another chat, or an imported track, is
+    named without its id, and no discard reason or graph count is given."""
+    nodes = {n["id"]: n for n in doc.get("nodes") or [] if isinstance(n, dict) and n.get("id")}
+    jobs = {j["id"]: j for j in doc.get("jobs") or [] if isinstance(j, dict) and j.get("id")}
+    into: Dict[str, List[Dict[str, Any]]] = {}
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for e in doc.get("edges") or []:
+        if e.get("from") in nodes and e.get("to") in nodes:
+            into.setdefault(e["to"], []).append(e)
+            out.setdefault(e["from"], []).append(e)
+    scoped = allowed_jobs is not None
+    label = f"library track {target}" if kind == "track" else f"take {target}"
+
+    def visible_job(job_id: Any) -> bool:
+        return not scoped or job_id in allowed_jobs
+
+    def job_words(job_id: Any) -> str:
+        if not visible_job(job_id):
+            return "a job outside this chat"
+        j = jobs.get(job_id) or {}
+        what = ", ".join(str(x) for x in (j.get("type"), j.get("action")) if x)
+        return f"job {job_id} ({what or 'type unknown'}, {_when(j.get('created_at'))})"
+
+    def node_words(node: Dict[str, Any]) -> str:
+        if node.get("kind") == "source":
+            if scoped:
+                return "a library track not shown in this chat"
+            title = f" \"{node['title']}\"" if node.get("title") and node.get("title") != node.get("library_track_id") else ""
+            return f"library track {node.get('library_track_id')}{title} (not made by a music job here)"
+        if not visible_job(node.get("job_id")):
+            return "a take outside this chat"
+        parts = [f"take {node['id']}"]
+        if node.get("title"):
+            parts.append(f"\"{node['title']}\"")
+        if node.get("library_track_id"):
+            parts.append(f"library track {node['library_track_id']}")
+        decision = f"decision {node.get('decision')}"
+        reason = node.get("reason") or {}
+        if not scoped and node.get("decision") == "discard" and reason.get("text"):
+            decision += f" (reason: {reason['text']})"
+        parts.append(decision)
+        qa = (node.get("qa") or {}).get("text")
+        if qa:
+            parts.append(str(qa))
+        return ", ".join(parts)
+
+    focus_node = nodes.get(focus) if focus else None
+    if focus_node is None:
+        return f"{label} has no lineage: no music job made it or was made from it."
+    if kind == "track" and focus_node.get("kind") == "take":
+        lines = [f"library track {target} is {node_words(focus_node)}"]
+    else:
+        lines = [f"lineage of {node_words(focus_node)}"]
+
+    parents: List[str] = []
+    for e in into.get(focus_node["id"], []):
+        p = nodes[e["from"]]
+        if p.get("kind") == "intent":
+            derived = into.get(p["id"], [])
+            if not derived:
+                parents.append(f"none: made from text by {job_words(p.get('job_id'))}")
+            for d in derived:
+                parents.append(f"{node_words(nodes[d['from']])}; made by {job_words(p.get('job_id'))}: {d.get('op')}")
+        else:
+            parents.append(f"{node_words(p)}; made by {job_words(e.get('job_id'))}: {e.get('op')}"
+                           f"{_region_text(e.get('region'))}")
+    lines.append("parents:")
+    if not parents:
+        parents.append("none (a root)")
+    lines.extend(f"- {item}" for item in parents)
+
+    children: List[str] = []
+    for e in out.get(focus_node["id"], []):
+        c = nodes[e["to"]]
+        if c.get("kind") == "intent":
+            made = out.get(c["id"], [])
+            for g in made:
+                children.append(f"{node_words(nodes[g['to']])}; made by {job_words(c.get('job_id'))}: {e.get('op')}")
+            if not made:
+                state = c.get("job_state") if visible_job(c.get("job_id")) else None
+                children.append(f"no take yet; {job_words(c.get('job_id'))}: {e.get('op')}"
+                                + (f", {state}" if state else ""))
+        else:
+            children.append(f"{node_words(c)}; made by {job_words(e.get('job_id'))}: {e.get('op')}"
+                            f"{_region_text(e.get('region'))}")
+    lines.append("children:")
+    if not children:
+        children.append("none")
+    lines.extend(f"- {item}" for item in children)
+
+    stats = doc.get("stats") or {}
+    if not scoped and stats:
+        lines.append(f"the whole graph: {stats.get('jobs')} job(s), {stats.get('takes')} take(s) "
+                     f"({stats.get('kept')} kept, {stats.get('discarded')} discarded, {stats.get('pending')} pending)")
+    return "\n".join(lines)
+
+
+@_guarded("music_get_lineage")
+def music_get_lineage(ctx: ToolContext, track_id: Optional[str] = None, take_id: Optional[str] = None) -> str:
+    """The parents and children of one track or take, from the Evolution view's lineage graph."""
+    kind, target, err = _one_target("music_get_lineage", track_id, take_id)
+    if err:
+        return err
+    doing = f"reading the lineage of {kind} {target}"
+    allowed: Optional[set] = None
+    if _chat_scoped_music(ctx):
+        refused = _verify_target_in_this_chat(ctx, kind, target, doing)
+        if refused:
+            return refused
+        allowed, refused = _allowed_chat_job_ids(ctx, doing)
+        if refused:
+            return refused
+    if kind == "take":
+        taken = _service_call(ctx, "get_music_take", take_id=target)
+        refused = _error_text(taken, doing)
+        if refused:
+            return refused
+        answer = _service_call(ctx, "get_music_lineage", job_id=taken["take"].get("job_id"))
+        focus: Optional[str] = target
+    else:
+        answer = _service_call(ctx, "get_music_lineage", track_id=target)
+        focus = None
+    refused = _error_text(answer, doing)
+    if refused:
+        return refused
+    doc = answer.get("lineage") or {}
+    if focus is None:
+        focus = (doc.get("root") or {}).get("node_id")
+    return _lineage_text(kind, target, doc, focus, allowed)
+
+
 # ---------------------------------------------------------------------------
 # For schedule_task, the allowed tools and the loop's Stop
 # ---------------------------------------------------------------------------
@@ -1589,7 +1940,9 @@ def get_tools() -> List[ToolEntry]:
                {"job_id": _JOB_ID, "reason": {"type": "string", "description": "Optional reason."}},
                ["job_id"], music_cancel_job),
         _entry("music_list_takes",
-               "A music job's takes: take_id, variant, length, loudness, QA verdict (passed, failed gates or not measured), library track and the take's file.",
+               "A music job's takes: take_id, variant, length, loudness, QA verdict (passed, failed gates or not measured), library track and the take's file. "
+               "For a job made from a library track (an edit, same style, a cover, a song from its lyrics) also the "
+               "source track's integrated loudness and true peak, and each take's difference from it in LU.",
                {"job_id": _JOB_ID}, ["job_id"], music_list_takes),
         _entry("music_list_library",
                "The music library's tracks (id, title, artist, album, length, origin) and the person's "
@@ -1633,6 +1986,30 @@ def get_tools() -> List[ToolEntry]:
                               "description": "Library track ids to add."},
                 "take_id": {"type": "string", "description": "A take whose library track to add."}},
                ["playlist_id"], music_playlist_add),
+        _entry("music_inspect_track",
+               "What the player's spectrogram and loudness meter show of a library track (track_id) or a take "
+               "(take_id, including unpromoted takes), in numbers: the clipped places in seconds, the frequency "
+               "above which the spectrum is effectively empty (a top-end cut), silences and dropouts, integrated "
+               "loudness (LUFS) and true peak, and a take's stage-1 QA verdict. The whole file, or a range "
+               "(start_s, end_s); the loudness is always of the whole file. CPU only, no GPU; the first call on a "
+               "file decodes it, later ones read the cache.",
+               {"track_id": {"type": "string",
+                             "description": "A library track id (give track_id or take_id, not both)."},
+                "take_id": {"type": "string",
+                            "description": "A music take id, including unpromoted takes (give track_id or "
+                                           "take_id, not both)."},
+                "start_s": {"type": "number", "description": "Optional start of the range, in seconds."},
+                "end_s": {"type": "number", "description": "Optional end of the range, in seconds."}},
+               [], music_inspect_track, timeout_sec=INSPECT_TOOL_TIMEOUT_S),
+        _entry("music_get_lineage",
+               "Which take was made from which: the parents and children of one library track (track_id) or "
+               "take (take_id), each with its job's type and date, its decision and QA verdict, from the same "
+               "graph as the player's Evolution view.",
+               {"track_id": {"type": "string",
+                             "description": "A library track id (give track_id or take_id, not both)."},
+                "take_id": {"type": "string",
+                            "description": "A music take id (give track_id or take_id, not both)."}},
+               [], music_get_lineage),
     ]
 
 
@@ -1747,6 +2124,27 @@ def _playlist_add_approval(ctx: ToolContext, args: Dict[str, Any]):
     return Refuse(_not_your_playlist_refusal(f"adding to playlist {pid}", pid))
 
 
+def _track_or_take_approval(tool: str, doing_words: str, action_words: str):
+    """For a foreign request (a read of one library track or take, like `_lyrics_approval`): refuse
+    neutrally before any card when the track or take is not this agent's in this chat, else ask the
+    owner on a card that names the item and the chat."""
+    def check(ctx: ToolContext, args: Dict[str, Any]):
+        from ..owner_approval import Ask, Refuse
+        kind, target, err = _one_target(tool, args.get("track_id"), args.get("take_id"))
+        if err:
+            return Refuse(err)
+        try:
+            refused = _verify_target_in_this_chat(ctx, kind, target, f"{doing_words} {kind} {target}")
+        except _Unavailable as exc:
+            return Refuse(f"⚠️ {tool}: {exc}.")
+        except TimeoutError:
+            return Refuse(f"⚠️ {tool}: the music service did not answer within {int(SERVICE_CALL_TIMEOUT_S)} s.")
+        if refused:
+            return Refuse(refused)
+        return Ask(f"{action_words} {kind} {target} (chat {_chat_label(ctx)})")
+    return check
+
+
 _get_music_tools_unflagged = get_tools
 
 
@@ -1763,6 +2161,10 @@ def get_tools() -> List[ToolEntry]:  # noqa: F811
         "music_get_lyrics": _lyrics_approval,
         "music_describe_track": _describe_approval,
         "music_playlist_add": _playlist_add_approval,
+        "music_inspect_track": _track_or_take_approval("music_inspect_track", "inspecting",
+                                                       "inspect (spectrogram numbers and loudness) music"),
+        "music_get_lineage": _track_or_take_approval("music_get_lineage", "reading the lineage of",
+                                                     "read the lineage of music"),
     }
     if set(checks) != MUSIC_TOOL_NAMES:
         raise ValueError(

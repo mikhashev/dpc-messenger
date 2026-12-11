@@ -22,7 +22,7 @@ FLAGGED = {
     "browse_page", "fetch_json", "check_url", "search_web", "list_auth_domains",
     "music_capabilities", "music_propose_job", "music_check", "music_wait", "music_cancel_job",
     "music_list_takes", "music_list_library", "music_get_lyrics", "music_describe_track",
-    "music_playlist_add",
+    "music_playlist_add", "music_inspect_track", "music_get_lineage",
     "comfyui_submit", "comfyui_check", "comfyui_wait", "comfyui_queue_status",
     "comfyui_progress", "comfyui_convert", "comfyui_diagnose",
     "chat_post_file",
@@ -110,8 +110,9 @@ def test_the_music_budgets_d_c_names(registry):
     assert registry.get_timeout("music_wait") == 915
     assert registry.get_timeout("music_propose_job") == 100
     assert registry.get_timeout("music_describe_track") == 300
+    assert registry.get_timeout("music_inspect_track") == 120
     for name in ("music_capabilities", "music_check", "music_cancel_job", "music_list_takes",
-                 "music_list_library", "music_get_lyrics", "music_playlist_add"):
+                 "music_list_library", "music_get_lyrics", "music_playlist_add", "music_get_lineage"):
         assert registry.get_timeout(name) == 30, name
 
 

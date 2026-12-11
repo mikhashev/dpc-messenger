@@ -170,7 +170,7 @@
         { key: 'comfyui_convert', label: 'Convert Workflow', desc: 'Convert UI-format workflow to API format' },
       ]
     },
-    // The nine music_* tools and chat_post_file (ADR-051 D42); off by default, owner-only.
+    // The twelve music_* tools and chat_post_file (ADR-051 D42); off by default, ask the owner for others.
     MUSIC_TOOL_CATEGORY,
     {
       name: 'Session Archives (read-only)',
