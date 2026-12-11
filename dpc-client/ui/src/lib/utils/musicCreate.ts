@@ -283,6 +283,16 @@ export function remoteAdapters(caps: MusicCapabilities | null | undefined, nodeI
     return list.map((a): EngineAdapter => ({ name: a.name, kind: a.kind })).sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/** The line under the Voice select: this node's adapter note and, with none found, where they would be; for an
+ *  engine on another node, that node's name when it shares no voice adapter (this node's note is not its). */
+export function voiceNoteText(caps: MusicCapabilities | null | undefined, nodeId: string | null | undefined,
+                              adapterCount: number): string {
+    if (!nodeId) return `${caps?.engines?.yue2?.adapter_note ?? VOICE_NOTE}${adapterCount ? '' : ' No adapters were found in the adapters folder.'}`;
+    if (adapterCount) return VOICE_NOTE;
+    const name = remoteSource(caps, nodeId)?.name?.trim() || nodeId.slice(0, 20);
+    return `Node ${name} shares no voice adapters.`;
+}
+
 /** Whether Generate can run on another node's engine: its step shared now, and an engine this version runs there. */
 export function remoteSupport(caps: MusicCapabilities | null | undefined, nodeId: string, key: EngineKey):
         { supported: boolean; reason: string } {

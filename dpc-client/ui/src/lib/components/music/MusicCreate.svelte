@@ -36,7 +36,6 @@
     ENGINE_CHOICES,
     VOCAL_LANGUAGES,
     VOCAL_LANGUAGE_AUTO,
-    VOICE_NOTE,
     backbonePresent,
     buildCreateRequest,
     cardHolders,
@@ -66,6 +65,7 @@
     parseEngineOption,
     computeOf,
     remoteAdapters,
+    voiceNoteText,
     remoteSupport,
     jobNodeText,
     remoteInstrumentalText,
@@ -580,7 +580,7 @@
           </div>
         </div>
       {/if}
-      <p id="mc-voice-note" class="muted tiny">{caps?.engines?.yue2?.adapter_note ?? VOICE_NOTE}{adapters.length ? '' : ' No adapters were found in the adapters folder.'}</p>
+      <p id="mc-voice-note" class="muted tiny">{voiceNoteText(caps, computeNode, adapters.length)}</p>
     {/if}
 
     <label class="field-label" for="mc-title">Title (optional)</label>

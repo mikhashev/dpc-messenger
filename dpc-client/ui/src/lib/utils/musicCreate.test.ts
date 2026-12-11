@@ -20,6 +20,8 @@ import {
     parseEngineOption,
     computeOf,
     remoteAdapters,
+    voiceNoteText,
+    VOICE_NOTE,
     remoteSupport,
     remoteInstrumentalText,
     jobNodeText,
@@ -754,6 +756,25 @@ describe('Create on another node (ADR-054 S2)', () => {
         expect(computeOf({})).toBeUndefined();
         expect(remoteAdapters(caps, NODE).map(a => a.name)).toEqual(['voice-a', 'voice-b']);
         expect(remoteAdapters(caps, 'dpc-node-other')).toEqual([]);
+    });
+
+    it('words the line under Voice for a local engine, with and without adapters', () => {
+        const own: any = { engines: { yue2: { adapter_note: 'own note.' } } };
+        expect(voiceNoteText(own, null, 2)).toBe('own note.');
+        expect(voiceNoteText(own, null, 0)).toBe('own note. No adapters were found in the adapters folder.');
+        expect(voiceNoteText(null, undefined, 0)).toBe(`${VOICE_NOTE} No adapters were found in the adapters folder.`);
+        expect(voiceNoteText(null, '', 1)).toBe(VOICE_NOTE);
+    });
+
+    it('names the node that shares no voice adapters instead of the local folder, and never uses the local note', () => {
+        const withOwn: any = { ...caps, engines: { yue2: { adapter_note: 'own note.' } } };
+        expect(voiceNoteText(withOwn, NODE, 0)).toBe('Node Studio box shares no voice adapters.');
+        // its voices exist: the policy note, not this node's own text
+        expect(voiceNoteText(withOwn, NODE, 2)).toBe(VOICE_NOTE);
+        // a node with no name falls back to the id prefix; one the report does not know too
+        const unnamed: any = { compute_sources: [{ kind: 'remote_node', node_id: NODE, steps: {}, adapters: [] }] };
+        expect(voiceNoteText(unnamed, NODE, 0)).toBe(`Node ${NODE.slice(0, 20)} shares no voice adapters.`);
+        expect(voiceNoteText(null, NODE, 0)).toBe(`Node ${NODE.slice(0, 20)} shares no voice adapters.`);
     });
 
     it('lets Generate run where the step is shared and says why not elsewhere', () => {

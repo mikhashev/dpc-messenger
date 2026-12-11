@@ -100,7 +100,7 @@ describe('the form picks the engine, YuE2 by default, and Start / Stop act on it
         expect(create).toContain('id="mc-backbone"');
         expect(create).toContain('id="mc-voice"');
         expect(create).toContain('<option value="">None</option>');
-        expect(create).toContain('VOICE_NOTE');
+        expect(create).toContain('voiceNoteText(caps, computeNode, adapters.length)');
         expect(create).toContain('shortCapWarning($musicCreateDraft, caps)');
     });
 

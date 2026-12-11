@@ -3,12 +3,22 @@
 
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
-  import { sendCommand, blockedNodeIds, firewallRulesUpdated } from '$lib/coreService';
+  import { sendCommand, blockedNodeIds, firewallRulesUpdated, getMusicCapabilities } from '$lib/coreService';
   import { unblockPeer } from '$lib/services/blockedPeers';
   import type { CachedPeerRow } from '$lib/utils/cachedPeers';
   import AgentPermissionsPanel from './AgentPermissionsPanel.svelte';
   import InferenceSharingEditor from './InferenceSharingEditor.svelte';
   import type { ComputeRules } from './inferenceSharing';
+  import {
+    MUSIC_STEP_CHOICES,
+    adapterChoices,
+    linesToList,
+    musicRulesForForm,
+    peerWaitProblem,
+    toggleListed,
+    type MusicRules,
+  } from './musicSharing';
+  import type { MusicCapabilities } from '$lib/utils/musicCreate';
   import { confirmAsync } from '$lib/utils/dialog';
   import { logAction } from '$lib/utils/actionLog';
   import { PROVED_CONNECTION_ALLOW_VALUES, provedConnectionEntry, setProvedConnectionRule } from '$lib/fileTransferPermission';
@@ -46,6 +56,8 @@
       send_to_nodes?: string[];
       send_to_groups?: string[];
     };
+    // ADR-054: which music steps a peer may run on this node's engines. Absent = off.
+    music?: MusicRules;
     dpc_agent?: {
       _comment?: string;
       enabled: boolean;
@@ -211,6 +223,13 @@
   let transcriptionSendToNodesText: string = '';
   let transcriptionSendToGroupsText: string = '';
 
+  // Music sharing (ADR-054): the same textarea pattern, plus this node's adapter names from the
+  // music capability report (null until it is read, or when the core cannot answer).
+  let musicAllowNodesText: string = '';
+  let musicAllowGroupsText: string = '';
+  let musicAdaptersText: string = '';
+  let musicCaps: MusicCapabilities | null = null;
+
   // Blocked tab: names for the blocked ids come from the known-peers cache, the same
   // `list_cached_peers` the sidebar reads. The list itself is the `blockedNodeIds` store.
   let blockedNames: Record<string, string> = {};
@@ -343,6 +362,26 @@
     transcriptionSendToGroupsText = (editedRules.transcription.send_to_groups ?? []).join('\n');
   }
 
+  // Sync music string variables with arrays when entering edit mode
+  $: if (editMode && editedRules?.music) {
+    musicAllowNodesText = editedRules.music.allow_nodes.join('\n');
+    musicAllowGroupsText = editedRules.music.allow_groups.join('\n');
+    musicAdaptersText = editedRules.music.adapters.join('\n');
+  }
+
+  // A rules file without `music` shows as off; editing it starts from the defaults.
+  $: musicView = musicRulesForForm(displayRules?.music);
+  $: musicAdapters = adapterChoices(musicCaps, musicView.adapters);
+
+  async function loadMusicCaps() {
+    try {
+      const answer = await getMusicCapabilities();
+      musicCaps = answer.ok ? (answer.data.capabilities ?? null) : null;
+    } catch {
+      musicCaps = null;
+    }
+  }
+
   async function loadRules() {
     try {
       const result = await sendCommand('get_firewall_rules', {});
@@ -371,6 +410,12 @@
       editedRules.transcription.send_to_nodes ??= [];
       editedRules.transcription.send_to_groups ??= [];
     }
+
+    // An absent `music` section starts from its defaults (off); a present one keeps every key.
+    if (editedRules) {
+      editedRules.music = musicRulesForForm(editedRules.music);
+    }
+    loadMusicCaps();
 
     // Initialize agent_profiles if missing (Phase 4)
     if (editedRules && !editedRules.agent_profiles) {
@@ -1677,6 +1722,202 @@
             {:else}
               <p class="empty">Transcription sharing not configured.</p>
             {/if}
+          </div>
+
+          <!-- (8) Music Sharing: block eight of the same tab (ADR-054). An absent
+               `music` section reads as off; editing writes it with the defaults. -->
+          <div class="section subsection">
+            <h4>8. Music Sharing (remote music engines)</h4>
+            <p class="help-text">Allow peers to run music steps on this node's engines. The lists below are the consent: no question is asked per call. A blocked node is refused whatever they say.</p>
+
+            <div class="compute-settings">
+              <div class="setting-item">
+                <label>
+                  {#if editMode && editedRules && editedRules.music}
+                    <input id="music-enabled" name="music-enabled" type="checkbox" bind:checked={editedRules.music.enabled} />
+                  {:else}
+                    <input id="music-enabled-display" name="music-enabled-display" type="checkbox" checked={musicView.enabled} disabled />
+                  {/if}
+                  <strong>Enable Music Sharing</strong>
+                </label>
+              </div>
+
+              {#if musicView.enabled}
+                <div class="subsection">
+                  <h4>Allowed Nodes</h4>
+                  {#if editMode && editedRules && editedRules.music}
+                    <textarea
+                      id="music-allow-nodes"
+                      name="music-allow-nodes"
+                      class="edit-textarea"
+                      rows="3"
+                      placeholder="Enter node IDs (one per line)"
+                      bind:value={musicAllowNodesText}
+                      on:blur={() => {
+                        if (editedRules?.music) {
+                          editedRules.music.allow_nodes = linesToList(musicAllowNodesText);
+                          musicAllowNodesText = editedRules.music.allow_nodes.join('\n');
+                        }
+                      }}
+                    ></textarea>
+                  {:else}
+                    <div class="tags">
+                      {#each musicView.allow_nodes as nodeId}
+                        <span class="tag">{nodeId}</span>
+                      {:else}
+                        <span class="empty-small">No specific nodes allowed</span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+
+                <div class="subsection">
+                  <h4>Allowed Groups</h4>
+                  {#if editMode && editedRules && editedRules.music}
+                    <textarea
+                      id="music-allow-groups"
+                      name="music-allow-groups"
+                      class="edit-textarea"
+                      rows="3"
+                      placeholder="Enter group names (one per line)"
+                      bind:value={musicAllowGroupsText}
+                      on:blur={() => {
+                        if (editedRules?.music) {
+                          editedRules.music.allow_groups = linesToList(musicAllowGroupsText);
+                          musicAllowGroupsText = editedRules.music.allow_groups.join('\n');
+                        }
+                      }}
+                    ></textarea>
+                  {:else}
+                    <div class="tags">
+                      {#each musicView.allow_groups as groupName}
+                        <span class="tag">{groupName}</span>
+                      {:else}
+                        <span class="empty-small">No groups allowed</span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+
+                <div class="subsection">
+                  <h4>Shared Steps</h4>
+                  <p class="help-text">Empty means none. Only <code>yue2.synth</code> runs on another node in this version; the others are reported to peers but cannot be called yet.</p>
+                  {#each MUSIC_STEP_CHOICES as step (step.name)}
+                    <div class="setting-item">
+                      <label>
+                        <input
+                          id={`music-step-${step.name}`}
+                          name={`music-step-${step.name}`}
+                          type="checkbox"
+                          checked={musicView.steps.includes(step.name)}
+                          disabled={!(editMode && editedRules && editedRules.music)}
+                          on:change={(e) => {
+                            if (editedRules?.music) {
+                              editedRules.music.steps = toggleListed(editedRules.music.steps, step.name, e.currentTarget.checked);
+                            }
+                          }}
+                        />
+                        <code>{step.name}</code> - {step.meaning}{step.remote ? ' (runs on another node now)' : ' (not callable yet)'}
+                      </label>
+                    </div>
+                  {/each}
+                </div>
+
+                <div class="subsection">
+                  <h4>Shared Adapters</h4>
+                  <p class="help-text">YuE2 adapters a peer may use. Empty means none. Voice adapters are for local listening only and stay unshared until ticked here.</p>
+                  {#if musicAdapters.reported}
+                    <h5>Instrumental adapter</h5>
+                    {#each musicAdapters.instrumental as adapter (adapter.name)}
+                      <div class="setting-item">
+                        <label>
+                          <input
+                            id={`music-adapter-${adapter.name}`}
+                            name={`music-adapter-${adapter.name}`}
+                            type="checkbox"
+                            checked={adapter.listed}
+                            disabled={!(editMode && editedRules && editedRules.music)}
+                            on:change={(e) => {
+                              if (editedRules?.music) {
+                                editedRules.music.adapters = toggleListed(editedRules.music.adapters, adapter.name, e.currentTarget.checked);
+                              }
+                            }}
+                          />
+                          {adapter.name}
+                        </label>
+                      </div>
+                    {:else}
+                      <span class="empty-small">This node has no instrumental adapter</span>
+                    {/each}
+                    <h5>Voice adapters (for local listening only)</h5>
+                    {#each musicAdapters.voice as adapter (adapter.name)}
+                      <div class="setting-item">
+                        <label>
+                          <input
+                            id={`music-adapter-${adapter.name}`}
+                            name={`music-adapter-${adapter.name}`}
+                            type="checkbox"
+                            checked={adapter.listed}
+                            disabled={!(editMode && editedRules && editedRules.music)}
+                            on:change={(e) => {
+                              if (editedRules?.music) {
+                                editedRules.music.adapters = toggleListed(editedRules.music.adapters, adapter.name, e.currentTarget.checked);
+                              }
+                            }}
+                          />
+                          {adapter.name}
+                        </label>
+                      </div>
+                    {:else}
+                      <span class="empty-small">This node has no voice adapters</span>
+                    {/each}
+                  {:else if editMode && editedRules && editedRules.music}
+                    <textarea
+                      id="music-adapters"
+                      name="music-adapters"
+                      class="edit-textarea"
+                      rows="3"
+                      placeholder="Enter adapter names (one per line); this node's adapter list is not available"
+                      bind:value={musicAdaptersText}
+                      on:blur={() => {
+                        if (editedRules?.music) {
+                          editedRules.music.adapters = linesToList(musicAdaptersText);
+                          musicAdaptersText = editedRules.music.adapters.join('\n');
+                        }
+                      }}
+                    ></textarea>
+                  {:else}
+                    <div class="tags">
+                      {#each musicView.adapters as name}
+                        <span class="tag">{name}</span>
+                      {:else}
+                        <span class="empty-small">No adapters shared</span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+
+                <div class="subsection">
+                  <h4>Longest Call</h4>
+                  <p class="help-text">Seconds one admitted call may run on this node's engines (default 1800).</p>
+                  {#if editMode && editedRules && editedRules.music}
+                    <input
+                      id="music-peer-wait-s"
+                      name="music-peer-wait-s"
+                      type="number"
+                      min="1"
+                      step="1"
+                      bind:value={editedRules.music.peer_wait_s}
+                    />
+                    {#if peerWaitProblem(editedRules.music.peer_wait_s)}
+                      <p class="help-text" role="alert">{peerWaitProblem(editedRules.music.peer_wait_s)}</p>
+                    {/if}
+                  {:else}
+                    <span>{musicView.peer_wait_s} s</span>
+                  {/if}
+                </div>
+              {/if}
+            </div>
           </div>
 
         {:else if selectedTab === 'ai-scopes'}
