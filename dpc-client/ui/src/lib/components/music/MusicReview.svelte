@@ -421,6 +421,7 @@
           {position}
           {duration}
           seekable={!!duration}
+          playing={loaded && rv.playing}
           ariaLabel="Position in take {takeLetter(current)}"
           draft={draftRegion}
           {regionSignal}

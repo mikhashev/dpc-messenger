@@ -311,6 +311,57 @@ export function followPlayhead(view: View, t: number, duration: number, width: n
     return clampView({ start: t - view.span * lead, span: view.span }, duration, width);
 }
 
+/** The view that slides with the playhead: `t` sits at `anchor` (0.5: the centre) of the view,
+ *  kept inside the track, so near either end the playhead leaves the anchor instead. */
+export function slideView(view: View, t: number, duration: number, width: number, anchor = 0.5): View {
+    if (!Number.isFinite(t) || !(duration > 0)) return view;
+    const a = Number.isFinite(anchor) ? clamp(anchor, 0, 1) : 0.5;
+    return clampView({ start: t - view.span * a, span: view.span }, duration, width);
+}
+
+/** How long a position update may be extrapolated: `timeupdate` comes every 15-250 ms, so a
+ *  second of silence means the audio stalled and the playhead must not run on alone. */
+export const MAX_EXTRAPOLATE_S = 1;
+
+/** Where the playhead is `nowMs`, from the last reported position `lastPos` that arrived at
+ *  `lastAtMs` (performance.now() clock): it runs on at `rate` while playing, stands when paused. */
+export function playheadAt(lastPos: number, lastAtMs: number, nowMs: number, playing: boolean, rate = 1): number {
+    if (!Number.isFinite(lastPos)) return 0;
+    if (!playing) return lastPos;
+    const dt = (nowMs - lastAtMs) / 1000;
+    if (!(dt > 0)) return lastPos;
+    const r = Number.isFinite(rate) && rate > 0 ? rate : 1;
+    return lastPos + Math.min(dt, MAX_EXTRAPOLATE_S) * r;
+}
+
+/** A fresh update that lands a little behind the extrapolated playhead is not shown moving
+ *  backwards: the shown time waits for it. A larger step back (a seek, a loop) goes through. */
+export function holdBack(prev: number | null, next: number, tolerance = 0.25): number {
+    if (prev != null && next < prev && prev - next < tolerance) return prev;
+    return next;
+}
+
+/** Whether layers built for a view starting at `builtStart` no longer have room (a quarter of a
+ *  view's width) on the side the view has moved to. */
+export function layerNeedsRebuild(builtStart: number, viewStart: number, span: number, fraction = 0.25): boolean {
+    if (!(span > 0)) return false;
+    return Math.abs(viewStart - builtStart) > span * fraction;
+}
+
+/** Bars of a wide strip: the finer bars where the fetched window `from..to` covers the whole
+ *  bar, else the coarse ones (`coarse` and `fine` are both laid over `strip` bar by bar). */
+export function mergeBars(coarse: readonly Peak[], fine: readonly Peak[], strip: View, from: number, to: number): Peak[] {
+    const n = coarse.length;
+    if (n === 0 || fine.length !== n || !(strip.span > 0)) return coarse.slice();
+    const out: Peak[] = [];
+    for (let i = 0; i < n; i++) {
+        const t0 = strip.start + (i * strip.span) / n;
+        const t1 = strip.start + ((i + 1) * strip.span) / n;
+        out.push(t0 >= from - 1e-6 && t1 <= to + 1e-6 ? fine[i] : coarse[i]);
+    }
+    return out;
+}
+
 /** The x (px) of `t` in a view: not clamped, so a time outside the view is outside 0..width. */
 export function viewTimeToX(t: number, view: View, width: number): number {
     if (!(view.span > 0) || !(width > 0) || !Number.isFinite(t)) return 0;
@@ -393,9 +444,14 @@ export function peakWindowFor(
     view: View,
     duration: number,
     have: { from: number; to: number; span: number } | null,
+    margin = 0,
 ): { from: number; to: number } | null {
     if (!(duration > 0) || !(view.span > 0)) return null;
-    if (have && have.from <= view.start + 1e-6 && have.to >= Math.min(duration, view.start + view.span) - 1e-6
+    // `margin` (in views): a sliding view asks again once less than that much of a view is left
+    // beyond its edges, so the next window arrives before the bars run out.
+    const lo = Math.max(0, view.start - margin * view.span);
+    const hi = Math.min(duration, view.start + view.span * (1 + margin));
+    if (have && have.from <= lo + 1e-6 && have.to >= hi - 1e-6
         && have.span <= view.span * 2 + 1e-9 && have.span >= view.span / 2 - 1e-9) return null;
     return { from: Math.max(0, view.start - view.span), to: Math.min(duration, view.start + 2 * view.span) };
 }

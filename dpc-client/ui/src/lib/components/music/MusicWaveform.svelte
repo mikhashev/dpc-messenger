@@ -14,6 +14,13 @@
   it plays. Spectrogram (S) shows the core's grid (music/spectrogram.py) under the waveform, on
   the same time axis and zoom; red marks over it are columns with clipped samples (abs >= 0.999).
 
+  Follow (zoomed, off by default): instead of turning the page, the window slides with the
+  playhead, which stays at the centre while the bars and the spectrogram scroll under it. `position`
+  arrives every 15-250 ms, so a requestAnimationFrame loop runs the playhead on between updates
+  (`playheadAt`). The bars are built once into layers twice as wide as the view, and a
+  frame only moves the source rectangle of one drawImage; the layers and the fine peaks / spectrogram
+  windows are asked again only when the view has used up a quarter of its margin.
+
   A real range input stays in the DOM, visually hidden while the waveform shows: arrows, Home/End
   and screen readers keep working through it. While the peaks load a skeleton shows; when they
   cannot be made the old slider and marker strip come back with the reason.
@@ -35,6 +42,9 @@
     formatTimeFine,
     fullView,
     hitMarker,
+    holdBack,
+    layerNeedsRebuild,
+    mergeBars,
     isZoomed,
     minSpan,
     needsFinerPeaks,
@@ -43,9 +53,11 @@
     panView,
     peaksForView,
     peakWindowFor,
+    playheadAt,
     resamplePeaks,
     rulerNeedsRedraw,
     seekTarget,
+    slideView,
     tickTimesIn,
     xToTime,
     viewOfRange,
@@ -68,6 +80,15 @@
     tall = !tall;
     try { localStorage.setItem(TALL_KEY, tall ? '1' : '0'); } catch { /* storage closed: session only */ }
   }
+  // Follow (Mike, 2026-12-11: "track window"): the zoomed window slides with the playhead. One label.
+  const FOLLOW_LABEL = 'Follow';
+  const FOLLOW_KEY = 'dpc.music.waveformFollow';
+  let slideOn = $state(typeof localStorage !== 'undefined' && localStorage.getItem(FOLLOW_KEY) === '1');
+  function toggleSlide() {
+    slideOn = !slideOn;
+    slidePaused = false;
+    try { localStorage.setItem(FOLLOW_KEY, slideOn ? '1' : '0'); } catch { /* storage closed: session only */ }
+  }
   let HEIGHT = $derived(tall ? 160 : 72);
   const SPEC_GAP = 4;
   let SPEC_HEIGHT = $derived(tall ? 288 : 96);
@@ -77,6 +98,12 @@
   const GAP_PX = 1;
   const DEFAULT_REGION_S = 4;
   const FETCH_DELAY_MS = 120;
+  // A sliding view asks for finer peaks and spectrogram columns once less than this much of a view
+  // is left beyond its edge (the window asked for holds one view on each side).
+  const SLIDE_ASK_MARGIN = 0.75;
+  // The bars layers of a slide reach this many views beyond each side of the view.
+  const SLIDE_LAYER_MARGIN = 0.5;
+  const OVERVIEW_EVERY_MS = 100;
 
   let {
     trackId = null,
@@ -88,6 +115,7 @@
     draft = null,
     regionSignal = 0,
     spectrogramSignal = 0,
+    playing = false,
     onseek,
     onregion,
     ondraftaway,
@@ -105,6 +133,8 @@
     regionSignal?: number;
     /** Bumped by the parent (the S key outside this view) to toggle the spectrogram. */
     spectrogramSignal?: number;
+    /** The audio is playing: Follow runs the playhead on between the position updates. */
+    playing?: boolean;
     onseek: (seconds: number) => void;
     onregion: (start: number, end: number) => void;
     /** A click landed outside the draft region: the caller may let the draft go. */
@@ -123,6 +153,8 @@
     specWin = null;
     specStatus = 'idle';
     viewState = null;
+    slideStart = null;
+    slidePaused = false;
     follow = true;
     if (!id) {
       status = 'empty';
@@ -160,6 +192,7 @@
   function onSeekCommit(e: Event) {
     const v = parseFloat((e.currentTarget as HTMLInputElement).value);
     scrub = null;
+    slidePaused = false;
     if (Number.isFinite(v)) onseek(v);
   }
 
@@ -169,20 +202,34 @@
   // The seconds the canvas shows: null is the whole track (it follows a refined duration); a
   // zoomed view is kept inside the track as the duration or the width change.
   let viewState = $state<View | null>(null);
-  let view = $derived(viewState && total > 0 ? clampView(viewState, total, width) : fullView(total));
+  // The view the person set (and the one the layers and the fetches follow); while Follow slides,
+  // `slideStart` moves the live view along it every frame without touching them.
+  let committedView = $derived(viewState && total > 0 ? clampView(viewState, total, width) : fullView(total));
+  let slideStart = $state<number | null>(null);
+  let view = $derived(slideStart != null ? { start: slideStart, span: committedView.span } : committedView);
   let zoomed = $derived(isZoomed(view, total));
   let canZoomIn = $derived(total > 0 && width > 0 && view.span > minSpan(total, width) + 1e-9);
   // Whether the view turns its page with the playhead: false after the person scrolls it away.
   let follow = true;
+  // The person scrolled the view away: Follow stops sliding until a seek or the playhead returns.
+  let slidePaused = $state(false);
+  let slideRunning = false;
 
-  function setView(next: View) {
+  function setView(next: View, byHand = false) {
+    if (byHand) slidePaused = true;
+    slideStart = null;
     viewState = isZoomed(next, total) ? next : null;
-    const at = scrub ?? position;
+    const at = headTime();
     follow = at >= next.start && at <= next.start + next.span;
   }
 
+  // Where the playhead is drawn: while Follow slides, the extrapolated time between two updates.
+  function headTime(): number {
+    return scrub ?? (slideRunning && slideAt != null ? slideAt : position);
+  }
+
   function anchorTime(): number {
-    const at = scrub ?? position;
+    const at = headTime();
     if (at >= view.start && at <= view.start + view.span) return at;
     return view.start + view.span / 2;
   }
@@ -195,16 +242,20 @@
   function fit() {
     if (!(total > 0)) return;
     viewState = null;
+    slideStart = null;
+    slidePaused = false;
     follow = true;
   }
 
   function zoomToDraft() {
     if (!draft || !(total > 0)) return;
-    setView(viewOfRange(draft.start, draft.end, total, width));
+    setView(viewOfRange(draft.start, draft.end, total, width), true);
   }
 
   // The playhead turns the page while it plays; a jump (a seek) brings the view back to it.
+  // While Follow slides the view there is no page to turn.
   let lastAt = 0;
+  let wasOutside = false;
   $effect(() => {
     const at = scrub ?? position;
     untrack(() => {
@@ -212,6 +263,13 @@
       lastAt = at;
       if (!isZoomed(view, total)) return;
       const inside = at >= view.start && at <= view.start + view.span;
+      if (jumped) slidePaused = false;
+      if (!inside) wasOutside = true;
+      else if (wasOutside) {
+        wasOutside = false;
+        slidePaused = false;
+      }
+      if (slideRunning) return;
       if (inside || jumped) follow = true;
       if (!follow || inside) return;
       const next = followPlayhead(view, at, total, width);
@@ -226,34 +284,43 @@
   let fineAsk = 0;
   let fineShown = 0;
 
-  $effect(() => {
+  // Asks the core for finer peaks when the view needs them. Sliding, it is called every frame: it
+  // asks only when the window in hand is nearly used up, and never re-arms a request in flight.
+  function askFine() {
     const id = trackId;
     const v = view;
-    const w = width;
     const d = data;
-    untrack(() => {
-      if (fineTimer) clearTimeout(fineTimer);
+    const keep = slideRunning && fineTimer != null;
+    if (fineTimer && !keep) clearTimeout(fineTimer);
+    if (!keep) fineTimer = null;
+    if (!id || !d || !(total > 0) || !isZoomed(v, total)) return;
+    const bars = barCount(width, BAR_PX, GAP_PX);
+    if (!needsFinerPeaks(d.peaks.length, d.duration, v, bars)) return;
+    const want = peakWindowFor(v, total, fine ? { from: fine.from, to: fine.to, span: fine.span } : null, slideRunning ? SLIDE_ASK_MARGIN : 0);
+    if (!want || keep) return;
+    const n = Math.max(50, Math.min(8000, Math.round((bars * (want.to - want.from)) / v.span)));
+    const ask = ++fineAsk;
+    fineTimer = setTimeout(() => {
       fineTimer = null;
-      if (!id || !d || !(total > 0) || !isZoomed(v, total)) return;
-      const bars = barCount(w, BAR_PX, GAP_PX);
-      if (!needsFinerPeaks(d.peaks.length, d.duration, v, bars)) return;
-      const want = peakWindowFor(v, total, fine ? { from: fine.from, to: fine.to, span: fine.span } : null);
-      if (!want) return;
-      const n = Math.max(50, Math.min(8000, Math.round((bars * (want.to - want.from)) / v.span)));
-      const ask = ++fineAsk;
-      fineTimer = setTimeout(() => {
-        loadPeakWindow(id, want.from, want.to, n).then(
-          r => {
-            // A newer answer than the one shown is kept even when the view moved on meanwhile.
-            if (ask > fineShown && id === trackId) {
-              fineShown = ask;
-              fine = { ...r, span: v.span };
-            }
-          },
-          () => {}, // the whole-track peaks stay drawn; the next scroll asks again
-        );
-      }, FETCH_DELAY_MS);
-    });
+      loadPeakWindow(id, want.from, want.to, n).then(
+        r => {
+          // A newer answer than the one shown is kept even when the view moved on meanwhile.
+          if (ask > fineShown && id === trackId) {
+            fineShown = ask;
+            fine = { ...r, span: v.span };
+          }
+        },
+        () => {}, // the whole-track peaks stay drawn; the next scroll asks again
+      );
+    }, FETCH_DELAY_MS);
+  }
+
+  $effect(() => {
+    void trackId;
+    void committedView;
+    void width;
+    void data;
+    untrack(askFine);
   });
 
   // -- spectrogram -----------------------------------------------------------------
@@ -286,37 +353,45 @@
     }
   });
 
-  $effect(() => {
+  function askSpec() {
     const id = trackId;
     const on = spec;
     const v = view;
     const w = width;
-    const ready = status === 'ready';
-    untrack(() => {
-      if (specTimer) clearTimeout(specTimer);
+    const keep = slideRunning && specTimer != null;
+    if (specTimer && !keep) clearTimeout(specTimer);
+    if (!keep) specTimer = null;
+    if (!on || !id || status !== 'ready' || !(total > 0) || !(v.span > 0) || !(w > 0)) return;
+    const want = peakWindowFor(v, total, specWin ? { from: specWin.from, to: specWin.to, span: specWin.span } : null, slideRunning ? SLIDE_ASK_MARGIN : 0);
+    if (!want || keep) return;
+    const cols = spectrogramCols(want.from, want.to, w / v.span);
+    const ask = ++specAsk;
+    if (!specWin) specStatus = 'loading';
+    specTimer = setTimeout(() => {
       specTimer = null;
-      if (!on || !id || !ready || !(total > 0) || !(v.span > 0) || !(w > 0)) return;
-      const want = peakWindowFor(v, total, specWin ? { from: specWin.from, to: specWin.to, span: specWin.span } : null);
-      if (!want) return;
-      const cols = spectrogramCols(want.from, want.to, w / v.span);
-      const ask = ++specAsk;
-      if (!specWin) specStatus = 'loading';
-      specTimer = setTimeout(() => {
-        loadSpectrogram(id, want.from, want.to, cols).then(
-          r => {
-            if (ask <= specShown || id !== trackId) return;
-            specShown = ask;
-            specWin = { ...r, span: v.span };
-            specStatus = 'ready';
-          },
-          (e: unknown) => {
-            if (ask !== specAsk || id !== trackId) return;
-            specReason = e instanceof Error ? e.message : String(e);
-            if (!specWin) specStatus = 'failed';
-          },
-        );
-      }, specWin ? FETCH_DELAY_MS : 0);
-    });
+      loadSpectrogram(id, want.from, want.to, cols).then(
+        r => {
+          if (ask <= specShown || id !== trackId) return;
+          specShown = ask;
+          specWin = { ...r, span: v.span };
+          specStatus = 'ready';
+        },
+        (e: unknown) => {
+          if (ask !== specAsk || id !== trackId) return;
+          specReason = e instanceof Error ? e.message : String(e);
+          if (!specWin) specStatus = 'failed';
+        },
+      );
+    }, specWin ? FETCH_DELAY_MS : 0);
+  }
+
+  $effect(() => {
+    void trackId;
+    void spec;
+    void committedView;
+    void width;
+    void status;
+    untrack(askSpec);
   });
 
   // The grid as an image, once per answer: a canvas `cols` wide and `rows` tall, drawn stretched
@@ -388,9 +463,16 @@
     colorsVersion += 1;
   }
 
-  function makeLayer(color: string, bars: ReturnType<typeof resamplePeaks>, stepPx: number): HTMLCanvasElement {
+  // Follow: the layers hold the view plus SLIDE_LAYER_MARGIN of it on each side, and a frame draws
+  // the part of them that the live view shows (`layerBuiltStart` is the view start they were built at).
+  let layerWide = false;
+  let layerBuiltStart = 0;
+  let layerBuiltSpan = 0;
+  let layerLeftPx = 0;
+
+  function makeLayer(color: string, bars: ReturnType<typeof resamplePeaks>, stepPx: number, cssWidth: number): HTMLCanvasElement {
     const layer = document.createElement('canvas');
-    layer.width = Math.max(1, Math.round(width * dpr));
+    layer.width = Math.max(1, Math.round(cssWidth * dpr));
     layer.height = Math.max(1, Math.round(HEIGHT * dpr));
     const g = layer.getContext('2d');
     if (!g) return layer;
@@ -414,19 +496,37 @@
     const n = barCount(width, BAR_PX, GAP_PX);
     let bars;
     let step;
+    let cssWidth = width;
+    layerWide = false;
     if (!zoomed) {
       bars = resamplePeaks(data.peaks, n);
       // Spread the bars over the full width so the last one ends at the right edge.
       step = bars.length > 1 ? (width - BAR_PX) / (bars.length - 1) : BAR_PX + GAP_PX;
     } else {
       // Zoomed: each bar covers its own slice of time, from the finer window when it covers the view.
-      const end = view.start + view.span;
-      const useFine = fine && fine.peaks.length > 0 && fine.from <= view.start + 1e-6 && fine.to >= Math.min(total, end) - 1e-6;
-      bars = useFine ? peaksForView(fine!.peaks, fine!.from, fine!.to, view, n) : peaksForView(data.peaks, 0, data.duration, view, n);
       step = width / n;
+      if (slideOn) {
+        // Wide layers for Follow: bar-aligned margins, the finer bars wherever the window covers them.
+        const k = Math.ceil(n * SLIDE_LAYER_MARGIN);
+        const all = n + 2 * k;
+        const strip = { start: view.start - (k * view.span) / n, span: (view.span * all) / n };
+        const coarse = peaksForView(data.peaks, 0, data.duration, strip, all);
+        bars = fine && fine.peaks.length > 0
+          ? mergeBars(coarse, peaksForView(fine.peaks, fine.from, fine.to, strip, all), strip, fine.from, fine.to)
+          : coarse;
+        cssWidth = all * step;
+        layerWide = true;
+        layerBuiltStart = view.start;
+        layerBuiltSpan = view.span;
+        layerLeftPx = k * step;
+      } else {
+        const end = view.start + view.span;
+        const useFine = fine && fine.peaks.length > 0 && fine.from <= view.start + 1e-6 && fine.to >= Math.min(total, end) - 1e-6;
+        bars = useFine ? peaksForView(fine!.peaks, fine!.from, fine!.to, view, n) : peaksForView(data.peaks, 0, data.duration, view, n);
+      }
     }
-    layerGrey = makeLayer(colors.unplayed, bars, step);
-    layerPlayed = makeLayer(colors.played, bars, step);
+    layerGrey = makeLayer(colors.unplayed, bars, step, cssWidth);
+    layerPlayed = makeLayer(colors.played, bars, step, cssWidth);
   }
 
   function drawRuler() {
@@ -489,7 +589,7 @@
     g.lineWidth = 1;
     g.strokeRect(Math.round(x0) + 0.5, 0.5, Math.max(3, Math.round(x1 - x0) - 1), OVERVIEW_HEIGHT - 1);
     g.fillStyle = colors.head;
-    g.fillRect(viewTimeToX(scrub ?? position, { start: 0, span: total }, width) - 0.5, 0, 1, OVERVIEW_HEIGHT);
+    g.fillRect(viewTimeToX(headTime(), { start: 0, span: total }, width) - 0.5, 0, 1, OVERVIEW_HEIGHT);
   }
 
   let hoverX = $state<number | null>(null);
@@ -538,11 +638,18 @@
       return;
     }
     if (!layerGrey || !layerPlayed) return;
-    g.drawImage(layerGrey, 0, 0);
-    const at = scrub ?? position;
+    // Not sliding: the layers are the view, drawn as they are. Sliding: the live view's part of them.
+    let sx = 0;
+    if (layerWide && layerBuiltSpan === view.span) {
+      sx = Math.round(((view.start - layerBuiltStart) * (width / view.span) + layerLeftPx) * dpr);
+      sx = Math.max(0, Math.min(layerGrey.width - c.width, sx));
+    }
+    const lw = Math.min(c.width, layerGrey.width);
+    g.drawImage(layerGrey, sx, 0, lw, layerGrey.height, 0, 0, lw, layerGrey.height);
+    const at = headTime();
     const px = viewTimeToX(at, view, width);
     const pw = Math.round(Math.max(0, Math.min(width, px)) * dpr);
-    if (pw > 0) g.drawImage(layerPlayed, 0, 0, pw, layerPlayed.height, 0, 0, pw, layerPlayed.height);
+    if (pw > 0) g.drawImage(layerPlayed, sx, 0, pw, layerPlayed.height, 0, 0, pw, layerPlayed.height);
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     if (specBlock) drawSpectrogram(g);
     const H = stageHeight;
@@ -589,8 +696,16 @@
       g.fillStyle = colors.head;
       g.fillRect(Math.min(width - 2, Math.max(0, px - 1)), 0, 2, H);
     }
-    if (zoomed) drawOverview();
+    if (zoomed) {
+      // The overview is a small map: 10 Hz is enough while the view slides at frame rate.
+      const now = performance.now();
+      if (!slideRunning || now - overviewAt >= OVERVIEW_EVERY_MS) {
+        overviewAt = now;
+        drawOverview();
+      }
+    }
   }
+  let overviewAt = 0;
 
   let raf = 0;
   function schedule() {
@@ -603,7 +718,8 @@
     void status;
     void colorsVersion;
     void canvas;
-    void view;
+    void committedView;
+    void slideOn;
     void fine;
     void stageHeight;
     untrack(() => {
@@ -611,6 +727,59 @@
       drawRuler();
       schedule();
     });
+  });
+
+  // -- Follow: the window slides with the playhead ---------------------------------
+
+  // The last position update and when it arrived: between two updates the playhead is extrapolated.
+  let anchorPos = 0;
+  let anchorAt = 0;
+  let slideAt: number | null = null;
+  let slideRaf = 0;
+
+  $effect(() => {
+    const p = position;
+    void playing;
+    untrack(() => {
+      anchorPos = p;
+      anchorAt = performance.now();
+    });
+  });
+
+  function slideTick() {
+    slideRaf = 0;
+    if (!slideRunning) return;
+    const raw = scrub ?? Math.min(total, playheadAt(anchorPos, anchorAt, performance.now(), playing));
+    slideAt = scrub != null ? raw : holdBack(slideAt, raw);
+    slideStart = slideView(committedView, slideAt, total, width).start;
+    if (!layerWide || layerBuiltSpan !== view.span || layerNeedsRebuild(layerBuiltStart, view.start, view.span)) rebuildLayers();
+    askFine();
+    askSpec();
+    drawRuler();
+    if (raf) {
+      cancelAnimationFrame(raf);
+      raf = 0;
+    }
+    drawFrame();
+    slideRaf = requestAnimationFrame(slideTick);
+  }
+
+  $effect(() => {
+    if (!(slideOn && playing && zoomed && status === 'ready' && !slidePaused && total > 0 && width > 0)) return;
+    slideRunning = true;
+    slideAt = null;
+    slideRaf = requestAnimationFrame(slideTick);
+    return () => {
+      if (slideRaf) cancelAnimationFrame(slideRaf);
+      slideRaf = 0;
+      slideRunning = false;
+      slideAt = null;
+      // Whatever stops the slide leaves the view where it is.
+      if (slideStart != null) {
+        viewState = clampView({ start: slideStart, span: committedView.span }, total, width);
+        slideStart = null;
+      }
+    };
   });
 
   // The ruler is a static offscreen layer drawn from width/data only; it must also follow the
@@ -659,6 +828,7 @@
       mo.disconnect();
       mq?.removeEventListener?.('change', readColors);
       if (raf) cancelAnimationFrame(raf);
+      if (slideRaf) cancelAnimationFrame(slideRaf);
       if (fineTimer) clearTimeout(fineTimer);
       if (specTimer) clearTimeout(specTimer);
     };
@@ -681,7 +851,7 @@
     } else if (zoomed && (e.shiftKey || Math.abs(dx) > Math.abs(dy))) {
       e.preventDefault();
       const px = Math.abs(dx) > Math.abs(dy) ? dx : dy;
-      setView(panView(view, (px / width) * view.span, total, width));
+      setView(panView(view, (px / width) * view.span, total, width), true);
     }
     // A plain vertical wheel scrolls the page, as before.
   }
@@ -789,6 +959,7 @@
     const at = xToT(x);
     if (outsideDraft(at, draft)) ondraftaway?.();
     if (!seekable) return;
+    slidePaused = false;
     onseek(seekTarget(x, comments, total, width, undefined, hitView()));
   }
 
@@ -809,7 +980,7 @@
     const el = e.currentTarget as HTMLElement;
     const r = el.getBoundingClientRect();
     const t = viewXToTime(Math.max(0, Math.min(r.width, e.clientX - r.left)), fullView(total), r.width, total);
-    setView(clampView({ start: t - view.span / 2, span: view.span }, total, width));
+    setView(clampView({ start: t - view.span / 2, span: view.span }, total, width), true);
   }
   function onOverviewDown(e: PointerEvent) {
     if (e.button !== 0 || !zoomed) return;
@@ -957,8 +1128,11 @@
         <button type="button" class="tool" disabled={!zoomed} onclick={() => zoomBy(1 / ZOOM_STEP)} title="Zoom out (−)" aria-label="Zoom out">−</button>
         <button type="button" class="tool" disabled={!canZoomIn} onclick={() => zoomBy(ZOOM_STEP)} title="Zoom in (+); Ctrl or ⌘ + wheel, or pinch, zooms at the pointer" aria-label="Zoom in">+</button>
         <button type="button" class="tool" disabled={!zoomed} onclick={fit} title="Show the whole track (0)">Fit</button>
+        {#if zoomed}<button type="button" class="tool" class:on={slideOn} aria-pressed={slideOn} onclick={toggleSlide}
+          title="The window slides with the playhead while the track plays"
+        >{FOLLOW_LABEL}</button>{/if}
         {#if draft}<button type="button" class="tool" onclick={zoomToDraft} title="Zoom to the selected region">Zoom to selection</button>{/if}
-        {#if zoomed}<span class="hint">×{(total / view.span).toFixed(total / view.span < 10 ? 1 : 0)} · Shift + wheel scrolls</span>{/if}
+        {#if zoomed}<span class="hint">×{(total / committedView.span).toFixed(total / committedView.span < 10 ? 1 : 0)} · Shift + wheel scrolls</span>{/if}
       </span>
     {/if}
     {#if showWave}

@@ -22,6 +22,8 @@ const UI_PREFERENCE_KEYS = new Set([
     'dpc.groupSettings.window',     // GroupSettingsDialog
     'dpc.musicPlayer.window',       // MusicPlayer
     'dpc.musicPlayer.preferences',  // MusicPlayer: shuffle, repeat, volume (never the library)
+    'dpc.music.waveformTall',       // MusicWaveform: Expand, a flag
+    'dpc.music.waveformFollow',     // MusicWaveform: Follow (the window slides with the playhead), a flag
 ]);
 
 // What each allow-listed key may be given, call site by call site. Pinning the
@@ -45,6 +47,8 @@ const UI_PREFERENCE_VALUES: Record<string, string[]> = {
     'dpc.groupSettings.window': ['JSON.stringify(state)'],
     'dpc.musicPlayer.window': ['JSON.stringify(state)'],
     'dpc.musicPlayer.preferences': ['JSON.stringify(prefs)'],
+    'dpc.music.waveformTall': ["tall?'1':'0'"],
+    'dpc.music.waveformFollow': ["slideOn?'1':'0'"],
 };
 
 const sources = import.meta.glob('/src/**/*.{ts,js,svelte}', {

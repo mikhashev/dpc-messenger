@@ -1198,6 +1198,7 @@
                     position={loaded ? p.currentTime : 0}
                     duration={shownDuration}
                     seekable={loaded}
+                    playing={loaded && p.playing}
                     ariaLabel="Position in the track"
                     draft={draftRegion}
                     {regionSignal}
