@@ -112,17 +112,15 @@ _REMOVABLE_ROOTS = {
     "darwin": ("/Volumes",),
 }
 
-# Caller kinds of the last-call record. The ledger's words (`node_ledger.CALLER_KINDS`)
-# plus one for an owner's chat, whose spelling waits on the group naming check:
-# named once here so a rename touches one line.
-OWNER_CHAT_KIND = "owner"
+# Caller kinds of the last-call record: the ledger's words (`node_ledger.CALLER_KINDS`); an
+# owner's chat is the ledger's `owner`, named once here so a rename touches one line.
+OWNER_CHAT_KIND = node_ledger.OWNER_CALLER_KIND
 OWNER_KINDS = ("agent", OWNER_CHAT_KIND)
 # Noted calls kept per alias while they wait for `mark_sent`; older ones are dropped.
 PENDING_PER_ALIAS = 64
 PENDING_DROPPED = "pending call dropped"          # its once-per-launch warning key
 # Every word a record may carry; any other is recorded as None, so a typo never becomes an owner.
-# The ledger's three words plus `owner`, which the ledger refuses.
-SNAPSHOT_CALLER_KINDS = node_ledger.CALLER_KINDS + (OWNER_CHAT_KIND,)
+SNAPSHOT_CALLER_KINDS = node_ledger.CALLER_KINDS
 
 # The off reason of a launch whose folder's disk is missing (unplugged, unmounted).
 FOLDER_MISSING = "folder missing"

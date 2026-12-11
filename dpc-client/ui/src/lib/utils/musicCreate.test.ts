@@ -16,6 +16,13 @@ import {
     shortCapWarning,
     yue2Adapters,
     remoteEngineSources,
+    engineOptionValue,
+    parseEngineOption,
+    computeOf,
+    remoteAdapters,
+    remoteSupport,
+    remoteInstrumentalText,
+    jobNodeText,
     engineCanStart,
     engineCanStop,
     engineStatusText,
@@ -706,9 +713,11 @@ describe('remoteEngineSources (ADR-054 S1: engine on node X)', () => {
                              'acestep.generate': { status: 'shared', state: 'stopped' } }),
         ] };
         expect(remoteEngineSources(caps, 'yue2')).toEqual([
-            { node_id: NODE_A, label: 'Studio box', status: 'shared', state: 'running' },
-            { node_id: NODE_B, label: NODE_B.slice(0, 20), status: 'unavailable', state: 'not_installed' },
+            { node_id: NODE_A, label: 'Studio box', status: 'shared', state: 'running', runnable: true },
+            { node_id: NODE_B, label: NODE_B.slice(0, 20), status: 'unavailable', state: 'not_installed', runnable: false },
         ]);
+        // S2 runs only YuE2 on another node: a shared acestep.generate is listed and not runnable.
+        expect(remoteEngineSources(caps, 'acestep')[0].runnable).toBe(false);
         expect(remoteEngineSources(caps, 'acestep').map(s => s.node_id)).toEqual([NODE_B]);
     });
 
@@ -718,5 +727,50 @@ describe('remoteEngineSources (ADR-054 S1: engine on node X)', () => {
         expect(remoteEngineSources({ compute_sources: [source(NODE_A, {})] }, 'yue2')).toEqual([]);
         expect(remoteEngineSources({ compute_sources: [source(NODE_A, { 'yue2.synth': { status: 'shared' } }, '  ')] },
             'yue2')[0].label).toBe(NODE_A.slice(0, 20));
+    });
+});
+
+describe('Create on another node (ADR-054 S2)', () => {
+    const NODE = 'dpc-node-' + 'c'.repeat(32);
+    const caps = { compute_sources: [
+        { kind: 'local' as const, engines: [] },
+        { kind: 'remote_node' as const, node_id: NODE, name: 'Studio box',
+          steps: { 'yue2.synth': { status: 'shared' as const, state: 'running' }, 'acestep.generate': { status: 'not_shared' as const } },
+          adapters: [{ name: 'inst', kind: 'instrumental' }, { name: 'voice-b', kind: 'voice', note: 'local only' },
+                     { name: 'voice-a', kind: 'voice' }] },
+    ] };
+
+    it('round-trips the engine option value, local and remote, and refuses a value that is not a node', () => {
+        expect(engineOptionValue('yue2')).toBe('yue2');
+        expect(engineOptionValue('yue2', NODE)).toBe(`yue2@${NODE}`);
+        expect(parseEngineOption(`yue2@${NODE}`)).toEqual({ engine: 'yue2', node: NODE });
+        expect(parseEngineOption('acestep')).toEqual({ engine: 'acestep', node: null });
+        expect(parseEngineOption('yue2@somewhere')).toEqual({ engine: 'yue2', node: null });
+    });
+
+    it('sends compute only for a remote engine, and lists that node\'s voices without its instrumental adapter', () => {
+        expect(computeOf({ computeNode: NODE })).toEqual({ kind: 'remote_node', node_id: NODE });
+        expect(computeOf({ computeNode: null })).toBeUndefined();
+        expect(computeOf({})).toBeUndefined();
+        expect(remoteAdapters(caps, NODE).map(a => a.name)).toEqual(['voice-a', 'voice-b']);
+        expect(remoteAdapters(caps, 'dpc-node-other')).toEqual([]);
+    });
+
+    it('lets Generate run where the step is shared and says why not elsewhere', () => {
+        expect(remoteSupport(caps, NODE, 'yue2')).toEqual({ supported: true, reason: '' });
+        expect(remoteSupport(caps, NODE, 'acestep').supported).toBe(false);
+        expect(remoteSupport(caps, 'dpc-node-other', 'yue2').reason).toContain('has not said');
+        const unavailable = { compute_sources: [{ ...caps.compute_sources[1],
+            steps: { 'yue2.synth': { status: 'unavailable' as const, state: 'not_installed' } } }] };
+        expect(remoteSupport(unavailable, NODE, 'yue2').reason).toContain('not_installed');
+    });
+
+    it('says which instrumental adapter the node runs, or that the job is refused without one', () => {
+        expect(remoteInstrumentalText({ instrumental: true }, caps, NODE)).toContain('instrumental adapter inst');
+        expect(remoteInstrumentalText({ instrumental: false }, caps, NODE)).toBe('');
+        const none = { compute_sources: [{ ...caps.compute_sources[1], adapters: [] }] };
+        expect(remoteInstrumentalText({ instrumental: true }, none, NODE)).toContain('refused');
+        expect(jobNodeText({ compute: { kind: 'remote_node', node_id: NODE } }, caps)).toBe('on node Studio box');
+        expect(jobNodeText({ compute: null }, caps)).toBe('');
     });
 });

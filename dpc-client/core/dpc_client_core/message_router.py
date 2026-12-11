@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 #: They are not silenced: the count is carried on a heartbeat instead, so a
 #: reader still sees the traffic flowing and by how much, at 1/500 the
 #: volume. The receiving handler keeps its own progress line.
-BULK_COMMANDS = frozenset({"FILE_CHUNK"})
+BULK_COMMANDS = frozenset({"FILE_CHUNK", "MUSIC_MEDIA_CHUNK"})
 
 #: How many bulk messages pass between heartbeats. The first is always
 #: logged — «did anything arrive at all» is the question a trace is for.

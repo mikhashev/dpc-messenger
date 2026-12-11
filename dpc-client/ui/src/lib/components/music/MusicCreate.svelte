@@ -62,6 +62,13 @@
     vocalLanguageLabel,
     yue2Adapters,
     remoteEngineSources,
+    engineOptionValue,
+    parseEngineOption,
+    computeOf,
+    remoteAdapters,
+    remoteSupport,
+    jobNodeText,
+    remoteInstrumentalText,
     type EngineKey,
     type FormErrors,
     type MusicEngine,
@@ -110,10 +117,13 @@
       ?? caps?.engines?.[selectedEngine]
       ?? null);
   let limits = $derived(limitsFrom(caps, selectedEngine));
-  let support = $derived(fromTextSupport(caps, selectedEngine));
-  let adapters = $derived(yue2Adapters(caps));
+  // ADR-054 S2: the node whose engine runs the job (null: this node's own).
+  let computeNode = $derived<string | null>($musicCreateDraft.computeNode ?? null);
+  let support = $derived(computeNode ? remoteSupport(caps, computeNode, selectedEngine) : fromTextSupport(caps, selectedEngine));
+  let adapters = $derived(computeNode ? remoteAdapters(caps, computeNode) : yue2Adapters(caps));
   let capWarning = $derived(shortCapWarning($musicCreateDraft, caps));
-  let instrumentalNote = $derived(instrumentalChoiceText($musicCreateDraft, caps));
+  let instrumentalNote = $derived(computeNode ? remoteInstrumentalText($musicCreateDraft, caps, computeNode)
+                                               : instrumentalChoiceText($musicCreateDraft, caps));
   let classes = $derived(caps?.take_decisions?.failure_classes ?? []);
   let jobs = $derived(jobsState.jobs);
   let showAllJobs = $state(false);
@@ -218,9 +228,10 @@
   }
 
   function pickEngine(value: string) {
-    const key: EngineKey = value === 'acestep' ? 'acestep' : 'yue2';
+    const { engine: key, node } = parseEngineOption(value);
     noteDraftEngineChosen(true);
-    musicCreateDraft.update(f => formForEngine(f, key, caps));
+    musicCreateDraft.update(f => ({ ...formForEngine(f, key, caps), computeNode: node,
+                                    voice: node !== (f.computeNode ?? null) ? '' : f.voice }));
     errors = {};
     engineError = '';
   }
@@ -244,7 +255,7 @@
     errors = {};
     generating = true;
     try {
-      const a = await proposeFromText(v.params, newKey(), buildCreateRequest($musicCreateDraft));
+      const a = await proposeFromText(v.params, newKey(), buildCreateRequest($musicCreateDraft), computeOf($musicCreateDraft));
       if (!a.ok) {
         errors = { [formFieldOf(a.field)]: a.message };
         return;
@@ -516,15 +527,15 @@
     <div class="form-row">
       <div class="field">
         <label class="field-label" for="mc-engine">Engine</label>
-        <select id="mc-engine" class="list-select" value={selectedEngine} onchange={(e) => pickEngine((e.currentTarget as HTMLSelectElement).value)}
+        <select id="mc-engine" class="list-select" value={engineOptionValue(selectedEngine, computeNode)} onchange={(e) => pickEngine((e.currentTarget as HTMLSelectElement).value)}
           aria-invalid={!!errors.engine} aria-describedby="mc-engine-error">
           {#each ENGINE_CHOICES as choice (choice.key)}
             <option value={choice.key}>{choice.label} — {engineLicenceLabel(caps, choice.key)}{choice.key === defaultEngineOf(caps) ? ' (default)' : ''}</option>
           {/each}
-          <!-- ADR-054 S1: an engine another node shares; Create on it is not built yet. -->
+          <!-- ADR-054: an engine another node shares; S2 runs YuE2 there, the rest is not built yet. -->
           {#each ENGINE_CHOICES as choice (choice.key)}
             {#each remoteEngineSources(caps, choice.key) as src (src.node_id)}
-              <option value="" disabled data-remote-engine={src.node_id}>{choice.label} on node {src.label}{src.status === 'unavailable' ? ` (${src.state ?? 'unavailable'})` : ''} — not yet</option>
+              <option value={engineOptionValue(choice.key, src.node_id)} disabled={!src.runnable} data-remote-engine={src.node_id}>{choice.label} on node {src.label}{src.status === 'unavailable' ? ` (${src.state ?? 'unavailable'})` : ''}{src.runnable || src.status === 'unavailable' ? '' : ' — not yet'}</option>
             {/each}
           {/each}
         </select>
@@ -536,7 +547,7 @@
           <select id="mc-backbone" class="list-select" bind:value={$musicCreateDraft.backbone} onchange={() => clearError('backbone')}
             aria-invalid={!!errors.backbone} aria-describedby="mc-backbone-error">
             {#each BACKBONE_CHOICES as b (b.key)}
-              <option value={b.key} disabled={!backbonePresent(caps, b.key)}>{b.label}{backbonePresent(caps, b.key) ? '' : ' (not installed)'}</option>
+              <option value={b.key} disabled={!computeNode && !backbonePresent(caps, b.key)}>{b.label}{computeNode || backbonePresent(caps, b.key) ? '' : ' (not installed)'}</option>
             {/each}
           </select>
           <p id="mc-backbone-error" class="field-error" role="alert">{errors.backbone ?? ''}</p>
@@ -722,7 +733,7 @@
             {#if job.type === 'edit'}
               <span class="muted tiny">{editJobLine(job)} · {new Date(job.created_at).toLocaleString()}</span>
             {:else}
-              <span class="muted tiny">{job.params?.engine === 'yue2' ? 'YuE2' : 'ACE-Step'} · {job.params?.variants ?? '?'} × {job.params?.duration_s ?? '?'} s{job.params?.seed != null ? ` · seed ${job.params.seed}` : ''}{jobVoiceName(job) ? ` · voice ${jobVoiceName(job)}` : ''} · {new Date(job.created_at).toLocaleString()}</span>
+              <span class="muted tiny">{job.params?.engine === 'yue2' ? 'YuE2' : 'ACE-Step'}{job.compute ? ` ${jobNodeText(job, caps)}` : ''} · {job.params?.variants ?? '?'} × {job.params?.duration_s ?? '?'} s{job.params?.seed != null ? ` · seed ${job.params.seed}` : ''}{jobVoiceName(job) ? ` · voice ${jobVoiceName(job)}` : ''} · {new Date(job.created_at).toLocaleString()}</span>
             {/if}
             {#if job.engine_choice?.reason}<span class="muted tiny">{job.engine_choice.reason}</span>{/if}
           </div>

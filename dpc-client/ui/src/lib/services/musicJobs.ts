@@ -64,6 +64,7 @@ import {
     type DiscardReason,
     type EngineKey,
     type FromTextForm,
+    type JobCompute,
     type MusicCapabilities,
     type MusicEngine,
     type MusicJob,
@@ -313,9 +314,10 @@ export async function proposeEdit(args: Parameters<typeof proposeMusicEdit>[0]):
 
 /** Generate: `propose_music_job {type: generate_from_text}`. The job comes back `queued`,
  *  or `unsupported` with the reason; either way it is in the list. */
-export async function proposeFromText(params: Record<string, any>, idempotencyKey: string, request?: MusicRequest):
+export async function proposeFromText(params: Record<string, any>, idempotencyKey: string, request?: MusicRequest,
+                                      compute?: JobCompute):
         Promise<MusicAnswer<{ job: MusicJob }>> {
-    const a = await proposeMusicJob(FROM_TEXT, params, idempotencyKey, request);
+    const a = await proposeMusicJob(FROM_TEXT, params, idempotencyKey, request, compute);
     if (a.ok) putJob(a.data.job);
     return a;
 }

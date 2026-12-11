@@ -835,6 +835,22 @@ def an_owner_waits_for_the_card(lease: Optional[CardLease] = None) -> bool:
                and waiter.lease is not lease for waiter in list(_LEASE_LINE))
 
 
+def why_a_peer_may_not_have_the_card(lease: CardLease) -> Optional[str]:
+    """Why a peer's request for `lease` would not find the card free now, or None when it would: the
+    rule a door reads before it lets a long peer call stand in no line (ADR-054 Amendment 2, Mike's
+    call 2026-12-11). Not free while an owner's request waits in either line (this lease's own
+    waiters included), while `lease` itself is busy, or while another holder is one a peer may not
+    swap out (`why_a_peer_may_not_swap`: busy, stopping, swap off, or serving the owner a moment ago).
+    `lease` granted and idle is free: the peer uses it as it is. Synchronous and read-only; the words
+    are a peer's and name no alias, chat or holder."""
+    if an_owner_waits_for_the_card():
+        return "a request on this node is waiting for the card"
+    if lease._granted and (lease._draining or lease._busy_for_the_card(lease.state)):
+        return "it is busy"
+    holders = list(_sup._live_claims()) + [(other, other.state) for other in _granted_leases() if other is not lease]
+    return _sup.why_a_peer_may_not_swap(holders)
+
+
 def holders_in_the_way(lease: CardLease) -> List[Dict[str, Any]]:
     """`{"alias", "engine"}` of what keeps `lease`'s earliest waiter from the card, for a client that
     names its wait by holder (the music job's `card_wait`, S4): the holders on the card first (a

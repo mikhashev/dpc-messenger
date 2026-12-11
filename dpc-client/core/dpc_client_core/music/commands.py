@@ -128,7 +128,7 @@ import math
 import os
 import wave
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -143,7 +143,7 @@ from .export import (
     DEFAULT_PRESET, PRESETS, ExportError, ExportSource, MusicExporter, SkippedTrack, default_export_root,
     read_take_sidecar,
 )
-from .jobs import DEFAULT_AGENT_QUEUE_MAX, DEFAULT_TURN_JOBS_MAX, MusicJobError, MusicJobStore
+from .jobs import DEFAULT_AGENT_QUEUE_MAX, DEFAULT_TURN_JOBS_MAX, MusicJobError, MusicJobStore, _now as mp_now
 from .library import DEFAULT_POLL_INTERVAL_S, MusicLibrary, MusicLibraryError
 from .loudness import LoudnessError, measure_loudness, track_loudness
 from .qa import qa_summary
@@ -1125,10 +1125,39 @@ class MusicCommandsMixin:
                     on_job_change=self._music_job_changed, lyrics_get=self._music_stored_lyrics,
                     lyrics_save=self._music_save_take_lyrics, describer=self._music_describe_for_job,
                     auto_align=self._music_auto_align_take,
-                    auto_align_needs_card=self._music_auto_align_needs_card)
+                    auto_align_needs_card=self._music_auto_align_needs_card,
+                    remote_engine=self._music_remote_engine)
             self._music_runner_instance.start()
         except Exception:
             logger.exception("music: the job runner did not start")
+        # ADR-054 D5: no peer's call is live at a start, so nothing in the door's folder is.
+        coordinator = getattr(self, "p2p_coordinator", None)
+        if coordinator is not None and hasattr(coordinator, "sweep_music_calls"):
+            await asyncio.to_thread(coordinator.sweep_music_calls)
+
+    def _music_remote_engine(self, node_id: str) -> Optional[Any]:
+        """Node `node_id`'s engines for a job with a `compute` (ADR-054 S2), or None without a coordinator."""
+        coordinator = getattr(self, "p2p_coordinator", None)
+        if coordinator is None:
+            return None
+        from .remote_engine import RemoteMusicEngine
+        name = (getattr(self, "peer_metadata", {}).get(node_id) or {}).get("name")
+        return RemoteMusicEngine(coordinator, node_id, name=name if isinstance(name, str) else None)
+
+    def _music_compute_check(self, compute: Any) -> Optional[Callable[[dict], tuple]]:
+        """The store's `compute_check` for a job on another node: that node's kept capability report
+        (`peer_music_reports`) decides whether its step and adapters are shared (ADR-054 S2)."""
+        if compute is None:
+            return None
+        from .remote_engine import remote_job_params
+        coordinator = getattr(self, "p2p_coordinator", None)
+        node_id = compute.get("node_id") if isinstance(compute, dict) else None
+        reports = coordinator.peer_music_reports() if coordinator is not None else {}
+        report = reports.get(node_id) if isinstance(node_id, str) else None
+
+        def check(params: dict) -> tuple:
+            return remote_job_params(params, report, str(node_id), at=mp_now())
+        return check
 
     async def stop_music_jobs(self) -> None:
         """Stop the runner and both engine servers; called at shutdown. A job still
@@ -1869,8 +1898,9 @@ class MusicCommandsMixin:
                                 base_version_id: Any = None, comment_id: Any = None, action: Any = None,
                                 region: Any = None, prompt: Any = None,
                                 idempotency_key: Any = None, requested_by: Any = None,
-                                request: Any = None) -> Dict[str, Any]:
-        """Propose a job. `requested_by` (`{kind: "person"|"agent", agent_id?, conversation_id?,
+                                request: Any = None, compute: Any = None) -> Dict[str, Any]:
+        """Propose a job. `compute` (`{kind: "remote_node", node_id}`, ADR-054 S2) runs a
+        `generate_from_text` job's engine step on that node. `requested_by` (`{kind: "person"|"agent", agent_id?, conversation_id?,
         turn_id?}`) says who asks; without it the person does (the UI door sends none). An
         agent's request is limited (`requester_queue_full`, `turn_job_limit`: `[music]
         agent_queue_max`, default 2, and `turn_jobs_max`, default 1, read on every call) and,
@@ -1912,6 +1942,8 @@ class MusicCommandsMixin:
                     if checked.get("repeat"):
                         return {"status": "ok", "job": checked["repeat"]}
                 await self._music_edit_comment(strs, region, requested_by)
+            elif job_type == js.GENERATE_FROM_TEXT and compute is not None:
+                params = {"engine": js.ENGINE_YUE2, **params}   # the other node's engine, never this one's default
             elif job_type == js.GENERATE_FROM_TEXT:
                 params, fallback_reason = await self._resolve_omitted_engine(store, params)
             elif job_type in js.SONG_TYPES:
@@ -1919,9 +1951,10 @@ class MusicCommandsMixin:
                 source = await self._music_edit_source(strs.get("track_id"))
                 strs["base_version_id"] = strs.get("base_version_id") or ORIGINAL_VERSION_ID
                 params = await self._music_song_params(job_type, params, strs.get("track_id"))
+            remote = {"compute": compute, "compute_check": self._music_compute_check(compute)} if compute is not None else {}
             job = await asyncio.to_thread(lambda: store.create_job(
                 job_type, params, region=region, requested_by=requested_by, request=request, source=source,
-                agent_queue_max=queue_max, turn_jobs_max=turn_max, **strs))
+                agent_queue_max=queue_max, turn_jobs_max=turn_max, **remote, **strs))
             if job.get("state") == "queued":
                 self._music_wake_runner()
             self._music_job_changed(job)
@@ -1936,7 +1969,7 @@ class MusicCommandsMixin:
     async def check_music_job(self, type: Any = None, params: Any = None,
                               idempotency_key: Any = None, requested_by: Any = None, track_id: Any = None,
                               action: Any = None, region: Any = None, prompt: Any = None,
-                              request: Any = None) -> Dict[str, Any]:
+                              request: Any = None, compute: Any = None) -> Dict[str, Any]:
         """What `propose_music_job` with these arguments would answer, without making a job, for
         the agent runtime (music tools follow-up 12): `{repeat: job|null, params}`, or the error
         `propose_music_job` would give, and `unsupported` (with the reason) where it would make
@@ -1968,7 +2001,10 @@ class MusicCommandsMixin:
                 return {"status": "ok", **answer}
             edit: Dict[str, Any] = {}
             fallback_reason: Optional[str] = None
-            if job_type == js.GENERATE_FROM_TEXT:
+            if job_type == js.GENERATE_FROM_TEXT and compute is not None:
+                params = {"engine": js.ENGINE_YUE2, **params}
+                edit = {"compute": compute, "compute_check": self._music_compute_check(compute)}
+            elif job_type == js.GENERATE_FROM_TEXT:
                 params, fallback_reason = await self._resolve_omitted_engine(store, params)
             elif job_type in js.SONG_TYPES:
                 params, fallback_reason = await self._resolve_omitted_engine(store, params)

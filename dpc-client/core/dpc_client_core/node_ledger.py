@@ -81,7 +81,10 @@ from .firewall import ISO_4217_CODES, parse_iso_date
 
 log = logging.getLogger(__name__)
 
-CALLER_KINDS = ("agent", "peer", "gateway")
+# `owner`: this node's own person, as a music job they asked for run on another node (ADR-054 S2);
+# a job records that person as `person`, its row as `owner`.
+OWNER_CALLER_KIND = "owner"
+CALLER_KINDS = ("agent", "peer", "gateway", OWNER_CALLER_KIND)
 ROUTES = ("local", "peer")
 COUNTS_SOURCES = ("ours", "engine")
 OUTPUT_INCLUDES_THINKING = ("includes", "excludes", "unknown")

@@ -61,6 +61,14 @@ export interface MusicJob {
     action?: string | null;
     region?: { t_start: number; t_end: number } | null;
     track_id?: string | null;
+    /** ADR-054 S2: the node whose engine runs the job; absent for this node's own engines. */
+    compute?: JobCompute | null;
+}
+
+/** Where a job's engine step runs when not here (core `job_schemas.check_compute`). */
+export interface JobCompute {
+    kind: 'remote_node';
+    node_id: string;
 }
 
 /** What a rule chose for a job from what the job is (core `job_schemas`, `engine_choice`):
@@ -194,8 +202,15 @@ export interface MusicCapabilities {
     actions?: Record<string, { status: string; reason: string }>;
     limits?: { generate_from_text?: Partial<FromTextLimits> & Record<string, any>; edit?: Record<string, any> };
     take_decisions?: { failure_classes?: FailureClass[]; max_reason_text?: number };
-    /** ADR-054 S1: what each connected peer shares, as `remote_node` compute sources. */
-    compute_sources?: ComputeSource[];
+    /** ADR-054: where a music job can run: this node first (`local`), then each connected peer that
+     *  shares a step, as a `remote_node` source. */
+    compute_sources?: (ComputeSource | LocalComputeSource)[];
+}
+
+/** This node's own engines in `compute_sources` (their details are in `engines`). */
+export interface LocalComputeSource {
+    kind: 'local';
+    engines: string[];
 }
 
 /** One step a peer shares (core `peer_report`): `shared`, `not_shared` or `unavailable`, and the
@@ -217,18 +232,88 @@ export interface ComputeSource {
 /** The step an engine generates with on another node (core `GENERATE_STEPS`). */
 const GENERATE_STEPS: Record<EngineKey, string> = { yue2: 'yue2.synth', acestep: 'acestep.generate' };
 
+/** The engines Create can run on another node in this version (ADR-054 S2: `yue2.synth` only). */
+export const REMOTE_RUNNABLE_ENGINES: readonly EngineKey[] = ['yue2'];
+
+function remoteSource(caps: MusicCapabilities | null | undefined, nodeId: string): ComputeSource | null {
+    for (const src of caps?.compute_sources ?? []) {
+        if (src?.kind === 'remote_node' && src.node_id === nodeId) return src;
+    }
+    return null;
+}
+
 /** The peers that offer `key` for generation: shared, or shared but unavailable now (with the
- *  engine's word). A step a peer does not share is never offered (ADR-054 D7). */
+ *  engine's word). A step a peer does not share is never offered (ADR-054 D7). `runnable`: Create
+ *  can run it now (shared, and an engine this version runs on another node). */
 export function remoteEngineSources(caps: MusicCapabilities | null | undefined, key: EngineKey):
-        { node_id: string; label: string; status: PeerStep['status']; state?: string }[] {
+        { node_id: string; label: string; status: PeerStep['status']; state?: string; runnable: boolean }[] {
     const out = [];
     for (const src of caps?.compute_sources ?? []) {
-        const step = src?.steps?.[GENERATE_STEPS[key]];
-        if (src?.kind !== 'remote_node' || !step || (step.status !== 'shared' && step.status !== 'unavailable')) continue;
+        if (src?.kind !== 'remote_node') continue;
+        const step = src.steps?.[GENERATE_STEPS[key]];
+        if (!step || (step.status !== 'shared' && step.status !== 'unavailable')) continue;
         const name = typeof src.name === 'string' && src.name.trim() ? src.name.trim() : src.node_id.slice(0, 20);
-        out.push({ node_id: src.node_id, label: name, status: step.status, state: step.state });
+        out.push({ node_id: src.node_id, label: name, status: step.status, state: step.state,
+                   runnable: step.status === 'shared' && REMOTE_RUNNABLE_ENGINES.includes(key) });
     }
     return out;
+}
+
+/** The Engine select's value: the engine word, or `engine@node` for an engine another node shares. */
+export function engineOptionValue(key: EngineKey, nodeId?: string | null): string {
+    return nodeId ? `${key}@${nodeId}` : key;
+}
+
+/** The engine and the node (null: this node) an Engine select value names. */
+export function parseEngineOption(value: string): { engine: EngineKey; node: string | null } {
+    const at = value.indexOf('@');
+    const word = at < 0 ? value : value.slice(0, at);
+    const node = at < 0 ? '' : value.slice(at + 1);
+    return { engine: word === 'acestep' ? 'acestep' : 'yue2', node: node.startsWith('dpc-node-') ? node : null };
+}
+
+/** The job's `compute` for a form whose engine runs on another node, else undefined. */
+export function computeOf(form: Pick<FromTextForm, 'computeNode'>): JobCompute | undefined {
+    return form.computeNode ? { kind: 'remote_node', node_id: form.computeNode } : undefined;
+}
+
+/** The voice adapters another node shares (its report's, the instrumental one left to the core's rule). */
+export function remoteAdapters(caps: MusicCapabilities | null | undefined, nodeId: string): EngineAdapter[] {
+    const list = (remoteSource(caps, nodeId)?.adapters ?? []).filter(a => a.kind !== 'instrumental');
+    return list.map((a): EngineAdapter => ({ name: a.name, kind: a.kind })).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Whether Generate can run on another node's engine: its step shared now, and an engine this version runs there. */
+export function remoteSupport(caps: MusicCapabilities | null | undefined, nodeId: string, key: EngineKey):
+        { supported: boolean; reason: string } {
+    const src = remoteSource(caps, nodeId);
+    const name = src?.name?.trim() || nodeId.slice(0, 20);
+    if (!src) return { supported: false, reason: `node ${name} has not said which music steps it shares` };
+    if (!REMOTE_RUNNABLE_ENGINES.includes(key)) return { supported: false, reason: `only YuE2 runs on another node in this version` };
+    const step = src.steps?.[GENERATE_STEPS[key]];
+    if (step?.status === 'shared') return { supported: true, reason: '' };
+    return { supported: false, reason: step?.status === 'unavailable'
+        ? `YuE2 on node ${name} cannot run now (${step.state ?? 'unavailable'})` : `node ${name} does not share YuE2` };
+}
+
+/** The line under Instrumental for a job on another node's YuE2 (the core's rule, `remote_engine.remote_job_params`):
+ *  its shared instrumental adapter, or why the job would be refused without one. */
+export function remoteInstrumentalText(form: Pick<FromTextForm, 'instrumental'>, caps: MusicCapabilities | null | undefined,
+                                       nodeId: string): string {
+    if (!form.instrumental) return '';
+    const src = remoteSource(caps, nodeId);
+    const name = src?.name?.trim() || nodeId.slice(0, 20);
+    const adapter = (src?.adapters ?? []).find(a => a.kind === 'instrumental');
+    return adapter ? `Runs on YuE2 on node ${name} with its instrumental adapter ${adapter.name}.`
+        : `Node ${name} does not share its instrumental adapter, so an Instrumental job on its YuE2 is refused.`;
+}
+
+/** "on node X" for a job whose engine ran on another node, from the sources' names; '' for a local job. */
+export function jobNodeText(job: Pick<MusicJob, 'compute'>, caps: MusicCapabilities | null | undefined): string {
+    const node = job.compute?.node_id;
+    if (!node) return '';
+    const name = remoteSource(caps, node)?.name?.trim();
+    return `on node ${name || node.slice(0, 20)}`;
 }
 
 export interface DiscardReason {
@@ -608,6 +693,8 @@ export interface FromTextForm {
     /** acestep only, sung lyrics: the job's `vocal_language`; '' leaves it to the core (read from the lyrics,
      *  else none). */
     vocalLanguage?: string;
+    /** ADR-054 S2: the node whose engine runs the job, or null/absent for this node's own. */
+    computeNode?: string | null;
 }
 
 /** The values of acestep.cpp's `vocal_language` a person can name (core job_schemas.ACESTEP_VOCAL_LANGUAGES

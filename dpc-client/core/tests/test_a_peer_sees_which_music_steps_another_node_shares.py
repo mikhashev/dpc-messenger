@@ -379,7 +379,9 @@ async def test_a_report_round_trips_and_merges_into_the_peers_capabilities(tmp_p
     assert (await peer.request_music_capabilities_from_peer(OWNER, timeout=1))["status"] == "success"
     local = {"schema": "mp.capabilities/1", "engines": {}}
     merged = merge_peer_reports(local, peer.peer_music_reports())
-    [source] = merged["compute_sources"]
+    # S2: this node's own engines come first (`local`), then each peer.
+    local_source, source = merged["compute_sources"]
+    assert local_source == {"kind": "local", "engines": []}
     assert source["kind"] == "remote_node" and source["node_id"] == OWNER and source["name"] == "Studio box"
     assert source["steps"]["yue2.synth"] == {"status": "shared", "state": "running"}
     assert source["steps"]["acestep.generate"] == {"status": "not_shared"}
@@ -393,8 +395,8 @@ def test_merge_orders_sources_by_node_id_and_drops_a_disconnected_peer():
     svc.peer_metadata = {OTHER: {"music_capabilities": report}, OWNER: {"music_capabilities": report},
                          PEER: {"music_capabilities": report}}             # PEER is not connected
     merged = merge_peer_reports({}, coord.peer_music_reports())
-    assert [s["node_id"] for s in merged["compute_sources"]] == sorted([OWNER, OTHER])
-    assert merge_peer_reports({}, {})["compute_sources"] == []
+    assert [s.get("node_id") for s in merged["compute_sources"]] == [None] + sorted([OWNER, OTHER])
+    assert merge_peer_reports({}, {})["compute_sources"] == [{"kind": "local", "engines": []}]
 
 
 def test_the_command_and_the_two_handlers_are_wired():
@@ -510,7 +512,7 @@ async def test_the_ui_command_asks_every_connected_peer_and_answers_the_merged_r
     answer = await service.query_remote_music_capabilities()
     assert answer["status"] == "ok"
     assert sorted(service.p2p_coordinator.asked) == sorted([OWNER, OTHER])
-    assert [s["node_id"] for s in answer["capabilities"]["compute_sources"]] == [OWNER]
+    assert [s.get("node_id") for s in answer["capabilities"]["compute_sources"]] == [None, OWNER]
     assert answer["peers"] == {OWNER: {"status": "success"},
                                OTHER: {"status": "error", "code": REFUSAL_NOT_ALLOWED}}
 

@@ -767,11 +767,26 @@ def _after_propose_hint(job: Dict[str, Any]) -> str:
 @_guarded("music_propose_job")
 def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, params: Any = None,
                       idempotency_key: Optional[str] = None, request: Any = None,
-                      title: Optional[str] = None) -> str:
-    """Propose one music job, after the person approves it."""
+                      title: Optional[str] = None, compute: Any = None) -> str:
+    """Propose one music job, after the person approves it. `compute` runs it on an engine another
+    node shares (a `compute_sources` entry, ADR-054 Amendment 1): the same card asks the person."""
     if type not in (js.GENERATE_FROM_TEXT, EDIT) + js.SONG_TYPES:
         return (f"⚠️ music_propose_job: type must be one of {', '.join((js.GENERATE_FROM_TEXT, EDIT) + js.SONG_TYPES)}; "
                 "nothing was proposed.")
+    if isinstance(compute, str):
+        try:
+            compute = json.loads(compute)
+        except ValueError:
+            return "⚠️ music_propose_job: compute must be {kind, node_id}; nothing was proposed."
+    if compute is not None:
+        if type != js.GENERATE_FROM_TEXT:
+            return ("⚠️ music_propose_job: only a generate_from_text job runs on another node's engine; "
+                    "nothing was proposed.")
+        try:
+            compute = js.check_compute(compute)
+        except js.ParamsError as exc:
+            return f"⚠️ music_propose_job: {exc.message}; nothing was proposed."
+    on_node = {"compute": compute} if compute is not None else {}
     if isinstance(params, str):
         try:
             params = json.loads(params)
@@ -874,7 +889,7 @@ def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, param
     # anyone is asked (follow-up 12, Zcode #68 P2): core's own checks, with no job made.
     checked = _service_call(ctx, "check_music_job", type=type, params=params,
                             idempotency_key=idempotency_key or None, requested_by=who,
-                            request=req_data, **edit_args)
+                            request=req_data, **edit_args, **on_node)
     refused = _error_text(checked, "music_propose_job")
     if refused:
         if not owner_asked:
@@ -907,6 +922,10 @@ def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, param
         about, parts, card = _song_about(type, final), _song_parts(type, final), {"cost": GPU_CARD_COST_LINE}
     else:
         about, parts, card = _approval_about(type, final), _approval_parts(type, final), {"cost": GPU_CARD_COST_LINE}
+    if compute is not None:
+        # The card names the other node, whose GPU the job uses (Amendment 1: the same card as a local job).
+        about = about.replace("Run a music job on the GPU:", f"Run a music job on the GPU of node {compute['node_id']}:", 1)
+        parts = {**parts, "compute": dict(compute)}
     approved, reason = _await_schedule_approval(
         ctx, task_type="music_job", when="now", about=about,
         music=parts, void_on_stop=True,
@@ -923,7 +942,7 @@ def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, param
     _ctx_dict(ctx, "_music_turns")[turn_id] = who["agent_id"]
     answer = _service_call(ctx, "propose_music_job", type=type, params=params,
                            idempotency_key=idempotency_key or None, requested_by=who,
-                           request=req_data, **edit_args)
+                           request=req_data, **edit_args, **on_node)
     refused = _error_text(answer, "music_propose_job")
     if refused:
         if isinstance(answer, dict):
@@ -1920,6 +1939,16 @@ def get_tools() -> List[ToolEntry]:
                                            "kept in exported metadata).",
                         },
                     },
+                },
+                "compute": {
+                    "type": "object",
+                    "description": "Optional, generate_from_text on YuE2 only: run the job on an engine another node "
+                                   "shares, {kind: \"remote_node\", node_id} from music_capabilities "
+                                   "compute_sources (a source whose steps show yue2.synth shared). The person "
+                                   "approves it as a local job; the other node may refuse at once while its own "
+                                   "GPU is busy.",
+                    "properties": {"kind": {"type": "string", "enum": [js.COMPUTE_REMOTE_NODE]},
+                                   "node_id": {"type": "string"}},
                 }},
                ["params"], music_propose_job, timeout_sec=PROPOSE_TOOL_TIMEOUT_S),
         _entry("music_check",

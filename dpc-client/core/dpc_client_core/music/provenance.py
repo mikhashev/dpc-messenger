@@ -448,6 +448,10 @@ def _withhold_for_export(rec: Mapping[str, Any], *, redact_nested: bool = True) 
             if req_copy.get(key) is not None and req_copy[key] != NOT_STORED:
                 req_copy[key] = NODE_ID_WITHHELD
         out["request"] = req_copy
+    # A take made on another node (ADR-054 D8): that node's id goes the way this node's does.
+    for key in ("computed_on", "asserted_by"):
+        if isinstance(out.get(key), Mapping) and out[key].get("node_id") not in (None, NOT_STORED):
+            out[key] = {**copy.deepcopy(dict(out[key])), "node_id": NODE_ID_WITHHELD}
     if redact_nested and isinstance(out.get("mp_provenance"), Mapping):
         out["mp_provenance"] = _withhold_for_export(out["mp_provenance"], redact_nested=False)
     return out
@@ -981,6 +985,9 @@ def build_passport(*, engine: str, identity: Mapping[str, Any], engine_output: M
         "adapters": _names_only(_adapters_list(adapters)),
         "engine_output": {k: engine_output[k] for k in _PASSPORT_ENGINE_OUTPUT if k in engine_output},
     }
+    # The owner's own reading of the licence, by its table: the peer keeps it as `asserted_by` and
+    # computes its own from the names above (ADR-054 D8).
+    passport["licence"] = licence_record(engine, backbone=replay.get("backbone"), adapters=adapters)
     for key in _PASSPORT_REPLAY[engine]:
         if key not in replay:
             continue

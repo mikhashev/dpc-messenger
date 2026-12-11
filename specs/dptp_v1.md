@@ -1,6 +1,6 @@
-# DPTP Specification: D-PC Transfer Protocol v1.19
+# DPTP Specification: D-PC Transfer Protocol v1.20
 
-**Version:** 1.19
+**Version:** 1.20
 **Status:** Draft / PoC
 **Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
@@ -3739,12 +3739,12 @@ applies and lists the receiver. A frame without `group_id` is only logged.
 
 ---
 
-### 3.19 Remote Music (v1.19)
+### 3.19 Remote Music (v1.19, v1.20)
 
 A peer runs its music jobs on its own node and may call another node's music engines one
-step at a time (ADR-054). v1.19 carries only the first part, the capability probe: which
-steps the other node shares with this one. The call itself, its status, cancel, media and
-acknowledgement are later versions.
+step at a time (ADR-054). v1.19 carries the capability probe: which steps the other node
+shares with this one. v1.20 adds one call end to end (below). Cancel, re-fetch and the other
+steps are later versions.
 
 #### MUSIC_CAPABILITIES_REQUEST
 
@@ -3832,6 +3832,145 @@ the sender gives up after its timeout (10 s by default) and shows no steps for t
 `p2p_coordinator.py` (`handle_music_capabilities_request`, `_response`);
 `music/capabilities.py` (`peer_report`, `normalize_peer_report`, `merge_peer_reports`);
 `firewall.py` (`can_request_music`).
+
+---
+
+#### One music call (v1.20)
+
+A peer's job runs on the peer; one of its model-backed steps is one call to the owner's node
+(ADR-054 S2). v1.20 carries one call end to end, for the step `yue2.synth` only: the request,
+its status, the output's passport and media, and the peer's acknowledgement. Cancel,
+idempotency across a restart, re-fetch and the other steps are a later version.
+
+```
+peer                                   owner
+ | MUSIC_CALL_REQUEST ------------------> |  proof, music section, free card, one call per peer, typed rebuild
+ | <------------------- MUSIC_CALL_STATUS |  running (or not_allowed / busy / failed, and the call ends)
+ | <------------------- MUSIC_CALL_RESULT |  passport + media {media_id, bytes, sha256, chunks}
+ | <-------------- MUSIC_MEDIA_CHUNK x N  |  data lane, never a chat line
+ | MUSIC_CALL_ACK ----------------------> |  received / rejected: the owner deletes its copy
+```
+
+#### MUSIC_CALL_REQUEST
+
+```json
+{
+  "command": "MUSIC_CALL_REQUEST",
+  "payload": {
+    "request_id": "550e8400-e29b-41d4-a716-446655440000",
+    "kind": "yue2.synth",
+    "params": {"engine": "yue2", "lyrics": null, "style": "warm lo-fi piano", "duration_s": 60,
+               "backbone": "stock", "cot": "full",
+               "adapters": [{"name": "YuE2-instrumental-cot-full-loras", "music": 1.0, "sound": 1.0}]},
+    "seed": 123456,
+    "variant": 1
+  }
+}
+```
+
+**Fields:**
+- `request_id` (string, required, at most 128 characters): minted by the peer; every later
+  message of the call carries it.
+- `kind` (string, required): the call kind, one of the steps of §3.19's report; v1.20 runs
+  `yue2.synth`.
+- `params` (object, required): the job's typed params, only `engine` (`yue2`), `lyrics` (text,
+  or null for an instrumental), `style`, `duration_s`, `backbone`, `cot`, `adapters`
+  (`[{name, music, sound}]`). Never an engine body, a model file, a step count or a batch size:
+  the owner checks the params with its own rules and builds the engine request itself.
+- `seed` (integer, required): the job's seed; `variant` (integer, required, 1-4): the variant
+  this call makes. The engine runs on the variant's seed, `seed + variant - 1`.
+
+**Receiver (the owner), in this order:** the key proved on this connection (direct TLS),
+before any rule is read, else `not_allowed` with `code` `identity_unproved`; the
+`privacy_rules.json` `music` section admits the sender for this step and every named adapter
+(`blocked_nodes` wins), else `not_allowed` with `code` `not_allowed`, the same words whatever
+the reason; the GPU card free for a guest: no owner's music job queued or running and nothing
+of the owner holding or waiting for the card (an idle holder only on the terms a peer may swap
+it), else `busy` at once with "the owner's GPU is busy, try again later" (the call never waits
+in the card queue); no other call of this sender in flight, else `busy`; then the params,
+else `failed` with `class` `invalid_params`. The call runs under the owner's card lease as a
+peer's request, bounded by `music.peer_wait_s` (default 1800 s). The owner logs no lyrics, style
+or params and keeps no job, take or record of the call.
+
+---
+
+#### MUSIC_CALL_STATUS
+
+```json
+{"command": "MUSIC_CALL_STATUS",
+ "payload": {"request_id": "550e8400-...", "status": "busy",
+             "error": "the owner's GPU is busy, try again later"}}
+```
+
+**Fields:** `request_id`; `status`: `running` (admitted; the output follows), or one that ends
+the call: `not_allowed` (with `code`: `identity_unproved` or `not_allowed`), `busy`, `failed`
+(with `class`: `not_shared`, `invalid_params`, `engine_failed`, `timed_out`, `privacy_check`,
+`cancelled_by_owner`: the owner's Stop or the owner's own job took the engine, a retry may pass);
+`error` (text, never an engine's own message, path or log tail).
+
+---
+
+#### MUSIC_CALL_RESULT
+
+```json
+{"command": "MUSIC_CALL_RESULT",
+ "payload": {"request_id": "550e8400-...",
+             "passport": {"engine": "yue2.cpp", "engine_version": "...", "models": [...],
+                          "adapters": [...], "device": {...}, "engine_output": {...},
+                          "licence": {"key": "...", "non_commercial": true, "components": [...]},
+                          "sent": {...}, "replay": {...}, "lm_seed": 123456, "backbone": "stock"},
+             "media": {"media_id": "9f1c...", "format": "wav", "bytes": 5760044,
+                       "sha256": "sha256:...", "chunk_bytes": 262144, "chunks": 22}}}
+```
+
+**Fields:** `passport`: built from a whitelist (names and hashes, no path, process id, port or
+holder) and checked for private data before it is sent; `licence` is the owner's reading by its
+own table. `media`: the output as the engine wrote it (`format` `wav`, wav24), its size, the
+sha256 of those bytes (the passport's `engine_output.sha256`), and how it is cut.
+
+**Receiver (the peer):** takes it only as the answer to its own call to that node, refuses a
+passport over the provenance size cap or one that fails its own privacy check, and media out of
+bounds (over 256 MiB, a chunk count that does not match), answering MUSIC_CALL_ACK `rejected`.
+It computes the take's licence from its own table and the names in the passport; the owner's
+`licence` is kept beside it as `asserted_by`, never used as the licence.
+
+---
+
+#### MUSIC_MEDIA_CHUNK
+
+```json
+{"command": "MUSIC_MEDIA_CHUNK",
+ "payload": {"request_id": "550e8400-...", "media_id": "9f1c...", "index": 0, "data": "UklGR..."}}
+```
+
+**Fields:** `index` (0-based); `data`: base64 of `chunk_bytes` bytes (the last chunk the rest).
+Sent on the data lane behind chat; no chat history line is written on either side. A chunk out
+of range, repeated or of the wrong length is ignored or ends the call (`rejected`).
+
+---
+
+#### MUSIC_CALL_ACK
+
+```json
+{"command": "MUSIC_CALL_ACK",
+ "payload": {"request_id": "550e8400-...", "media_id": "9f1c...", "status": "received",
+             "sha256": "sha256:..."}}
+```
+
+**Fields:** `status`: `received` (the bytes match `media.sha256`) or `rejected`; `sha256`: what the
+peer computed. **Receiver (the owner):** only from a proved key, only for that sender's own call.
+The owner deletes its copy on either answer, and also when the send fails or no ACK arrives within
+120 s: v1.20 holds no output for a later fetch.
+
+**Older nodes:** a v1.19 node logs MUSIC_CALL_REQUEST as an unknown command and does not answer; the
+peer's call ends at its own bound.
+
+**Source:** `dpc_protocol/protocol.py` (`create_music_call_*`, `create_music_media_chunk`);
+`p2p_coordinator.py` (`handle_music_call_request`, `_serve_music_call`, `handle_music_call_ack`,
+`request_music_call`, `handle_music_call_status`, `handle_music_call_result`,
+`handle_music_media_chunk`); `music/peer_calls.py` (the rebuild, the run, the door's folder);
+`music/remote_engine.py` (the peer's side); `managers/card_lease.py`
+(`why_a_peer_may_not_have_the_card`).
 
 ---
 
@@ -4374,6 +4513,14 @@ DPTP is designed to be extensible. New commands can be added by:
 - **Privacy Rules Format**: Firewall configuration - See `~/.dpc/privacy_rules.json`
 
 ## 9. Changelog
+
+### v1.20 (December 2026)
+- **§3.19 MUSIC_CALL_REQUEST, MUSIC_CALL_STATUS, MUSIC_CALL_RESULT, MUSIC_MEDIA_CHUNK,
+  MUSIC_CALL_ACK** (ADR-054 S2) — one `yue2.synth` call end to end: typed params checked and
+  rebuilt by the owner, admitted only onto a free GPU card (else `busy` at once, Amendment 2),
+  one call per peer, the WAV and its passport sent in hash-checked chunks on the data lane, the
+  owner's copy deleted on the peer's ACK. New `music.peer_wait_s` in `privacy_rules.json`.
+  **Additive:** an older node does not answer a call.
 
 ### v1.19 (December 2026)
 - **§3.19 MUSIC_CAPABILITIES_REQUEST, MUSIC_CAPABILITIES_RESPONSE** (ADR-054 S1) — a peer

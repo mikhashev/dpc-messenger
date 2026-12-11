@@ -60,6 +60,8 @@ MUSIC_STEPS = (
     "yue2.synth", "yue2.transcribe", "yue2.tokenize",
     "describe", "judge",
 )
+# `music.peer_wait_s`: the longest one admitted peer call may run here (ADR-054 Q1, the owner's default).
+MUSIC_PEER_WAIT_S_DEFAULT = 1800
 
 # A node id as dpc_protocol.crypto.generate_node_id writes it: the first 32 hex
 # of the SHA-256 of the public key. A reinstall makes a new key and a new id,
@@ -1002,6 +1004,10 @@ class ContextFirewall:
         self.music_allowed_groups: List[str] = strings('allow_groups')
         self.music_steps: List[str] = [s for s in strings('steps') if s in MUSIC_STEPS]
         self.music_adapters: List[str] = strings('adapters')
+        # How long one admitted call may run on this node's engines (ADR-054 Q1), seconds.
+        wait = music.get('peer_wait_s', MUSIC_PEER_WAIT_S_DEFAULT)
+        self.music_peer_wait_s: int = (wait if isinstance(wait, int) and not isinstance(wait, bool) and wait > 0
+                                       else MUSIC_PEER_WAIT_S_DEFAULT)
         logger.debug("Music sharing settings updated: enabled=%s, allowed_nodes=%d, allowed_groups=%d, steps=%d",
                      self.music_enabled, len(self.music_allowed_nodes),
                      len(self.music_allowed_groups), len(self.music_steps))
@@ -1895,7 +1901,9 @@ class ContextFirewall:
                     "_steps": "The steps shared, from: acestep.generate, acestep.cover, acestep.repaint, yue2.synth, yue2.transcribe, yue2.tokenize, describe, judge. Empty = none.",
                     "steps": [],
                     "_adapters": "YuE2 adapter names shared with peers. Empty = none; voice adapters are for local listening only and stay unshared unless named here.",
-                    "adapters": []
+                    "adapters": [],
+                    "_peer_wait_s": "The longest one admitted call of a peer may run on this node, in seconds.",
+                    "peer_wait_s": MUSIC_PEER_WAIT_S_DEFAULT
                 },
                 "nodes": {
                     "_comment": "Per-node access rules - Most specific, overrides group rules. Add entries like: \"dpc-node-xxxx\": {\"personal.json:profile.*\": \"allow\"}"
@@ -2852,6 +2860,9 @@ class ContextFirewall:
                         if key in music and not (isinstance(music[key], list)
                                                  and all(isinstance(v, str) for v in music[key])):
                             errors.append(f"'music.{key}' must be a list of strings")
+                    wait = music.get('peer_wait_s')
+                    if 'peer_wait_s' in music and (isinstance(wait, bool) or not isinstance(wait, int) or wait <= 0):
+                        errors.append("'music.peer_wait_s' must be a whole number of seconds above 0")
                     steps = music.get('steps') if isinstance(music.get('steps'), list) else []
                     unknown = [s for s in steps if isinstance(s, str) and s not in MUSIC_STEPS]
                     if unknown:

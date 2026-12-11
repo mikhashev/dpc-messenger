@@ -46,6 +46,17 @@ PEER_CALLER_KIND = "peer"
 #: The one refusal of the music door for a peer not admitted (section off, not
 #: listed, or blocked): the same words whatever the reason (ADR-054 D7).
 MUSIC_NOT_ALLOWED_TEXT = "Access denied: this node does not share music with you"
+#: The music door's refusal while anything of the owner holds or waits for the card
+#: (ADR-054 Amendment 2, Mike's call #76): at once, with no line, holder or alias named.
+MUSIC_BUSY_TEXT = "the owner's GPU is busy, try again later"
+#: A peer's second call while its first has not ended (ADR-054 Q1: one call per peer).
+#: Another peer's call holding the card is answered with MUSIC_BUSY_TEXT (Amendment 2).
+MUSIC_ONE_CALL_TEXT = "this node runs one music call of yours at a time, and your previous call has not ended"
+#: The alias a served music call's usage row is written under, by call kind (ADR-054 D6).
+MUSIC_CALL_ALIAS_PREFIX = "music:"
+#: Why the peer's consumed row of a music call has no price (ADR-054 Q4: no tariff now). The
+#: owner's served row is priced 0.0, as a call on its own card: zero is a price, null is unpriced.
+MUSIC_UNPRICED_REASON = "music calls carry no tariff (ADR-054 Q4)"
 
 
 class EffortRefused(ValueError):
@@ -119,6 +130,15 @@ def _taken_out_by_owner_cause(error: BaseException) -> bool:
     return isinstance(refusal, TakenOutOfTheCardQueue) and bool(getattr(refusal, "by_owner_in_map", False))
 
 
+def _music_model_of(passport: Dict[str, Any]) -> Optional[str]:
+    """The model a music call's usage row names: the backbone file the passport lists, else None."""
+    models = passport.get("models") if isinstance(passport, dict) else None
+    for item in models if isinstance(models, list) else []:
+        if isinstance(item, dict) and item.get("role") == "backbone" and isinstance(item.get("file"), str):
+            return item["file"][:128]
+    return None
+
+
 class _PeerLeft(Exception):
     """A peer's transcription whose guest disconnected before the card was its (ADR-052 L13
     point 3): nothing is loaded and no answer is sent."""
@@ -158,6 +178,14 @@ class P2PCoordinator:
         # Music capability requests this node sent, by (peer, request id): only the
         # peer asked may answer its own request (ADR-054 S1).
         self._pending_music_capabilities: Dict[tuple, asyncio.Future] = {}
+        # ADR-054 S2, the owner's side: the request id of each peer's one call in flight, and the
+        # ACK each sent output waits for, by (peer, request id).
+        self._music_calls_in: Dict[str, str] = {}
+        self._music_acks: Dict[tuple, asyncio.Future] = {}
+        self._music_call_folder: Any = None
+        # The peer's side: each call this node made, by (owner, request id): only the node asked
+        # may answer, and its output is taken only as the answer to that request.
+        self._music_calls_out: Dict[tuple, Dict[str, Any]] = {}
 
     def _get_denial_collapser(self) -> RepeatCollapser:
         collapser = self.__dict__.get("_denial_collapser")
@@ -1749,6 +1777,516 @@ class P2PCoordinator:
             if isinstance(report, dict):
                 out[peer_id] = {**report, "name": meta.get("name")}
         return out
+
+    # ─────────────────────────────────────────────────────────────
+    # One music call (ADR-054 S2): the owner's door and the peer's request
+    # ─────────────────────────────────────────────────────────────
+
+    def _music_folder(self) -> Any:
+        """The door's one folder of calls (D5), made on first use."""
+        if self._music_call_folder is None:
+            from .music.peer_calls import PeerCallFolder
+            self._music_call_folder = PeerCallFolder(self.service.settings.dpc_home_dir)
+        return self._music_call_folder
+
+    def sweep_music_calls(self) -> int:
+        """Remove whatever an earlier run left in the door's folder: at a start no call is live (S2
+        keeps none across a restart). Never raises; how many entries went."""
+        try:
+            gone = self._music_folder().sweep()
+        except Exception:
+            logger.warning("Sweeping the music call folder failed", exc_info=True)
+            return 0
+        if gone:
+            logger.info("Removed %d music call file(s) left by an earlier run", gone)
+        return gone
+
+    def _music_card_problem(self, engines: Any, engine: Any) -> Optional[str]:
+        """Why a peer's call may not have the card now (ADR-054 Amendment 2), or None: an owner's
+        music job queued or running, the engine or the other music engine busy, or the lease's own
+        rule (an owner waiting in either line, a busy holder, or one a peer may not swap out)."""
+        from .managers.card_lease import why_a_peer_may_not_have_the_card
+
+        runner = getattr(self.service, "_music_runner_instance", None)
+        pending = getattr(runner, "has_pending_card_jobs", None)
+        if callable(pending) and pending():
+            return "an owner's music job is queued or running"
+        if getattr(engine, "busy", False) or getattr(engine, "state", None) == "starting":
+            return "the engine is busy"
+        if engines.busy_other(getattr(engine, "KEY", "yue2")) is not None:
+            return "the other music engine is busy"
+        return why_a_peer_may_not_have_the_card(engine.card_lease)
+
+    async def _send_music_status(self, peer_id: str, request_id: str, status: str, error: Optional[str] = None,
+                                 code: Optional[str] = None, failure_class: Optional[str] = None) -> None:
+        from dpc_protocol.protocol import create_music_call_status
+        try:
+            await self.p2p_manager.send_message_to_peer(peer_id, create_music_call_status(
+                request_id, status, error=error, code=code, failure_class=failure_class))
+        except Exception as e:
+            logger.error("Error sending music call status to %s: %s", peer_id, e)
+
+    async def handle_music_call_request(self, peer_id: str, payload: Dict[str, Any]) -> None:
+        """MUSIC_CALL_REQUEST: proof first, then the firewall `music` section for this step and its
+        adapters, then a free card (Amendment 2: refused at once, never queued), one call per peer,
+        the typed rebuild (D3), and the call itself (`_serve_music_call`)."""
+        from dpc_protocol.protocol import (MUSIC_CALL_BUSY, MUSIC_CALL_FAILED, MUSIC_CALL_NOT_ALLOWED,
+                                           REFUSAL_NOT_ALLOWED, create_music_call_status)
+        from .music.peer_calls import CallRefused, ENGINE_FAILED, INVALID_PARAMS, rebuild_call
+
+        payload = payload if isinstance(payload, dict) else {}
+        request_id = payload.get("request_id")
+        request_id = request_id if isinstance(request_id, str) and 0 < len(request_id) <= 128 else ""
+        if await self._refuse_unproved_peer(peer_id, request_id, door="music", build_response=create_music_call_status):
+            return
+        kind = payload.get("kind") if isinstance(payload.get("kind"), str) else ""
+        raw = payload.get("params")
+        adapters = raw.get("adapters") if isinstance(raw, dict) else None
+        names = [a.get("name") if isinstance(a, dict) else a for a in adapters] if isinstance(adapters, list) else []
+        names = [n if isinstance(n, str) else repr(n) for n in names]
+        if not self.service.firewall.can_request_music(peer_id, kind, names):
+            # One text for off, unlisted, blocked, an unshared step and an unshared adapter.
+            self._get_denial_collapser().record_and_log(
+                logger, level=logging.WARNING, who=peer_id, surface="p2p", action="music_call",
+                target="music", correlation_id=request_id, outcome="denied", reason="firewall_denied",
+            )
+            await self._send_music_status(peer_id, request_id, MUSIC_CALL_NOT_ALLOWED,
+                                          error=MUSIC_NOT_ALLOWED_TEXT, code=REFUSAL_NOT_ALLOWED)
+            return
+        if not request_id:
+            await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED, error="a call needs a request_id",
+                                          failure_class=INVALID_PARAMS)
+            return
+        try:
+            store = await self.service._music_jobs()
+            engines = self.service._music_engine_set()
+            engine = engines.find("yue2")
+        except Exception:
+            logger.error("The music service did not open for a peer's call", exc_info=True)
+            engines = engine = store = None
+        if engine is None:
+            await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
+                                          error="yue2.cpp is not set up on this node", failure_class=ENGINE_FAILED)
+            return
+        problem = self._music_card_problem(engines, engine)
+        if problem is not None:
+            logger.info("Music call %s of %s refused: the card is not free (%s)", request_id, peer_id, problem)
+            await self._send_music_status(peer_id, request_id, MUSIC_CALL_BUSY, error=MUSIC_BUSY_TEXT)
+            return
+        # The card check above only reads; the card is taken later, after awaits. One call on this
+        # node at a time, whoever's: the check and the mark below share one synchronous stretch, so
+        # two peers asking together cannot both pass (Zcode #82 A).
+        if peer_id in self._music_calls_in:
+            await self._send_music_status(peer_id, request_id, MUSIC_CALL_BUSY, error=MUSIC_ONE_CALL_TEXT)
+            return
+        if self._music_calls_in:
+            logger.info("Music call %s of %s refused: another peer's call holds the card", request_id, peer_id)
+            await self._send_music_status(peer_id, request_id, MUSIC_CALL_BUSY, error=MUSIC_BUSY_TEXT)
+            return
+        self._music_calls_in[peer_id] = request_id
+        try:
+            try:
+                params, body, vseed = await asyncio.to_thread(
+                    rebuild_call, store.capabilities, engine, kind, raw, payload.get("seed"), payload.get("variant"))
+            except CallRefused as exc:
+                await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED, error=exc.message,
+                                              failure_class=exc.failure_class)
+                return
+            await self._serve_music_call(peer_id, request_id, kind, engines, engine, params, body)
+        finally:
+            if self._music_calls_in.get(peer_id) == request_id:
+                del self._music_calls_in[peer_id]
+
+    async def _serve_music_call(self, peer_id: str, request_id: str, kind: str, engines: Any, engine: Any,
+                                params: Dict[str, Any], body: bytes) -> None:
+        """Run one admitted call and hand its output over: the engine under its lease use with the
+        peer mark (L13: the lease grants a peer whose trip fits; a call is one variant), then the
+        passport, the served row (D6), MUSIC_CALL_RESULT and the media chunks, all still under the
+        mark; the folder goes when the peer ACKs, when the send fails, or when no ACK comes."""
+        import json as _json
+        import uuid
+        from dpc_protocol.protocol import (MUSIC_ACK_RECEIVED, MUSIC_CALL_BUSY, MUSIC_CALL_FAILED,
+                                           MUSIC_CALL_RUNNING, create_music_call_result)
+        from .managers.card_lease import LeaseRefusal
+        from .managers.llama_server_supervisor import serving_a_peer
+        from .music import provenance as prov
+        from .music.engine_base import MusicEngineError
+        from .music.peer_calls import (ACK_WAIT_S, CANCELLED_BY_OWNER, ENGINE_FAILED, MEDIA_CHUNK_BYTES,
+                                       MEDIA_FORMAT, MEDIA_MAX_BYTES, PRIVACY_CHECK, TIMED_OUT,
+                                       CallCancelledByOwner, engine_output_of, expected_s_of, run_yue2_synth)
+
+        folder = None
+        key = (peer_id, request_id)
+        wait_s = float(getattr(self.service.firewall, "music_peer_wait_s", 1800) or 1800)
+
+        async def the_peer_is_still_there() -> None:
+            if peer_id not in self.p2p_manager.peers:
+                raise _PeerLeft(peer_id)
+
+        try:
+            folder = await asyncio.to_thread(self._music_folder().new)
+            with serving_a_peer(peer_id):
+                await self._send_music_status(peer_id, request_id, MUSIC_CALL_RUNNING)
+                started_at = datetime.now(timezone.utc)
+                t0 = time.monotonic()
+                try:
+                    async with engine.in_use(f"music call of peer {peer_id}", check=the_peer_is_still_there,
+                                             expected_s=expected_s_of(params)):
+                        out = await run_yue2_synth(engines, engine, params, body, folder, timeout_s=wait_s,
+                                                   check=the_peer_is_still_there)
+                finally:
+                    card_s = max(0.0, time.monotonic() - t0)
+                    engine.card_lease.release_when_empty("a peer's music call ended with no engine running",
+                                                         holds=engine.alive)
+                wav = out["wav"]
+                engine_output = await asyncio.to_thread(engine_output_of, wav, out["latent_sha256"])
+                size = wav.stat().st_size
+                if size <= 0 or size > MEDIA_MAX_BYTES:
+                    raise MusicEngineError("engine_failed", f"the engine's output is {size} bytes")
+                sent = _json.loads(body.decode("utf-8"))
+                device = await asyncio.to_thread(prov.device_identity)
+                passport, _text = prov.build_passport(
+                    engine="yue2.cpp", identity=out["identity"], engine_output=engine_output, device=device,
+                    replay={"sent": sent, "replay": out["replay"], "lm_seed": sent.get("lm_seed"),
+                            "backbone": params.get("backbone") or "stock"})
+                self._record_music_call(peer_id=peer_id, request_id=request_id, kind=kind, passport=passport,
+                                        started_at=started_at, duration_s=card_s)
+                media_id = uuid.uuid4().hex
+                chunks = max(1, -(-size // MEDIA_CHUNK_BYTES))
+                media = {"media_id": media_id, "format": MEDIA_FORMAT, "bytes": size,
+                         "sha256": engine_output["sha256"], "chunk_bytes": MEDIA_CHUNK_BYTES, "chunks": chunks}
+                ack: asyncio.Future = asyncio.get_running_loop().create_future()
+                self._music_acks[key] = ack
+                await self.p2p_manager.send_message_to_peer(
+                    peer_id, create_music_call_result(request_id, passport, media))
+                await self._send_music_media(peer_id, request_id, media_id, wav, chunks)
+                try:
+                    answer = await asyncio.wait_for(ack, timeout=ACK_WAIT_S)
+                except asyncio.TimeoutError:
+                    answer = None
+            outcome = ("delivered" if answer == MUSIC_ACK_RECEIVED else
+                       "rejected by the peer" if answer else f"not acknowledged within {ACK_WAIT_S:g} s")
+            log = logger.info if answer == MUSIC_ACK_RECEIVED else logger.warning
+            log("Music call %s of %s: %s; its output is deleted here", request_id, peer_id, outcome)
+            record_and_log(logger, who=peer_id, surface="p2p", action="music_call", target=kind,
+                           correlation_id=request_id, outcome="ok" if answer == MUSIC_ACK_RECEIVED else "error",
+                           meta={"delivered": answer == MUSIC_ACK_RECEIVED, "card_s": round(card_s, 1)})
+        except _PeerLeft:
+            logger.info("Music call %s dropped: %s left before it ended", request_id, peer_id)
+        except ConnectionError as exc:
+            # The peer is gone mid-send: nothing is held for a later fetch in this version (S3), so the
+            # output goes with the folder below and the peer's call ends at its own bound.
+            logger.warning("Music call %s of %s: the output could not be sent (%s); it is deleted", request_id,
+                           peer_id, exc)
+        except LeaseRefusal as exc:
+            logger.info("Music call %s of %s refused by the card lease: %s", request_id, peer_id, exc)
+            await self._send_music_status(peer_id, request_id, MUSIC_CALL_BUSY, error=MUSIC_BUSY_TEXT)
+        except asyncio.TimeoutError:
+            logger.warning("Music call %s of %s ran past its %g s", request_id, peer_id, wait_s)
+            await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
+                                          error=f"the call did not finish within {wait_s:g} s", failure_class=TIMED_OUT)
+        except CallCancelledByOwner as exc:
+            # The owner's Stop, or a restart for the owner's own job: the engine is fine and a retry may
+            # pass, so the peer is not told it failed (Zcode #82 B; D7).
+            logger.info("Music call %s of %s cancelled on this node: %s", request_id, peer_id, exc)
+            await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
+                                          error="the owner of this node took the engine, try again later",
+                                          failure_class=CANCELLED_BY_OWNER)
+        except prov.PrivacyError as exc:
+            logger.error("Music call %s of %s: the passport failed the privacy check (%s)", request_id, peer_id, exc)
+            await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
+                                          error="the output's passport could not be sent", failure_class=PRIVACY_CHECK)
+        except MusicEngineError as exc:
+            # The engine's own words may hold a path, and its log tail the peer's text: the first line is
+            # logged here (the engine's log keeps the rest, D5), nothing of it is sent.
+            logger.warning("Music call %s of %s failed in yue2.cpp (%s): %s", request_id, peer_id, exc.code,
+                           str(exc.message).splitlines()[0][:200] if exc.message else "")
+            await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
+                                          error="yue2.cpp failed on this node", failure_class=ENGINE_FAILED)
+        except Exception as exc:
+            logger.error("Music call %s of %s failed: %s", request_id, peer_id, exc, exc_info=True)
+            await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
+                                          error="the call failed on this node", failure_class=ENGINE_FAILED)
+        finally:
+            self._music_acks.pop(key, None)
+            if folder is not None:
+                await asyncio.to_thread(self._music_folder().remove, folder)
+
+    async def _send_music_media(self, peer_id: str, request_id: str, media_id: str, path: Any, chunks: int) -> None:
+        """The output in MUSIC_MEDIA_CHUNK frames, on the data lane behind chat where the connection has one
+        (send_lanes.py); never a chat history line (D3)."""
+        import base64
+        from dpc_protocol.protocol import create_music_media_chunk
+        from .music.peer_calls import MEDIA_CHUNK_BYTES
+
+        on_data_lane = getattr(type(self.p2p_manager), "send_data_window", None) is not None
+        with open(path, "rb") as fh:
+            for index in range(chunks):
+                data = fh.read(MEDIA_CHUNK_BYTES)
+                frame = create_music_media_chunk(request_id, media_id, index, base64.b64encode(data).decode("ascii"))
+                if on_data_lane:
+                    result = await self.p2p_manager.send_data_window(peer_id, [frame], still_sending=lambda: True,
+                                                                     drain_timeout_s=60.0)
+                    if result.frames != 1:
+                        raise ConnectionError(f"chunk {index} of a music call did not leave for {peer_id}")
+                else:
+                    await self.p2p_manager.send_message_to_peer(peer_id, frame)
+
+    def _record_music_call(self, *, peer_id: str, request_id: str, kind: str, passport: Dict[str, Any],
+                           started_at: datetime, duration_s: float) -> None:
+        """One served row per call (ADR-054 D6): the peer's, on this node's card, no tokens, no
+        tariff (Q4); the card costs this node nothing in no currency, as a local engine's call."""
+        from .p2p_manager import peer_proof
+
+        proved, connection_type = peer_proof(getattr(self.p2p_manager, "peers", None), peer_id)
+        try:
+            row = usage_row(
+                request_id=request_id, caller=peer_id, caller_kind=PEER_CALLER_KIND,
+                alias=MUSIC_CALL_ALIAS_PREFIX + kind, model=_music_model_of(passport), route="local",
+                prompt_tokens=None, completion_tokens=None, thinking_tokens=None, counts_source="ours",
+                started_at=started_at, duration_s=duration_s, billing="subscription", cost_amount=0.0,
+                peer_proved=proved, peer_connection_type=connection_type,
+            )
+        except Exception:
+            logger.error("Usage row for music call %s of %s was not built", request_id, peer_id, exc_info=True)
+            return
+        (self._ledger or default_ledger()).append(row)
+
+    async def handle_music_call_ack(self, peer_id: str, payload: Dict[str, Any]) -> None:
+        """MUSIC_CALL_ACK: the peer has its output (or refused it); the call that waits for it ends
+        and its folder goes. Only from a proved key, and only for that peer's own call."""
+        from .p2p_manager import peer_proof
+
+        payload = payload if isinstance(payload, dict) else {}
+        if peer_proof(getattr(self.p2p_manager, "peers", None), peer_id)[0] is not True:
+            logger.warning("Music call ACK from %s ignored: its key is not proved on this connection", peer_id)
+            return
+        ack = self._music_acks.get((peer_id, payload.get("request_id")))
+        if ack is None:
+            logger.debug("Music call ACK from %s answers no call of its own; ignored", peer_id)
+            return
+        status = payload.get("status")
+        if not ack.done():
+            ack.set_result(status if isinstance(status, str) else "rejected")
+
+    # -- the peer's side ------------------------------------------------------------------
+
+    async def request_music_call(self, peer_id: str, *, kind: str, params: Dict[str, Any], seed: int, variant: int,
+                                 dest: Any, timeout_s: float, check: Optional[Any] = None,
+                                 requested_by: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Make one music call on `peer_id`'s engines and take its output into `dest`:
+        `{status: "success", passport, path, bytes}` or `{status: "error", error, call_status?, code?, class?}`.
+        `timeout_s` bounds the whole call (`peer_wait_s`); `check` is awaited about once a second and
+        may raise to give up (the person's Cancel: the owner finishes and deletes its copy unACKed)."""
+        import uuid
+        from pathlib import Path as _Path
+        from dpc_protocol.protocol import create_music_call_request
+        from .p2p_manager import peer_proof
+
+        if peer_id not in self.p2p_manager.peers:
+            return {"status": "error", "error": f"node {peer_id} is not connected"}
+        if peer_proof(self.p2p_manager.peers, peer_id)[0] is not True:
+            # Its output becomes a take that names it (`computed_on`): only a proved key may be named.
+            return {"status": "error", "error": f"node {peer_id} is not on a connection whose key is proved "
+                                                "(direct TLS); music calls go only there"}
+        request_id = str(uuid.uuid4())
+        key = (peer_id, request_id)
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        dest = _Path(dest)
+        self._music_calls_out[key] = {"future": future, "dest": dest, "media": None, "received": set(),
+                                      "passport": None, "finishing": False}
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + float(timeout_s)
+        started_at = datetime.now(timezone.utc)
+        t0 = time.monotonic()
+        answer: Optional[Dict[str, Any]] = None
+        try:
+            await self.p2p_manager.send_message_to_peer(
+                peer_id, create_music_call_request(request_id, kind, params, seed, variant))
+            while not future.done():
+                left = deadline - loop.time()
+                if left <= 0:
+                    answer = {"status": "error", "error": f"node {peer_id} did not finish the call within "
+                                                          f"{float(timeout_s):g} s"}
+                    return answer
+                await asyncio.wait({future}, timeout=min(1.0, left))
+                if check is not None and not future.done():
+                    await check()
+            answer = future.result()
+            if answer.get("status") == "success":
+                self._record_consumed_music_call(peer_id=peer_id, request_id=request_id, kind=kind,
+                                                 passport=answer.get("passport") or {}, started_at=started_at,
+                                                 duration_s=max(0.0, time.monotonic() - t0),
+                                                 requested_by=requested_by)
+            return answer
+        finally:
+            self._music_calls_out.pop(key, None)
+            if answer is None or answer.get("status") != "success":
+                with contextlib.suppress(OSError):
+                    dest.unlink(missing_ok=True)
+
+    def _record_consumed_music_call(self, *, peer_id: str, request_id: str, kind: str, passport: Dict[str, Any],
+                                    started_at: datetime, duration_s: float,
+                                    requested_by: Optional[Dict[str, Any]]) -> None:
+        """The consumed row of a music call (ADR-054 D6, `route` peer, `served_by` the owner, unpriced
+        per Q4): under the agent that asked for the job, or, for a job this node's person asked for
+        (`person` in the job), as caller kind `owner` with no caller id."""
+        from .node_ledger import OWNER_CALLER_KIND
+        from .p2p_manager import peer_proof
+
+        who = requested_by if isinstance(requested_by, dict) else {}
+        by_agent = who.get("kind") == "agent" and bool(who.get("agent_id"))
+        proved, connection_type = peer_proof(getattr(self.p2p_manager, "peers", None), peer_id)
+        try:
+            row = usage_row(
+                request_id=request_id, caller=str(who["agent_id"]) if by_agent else None,
+                caller_kind="agent" if by_agent else OWNER_CALLER_KIND,
+                alias=MUSIC_CALL_ALIAS_PREFIX + kind, model=_music_model_of(passport), route="peer",
+                prompt_tokens=None, completion_tokens=None, thinking_tokens=None, counts_source="ours",
+                started_at=started_at, duration_s=duration_s, billing="subscription",
+                cost_unpriced_reason=MUSIC_UNPRICED_REASON, served_by=peer_id,
+                conversation_id=who.get("conversation_id") if isinstance(who.get("conversation_id"), str) else None,
+                peer_proved=proved, peer_connection_type=connection_type,
+            )
+        except Exception:
+            logger.error("Usage row for music call %s on %s was not built", request_id, peer_id, exc_info=True)
+            return
+        (self._ledger or default_ledger()).append(row)
+
+    async def handle_music_call_status(self, peer_id: str, payload: Dict[str, Any]) -> None:
+        """MUSIC_CALL_STATUS from the node asked: `running` is noted; a refusal or a failure ends the call."""
+        from dpc_protocol.protocol import MUSIC_CALL_RUNNING, MUSIC_CALL_STATUSES
+
+        payload = payload if isinstance(payload, dict) else {}
+        entry = self._music_calls_out.get((peer_id, payload.get("request_id")))
+        if entry is None:
+            logger.debug("Music call status from %s answers no call of ours; ignored", peer_id)
+            return
+        status = payload.get("status")
+        if status not in MUSIC_CALL_STATUSES:
+            return
+        if status == MUSIC_CALL_RUNNING:
+            entry["running"] = True
+            return
+        error = payload.get("error") if isinstance(payload.get("error"), str) else status
+        out: Dict[str, Any] = {"status": "error", "call_status": status, "error": error[:300]}
+        for field in ("code", "class"):
+            if isinstance(payload.get(field), str):
+                out[field] = payload[field][:64]
+        if not entry["future"].done():
+            entry["future"].set_result(out)
+
+    def _end_music_call_out(self, entry: Dict[str, Any], result: Dict[str, Any]) -> None:
+        if not entry["future"].done():
+            entry["future"].set_result(result)
+
+    async def handle_music_call_result(self, peer_id: str, payload: Dict[str, Any]) -> None:
+        """MUSIC_CALL_RESULT: the passport and the media its chunks come in, taken only for a call of
+        ours to that node; a passport that fails the privacy check or media out of bounds ends the call."""
+        import re
+        from dpc_protocol.protocol import MUSIC_ACK_REJECTED, create_music_call_ack
+        from .music import provenance as prov
+        from .music.peer_calls import MEDIA_FORMAT, MEDIA_MAX_BYTES
+
+        payload = payload if isinstance(payload, dict) else {}
+        entry = self._music_calls_out.get((peer_id, payload.get("request_id")))
+        if entry is None or entry["media"] is not None:
+            logger.debug("Music call result from %s answers no call of ours waiting for one; ignored", peer_id)
+            return
+        passport, media = payload.get("passport"), payload.get("media")
+        problem = None
+        if not isinstance(passport, dict) or not isinstance(media, dict):
+            problem = "the result has no passport or media"
+        else:
+            size, chunk, chunks = media.get("bytes"), media.get("chunk_bytes"), media.get("chunks")
+            if not (isinstance(media.get("media_id"), str) and 0 < len(media["media_id"]) <= 64
+                    and media.get("format") == MEDIA_FORMAT
+                    and isinstance(size, int) and not isinstance(size, bool) and 0 < size <= MEDIA_MAX_BYTES
+                    and isinstance(chunk, int) and not isinstance(chunk, bool) and 0 < chunk <= 4 * 1024 * 1024
+                    and chunks == -(-size // chunk)
+                    and isinstance(media.get("sha256"), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", media["sha256"])):
+                problem = "the media it announces is out of bounds"
+            else:
+                try:
+                    text = prov.compact_json(passport)
+                    if len(text.encode("utf-8")) > prov.MAX_BYTES:
+                        problem = "its passport is too large"
+                    else:
+                        prov.check_privacy(text)
+                except prov.PrivacyError:
+                    problem = "its passport failed the privacy check"
+                except (TypeError, ValueError):
+                    problem = "its passport is not JSON"
+        if problem:
+            logger.warning("Music call result from %s refused: %s", peer_id, problem)
+            media_id = media.get("media_id") if isinstance(media, dict) and isinstance(media.get("media_id"), str) else ""
+            with contextlib.suppress(Exception):
+                await self.p2p_manager.send_message_to_peer(
+                    peer_id, create_music_call_ack(payload["request_id"], media_id[:64], MUSIC_ACK_REJECTED))
+            self._end_music_call_out(entry, {"status": "error", "error": f"node {peer_id} sent an output this node "
+                                                                         f"refused: {problem}"})
+            return
+        try:
+            entry["dest"].parent.mkdir(parents=True, exist_ok=True)
+            with open(entry["dest"], "wb") as fh:
+                fh.truncate(size)
+        except OSError as exc:
+            self._end_music_call_out(entry, {"status": "error", "error": f"the output could not be written here: {exc}"})
+            return
+        entry["passport"], entry["media"] = passport, dict(media)
+
+    async def handle_music_media_chunk(self, peer_id: str, payload: Dict[str, Any]) -> None:
+        """MUSIC_MEDIA_CHUNK: one piece of an announced output, written at its place; the last one is
+        checked against the announced hash and answered with MUSIC_CALL_ACK."""
+        import base64
+        import binascii
+        from dpc_protocol.protocol import MUSIC_ACK_RECEIVED, MUSIC_ACK_REJECTED, create_music_call_ack
+        from .music.runner import _file_sha256
+
+        payload = payload if isinstance(payload, dict) else {}
+        request_id = payload.get("request_id")
+        entry = self._music_calls_out.get((peer_id, request_id))
+        media = entry.get("media") if entry is not None else None
+        if media is None or payload.get("media_id") != media["media_id"] or entry["finishing"]:
+            return
+        index = payload.get("index")
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < media["chunks"] \
+                or index in entry["received"]:
+            return
+        try:
+            data = base64.b64decode(payload.get("data") or "", validate=True)
+        except (binascii.Error, ValueError, TypeError):
+            data = None
+        want = media["chunk_bytes"] if index < media["chunks"] - 1 else media["bytes"] - index * media["chunk_bytes"]
+        if data is None or len(data) != want:
+            logger.warning("Music call %s from %s: chunk %s is malformed; the output is refused", request_id,
+                           peer_id, index)
+            entry["finishing"] = True
+            with contextlib.suppress(Exception):
+                await self.p2p_manager.send_message_to_peer(
+                    peer_id, create_music_call_ack(request_id, media["media_id"], MUSIC_ACK_REJECTED))
+            self._end_music_call_out(entry, {"status": "error", "error": f"node {peer_id} sent a malformed chunk"})
+            return
+        with open(entry["dest"], "r+b") as fh:
+            fh.seek(index * media["chunk_bytes"])
+            fh.write(data)
+        entry["received"].add(index)
+        if len(entry["received"]) < media["chunks"]:
+            return
+        entry["finishing"] = True
+        sha = await asyncio.to_thread(_file_sha256, entry["dest"])
+        ok = sha == media["sha256"]
+        try:
+            await self.p2p_manager.send_message_to_peer(peer_id, create_music_call_ack(
+                request_id, media["media_id"], MUSIC_ACK_RECEIVED if ok else MUSIC_ACK_REJECTED, sha))
+        except Exception as e:
+            logger.warning("Music call %s: the ACK to %s was not sent: %s", request_id, peer_id, e)
+        if ok:
+            self._end_music_call_out(entry, {"status": "success", "passport": entry["passport"],
+                                             "path": entry["dest"], "bytes": media["bytes"]})
+        else:
+            self._end_music_call_out(entry, {"status": "error", "error": f"the output from node {peer_id} does not "
+                                                                         "match its hash"})
 
     # ─────────────────────────────────────────────────────────────
     # File transfer coordination (Phase C Step 5 Batch 2)

@@ -176,6 +176,7 @@ logger = logging.getLogger(__name__)
 LM_PAYLOAD = "lm.request.json"
 LM_RESULT_PAYLOAD = "lm.result.json"
 SYNTH_PAYLOAD = "synth.request.json"
+REMOTE_CALL_PAYLOAD = "remote_call.request.json"   # a job on another node: the typed call it sends (ADR-054 S2)
 EDIT_PAYLOAD = "edit.request.json"
 SOURCE_PEAKS_PAYLOAD = "source.peaks.json"   # the source's one measurement, kept with the job (follow-up 22)
 EDIT_SCHEMA = "dpc.region-edit/1"
@@ -620,8 +621,12 @@ class MusicJobRunner:
         describer: Optional[Callable[[Path, Optional[str], float, Path], Awaitable[Dict[str, Any]]]] = None,
         auto_align: Optional[Callable[..., Awaitable[Any]]] = None,
         auto_align_needs_card: Optional[Callable[[], Any]] = None,
+        remote_engine: Optional[Callable[[str], Any]] = None,
     ):
         self.store = store
+        # Another node's engine by node id (`remote_engine.RemoteMusicEngine`), for a job with a
+        # `compute` (ADR-054 S2); None: such a job is refused.
+        self._remote_engine = remote_engine
         # A `MusicEngines`, a mapping of engine word to supervisor, or one supervisor.
         self.engines = MusicEngines.of(engines)
         self._library = library
@@ -765,6 +770,20 @@ class MusicJobRunner:
                 return True
         return False
 
+    def has_pending_card_jobs(self) -> bool:
+        """True when a job of this node's own engines is queued or running: a job whose engine step
+        runs on another node (`compute`) does not hold this node's card (ADR-054 S2)."""
+        def local(job: Optional[Mapping[str, Any]]) -> bool:
+            return job is not None and not job.get("compute")
+        if self.current_job_id is not None:
+            try:
+                if local(self.store.get_job(self.current_job_id)):
+                    return True
+            except MusicJobError:
+                pass
+        return any(local(job) and self.runs(job) and job.get("id") not in self._skipped
+                   for job in self.store.list_jobs(states=[js.QUEUED, js.RUNNING]))
+
     @staticmethod
     def runs(job: Mapping[str, Any]) -> bool:
         """Whether this runner runs a job of this kind: `generate_from_text`, the song types
@@ -885,6 +904,9 @@ class MusicJobRunner:
                 return
             if job["type"] in js.SONG_TYPES:
                 await song_jobs.run_song_job(self, job)
+                return
+            if job.get("compute"):
+                await self._run_remote(job)
                 return
             started = False
             try:
@@ -1406,9 +1428,11 @@ class MusicJobRunner:
                          engine_choice: Optional[Mapping[str, Any]] = None,
                          title: Optional[str] = None,
                          requested_by: Optional[Mapping[str, Any]] = None,
-                         job_request: Optional[Mapping[str, Any]] = None) -> None:
+                         job_request: Optional[Mapping[str, Any]] = None,
+                         remote: Optional[Mapping[str, Any]] = None) -> None:
         # The engine's replay request carries the seeds it consumed; ours were explicit, so
-        # they agree, but the record keeps what the engine says it used.
+        # they agree, but the record keeps what the engine says it used. `remote` is a take made on
+        # another node (`remote_engine.remote_take_facts`): its device, backbone and the two facts it adds.
         v_seed = _int_or(replay.get("seed"), sent["seed"])
         v_lm_seed = _int_or(replay.get("lm_seed"), sent["lm_seed"])
         if (v_seed, v_lm_seed) != (sent["seed"], sent["lm_seed"]):
@@ -1418,14 +1442,22 @@ class MusicJobRunner:
         abc = str(replay.get("abc") or "")
         version = identity.get("version") or ""
         backbone = params.get("backbone") or js.YUE2_BACKBONE_DEFAULT
+        if remote is not None:
+            backbone = remote["backbone"]   # what the node says it ran: the licence is read from it
         adapters = identity.get("adapters") or []
         adapter_text = ", ".join(f"{a.get('name')} music {(a.get('music') or {}).get('scale')} "
                                  f"sound {(a.get('sound') or {}).get('scale')}" for a in adapters) or "none"
         def make_record(facts: Dict[str, Any]) -> Dict[str, Any]:
-            return prov.build_yue2_record(
+            if remote is not None:
+                facts = {**facts, "device": remote["device"]}
+            rec = prov.build_yue2_record(
                 job_id=job_id, variant=variant, params=params, identity=identity, sent=sent, replay=replay,
                 seed=seed, variant_seed=v_seed, lm_seed=v_lm_seed, backbone=backbone, payloads=payloads,
                 engine_choice=engine_choice, requested_by=requested_by, job_request=job_request, **facts)
+            if remote is not None:
+                rec["computed_on"] = dict(remote["computed_on"])
+                rec["asserted_by"] = dict(remote["asserted_by"])
+            return rec
 
         await self._store_take(
             job_id, params, out_dir, slug, variant, multipart, start, end, latent_sha=latent_sha,
@@ -1462,6 +1494,78 @@ class MusicJobRunner:
                   "engine": identity.get("engine") or "yue2.cpp",
                   "lm_seed": v_lm_seed if 0 <= v_lm_seed <= js.LM_SEED_MAX else None},
             align_replay=replay or None)
+
+    # -- another node's engine (ADR-054 S2): one typed call per variant --------------------------------
+
+    async def _run_remote(self, job: dict) -> None:
+        """A `generate_from_text` job whose yue2.cpp step runs on the node its `compute` names: no card
+        of this node is asked for; each variant is one call (`RemoteMusicEngine.yue2_synth`), and its
+        WAV becomes a take here like a local one, its record carrying `computed_on` and `asserted_by`."""
+        from .remote_engine import RemoteCallFailed, remote_take_facts
+
+        job_id, params = job["id"], job["params"]
+        node_id = job["compute"]["node_id"]
+        remote = self._remote_engine(node_id) if self._remote_engine is not None else None
+        if remote is None:
+            await self._refuse(job_id, "this DPC has no remote music provider, so a job on another node cannot run")
+            return
+        from .peer_calls import YUE2_SYNTH, call_params_of
+        seed = params["seed"] if params.get("seed") is not None else int(self._draw_seed())
+        # What every call of the job sends, kept before the run starts as a local job keeps its bodies.
+        call = {"kind": YUE2_SYNTH, "node_id": node_id, "params": call_params_of(params), "seed": seed}
+        try:
+            await self._call(self.store.write_payload, job_id, REMOTE_CALL_PAYLOAD,
+                             json.dumps(call, ensure_ascii=False).encode("utf-8"), endpoint=None)
+            await self._change(self.store.start_job, job_id)
+        except MusicJobError as exc:
+            if await self._cancelled(job_id):
+                return
+            await self._refuse(job_id, exc.message)
+            return
+        self.current_engine = js.ENGINE_YUE2
+        variants = int(params["variants"])
+        out_dir = self.generated_root / job_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            await self._progress(job_id, 0.05)
+            for variant in range(1, variants + 1):
+                await self._check(job_id)
+                part = out_dir / f"synth.v{variant}.remote.part"
+                try:
+                    answer = await remote.yue2_synth(params, seed=seed, variant=variant, dest=part,
+                                                     check=lambda: self._check(job_id),
+                                                     requested_by=job.get("requested_by"))
+                    facts = remote_take_facts(node_id, answer["passport"])
+                    sent, replay = facts["sent"], facts["replay"]
+                    # The request the node ran and its replay, kept with the job as a local run keeps them.
+                    replay_raw = json.dumps(replay, ensure_ascii=False).encode("utf-8") if replay else b""
+                    await self._call(self.store.write_payload, job_id, yue2_request_name(variant),
+                                     json.dumps(sent, ensure_ascii=False).encode("utf-8"), endpoint="/synth")
+                    if replay_raw:
+                        await self._call(self.store.write_payload, job_id, yue2_result_name(variant), replay_raw,
+                                         endpoint="/synth")
+                    current = await self._get(job_id)
+                    payloads = {p["name"]: p["sha256"] for p in (current or {}).get("payloads") or []}
+                    await self._yue2_take(job_id, params, out_dir, slug_of(job_request_title(current)
+                                                                           or params.get("style") or ""),
+                                          part, 0, part.stat().st_size, variant, seed, sent, replay, replay_raw,
+                                          payloads, facts["identity"], facts["latent_sha256"],
+                                          engine_choice=(current or {}).get("engine_choice"),
+                                          title=take_title_of(current, variant, variants, "") or None,
+                                          requested_by=(current or {}).get("requested_by"),
+                                          job_request=(current or {}).get("request"), remote=facts)
+                finally:
+                    part.unlink(missing_ok=True)
+                await self._progress(job_id, round(0.05 + 0.95 * variant / variants, 4))
+            await self._check(job_id)
+            await self._complete_generation(job_id)
+        except _Cancelled:
+            logger.info("music: job %s on %s cancelled", job_id, node_id)
+        except (RemoteCallFailed, _JobFailure, MusicJobError) as exc:
+            reason = exc.message if isinstance(exc, (RemoteCallFailed, MusicJobError)) else str(exc)
+            logger.warning("music: job %s on %s failed: %s", job_id, node_id, reason)
+            if not await self._cancelled(job_id):
+                await self._fail(job_id, reason)
 
     # -- region edits: regenerate_region, fix_seam (acestep.cpp repaint), remove_region ---------------
 

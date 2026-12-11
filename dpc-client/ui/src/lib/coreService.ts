@@ -2513,11 +2513,14 @@ export function saveMusicSettings(config: Record<string, unknown>): Promise<Musi
 }
 
 /** Queue a job (`queued`), or get it back `unsupported` with the reason. */
-export function proposeMusicJob(type: string, params: Record<string, any>, idempotencyKey?: string, request?: MusicRequest):
+export function proposeMusicJob(type: string, params: Record<string, any>, idempotencyKey?: string, request?: MusicRequest,
+                                compute?: { kind: 'remote_node'; node_id: string }):
         Promise<MusicAnswer<{ job: MusicJob }>> {
     const args: Record<string, unknown> = { type, params };
     if (idempotencyKey) args.idempotency_key = idempotencyKey;
     if (request) args.request = request;
+    // ADR-054 S2: the job's engine step runs on that node.
+    if (compute) args.compute = compute;
     return callMusic(sendCommand, 'propose_music_job', args);
 }
 

@@ -238,6 +238,7 @@ _JOB_KEYS = set(_JOB_REQUIRED) | {
     "history", "updated_at",
     # extensions, see the module docstring
     "idempotency_key", "payloads", "card_wait", "engine_choice", "requested_by", "request",
+    "compute",
 }
 REQUESTER_PERSON, REQUESTER_AGENT = "person", "agent"
 REQUESTER_KINDS = (REQUESTER_PERSON, REQUESTER_AGENT)
@@ -361,6 +362,24 @@ def check_requested_by(value: Any) -> dict:
     if kind == REQUESTER_PERSON and len(out) > 1:
         raise ParamsError("requested_by", "a person's requested_by carries only kind")
     return out
+
+
+# Where a job runs when not on this node's engines (ADR-054 D1): `compute: {kind, node_id}`, beside
+# `params.engine`, which keeps the engine word. Only `remote_node` in this version.
+COMPUTE_REMOTE_NODE = "remote_node"
+_COMPUTE_NODE_RE = re.compile(r"^dpc-node-[A-Za-z0-9]{1,64}$")
+
+
+def check_compute(value: Any) -> dict:
+    """A job's `compute` as a clean dict, or `ParamsError` (field `compute`)."""
+    if not isinstance(value, Mapping) or set(value) != {"kind", "node_id"}:
+        raise ParamsError("compute", "compute must be {kind, node_id}")
+    if value.get("kind") != COMPUTE_REMOTE_NODE:
+        raise ParamsError("compute", f"compute.kind must be {COMPUTE_REMOTE_NODE}")
+    node_id = value.get("node_id")
+    if not _is_str(node_id) or not _COMPUTE_NODE_RE.match(node_id):
+        raise ParamsError("compute", "compute.node_id must be a node id")
+    return {"kind": COMPUTE_REMOTE_NODE, "node_id": node_id}
 
 
 def requested_by_of(job: Mapping[str, Any]) -> dict:
@@ -1418,6 +1437,12 @@ def validate_job(job: Any) -> None:
     else:
         _expect(s, job["comment_id"] is None and job["action"] is None and job["region"] is None,
                 "comment_id, action and region are null for every type but edit")
+    if "compute" in job:
+        _expect(s, job["type"] == GENERATE_FROM_TEXT, "only a generate_from_text job has a compute")
+        try:
+            _expect(s, check_compute(job["compute"]) == job["compute"], "'compute' must be {kind, node_id}")
+        except ParamsError as exc:
+            _fail(s, exc.message)
     for k in ("prompt", "state_reason", "result_text", "updated_at", "idempotency_key"):
         if k in job:
             _expect(s, job[k] is None or _is_str(job[k]), f"'{k}' must be a string or null")

@@ -2126,7 +2126,8 @@ This section moved here from `CLAUDE.md` on 2026-11-15. Access control file form
     "allow_nodes": [],
     "allow_groups": [],
     "steps": [],
-    "adapters": []
+    "adapters": [],
+    "peer_wait_s": 1800
   },
   "file_transfer": {
     "proved_connection": {
@@ -2217,9 +2218,16 @@ none, so voice adapters (for local listening only) stay unshared until named her
 admitted is told, per step, `shared`, `not_shared` or `unavailable` with the engine's
 status word, and the shared adapters it can use, never a path, port or who holds the GPU;
 an unshared step reads the same whether its model is installed or not. A peer whose key is
-not proved (direct TLS, ADR-041 D2) is refused before any of this is read. Today only that
-report is built (S1): no music call runs for a peer yet. Lyrics transcription for a peer
-goes through `transcription`, not here.
+not proved (direct TLS, ADR-041 D2) is refused before any of this is read. Since S2 a peer
+can run `yue2.synth` here, one peer's call at a time: only onto a free GPU card (while
+anything of the owner or another peer's call holds or waits for it, the call is refused at
+once with "the owner's GPU is busy, try again later"). `peer_wait_s` (seconds, default 1800)
+bounds the call itself; nothing waits under it. The owner always goes first: a Stop, or the
+owner's own job needing the engine, ends a running call, and the peer is told
+`cancelled_by_owner` (try again later), not that the engine failed.
+The output is sent to the peer and deleted here when the peer confirms it, or when the send
+fails; nothing of the call is kept. Lyrics transcription for a peer goes through
+`transcription`, not here.
 
 ### Who may send this node a file
 

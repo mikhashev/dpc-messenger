@@ -129,7 +129,8 @@
     "allow_nodes": ["dpc-node-alice-123"],
     "allow_groups": ["friends"],
     "steps": ["yue2.synth", "acestep.generate"],
-    "adapters": []
+    "adapters": [],
+    "peer_wait_s": 1800
   },
 
   "file_transfer": {

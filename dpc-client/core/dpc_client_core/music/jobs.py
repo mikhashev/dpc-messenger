@@ -543,6 +543,8 @@ class MusicJobStore:
         agent_queue_max: Optional[int] = None,
         turn_jobs_max: Optional[int] = None,
         source: Optional[Mapping[str, Any]] = None,
+        compute: Optional[Mapping[str, Any]] = None,
+        compute_check: Optional[Callable[[dict], tuple]] = None,
         _check_only: bool = False,
     ) -> dict:
         """Propose a job (SPEC §6 `propose_job`) and return it: `queued` when its type can
@@ -565,6 +567,10 @@ class MusicJobStore:
         defaulting to the store's value, after a repeat of an earlier request is answered with
         that job.
 
+        `compute` (`{kind: "remote_node", node_id}`, ADR-054 S2) runs a `generate_from_text` job's
+        engine step on another node: this node's engines are not consulted; `compute_check(params)`
+        answers `(params, engine_choice, unsupported reason or None)` from that node's report.
+
         Raises `MusicJobError`: `invalid_type`, `invalid_params` (with `field`),
         `invalid_source`, `idempotency_conflict`, `requester_queue_full`, `turn_job_limit`."""
         with self._lock:
@@ -582,7 +588,28 @@ class MusicJobStore:
                                     field="type")
             if idempotency_key is not None and (not isinstance(idempotency_key, str) or not idempotency_key.strip()):
                 raise MusicJobError("invalid_params", "idempotency_key must be non-empty text", field="idempotency_key")
-            if job_type == js.GENERATE_FROM_TEXT:
+            remote_reason: Optional[str] = None
+            if compute is not None:
+                if job_type != js.GENERATE_FROM_TEXT:
+                    raise MusicJobError("invalid_params", "only a generate_from_text job runs on another node in "
+                                                          "this version", field="compute")
+                try:
+                    compute = js.check_compute(compute)
+                except js.ParamsError as exc:
+                    raise MusicJobError("invalid_params", exc.message, field=exc.field)
+                if compute_check is None:
+                    raise MusicJobError("invalid_params", "this DPC has no remote music provider", field="compute")
+            if job_type == js.GENERATE_FROM_TEXT and compute is not None:
+                if any(v is not None for v in (track_id, base_version_id, comment_id, action, region)):
+                    raise MusicJobError("invalid_source", "a generate_from_text job has no source track, version, "
+                                                          "comment or region")
+                try:
+                    params = js.normalize_params_from_text(params)
+                    params, engine_choice, remote_reason = compute_check(params)
+                except js.ParamsError as exc:
+                    raise MusicJobError("invalid_params", exc.message, field=exc.field)
+                prompt = params["style"]
+            elif job_type == js.GENERATE_FROM_TEXT:
                 if any(v is not None for v in (track_id, base_version_id, comment_id, action, region)):
                     raise MusicJobError("invalid_source", "a generate_from_text job has no source track, version, "
                                                           "comment or region")
@@ -627,6 +654,7 @@ class MusicJobStore:
                     or old.get("comment_id") != comment_id
                     or old.get("action") != action
                     or self._canonical_region(old.get("region")) != self._canonical_region(region)
+                    or old.get("compute") != compute
                 ):
                     raise MusicJobError("idempotency_conflict",
                                         f"idempotency_key {idempotency_key!r} belongs to job {old['id']} with other params")
@@ -639,7 +667,7 @@ class MusicJobStore:
                                          self.agent_queue_max if agent_queue_max is None else agent_queue_max,
                                          self.turn_jobs_max if turn_jobs_max is None else turn_jobs_max)
             if _check_only:
-                reason = self.capabilities.unsupported_reason(
+                reason = remote_reason if compute is not None else self.capabilities.unsupported_reason(
                     job_type, params if job_type in _PARAMS_CHECKED else None, action=action)
                 if reason is not None:
                     raise MusicJobError("unsupported", reason)
@@ -648,7 +676,9 @@ class MusicJobStore:
                                 comment_id=comment_id, action=action, region=region, prompt=prompt,
                                 idempotency_key=idempotency_key, requested_by=requester, request=req)
             job["engine_choice"] = engine_choice
-            reason = self.capabilities.unsupported_reason(
+            if compute is not None:
+                job["compute"] = compute
+            reason = remote_reason if compute is not None else self.capabilities.unsupported_reason(
                 job_type, params if job_type in _PARAMS_CHECKED else None, action=action)
             if reason is not None:
                 self._move(job, js.UNSUPPORTED, reason)

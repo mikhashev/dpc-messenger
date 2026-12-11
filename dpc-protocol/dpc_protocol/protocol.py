@@ -466,6 +466,59 @@ def create_music_capabilities_response(
             payload["code"] = code
     return {"command": "MUSIC_CAPABILITIES_RESPONSE", "payload": payload}
 
+# -- one music call (DPTP v1.20, ADR-054 S2) -------------------------------------------------
+# The statuses a MUSIC_CALL_STATUS carries; `refused` ones end the call before any work.
+MUSIC_CALL_RUNNING = "running"
+MUSIC_CALL_NOT_ALLOWED = "not_allowed"
+MUSIC_CALL_BUSY = "busy"
+MUSIC_CALL_FAILED = "failed"
+MUSIC_CALL_STATUSES = (MUSIC_CALL_RUNNING, MUSIC_CALL_NOT_ALLOWED, MUSIC_CALL_BUSY, MUSIC_CALL_FAILED)
+# What MUSIC_CALL_ACK says of the output: kept by the peer, or refused (its hash did not match).
+MUSIC_ACK_RECEIVED = "received"
+MUSIC_ACK_REJECTED = "rejected"
+
+def create_music_call_request(request_id: str, kind: str, params: Dict[str, Any], seed: int,
+                              variant: int) -> Dict[str, Any]:
+    """One typed music call (ADR-054 D1, D3): the call kind (`yue2.synth`), the job's typed
+    params as the owner checks them, the job's seed and the 1-based variant. Never an engine body."""
+    return {"command": "MUSIC_CALL_REQUEST", "payload": {
+        "request_id": request_id, "kind": kind, "params": params, "seed": seed, "variant": variant}}
+
+def create_music_call_status(request_id: str, status: str = MUSIC_CALL_FAILED, error: Optional[str] = None,
+                             code: Optional[str] = None, failure_class: Optional[str] = None) -> Dict[str, Any]:
+    """Where a call stands: `running` once admitted, or the end of it before a result:
+    `not_allowed` (with `code`), `busy`, `failed` (with its `class`). The default status lets
+    `_refuse_unproved_peer` build the identity refusal (`code` identity_unproved) as `not_allowed`."""
+    if code is not None and status == MUSIC_CALL_FAILED:
+        status = MUSIC_CALL_NOT_ALLOWED
+    payload: Dict[str, Any] = {"request_id": request_id, "status": status}
+    if error:
+        payload["error"] = error
+    if code:
+        payload["code"] = code
+    if failure_class:
+        payload["class"] = failure_class
+    return {"command": "MUSIC_CALL_STATUS", "payload": payload}
+
+def create_music_call_result(request_id: str, passport: Dict[str, Any], media: Dict[str, Any]) -> Dict[str, Any]:
+    """A call's output is ready: its passport and the media it comes in (`media_id`, `format`,
+    `bytes`, `sha256`, `chunk_bytes`, `chunks`); the chunks follow as MUSIC_MEDIA_CHUNK."""
+    return {"command": "MUSIC_CALL_RESULT", "payload": {
+        "request_id": request_id, "passport": passport, "media": media}}
+
+def create_music_media_chunk(request_id: str, media_id: str, index: int, data_base64: str) -> Dict[str, Any]:
+    """One piece of a call's media, base64, at `index` (0-based; each `chunk_bytes` long but the last)."""
+    return {"command": "MUSIC_MEDIA_CHUNK", "payload": {
+        "request_id": request_id, "media_id": media_id, "index": index, "data": data_base64}}
+
+def create_music_call_ack(request_id: str, media_id: str, status: str = MUSIC_ACK_RECEIVED,
+                          sha256: Optional[str] = None) -> Dict[str, Any]:
+    """The peer has the output (`received`) or refused it (`rejected`); the owner deletes its copy either way."""
+    payload: Dict[str, Any] = {"request_id": request_id, "media_id": media_id, "status": status}
+    if sha256:
+        payload["sha256"] = sha256
+    return {"command": "MUSIC_CALL_ACK", "payload": payload}
+
 def create_send_image_message(
     request_id: str,
     prompt: str,

@@ -222,6 +222,8 @@ STEP_ENGINES: Dict[str, str] = {
 # The step a node's engine generates with, for "engine on node X" in Create.
 GENERATE_STEPS: Dict[str, str] = {js.ENGINE_YUE2: "yue2.synth", js.ENGINE_ACESTEP: "acestep.generate"}
 REMOTE_NODE = "remote_node"
+# This node's own engines, the first entry of `compute_sources` (ADR-054 Scope, the name's condition).
+LOCAL = "local"
 _ADAPTER_NAME_MAX = 128
 _NOTE_MAX = 300
 
@@ -856,11 +858,14 @@ def normalize_peer_report(payload: Any) -> Dict[str, Any]:
 
 
 def merge_peer_reports(report: Mapping[str, Any], peers: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
-    """The local report with each peer's kept report as a `remote_node` compute source
-    (ADR-054 D1: the job's `compute: {kind: "remote_node", node_id}`), sorted by node id.
-    `peers` maps a node id to its normalized report, with the peer's `name` when known."""
+    """The local report with its `compute_sources`: this node's own engines first (`local`, the
+    engine keys its report shows available; their details stay in `engines`), then each peer's kept
+    report as a `remote_node` source (ADR-054 D1: the job's `compute: {kind: "remote_node", node_id}`),
+    sorted by node id. `peers` maps a node id to its normalized report, with the peer's `name` when known."""
     out = dict(report)
-    sources = []
+    engines = report.get("engines") if isinstance(report.get("engines"), Mapping) else {}
+    sources: list = [{"kind": LOCAL, "engines": sorted(k for k, e in engines.items()
+                                                       if isinstance(e, Mapping) and e.get("available"))}]
     for node_id in sorted(peers):
         peer = normalize_peer_report(peers[node_id])
         name = peers[node_id].get("name") if isinstance(peers[node_id], Mapping) else None
