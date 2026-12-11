@@ -124,7 +124,7 @@ class Identity:
     channels: Optional[int] = None
     notes: list = field(default_factory=list)
     # The source content hash in a `DPC_EXPORT_OF` tag: the file is one of DPC's own MP3
-    # exports (`export.py`), which the library never takes in as a track.
+    # exports (`export.py`), a track only while the library does not hold that source.
     export_of: Optional[str] = None
     # The small summary of the file's own `DPC_PROVENANCE` record (`provenance.read_summary`): engine,
     # seed, has_codes. None when the file has none or its record is bad (ignored, with a log line).

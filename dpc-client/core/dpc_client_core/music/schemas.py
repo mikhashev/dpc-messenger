@@ -21,6 +21,9 @@ extensions, because ADR-051 Q4 and the metadata scope need them:
   an older record without `genome_basis` gives `legacy_genome_sha256?` / `legacy_render_sha256?`
   instead, see provenance.py), read on a scan with a size cap and a strict check (`provenance.read_summary`). Never a path; absent when the file has no
   good record.
+- `export_of`: the source content hash in the file's `DPC_EXPORT_OF` tag, on a DPC export kept
+  as a track because its source is not in this library (made on another node); the export
+  leaves the library when that source arrives.
 
 They are optional, so an entry without them is valid against both shapes.
 """
@@ -66,7 +69,7 @@ _ENTRY_KEYS = set(_ENTRY_REQUIRED) | {
     "needs_readd", "origin", "path", "folder_id", "alt_paths", "file_stat",
     "hash_state", "missing", "hidden", "deletable",
     # extensions, see the module docstring
-    "hash_kind", "artist", "album", "hash_notes", "provenance",
+    "hash_kind", "artist", "album", "hash_notes", "provenance", "export_of",
 }
 
 _FOLDER_REQUIRED = ("schema", "id", "path", "added_at", "last_scan_at", "watch", "file_count")
@@ -186,7 +189,7 @@ def validate_library_entry(entry: Any) -> None:
     if "hash_notes" in entry:
         _expect(s, isinstance(entry["hash_notes"], list) and all(_is_str(n) for n in entry["hash_notes"]),
                 "'hash_notes' must be a list of strings")
-    for key in ("artist", "album"):
+    for key in ("artist", "album", "export_of"):
         if key in entry:
             _expect(s, entry[key] is None or _is_str(entry[key]), f"'{key}' must be a string or null")
     if "provenance" in entry:

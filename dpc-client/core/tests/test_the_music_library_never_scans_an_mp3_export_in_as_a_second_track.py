@@ -1,9 +1,12 @@
 """The library never takes DPC's own MP3 exports in as tracks (`library.py`, `export.py`; Mike
 #210 after the duplicate clutter of 2026-11-21): a file the export index lists is skipped by
-path, a file tagged `DPC_EXPORT_OF` is dropped wherever it was copied, and the export
-commands answer through the `local_api` door with the source resolved by track id."""
+path, a file tagged `DPC_EXPORT_OF` is dropped wherever it was copied when the library holds
+its source, and the export commands answer through the `local_api` door with the source
+resolved by track id. An export whose source is not here (made on another node) is kept as a
+track until that source arrives (Mike #115)."""
 
 import asyncio
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -27,6 +30,11 @@ def _no_tools():
     return MediaTools(ffmpeg=None, ffprobe=None)
 
 
+def _file_hash(path: Path) -> str:
+    """The content hash the library gives a file when no ffmpeg is there: its whole-file sha256."""
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 async def _library(home, folder, tools=None):
     lib = MusicLibrary(home, tools=tools or _no_tools(), save_delay_s=0.01)
     await lib.start(poll=False)
@@ -39,7 +47,8 @@ async def test_a_tagged_export_in_a_watched_folder_is_left_out_and_not_read_agai
     music = tmp_path / "Music"
     music.mkdir()
     (music / "mine.mp3").write_bytes(b"\xff\xfbmy own song")
-    _export_like(music / "Band - Song.mp3")
+    source = _file_hash(music / "mine.mp3")
+    _export_like(music / "Band - Song.mp3", source)        # an export of mine.mp3, held here
     lib, fid = await _library(tmp_path / "dpc", music)
     try:
         with caplog.at_level("INFO"):
@@ -47,7 +56,7 @@ async def test_a_tagged_export_in_a_watched_folder_is_left_out_and_not_read_agai
             await lib.wait_hashed()
         names = [Path(e["path"]).name for e in lib.list_entries()]
         assert names == ["mine.mp3"]
-        assert any("DPC export of md5:feed" in r.message for r in caplog.records)
+        assert any(f"DPC export of {source}" in r.message for r in caplog.records)
         folder = await lib.rescan_folder(fid)
         await lib.wait_hashed()
         assert [Path(e["path"]).name for e in lib.list_entries()] == ["mine.mp3"]
@@ -74,14 +83,18 @@ async def test_a_file_the_export_index_lists_is_skipped_by_path(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_an_export_marker_in_any_format_is_caught_from_the_ffprobe_tags(tmp_path):
+@pytest.mark.parametrize("source_here", [True, False], ids=["source-here", "source-elsewhere"])
+async def test_an_export_marker_in_any_format_is_caught_from_the_ffprobe_tags(tmp_path, source_here):
     music = tmp_path / "Music"
     music.mkdir()
     (music / "copy.flac").write_bytes(b"fLaC not really")
+    (music / "source.ogg").write_bytes(b"OggS the source")
+    source = _file_hash(music / "source.ogg") if source_here else "md5:beef"
 
     def runner(cmd, *, timeout):
         if "ffprobe" in cmd[0]:
-            out = json.dumps({"format": {"tags": {"DPC_EXPORT_OF": "md5:beef"}}, "streams": []}).encode()
+            tags = {"DPC_EXPORT_OF": source} if any("copy.flac" in str(c) for c in cmd) else {}
+            out = json.dumps({"format": {"tags": tags}, "streams": []}).encode()
             return subprocess.CompletedProcess(cmd, 0, out, b"")
         return subprocess.CompletedProcess(cmd, 1, b"", b"no")
 
@@ -89,7 +102,71 @@ async def test_an_export_marker_in_any_format_is_caught_from_the_ffprobe_tags(tm
     try:
         await lib.rescan_folder(fid)
         await lib.wait_hashed()
-        assert lib.list_entries() == []
+        entries = {Path(e["path"]).name: e for e in lib.list_entries()}
+        if source_here:
+            assert list(entries) == ["source.ogg"]
+        else:
+            assert sorted(entries) == ["copy.flac", "source.ogg"]
+            assert entries["copy.flac"]["export_of"] == "md5:beef"
+            assert "export_of" not in entries["source.ogg"]
+    finally:
+        await lib.stop()
+
+
+# -- Mike #115: an export made on another node is a track here until its source arrives ----------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_hash", ["md5:895abb797d5e2664bf681f81372de6cb", "sha256:" + "0" * 64],
+                         ids=["flac-source", "audio-source"])
+async def test_an_export_whose_source_is_not_in_this_library_is_kept_as_a_track(tmp_path, caplog, source_hash):
+    music = tmp_path / "Music"
+    music.mkdir()
+    _export_like(music / "DPC (yue2.cpp) - Song.mp3", source_hash)
+    lib, fid = await _library(tmp_path / "dpc", music)
+    try:
+        with caplog.at_level("INFO"):
+            folder = await lib.rescan_folder(fid)
+            await lib.wait_hashed()
+        [entry] = lib.list_entries()
+        assert Path(entry["path"]).name == "DPC (yue2.cpp) - Song.mp3" and entry["export_of"] == source_hash
+        assert folder["file_count"] == 1
+        assert not any("DPC export of" in r.message for r in caplog.records)
+    finally:
+        await lib.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", [False, True], ids=["same-process", "after-a-restart"])
+async def test_a_kept_export_leaves_when_its_source_arrives_and_its_playlist_place_goes_to_the_source(
+        tmp_path, reload):
+    music = tmp_path / "Music"
+    music.mkdir()
+    home = tmp_path / "dpc"
+    song = b"\xff\xfbthe song made on the other node"
+    source = "sha256:" + hashlib.sha256(song).hexdigest()
+    _export_like(music / "Song.mp3", source)
+    lib, fid = await _library(home, music)
+    try:
+        await lib.rescan_folder(fid)
+        await lib.wait_hashed()
+        [kept] = lib.list_entries()
+        playlist = await lib.create_playlist("P", [kept["id"]])
+        if reload:
+            await lib.stop()
+            lib = MusicLibrary(home, tools=_no_tools(), save_delay_s=0.01)
+            await lib.start(poll=False)
+            assert [e["id"] for e in lib.list_entries()] == [kept["id"]]
+        (music / "Song (source).mp3").write_bytes(song)
+        await lib.rescan_folder(fid)
+        await lib.wait_hashed()
+        [entry] = lib.list_entries()
+        assert Path(entry["path"]).name == "Song (source).mp3" and "export_of" not in entry
+        [pl] = [p for p in lib.list_playlists() if p["id"] == playlist["id"]]
+        assert pl["track_ids"] == [entry["id"]]
+        folder = await lib.rescan_folder(fid)          # the export is not read back in
+        await lib.wait_hashed()
+        assert [e["id"] for e in lib.list_entries()] == [entry["id"]] and folder["file_count"] == 1
     finally:
         await lib.stop()
 

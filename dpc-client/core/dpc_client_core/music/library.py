@@ -74,8 +74,10 @@ marked `unavailable` with the code in `state_reason`, and is not walked. A
 **DPC's own MP3 exports are never tracks** (`export.py`, Mike #210). A walked file that
 `exclude_path` names (a file the export index lists) is skipped, and a file whose tags carry
 `DPC_EXPORT_OF` (read from the ID3 tag before the hash, and from ffprobe's tags after it, so
-any format is caught) is dropped from the scan with a log line, wherever it was copied: it
-is a copy of a track the library already holds, not a second track. A skipped file is
+any format is caught) is dropped from the scan with a log line, wherever it was copied, when
+the library holds its source (a present entry with that content hash): it is a copy, not a
+second track. An export whose source is not here (made on another node and sent over) is
+kept as a track with `export_of`, and leaves when its source arrives (Mike #115). A skipped file is
 remembered by path, size and mtime for the life of the process, so the poll does not read
 it again until it changes; it is not counted in the folder's `file_count`.
 
@@ -369,6 +371,8 @@ class MusicLibrary:
         self._folders: Dict[str, dict] = {}
         self._playlists: Dict[str, dict] = {}
         self._by_hash: Dict[Tuple[str, str], List[str]] = {}
+        # Exports kept as tracks (their source is not here), by that source's content hash.
+        self._exports_by_source: Dict[str, Set[str]] = {}
         self._loaded = False
         # True once every watched folder has been scanned to the end since this process started (a
         # poll pass or a `rescan_all` in which none failed, none is unavailable or partly read, and
@@ -438,6 +442,7 @@ class MusicLibrary:
         self._playlists = {p["id"]: p for p in playlists if p.get("kind") == "user"}
         anchored = self._anchor_relative_paths()
         self._by_hash = {}
+        self._exports_by_source = {}
         for e in self._entries.values():
             self._index_add(e)
         merged = 0
@@ -809,8 +814,15 @@ class MusicLibrary:
             ids = self._by_hash.setdefault(key, [])
             if e["id"] not in ids:
                 ids.append(e["id"])
+        if e.get("export_of"):
+            self._exports_by_source.setdefault(e["export_of"], set()).add(e["id"])
 
     def _index_drop(self, e: dict) -> None:
+        kept = self._exports_by_source.get(e.get("export_of") or "")
+        if kept is not None:
+            kept.discard(e["id"])
+            if not kept:
+                del self._exports_by_source[e["export_of"]]
         key = self._hash_key(e)
         ids = self._by_hash.get(key) if key is not None else None
         if ids and e["id"] in ids:
@@ -994,7 +1006,7 @@ class MusicLibrary:
                         continue
                     # Not hashed (changed meanwhile): the full pass below reads it.
                 marker = await asyncio.to_thread(read_export_marker, Path(path))
-                if marker is not None:
+                if marker is not None and self._holds_audio(marker[0]):
                     self._ignore_export(track_id, path, marker[0])
                     continue
                 try:
@@ -1012,14 +1024,34 @@ class MusicLibrary:
                     logger.exception("music: hashing %s failed", path)
                     self._verify.pop(track_id, None)
                     continue
-                if ident.export_of:
+                if marker is not None and not ident.export_of:
+                    ident.export_of = marker[0]      # read from the ID3 tag; ffprobe may be absent
+                if ident.export_of and self._holds_audio(ident.export_of):
                     self._ignore_export(track_id, path, ident.export_of)
                     continue
                 self._apply_identity(track_id, path, ident)
             self._wake.clear()
             self._idle.set()
 
-    def _ignore_export(self, track_id: str, path: str, source_hash: str) -> None:
+    def _holds_audio(self, content_hash: str) -> bool:
+        """Whether a present entry of this library holds audio with this content hash (an
+        export's source; the hash names its kind, so the string alone compares)."""
+        for (_kind, value), ids in self._by_hash.items():
+            if value == content_hash and any(i in self._entries and not self._entries[i].get("missing")
+                                             for i in ids):
+                return True
+        return False
+
+    def _drop_exports_of(self, content_hash: str, source_id: str) -> None:
+        """Exports kept as tracks while their source was elsewhere leave once it is here; their
+        playlist places go to the source."""
+        for track_id in sorted(self._exports_by_source.get(content_hash, ())):
+            e = self._entries.get(track_id)
+            if e is not None and e.get("path"):
+                self._ignore_export(track_id, e["path"], content_hash, replaced_by=source_id)
+
+    def _ignore_export(self, track_id: str, path: str, source_hash: str, *,
+                       replaced_by: Optional[str] = None) -> None:
         """Drop the entry of a walked file that turned out to be a DPC export, and remember
         the file so the next poll skips it (see the module docstring)."""
         e = self._entries.get(track_id)
@@ -1033,7 +1065,7 @@ class MusicLibrary:
         logger.info("music: %s is a DPC export of %s, not a new track; it is left out of the library",
                     path, source_hash)
         self._verify.pop(track_id, None)
-        self._delete_entry(track_id)
+        self._delete_entry(track_id, replaced_by=replaced_by)
         self._mark_dirty()
         self.notify_changed("scan", [track_id])
 
@@ -1187,8 +1219,13 @@ class MusicLibrary:
         e["source_hash"] = ident.content_hash
         e["hash_state"] = "done"
         e["file_stat"] = {"size_bytes": stat[0], "mtime": _mtime_text(stat[1])}
+        if ident.export_of:
+            e["export_of"] = ident.export_of     # its source is not here (the hash worker checked)
+        else:
+            e.pop("export_of", None)
         self._apply_metadata(e, ident)
         self._index_add(e)
+        self._drop_exports_of(ident.content_hash, e["id"])
 
     # -- folders -----------------------------------------------------------------
 
