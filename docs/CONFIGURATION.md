@@ -2224,7 +2224,8 @@ anything of the owner or another peer's call holds or waits for it, the call is 
 once with "the owner's GPU is busy, try again later"). `peer_wait_s` (seconds, default 1800)
 bounds the call itself; nothing waits under it. The owner always goes first: a Stop, or the
 owner's own job needing the engine, ends a running call, and the peer is told
-`cancelled_by_owner` (try again later), not that the engine failed.
+`cancelled_by_owner` (try again later), not that the engine failed. On the peer's side a
+variant refused as busy is tried again three times, 30 s apart, before its job fails.
 The output is sent to the peer and deleted here when the peer confirms it, or when the send
 fails; nothing of the call is kept. Lyrics transcription for a peer goes through
 `transcription`, not here.

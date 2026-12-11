@@ -187,6 +187,10 @@ FFMPEG_TIMEOUT_S = 600.0
 YUE2_BATCH_NOTE = ("batch 1 per variant: the CUDA flash-attention mask bug at batch > 1 is unfixed in ggml "
                    "ef4555b7 (ai-studio engine/yue2-cpp/BUILD.md)")
 DEFAULT_CARD_POLL_S = 3.0
+# A variant on another node refused as busy is tried again this many times, this far apart, before the
+# job fails (ADR-054 Amendment 2 leaves the retry to the peer; Mike's call #84).
+REMOTE_BUSY_RETRIES = 3
+DEFAULT_REMOTE_BUSY_PAUSE_S = 30.0
 DEFAULT_ENGINE_POLL_S = 0.5
 DEFAULT_ENGINE_JOB_TIMEOUT_S = 1800.0
 MAX_IDLE_ALIGN_JOBS = 64
@@ -622,8 +626,10 @@ class MusicJobRunner:
         auto_align: Optional[Callable[..., Awaitable[Any]]] = None,
         auto_align_needs_card: Optional[Callable[[], Any]] = None,
         remote_engine: Optional[Callable[[str], Any]] = None,
+        remote_busy_pause_s: float = DEFAULT_REMOTE_BUSY_PAUSE_S,
     ):
         self.store = store
+        self.remote_busy_pause_s = remote_busy_pause_s
         # Another node's engine by node id (`remote_engine.RemoteMusicEngine`), for a job with a
         # `compute` (ADR-054 S2); None: such a job is refused.
         self._remote_engine = remote_engine
@@ -1532,9 +1538,8 @@ class MusicJobRunner:
                 await self._check(job_id)
                 part = out_dir / f"synth.v{variant}.remote.part"
                 try:
-                    answer = await remote.yue2_synth(params, seed=seed, variant=variant, dest=part,
-                                                     check=lambda: self._check(job_id),
-                                                     requested_by=job.get("requested_by"))
+                    answer = await self._remote_variant(job_id, node_id, remote, params, seed, variant, part,
+                                                        job.get("requested_by"))
                     facts = remote_take_facts(node_id, answer["passport"])
                     sent, replay = facts["sent"], facts["replay"]
                     # The request the node ran and its replay, kept with the job as a local run keeps them.
@@ -1566,6 +1571,32 @@ class MusicJobRunner:
             logger.warning("music: job %s on %s failed: %s", job_id, node_id, reason)
             if not await self._cancelled(job_id):
                 await self._fail(job_id, reason)
+
+    async def _remote_variant(self, job_id: str, node_id: str, remote: Any, params: dict, seed: int,
+                              variant: int, part: Path, requested_by: Any) -> Dict[str, Any]:
+        """One variant's call; a busy refusal is tried again `REMOTE_BUSY_RETRIES` times,
+        `remote_busy_pause_s` apart, the job's cancel read while it waits. Any other failure, and the
+        last busy one, goes to the caller."""
+        from .remote_engine import RemoteCallFailed
+
+        for attempt in range(REMOTE_BUSY_RETRIES + 1):
+            try:
+                return await remote.yue2_synth(params, seed=seed, variant=variant, dest=part,
+                                               check=lambda: self._check(job_id), requested_by=requested_by)
+            except RemoteCallFailed as exc:
+                if not exc.busy or attempt == REMOTE_BUSY_RETRIES:
+                    raise
+                logger.info("music: job %s variant %d on %s: %s; trying again in %g s (%d of %d)", job_id,
+                            variant, node_id, exc.message, self.remote_busy_pause_s, attempt + 1,
+                            REMOTE_BUSY_RETRIES)
+                part.unlink(missing_ok=True)
+                loop = asyncio.get_running_loop()
+                until = loop.time() + self.remote_busy_pause_s
+                while loop.time() < until:
+                    await self._check(job_id)
+                    await asyncio.sleep(min(1.0, max(0.0, until - loop.time())))
+                await self._check(job_id)
+        raise AssertionError("unreachable")
 
     # -- region edits: regenerate_region, fix_seam (acestep.cpp repaint), remove_region ---------------
 

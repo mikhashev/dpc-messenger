@@ -32,11 +32,13 @@ _SHORT = 128
 
 
 class RemoteCallFailed(Exception):
-    """A music call on another node that ended without an output; `message` is the job's reason."""
+    """A music call on another node that ended without an output; `message` is the job's reason.
+    `busy`: the node refused it because its card was not free (Amendment 2), so a later try may pass."""
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, *, busy: bool = False):
         super().__init__(message)
         self.message = message
+        self.busy = busy
 
 
 def _node_words(node_id: str, name: Optional[str] = None) -> str:
@@ -172,7 +174,7 @@ class RemoteMusicEngine:
         where = _node_words(self.node_id, self.name)
         status, error = answer.get("call_status"), str(answer.get("error") or "no answer")
         if status == "busy":
-            raise RemoteCallFailed(f"{where}: {error}")
+            raise RemoteCallFailed(f"{where}: {error}", busy=True)
         if status == "not_allowed":
             raise RemoteCallFailed(f"{where} does not share music with this node ({answer.get('code') or 'not_allowed'})")
         if status == "failed":

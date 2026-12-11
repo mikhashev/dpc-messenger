@@ -53,6 +53,7 @@ OTHER = "dpc-node-" + "d" * 32
 OWNER_DEVICE = {"gpu": "Owner Test GPU", "driver": "1.0", "source": "test"}
 ON = {"enabled": True, "allow_nodes": [PEER], "allow_groups": [], "steps": ["yue2.synth"], "adapters": [INST]}
 BOUND = 60.0
+BUSY_PAUSE = 0.3       # the peer's pause between busy retries, short for the tests
 
 ROUTES = {
     "MUSIC_CALL_REQUEST": "handle_music_call_request",
@@ -134,7 +135,8 @@ class Peer:
             self.store, MusicEngines.of(_NoEngine()), self._library, dpc_home=home, converter=fake_flac,
             card_poll_s=0.05, engine_poll_s=0.02, loudness_meter=fake_loudness, qa_meter=fake_qa,
             device_probe=lambda: {"gpu": "none", "driver": "none"},
-            remote_engine=lambda node: RemoteMusicEngine(coord, node, wait_s=BOUND, name="Studio box"))
+            remote_engine=lambda node: RemoteMusicEngine(coord, node, wait_s=BOUND, name="Studio box"),
+            remote_busy_pause_s=BUSY_PAUSE)
 
     async def _library(self):
         return self.library
@@ -886,5 +888,98 @@ async def test_the_peer_hears_cancelled_by_owner_when_the_owner_stops_the_engine
         done = await n.peer_node.wait_for(job["id"])
         assert done["state"] == js.FAILED and done["state_reason"] == f"node Studio box: {reason}"
         assert PeerCallFolder(n.owner_home).entries() == []
+    finally:
+        await _stopped(n)
+
+
+# -- Mike's call #84: the peer tries a busy variant again before the job fails ---------------------------
+
+
+class _ScriptedRemote:
+    """Another node's engine that answers each call from a script: an exception to raise, or an answer."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.calls = 0
+
+    async def yue2_synth(self, params, **_kw):
+        self.calls += 1
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+def _busy():
+    return RemoteCallFailed(f"node Studio box: {MUSIC_BUSY_TEXT}", busy=True)
+
+
+def _peer_job(tmp_path):
+    peer = Peer(tmp_path / "peer", MagicMock())
+    job = peer.store.create_job("generate_from_text", js.normalize_params_from_text(_instrumental()))
+    return peer, job
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("script, calls, outcome", [
+    ([_busy(), _busy(), {"ok": 1}], 3, "answer"),                              # busy twice, then served
+    ([_busy()], 4, "busy"),                                                    # busy every time: three retries
+    ([RemoteCallFailed("node Studio box: the owner of this node took the engine, try again later "
+                       "(cancelled_by_owner)")], 1, "failed"),                 # not busy: no retry
+    ([RemoteCallFailed("node Studio box: yue2.cpp failed on this node (engine_failed)")], 1, "failed"),
+], ids=["busy-then-served", "busy-always", "cancelled-by-owner", "engine-failed"])
+async def test_a_busy_variant_is_tried_again_three_times_and_any_other_failure_is_not(tmp_path, script, calls,
+                                                                                     outcome):
+    peer, job = _peer_job(tmp_path)
+    remote = _ScriptedRemote(*script)
+    call = peer.runner._remote_variant(job["id"], OWNER, remote, job["params"], 1, 1, tmp_path / "v1.part", None)
+    if outcome == "answer":
+        assert await call == {"ok": 1}
+    else:
+        with pytest.raises(RemoteCallFailed) as err:
+            await call
+        assert err.value.busy is (outcome == "busy")
+    assert remote.calls == calls
+
+
+@pytest.mark.asyncio
+async def test_a_job_cancelled_while_it_waits_to_try_a_busy_node_again_ends_cancelled(tmp_path):
+    from dpc_client_core.music.runner import _Cancelled
+
+    peer, job = _peer_job(tmp_path)
+    peer.runner.remote_busy_pause_s = 30.0
+    cancelled = asyncio.Event()
+
+    async def is_cancelled(_job_id):
+        return cancelled.is_set()
+    peer.runner._cancelled = is_cancelled           # the person's Cancel, as the store would report it
+    remote = _ScriptedRemote(_busy())
+    call = asyncio.ensure_future(
+        peer.runner._remote_variant(job["id"], OWNER, remote, job["params"], 1, 1, tmp_path / "v1.part", None))
+    await asyncio.sleep(0.2)
+    assert not call.done()
+    cancelled.set()
+    with pytest.raises(_Cancelled):
+        await asyncio.wait_for(call, timeout=5)
+    assert remote.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_peer_job_refused_busy_once_is_served_when_the_owners_use_ends(two_nodes):
+    n = two_nodes
+    await _started(n)
+    try:
+        engine = n.rig.yue2
+        await engine.start(backbone="stock", adapters=[{"name": INST, "music": 1.0, "sound": 1.0}])
+        loop = asyncio.get_running_loop()
+        async with engine.in_use("music job of the owner", wait_s=0):
+            job = n.peer_node.propose(_instrumental())
+            deadline = loop.time() + BOUND
+            while not any(p.get("status") == "busy" for p in n.net.payloads("MUSIC_CALL_STATUS")):
+                assert loop.time() < deadline
+                await asyncio.sleep(0.02)
+        done = await n.peer_node.wait_for(job["id"])
+        assert done["state"] == js.REVIEW, done.get("state_reason")
+        assert len(n.net.payloads("MUSIC_CALL_REQUEST")) >= 2
     finally:
         await _stopped(n)
