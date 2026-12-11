@@ -31,7 +31,7 @@ from ...managers.llama_server_supervisor import (
     turn_description,
     waiting_for_the_card_at_most,
 )
-from .core import _resolve_file_path
+from .core import _resolve_file_path, shown_path as _shown_path
 from .registry import ToolEntry, ToolContext
 
 log = logging.getLogger(__name__)
@@ -164,6 +164,7 @@ async def _query_one_prepared(
     prompt: str,
     *,
     with_borrow: bool,
+    shown: Optional[str] = None,
 ) -> str:
     """Query `llm_manager` (or return turn-cached result) for one prepared image."""
     images = [{"base64": image_b64, "mime_type": mime_type}]
@@ -208,7 +209,7 @@ async def _query_one_prepared(
         return nothing
 
     answer = {
-        "image_path": str(source),
+        "image_path": shown or str(source),
         "model": used_model,
         "question": question or None,
         "description": description,
@@ -269,6 +270,7 @@ async def describe_image(
         ctx.emit_progress(f"Looking at {source.name}...")
         return await _query_one_prepared(
             llm_manager, alias, source, image_b64, mime_type, question, prompt, with_borrow=True,
+            shown=_shown_path(ctx, image_path, source),
         )
 
     if not isinstance(image_paths, list) or not image_paths:
@@ -306,11 +308,13 @@ async def describe_image(
                     break
                 raw, source, image_b64, mime_type, _err = prepared[i]
                 ctx.emit_progress(f"Looking at {source.name} ({pos}/{total_valid})...")
+                shown = _shown_path(ctx, raw, source)
                 text = await _query_one_prepared(
                     llm_manager, alias, source, image_b64, mime_type, question, prompt, with_borrow=False,
+                    shown=shown,
                 )
                 if text.startswith("⚠️ "):
-                    outcomes[i] = {"image_path": str(source), "error": text}
+                    outcomes[i] = {"image_path": shown, "error": text}
                 else:
                     outcomes[i] = json.loads(text)
                 if pos < total_valid and _turn_stopped(ctx):
@@ -352,8 +356,10 @@ def get_tools() -> List[ToolEntry]:
                             "type": "string",
                             "description": (
                                 "Path to a single image. Relative paths resolve to the agent "
-                                "sandbox; absolute paths require extended-path read access "
-                                "in the firewall. Give either `image_path` or `image_paths`."
+                                "sandbox, except a `conversations/<chat>/files/...` path from "
+                                "an [image: ...] marker, which opens as written; absolute "
+                                "paths require extended-path read access in the firewall. "
+                                "Give either `image_path` or `image_paths`."
                             ),
                         },
                         "image_paths": {

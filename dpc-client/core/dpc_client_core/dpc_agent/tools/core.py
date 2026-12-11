@@ -307,8 +307,13 @@ def _second_name_reason(resolved: Path) -> Optional[str]:
     return None
 
 
-def gate_path(ctx: ToolContext, resolved: Path, how: str = "opened") -> Path:
-    """`resolved` if this turn may open it (noting a non-owner open), else PermissionError."""
+def gate_path(ctx: ToolContext, resolved: Path, how: str = "opened",
+              shown: Optional[str] = None) -> Path:
+    """`resolved` if this turn may open it (noting a non-owner open), else PermissionError.
+
+    `shown`: the path as the agent gave it. The refusal names that instead of `resolved`,
+    so a relative chat-file path (ToolContext.sandbox_or_chat_file) does not come back as
+    the absolute one, with the machine's user name in it; the log keeps the real target."""
     reason = closed_to_this_turn(ctx, resolved)
     if not reason and how in ("wrote", "deleted"):
         reason = owner_setting_reason(resolved) or _second_name_reason(resolved)
@@ -332,6 +337,8 @@ def gate_path(ctx: ToolContext, resolved: Path, how: str = "opened") -> Path:
                 "conversation_id": getattr(ctx, "conversation_id", None) or None,
             },
         )
+        if shown is not None:
+            reason = reason.replace(str(resolved), shown)
         err = PermissionError(reason)
         setattr(err, "_action_recorded", True)
         raise err
@@ -388,8 +395,21 @@ def _resolve_file_path(ctx: ToolContext, path: str, require_write: bool = False)
 
     Then the audience gate (closed_to_this_turn): what the gates above admit, a turn
     that is not the owner's may still not open."""
+    import os
     how = "wrote" if require_write else "opened"
-    return gate_path(ctx, _resolve_file_path_ungated(ctx, path, require_write), how)
+    shown = None if os.path.isabs(path) else path
+    return gate_path(ctx, _resolve_file_path_ungated(ctx, path, require_write), how, shown)
+
+
+def shown_path(ctx: ToolContext, given: str, resolved: Path) -> str:
+    """The path a tool's answer names: as given when a relative path opened a chat's file
+    under the DPC home (ToolContext.sandbox_or_chat_file), so the answer does not hand the
+    absolute path, with the machine's user name, to the prompt; else the resolved one."""
+    import os
+    from ..utils import is_path_in_sandbox
+    if not os.path.isabs(given) and not is_path_in_sandbox(resolved, ctx.agent_root):
+        return given
+    return str(resolved)
 
 
 def _resolve_file_path_ungated(ctx: ToolContext, path: str, require_write: bool = False) -> Path:
@@ -412,7 +432,17 @@ def _resolve_file_path_ungated(ctx: ToolContext, path: str, require_write: bool 
             if not require_write and not ctx.firewall.get_extended_read_enabled(profile):
                 raise PermissionError("Extended path read access is disabled. Enable it in Agent Permissions → Extended Paths.")
         return ctx.validate_extended_path(path, require_write=require_write)
-    return ctx.repo_path(path)
+    if require_write:
+        from .registry import CHAT_FILES_ROOT, names_chat_files
+        if names_chat_files(path):
+            # Reads of that spelling go to the chat (sandbox_or_chat_file); a write there
+            # would only make a sandbox copy that later reads take for the chat's file.
+            raise PermissionError(
+                f"path '{path}' names a chat's files under {CHAT_FILES_ROOT}/, which agents "
+                f"only read; write it elsewhere in the agent directory")
+        return ctx.repo_path(path)
+    # A marker's `conversations/<chat>/files/...` opens as written (Mike's call, 2026-12-11).
+    return ctx.sandbox_or_chat_file(path)
 
 
 # What read_file refuses: binary documents, containers and images come back as
@@ -666,9 +696,10 @@ def list_dir(ctx: ToolContext, path: str = ".", recursive: bool = False) -> str:
         import os
         if os.path.isabs(path):
             dir_path = ctx.validate_extended_path(path, require_write=False)
+            gate_path(ctx, dir_path, "listed")
         else:
-            dir_path = ctx.repo_path(path)
-        gate_path(ctx, dir_path, "listed")
+            dir_path = ctx.sandbox_or_chat_file(path)
+            gate_path(ctx, dir_path, "listed", shown=path)
 
         if not dir_path.exists():
             return f"⚠️ Directory not found: {path}"
@@ -754,7 +785,8 @@ def write_file(ctx: ToolContext, path: str, content: str) -> str:
     """
     try:
         import os
-        file_path = _resolve_file_path(ctx, path, require_write=os.path.isabs(path))
+        # require_write on a relative path too: the chat-file lookup is for reads only.
+        file_path = _resolve_file_path(ctx, path, require_write=True)
 
         # Size limit for extended paths
         if os.path.isabs(path) and len(content) > 500000:
@@ -3126,9 +3158,10 @@ def search_files(ctx: ToolContext, pattern: str, path: str = "", max_results: in
             # Absolute path - check extended sandbox
             search_dir = ctx.validate_extended_path(normalized, require_write=False)
         else:
-            # Relative path - use sandbox
-            search_dir = ctx.repo_path(path) if path else ctx.agent_root
-        gate_path(ctx, search_dir, "searched")
+            # Relative path - the sandbox, or a file of this agent's own chats
+            search_dir = ctx.sandbox_or_chat_file(path) if path else ctx.agent_root
+        relative = bool(path) and not (normalized and os.path.isabs(normalized))
+        gate_path(ctx, search_dir, "searched", shown=path if relative else None)
 
         if not search_dir.exists():
             return f"⚠️ Directory not found: {path or 'sandbox root'}"
@@ -3339,9 +3372,9 @@ def search_in_file(ctx: ToolContext, pattern: str, file_path: str, context_lines
             # Absolute path - check extended sandbox
             full_path = ctx.validate_extended_path(normalized, require_write=False)
         else:
-            # Relative path - use sandbox
-            full_path = ctx.repo_path(file_path)
-        gate_path(ctx, full_path, "searched")
+            # Relative path - the sandbox, or a file of this agent's own chats
+            full_path = ctx.sandbox_or_chat_file(file_path)
+        gate_path(ctx, full_path, "searched", shown=None if os.path.isabs(normalized) else file_path)
 
         if not full_path.exists():
             return f"⚠️ File not found: {file_path}"
@@ -3435,7 +3468,7 @@ def get_tools() -> List[ToolEntry]:
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "Relative path (sandbox) or absolute path (firewall-checked)"
+                            "description": "Relative path (sandbox; a conversations/<chat>/files/... path from a history marker opens as written) or absolute path (firewall-checked)"
                         },
                         "offset": {
                             "type": "integer",
@@ -4000,11 +4033,10 @@ def _write_file_approval(ctx: ToolContext, args: Dict[str, Any]):
     """write_file: a path the tool would refuse (closed to the turn, outside the sandbox
     and its grants) is refused before any card; otherwise the card names the resolved
     path and the size."""
-    import os
     from ..owner_approval import Ask, Refuse
     path = str(args.get("path") or "")
     try:
-        resolved = _resolve_file_path(ctx, path, require_write=os.path.isabs(path))
+        resolved = _resolve_file_path(ctx, path, require_write=True)
     except PermissionError as e:
         return Refuse(f"⚠️ Not written: {e}")
     except (OSError, ValueError):

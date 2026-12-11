@@ -1089,13 +1089,12 @@ def image_attachment_markers(record: Dict[str, Any]) -> List[str]:
     Only the picture's turn carries the picture (the vision input); every later
     turn replays the record's text, which for "what is this?" says nothing of
     an image. The marker names the file, its size in pixels when known, and where
-    it is kept, as a path under the DPC home — the folder above `agents/` in
-    the sandbox path the runtime section shows — so the agent can open it again
-    with describe_image without the machine's user name travelling in the prompt.
-    describe_image checks an absolute path against the firewall; since 2026-11-11
-    an agent may read the `files/` of its own chats (`reads_own_chat_files`), but
-    the owner's extended-read switch and the turn's audience still decide, so the
-    marker says the reopening depends on that access instead of promising it.
+    it is kept, as a path under the DPC home, so the machine's user name never
+    travels in the prompt. The agent passes that path to describe_image as written
+    (`ToolContext.sandbox_or_chat_file`, Mike's call, 2026-12-11): composing an
+    absolute path from it went wrong twice in one turn. It opens only in the
+    `files/` of the agent's own chats (`reads_own_chat_files`) and the turn's
+    audience still decides, so the marker says so instead of promising it.
     A record whose image was not kept on disk says so. The thumbnail and the
     bytes never go in. A function of the record alone, like `history_body`.
     """
@@ -1113,11 +1112,22 @@ def image_attachment_markers(record: Dict[str, Any]) -> List[str]:
             out.append(f"[image: {name}{size}; not kept on disk, it was visible in that turn only]")
             continue
         where = _kept_at(file_path, name)
-        out.append(
-            f"[image: {name}{size}; kept at {where} under the DPC home "
-            "(the folder above agents/ in your sandbox path); describe_image can open it "
-            "again where your read access reaches that folder]")
+        out.append(f"[image: {name}{size}; kept at {where} under the DPC home"
+                   f"{_how_to_open(where, 'describe_image')}]")
     return out
+
+
+def _how_to_open(where: str, tool: str) -> str:
+    """The tail of a kept-at marker: how `tool` opens what `_kept_at` printed.
+
+    A `conversations/...` path is passed as written (ToolContext.sandbox_or_chat_file);
+    the bare-name fallback names no path a tool takes, so it keeps the older wording.
+    """
+    if where.startswith("conversations/"):
+        return (f"; pass this path to {tool} as written, not as an absolute path; it opens "
+                "where this turn may read your own chats' files")
+    return (f" (the folder above agents/ in your sandbox path); {tool} can open it "
+            "where your read access reaches that folder")
 
 
 # The longest name one path segment can have (NTFS, ext4, APFS): a kept-at path
@@ -1205,10 +1215,9 @@ def file_attachment_markers(record: Dict[str, Any]) -> List[str]:
         if not file_path:
             out.append(f"[{kind}: {described}; not kept on disk on this node]")
             continue
-        out.append(
-            f"[{kind}: {described}; kept at {_kept_at(file_path, name)} under the DPC home "
-            "(the folder above agents/ in your sandbox path); a file tool can open it "
-            "where your read access reaches that folder]")
+        where = _kept_at(file_path, name)
+        out.append(f"[{kind}: {described}; kept at {where} under the DPC home"
+                   f"{_how_to_open(where, 'a file tool')}]")
     return out
 
 

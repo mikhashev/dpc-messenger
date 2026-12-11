@@ -30,6 +30,23 @@ from ...action_ledger import record_and_log
 
 log = logging.getLogger(__name__)
 
+# The first segment of a path a history marker prints for a kept attachment
+# (`conversations/<chat folder>/files/...`, under the DPC home); see
+# ToolContext.sandbox_or_chat_file.
+CHAT_FILES_ROOT = "conversations"
+
+
+def _relative_parts(rel: str) -> List[str]:
+    """The segments of a relative path, either separator, without empty and `.` ones."""
+    return [p for p in rel.replace("\\", "/").split("/") if p not in ("", ".")]
+
+
+def names_chat_files(rel: str) -> bool:
+    """Whether relative `rel` starts with `conversations/`, the marker's spelling of a chat's
+    files. Case as given: the marker prints it in lower case."""
+    parts = _relative_parts(rel)
+    return bool(parts) and parts[0] == CHAT_FILES_ROOT
+
 
 def _audit_ctx_meta(ctx: Any) -> Tuple[str, Optional[str], Optional[str], Optional[str]]:
     agent_id = getattr(getattr(ctx, "agent_root", None), "name", None) or "unknown"
@@ -418,6 +435,41 @@ class ToolContext:
         # Enforce sandbox
         if not is_path_in_sandbox(resolved, self.agent_root):
             raise PermissionError(f"Sandbox violation: path '{rel}' is outside agent directory")
+        return resolved
+
+    def sandbox_or_chat_file(self, rel: str) -> pathlib.Path:
+        """`rel` for a read: the sandbox's path, or a file sent into one of this agent's chats.
+
+        A history marker names a kept attachment `conversations/<chat folder>/files/...`,
+        relative to the DPC home, so the machine's user name never reaches a prompt
+        (context.image_attachment_markers). Such a path opens from the sandbox when it is
+        there, else under the DPC home, and only where reads_own_chat_files says it is a file
+        of this agent's own chats (Mike's call, 2026-12-11). Never for a write: a write
+        resolves with repo_path and refuses this spelling (core._resolve_file_path_ungated).
+        """
+        if not names_chat_files(rel):
+            return self.repo_path(rel)
+        parts = _relative_parts(rel)
+        try:
+            in_sandbox = self.repo_path(rel)
+        except (ValueError, PermissionError):
+            in_sandbox = None  # `..` or outside: not the sandbox's, judged below
+        if in_sandbox is not None and in_sandbox.exists():
+            return in_sandbox
+        if self.message_source == "discord":
+            raise PermissionError(
+                f"path '{rel}' is outside the agent directory, and a turn from discord "
+                f"reads only inside it")
+        from dpc_protocol.paths import dpc_home
+        from .archive import reads_own_chat_files
+        # resolve() folds `..` and links first, so the check sees where the path leads.
+        resolved = dpc_home().joinpath(*parts).resolve()
+        if not reads_own_chat_files(self, resolved):
+            # The same words whether or not the file exists: a refusal tells nothing.
+            raise PermissionError(
+                f"path '{rel}' is neither in the agent directory nor a file of this agent's "
+                f"chats (a path under {CHAT_FILES_ROOT}/ opens only in the files/ folder of "
+                f"a chat this agent is in)")
         return resolved
 
     def drive_path(self, rel: str) -> pathlib.Path:

@@ -58,7 +58,7 @@ from ...managers.llama_server_supervisor import (
     current_card_hold,
     waiting_for_the_card_at_most,
 )
-from .core import _resolve_file_path
+from .core import _resolve_file_path, shown_path
 from .process import CEILING_HINT, captured_sizes, run_supervised
 from .registry import ToolContext, ToolEntry
 
@@ -1588,7 +1588,7 @@ async def read_document(
             )
 
         payload = {
-            "path": str(source),
+            "path": shown_path(ctx, path, source),
             "format": fmt,
             "sha256": digest,
             "pages_total": total,
