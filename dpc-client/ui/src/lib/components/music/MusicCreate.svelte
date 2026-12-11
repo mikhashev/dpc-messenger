@@ -833,18 +833,6 @@
   }
   .mc-root :global(.text-input[aria-invalid='true']) { border-color: #8b3a3a; }
   .mc-root :global(.text-input:disabled) { opacity: 0.55; }
-  /* The dark select of MusicPlayer (debe5546): WebKitGTK paints its light GTK menulist
-     unless native appearance is dropped; background-color keeps the arrow image. */
-  .mc-root :global(.list-select) {
-    color-scheme: dark;
-    -webkit-appearance: none;
-    appearance: none;
-    background-color: var(--bg-primary, #14161a);
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%23aaa'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 8px center;
-    padding-right: 24px;
-  }
   .mc-root :global(.text-input.num) { color-scheme: dark; width: 100%; }
 
   .field-label { font-size: 13px; color: #c9d1d9; }

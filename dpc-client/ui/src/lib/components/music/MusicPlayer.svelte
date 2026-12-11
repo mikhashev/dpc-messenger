@@ -1777,9 +1777,11 @@
   }
   /* WebKitGTK (Linux) paints its light GTK menulist over the author background
      unless native appearance is dropped, leaving light text on a near-white box.
+     One rule for every select in the window, the child components' too.
      background-color, not the shorthand, so the arrow image survives. */
-  .list-select, .add-to {
+  .music-window :global(select:not([multiple])) {
     color-scheme: dark;
+    color: var(--text-primary, #e8eaed);
     -webkit-appearance: none;
     appearance: none;
     background-color: var(--bg-primary, #14161a);

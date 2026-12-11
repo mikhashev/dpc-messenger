@@ -38,7 +38,8 @@ const sources = import.meta.glob(
 /** Component → the selectors of its selects that sit on a dark surface. */
 const DARK_SELECTS: Record<string, string[]> = {
     "./ProvidersEditor.svelte": [".form-group select"],
-    "./music/MusicPlayer.svelte": [".list-select", ".add-to"],
+    // One rule for every select in the window, the music components' it renders too.
+    "./music/MusicPlayer.svelte": [".music-window :global(select:not([multiple]))"],
     "./InstructionsEditor.svelte": [".edit-select", ".wizard-select"],
     "./AgentTaskBoard.svelte": [".agent-select", ".form-row select"],
     "./InferenceSharingEditor.svelte": ["select.inline-input"],
@@ -69,6 +70,26 @@ function styleRules(source: string): Array<{ selectors: string[]; body: string }
 function targets(rule: { selectors: string[] }, selector: string): boolean {
     return rule.selectors.some((s) => s === selector || s.startsWith(`${selector}:`));
 }
+
+const musicSources = import.meta.glob("./music/*.svelte", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+
+describe("every music component with a select is drawn inside the Music Player window", () => {
+    it("is MusicPlayer or reached from it by imports, so the window's select rule covers it", () => {
+        const reached = new Set(["./music/MusicPlayer.svelte"]);
+        for (let grew = true; grew; ) {
+            grew = false;
+            for (const path of [...reached]) {
+                for (const m of (musicSources[path] ?? "").matchAll(/import\s+\w+\s+from\s+'\.\/(Music\w+\.svelte)'/g)) {
+                    const child = `./music/${m[1]}`;
+                    if (!reached.has(child)) { reached.add(child); grew = true; }
+                }
+            }
+        }
+        const withSelect = Object.keys(musicSources).filter((p) => /<select\b/.test(musicSources[p])).sort();
+        expect(withSelect.length).toBeGreaterThan(1);
+        expect(withSelect.filter((p) => !reached.has(p))).toEqual([]);
+    });
+});
 
 describe("a select painted dark drops native appearance (WebKitGTK)", () => {
     it("finds every component to check", () => {
