@@ -607,6 +607,19 @@ the call as the peer's, not the agent's (the door sees a node, not a person or a
 S2: the agent's choice of a remote engine is the same call the Create panel makes; S2's live check
 adds one agent-proposed job beside the person's.
 
+
+## Amendment 2 (2026-12-11): S2 admits a guest only onto a free card
+
+Mike's call (DPC Project #76), on CC's option (A) in #75: S2 is built the way an inference peer
+is served today. When node X's card is free the peer's call runs; when anything of the owner holds
+or waits for the card (an owner's music job, a local LLM engine answering, Whisper), the door
+refuses at once with "the owner's GPU is busy, try again later" and the peer retries itself. No
+guest waits in the card queue, so Q7's load rule, the lease ETA and the compatibility key are not
+needed for S2. The ADR-052 amendment of 2026-12-11 (guest class, ETA, busy gate) stays
+**proposed** and is built only if these refusals get in the way in use (option B); Zcode's review
+of it (#74) is to be folded into its text before then. Q1's limits that still apply: one
+concurrent call per peer; `peer_wait_s` and the 24 h hold apply to the call once admitted.
+
 ## Authors
 
 - **The owner**: Decision (direction #86, #92, #101; Q3, Q5, Q6 decided; all decided by 2026-11-27)
