@@ -61,9 +61,16 @@
   import { loadPeaks, loadPeakWindow, loadSpectrogram, type PeakWindow, type TrackPeaks } from '$lib/services/musicPeaks';
   import CommentMarkers from './CommentMarkers.svelte';
 
-  const HEIGHT = 72;
+  // Expand (Mike, 2026-12-11: "to see more"): a taller waveform and spectrogram, remembered.
+  const TALL_KEY = 'dpc.music.waveformTall';
+  let tall = $state(typeof localStorage !== 'undefined' && localStorage.getItem(TALL_KEY) === '1');
+  function toggleTall() {
+    tall = !tall;
+    try { localStorage.setItem(TALL_KEY, tall ? '1' : '0'); } catch { /* storage closed: session only */ }
+  }
+  let HEIGHT = $derived(tall ? 160 : 72);
   const SPEC_GAP = 4;
-  const SPEC_HEIGHT = 96;
+  let SPEC_HEIGHT = $derived(tall ? 288 : 96);
   const RULER_HEIGHT = 18;
   const OVERVIEW_HEIGHT = 16;
   const BAR_PX = 2;
@@ -953,6 +960,11 @@
         {#if draft}<button type="button" class="tool" onclick={zoomToDraft} title="Zoom to the selected region">Zoom to selection</button>{/if}
         {#if zoomed}<span class="hint">×{(total / view.span).toFixed(total / view.span < 10 ? 1 : 0)} · Shift + wheel scrolls</span>{/if}
       </span>
+    {/if}
+    {#if showWave}
+      <button type="button" class="tool" class:on={tall} aria-pressed={tall} onclick={toggleTall}
+        title={tall ? 'Back to the compact waveform' : 'A taller waveform and spectrogram, to see more'}
+      >{tall ? 'Collapse' : 'Expand'}</button>
     {/if}
     {#if regionMode}<span class="hint">Click or drag on the waveform</span>{/if}
     {#if clipNote}<span class="hint clip">{clipNote}</span>{/if}

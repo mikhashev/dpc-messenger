@@ -752,6 +752,15 @@
 </div>
 
 <style>
+  /* The tutorial link: the webview's default link blue is unreadable on this dark card. */
+  [data-agent-music-howto] a {
+    color: #58a6ff;
+    text-decoration: underline;
+  }
+  [data-agent-music-howto] a:hover {
+    color: #79b8ff;
+  }
+
   .mc-root { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 
   .mc-root :global(.card) {

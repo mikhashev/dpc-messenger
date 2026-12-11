@@ -119,3 +119,10 @@ describe('the Create panel points at the agents music tutorial', () => {
         expect(create).toContain('data-agent-music-howto');
     });
 });
+
+describe('the tutorial link is readable on the dark card', () => {
+    it('gives the link a colour of its own, not the webview default', () => {
+        expect(create).toContain('[data-agent-music-howto] a {');
+        expect(create).toContain('color: #58a6ff;');
+    });
+});

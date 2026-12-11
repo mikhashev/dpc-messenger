@@ -65,6 +65,15 @@
 {/if}
 
 <style>
+  /* The tutorial link: the webview's default link blue is unreadable on this dark window. */
+  .window a {
+    color: #58a6ff;
+    text-decoration: underline;
+  }
+  .window a:hover {
+    color: #79b8ff;
+  }
+
   .overlay {
     position: fixed;
     inset: 0;
