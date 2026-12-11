@@ -136,7 +136,7 @@ from ..local_api import slow_command
 from . import job_schemas as js
 from .acestep import AceStepServer, read_config
 from .comments import ORIGINAL_VERSION_ID, MusicComments
-from .capabilities import EngineStatus, MusicCapabilities
+from .capabilities import EngineStatus, MusicCapabilities, merge_peer_reports
 from .engine_base import MusicEngineError
 from .engines import MusicEngines
 from .export import (
@@ -1423,9 +1423,39 @@ class MusicCommandsMixin:
         try:
             store = await self._music_jobs()
             # The report probes the engines and reads their files: off the loop.
-            return {"status": "ok", "capabilities": await asyncio.to_thread(store.capabilities.report)}
+            report = await asyncio.to_thread(store.capabilities.report)
+            # ADR-054 S1: the connected peers' kept reports, as `remote_node` compute sources.
+            coordinator = getattr(self, "p2p_coordinator", None)
+            peers = coordinator.peer_music_reports() if coordinator is not None else {}
+            return {"status": "ok", "capabilities": merge_peer_reports(report, peers)}
         except Exception as exc:
             return _error(exc)
+
+    @slow_command
+    async def query_remote_music_capabilities(self, node_id: Optional[str] = None,
+                                              timeout: float = 10.0) -> Dict[str, Any]:
+        """Ask one connected peer (`node_id`), or every connected peer, which music steps it
+        shares (ADR-054 S1), then answer the merged capability report. A peer that refuses
+        or does not answer is dropped from it; `peers` says how each answered."""
+        coordinator = getattr(self, "p2p_coordinator", None)
+        if coordinator is None:
+            return await self.get_music_capabilities()
+        targets = [node_id] if node_id else list(self.p2p_manager.peers)
+        answers = await asyncio.gather(
+            *(coordinator.request_music_capabilities_from_peer(p, timeout=float(timeout)) for p in targets),
+            return_exceptions=True)
+        peers = {}
+        for peer_id, answer in zip(targets, answers):
+            if isinstance(answer, BaseException) or answer.get("status") != "success":
+                (self.peer_metadata.get(peer_id) or {}).pop("music_capabilities", None)
+                peers[peer_id] = {"status": "error", "code": "" if isinstance(answer, BaseException)
+                                  else answer.get("code", "")}
+            else:
+                peers[peer_id] = {"status": "success"}
+        merged = await self.get_music_capabilities()
+        if merged.get("status") == "ok":
+            merged["peers"] = peers
+        return merged
 
     # -- the describer of a same-style song (music/describe.py) -------------------------------
 
@@ -2666,6 +2696,7 @@ MUSIC_COMMANDS = (
     "delete_music_track",
     "set_music_favourite",
     "get_music_capabilities",
+    "query_remote_music_capabilities",
     "get_music_engine_status",
     "set_music_default_engine",
     "start_music_engine",

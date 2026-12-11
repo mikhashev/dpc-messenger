@@ -1,6 +1,6 @@
-# DPTP Specification: D-PC Transfer Protocol v1.18
+# DPTP Specification: D-PC Transfer Protocol v1.19
 
-**Version:** 1.18
+**Version:** 1.19
 **Status:** Draft / PoC
 **Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
@@ -3739,6 +3739,102 @@ applies and lists the receiver. A frame without `group_id` is only logged.
 
 ---
 
+### 3.19 Remote Music (v1.19)
+
+A peer runs its music jobs on its own node and may call another node's music engines one
+step at a time (ADR-054). v1.19 carries only the first part, the capability probe: which
+steps the other node shares with this one. The call itself, its status, cancel, media and
+acknowledgement are later versions.
+
+#### MUSIC_CAPABILITIES_REQUEST
+
+Asks the peer which music steps it shares with the sender.
+
+**Format:**
+```json
+{
+  "command": "MUSIC_CAPABILITIES_REQUEST",
+  "payload": {
+    "request_id": "550e8400-e29b-41d4-a716-446655440000"
+  }
+}
+```
+
+**Fields:**
+- `request_id` (string, required): minted by the sender, copied into the response.
+
+**Receiver:** answers only a peer whose key is proved on this connection (direct TLS,
+ADR-041 D2), before it reads any rule; otherwise `identity_unproved`. Then the
+`privacy_rules.json` `music` section: `enabled`, and the sender in `allow_nodes` or in a
+group of `allow_groups`; a node in `blocked_nodes` is refused whatever the lists say. A
+peer not admitted gets `not_allowed`, with the same text whether the section is off, the
+peer is not listed or it is blocked.
+
+**Response:** MUSIC_CAPABILITIES_RESPONSE
+
+---
+
+#### MUSIC_CAPABILITIES_RESPONSE
+
+**Success Format:**
+```json
+{
+  "command": "MUSIC_CAPABILITIES_RESPONSE",
+  "payload": {
+    "request_id": "550e8400-e29b-41d4-a716-446655440000",
+    "status": "success",
+    "steps": {
+      "yue2.synth": {"status": "shared", "state": "stopped"},
+      "acestep.generate": {"status": "unavailable", "state": "not_installed"},
+      "describe": {"status": "not_shared"}
+    },
+    "adapters": [{"name": "voice-a", "kind": "voice", "note": "..."}]
+  }
+}
+```
+
+**Error Format:**
+```json
+{
+  "command": "MUSIC_CAPABILITIES_RESPONSE",
+  "payload": {
+    "request_id": "550e8400-e29b-41d4-a716-446655440000",
+    "status": "error",
+    "error": "Access denied: this node does not share music with you",
+    "code": "not_allowed"
+  }
+}
+```
+
+**Fields (Success):**
+- `steps` (object, required): one entry per step the sender knows, keyed by the call kind:
+  `acestep.generate`, `acestep.cover`, `acestep.repaint`, `yue2.synth`, `yue2.transcribe`,
+  `yue2.tokenize`, `describe`, `judge`. Each is `{status}`, one of `shared`, `not_shared`
+  (the owner does not share it: the same answer whether its model exists or not) and
+  `unavailable` (shared, but its model cannot run now), and, for a shared engine step,
+  `state`, the engine status word (`not_built`, `not_installed`, `stopped`, `starting`,
+  `running`, `error`). Nothing else: no path, port, process id, alias or holder of the GPU.
+- `adapters` (array, required): the YuE2 adapters the owner shares and has, each
+  `{name, kind}` (`kind` is `voice`, `instrumental` or `other`), and `note` on a voice
+  adapter ("for local listening only"). Empty when no YuE2 step is shared.
+
+**Fields (Error):** `request_id`, `status` `"error"`, `error` (text), `code`
+(`identity_unproved` or `not_allowed`; absent when the report could not be built).
+
+**Receiver of the response:** keeps it only as the answer to a request it sent to that
+peer, takes only the known steps and words (an unknown step is dropped, an unknown status
+reads `not_shared`), and drops a kept report on a refusal.
+
+**Older nodes:** a v1.18 node logs the request as an unknown command and does not answer;
+the sender gives up after its timeout (10 s by default) and shows no steps for that node.
+
+**Source:** `dpc_protocol/protocol.py` (`create_music_capabilities_*`);
+`p2p_coordinator.py` (`handle_music_capabilities_request`, `_response`);
+`music/capabilities.py` (`peer_report`, `normalize_peer_report`, `merge_peer_reports`);
+`firewall.py` (`can_request_music`).
+
+---
+
 ## 4. Node Identity System
 
 ### Node ID Format
@@ -4278,6 +4374,14 @@ DPTP is designed to be extensible. New commands can be added by:
 - **Privacy Rules Format**: Firewall configuration - See `~/.dpc/privacy_rules.json`
 
 ## 9. Changelog
+
+### v1.19 (December 2026)
+- **§3.19 MUSIC_CAPABILITIES_REQUEST, MUSIC_CAPABILITIES_RESPONSE** (ADR-054 S1) — a peer
+  asks another node which music steps it shares: per step `shared`, `not_shared` or
+  `unavailable` with the engine status word, and the shared YuE2 adapters. Proof of the
+  peer's key first, then the new `music` section of `privacy_rules.json` (off by default,
+  node and group allow-lists, `steps`, `adapters`; `blocked_nodes` wins). **Additive:** an
+  older node does not answer, and the asker shows no steps for it.
 
 ### v1.18 (December 2026)
 - **§3.7 COMMIT_SIGNED, COMMIT_ACK, APPLY_KNOWLEDGE_COMMIT** — the three commands were live

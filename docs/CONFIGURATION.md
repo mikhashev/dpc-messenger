@@ -2121,6 +2121,13 @@ This section moved here from `CLAUDE.md` on 2026-11-15. Access control file form
     "send_to_nodes": [],
     "send_to_groups": []
   },
+  "music": {
+    "enabled": false,
+    "allow_nodes": [],
+    "allow_groups": [],
+    "steps": [],
+    "adapters": []
+  },
   "file_transfer": {
     "proved_connection": {
       "file_transfer.allow": "ask",
@@ -2197,6 +2204,22 @@ configured, which is when the fallback chain asks a peer (Mike's call, 2026-09-0
 are separate because sharing a model with a friend is not consent to hand them your
 microphone. Both send lists default to empty, meaning never; a peer chosen by hand as
 `remote:<node>:<alias>` bypasses them, because choosing it is the consent.
+
+### Music: which steps a peer may run on this node's engines (ADR-054)
+
+`music` is off by default. `enabled` and `allow_nodes` / `allow_groups` admit a peer, as for
+text inference: the allow-list is the consent, with no card per call (ADR-054 Q2), and a
+node in `blocked_nodes` is refused whatever the lists say. `steps` names the steps shared,
+from `acestep.generate`, `acestep.cover`, `acestep.repaint`, `yue2.synth`,
+`yue2.transcribe`, `yue2.tokenize`, `describe` and `judge`; empty means none, and saving
+refuses a name outside that list. `adapters` names the YuE2 adapters shared; empty means
+none, so voice adapters (for local listening only) stay unshared until named here. A peer
+admitted is told, per step, `shared`, `not_shared` or `unavailable` with the engine's
+status word, and the shared adapters it can use, never a path, port or who holds the GPU;
+an unshared step reads the same whether its model is installed or not. A peer whose key is
+not proved (direct TLS, ADR-041 D2) is refused before any of this is read. Today only that
+report is built (S1): no music call runs for a peer yet. Lyrics transcription for a peer
+goes through `transcription`, not here.
 
 ### Who may send this node a file
 

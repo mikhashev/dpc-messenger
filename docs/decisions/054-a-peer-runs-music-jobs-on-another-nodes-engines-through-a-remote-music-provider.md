@@ -533,7 +533,11 @@ minutes; it is left to the owner (Q7).
   (Q7); the `RemoteMusicEngine` client on the peer.
 - `music/yue2.py`: no swap while busy, enforced inside the music line.
 - `music/capabilities.py`: the per-step shared report for a peer (whitelist); the peer
-  merges `remote_node` sources.
+  merges `remote_node` sources into the report's `compute_sources` list (name taken in S1,
+  Mike's call 2026-12-11 on Ark's and Johnny's votes, DPC Project #33-#36). Condition on the
+  name: S2 puts this node's own engine into the same list as its first entry; if it stays a
+  separate field, the list is about peers only and is renamed. `compute_sources` (where a
+  music job can run) and `computed_on` (where a take was made) are two different fields.
 - `music/job_schemas.py`: the `compute` field; `params.engine` unchanged.
 - `music/provenance.py`: `computed_on`, its withholding, passport-driven engine id and
   licence on the peer.

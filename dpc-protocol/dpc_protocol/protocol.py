@@ -438,6 +438,34 @@ def create_providers_response(providers: list) -> Dict[str, Any]:
     """
     return {"command": "PROVIDERS_RESPONSE", "payload": {"providers": providers}}
 
+def create_music_capabilities_request(request_id: str) -> Dict[str, Any]:
+    """Ask a peer which music steps it shares with this node (DPTP v1.19, ADR-054 S1)."""
+    return {"command": "MUSIC_CAPABILITIES_REQUEST", "payload": {"request_id": request_id}}
+
+def create_music_capabilities_response(
+    request_id: str,
+    steps: Optional[Dict[str, Any]] = None,
+    adapters: Optional[list] = None,
+    error: Optional[str] = None,
+    code: Optional[str] = None,
+) -> Dict[str, Any]:
+    """The answer to MUSIC_CAPABILITIES_REQUEST: the per-step report, or a refusal.
+
+    `steps` and `adapters` are built by the sender from a whitelist
+    (`music/capabilities.py` `peer_report`); without `steps` this is the error form.
+    """
+    payload: Dict[str, Any] = {"request_id": request_id}
+    if steps is not None:
+        payload["status"] = "success"
+        payload["steps"] = steps
+        payload["adapters"] = list(adapters or [])
+    else:
+        payload["status"] = "error"
+        payload["error"] = error or "Unknown error"
+        if code:
+            payload["code"] = code
+    return {"command": "MUSIC_CAPABILITIES_RESPONSE", "payload": payload}
+
 def create_send_image_message(
     request_id: str,
     prompt: str,

@@ -123,6 +123,15 @@
     "allowed_models": ["openai/whisper-large-v3", "openai/whisper-medium", "openai/whisper-small"]
   },
 
+  "music": {
+    "_comment": "Music Sharing (ADR-054) - Which music steps peers may run on your engines. Off by default; the allow-lists are the consent and blocked_nodes wins over them. steps and adapters: empty = none; voice adapters are for local listening only.",
+    "enabled": false,
+    "allow_nodes": ["dpc-node-alice-123"],
+    "allow_groups": ["friends"],
+    "steps": ["yue2.synth", "acestep.generate"],
+    "adapters": []
+  },
+
   "file_transfer": {
     "_comment": "File Transfer Permissions - Controls who can send/receive files with you. Order: node entry, then the sender's first group with an entry, then proved_connection (a peer on a direct TLS connection: it proved the key of its node id, which does not mean you know it; allow, ask or deny, ask by default), else you are asked on the first offer",
     "proved_connection": {

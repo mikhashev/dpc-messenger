@@ -43,6 +43,10 @@ logger = logging.getLogger(__name__)
 #: read zero forever.
 PEER_CALLER_KIND = "peer"
 
+#: The one refusal of the music door for a peer not admitted (section off, not
+#: listed, or blocked): the same words whatever the reason (ADR-054 D7).
+MUSIC_NOT_ALLOWED_TEXT = "Access denied: this node does not share music with you"
+
 
 class EffortRefused(ValueError):
     """A guest asked this node to think in a word its serving alias has no rung
@@ -151,6 +155,9 @@ class P2PCoordinator:
         # line is written once per value rather than once per request.
         self._inferred_default_logged: Optional[str] = None
         self._denial_collapser = RepeatCollapser()
+        # Music capability requests this node sent, by (peer, request id): only the
+        # peer asked may answer its own request (ADR-054 S1).
+        self._pending_music_capabilities: Dict[tuple, asyncio.Future] = {}
 
     def _get_denial_collapser(self) -> RepeatCollapser:
         collapser = self.__dict__.get("_denial_collapser")
@@ -1630,6 +1637,118 @@ class P2PCoordinator:
             "node_id": peer_id,
             "providers": providers
         })
+
+    # ─────────────────────────────────────────────────────────────
+    # Music capabilities (ADR-054 S1): which music steps a peer shares
+    # ─────────────────────────────────────────────────────────────
+
+    async def handle_music_capabilities_request(self, peer_id: str, request_id: Any) -> None:
+        """Answer MUSIC_CAPABILITIES_REQUEST: proof first, then the firewall `music`
+        section, then the per-step report from a whitelist (ADR-054 D2, D3)."""
+        from dpc_protocol.protocol import REFUSAL_NOT_ALLOWED, create_music_capabilities_response
+        from .music.provenance import PrivacyError, check_privacy, compact_json
+
+        request_id = request_id if isinstance(request_id, str) else ""
+        # Identity before every other gate (ADR-041 D2), as the inference door.
+        if await self._refuse_unproved_peer(
+            peer_id, request_id, door="music", build_response=create_music_capabilities_response,
+        ):
+            return
+
+        firewall = self.service.firewall
+        if not firewall.can_request_music(peer_id):
+            # One text for off, unlisted and blocked: no oracle of what is set up here.
+            self._get_denial_collapser().record_and_log(
+                logger, level=logging.WARNING, who=peer_id, surface="p2p", action="music_capabilities",
+                target="music", correlation_id=request_id, outcome="denied", reason="firewall_denied",
+            )
+            response = create_music_capabilities_response(
+                request_id=request_id, error=MUSIC_NOT_ALLOWED_TEXT, code=REFUSAL_NOT_ALLOWED,
+            )
+        else:
+            try:
+                store = await self.service._music_jobs()
+                judge = bool(self.service._music_qc_judge_alias())
+                report = await asyncio.to_thread(
+                    store.capabilities.peer_report, list(firewall.music_steps), list(firewall.music_adapters),
+                    judge_configured=judge,
+                )
+                check_privacy(compact_json(report))
+                response = create_music_capabilities_response(
+                    request_id=request_id, steps=report["steps"], adapters=report["adapters"],
+                )
+                record_and_log(
+                    logger, who=peer_id, surface="p2p", action="music_capabilities", target="music",
+                    correlation_id=request_id, outcome="ok",
+                    meta={"shared": sorted(s for s, e in report["steps"].items() if e["status"] != "not_shared")},
+                )
+            except PrivacyError as exc:
+                logger.error("Music capability report for %s not sent: %s", peer_id, exc)
+                response = create_music_capabilities_response(
+                    request_id=request_id, error="The music report could not be built on this node.",
+                )
+            except Exception as exc:
+                logger.error("Music capability report for %s failed: %s", peer_id, exc, exc_info=True)
+                response = create_music_capabilities_response(
+                    request_id=request_id, error="The music report could not be built on this node.",
+                )
+        try:
+            await self.p2p_manager.send_message_to_peer(peer_id, response)
+        except Exception as e:
+            logger.error("Error sending music capabilities response to %s: %s", peer_id, e, exc_info=True)
+
+    async def handle_music_capabilities_response(self, peer_id: str, payload: Dict[str, Any]) -> None:
+        """A peer's answer: keep its normalized report (whitelisted again here) or drop the
+        old one on a refusal, and wake the request that asked."""
+        from .music.capabilities import normalize_peer_report
+
+        payload = payload if isinstance(payload, dict) else {}
+        future = self._pending_music_capabilities.pop((peer_id, payload.get("request_id")), None)
+        if future is None:
+            logger.debug("Music capabilities response from %s answers no request of ours; ignored", peer_id)
+            return
+        meta = self.service.peer_metadata.setdefault(peer_id, {})
+        if payload.get("status") == "success":
+            report = normalize_peer_report(payload)
+            meta["music_capabilities"] = report
+            result: Dict[str, Any] = {"status": "success", **report}
+        else:
+            meta.pop("music_capabilities", None)
+            code = payload.get("code") if isinstance(payload.get("code"), str) else ""
+            error = payload.get("error") if isinstance(payload.get("error"), str) else "refused"
+            result = {"status": "error", "error": error[:300], "code": code}
+        if not future.done():
+            future.set_result(result)
+
+    async def request_music_capabilities_from_peer(self, peer_id: str, timeout: float = 10.0) -> Dict[str, Any]:
+        """Ask one connected peer for its music report; `{status, ...}` as
+        `handle_music_capabilities_response` resolves it, or a timeout error."""
+        import uuid
+        from dpc_protocol.protocol import create_music_capabilities_request
+
+        if peer_id not in self.p2p_manager.peers:
+            return {"status": "error", "error": f"Peer {peer_id} is not connected", "code": ""}
+        request_id = str(uuid.uuid4())
+        key = (peer_id, request_id)
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._pending_music_capabilities[key] = future
+        try:
+            await self.p2p_manager.send_message_to_peer(peer_id, create_music_capabilities_request(request_id))
+            return await asyncio.wait_for(future, timeout=timeout)
+        except asyncio.TimeoutError:
+            return {"status": "error", "error": f"No music report from {peer_id} within {timeout:g} s", "code": ""}
+        finally:
+            self._pending_music_capabilities.pop(key, None)
+
+    def peer_music_reports(self) -> Dict[str, Dict[str, Any]]:
+        """The kept music reports of the peers connected now, with each peer's name."""
+        out: Dict[str, Dict[str, Any]] = {}
+        for peer_id in list(getattr(self.p2p_manager, "peers", {}) or {}):
+            meta = self.service.peer_metadata.get(peer_id) or {}
+            report = meta.get("music_capabilities")
+            if isinstance(report, dict):
+                out[peer_id] = {**report, "name": meta.get("name")}
+        return out
 
     # ─────────────────────────────────────────────────────────────
     # File transfer coordination (Phase C Step 5 Batch 2)

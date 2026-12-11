@@ -194,6 +194,41 @@ export interface MusicCapabilities {
     actions?: Record<string, { status: string; reason: string }>;
     limits?: { generate_from_text?: Partial<FromTextLimits> & Record<string, any>; edit?: Record<string, any> };
     take_decisions?: { failure_classes?: FailureClass[]; max_reason_text?: number };
+    /** ADR-054 S1: what each connected peer shares, as `remote_node` compute sources. */
+    compute_sources?: ComputeSource[];
+}
+
+/** One step a peer shares (core `peer_report`): `shared`, `not_shared` or `unavailable`, and the
+ *  engine status word of a shared engine step. */
+export interface PeerStep {
+    status: 'shared' | 'not_shared' | 'unavailable';
+    state?: string;
+}
+
+/** A peer's report, merged by the core (`merge_peer_reports`). */
+export interface ComputeSource {
+    kind: 'remote_node';
+    node_id: string;
+    name?: string | null;
+    steps: Record<string, PeerStep>;
+    adapters: { name: string; kind: string; note?: string }[];
+}
+
+/** The step an engine generates with on another node (core `GENERATE_STEPS`). */
+const GENERATE_STEPS: Record<EngineKey, string> = { yue2: 'yue2.synth', acestep: 'acestep.generate' };
+
+/** The peers that offer `key` for generation: shared, or shared but unavailable now (with the
+ *  engine's word). A step a peer does not share is never offered (ADR-054 D7). */
+export function remoteEngineSources(caps: MusicCapabilities | null | undefined, key: EngineKey):
+        { node_id: string; label: string; status: PeerStep['status']; state?: string }[] {
+    const out = [];
+    for (const src of caps?.compute_sources ?? []) {
+        const step = src?.steps?.[GENERATE_STEPS[key]];
+        if (src?.kind !== 'remote_node' || !step || (step.status !== 'shared' && step.status !== 'unavailable')) continue;
+        const name = typeof src.name === 'string' && src.name.trim() ? src.name.trim() : src.node_id.slice(0, 20);
+        out.push({ node_id: src.node_id, label: name, status: step.status, state: step.state });
+    }
+    return out;
 }
 
 export interface DiscardReason {

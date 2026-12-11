@@ -34,6 +34,7 @@ import {
     proposeMusicJob,
     proposeMusicSong,
     describeMusicTrack,
+    queryRemoteMusicCapabilities,
     rejectAllMusicTakes,
     saveMusicSettings as saveMusicSettingsCommand,
     setMusicDefaultEngine,
@@ -180,6 +181,16 @@ export async function refreshCapabilities(): Promise<void> {
         const nextCaps = a.data.capabilities;
         musicJobs.update(x => ({ ...x, capabilities: nextCaps }));
         musicCreateDraft.update(f => syncDraftDefaultEngine(f, nextCaps, draftEngineChosen));
+    }
+}
+
+/** ADR-054 S1: ask the connected peers which music steps they share. The answer is the whole
+ *  capability report, so it replaces the stored one; a failure keeps what is shown. */
+export async function loadRemoteMusicSources(): Promise<void> {
+    const a = await queryRemoteMusicCapabilities();
+    if (a.ok && a.data.capabilities) {
+        const nextCaps = a.data.capabilities;
+        musicJobs.update(x => ({ ...x, capabilities: nextCaps }));
     }
 }
 

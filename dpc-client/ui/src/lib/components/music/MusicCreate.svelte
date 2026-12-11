@@ -61,6 +61,7 @@
     validateFromTextForm,
     vocalLanguageLabel,
     yue2Adapters,
+    remoteEngineSources,
     type EngineKey,
     type FormErrors,
     type MusicEngine,
@@ -76,6 +77,7 @@
     musicSettings,
     noteDraftEngineChosen,
     proposeFromText,
+    loadRemoteMusicSources,
     saveMusicSettingsForm,
     setDefaultEngine,
     startEngine,
@@ -122,6 +124,7 @@
   onMount(() => {
     void loadMusicJobs();
     void loadMusicSettings();
+    void loadRemoteMusicSources();
     stopWatch = startJobWatch();
   });
   onDestroy(() => stopWatch?.());
@@ -517,6 +520,12 @@
           aria-invalid={!!errors.engine} aria-describedby="mc-engine-error">
           {#each ENGINE_CHOICES as choice (choice.key)}
             <option value={choice.key}>{choice.label} — {engineLicenceLabel(caps, choice.key)}{choice.key === defaultEngineOf(caps) ? ' (default)' : ''}</option>
+          {/each}
+          <!-- ADR-054 S1: an engine another node shares; Create on it is not built yet. -->
+          {#each ENGINE_CHOICES as choice (choice.key)}
+            {#each remoteEngineSources(caps, choice.key) as src (src.node_id)}
+              <option value="" disabled data-remote-engine={src.node_id}>{choice.label} on node {src.label}{src.status === 'unavailable' ? ` (${src.state ?? 'unavailable'})` : ''} — not yet</option>
+            {/each}
           {/each}
         </select>
         <p id="mc-engine-error" class="field-error" role="alert">{errors.engine ?? ''}</p>

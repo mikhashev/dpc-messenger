@@ -15,6 +15,7 @@ import {
     formForEngine,
     shortCapWarning,
     yue2Adapters,
+    remoteEngineSources,
     engineCanStart,
     engineCanStop,
     engineStatusText,
@@ -688,5 +689,34 @@ describe('configured default engine, licence label, and fallback notice', () => 
         const untouchedUserPick = syncDraftDefaultEngine(draft, aceCaps, true);
         expect(untouchedUserPick.engine).toBe('yue2');
         expect(untouchedUserPick.duration).toBe(180);
+    });
+});
+
+describe('remoteEngineSources (ADR-054 S1: engine on node X)', () => {
+    const NODE_A = 'dpc-node-' + 'a'.repeat(32);
+    const NODE_B = 'dpc-node-' + 'b'.repeat(32);
+    const source = (node_id: string, steps: Record<string, any>, name: string | null = null) =>
+        ({ kind: 'remote_node' as const, node_id, name, steps, adapters: [] });
+
+    it('offers a shared or unavailable generate step and never an unshared one', () => {
+        const caps = { compute_sources: [
+            source(NODE_A, { 'yue2.synth': { status: 'shared', state: 'running' },
+                             'acestep.generate': { status: 'not_shared' } }, 'Studio box'),
+            source(NODE_B, { 'yue2.synth': { status: 'unavailable', state: 'not_installed' },
+                             'acestep.generate': { status: 'shared', state: 'stopped' } }),
+        ] };
+        expect(remoteEngineSources(caps, 'yue2')).toEqual([
+            { node_id: NODE_A, label: 'Studio box', status: 'shared', state: 'running' },
+            { node_id: NODE_B, label: NODE_B.slice(0, 20), status: 'unavailable', state: 'not_installed' },
+        ]);
+        expect(remoteEngineSources(caps, 'acestep').map(s => s.node_id)).toEqual([NODE_B]);
+    });
+
+    it('offers nothing without sources, with a step missing, or with a blank name falls back to the id', () => {
+        expect(remoteEngineSources(null, 'yue2')).toEqual([]);
+        expect(remoteEngineSources({}, 'acestep')).toEqual([]);
+        expect(remoteEngineSources({ compute_sources: [source(NODE_A, {})] }, 'yue2')).toEqual([]);
+        expect(remoteEngineSources({ compute_sources: [source(NODE_A, { 'yue2.synth': { status: 'shared' } }, '  ')] },
+            'yue2')[0].label).toBe(NODE_A.slice(0, 20));
     });
 });

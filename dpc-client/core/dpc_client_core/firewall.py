@@ -53,6 +53,14 @@ TOOL_SETTING_SUFFIXES = ('_group_allowed', '_tier1_whitelist')
 # tool_settings: {"run_shell": {"group_allowed": bool, "tier1_whitelist": [...]}}
 TOOL_SETTINGS_KEY = 'tool_settings'
 
+# The model-backed music steps a peer may run on this node's engines (ADR-054 D1:
+# the call kinds of its table). `music.steps` names the shared ones; empty = none.
+MUSIC_STEPS = (
+    "acestep.generate", "acestep.cover", "acestep.repaint",
+    "yue2.synth", "yue2.transcribe", "yue2.tokenize",
+    "describe", "judge",
+)
+
 # A node id as dpc_protocol.crypto.generate_node_id writes it: the first 32 hex
 # of the SHA-256 of the public key. A reinstall makes a new key and a new id,
 # so a block by id does not outlive the peer's reinstall. One pattern, the
@@ -368,6 +376,9 @@ class ContextFirewall:
 
         # Parse transcription sharing settings
         self._parse_transcription_settings()
+
+        # Parse music sharing settings (ADR-054 D2)
+        self._parse_music_settings()
 
         # Parse notification settings
         self._parse_notification_settings()
@@ -974,6 +985,26 @@ class ContextFirewall:
         logger.debug("Transcription sharing settings updated: enabled=%s, allowed_nodes=%d, allowed_groups=%d, allowed_models=%d",
                      self.transcription_enabled, len(self.transcription_allowed_nodes),
                      len(self.transcription_allowed_groups), len(self.transcription_allowed_models))
+
+    def _parse_music_settings(self):
+        """Parse music sharing settings (ADR-054 D2): off by default, node and group
+        allow-lists, the shared steps and the shared adapters (empty = none)."""
+        music = self.rules.get('music', {})
+        if not isinstance(music, dict):
+            music = {}
+
+        def strings(key: str) -> List[str]:
+            value = music.get(key)
+            return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+        self.music_enabled: bool = music.get('enabled', False) is True
+        self.music_allowed_nodes: List[str] = strings('allow_nodes')
+        self.music_allowed_groups: List[str] = strings('allow_groups')
+        self.music_steps: List[str] = [s for s in strings('steps') if s in MUSIC_STEPS]
+        self.music_adapters: List[str] = strings('adapters')
+        logger.debug("Music sharing settings updated: enabled=%s, allowed_nodes=%d, allowed_groups=%d, steps=%d",
+                     self.music_enabled, len(self.music_allowed_nodes),
+                     len(self.music_allowed_groups), len(self.music_steps))
 
     def _parse_notification_settings(self):
         """Parse notification settings from the config."""
@@ -1856,6 +1887,16 @@ class ContextFirewall:
                     "send_to_nodes": [],
                     "send_to_groups": []
                 },
+                "music": {
+                    "_comment": "Music sharing settings (ADR-054) - Let peers run music steps on this node's engines. The allow-lists are the consent; blocked_nodes wins over them. Peers see only the steps listed in steps, never a path, port or who holds the GPU.",
+                    "enabled": False,
+                    "allow_groups": [],
+                    "allow_nodes": [],
+                    "_steps": "The steps shared, from: acestep.generate, acestep.cover, acestep.repaint, yue2.synth, yue2.transcribe, yue2.tokenize, describe, judge. Empty = none.",
+                    "steps": [],
+                    "_adapters": "YuE2 adapter names shared with peers. Empty = none; voice adapters are for local listening only and stay unshared unless named here.",
+                    "adapters": []
+                },
                 "nodes": {
                     "_comment": "Per-node access rules - Most specific, overrides group rules. Add entries like: \"dpc-node-xxxx\": {\"personal.json:profile.*\": \"allow\"}"
                 },
@@ -2462,6 +2503,27 @@ class ContextFirewall:
         # Not authorized
         return False
 
+    def can_request_music(self, requester_node_id: str, step: Optional[str] = None,
+                          adapters: Iterable[str] = ()) -> bool:
+        """May this peer run music on this node's engines (ADR-054 D2)?
+
+        Without `step`: is the peer admitted at all (section on, node or group
+        listed). With `step`: is that step shared too; with `adapters`: is every
+        one of them shared. A blocked node is refused whatever the lists say.
+        """
+        if not getattr(self, 'music_enabled', False):
+            return False
+        if self.is_blocked(requester_node_id):
+            return False
+        admitted = requester_node_id in self.music_allowed_nodes or any(
+            group in self.music_allowed_groups for group in self._get_groups_for_node(requester_node_id)
+        )
+        if not admitted:
+            return False
+        if step is not None and step not in self.music_steps:
+            return False
+        return all(name in self.music_adapters for name in adapters or ())
+
     def can_send_audio_to(self, peer_node_id: str) -> bool:
         """May this node hand its own audio to that peer to be transcribed?
 
@@ -2642,7 +2704,7 @@ class ContextFirewall:
 
         try:
             # Validate top-level structure
-            valid_top_level_keys = ['hub', 'blocked_nodes', 'knowledge_extraction', 'node_groups', 'file_groups', 'compute', 'transcription', 'nodes', 'groups', 'ai_scopes', 'device_sharing', 'file_transfer', 'image_transfer', 'notifications', 'dpc_agent', 'agent_profiles', '_comment']
+            valid_top_level_keys = ['hub', 'blocked_nodes', 'knowledge_extraction', 'node_groups', 'file_groups', 'compute', 'transcription', 'music', 'nodes', 'groups', 'ai_scopes', 'device_sharing', 'file_transfer', 'image_transfer', 'notifications', 'dpc_agent', 'agent_profiles', '_comment']
 
             for key in config_dict.keys():
                 if key not in valid_top_level_keys:
@@ -2777,6 +2839,24 @@ class ContextFirewall:
 
                     if 'send_to_groups' in transcription and not isinstance(transcription['send_to_groups'], list):
                         errors.append("'transcription.send_to_groups' must be a list")
+
+            # Validate music section (ADR-054 D2)
+            if 'music' in config_dict:
+                music = config_dict['music']
+                if not isinstance(music, dict):
+                    errors.append("'music' section must be a dictionary")
+                else:
+                    if 'enabled' in music and not isinstance(music['enabled'], bool):
+                        errors.append("'music.enabled' must be a boolean (true or false)")
+                    for key in ('allow_nodes', 'allow_groups', 'steps', 'adapters'):
+                        if key in music and not (isinstance(music[key], list)
+                                                 and all(isinstance(v, str) for v in music[key])):
+                            errors.append(f"'music.{key}' must be a list of strings")
+                    steps = music.get('steps') if isinstance(music.get('steps'), list) else []
+                    unknown = [s for s in steps if isinstance(s, str) and s not in MUSIC_STEPS]
+                    if unknown:
+                        errors.append(f"'music.steps' names unknown step(s) {', '.join(unknown)} "
+                                      f"(known: {', '.join(MUSIC_STEPS)})")
 
             # Validate nodes section
             if 'nodes' in config_dict:

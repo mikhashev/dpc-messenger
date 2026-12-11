@@ -100,7 +100,7 @@ import re
 import shutil
 import threading
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .engine_build import SCHEMA as BUILD_SCHEMA, validate_build
@@ -926,6 +926,71 @@ def finalize(rec: Dict[str, Any], *, extra_private: Sequence[str] = ()) -> Tuple
     text = serialize(rec)
     check_privacy(text, extra_words=extra_private)
     return rec, text
+
+
+# -- the passport of a peer's call (ADR-054 D3) -------------------------------------------------
+# What the owner's node returns with a call's output: identity and replay material from a
+# whitelist, names and hashes only. Never `form_info()` (paths) or `status()` (PID, port, holder).
+
+PASSPORT_ENGINES = ("acestep.cpp", "yue2.cpp")
+_PASSPORT_REPLAY = {"acestep.cpp": ("lm_request", "lm_result", "synth_request"),
+                    "yue2.cpp": ("sent", "replay", "lm_seed", "backbone")}
+_PASSPORT_LM_RESULT = ("audio_codes", "lm_seed", "caption", "bpm", "keyscale", "timesignature", "vocal_language",
+                       "lyrics", "task_type")
+_PASSPORT_ENGINE_OUTPUT = ("format", "sample_rate", "channels", "bits", "duration_s", "sha256", "latent_sha256")
+_PASSPORT_DEVICE = ("gpu", "driver", "compute_capability", "source")
+
+
+def _file_name_only(value: Any) -> Any:
+    """A file field reduced to its name, whichever OS wrote the path."""
+    return PureWindowsPath(value).name if isinstance(value, str) else value
+
+
+def _names_only(items: Any) -> Any:
+    if not isinstance(items, list):
+        return items
+    out = []
+    for item in items:
+        item = dict(item)
+        if "file" in item:
+            item["file"] = _file_name_only(item["file"])
+        for part in ("source", "music", "sound"):
+            if isinstance(item.get(part), Mapping):
+                item[part] = {**item[part], "file": _file_name_only(item[part].get("file"))}
+        out.append(item)
+    return out
+
+
+def build_passport(*, engine: str, identity: Mapping[str, Any], engine_output: Mapping[str, Any],
+                   replay: Mapping[str, Any], device: Optional[Mapping[str, Any]] = None) -> Tuple[Dict[str, Any], str]:
+    """`(passport, compact JSON)` for one call's output. Raises `PrivacyError` when the serialized
+    passport fails `check_privacy` (the call then fails `privacy_check` and nothing is sent)."""
+    if engine not in PASSPORT_ENGINES:
+        raise ProvenanceError(f"no passport for engine {str(engine)[:48]!r}")
+    version = identity.get("version")
+    adapters = identity.get("adapters") if engine == "yue2.cpp" else []
+    passport: Dict[str, Any] = {
+        "engine": engine,
+        "engine_version": _ns(version),
+        "engine_commit": _ns(identity.get("commit") or _commit_of(version)),
+        "engine_binaries": _names_only(_binaries_list(identity.get("binaries"))),
+        **_build_fields(engine, identity),
+        "device": ({k: device[k] for k in _PASSPORT_DEVICE if k in device} if isinstance(device, Mapping)
+                   else {"gpu": NOT_STORED, "driver": NOT_STORED}),
+        "models": _names_only(_models_list(identity.get("models"))),
+        "adapters": _names_only(_adapters_list(adapters)),
+        "engine_output": {k: engine_output[k] for k in _PASSPORT_ENGINE_OUTPUT if k in engine_output},
+    }
+    for key in _PASSPORT_REPLAY[engine]:
+        if key not in replay:
+            continue
+        value = copy.deepcopy(replay[key])
+        if key == "lm_result" and isinstance(value, Mapping):
+            value = {k: value[k] for k in _PASSPORT_LM_RESULT if k in value}
+        passport[key] = value
+    text = compact_json(passport)
+    check_privacy(text)
+    return passport, text
 
 
 # -- reading (untrusted) ------------------------------------------------------------------------

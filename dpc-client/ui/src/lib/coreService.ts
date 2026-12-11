@@ -2483,6 +2483,12 @@ export function getMusicCapabilities(): Promise<MusicAnswer<{ capabilities: Musi
     return callMusic(sendCommand, 'get_music_capabilities', {});
 }
 
+/** ADR-054 S1: ask the connected peers (or one) which music steps they share; the answer is the
+ *  capability report with their `compute_sources` merged in. */
+export function queryRemoteMusicCapabilities(nodeId?: string): Promise<MusicAnswer<{ capabilities: MusicCapabilities }>> {
+    return callMusic(sendCommand, 'query_remote_music_capabilities', nodeId ? { node_id: nodeId } : {});
+}
+
 /** Set `[music] default_engine` ('yue2' or 'acestep') and return the refreshed capability report. */
 export function setMusicDefaultEngine(engine: string): Promise<MusicAnswer<{
     configured_default_engine: string;

@@ -152,6 +152,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "set_music_favourite",
     # Music jobs and takes (ADR-051): propose, watch, keep / discard. No agent tool.
     "get_music_capabilities", "get_music_engine_status", "set_music_default_engine",
+    # ADR-054 S1: which music steps the connected peers share
+    "query_remote_music_capabilities",
     "start_music_engine", "stop_music_engine",
     "propose_music_job", "get_music_job", "list_music_jobs", "cancel_music_job",
     "list_music_takes", "keep_music_take", "discard_music_take", "reject_all_music_takes",
@@ -424,6 +426,7 @@ READ_ONLY_COMMANDS: frozenset = frozenset({
     "list_music_library",
     "get_music_track",
     "get_music_capabilities",
+    "query_remote_music_capabilities",
     "get_music_engine_status",
     "get_music_job",
     "list_music_jobs",

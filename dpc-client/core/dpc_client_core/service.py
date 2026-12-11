@@ -132,6 +132,7 @@ from .message_handlers.transcription_handler import (
     RemoteTranscriptionRequestHandler, RemoteTranscriptionResponseHandler
 )
 from .message_handlers.provider_handler import GetProvidersHandler, ProvidersResponseHandler
+from .message_handlers.music_handler import MusicCapabilitiesRequestHandler, MusicCapabilitiesResponseHandler
 from .message_handlers.knowledge_handler import (
     ContextUpdatedHandler, ProposeKnowledgeCommitHandler, VoteKnowledgeCommitHandler,
     KnowledgeCommitResultHandler, CommitSignedHandler, CommitAckHandler,
@@ -1593,6 +1594,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         # Provider discovery
         self.message_router.register_handler(GetProvidersHandler(self))
         self.message_router.register_handler(ProvidersResponseHandler(self))
+
+        # Remote music: the capability probe (ADR-054 S1)
+        self.message_router.register_handler(MusicCapabilitiesRequestHandler(self))
+        self.message_router.register_handler(MusicCapabilitiesResponseHandler(self))
 
         # Knowledge commits and context updates
         self.message_router.register_handler(ContextUpdatedHandler(self))

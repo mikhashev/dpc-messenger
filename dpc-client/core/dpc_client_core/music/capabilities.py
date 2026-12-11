@@ -52,6 +52,7 @@ import shutil
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
+from ..firewall import MUSIC_STEPS
 from . import job_schemas as js
 from . import provenance as mp_provenance
 from . import region_edit as re_
@@ -208,6 +209,21 @@ class EngineStatus:
 
 
 EngineProbe = Callable[[], EngineStatus]
+
+# -- the report a peer gets (ADR-054 D1, D3) ------------------------------------------------
+# Per step: shared, not_shared or unavailable, plus the engine status word of a shared step and
+# nothing else. A step the owner does not share reads the same whether its model exists or not.
+SHARED, NOT_SHARED, UNAVAILABLE = "shared", "not_shared", "unavailable"
+PEER_STEP_STATUSES = (SHARED, NOT_SHARED, UNAVAILABLE)
+STEP_ENGINES: Dict[str, str] = {
+    "acestep.generate": js.ENGINE_ACESTEP, "acestep.cover": js.ENGINE_ACESTEP, "acestep.repaint": js.ENGINE_ACESTEP,
+    "yue2.synth": js.ENGINE_YUE2, "yue2.transcribe": js.ENGINE_YUE2, "yue2.tokenize": js.ENGINE_YUE2,
+}
+# The step a node's engine generates with, for "engine on node X" in Create.
+GENERATE_STEPS: Dict[str, str] = {js.ENGINE_YUE2: "yue2.synth", js.ENGINE_ACESTEP: "acestep.generate"}
+REMOTE_NODE = "remote_node"
+_ADAPTER_NAME_MAX = 128
+_NOTE_MAX = 300
 
 
 def adapter_not_built_probe() -> EngineStatus:
@@ -627,6 +643,58 @@ class MusicCapabilities:
                 raise js.ParamsError("adapters", f"adapter {a.get('name')!r} is not in {where}"
                                                  + ("" if found else " (no adapters found there)"))
 
+    # -- the report a peer gets (ADR-054 S1) ---------------------------------------------------
+
+    def _step_state(self, step: str, statuses: Mapping[str, EngineStatus],
+                    judge_configured: bool) -> Tuple[bool, Optional[str]]:
+        """`(available, engine state word or None)` of one shared step on this node."""
+        key = STEP_ENGINES.get(step)
+        if key is not None:
+            st = statuses.get(key) or self.engine_status(key)
+            ok = st.available
+            if ok and step == "yue2.transcribe":
+                ok = self._yue2_transcriber_problem() is None
+            elif ok and step == "yue2.tokenize":
+                ok = self._yue2_tokenizer_problem() is None
+            return ok, st.state
+        if step == "describe":
+            return self.describer_status()["status"] == SUPPORTED, None
+        if step == "judge":
+            return bool(judge_configured), None
+        return False, None
+
+    def peer_report(self, steps: Any, adapters: Any = (), *, judge_configured: bool = False) -> Dict[str, Any]:
+        """What a peer may see of this node's music (ADR-054 D1, D3), built from a whitelist:
+        `{steps: {step: {status, state?}}, adapters: [{name, kind, note?}]}`. `steps` and
+        `adapters` are the owner's shared lists (firewall `music`). No path, PID, port, alias or
+        card holder: `form_info()` and `status()` never go into it whole."""
+        shared = {s for s in (steps or ()) if s in MUSIC_STEPS}
+        statuses = self.engine_statuses()
+        out_steps: Dict[str, Dict[str, Any]] = {}
+        for step in MUSIC_STEPS:
+            if step not in shared:
+                out_steps[step] = {"status": NOT_SHARED}
+                continue
+            ok, state = self._step_state(step, statuses, judge_configured)
+            entry: Dict[str, Any] = {"status": SHARED if ok else UNAVAILABLE}
+            if state in ENGINE_STATES:
+                entry["state"] = state
+            out_steps[step] = entry
+        out_adapters = []
+        if any(out_steps[s]["status"] == SHARED for s, k in STEP_ENGINES.items() if k == js.ENGINE_YUE2):
+            granted = {a for a in (adapters or ()) if isinstance(a, str)}
+            info = self._form_info(js.ENGINE_YUE2)
+            note = info.get("adapter_note")
+            # Only an adapter both granted and found: a missing one reads as an unshared one.
+            for a in info.get("adapters") or []:
+                name = a.get("name") if isinstance(a, Mapping) else None
+                if name in granted and _plain_name(name):
+                    item = {"name": name, "kind": str(a.get("kind") or "other")}
+                    if item["kind"] == "voice" and isinstance(note, str):
+                        item["note"] = note
+                    out_adapters.append(item)
+        return {"steps": out_steps, "adapters": out_adapters}
+
     # -- the report --------------------------------------------------------------------
 
     def _engine_limits(self, key: str) -> Dict[str, Any]:
@@ -750,3 +818,53 @@ class MusicCapabilities:
                 "max_reason_text": js.MAX_REASON_TEXT,
             },
         }
+
+
+def _plain_name(name: Any) -> bool:
+    """An adapter name fit for the wire: a short string with no path separator."""
+    return (isinstance(name, str) and 0 < len(name) <= _ADAPTER_NAME_MAX
+            and "/" not in name and "\\" not in name and ":" not in name)
+
+
+def normalize_peer_report(payload: Any) -> Dict[str, Any]:
+    """A peer's `peer_report` as this node keeps it: known steps and words only, so whatever
+    else the owner's node sent never reaches the UI. A step missing or unreadable is
+    `not_shared`; a newer node's unknown step is dropped."""
+    payload = payload if isinstance(payload, Mapping) else {}
+    raw_steps = payload.get("steps") if isinstance(payload.get("steps"), Mapping) else {}
+    steps: Dict[str, Dict[str, Any]] = {}
+    for step in MUSIC_STEPS:
+        raw = raw_steps.get(step)
+        status = raw.get("status") if isinstance(raw, Mapping) else None
+        if status not in PEER_STEP_STATUSES:
+            status = NOT_SHARED
+        entry: Dict[str, Any] = {"status": status}
+        if status != NOT_SHARED and raw.get("state") in ENGINE_STATES:
+            entry["state"] = raw["state"]
+        steps[step] = entry
+    adapters = []
+    raw_adapters = payload.get("adapters") if isinstance(payload.get("adapters"), list) else []
+    for a in raw_adapters:
+        if not isinstance(a, Mapping) or not _plain_name(a.get("name")):
+            continue
+        item = {"name": a["name"], "kind": a.get("kind") if a.get("kind") in ("voice", "instrumental", "other")
+                else "other"}
+        if isinstance(a.get("note"), str) and a["note"].strip():
+            item["note"] = a["note"][:_NOTE_MAX]
+        adapters.append(item)
+    return {"steps": steps, "adapters": adapters}
+
+
+def merge_peer_reports(report: Mapping[str, Any], peers: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
+    """The local report with each peer's kept report as a `remote_node` compute source
+    (ADR-054 D1: the job's `compute: {kind: "remote_node", node_id}`), sorted by node id.
+    `peers` maps a node id to its normalized report, with the peer's `name` when known."""
+    out = dict(report)
+    sources = []
+    for node_id in sorted(peers):
+        peer = normalize_peer_report(peers[node_id])
+        name = peers[node_id].get("name") if isinstance(peers[node_id], Mapping) else None
+        sources.append({"kind": REMOTE_NODE, "node_id": node_id,
+                        "name": name if isinstance(name, str) and name.strip() else None, **peer})
+    out["compute_sources"] = sources
+    return out
