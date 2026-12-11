@@ -6,7 +6,7 @@ This guide explains how to configure, test, and use the embedded autonomous AI a
 
 The embedded agent is a self-modifying AI agent adapted from the [Ouroboros project](https://github.com/razzant/ouroboros), integrated directly into DPC Messenger's codebase. It provides:
 
-- **Tools**: File operations, web fetch & search, browser automation (Camoufox), shell commands (guarded), memory & knowledge, git, ComfyUI, session archives, task scheduling, skill execution
+- **Tools**: File operations, web fetch & search, browser automation (Camoufox), shell commands (guarded), memory & knowledge, git, ComfyUI, music, session archives, task scheduling, skill execution
 - **Sleep Consolidation**: Analyzes past sessions, prepares morning briefs (ADR-014)
 - **Persistent Memory**: Scratchpad, identity, and knowledge base
 - **Self-Modification**: Can modify files within its sandbox (`~/.dpc/agents/{id}/`)
@@ -510,8 +510,30 @@ Agent-controlled image/video generation via a ComfyUI backend. Opt-in.
 | `comfyui_check` | Check a submitted job's status | ⛔ opt-in |
 | `comfyui_wait` | Wait for a job to finish (agent-controlled timeout) | ⛔ opt-in |
 | `comfyui_queue_status` | Read the ComfyUI queue status | ⛔ opt-in |
-| `comfyui_progress` | Stream job progress via WebSocket | ⛔ opt-in |
-| `comfyui_convert` | Convert a UI-format workflow to API format | ⛔ opt-in |
+| `comfyui_progress` | One WebSocket snapshot of progress: step, executing node, s/it and ETA | ⛔ opt-in |
+| `comfyui_convert` | Convert an animated WEBP output to MP4 with ffmpeg (fallback when the workflow has no SaveVideo) | ⛔ opt-in |
+| `comfyui_diagnose` | After a failed job: status, failed node, exception and traceback, optional server log tail | ⛔ opt-in |
+
+How to make an image or video with these, step by step: **[DPC_AGENT_COMFYUI.md](./DPC_AGENT_COMFYUI.md)**.
+
+### Music Tools (ADR-051)
+
+Songs and edits through the Music Player's engines. Opt-in; most calls ask the owner first.
+
+| Tool | Description | Default |
+|------|-------------|---------|
+| `music_capabilities` | Engines, whether each is installed, their limits and job parameters | ⛔ opt-in |
+| `music_propose_job` | Propose one music job (from text, edit, similar, cover, from lyrics) for the owner to approve | ⛔ opt-in |
+| `music_check` | One look at a job: state, what holds the card, takes | ⛔ opt-in |
+| `music_wait` | Wait for a job to finish | ⛔ opt-in |
+| `music_cancel_job` | Cancel a job this agent proposed | ⛔ opt-in |
+| `music_list_takes` | A job's takes: length, loudness, QA verdict, file | ⛔ opt-in |
+| `music_list_library` | Tracks and playlists of the library | ⛔ opt-in |
+| `music_get_lyrics` | Lyrics stored or found locally for a track | ⛔ opt-in |
+| `music_describe_track` | Describe a track or take with the audio model | ⛔ opt-in |
+| `music_playlist_add` | Add tracks or a take to a playlist | ⛔ opt-in |
+
+How to make and review a song with these, step by step: **[DPC_AGENT_MUSIC.md](./DPC_AGENT_MUSIC.md)**.
 
 ### Session Archive Tools
 
@@ -1204,6 +1226,8 @@ See **[DPC Agent Skills Guide](DPC_AGENT_SKILLS.md)** for full documentation inc
 ## Related
 
 - **[DPC_AGENT_SKILLS.md](./DPC_AGENT_SKILLS.md)** — Memento-Skills system: teach the agent multi-step strategies, skill reflection loop, custom skills
+- **[DPC_AGENT_COMFYUI.md](./DPC_AGENT_COMFYUI.md)** — make an image or video through ComfyUI, step by step
+- **[DPC_AGENT_MUSIC.md](./DPC_AGENT_MUSIC.md)** — propose, follow and review a music job, step by step
 - **[DPC_AGENT_TELEGRAM.md](./DPC_AGENT_TELEGRAM.md)** — link an agent to a Telegram chat (per-agent linking or legacy `[dpc_agent_telegram]`)
 - **[EXTERNAL_HARNESS_INTEGRATION_GUIDE.md](./EXTERNAL_HARNESS_INTEGRATION_GUIDE.md)** — connect an external agent such as Claude Code as a second participant in the same agent chat
 - **[../CONFIGURATION.md](../CONFIGURATION.md)** — full client configuration reference

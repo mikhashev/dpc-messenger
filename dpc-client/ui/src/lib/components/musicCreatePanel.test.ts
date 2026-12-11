@@ -112,3 +112,10 @@ describe('the form picks the engine, YuE2 by default, and Start / Stop act on it
         expect(core).toContain("callMusic(sendCommand, 'stop_music_engine', engine ? { engine } : {})");
     });
 });
+
+describe('the Create panel points at the agents music tutorial', () => {
+    it('links DPC_AGENT_MUSIC.md in a new window', () => {
+        expect(create).toContain('href="https://github.com/mikhashev/dpc-messenger/blob/main/docs/agent/DPC_AGENT_MUSIC.md"');
+        expect(create).toContain('data-agent-music-howto');
+    });
+});

@@ -1,0 +1,334 @@
+# DPC Agent — Making Music with the Music Player Tools
+
+How an embedded DPC agent makes, changes and describes music through the `music_*` tools,
+and what the person (the owner) does at each step. The primary reader is the agent itself:
+read this before you propose a job. Every limit and message below was read in
+`dpc-client/core/dpc_client_core/dpc_agent/tools/music.py` and the `music/` package unless a
+line says otherwise.
+
+---
+
+## What the Music Player Is
+
+The Music Player is a floating DPC window (the "Music Player" button beside AGENTS MAP in
+the Chats panel) over **one core music service** ([ADR-051](../decisions/051-the-music-player-is-a-dpc-window-over-one-core-music-service.md)).
+The window and your tools call the same service, so a job you propose shows up in the
+person's window, and a track the person has in the library is a track you can name.
+
+Two engines make audio, both started and stopped by DPC on the one GPU card:
+
+| Engine | Job-param word | Used for |
+|---|---|---|
+| yue2.cpp (YuE2) | `yue2` | Songs from text: the default engine. Also same style and cover |
+| acestep.cpp (ACE-Step) | `acestep` | Songs from text when asked, region repaints (`regenerate_region`, `fix_seam`), and the other engine for same style, cover and lyrics songs |
+
+What the person sees: a **library** of tracks (watched folders, generated songs, playlists),
+a **Create** view for a song from their own text, an **A/B review** of a job's takes where
+they press **Keep** or **Discard**, region and point **comments** on a track, and a lyrics
+panel. A job makes one or more **takes** (up to 4 per job, 2 by default); a take is one
+audio file with its own id.
+
+You never write audio. You propose a job, the person approves it, the service runs it, and
+you read the result.
+
+---
+
+## Turning the Tools On
+
+All ten `music_*` tools are opt-in: each has `default_enabled=False`
+([CONFIGURATION.md](../CONFIGURATION.md#agent-tools-default_enabled-is-required-s148)).
+The owner switches them on per agent in the **Agent Permissions** panel (Firewall Rules,
+Agent tab), category **Music Tools (generate and play music)**, or by listing the tools under
+that agent's profile in `~/.dpc/privacy_rules.json` (see
+[DPC_AGENT_GUIDE.md](DPC_AGENT_GUIDE.md#tool-access-control)). The same category lists
+`chat_post_file`, which is not one of the ten (see "What Is Not Possible Yet").
+
+If `music_capabilities` is not in your tool list, the tools are off for you: say so and
+tell the owner where to switch them on. Do not look for a workaround.
+
+`schedule_task` comes with the music tools for one purpose only. If it is not granted to you
+otherwise, the single call open to you is a `check_back` that names your own unfinished music
+job (see step 5).
+
+Who asked matters ([ADR-053](../decisions/053-who-asked-decides-what-an-agent-may-do.md)).
+When the owner asked for the turn, the tools run as switched on. When anyone else asked, every
+call first shows the owner an approval card, and 60 s without an answer is a refusal. In such a
+turn, and in any group with another person's node in it, you see only the jobs, takes and
+tracks **you** made in **this chat**; the owner's library and playlists are closed to you.
+
+---
+
+## The Ten Tools
+
+| Tool | Takes | Returns |
+|---|---|---|
+| `music_capabilities` | nothing | JSON: default engine, each engine's state and limits, job types, edit actions, song-job limits |
+| `music_propose_job` | `type`, `params`, optional `idempotency_key`, optional `request` {title, text, asked, changes} | The job id and state once the person approved; or why nothing was made |
+| `music_check` | `job_id` | One look: state, progress, what holds the card, the takes when done |
+| `music_wait` | `job_id`, optional `timeout` (default 600 s, at most 900 s) | The same report, after waiting for the job to finish |
+| `music_cancel_job` | `job_id`, optional `reason` | The job's new state. Only your own job, made in this chat |
+| `music_list_takes` | `job_id` | Each take: id, variant, length, loudness (LUFS), QA verdict, library track, file |
+| `music_list_library` | optional `query`, `limit` (default 50, at most 200) | JSON: tracks (id, title, artist, album, length, origin) and the person's playlists |
+| `music_get_lyrics` | `track_id` | The track's stored or local lyrics, one line per row, with source and language |
+| `music_describe_track` | `track_id` / `take_id`, or `track_ids` / `take_ids` (at most 20), `refresh` | What it sounds like: vocals, genre, instruments, mood, BPM, key, style |
+| `music_playlist_add` | `playlist_id`, `track_ids` and/or `take_id` | How many tracks were added to the end of the playlist |
+
+---
+
+## The Flow, Step by Step
+
+### 1. Check what is possible
+
+Call `music_capabilities` first. Read `default_engine`, each engine's `state`
+(`not_installed`, `stopped`, `starting`, `running`, `error`) and its `reason`, and the limits.
+`stopped` is fine: DPC starts the engine when a job runs. `not_installed` names what is
+missing; do not propose a job for that engine (see "Errors").
+
+### 2. Propose ONE job
+
+`music_propose_job` makes one job per call. The `type` decides what `params` holds.
+
+| `type` | Makes | Key params |
+|---|---|---|
+| `generate_from_text` | A new song | `style` (required), `lyrics` (with `[verse]` / `[chorus]` tags; `null` for an instrumental), `variants` 1-4, `duration_s`, `engine`, `seed`, `vocal_language` |
+| `edit` | Takes that change one region of a library track | `track_id`, `action`, `region` {`t_start`, `t_end`} in seconds, `text` (what is wrong there) |
+| `generate_similar` | A new song in the style of a library track | `track_id`, `caption`, `keep`, `lyrics_mode` |
+| `cover` | Same melody, new arrangement | `track_id`, `caption` (the target style, required), `lyrics_mode` |
+| `generate_from_lyrics` | A new song from a track's lyrics | `track_id`, `caption` |
+
+Limits worth knowing before you ask:
+
+- **Duration.** For `yue2`, `duration_s` is a cap, not a length: the model ends the song on
+  its own. 30 to 360 s, default 180. For `acestep`, 10 to 600 s, default 120.
+- **Takes.** `variants` is 1 to 4, default 2. YuE2's expected time is multiplied by it.
+- **Edit actions.** `regenerate_region` and `fix_seam` repaint the region on **acestep.cpp**
+  (the GPU) and make 2 takes. `remove_region` fades the region to silence in DPC's own code,
+  makes 1 take and uses no GPU. A region is at most **30 s** and at least 50 ms, and must lie
+  inside the track. The track is never changed: every take is a new file. You cannot ask for
+  `cut_with_shift` (a removal that shortens the track); that is the person's word only.
+- **Song jobs.** `lyrics_mode` is `none`, `new` or `reuse` (`reuse` fills the track's stored
+  lyrics). A cover needs `caption`; on YuE2 it also needs lyrics, and it is as long as its
+  source. `music_capabilities` has the exact limits under `song_jobs` and `song_limits`.
+- **Web tracks.** A track that exists only on a web source cannot be edited or used as audio
+  yet.
+
+Core checks everything it would refuse **before** the person is asked. A request that fails
+those checks returns a refusal and shows no card. Fix the params and propose again.
+
+### 3. The approval card
+
+If the checks pass, the person gets one card (the asker mechanism of ADR-053, through
+`schedule_task`'s approval machinery). It reads like: `Run a music job on the GPU:
+generate_from_text, "slow ambient piano", 2 takes, instrumental, 180 s long, yue2, up to
+N s on the GPU`, with the GPU cost line and who asked. For an edit it names the action and
+the region; for a song job it names the source track, the mode and the engine. YuE2's time
+reads "up to" because it is an estimate capped by the duration.
+
+You wait up to 60 s. The answer comes back as one of:
+
+- `Proposed (approved by the person).` followed by the job id, its state and the expected time;
+- `The music job was not proposed: the user declined. No job was made.`;
+- `The music job was not proposed: nobody answered within 60s. No job was made.`;
+- `The music job was not proposed: the turn was stopped ...` (Stop withdraws the card, and a
+  "yes" that arrives after Stop makes no job).
+
+A refusal is the person's answer. Do not propose the same job again unprompted.
+
+### 4. The job waits for the card
+
+The GPU is one card shared with local models. A job is `queued` while something else holds it;
+it moves to `running` when its engine gets the card (ADR-052, the card lease and its queue).
+`music_check` while it waits says, for example:
+
+```
+job job_0123456789abcdef: queued
+reason: waiting for the card: <alias> holds it
+waiting for the card, held by: <alias> (<engine>)
+```
+
+`running` adds `progress: N%`. The job states are `queued`, `running`, `review` (takes are
+ready, the person decides), then `accepted`, `rejected`, `failed`, `cancelled` or
+`unsupported`. A job never goes back to an earlier state.
+
+### 5. `music_wait` or `check_back`
+
+`music_wait` polls every 2 s and returns the same report when the job is in `review` or ends.
+A turn has **900 s of `music_wait` in all**; after that it is refused for the rest of the turn
+(`music_wait refused: this turn has used its wait budget ...`). It also ends when the person
+presses Stop.
+
+There is one case where you must not wait. If you run on a **local model**, your own turn
+holds the card, and the job cannot start until the turn ends. `music_propose_job` then ends its
+answer with a hint to schedule a `check_back`, and `music_wait` answers at once with "queued; it
+starts after this turn ends". Do not poll. Schedule a return instead:
+
+```
+schedule_task  task_type: "check_back"
+               task_data: {"music_job_id": "job_0123456789abcdef"}
+```
+
+A `check_back` that names your own queued or running job asks no approval. Core sets the delay
+(the expected time plus 25 s, or 180 s plus 25 s when the time is not known) and the wake
+text; yours are not used. When it wakes you, call `music_check`, then `music_list_takes`.
+On a cloud model your turn holds no card, so `music_wait` works normally.
+
+### 6. Read the takes
+
+When the job is in `review`, `music_list_takes` (or the report of `music_check` /
+`music_wait`) gives one line per take:
+
+```
+take tak_89abcdef01234567, variant 1, 118.4 s of audio, -14.8 LUFS, QA passed, library track trk_..., decision pending, file ...
+```
+
+`QA passed`, `QA failed: clipping` (the failed gates), or `QA not measured` is a stage-1
+check of length, clipping, true peak and silence. It is advice and never rejects a take. The
+loudness figures let you compare takes fairly. Say what you found; do not claim a take is
+good because QA passed, since QA does not judge the music.
+
+### 7. The person decides
+
+Keep and Discard are the person's. In the window the takes open in the **A/B review**: A, B
+(C, D with more takes) play level-matched on one transport, and each take has **Keep** or
+**Discard**. Keep marks the take as theirs and it stays in the library under Generated.
+Discard needs a reason, hides the take and leaves the file on disk. **Agents have no tool
+to keep, discard, reject or export a take.** Tell the person the takes are ready and where
+(the Music Player, the job's review); do not wait for a decision you cannot read as an action.
+`decision pending` in a take line, and later `accepted` or `rejected`, is how you see it.
+
+### 8. Add to a playlist
+
+`music_playlist_add` appends tracks to one of **the person's** playlists. Take the playlist id
+from `music_list_library`. A `take_id` works once that take is in the library (its line shows
+`library track trk_...`). It is closed to you in a turn someone other than the owner asked for,
+and in a multi-node group, because playlists belong to the owner's personal library.
+
+---
+
+## Worked Examples
+
+**A song from text, owner asked.** The owner says "make me a calm instrumental piano piece".
+
+1. `music_capabilities` shows `yue2` `stopped` (fine) and no problem.
+2. `music_propose_job` with `type: "generate_from_text"`, `params: {"style": "calm solo
+   piano, slow tempo, warm", "lyrics": null, "variants": 2, "duration_s": 120}`,
+   `request: {"title": "Calm piano"}`. The card appears; the owner approves.
+3. The answer is `Proposed ...` with `job job_...: queued`. If you run on a local model, it
+   adds the check_back hint: schedule a `check_back` with `music_job_id`, and tell the owner
+   the job is queued and you will look again. On a cloud model, `music_wait` does the same.
+4. When the wake text arrives: `music_check` shows `review`; `music_list_takes` shows two
+   takes. You report both, their lengths and QA, and say the owner can compare and Keep one in
+   the Music Player.
+
+**Fix a bad region.** "The vocal cracks at 1:12 in my track."
+
+1. `music_list_library` with `query` finds the track and its `id`.
+2. `music_propose_job` with `type: "edit"`, `params: {"track_id": "trk_...", "action":
+   "regenerate_region", "region": {"t_start": 70, "t_end": 76}, "text": "the vocal cracks;
+   keep the same line, clean"}`. The card names `regenerate 1:10.0-1:16.0`, 2 takes,
+   acestep.cpp repaint. A region over 30 s is refused before the card.
+3. The two takes are new files beside the original. Say so: the original is untouched.
+
+**A cover.** `music_list_library` for the source; `music_propose_job` with `type: "cover"`,
+`params: {"track_id": "trk_...", "caption": "lo-fi acoustic, slower", "lyrics_mode":
+"reuse"}`. Leave `lyrics` out under `reuse`: the track's stored lyrics are used.
+
+---
+
+## Lyrics and the Vocal Language
+
+`music_get_lyrics` returns what DPC has stored or can read locally for a library track: a
+saved or hand-edited lyric, a `.lrc` sidecar, embedded tags, or a cached LRCLIB result. It
+**never sends a request to the internet** and never transcribes. If there is none you get
+`track <id> has no lyrics.`
+
+For acestep.cpp the language of sung lyrics is a param, `vocal_language` (a code such as `en`
+or `ru`; a code DPC does not know is refused with the list of accepted ones). Since commit
+`0b3d8633` DPC tells acestep.cpp the language instead of letting its model guess:
+
+- Left out, DPC reads it from the lyrics text, and names none when it cannot tell.
+- With no text to read it from (`lyrics_mode: "new"` and no lyrics, where the engine writes
+  them), **ask the person which language they want before you propose.** Left out there, DPC
+  takes the source track's language if it knows it.
+- It is refused on `yue2` ("vocal_language is an acestep param; yue2.cpp takes no language
+  input") and on an instrumental. Leave it out there.
+
+---
+
+## Describing a Track
+
+`music_describe_track` asks the audio model (Music Flamingo) what a track or take sounds
+like: vocals, genre, instruments, mood, BPM, key, style. It describes; it never scores or
+ranks. On a cache miss it **borrows the GPU** (about 9.5 GB) and gives the card back to your
+turn's model afterwards; a cached description returns at once and uses no GPU. Pass lists
+(`track_ids`, `take_ids`) for several items so they share one swap. `refresh: true` re-runs
+it. It needs an audio-capable describer provider (`[music] describe_alias`, by default
+`music_flamingo` when loaded); without one you get `no_describer`. When someone other than the
+owner asked, the owner is asked first, with the GPU cost on the card.
+
+---
+
+## Rules the Tools Enforce
+
+- **One job at a time.** At most 1 job per turn (`[music] turn_jobs_max`) and at most 2 of
+  your jobs queued or running at once (`[music] agent_queue_max`). A second proposal in the
+  same turn returns the first job and asks nothing: `This turn already proposed 1 music
+  job(s), at most 1 per turn; no new job was made and nothing was asked.`
+- **Repeats are safe.** The same request, or the same `idempotency_key`, in this chat returns
+  the existing job: `This request repeats a job already made; no new job was made and nothing
+  was asked.` Give your own `idempotency_key` when you may retry after an error.
+- **Cancel only your own.** `music_cancel_job` works on a job you proposed in this chat;
+  another's is refused with `not_your_job`. A running job's engine stays on the card until its
+  idle stop. If the person presses Stop on your turn, your queued jobs from it are cancelled.
+- **One chat is not another.** A job id from another chat answers `not_your_job` and reveals
+  nothing about the job.
+
+---
+
+## Common Errors and What to Do
+
+Failures read `⚠️ <doing> failed: <code>: <message>`.
+
+| What you see | Meaning | Do |
+|---|---|---|
+| `music_propose_job failed: unsupported: ... the acestep.cpp server binary is missing (...)` or `model file(s) missing in ...: ...` | That engine is not installed | Tell the owner what is missing; propose with the other engine if `music_capabilities` shows it `available`; engines are installed by hand |
+| `unsupported: needs acestep.cpp: ...` | A repaint edit with no acestep.cpp | The same; `remove_region` needs only ffmpeg |
+| `ffmpeg is not on PATH; an edit decodes the track with it (install ffmpeg)` | Edits need ffmpeg | Tell the owner to install it |
+| `invalid_params: ...` (names the field) | A param is out of range or wrongly typed | Fix it from the message; nothing was asked |
+| `requester_queue_full: ... at most 2 at once` | You already have 2 jobs queued or running | `music_check` them; wait or cancel one |
+| `this request cannot be proposed from this chat right now. No job was made.` | A refusal in a turn someone other than the owner asked, or in a multi-node group | Say it cannot be done from here; do not probe |
+| `The music job was not proposed: the user declined` / `nobody answered within 60s` | The card was refused or unanswered | Stop; ask the person in chat |
+| `job ...: queued` with `waiting for the card: <alias> holds it` | The card is held (a local model, another engine, a lease) | Wait or `check_back`; the person can press "Stop <alias>" in the window; you cannot |
+| `job ...: failed` with a `reason:` | The engine failed or the job was interrupted (for example `interrupted by restart`) | Report the reason; propose again only if the person agrees |
+| `music_wait refused: this turn has used its wait budget` | 900 s of waiting spent | `music_check` or `check_back` |
+| `⚠️ <tool>: the music service did not answer within 20 s.` | The service call timed out | Retry once with `music_check` |
+| `describing ... failed: no_describer: ...` | No audio describer provider | Tell the owner; skip the description |
+
+---
+
+## What Is Not Possible Yet
+
+- **No keeping, discarding, rejecting or exporting by an agent.** The A/B review's Keep and
+  Discard, "accept as a new version", and the MP3 / Opus export are the person's actions in
+  the window. There is no accept-as-v2.
+- **No engine installer.** acestep.cpp and yue2.cpp and their model files are built or
+  downloaded by hand; DPC starts and stops them but does not install them. Paths:
+  [CONFIGURATION.md `[music]`](../CONFIGURATION.md#music). On Linux and macOS acestep.cpp has no
+  recipe yet and reports `not_installed`.
+- **No music engines on peer nodes.** A peer running your job on its engines
+  ([ADR-054](../decisions/054-a-peer-runs-music-jobs-on-another-nodes-engines-through-a-remote-music-provider.md))
+  is decided but not built; a job runs on this node's engines.
+- **No file posting among the ten.** `chat_post_file` is a separate tool: it can post a take
+  into the chat as an audio attachment, and only when the person asks for it.
+- **No scoring.** `music_describe_track` and QA describe; none of them says which take is best.
+
+---
+
+## Related Documentation
+
+- [DPC Agent Guide](DPC_AGENT_GUIDE.md) — tools, tool access control, the owner card
+- [ADR-051](../decisions/051-the-music-player-is-a-dpc-window-over-one-core-music-service.md) — the Music Player and the agent tools (D42-D51)
+- [ADR-052](../decisions/052-the-card-lease-lets-every-gpu-client-in-dpc-hold-wait-for-and-yield-the-one-card.md) — the card lease and the self-wait rule
+- [ADR-053](../decisions/053-who-asked-decides-what-an-agent-may-do.md) — who asked decides what an agent may do
+- [Configuration `[music]`](../CONFIGURATION.md#music) — engine paths, queue limits, describer alias
+- [Glossary: `music_*` tools](../GLOSSARY.md#music_-tools), [`check_back`](../GLOSSARY.md#check_back), [self-wait rule](../GLOSSARY.md#self-wait-rule)

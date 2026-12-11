@@ -51,6 +51,15 @@
         engine for now.
       </p>
       <p class="muted">Nothing here plays or makes video yet.</p>
+      <p>
+        Your agents can already make images and video through their ComfyUI tools, when you turn
+        them on:
+        <a
+          href="https://github.com/mikhashev/dpc-messenger/blob/main/docs/agent/DPC_AGENT_COMFYUI.md"
+          target="_blank"
+          rel="noopener noreferrer"
+        >how agents work with ComfyUI</a>.
+      </p>
     </div>
   </div>
 {/if}

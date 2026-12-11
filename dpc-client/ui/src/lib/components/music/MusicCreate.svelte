@@ -332,6 +332,16 @@
     </div>
   {/if}
 
+  <p class="muted tiny" data-agent-music-howto>
+    Your agents can propose songs and edits here too, through their music tools, when you turn
+    them on:
+    <a
+      href="https://github.com/mikhashev/dpc-messenger/blob/main/docs/agent/DPC_AGENT_MUSIC.md"
+      target="_blank"
+      rel="noopener noreferrer"
+    >how agents work with music</a>.
+  </p>
+
   <section class="card" aria-labelledby="mc-engine-label">
     <div class="section-head">
       <span id="mc-engine-label" class="section-label">ENGINE</span>

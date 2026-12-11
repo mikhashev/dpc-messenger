@@ -28,4 +28,9 @@ describe('the Video Player stub', () => {
         expect(markup).toContain('aria-label="Close the Video Player"');
         expect(markup).not.toMatch(/<input|<select|<video/);
     });
+
+    it('points at the ComfyUI tutorial, since agents already make video there', () => {
+        expect(stub).toContain('href="https://github.com/mikhashev/dpc-messenger/blob/main/docs/agent/DPC_AGENT_COMFYUI.md"');
+        expect(stub).toContain('target="_blank"');
+    });
 });

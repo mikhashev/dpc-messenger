@@ -1496,7 +1496,8 @@ def get_tools() -> List[ToolEntry]:
                "(cover) or a song from its lyrics (generate_from_lyrics). The person is asked to "
                "approve it first; refused, no job is made. One job per turn: a repeat in the same turn "
                "returns the turn's job. On a local model the job starts only after this turn ends: do "
-               "not wait for it, schedule a check_back with task_data {\"music_job_id\": ...}." + CHECK_BACK_ONLY_LINE,
+               "not wait for it, schedule a check_back with task_data {\"music_job_id\": ...}." + CHECK_BACK_ONLY_LINE
+               + " How-to: docs/agent/DPC_AGENT_MUSIC.md.",
                {"type": {"type": "string", "enum": [js.GENERATE_FROM_TEXT, EDIT, *js.SONG_TYPES],
                          "description": "generate_from_text (a new song), edit (a region of a library track), "
                                         "generate_similar, cover or generate_from_lyrics (a new song from a "

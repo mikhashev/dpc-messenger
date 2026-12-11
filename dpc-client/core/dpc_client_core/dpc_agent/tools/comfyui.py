@@ -1694,7 +1694,8 @@ def get_tools() -> List[ToolEntry]:
                     "For local ComfyUI, coordinates GPU card access (an idle local LLM engine yields "
                     "the card and reloads when done) and returns prompt_id and/or job_id; DPC wakes "
                     "you once automatically when your queued local ComfyUI render(s) finish (or "
-                    "immediately if a job fails) — no polling or timed check_back is needed."
+                    "immediately if a job fails) — no polling or timed check_back is needed. "
+                    "How-to: docs/agent/DPC_AGENT_COMFYUI.md."
                 ),
                 "parameters": {
                     "type": "object",
