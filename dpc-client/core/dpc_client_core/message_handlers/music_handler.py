@@ -68,3 +68,8 @@ class MusicMediaChunkHandler(_MusicCallHandler):
 class MusicCallAckHandler(_MusicCallHandler):
     """MUSIC_CALL_ACK: the peer has the output of its call here (or refused it)."""
     COMMAND, METHOD = "MUSIC_CALL_ACK", "handle_music_call_ack"
+
+
+class MusicCallCancelHandler(_MusicCallHandler):
+    """MUSIC_CALL_CANCEL: the peer gives up its call here (ADR-054 S3)."""
+    COMMAND, METHOD = "MUSIC_CALL_CANCEL", "handle_music_call_cancel"

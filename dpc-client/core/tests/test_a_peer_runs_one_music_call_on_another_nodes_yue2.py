@@ -61,6 +61,7 @@ ROUTES = {
     "MUSIC_CALL_RESULT": "handle_music_call_result",
     "MUSIC_MEDIA_CHUNK": "handle_music_media_chunk",
     "MUSIC_CALL_ACK": "handle_music_call_ack",
+    "MUSIC_CALL_CANCEL": "handle_music_call_cancel",
     "MUSIC_CAPABILITIES_RESPONSE": "handle_music_capabilities_response",
 }
 
@@ -657,14 +658,15 @@ def test_compute_sources_list_this_node_first_then_each_peer():
     assert [s["kind"] for s in merged["compute_sources"]] == ["local", "remote_node"]
 
 
-def test_the_five_handlers_are_wired_and_the_chunks_do_not_flood_the_log():
+def test_the_six_handlers_are_wired_and_the_chunks_do_not_flood_the_log():
     from dpc_client_core.message_handlers import music_handler as mh
     from dpc_client_core.message_router import BULK_COMMANDS
     for cls, command in [(mh.MusicCallRequestHandler, "MUSIC_CALL_REQUEST"),
                          (mh.MusicCallStatusHandler, "MUSIC_CALL_STATUS"),
                          (mh.MusicCallResultHandler, "MUSIC_CALL_RESULT"),
                          (mh.MusicMediaChunkHandler, "MUSIC_MEDIA_CHUNK"),
-                         (mh.MusicCallAckHandler, "MUSIC_CALL_ACK")]:
+                         (mh.MusicCallAckHandler, "MUSIC_CALL_ACK"),
+                         (mh.MusicCallCancelHandler, "MUSIC_CALL_CANCEL")]:
         assert cls(None).command_name == command
     assert "MUSIC_MEDIA_CHUNK" in BULK_COMMANDS
 
@@ -1118,6 +1120,97 @@ async def test_the_peer_gives_up_a_call_at_once_when_the_owner_disconnects(tmp_p
         assert loop.time() - t0 < 2.5               # not the whole bound
     else:
         assert answer["status"] == "error" and "did not finish the call within" in answer["error"]
+
+
+# -- ADR-054 S3: the peer cancels its call (MUSIC_CALL_CANCEL) -----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_peer_job_stops_the_owners_engine_job_and_leaves_nothing_there(two_nodes, monkeypatch,
+                                                                                       tmp_path):
+    n = two_nodes
+    record = tmp_path / "record"
+    monkeypatch.setenv("FAKE_YUE2_MODE", "slow_synth")       # the /synth job runs until it is cancelled
+    monkeypatch.setenv("FAKE_YUE2_RECORD", str(record))
+    await _started(n)
+    try:
+        job = n.peer_node.propose(_instrumental())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + BOUND
+        while not (n.rig.yue2.alive() and n.rig.yue2.busy and n.owner._music_calls_in):
+            assert loop.time() < deadline
+            await asyncio.sleep(0.02)
+        n.peer_node.store.cancel_job(job["id"])
+        done = await n.peer_node.wait_for(job["id"])
+        assert done["state"] == js.CANCELLED
+        while n.owner._music_calls_in or not list(record.glob("*-cancel.txt")):
+            assert loop.time() < deadline, "the owner's engine job was not cancelled"
+            await asyncio.sleep(0.02)
+        assert PeerCallFolder(n.owner_home).entries() == []
+        assert n.owner._music_call_cancels == {}
+    finally:
+        await n.rig.yue2.stop("ui_stop")     # a call the cancel missed would hold the teardown for peer_wait_s
+        await _stopped(n)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who, request_id, proved, honoured", [
+    (PEER, "call-1", True, True),            # the peer's own call
+    (PEER, "call-9", True, False),           # another request id
+    (OTHER, "call-1", True, False),          # another peer naming this peer's call
+    (PEER, "call-1", False, False),          # a key not proved on this connection
+], ids=["own-call", "other-request", "other-peer", "unproved"])
+async def test_a_cancel_is_taken_only_from_the_peer_whose_call_it_is(tmp_path, who, request_id, proved, honoured):
+    peers = {PEER: ProvedConnection(PEER) if proved else _Conn("relay"), OTHER: ProvedConnection(OTHER)}
+    coord, _svc = _door(tmp_path, peers=peers)
+    event = asyncio.Event()
+    ack = asyncio.get_running_loop().create_future()
+    coord._music_call_cancels[(PEER, "call-1")] = event
+    coord._music_acks[(PEER, "call-1")] = ack
+    await coord.handle_music_call_cancel(who, {"request_id": request_id})
+    assert event.is_set() is honoured
+    assert ack.done() is honoured
+    if honoured:
+        assert ack.result() == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending, sends_cancel", [
+    ("job-cancelled", True),          # the person's Cancel on the peer
+    ("own-bound", True),              # the peer's peer_wait_s passed
+    ("owner-answered", False),        # the owner ended it: nothing to cancel
+    ("owner-gone", False),            # no connection to send on
+], ids=["job-cancelled", "own-bound", "owner-answered", "owner-gone"])
+async def test_the_peer_cancels_its_call_when_it_gives_up_with_no_answer(tmp_path, ending, sends_cancel):
+    coord, svc = make_coordinator(peers={OWNER: ProvedConnection(OWNER)})
+    sent = []
+
+    async def send(_to, message):
+        sent.append(message["command"])
+        if message["command"] == "MUSIC_CALL_REQUEST":
+            request_id = message["payload"]["request_id"]
+            if ending == "owner-answered":
+                await coord.handle_music_call_status(OWNER, {"request_id": request_id, "status": "busy",
+                                                             "error": MUSIC_BUSY_TEXT})
+            elif ending == "owner-gone":
+                del svc.p2p_manager.peers[OWNER]
+    svc.p2p_manager.send_message_to_peer = send
+
+    class _Gone(Exception):
+        pass
+
+    async def check():
+        if ending == "job-cancelled":
+            raise _Gone()
+    call = coord.request_music_call(OWNER, kind="yue2.synth", params={}, seed=1, variant=1,
+                                    dest=tmp_path / "out.part", timeout_s=1.2, check=check)
+    if ending == "job-cancelled":
+        with pytest.raises(_Gone):
+            await call
+    else:
+        await call
+    assert ("MUSIC_CALL_CANCEL" in sent) is sends_cancel
+    assert sent.count("MUSIC_CALL_CANCEL") <= 1
 
 
 # -- Mike's call #84: the peer tries a busy variant again before the job fails ---------------------------

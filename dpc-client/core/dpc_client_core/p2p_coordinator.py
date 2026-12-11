@@ -144,6 +144,11 @@ class _PeerLeft(Exception):
     point 3): nothing is loaded and no answer is sent."""
 
 
+class _PeerCancelled(Exception):
+    """A peer's music call it gave up (MUSIC_CALL_CANCEL): the engine's work for it stops and no
+    answer is sent."""
+
+
 class P2PCoordinator:
     """Coordinates P2P connection lifecycle, messaging, and request handling."""
 
@@ -182,6 +187,8 @@ class P2PCoordinator:
         # ACK each sent output waits for, by (peer, request id).
         self._music_calls_in: Dict[str, str] = {}
         self._music_acks: Dict[tuple, asyncio.Future] = {}
+        # The music calls served here that their peer may cancel, by (peer, request_id) (ADR-054 S3).
+        self._music_call_cancels: Dict[tuple, asyncio.Event] = {}
         self._music_call_folder: Any = None
         # The peer's side: each call this node made, by (owner, request id): only the node asked
         # may answer, and its output is taken only as the answer to that request.
@@ -1884,6 +1891,7 @@ class P2PCoordinator:
             await self._send_music_status(peer_id, request_id, MUSIC_CALL_BUSY, error=MUSIC_BUSY_TEXT)
             return
         self._music_calls_in[peer_id] = request_id
+        self._music_call_cancels[(peer_id, request_id)] = asyncio.Event()
         try:
             try:
                 params, body, vseed = await asyncio.to_thread(
@@ -1907,6 +1915,7 @@ class P2PCoordinator:
         peer's next variant is not refused as its own unfinished call (Zcode #91)."""
         if self._music_calls_in.get(peer_id) == request_id:
             del self._music_calls_in[peer_id]
+        self._music_call_cancels.pop((peer_id, request_id), None)
 
     async def _serve_music_call(self, peer_id: str, request_id: str, kind: str, engines: Any, engine: Any,
                                 params: Dict[str, Any], body: bytes) -> None:
@@ -1932,9 +1941,13 @@ class P2PCoordinator:
         key = (peer_id, request_id)
         wait_s = float(getattr(self.service.firewall, "music_peer_wait_s", 1800) or 1800)
 
+        cancelled = self._music_call_cancels.get(key)
+
         async def the_peer_is_still_there() -> None:
             if peer_id not in self.p2p_manager.peers:
                 raise _PeerLeft(peer_id)
+            if cancelled is not None and cancelled.is_set():
+                raise _PeerCancelled(peer_id)
 
         try:
             folder = await asyncio.to_thread(self._music_folder().new)
@@ -1987,6 +2000,9 @@ class P2PCoordinator:
                            meta={"delivered": answer == MUSIC_ACK_RECEIVED, "card_s": round(card_s, 1)})
         except _PeerLeft:
             logger.info("Music call %s dropped: %s left before it ended", request_id, peer_id)
+        except _PeerCancelled:
+            logger.info("Music call %s of %s cancelled by the peer; its engine work is stopped", request_id,
+                        peer_id)
         except ConnectionError as exc:
             # The peer is gone mid-send: nothing is held for a later fetch in this version (S3), so the
             # output goes with the folder below and the peer's call ends at its own bound.
@@ -2099,6 +2115,27 @@ class P2PCoordinator:
             ack.set_result(status if isinstance(status, str) else "rejected")
         self._end_music_call_mark(peer_id, payload.get("request_id"))
 
+    async def handle_music_call_cancel(self, peer_id: str, payload: Dict[str, Any]) -> None:
+        """MUSIC_CALL_CANCEL: the peer gives up its call here. Only from a proved key, and only for
+        that peer's own call; the engine job is cancelled at the call's next check, and an ACK the
+        call waits for ends as refused (ADR-054 D7)."""
+        from .p2p_manager import peer_proof
+
+        payload = payload if isinstance(payload, dict) else {}
+        if peer_proof(getattr(self.p2p_manager, "peers", None), peer_id)[0] is not True:
+            logger.warning("Music call cancel from %s ignored: its key is not proved on this connection", peer_id)
+            return
+        key = (peer_id, payload.get("request_id"))
+        event = self._music_call_cancels.get(key)
+        if event is None:
+            logger.debug("Music call cancel from %s names no call of its own; ignored", peer_id)
+            return
+        event.set()
+        ack = self._music_acks.get(key)
+        if ack is not None and not ack.done():
+            ack.set_result("cancelled")
+        logger.info("Music call %s of %s: the peer cancelled it", key[1], peer_id)
+
     # -- the peer's side ------------------------------------------------------------------
 
     async def request_music_call(self, peer_id: str, *, kind: str, params: Dict[str, Any], seed: int, variant: int,
@@ -2110,7 +2147,7 @@ class P2PCoordinator:
         may raise to give up (the person's Cancel: the owner finishes and deletes its copy unACKed)."""
         import uuid
         from pathlib import Path as _Path
-        from dpc_protocol.protocol import create_music_call_request
+        from dpc_protocol.protocol import create_music_call_cancel, create_music_call_request
         from .p2p_manager import peer_proof
 
         if peer_id not in self.p2p_manager.peers:
@@ -2155,6 +2192,11 @@ class P2PCoordinator:
             return answer
         finally:
             self._music_calls_out.pop(key, None)
+            if not future.done() and peer_id in self.p2p_manager.peers:
+                # Given up here with no answer from the owner (Cancel, our bound): free its engine (S3).
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self.p2p_manager.send_message_to_peer(
+                        peer_id, create_music_call_cancel(request_id)), timeout=5.0)
             if answer is None or answer.get("status") != "success":
                 with contextlib.suppress(OSError):
                     dest.unlink(missing_ok=True)

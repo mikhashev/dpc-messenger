@@ -519,6 +519,11 @@ def create_music_call_ack(request_id: str, media_id: str, status: str = MUSIC_AC
         payload["sha256"] = sha256
     return {"command": "MUSIC_CALL_ACK", "payload": payload}
 
+def create_music_call_cancel(request_id: str) -> Dict[str, Any]:
+    """The peer gives its call up (its job was cancelled, or its own bound passed): the owner stops the
+    engine's work for it and sends nothing more (DPTP v1.21, ADR-054 S3)."""
+    return {"command": "MUSIC_CALL_CANCEL", "payload": {"request_id": request_id}}
+
 def create_send_image_message(
     request_id: str,
     prompt: str,

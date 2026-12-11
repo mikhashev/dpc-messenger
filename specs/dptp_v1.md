@@ -1,6 +1,6 @@
-# DPTP Specification: D-PC Transfer Protocol v1.20
+# DPTP Specification: D-PC Transfer Protocol v1.21
 
-**Version:** 1.20
+**Version:** 1.21
 **Status:** Draft / PoC
 **Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
@@ -3739,12 +3739,12 @@ applies and lists the receiver. A frame without `group_id` is only logged.
 
 ---
 
-### 3.19 Remote Music (v1.19, v1.20)
+### 3.19 Remote Music (v1.19, v1.20, v1.21)
 
 A peer runs its music jobs on its own node and may call another node's music engines one
 step at a time (ADR-054). v1.19 carries the capability probe: which steps the other node
-shares with this one. v1.20 adds one call end to end (below). Cancel, re-fetch and the other
-steps are later versions.
+shares with this one. v1.20 adds one call end to end (below); v1.21 lets the peer cancel it.
+Re-fetch and the other steps are later versions.
 
 #### MUSIC_CAPABILITIES_REQUEST
 
@@ -3967,6 +3967,20 @@ The owner deletes its copy on either answer, and also when the send fails or no 
 
 **Older nodes:** a v1.19 node logs MUSIC_CALL_REQUEST as an unknown command and does not answer; the
 peer's call ends at its own bound.
+
+#### MUSIC_CALL_CANCEL (v1.21)
+
+```json
+{"command": "MUSIC_CALL_CANCEL", "payload": {"request_id": "550e8400-..."}}
+```
+
+**Sender (the peer):** when it gives up a call the owner has not answered for good: the person
+cancelled the job, or the peer's own bound (`peer_wait_s` of its side) passed. Not sent when the
+connection is gone. **Receiver (the owner):** only from a proved key, only for that sender's own
+call; the engine job is cancelled at the call's next check (about every half second), no status
+is sent, an ACK it waits for ends as refused, and its copy is deleted. A cancel for another call or
+after the call ended is ignored. **Older nodes:** a v1.20 node logs it as an unknown command and the
+call runs to its end; its output then waits 120 s for an ACK that does not come.
 
 **Source:** `dpc_protocol/protocol.py` (`create_music_call_*`, `create_music_media_chunk`);
 `p2p_coordinator.py` (`handle_music_call_request`, `_serve_music_call`, `handle_music_call_ack`,
@@ -4516,6 +4530,13 @@ DPTP is designed to be extensible. New commands can be added by:
 - **Privacy Rules Format**: Firewall configuration - See `~/.dpc/privacy_rules.json`
 
 ## 9. Changelog
+
+### v1.21 (December 2026)
+- **§3.19 MUSIC_CALL_CANCEL** (ADR-054 S3) — the peer gives up its call (a cancelled job, its own
+  bound); the owner stops the engine's work for it. `running` is sent once the owner's card is
+  held, an engine start the owner cannot afford now answers `busy`, and a call stopped while the
+  owner shuts down fails with class `owner_restarted`. **Additive:** an older owner ignores the
+  cancel and finishes the call.
 
 ### v1.20 (December 2026)
 - **§3.19 MUSIC_CALL_REQUEST, MUSIC_CALL_STATUS, MUSIC_CALL_RESULT, MUSIC_MEDIA_CHUNK,
