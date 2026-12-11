@@ -958,6 +958,17 @@ class MusicJobStore:
             job["updated_at"] = self._now()
         return self._change(job_id, change)
 
+    def set_running_reason(self, job_id: str, reason: Optional[str]) -> dict:
+        """Say on a running job what it is doing besides its progress (a peer's busy node it tries
+        again, ADR-054); None clears it. Any other state refuses (`illegal_transition`)."""
+        def change(job: dict) -> None:
+            if job["state"] != js.RUNNING:
+                raise MusicJobError("illegal_transition", f"job {job_id} is {job['state']}, not running")
+            text = reason.strip()[:300] if isinstance(reason, str) else ""
+            job["state_reason"] = text or None
+            job["updated_at"] = self._now()
+        return self._change(job_id, change)
+
     def set_waiting_for_card(self, job_id: str, holders: Iterable[Mapping[str, Any]]) -> dict:
         """Record that a queued or running job waits for the GPU card (SPEC §5, decision 32;
         ADR-052 S4, section 3.2: a running job whose engine child ended asks for the card

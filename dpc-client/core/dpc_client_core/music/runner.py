@@ -881,6 +881,13 @@ class MusicJobRunner:
             await self._check(job_id)
             raise
 
+    async def _running_reason(self, job_id: str, reason: Optional[str]) -> None:
+        """The job card's line beside the progress; a job that left `running` meanwhile is not told."""
+        try:
+            await self._change(self.store.set_running_reason, job_id, reason)
+        except MusicJobError:
+            await self._check(job_id)
+
     async def _refuse(self, job_id: str, reason: str) -> None:
         """`queued -> unsupported` with the reason, so the card shows why and the job does
         not sit in `queued` for ever."""
@@ -1590,12 +1597,15 @@ class MusicJobRunner:
                             variant, node_id, exc.message, self.remote_busy_pause_s, attempt + 1,
                             REMOTE_BUSY_RETRIES)
                 part.unlink(missing_ok=True)
+                await self._running_reason(job_id, f"{exc.message}; trying again in {self.remote_busy_pause_s:g} s "
+                                                   f"({attempt + 1} of {REMOTE_BUSY_RETRIES})")
                 loop = asyncio.get_running_loop()
                 until = loop.time() + self.remote_busy_pause_s
                 while loop.time() < until:
                     await self._check(job_id)
                     await asyncio.sleep(min(1.0, max(0.0, until - loop.time())))
                 await self._check(job_id)
+                await self._running_reason(job_id, None)
         raise AssertionError("unreachable")
 
     # -- region edits: regenerate_region, fix_seam (acestep.cpp repaint), remove_region ---------------

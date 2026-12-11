@@ -1170,6 +1170,45 @@ async def test_a_busy_variant_is_tried_again_three_times_and_any_other_failure_i
     assert remote.calls == calls
 
 
+def _remote_job(tmp_path):
+    """A peer job whose engine step runs on the owner, still queued (no runner is started)."""
+    peer = Peer(tmp_path / "peer", MagicMock())
+    job = peer.store.create_job("generate_from_text", _instrumental(),
+                                compute={"kind": "remote_node", "node_id": OWNER},
+                                compute_check=lambda p: (p, None, None))
+    from dpc_client_core.music.runner import REMOTE_CALL_PAYLOAD
+    peer.store.write_payload(job["id"], REMOTE_CALL_PAYLOAD, b"{}", endpoint=None)
+    return peer, job
+
+
+@pytest.mark.asyncio
+async def test_a_running_job_says_it_tries_a_busy_node_again_and_stops_saying_it_once_served(tmp_path):
+    peer, job = _remote_job(tmp_path)
+    peer.store.start_job(job["id"])
+    remote = _ScriptedRemote(_busy(), {"ok": 1})
+    call = asyncio.ensure_future(
+        peer.runner._remote_variant(job["id"], OWNER, remote, job["params"], 1, 1, tmp_path / "v1.part", None))
+    await asyncio.sleep(BUSY_PAUSE / 3)
+    waiting = peer.store.get_job(job["id"])
+    assert waiting["state"] == js.RUNNING
+    assert waiting["state_reason"] == (f"node Studio box: {MUSIC_BUSY_TEXT}; trying again in {BUSY_PAUSE:g} s "
+                                       f"(1 of 3)")
+    assert await asyncio.wait_for(call, timeout=5) == {"ok": 1}
+    assert peer.store.get_job(job["id"])["state_reason"] is None
+
+
+def test_only_a_running_job_takes_a_running_reason(tmp_path):
+    from dpc_client_core.music.jobs import MusicJobError
+
+    peer, job = _remote_job(tmp_path)
+    with pytest.raises(MusicJobError) as err:
+        peer.store.set_running_reason(job["id"], "anything")       # still queued
+    assert err.value.code == "illegal_transition"
+    peer.store.start_job(job["id"])
+    assert peer.store.set_running_reason(job["id"], "  ")["state_reason"] is None
+    assert peer.store.set_running_reason(job["id"], "x" * 400)["state_reason"] == "x" * 300
+
+
 @pytest.mark.asyncio
 async def test_a_job_cancelled_while_it_waits_to_try_a_busy_node_again_ends_cancelled(tmp_path):
     from dpc_client_core.music.runner import _Cancelled

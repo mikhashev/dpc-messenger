@@ -445,6 +445,15 @@ describe('events and answers merge into the newest job', () => {
 // -- states, the card, the engine --------------------------------------------------
 
 describe('what the jobs list and the engine line say', () => {
+    it('a running job on another node shows its reason beside the progress; a local one and an empty reason do not', () => {
+        const retry = 'node Studio box: the owner\'s GPU is busy, try again later; trying again in 30 s (1 of 3)';
+        const remote = { kind: 'remote_node', node_id: 'dpc-node-' + 'c'.repeat(32) } as const;
+        expect(jobStateText(job({ state: 'running', progress: 0.05, state_reason: retry, compute: remote })))
+            .toBe(`Running · 5% · ${retry}`);
+        expect(jobStateText(job({ state: 'running', progress: 0.05, state_reason: null, compute: remote }))).toBe('Running · 5%');
+        expect(jobStateText(job({ state: 'running', progress: 0.05, state_reason: '  ', compute: remote }))).toBe('Running · 5%');
+        expect(jobStateText(job({ state: 'running', progress: 0.05, state_reason: retry }))).toBe('Running · 5%');
+    });
     it('a job waiting for the card names its holder', () => {
         const waiting = job({ state_reason: 'waiting for the card: strata holds it', card_wait: { holders: [{ alias: 'strata', engine: 'strata' }], since: 'x' } });
         expect(cardHolders(waiting).map(h => h.alias)).toEqual(['strata']);

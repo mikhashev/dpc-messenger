@@ -372,9 +372,10 @@ export function jobStateText(job: MusicJob): string {
         }
         case 'running': {
             const holders = cardHolders(job);
-            return holders.length
-                ? cardWaitText(holders)
-                : `Running · ${Math.round(Math.max(0, Math.min(1, job.progress ?? 0)) * 100)}%`;
+            if (holders.length) return cardWaitText(holders);
+            const running = `Running · ${Math.round(Math.max(0, Math.min(1, job.progress ?? 0)) * 100)}%`;
+            // A job on another node asks no card here; its reason is the node's busy answer it tries again.
+            return reason && job.compute?.kind === 'remote_node' ? `${running} · ${reason}` : running;
         }
         case 'review': return reason ? `Ready for review (${reason})` : 'Ready for review';
         case 'accepted': return 'Kept';
