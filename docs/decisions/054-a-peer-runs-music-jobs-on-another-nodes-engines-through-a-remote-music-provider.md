@@ -433,8 +433,9 @@ owner restart never spends the GPU twice.
   unknown"), never `mit`. Test: a passport naming a backbone the peer does not know gives
   `unknown`/`null`, not `false`.
 - **The agent path stays** (ADR-053): a group member asks the owner's agent and the take is
-  posted to the room. This door is player to player with no agent and no chat; their limits
-  are counted separately.
+  posted to the room. ~~This door is player to player with no agent and no chat; their limits
+  are counted separately.~~ **Changed by Amendment 1 below** (Mike, 2026-12-11): the peer's own
+  agents use this door too.
 
 ### D9. Cross-platform
 
@@ -590,6 +591,21 @@ S2's lease preconditions (Q7: the music guest class, the lease ETA, the engine b
   about Y"; **CardLease itself is the one scheduler** (#124), with Zcode's typed compat key and
   generic guest classes (#125), the lease ETA and the engine busy gate (Johnny #126, Ark #128)
   as preconditions of S2.
+
+
+## Amendment 1 (2026-12-11): the peer's agents use the door too
+
+Mike's call (DPC Project #66): an agent whose owner gave it the music tools should be able to use
+a shared engine like any other shared resource, through the mechanisms that already exist. D8's
+"player to player, no agent" is withdrawn. An agent on the peer whose owner enabled its music tools may pick an engine that node X
+shares (a `compute_sources` entry) in `music_propose_job`; the job goes through the same door and
+the same limits as a person's (Q1: one concurrent call per peer, `peer_wait_s`, the 24 h hold), and
+is counted under the same peer. Consent stays where it is on both sides: on the peer, the owner's
+approval card for the agent's job (ADR-053), exactly as for a local engine; on node X, the `music`
+allow-list (Q2), which does not ask who on the peer pressed Create. The ledger row on node X records
+the call as the peer's, not the agent's (the door sees a node, not a person or an agent). Built with
+S2: the agent's choice of a remote engine is the same call the Create panel makes; S2's live check
+adds one agent-proposed job beside the person's.
 
 ## Authors
 
