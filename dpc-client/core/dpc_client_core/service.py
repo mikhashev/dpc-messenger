@@ -2000,6 +2000,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         # First, so that it lands as early as it can; nothing below waits for it.
         self._start_device_context_refresh()
 
+        # Action ledger retention (Mike's call, 2026-12-11): months older than 12 are removed; never raises.
+        from .action_ledger import default_action_ledger
+        default_action_ledger().sweep_old_partitions()
+
         # The music library (ADR-051): loads its folders and starts polling them;
         # a failure is logged and leaves the commands answering with an error.
         await self.start_music_library()

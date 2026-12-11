@@ -10,6 +10,11 @@ recording only structural metadata (`who`, `surface`, `action`, `target`,
 Append-only never truncates or renames a partition. A writer killed mid-line
 leaves at most one torn tail; the next append writes a leading newline under
 the `.lock` sibling and `rows()` skips any unparsable line with a warning.
+
+Append-only holds within a month: the month is the unit of rotation. Month
+partitions older than `ACTIONS_KEEP_MONTHS` (12) are removed at backend start by
+`ActionLedger.sweep_old_partitions` (Mike's call, 2026-12-11). The usage ledger
+`usage-*.jsonl` of `node_ledger.py` is never touched.
 """
 
 from __future__ import annotations
@@ -93,6 +98,11 @@ FORBIDDEN_CONTENT_KEYS: FrozenSet[str] = frozenset(
 )
 
 _MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+_PARTITION_NAME_RE = re.compile(r"^actions-(\d{4})-(\d{2})\.jsonl$")
+
+# Mike's call, 2026-12-11 (DPC Project #32): the current month and the 11 before it are
+# kept; a partition 12 or more months before the current month is removed at start.
+ACTIONS_KEEP_MONTHS = 12
 _MAX_META_DEPTH = 8
 _APPEND_LOCK = threading.Lock()
 _APPROVAL_CALLER: ContextVar[Optional[Tuple[str, Optional[str]]]] = ContextVar(
@@ -264,6 +274,49 @@ class ActionLedger:
 
     def partitions(self) -> List[Path]:
         return sorted(self.directory.glob("actions-????-??.jsonl"))
+
+    def sweep_old_partitions(
+        self, now: Optional[datetime] = None, keep_months: int = ACTIONS_KEEP_MONTHS
+    ) -> List[str]:
+        """Delete `actions-YYYY-MM.jsonl` (and its `.lock`) older than `keep_months`; never raises.
+
+        Boundary: with `keep_months=12` the current month and the 11 before it stay;
+        the month 12 before the current one is the first removed (now 2026-12 keeps
+        2026-01..2026-12 and removes 2025-12 and earlier). Names that do not match
+        `actions-YYYY-MM.jsonl` exactly (backups, `usage-*`) are never touched.
+        Returns the removed months, oldest first.
+        """
+        removed: List[str] = []
+        try:
+            moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            cutoff = moment.year * 12 + (moment.month - 1) - keep_months
+            if not self.directory.is_dir():
+                return removed
+            candidates = sorted(self.directory.iterdir())
+        except Exception:
+            log.warning("Action ledger retention sweep could not list %s", self.directory, exc_info=True)
+            return removed
+        for path in candidates:
+            m = _PARTITION_NAME_RE.fullmatch(path.name)
+            if not m:
+                continue
+            year, month = int(m.group(1)), int(m.group(2))
+            if not 1 <= month <= 12 or year * 12 + (month - 1) > cutoff:
+                continue
+            try:
+                path.unlink()
+                lock = path.with_name(path.name + ".lock")
+                if lock.exists():
+                    lock.unlink()
+                removed.append(f"{year:04d}-{month:02d}")
+            except Exception:
+                log.warning("Action ledger retention sweep could not remove %s", path, exc_info=True)
+        if removed:
+            log.info(
+                "Action ledger retention: removed %d partition(s) older than %d months: %s",
+                len(removed), keep_months, ", ".join(removed),
+            )
+        return removed
 
     def append(self, row: Dict[str, Any]) -> Optional[Path]:
         """Append one row to its month's partition without ever truncating or raising."""
