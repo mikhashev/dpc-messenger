@@ -3111,7 +3111,8 @@ def search_files(ctx: ToolContext, pattern: str, path: str = "", max_results: in
     Args:
         ctx: Tool context
         pattern: Regex pattern to search for
-        path: Directory path to search (relative to sandbox, or absolute for extended)
+        path: Directory to search, or one file to search in (relative to sandbox, or
+            absolute for extended); include_pattern does not apply to a file
         max_results: Maximum number of matches to return (default 50)
         include_pattern: Glob pattern for files to include (default "*" for all files)
 
@@ -3132,8 +3133,14 @@ def search_files(ctx: ToolContext, pattern: str, path: str = "", max_results: in
         if not search_dir.exists():
             return f"⚠️ Directory not found: {path or 'sandbox root'}"
 
-        if not search_dir.is_dir():
-            return f"⚠️ Not a directory: {path}"
+        # A file is searched as itself (Mike, 2026-12-11): agents named one file here in about
+        # 8 % of calls and spent a round on "Not a directory".
+        single_file = search_dir.is_file()
+        if not single_file and not search_dir.is_dir():
+            return f"⚠️ Neither a file nor a directory: {path}"
+        if single_file and search_dir.suffix.lower() in _SEARCH_SKIPPED_SUFFIXES:
+            return (f"⚠️ {path} is a binary type this search does not read: use read_document "
+                    f"for a document, describe_image for an image")
 
         # Compile regex pattern
         try:
@@ -3163,8 +3170,13 @@ def search_files(ctx: ToolContext, pattern: str, path: str = "", max_results: in
 
         budget, call_secs = walk_time_budget(SEARCH_FILES_TIMEOUT_SEC)
         started = _walk_clock()
-        walk = _search_walk(search_dir, started + budget)
-        candidates = _iter_search_candidates(search_dir, include_pattern, walk)
+        if single_file:
+            # Named by the caller: include_pattern does not apply, and nothing is walked.
+            walk = _search_walk(search_dir.parent, started + budget)
+            candidates = iter([(search_dir, Path(search_dir.name))])
+        else:
+            walk = _search_walk(search_dir, started + budget)
+            candidates = _iter_search_candidates(search_dir, include_pattern, walk)
         for file_path, rel_path in candidates:
             # Time first: a folder of files closed to this turn is skipped one by one too.
             if walk.past():
@@ -3265,6 +3277,8 @@ def search_files(ctx: ToolContext, pattern: str, path: str = "", max_results: in
                 msg += f" ({unreadable_files} files could not be read)"
             if closed_files:
                 msg += f" ({closed_files} files skipped: this turn is not the owner's)"
+            if single_file and skipped_large_files:
+                msg += "; search_in_file reads a file of any size"
             return msg
 
         result = [f"## Search Results for '{pattern}'"]
@@ -3290,6 +3304,8 @@ def search_files(ctx: ToolContext, pattern: str, path: str = "", max_results: in
 
         if len(matches) >= max_results:
             result.append(f"\n_... truncated at {max_results} results_")
+        if single_file:
+            result.append("\n_For lines of context around each match, use search_in_file._")
 
         return "\n".join(result)
 
@@ -3889,7 +3905,7 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "path": {
                             "type": "string",
-                            "description": "Directory to search (relative to sandbox, or absolute for extended)",
+                            "description": "Directory to search, or one file to search in (relative to sandbox, or absolute for extended)",
                             "default": ""
                         },
                         "max_results": {
