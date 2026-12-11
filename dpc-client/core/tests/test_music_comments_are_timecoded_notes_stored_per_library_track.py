@@ -64,6 +64,25 @@ async def _setup(tmp_path, names=("a.mp3",)):
     return service, music, entries
 
 
+@pytest.mark.parametrize("start, end, duration, expected", [
+    (249.08, 260, 259.998, (249.08, 259.998)),     # the UI shows 259.998 s as 260
+    (260, None, 259.998, (259.998, None)),
+    (10, 260.04, 259.998, (10, 259.998)),          # the audio element's duration, a few ms longer
+    (10, 260, None, (10, 260)),                    # an unknown duration bounds nothing
+], ids=["end-as-shown", "start-as-shown", "within-slack", "unknown-duration"])
+def test_a_time_just_past_the_end_is_the_end(start, end, duration, expected):
+    from dpc_client_core.music.comments import check_range
+    assert check_range(start, end, duration) == expected
+
+
+@pytest.mark.parametrize("start, end", [(10, 260.06), (260.1, None)], ids=["end", "start"])
+def test_a_time_past_the_end_by_more_than_the_slack_is_refused(start, end):
+    from dpc_client_core.music.comments import check_range
+    from dpc_client_core.music.library import MusicLibraryError
+    with pytest.raises(MusicLibraryError, match="past the end"):
+        check_range(start, end, 259.998)
+
+
 def test_the_commands_are_registered_slow_and_allowed():
     for name in COMMANDS:
         assert name in MUSIC_COMMANDS and name in local_api.ALLOWED_COMMANDS

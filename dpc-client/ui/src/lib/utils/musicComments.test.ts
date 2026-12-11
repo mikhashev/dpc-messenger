@@ -68,6 +68,15 @@ describe('validateCommentForm', () => {
         expect(validateCommentForm({ ...ok, start: '5000' }, 0).error).toBeNull();
         expect(validateCommentForm({ ...ok, start: '5000' }, null).error).toBeNull();
     });
+    it('takes a time typed as the shown end (two decimals) as the end, and not one further on', () => {
+        // a 259.998 s track shows as 260 s; typing 260 means its end (a take seen on Linux, Mike #120)
+        expect(validateCommentForm({ ...ok, start: '249.08', end: '260' }, 259.998).value)
+            .toEqual({ start_s: 249.08, end_s: 259.998, text: 'nice' });
+        expect(validateCommentForm({ ...ok, start: '260' }, 259.998).value?.start_s).toBe(259.998);
+        expect(validateCommentForm({ ...ok, start: '10', end: '260.06' }, 259.998).error).toMatch(/End is past/);
+        expect(validateCommentForm({ ...ok, start: '260.1' }, 259.998).error).toMatch(/Start is past/);
+        expect(validateCommentForm({ ...ok, start: '10', end: '260' }, null).value?.end_s).toBe(260);
+    });
     it('needs End greater than Start', () => {
         expect(validateCommentForm({ ...ok, start: '10', end: '10' }, 100).error).toMatch(/greater/);
         expect(validateCommentForm({ ...ok, start: '10', end: '5' }, 100).error).toMatch(/greater/);

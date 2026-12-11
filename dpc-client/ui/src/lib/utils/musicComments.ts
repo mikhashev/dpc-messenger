@@ -71,6 +71,15 @@ export interface CommentFormResult {
     value?: { start_s: number; end_s: number | null; text: string };
 }
 
+/** How far past the end a Start or End may be typed and still mean the end: the form shows two
+ *  decimals, so a 259.998 s track reads as 260 (the core's `comments.EDGE_SLACK_S`). */
+export const EDGE_SLACK_S = 0.05;
+
+/** `t`, or the duration when `t` is past it by no more than `EDGE_SLACK_S`. */
+function atMostTheEnd(t: number, duration: number | null): number {
+    return duration != null && t > duration && t <= duration + EDGE_SLACK_S ? duration : t;
+}
+
 function parseSeconds(raw: string): number | null {
     const t = raw.trim().replace(',', '.');
     if (!t || !/^\d+(\.\d+)?$/.test(t)) return null;
@@ -83,13 +92,16 @@ function parseSeconds(raw: string): number | null {
  *  Text required and within the limit. */
 export function validateCommentForm(v: CommentFormValues, duration: number | null | undefined): CommentFormResult {
     const known = duration != null && Number.isFinite(duration) && duration > 0;
-    const start = parseSeconds(v.start);
-    if (start == null) return { error: 'Start must be a number of seconds, 0 or more.' };
+    const edge = known ? (duration as number) : null;
+    const typedStart = parseSeconds(v.start);
+    if (typedStart == null) return { error: 'Start must be a number of seconds, 0 or more.' };
+    const start = atMostTheEnd(typedStart, edge);
     if (known && start > (duration as number)) return { error: `Start is past the end of the track (${secondsText(duration)} s).` };
     let end: number | null = null;
     if (v.end.trim()) {
-        end = parseSeconds(v.end);
-        if (end == null) return { error: 'End must be a number of seconds, or empty for a point.' };
+        const typedEnd = parseSeconds(v.end);
+        if (typedEnd == null) return { error: 'End must be a number of seconds, or empty for a point.' };
+        end = atMostTheEnd(typedEnd, edge);
         if (end <= start) return { error: 'End must be greater than Start (leave it empty for a point).' };
         if (known && end > (duration as number)) return { error: `End is past the end of the track (${secondsText(duration)} s).` };
     }

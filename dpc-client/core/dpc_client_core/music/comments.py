@@ -114,17 +114,27 @@ def check_text(text: Any) -> str:
     return text
 
 
+# How far past the end a time may be and still mean the end: the UI shows two decimals and reads
+# the duration from the audio element, which can differ from the library's by a few ms.
+EDGE_SLACK_S = 0.05
+
+
+def _at_most_the_end(t: float, duration_s: Optional[float]) -> float:
+    return duration_s if duration_s is not None and duration_s < t <= duration_s + EDGE_SLACK_S else t
+
+
 def check_range(start_s: Any, end_s: Any, duration_s: Optional[float]) -> tuple:
     """`(t_start, t_end)`: `t_start` >= 0 and within the duration when it is known, `t_end`
-    null for a point, else greater than `t_start` and within the duration."""
-    start = _number(start_s, "start_s")
+    null for a point, else greater than `t_start` and within the duration. A time past the end
+    by no more than `EDGE_SLACK_S` is the end."""
+    start = _at_most_the_end(_number(start_s, "start_s"), duration_s)
     if start < 0:
         raise MusicLibraryError("invalid_comment", "start_s must be >= 0")
     if duration_s is not None and start > duration_s:
         raise MusicLibraryError("invalid_comment", f"start_s {start:g} is past the end of the track ({duration_s:g} s)")
     if end_s is None:
         return start, None
-    end = _number(end_s, "end_s")
+    end = _at_most_the_end(_number(end_s, "end_s"), duration_s)
     if end <= start:
         raise MusicLibraryError("invalid_comment", "end_s must be greater than start_s (leave it empty for a point)")
     if duration_s is not None and end > duration_s:
