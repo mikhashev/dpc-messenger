@@ -1465,6 +1465,9 @@ PATH_PATTERNS: list[re.Pattern] = [
 # `_reads_as_a_filesystem_path` uses: that one reads inside a file, this one a
 # command line, and one change should not quietly satisfy two falsifiers.
 _SWITCH_TOKEN_RE = re.compile(r"^/[A-Za-z]{1,3}$")
+# `/c:"text"`, `/LEV:2`, `/d:m-d-y`: a switch that carries a value. Branch 2 reads
+# it up to the first quote, so `/c:"x"` arrives here as `/c:`.
+_SWITCH_VALUE_RE = re.compile(r"^/[A-Za-z]{1,3}:")
 _URL_PREFIX_RE = re.compile(r"https?:/$", re.I)
 _DRIVE_ROOT_NAMES: dict = {}
 
@@ -1516,22 +1519,50 @@ def _follows_a_redirect(segment: str, start: int) -> bool:
     return i >= 0 and segment[i] in "><"
 
 
-def _is_windows_switch(segment: str, match: "re.Match", drive: str) -> bool:
-    """One to three letters, nothing after them, and three conditions on top.
+def _switch_value(segment: str, match: "re.Match") -> str:
+    """What follows the colon of `/c:value`, a quoted value included."""
+    token = match.group(1)
+    value = token[token.index(":") + 1:]
+    start, end = match.start(1), match.end(1)
+    # `"/c:x"` is one quoted word: the quote after the token closes it.
+    opened_before = start > 0 and segment[start - 1] in "\"'"
+    if not opened_before and end < len(segment) and segment[end] in "\"'":
+        close = segment.find(segment[end], end + 1)
+        value += segment[end + 1: close if close >= 0 else len(segment)]
+    return value
 
-    Without the three, the same rule waves through `ls /etc`, `cat /tmp` and
+
+def _value_names_no_path(value: str) -> bool:
+    """A switch's value may be a file (`findstr /g:list.txt`), so one that is
+    rooted or climbs is left to the path rules: `/g:\\ProgramData\\x` is a path, and
+    so is `/g:~\\x`, which a shell may expand to the home directory."""
+    if value[:1] in ("/", "\\", "~") or re.match(r"[A-Za-z]:", value):
+        return False
+    return ".." not in value
+
+
+def _is_windows_switch(segment: str, match: "re.Match", drive: str) -> bool:
+    """One to three letters, nothing after them (or `:value`), and the
+    conditions on top.
+
+    Without them, the same rule waves through `ls /etc`, `cat /tmp` and
     `echo x > /ev`: a false «needs approval» is a nuisance, a false «allowed»
     is a hole.
     """
     if not _on_windows():
         return False
     token = match.group(1)
-    if not _SWITCH_TOKEN_RE.match(token):
+    with_value = bool(_SWITCH_VALUE_RE.match(token))
+    if not (with_value or _SWITCH_TOKEN_RE.match(token)):
         return False
     if not _stands_alone(segment, match.start(1)):
         return False
     if _follows_a_redirect(segment, match.start(1)):
         return False
+    if with_value:
+        # No drive-root lookup: a colon cannot sit in a Windows name, so
+        # `C:\c:x` is no folder of ours, only a stream of an entry `c`.
+        return _value_names_no_path(_switch_value(segment, match))
     at_root = _names_at_drive_root(drive)
     if at_root is None:
         return False

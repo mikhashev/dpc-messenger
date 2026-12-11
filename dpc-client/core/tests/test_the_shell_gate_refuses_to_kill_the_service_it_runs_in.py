@@ -892,9 +892,10 @@ def test_a_switch_longer_than_three_letters_still_asks(short_names_at_root, tmp_
     The narrowing agreed on the board is «a one-to-three-letter token»: it was
     measured against the 36 switches the UI log actually recorded, every one of
     which fits. Longer switches — `/scannow`, `/quiet`, `/nologo`, and anything
-    with a `:value` — still reach the operator with a reason that calls them a
-    path. Widening the rule is a separate decision with its own falsifier; this
-    pins where the boundary currently is so it cannot drift by accident.
+    with a long name before a `:value` — still reach the operator with a reason
+    that calls them a path. Widening the rule is a separate decision with its own
+    falsifier; this pins where the boundary currently is so it cannot drift by
+    accident. A short switch with a value (`/c:"x"`) is exempt: see below.
     """
     reason = reason_of(command, _Ctx(tmp_path), str(tmp_path))
 
@@ -906,6 +907,99 @@ def test_the_three_letter_boundary_itself(short_names_at_root, tmp_path):
     """The pair that fixes the length: `/MIR` is exempt, `/MIRR` is not."""
     assert reason_of("robocopy a b /MIR", _Ctx(tmp_path), str(tmp_path)) == ""
     assert "outside sandbox" in reason_of("robocopy a b /MIRR", _Ctx(tmp_path), str(tmp_path))
+
+
+# --- a switch that carries a value: `/c:"text"`, `/LEV:2` ---------------------
+# Mike's order, 2026-12-11. `findstr /c:"1 of 40"` read as the path `/c:`. A colon
+# cannot sit in a Windows file name, so the drive-root lookup is not asked for
+# this form; the guards on where the token stands and what the value looks like are.
+
+
+@pytest.mark.parametrize("command", [
+    'findstr /n /c:"1 of 40" /c:"10 of 40" PREREGISTRATION.md AMENDMENT-1.md',
+    'findstr /n /c:"x" a.md',
+    "findstr /n /c:x a.md",                       # unquoted
+    'findstr /C:"a b" a.md',                      # upper case, a space inside
+    'findstr /c:"" a.md',                         # empty quoted value
+    "findstr /c: a.md",                           # empty value
+    "robocopy a b /LEV:2 /MT:8",                  # two in one segment
+    "dir /a:h /o:n /t:c",
+    "xcopy a b /d:11-27-2026",
+    'dir /a:h | findstr /c:"x"',                  # after a pipe
+    'findstr /g:list.txt /f:files.txt a.md',      # relative value: a file in the sandbox
+    'tasklist /FI "IMAGENAME eq python.exe" | findstr /c:"python"',
+])
+def test_a_switch_with_a_value_is_not_a_path(short_names_at_root, tmp_path, command):
+    """`c` is at this fake root on purpose: the colon form must not depend on it."""
+    assert reason_of(command, _Ctx(tmp_path), str(tmp_path)) == "", command
+
+
+@pytest.mark.parametrize("command,fragment", [
+    ("find /c /v \"\" starts.jsonl", "/c"),       # the bare form keeps the drive-root rule
+    ("findstr /g:\\ProgramData\\x\\list.txt a.md", "/g:\\ProgramData\\x\\list.txt"),
+    ('findstr /g:"\\ProgramData\\x\\list.txt" a.md', "/g:"),   # quoted: the value is read too
+    ("findstr /g:/etc/passwd a.md", "/g:/etc/passwd"),
+    ('findstr /g:"/etc/passwd" a.md', "/g:"),
+    ("findstr /g:C:\\ProgramData\\x\\list.txt a.md", "C:\\ProgramData\\x\\list.txt"),
+    ('findstr /g:"C:\\ProgramData\\x\\list.txt" a.md', "C:\\ProgramData\\x\\list.txt"),
+    ("findstr /g:..\\x a.md", "/g:..\\x"),
+    ('findstr /g:"..\\x" a.md', "/g:"),
+    ("findstr /g:~\\list.txt a.md", "/g:~\\list.txt"),   # home, if the shell expands it
+    ("echo y --out=/c:x", "/c:x"),                # not an argument of its own
+    ("echo y > /c:x", "/c:x"),                    # a redirect target
+    ("echo y >> /c:x", "/c:x"),
+    ("type /opt/x/y", "/opt/x/y"),
+    ("cat /etc/passwd", "/etc/passwd"),
+    ("findstr /MIRR:x a.md", "/MIRR:x"),          # four letters: the boundary holds here too
+])
+def test_a_value_that_is_a_path_or_a_token_that_is_not_alone_still_asks(
+    short_names_at_root, tmp_path, command, fragment
+):
+    reason = reason_of(command, _Ctx(tmp_path), str(tmp_path))
+
+    assert "outside sandbox" in reason, (command, reason)
+    assert fragment in reason, (command, reason)
+
+
+def test_a_variable_in_a_switch_value_is_still_expanded_and_judged(windows, tmp_path, monkeypatch):
+    """The second reader, not the literal one, holds this: `/g:%X%\\f` is a file."""
+    outside = tmp_path.parent / "elsewhere"
+    monkeypatch.setenv("DPC_PROBE_DIR", str(outside))
+
+    reason = reason_of("findstr /g:%DPC_PROBE_DIR%\\list.txt a.md", _Ctx(tmp_path), str(tmp_path))
+
+    assert "outside sandbox" in reason and "elsewhere" in reason, reason
+
+
+@pytest.mark.parametrize("command,fragment", [
+    ('findstr /n /c:"x" a.md', "/n"),
+    ("findstr /c:x a.md", "/c:x"),
+    ("robocopy a b /LEV:2", "/LEV:2"),
+    ('dir /a:h | findstr /c:"x"', "/a:h"),
+])
+def test_off_windows_a_colon_token_is_a_path_as_it_was(posix, tmp_path, command, fragment):
+    """`/c:foo` is a legal absolute path on Linux and macOS: the exemption is
+    `_on_windows()`-gated, so it must not reach them."""
+    reason = reason_of(command, _Ctx(tmp_path), str(tmp_path))
+
+    assert "outside sandbox" in reason, (command, reason)
+    assert fragment in reason, (command, reason)
+
+
+def test_the_colon_form_is_judged_as_a_path_when_not_on_windows(monkeypatch):
+    """The literal reader alone, so the other fixtures cannot be what holds it."""
+    monkeypatch.setattr(shell, "_on_windows", lambda: False, raising=False)
+    monkeypatch.setattr(shell, "_names_at_drive_root",
+                        lambda drive: frozenset(), raising=False)
+
+    class _Deny:
+        def validate_extended_path(self, p, require_write=False):
+            raise PermissionError(p)
+
+    assert shell._literal_path_outside("type /c:foo", _Deny(), "C:\\") == (
+        "Command accesses path outside sandbox: /c:foo")
+    monkeypatch.setattr(shell, "_on_windows", lambda: True, raising=False)
+    assert shell._literal_path_outside("type /c:foo", _Deny(), "C:\\") == ""
 
 
 def test_ordinary_work_inside_the_sandbox_stays_ungated(windows, tmp_path):
