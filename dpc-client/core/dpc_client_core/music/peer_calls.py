@@ -47,8 +47,12 @@ ACK_WAIT_S = 120.0
 FOLDER_NAME = "peer_calls"
 
 # Failure classes (ADR-054 D7) this version sends.
-NOT_SHARED, INVALID_PARAMS, ENGINE_FAILED, TIMED_OUT, PRIVACY_CHECK, CANCELLED_BY_OWNER = (
-    "not_shared", "invalid_params", "engine_failed", "timed_out", "privacy_check", "cancelled_by_owner")
+NOT_SHARED, INVALID_PARAMS, ENGINE_FAILED, TIMED_OUT, PRIVACY_CHECK, CANCELLED_BY_OWNER, OWNER_RESTARTED = (
+    "not_shared", "invalid_params", "engine_failed", "timed_out", "privacy_check", "cancelled_by_owner",
+    "owner_restarted")
+# Engine start refusals that mean the owner's machine is busy now, not that the engine is broken: the peer
+# hears `busy` and tries again (`MusicEngineError` codes, `engine_base.py`).
+START_REFUSALS_THAT_ARE_BUSY = frozenset({"insufficient_resources", "card_busy"})
 # The engine's own exit, as `engine_base` records it; every other stop word is DPC stopping it.
 EXITED_ON_ITS_OWN = "exited on its own"
 

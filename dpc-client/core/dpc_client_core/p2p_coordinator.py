@@ -1923,8 +1923,10 @@ class P2PCoordinator:
         from .music import provenance as prov
         from .music.engine_base import MusicEngineError
         from .music.peer_calls import (ACK_WAIT_S, CANCELLED_BY_OWNER, ENGINE_FAILED, MEDIA_CHUNK_BYTES,
-                                       MEDIA_FORMAT, MEDIA_MAX_BYTES, PRIVACY_CHECK, TIMED_OUT,
-                                       CallCancelledByOwner, engine_output_of, expected_s_of, run_yue2_synth)
+                                       MEDIA_FORMAT, MEDIA_MAX_BYTES, OWNER_RESTARTED, PRIVACY_CHECK,
+                                       START_REFUSALS_THAT_ARE_BUSY, TIMED_OUT, CallCancelledByOwner,
+                                       engine_output_of, expected_s_of, run_yue2_synth)
+        from .process_registry import get_registry
 
         folder = None
         key = (peer_id, request_id)
@@ -1937,12 +1939,13 @@ class P2PCoordinator:
         try:
             folder = await asyncio.to_thread(self._music_folder().new)
             with serving_a_peer(peer_id):
-                await self._send_music_status(peer_id, request_id, MUSIC_CALL_RUNNING)
                 started_at = datetime.now(timezone.utc)
                 t0 = time.monotonic()
                 try:
                     async with engine.in_use(f"music call of peer {peer_id}", check=the_peer_is_still_there,
                                              expected_s=expected_s_of(params)):
+                        # Only now is the call running: a lease refusal above answers busy (Zcode #82).
+                        await self._send_music_status(peer_id, request_id, MUSIC_CALL_RUNNING)
                         out = await run_yue2_synth(engines, engine, params, body, folder, timeout_s=wait_s,
                                                    check=the_peer_is_still_there)
                 finally:
@@ -1998,11 +2001,17 @@ class P2PCoordinator:
                                           error=f"the call did not finish within {wait_s:g} s", failure_class=TIMED_OUT)
         except CallCancelledByOwner as exc:
             # The owner's Stop, or a restart for the owner's own job: the engine is fine and a retry may
-            # pass, so the peer is not told it failed (Zcode #82 B; D7).
+            # pass, so the peer is not told it failed (Zcode #82 B; D7). A stop because this backend is
+            # shutting down is the owner restarting (D7 `owner_restarted`; Zcode #91).
             logger.info("Music call %s of %s cancelled on this node: %s", request_id, peer_id, exc)
-            await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
-                                          error="the owner of this node took the engine, try again later",
-                                          failure_class=CANCELLED_BY_OWNER)
+            if get_registry().stopping:
+                await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
+                                              error="the owner's node is restarting, try again later",
+                                              failure_class=OWNER_RESTARTED)
+            else:
+                await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
+                                              error="the owner of this node took the engine, try again later",
+                                              failure_class=CANCELLED_BY_OWNER)
         except prov.PrivacyError as exc:
             logger.error("Music call %s of %s: the passport failed the privacy check (%s)", request_id, peer_id, exc)
             await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
@@ -2012,8 +2021,16 @@ class P2PCoordinator:
             # logged here (the engine's log keeps the rest, D5), nothing of it is sent.
             logger.warning("Music call %s of %s failed in yue2.cpp (%s): %s", request_id, peer_id, exc.code,
                            str(exc.message).splitlines()[0][:200] if exc.message else "")
-            await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
-                                          error="yue2.cpp failed on this node", failure_class=ENGINE_FAILED)
+            if exc.code in START_REFUSALS_THAT_ARE_BUSY:
+                # Not enough free memory or the card taken at the start: busy now, the peer tries again (Zcode #91).
+                await self._send_music_status(peer_id, request_id, MUSIC_CALL_BUSY, error=MUSIC_BUSY_TEXT)
+            elif exc.code == "backend_stopping":
+                await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
+                                              error="the owner's node is restarting, try again later",
+                                              failure_class=OWNER_RESTARTED)
+            else:
+                await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
+                                              error="yue2.cpp failed on this node", failure_class=ENGINE_FAILED)
         except Exception as exc:
             logger.error("Music call %s of %s failed: %s", request_id, peer_id, exc, exc_info=True)
             await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
@@ -2123,6 +2140,10 @@ class P2PCoordinator:
                                                           f"{float(timeout_s):g} s"}
                     return answer
                 await asyncio.wait({future}, timeout=min(1.0, left))
+                if not future.done() and peer_id not in self.p2p_manager.peers:
+                    # The owner drops a call whose peer leaves (`_PeerLeft`): nothing will come (Zcode #82).
+                    answer = {"status": "error", "error": f"node {peer_id} disconnected during the call"}
+                    return answer
                 if check is not None and not future.done():
                     await check()
             answer = future.result()

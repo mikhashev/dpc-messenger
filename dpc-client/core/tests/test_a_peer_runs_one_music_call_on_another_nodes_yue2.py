@@ -1010,6 +1010,116 @@ async def test_an_ack_that_answers_no_call_of_the_peer_leaves_the_door_marked(tm
     assert not coord._music_acks[(PEER, "call-1")].done()
 
 
+# -- Zcode #82/#91 follow-ups: running after the card, owner_restarted, busy starts, a peer that leaves -----
+
+
+class _HeldEngine:
+    """An engine whose lease use is granted (or refused with `refusal`); the call itself is patched."""
+
+    def __init__(self, refusal=None):
+        self.refusal = refusal
+        self.card_lease = SimpleNamespace(release_when_empty=lambda *a, **k: None)
+
+    def in_use(self, *_a, **_kw):
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def use():
+            if self.refusal is not None:
+                raise self.refusal
+            yield
+        return use()
+
+    def alive(self):
+        return False
+
+
+async def _serve_with(tmp_path, monkeypatch, engine, outcome, stopping=False):
+    """Serve one call whose engine run ends with `outcome` (an exception); the statuses sent, in order."""
+    from dpc_client_core import process_registry
+    from dpc_client_core.music import peer_calls
+
+    coord, svc = _door(tmp_path)
+
+    async def run(*_a, **_kw):
+        raise outcome
+    monkeypatch.setattr(peer_calls, "run_yue2_synth", run)
+    monkeypatch.setattr(process_registry, "get_registry", lambda: SimpleNamespace(stopping=stopping))
+    await coord._serve_music_call(PEER, "call-1", "yue2.synth", SimpleNamespace(), engine, {}, b"{}")
+    return [c[0][1]["payload"] for c in svc.p2p_manager.send_message_to_peer.call_args_list]
+
+
+@pytest.mark.asyncio
+async def test_running_is_sent_only_once_the_card_is_held(tmp_path, monkeypatch):
+    from dpc_client_core.managers.card_lease import LeaseRefusal
+    from dpc_client_core.music.engine_base import MusicEngineError
+
+    refused = await _serve_with(tmp_path, monkeypatch, _HeldEngine(LeaseRefusal("the card is taken")),
+                                MusicEngineError("engine_failed", "x"))
+    assert [p["status"] for p in refused] == ["busy"]
+    (tmp_path / "2").mkdir()
+    held = await _serve_with(tmp_path / "2", monkeypatch, _HeldEngine(), MusicEngineError("engine_failed", "x"))
+    assert [p["status"] for p in held] == ["running", "failed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code, status, failure_class", [
+    ("insufficient_resources", "busy", None),        # not enough free memory now
+    ("card_busy", "busy", None),                     # the card taken at the start
+    ("backend_stopping", "failed", "owner_restarted"),
+    ("start_failed", "failed", "engine_failed"),     # a broken engine stays a failure
+    ("not_installed", "failed", "engine_failed"),
+], ids=["no-memory", "card-busy", "backend-stopping", "start-failed", "not-installed"])
+async def test_an_engine_start_the_owner_cannot_afford_now_is_busy_not_a_failure(tmp_path, monkeypatch, code,
+                                                                               status, failure_class):
+    from dpc_client_core.music.engine_base import MusicEngineError
+
+    sent = await _serve_with(tmp_path, monkeypatch, _HeldEngine(), MusicEngineError(code, "words"))
+    last = sent[-1]
+    assert last["status"] == status and last.get("class") == failure_class
+    if status == "busy":
+        assert last["error"] == MUSIC_BUSY_TEXT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopping, failure_class", [(True, "owner_restarted"), (False, "cancelled_by_owner")],
+                         ids=["backend-stopping", "owner-stop"])
+async def test_an_engine_stopped_while_the_backend_shuts_down_is_owner_restarted(tmp_path, monkeypatch, stopping,
+                                                                                 failure_class):
+    from dpc_client_core.music.peer_calls import CallCancelledByOwner
+
+    sent = await _serve_with(tmp_path, monkeypatch, _HeldEngine(), CallCancelledByOwner("ui_stop under the call"),
+                             stopping=stopping)
+    assert sent[-1]["status"] == "failed" and sent[-1]["class"] == failure_class
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leaves", [True, False], ids=["owner-leaves", "owner-stays"])
+async def test_the_peer_gives_up_a_call_at_once_when_the_owner_disconnects(tmp_path, leaves):
+    coord, svc = make_coordinator(peers={OWNER: ProvedConnection(OWNER)})
+    sent = asyncio.Event()
+
+    async def send(_to, _message):
+        sent.set()
+    svc.p2p_manager.send_message_to_peer = send
+
+    async def owner_side():
+        await sent.wait()
+        if leaves:
+            del svc.p2p_manager.peers[OWNER]
+    side = asyncio.create_task(owner_side())
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    answer = await coord.request_music_call(OWNER, kind="yue2.synth", params={}, seed=1, variant=1,
+                                            dest=tmp_path / "out.part", timeout_s=3.0 if leaves else 1.5)
+    await side
+    if leaves:
+        assert answer["status"] == "error" and "disconnected during the call" in answer["error"]
+        assert loop.time() - t0 < 2.5               # not the whole bound
+    else:
+        assert answer["status"] == "error" and "did not finish the call within" in answer["error"]
+
+
 # -- Mike's call #84: the peer tries a busy variant again before the job fails ---------------------------
 
 

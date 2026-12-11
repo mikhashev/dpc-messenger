@@ -3905,7 +3905,10 @@ or params and keeps no job, take or record of the call.
 **Fields:** `request_id`; `status`: `running` (admitted; the output follows), or one that ends
 the call: `not_allowed` (with `code`: `identity_unproved` or `not_allowed`), `busy`, `failed`
 (with `class`: `not_shared`, `invalid_params`, `engine_failed`, `timed_out`, `privacy_check`,
-`cancelled_by_owner`: the owner's Stop or the owner's own job took the engine, a retry may pass);
+`cancelled_by_owner`: the owner's Stop or the owner's own job took the engine, a retry may pass;
+`owner_restarted`: the owner's node shut down under the call, a retry may pass once it is back);
+`running` is sent once the owner's card is held for the call, and an engine start the owner's
+machine cannot afford now (not enough free memory, the card taken) answers `busy`;
 `error` (text, never an engine's own message, path or log tail).
 
 ---
