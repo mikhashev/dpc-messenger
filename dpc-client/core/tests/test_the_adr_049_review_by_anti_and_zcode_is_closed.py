@@ -206,6 +206,28 @@ def test_a_hard_link_is_not_written_through(owner_ctx, tmp_path):
     assert gate_path(owner_ctx.ctx, lonely, "wrote") == lonely
 
 
+@pytest.mark.parametrize("subfolders", [0, 2])
+def test_a_folder_is_never_taken_for_a_hard_link(owner_ctx, monkeypatch, subfolders):
+    # Linux and macOS count a folder's `.` and each subfolder's `..` as names (st_nlink 2 + n);
+    # Windows says 1, so the count is put in by hand to hold on every OS (CI, 2026-12-11).
+    import stat as stat_mod
+    from dpc_client_core.dpc_agent.tools import core
+    from dpc_client_core.dpc_agent.tools.core import gate_path
+    folder = owner_ctx.ctx.agent_root / "downloads"
+    for i in range(subfolders):
+        (folder / f"sub{i}").mkdir(parents=True)
+    folder.mkdir(exist_ok=True)
+    real = folder.stat()
+    as_posix = os.stat_result((stat_mod.S_IFDIR | 0o755, real.st_ino, real.st_dev, 2 + subfolders,
+                               0, 0, 0, 0, 0, 0))
+    monkeypatch.setattr(type(folder), "stat", lambda self, **kw: as_posix if self == folder else os.stat(self))
+    assert core._second_name_reason(folder) is None
+    assert gate_path(owner_ctx.ctx, folder, "wrote") == folder
+    as_file = os.stat_result((stat_mod.S_IFREG | 0o644, real.st_ino, real.st_dev, 2, 0, 0, 0, 0, 0, 0))
+    monkeypatch.setattr(type(folder), "stat", lambda self, **kw: as_file if self == folder else os.stat(self))
+    assert "hard link" in core._second_name_reason(folder)       # a file with two names still is
+
+
 def test_an_allow_under_a_node_for_an_agent_entry_is_refused():
     ok, errors = ContextFirewall.validate_config(
         {"nodes": {FRIEND: {"memory_layers:L6": "allow"}}})

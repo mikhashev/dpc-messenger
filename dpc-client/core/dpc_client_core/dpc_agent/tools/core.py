@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import stat
 import threading
 import time
 from dataclasses import asdict
@@ -296,12 +297,14 @@ def owner_setting_reason(resolved: Path) -> Optional[str]:
 def _second_name_reason(resolved: Path) -> Optional[str]:
     """Why a write may not go to this file: it has another name somewhere (a hard link),
     which the resolved path cannot see; through one, a chat folder rewrote the firewall's
-    rules (Zcode #128). None for a new file or one with one name."""
+    rules (Zcode #128). None for a new file, one with one name, and a folder: on Linux and
+    macOS every folder counts its `.` and each subfolder's `..` as names."""
     try:
-        links = resolved.stat().st_nlink
+        st = resolved.stat()
     except (OSError, ValueError):
         return None
-    if links > 1:
+    if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+        links = st.st_nlink
         return (f"{resolved} has {links} names (a hard link), and a file with another name is "
                 f"not written through this one")
     return None
