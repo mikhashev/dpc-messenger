@@ -253,6 +253,14 @@ def call_deadline_passed() -> bool:
     return deadline is not None and time.monotonic() >= deadline
 
 
+def call_seconds_left() -> Optional[float]:
+    """Seconds before the loop gives up on this call, never below 0; None outside a loop.
+    A tool that walks or reads without a natural end stops itself within it (search_files)."""
+    import time
+    deadline = _CALL_DEADLINE.get()
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
 # ---------------------------------------------------------------------------
 # Pending cards: one per chat, two per process
 # ---------------------------------------------------------------------------

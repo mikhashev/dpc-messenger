@@ -562,6 +562,93 @@ def repo_read(ctx: ToolContext, path: str, offset: int | None = None, limit: int
     return read_file(ctx, path, offset=offset, limit=limit)
 
 
+# ---------------------------------------------------------------------------
+# Walks that stop themselves before the loop gives up on the call
+# ---------------------------------------------------------------------------
+
+# The loop abandons a call at its timeout but cannot stop the worker thread, and the model
+# then reads "outcome UNKNOWN" (loop.timeout_result_text). A walk with no natural end stops
+# itself first and answers with what it saw. The margin covers one directory listing in
+# flight and the answer's assembly.
+LIST_DIR_TIMEOUT_SEC = 30
+LIST_DIR_SHOWN = 200
+WALK_MARGIN_MIN_SEC = 5.0
+WALK_MARGIN_SHARE = 0.25
+_walk_clock = time.monotonic  # one name, so a test can freeze or step it
+
+
+def walk_time_budget(timeout_sec: float) -> tuple:
+    """(seconds this call's walk may take, seconds the call has): the call's deadline as the
+    loop set it (approval waits included), or the tool's own timeout outside a loop."""
+    from ..owner_approval import call_seconds_left
+    left = call_seconds_left()
+    if left is None:
+        left = float(timeout_sec)
+    return max(0.0, left - max(WALK_MARGIN_MIN_SEC, left * WALK_MARGIN_SHARE)), left
+
+
+class _Walk:
+    """os.walk's order (top-down, names sorted) that stops listing once its deadline
+    passes, mid-directory included. `cut` tells a stopped walk from a finished one;
+    `deadline` may be moved while the walk runs."""
+
+    def __init__(self, top: Path, deadline: float, prune: frozenset = frozenset(),
+                 descend: bool = True, sort_key=None):
+        self.top, self.deadline, self.prune = top, deadline, prune
+        self.descend, self.sort_key, self.cut = descend, sort_key, False
+
+    def past(self) -> bool:
+        return _walk_clock() >= self.deadline
+
+    def __iter__(self):
+        import os
+        stack = [self.top]
+        while stack:
+            root = stack.pop()
+            dirs, links, files = [], set(), []
+            try:
+                with os.scandir(root) as entries:
+                    for entry in entries:
+                        if self.past():
+                            self.cut = True
+                            return
+                        try:
+                            is_dir = entry.is_dir()
+                        except OSError:
+                            is_dir = False
+                        if not is_dir:
+                            files.append(entry.name)
+                            continue
+                        if entry.name in self.prune:
+                            continue
+                        dirs.append(entry.name)
+                        try:
+                            if entry.is_symlink():
+                                links.add(entry.name)  # listed, not entered, as os.walk
+                        except OSError:
+                            pass
+            except OSError:
+                continue
+            dirs.sort(key=self.sort_key)
+            files.sort(key=self.sort_key)
+            yield Path(root), dirs, files
+            if self.descend:
+                stack.extend(Path(root) / d for d in reversed(dirs) if d not in links)
+
+
+def _secs(x: float) -> str:
+    """45.0 -> '45', 22.5 -> '22.5': a budget shown as it was set, not rounded."""
+    return f"{x:.1f}".removesuffix(".0")
+
+
+def _seen_per_folder(counts: Dict[str, int], noun: str) -> str:
+    """'; <noun> seen per folder: a/ (9), b/ (3), c/ (1)' for the three largest, else ''."""
+    if not counts:
+        return ""
+    top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+    return f"; {noun} seen per folder: " + ", ".join(f"{name}/ ({n})" for name, n in top)
+
+
 def list_dir(ctx: ToolContext, path: str = ".", recursive: bool = False) -> str:
     """
     List files in a directory. Relative paths list the agent sandbox,
@@ -589,35 +676,61 @@ def list_dir(ctx: ToolContext, path: str = ".", recursive: bool = False) -> str:
             return f"⚠️ Not a directory: {path}"
 
         items = []
+        total = 0
         closed = 0
+        per_folder: Dict[str, int] = {}
         # The owner's turn too: a group's knowledge folder is closed to it unless the
         # group is open (ADR-056 Decision 7), and a walk reaches it (Anti's review).
-        gated = _not_owner(ctx) is not None or getattr(ctx, "open_groups", None) is not None
-        if recursive:
-            for item in dir_path.rglob("*"):
+        gated = recursive and (
+            _not_owner(ctx) is not None or getattr(ctx, "open_groups", None) is not None)
+        budget, _call_secs = walk_time_budget(LIST_DIR_TIMEOUT_SEC)
+        started = _walk_clock()
+        # Names sort as Path did before: case-blind on Windows.
+        walk = _Walk(dir_path, started + budget, descend=recursive, sort_key=os.path.normcase)
+        for root, dirnames, filenames in walk:
+            names = sorted([(d, True) for d in dirnames] + [(f, False) for f in filenames],
+                           key=lambda nd: os.path.normcase(nd[0]))
+            for name, is_dir in names:
+                if walk.past():
+                    walk.cut = True
+                    break
+                item = root / name
                 if gated and closed_to_this_turn(ctx, item):
                     closed += 1  # not even its name: a recursive walk reaches memory/
                     continue
                 rel = item.relative_to(dir_path)
-                if item.is_dir():
-                    items.append(f"📁 {rel}/")
+                total += 1
+                if len(rel.parts) > 1:
+                    per_folder[rel.parts[0]] = per_folder.get(rel.parts[0], 0) + 1
+                if len(items) >= LIST_DIR_SHOWN:
+                    continue  # counted, not shown: no stat for the rest
+                shown = str(rel) if recursive else name
+                if is_dir:
+                    items.append(f"📁 {shown}/")
                 else:
-                    size = item.stat().st_size
-                    items.append(f"📄 {rel} ({size:,} bytes)")
-        else:
-            for item in sorted(dir_path.iterdir()):
-                if item.is_dir():
-                    items.append(f"📁 {item.name}/")
-                else:
-                    size = item.stat().st_size
-                    items.append(f"📄 {item.name} ({size:,} bytes)")
+                    try:
+                        size = item.stat().st_size
+                    except OSError:
+                        items.append(f"📄 {shown} (size unreadable)")
+                        continue
+                    items.append(f"📄 {shown} ({size:,} bytes)")
+            if walk.cut:
+                break
 
         closed_note = (f"\n\n({closed} entries not listed: this turn is not the owner's)"
                        if closed else "")
+        if walk.cut:
+            elapsed = _walk_clock() - started
+            return ("\n".join(items) + ("\n\n" if items else "")
+                    + (f"... (at least {total} items" if total else "... (no items counted in time")
+                    + f"; the listing stopped at its {_secs(budget)} s "
+                    f"time budget after {elapsed:.1f} s, before the end of the tree — list a "
+                    f"subfolder{' or drop recursive' if recursive else ''}"
+                    f"{_seen_per_folder(per_folder, 'items')})" + closed_note)
         if not items:
             return f"Directory '{path}' is empty" + closed_note
 
-        return ("\n".join(items[:200]) + (f"\n\n... ({len(items)} total items)" if len(items) > 200 else "")
+        return ("\n".join(items) + (f"\n\n... ({total} total items)" if total > LIST_DIR_SHOWN else "")
                 + closed_note)
 
     except PermissionError as e:
@@ -2913,6 +3026,10 @@ import subprocess
 # not memory; 64 MB covers the repository root once vendor trees are pruned.
 SEARCH_MAX_FILE_BYTES = 1024 * 1024
 SEARCH_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+SEARCH_FILES_TIMEOUT_SEC = 60
+# Counting what was left unread is held to this after the read stops, so a found answer
+# does not wait long for a number; a tree of 236k files counted in 11 s warm (2026-12-11).
+SEARCH_COUNT_MAX_SEC = 15.0
 
 # Never the target of a code search; searched only when `path` points inside one.
 SEARCH_PRUNED_DIRS = frozenset({
@@ -2930,25 +3047,58 @@ _SEARCH_SKIPPED_SUFFIXES = frozenset({
 })
 
 
-def _iter_search_candidates(search_dir: Path, include_pattern: str):
-    """Yield (path, relative path) of text candidates in a stable walk order."""
+def _search_walk(search_dir: Path, deadline: float = float("inf")) -> "_Walk":
+    """The walk a search makes: vendor trees pruned unless `search_dir` is inside one."""
     prune = not any(part in SEARCH_PRUNED_DIRS for part in search_dir.parts)
+    return _Walk(search_dir, deadline, prune=SEARCH_PRUNED_DIRS if prune else frozenset())
+
+
+def _iter_search_candidates(search_dir: Path, include_pattern: str, walk: Optional["_Walk"] = None):
+    """Yield (path, relative path) of text candidates in a stable walk order.
+
+    `walk` carries the deadline (_search_walk); without one the walk has none."""
     pattern = include_pattern or "*"
     while pattern.startswith("**/"):
         # rglob treats a leading **/ as "any depth, including none"; match() does not.
         pattern = pattern[3:]
-    for root, dirnames, filenames in os.walk(search_dir):
-        if prune:
-            dirnames[:] = [d for d in dirnames if d not in SEARCH_PRUNED_DIRS]
-        dirnames.sort()
-        for name in sorted(filenames):
-            file_path = Path(root) / name
+    for root, _dirnames, filenames in (walk if walk is not None else _search_walk(search_dir)):
+        for name in filenames:
+            file_path = root / name
             if file_path.suffix.lower() in _SEARCH_SKIPPED_SUFFIXES:
                 continue
             rel_path = file_path.relative_to(search_dir)
             if pattern != "*" and not rel_path.match(pattern):
                 continue
             yield file_path, rel_path
+
+
+def _search_stop_note(reason: str, *, max_results: int, read_bytes: int, elapsed: float,
+                      budget: float, call_secs: float, rest: int, rest_exact: bool,
+                      first_unread, per_folder: Dict[str, int]) -> str:
+    """Why the walk ended before the tree did, in numbers the agent can act on."""
+    if reason == "read_limit":
+        why = f"the {SEARCH_MAX_TOTAL_BYTES // (1024 * 1024)} MB read limit"
+    elif reason == "result_limit":
+        why = f"{max_results} results"
+    else:
+        why = (f"its {_secs(budget)} s time budget (this call is given up on at "
+               f"{_secs(call_secs)} s, the rest is kept for the answer)")
+    asides = [f"first unread: {first_unread}"] if first_unread is not None else []
+    if rest_exact:
+        more = f"before {rest} more files"
+    elif rest:
+        more = f"before at least {rest} more files"
+        if reason != "time_budget":
+            asides.append("counting the rest stopped when its time ran out")
+    else:
+        more = "before files it had no time to count"
+    note = (f"the walk stopped at {why} after {elapsed:.1f} s and "
+            f"{read_bytes / (1024 * 1024):.1f} MB read, {more}")
+    if asides:
+        note += f" ({'; '.join(asides)})"
+    if reason != "result_limit":
+        note += " — narrow `path` or `include_pattern`"
+    return note + _seen_per_folder(per_folder, "files")
 
 
 def search_files(ctx: ToolContext, pattern: str, path: str = "", max_results: int = 50, include_pattern: str = "*") -> str:
@@ -2997,19 +3147,38 @@ def search_files(ctx: ToolContext, pattern: str, path: str = "", max_results: in
         total_bytes_read = 0
         skipped_large_files = 0
         unreadable_files = 0
-        stop_reason = None  # "read_limit" or "result_limit"
+        stop_reason = None  # "read_limit", "result_limit" or "time_budget"
         first_unread = None
         files_not_searched = 0
+        rest_exact = True
+        per_folder: Dict[str, int] = {}  # candidates seen per top folder, read or not
         closed_files = 0  # files this turn may not open (ADR-048), skipped unread
         # The owner's turn too: a group's knowledge folder is closed to it unless the
         # group is open (ADR-056 Decision 7), and a walk reaches it (Anti's review).
         gated = _not_owner(ctx) is not None or getattr(ctx, "open_groups", None) is not None
 
-        candidates = _iter_search_candidates(search_dir, include_pattern)
+        def seen(rel_path) -> None:
+            if len(rel_path.parts) > 1:
+                per_folder[rel_path.parts[0]] = per_folder.get(rel_path.parts[0], 0) + 1
+
+        budget, call_secs = walk_time_budget(SEARCH_FILES_TIMEOUT_SEC)
+        started = _walk_clock()
+        walk = _search_walk(search_dir, started + budget)
+        candidates = _iter_search_candidates(search_dir, include_pattern, walk)
         for file_path, rel_path in candidates:
+            # Time first: a folder of files closed to this turn is skipped one by one too.
+            if walk.past():
+                stop_reason = "time_budget"
+                rest_exact = False
+                if not (gated and closed_to_this_turn(ctx, file_path)):
+                    seen(rel_path)
+                    first_unread = rel_path
+                    files_not_searched = 1
+                break
             if gated and closed_to_this_turn(ctx, file_path):
                 closed_files += 1
                 continue
+            seen(rel_path)
             try:
                 if not file_path.is_file():
                     continue
@@ -3033,7 +3202,7 @@ def search_files(ctx: ToolContext, pattern: str, path: str = "", max_results: in
             except Exception:
                 unreadable_files += 1
                 continue
-            total_bytes_read += len(content)
+            total_bytes_read += file_size  # bytes on disk, the unit the cap is checked in
 
             file_had_match = False
             for line_num, line in enumerate(content.splitlines(), 1):
@@ -3052,29 +3221,38 @@ def search_files(ctx: ToolContext, pattern: str, path: str = "", max_results: in
             if len(matches) >= max_results:
                 stop_reason = "result_limit"
                 break
+        else:
+            if walk.cut:
+                # The deadline passed while a directory was being listed.
+                stop_reason = "time_budget"
+                rest_exact = False
 
-        if stop_reason is not None:
-            # Listing the rest is cheap once vendor trees are pruned.
+        if stop_reason in ("read_limit", "result_limit"):
+            # Count the rest within the same budget, and briefly: a tree of hundreds of
+            # thousands of files is not cheap to count (the 2026-12-11 incident).
+            walk.deadline = min(walk.deadline, _walk_clock() + SEARCH_COUNT_MAX_SEC)
             for _file_path, rel_path in candidates:
+                if walk.past():
+                    walk.cut = True
+                    break
                 if gated and closed_to_this_turn(ctx, _file_path):
                     closed_files += 1
                     continue
+                seen(rel_path)
                 if first_unread is None:
                     first_unread = rel_path
                 files_not_searched += 1
+            if walk.cut:
+                rest_exact = False
 
         stop_note = None
-        if stop_reason == "read_limit":
-            stop_note = (
-                f"the walk stopped at the {SEARCH_MAX_TOTAL_BYTES // (1024 * 1024)} MB read limit "
-                f"before {files_not_searched} more files (first unread: {first_unread}) "
-                f"— narrow `path` or `include_pattern`"
-            )
-        elif stop_reason == "result_limit" and files_not_searched:
-            stop_note = (
-                f"the walk stopped at {max_results} results "
-                f"before {files_not_searched} more files (first unread: {first_unread})"
-            )
+        if stop_reason is not None and not (
+                stop_reason == "result_limit" and rest_exact and not files_not_searched):
+            stop_note = _search_stop_note(
+                stop_reason, max_results=max_results, read_bytes=total_bytes_read,
+                elapsed=_walk_clock() - started, budget=budget, call_secs=call_secs,
+                rest=files_not_searched, rest_exact=rest_exact, first_unread=first_unread,
+                per_folder=per_folder)
 
         if not matches:
             if stop_note:
@@ -3121,6 +3299,10 @@ def search_files(ctx: ToolContext, pattern: str, path: str = "", max_results: in
         return f"⚠️ Search error: {e}"
 
 
+SEARCH_IN_FILE_TIMEOUT_SEC = 30
+SEARCH_IN_FILE_CHECK_EVERY = 2048  # lines between two looks at the clock
+
+
 def search_in_file(ctx: ToolContext, pattern: str, file_path: str, context_lines: int = 2) -> str:
     """
     Search for a pattern in a specific file with context.
@@ -3157,27 +3339,55 @@ def search_in_file(ctx: ToolContext, pattern: str, file_path: str, context_lines
         except re.error as e:
             return f"⚠️ Invalid regex pattern: {e}"
 
-        content = full_path.read_text(encoding="utf-8", errors="ignore")
-        lines = content.splitlines()
-
+        # Streamed, not read whole: a file of any size answers within the call's time.
+        from collections import deque
+        budget, call_secs = walk_time_budget(SEARCH_IN_FILE_TIMEOUT_SEC)
+        started = _walk_clock()
+        context_lines = max(0, int(context_lines))
+        before: deque = deque(maxlen=context_lines)
+        blocks: list = []  # [lines, after-context still owed], in match order
         matches = []
-        for i, line in enumerate(lines):
-            if regex.search(line):
-                start = max(0, i - context_lines)
-                end = min(len(lines), i + context_lines + 1)
+        lines_read = 0
+        stopped = False
 
-                match_block = [f"\n### Line {i + 1}"]
-                for j in range(start, end):
-                    prefix = ">>>" if j == i else "   "
-                    line_text = lines[j][:300]
-                    if len(lines[j]) > 300:
-                        line_text += "..."
-                    matches.append(f"{prefix} {j + 1:4d}: {line_text}")
+        def shown(n: int, text: str, hit: bool) -> str:
+            cut = text[:300] + ("..." if len(text) > 300 else "")
+            return f"{'>>>' if hit else '   '} {n:4d}: {cut}"
+
+        with open(full_path, encoding="utf-8", errors="ignore") as fh:
+            for i, raw in enumerate(fh):
+                if i % SEARCH_IN_FILE_CHECK_EVERY == 0 and _walk_clock() >= started + budget:
+                    stopped = True
+                    break
+                line = raw.rstrip("\n")
+                lines_read = i + 1
+                for block in blocks:
+                    block[0].append(shown(i + 1, line, False))
+                    block[1] -= 1
+                if regex.search(line):
+                    blocks.append([[shown(n, t, False) for n, t in before]
+                                   + [shown(i + 1, line, True)], context_lines])
+                while blocks and blocks[0][1] <= 0:
+                    matches.extend(blocks.pop(0)[0])
+                before.append((i + 1, line))
+        for block in blocks:
+            matches.extend(block[0])
+
+        stop_note = ""
+        if stopped:
+            size_mb = full_path.stat().st_size / (1024 * 1024)
+            stop_note = (f"the search stopped at its {_secs(budget)} s time budget (this call is "
+                         f"given up on at {_secs(call_secs)} s) after "
+                         f"{_walk_clock() - started:.1f} s and {lines_read} lines of a "
+                         f"{size_mb:.1f} MB file; the rest was not searched")
 
         if not matches:
+            if stopped:
+                return f"No matches for pattern '{pattern}' in the first {lines_read} lines of {file_path}; {stop_note}"
             return f"No matches found for pattern '{pattern}' in {file_path}"
 
-        return f"## Search in {file_path}\n" + "\n".join(matches)
+        return (f"## Search in {file_path}\n" + "\n".join(matches)
+                + (f"\n\n_Note: {stop_note}_" if stop_note else ""))
 
     except PermissionError as e:
         return f"⚠️ Access denied: {e}"
@@ -3251,7 +3461,7 @@ def get_tools() -> List[ToolEntry]:
                 }
             },
             handler=list_dir,
-            timeout_sec=30,
+            timeout_sec=LIST_DIR_TIMEOUT_SEC,
             default_enabled=True,
         ),
 
@@ -3669,7 +3879,7 @@ def get_tools() -> List[ToolEntry]:
             name="search_files",
             schema={
                 "name": "search_files",
-                "description": "Search for a text/regex pattern in files (grep-like). Searches sandbox by default, or extended paths if absolute path given.",
+                "description": "Search for a text/regex pattern in files (grep-like). Searches sandbox by default, or extended paths if absolute path given. Stops before its timeout and says how many files it searched, why it stopped and how many were left.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -3699,7 +3909,7 @@ def get_tools() -> List[ToolEntry]:
                 }
             },
             handler=search_files,
-            timeout_sec=60,
+            timeout_sec=SEARCH_FILES_TIMEOUT_SEC,
             default_enabled=True,
         ),
 
@@ -3731,7 +3941,7 @@ def get_tools() -> List[ToolEntry]:
                 }
             },
             handler=search_in_file,
-            timeout_sec=30,
+            timeout_sec=SEARCH_IN_FILE_TIMEOUT_SEC,
             default_enabled=True,
         ),
 
