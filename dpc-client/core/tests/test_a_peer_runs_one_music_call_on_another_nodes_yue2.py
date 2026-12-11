@@ -892,6 +892,124 @@ async def test_the_peer_hears_cancelled_by_owner_when_the_owner_stops_the_engine
         await _stopped(n)
 
 
+# -- Zcode #91: the stop is seen from its signal; a broken rebuild answers; the ACK frees the door ------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["killed", "cut-short"])
+async def test_a_call_sees_the_owners_stop_from_its_signal_not_only_once_the_child_is_gone(
+        tmp_path, monkeypatch, ending):
+    # The call fails at the signal; the child dies later. The record is there from the signal on, and
+    # stays when the stop itself is cut short (Zcode #91: 10 of 90 probe runs read it too early).
+    from dpc_client_core.music import engine_base
+    from dpc_client_core.music.peer_calls import stopped_by_this_node_since
+    from tests._acestep_helpers import free_env, install_fake_engine, make_engine
+    from tests.test_a_music_engine_lets_go_of_the_card_when_its_stop_is_cut_short import _Child, _running
+
+    free_env(monkeypatch)
+    monkeypatch.setattr(engine_base, "STOP_GRACE_S", 30.0)
+    install_fake_engine(tmp_path / "dpc")
+    engine = make_engine(tmp_path / "dpc")
+    child = _Child()                       # ignores the signal: the stop waits for it
+    await _running(engine, child)
+    before = engine._last_exit
+    stop = asyncio.create_task(engine.stop("ui_stop"))
+    deadline = asyncio.get_running_loop().time() + BOUND
+    while not child.signals:
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+    assert not stop.done()
+    assert stopped_by_this_node_since(engine, before)
+    assert engine._last_exit["why"] == "ui_stop" and engine._last_exit["code"] is None
+    if ending == "killed":
+        child.kill()
+        assert await asyncio.wait_for(stop, BOUND) is True
+        assert engine._last_exit["code"] == -9
+    else:
+        stop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stop, BOUND)
+    assert stopped_by_this_node_since(engine, before) and engine._last_exit["why"] == "ui_stop"
+
+
+@pytest.mark.asyncio
+async def test_a_stop_with_no_child_running_leaves_no_record_for_a_call_to_read(tmp_path, monkeypatch):
+    from dpc_client_core.music.peer_calls import stopped_by_this_node_since
+    from tests._acestep_helpers import free_env, install_fake_engine, make_engine
+
+    free_env(monkeypatch)
+    install_fake_engine(tmp_path / "dpc")
+    engine = make_engine(tmp_path / "dpc")
+    before = engine._last_exit
+    assert await engine.stop("ui_stop") is False
+    assert not stopped_by_this_node_since(engine, before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("a bug"), OSError("the adapters folder went away")],
+                         ids=["runtime", "os"])
+async def test_a_rebuild_that_breaks_otherwise_than_refusing_still_answers_the_peer(tmp_path, monkeypatch, error):
+    from dpc_client_core.music import peer_calls
+
+    coord, svc = _door(tmp_path)
+    engine, engines = _free_engine()
+    svc._music_jobs = AsyncMock(return_value=SimpleNamespace(capabilities=None))
+    svc._music_engine_set = MagicMock(return_value=engines)
+    svc._music_runner_instance = None
+    monkeypatch.setattr(card_lease, "why_a_peer_may_not_have_the_card", lambda lease: None)
+
+    def broken(*_a):
+        raise error
+    monkeypatch.setattr(peer_calls, "rebuild_call", broken)
+    serve = AsyncMock()
+    monkeypatch.setattr(coord, "_serve_music_call", serve)
+    await coord.handle_music_call_request(PEER, _request())
+    assert _status(svc) == {"request_id": "call-1", "status": "failed", "error": "the call failed on this node",
+                            "class": "engine_failed"}
+    serve.assert_not_awaited()
+    assert coord._music_calls_in == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ack_status", ["received", "rejected"])
+async def test_the_peers_ack_lets_its_next_call_in_before_the_first_call_has_cleaned_up(
+        tmp_path, monkeypatch, ack_status):
+    # The first call still waits on its ACK (its folder not yet deleted): the ACK alone frees the
+    # door, so the next variant is served, not refused as the peer's unfinished call.
+    coord, svc = _door(tmp_path)
+    engine, engines = _free_engine()
+    svc._music_jobs = AsyncMock(return_value=SimpleNamespace(capabilities=None))
+    svc._music_engine_set = MagicMock(return_value=engines)
+    svc._music_runner_instance = None
+    monkeypatch.setattr(card_lease, "why_a_peer_may_not_have_the_card", lambda lease: None)
+    from dpc_client_core.music import peer_calls
+    monkeypatch.setattr(peer_calls, "rebuild_call", lambda *_a: ({}, b"{}", 1))
+    serve = AsyncMock()
+    monkeypatch.setattr(coord, "_serve_music_call", serve)
+
+    ack = asyncio.get_running_loop().create_future()
+    coord._music_calls_in[PEER] = "call-1"
+    coord._music_acks[(PEER, "call-1")] = ack
+    await coord.handle_music_call_ack(PEER, {"request_id": "call-1", "status": ack_status})
+    assert ack.result() == ack_status and coord._music_calls_in == {}
+    await coord.handle_music_call_request(PEER, _request(request_id="call-2"))
+    assert serve.await_count == 1 and serve.await_args[0][:2] == (PEER, "call-2")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ack_for", ["another-call", "another-peer"])
+async def test_an_ack_that_answers_no_call_of_the_peer_leaves_the_door_marked(tmp_path, ack_for):
+    coord, _svc = _door(tmp_path, peers={PEER: ProvedConnection(PEER), OTHER: ProvedConnection(OTHER)})
+    coord._music_calls_in[PEER] = "call-1"
+    coord._music_acks[(PEER, "call-1")] = asyncio.get_running_loop().create_future()
+    if ack_for == "another-call":
+        await coord.handle_music_call_ack(PEER, {"request_id": "call-9", "status": "received"})
+    else:
+        await coord.handle_music_call_ack(OTHER, {"request_id": "call-1", "status": "received"})
+    assert coord._music_calls_in == {PEER: "call-1"}
+    assert not coord._music_acks[(PEER, "call-1")].done()
+
+
 # -- Mike's call #84: the peer tries a busy variant again before the job fails ---------------------------
 
 

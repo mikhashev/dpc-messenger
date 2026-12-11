@@ -811,6 +811,10 @@ class SupervisedEngine:
                 self._let_go_of_the_card(why)
             return False
         self._stopping = True
+        # The record is written as the stop begins: a call on the engine fails at the signal, and
+        # whoever reads why (a peer's call, peer_calls.stopped_by_this_node_since) must already see
+        # this stop, also when it ends in an exception. The code is filled in at the end (Zcode #91).
+        self._last_exit = {"code": None, "at": now_text(), "why": why}
         try:
             async with async_log_operation_resources(
                 "engine_stop", f"{self.PROCESS_LAUNCHER}[{self.DISPLAY}]({why})"

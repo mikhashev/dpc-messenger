@@ -1892,10 +1892,21 @@ class P2PCoordinator:
                 await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED, error=exc.message,
                                               failure_class=exc.failure_class)
                 return
+            except Exception as exc:
+                # Anything else must still answer the peer, or it waits out its own bound (Zcode #91).
+                logger.error("Music call %s of %s could not be rebuilt: %s", request_id, peer_id, exc, exc_info=True)
+                await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
+                                              error="the call failed on this node", failure_class=ENGINE_FAILED)
+                return
             await self._serve_music_call(peer_id, request_id, kind, engines, engine, params, body)
         finally:
-            if self._music_calls_in.get(peer_id) == request_id:
-                del self._music_calls_in[peer_id]
+            self._end_music_call_mark(peer_id, request_id)
+
+    def _end_music_call_mark(self, peer_id: str, request_id: str) -> None:
+        """Let the next call in: the peer's ACK ends a call, before its folder is deleted, so the
+        peer's next variant is not refused as its own unfinished call (Zcode #91)."""
+        if self._music_calls_in.get(peer_id) == request_id:
+            del self._music_calls_in[peer_id]
 
     async def _serve_music_call(self, peer_id: str, request_id: str, kind: str, engines: Any, engine: Any,
                                 params: Dict[str, Any], body: bytes) -> None:
@@ -2009,6 +2020,7 @@ class P2PCoordinator:
                                           error="the call failed on this node", failure_class=ENGINE_FAILED)
         finally:
             self._music_acks.pop(key, None)
+            self._end_music_call_mark(peer_id, request_id)
             if folder is not None:
                 await asyncio.to_thread(self._music_folder().remove, folder)
 
@@ -2068,6 +2080,7 @@ class P2PCoordinator:
         status = payload.get("status")
         if not ack.done():
             ack.set_result(status if isinstance(status, str) else "rejected")
+        self._end_music_call_mark(peer_id, payload.get("request_id"))
 
     # -- the peer's side ------------------------------------------------------------------
 
