@@ -239,7 +239,8 @@ class CommitSigner:
         node_id: str,
         commit_hash: str,
         signature_b64: str,
-        peers_dir: Optional[Path] = None
+        peers_dir: Optional[Path] = None,
+        log_success: bool = True
     ) -> Optional[bool]:
         """
         Verify signature from a peer.
@@ -249,6 +250,8 @@ class CommitSigner:
             commit_hash: SHA256 hash as hex string
             signature_b64: Base64-encoded signature
             peers_dir: Directory containing peer certificates (default: ~/.dpc/peers)
+            log_success: False silences the DEBUG line for a valid signature; a
+                bulk caller (the start-up integrity check) counts results itself.
 
         Returns:
             True  — signature is cryptographically valid
@@ -300,7 +303,8 @@ class CommitSigner:
 
             CommitSigner._verify_with_key(public_key, commit_hash, signature_b64)
 
-            logger.debug(f"Signature verified for {node_id}")
+            if log_success:
+                logger.debug("Signature verified for %s over %s", node_id, str(commit_hash)[:16])
             return True
 
         except InvalidSignature:
@@ -470,10 +474,14 @@ def compute_content_hash(content: str) -> str:
 
 def verify_markdown_integrity(
     markdown_path: Path,
-    knowledge_dir: Optional[Path] = None
+    knowledge_dir: Optional[Path] = None,
+    log_success: bool = True
 ) -> Dict[str, Any]:
     """
     Verify markdown file integrity.
+
+    `log_success=False` keeps the per-signature DEBUG line out of the log; the
+    caller reads `signatures_valid` (signer -> True/False/None) and reports totals.
 
     Performs comprehensive integrity checks:
     1. Content hash (16-char SHA256) matches actual markdown body
@@ -601,7 +609,8 @@ def verify_markdown_integrity(
 
         if signatures and commit_hash:
             for node_id, signature in signatures.items():
-                is_valid = CommitSigner.verify_signature(node_id, commit_hash, signature)
+                is_valid = CommitSigner.verify_signature(
+                    node_id, commit_hash, signature, log_success=log_success)
                 result['signatures_valid'][node_id] = is_valid
 
                 if is_valid is None:

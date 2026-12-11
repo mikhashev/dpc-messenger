@@ -1762,8 +1762,20 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 continue
             folder_verified = 0
             folder_issues = 0
+            folder_commits = 0
+            sig_by_state = {True: 0, False: 0, None: 0}
+            unsigned = 0
+            valid_by_signer = {}
             for markdown_file in folder.glob("*_commit-*.md"):
-                result = verify_markdown_integrity(markdown_file, folder)
+                folder_commits += 1
+                result = verify_markdown_integrity(markdown_file, folder, log_success=False)
+                sigs = result.get('signatures_valid') or {}
+                if not sigs:
+                    unsigned += 1
+                for signer, state in sigs.items():
+                    sig_by_state[state] += 1
+                    if state is True:
+                        valid_by_signer[signer] = valid_by_signer.get(signer, 0) + 1
 
                 if result['valid']:
                     folder_verified += 1
@@ -1777,8 +1789,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     w.setdefault('folder', label)
                 warnings.extend(reported)
             verified_count += folder_verified
-            logger.info("Knowledge integrity, %s: %d commits verified, %d issues",
-                        label, folder_verified, folder_issues)
+            by_signer = ", ".join(
+                f"{n} by {sid[:17]}\u2026" if len(sid) > 17 else f"{n} by {sid}"
+                for sid, n in sorted(valid_by_signer.items(), key=lambda kv: (-kv[1], kv[0])))
+            logger.info(
+                "Knowledge integrity, %s: %d commits, %d verified, %d issues; "
+                "signatures %d valid (%s), %d invalid, %d unverifiable; %d commits unsigned",
+                label, folder_commits, folder_verified, folder_issues,
+                sig_by_state[True], by_signer or "no signer", sig_by_state[False],
+                sig_by_state[None], unsigned)
 
         # CHECK 2: Detect orphaned markdown references in personal.json
         context = self.pcm_core.load_context()

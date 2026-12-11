@@ -433,9 +433,9 @@ async def test_the_startup_integrity_check_reads_each_group_folder_on_its_own(ho
     real = integrity.verify_markdown_integrity
     seen = []
 
-    def _recording(path, knowledge_dir=None):
+    def _recording(path, knowledge_dir=None, **kwargs):
         seen.append((path.parent, knowledge_dir))
-        return real(path, knowledge_dir)
+        return real(path, knowledge_dir, **kwargs)
 
     monkeypatch.setattr(integrity, "verify_markdown_integrity", _recording)
     fake = SimpleNamespace(pcm_core=manager.pcm_core,
@@ -450,8 +450,8 @@ async def test_the_startup_integrity_check_reads_each_group_folder_on_its_own(ho
         str((home / "conversations" / GROUP / "knowledge").relative_to(home)),
         str((home / "conversations" / GROUP_2 / "knowledge").relative_to(home)),
     ])
-    assert f"conversations/{GROUP}/knowledge: 1 commits verified" in caplog.text
-    assert f"conversations/{GROUP_2}/knowledge: 1 commits verified" in caplog.text
+    assert f"conversations/{GROUP}/knowledge: 1 commits, 1 verified" in caplog.text
+    assert f"conversations/{GROUP_2}/knowledge: 1 commits, 1 verified" in caplog.text
 
 
 # --- the hash ---------------------------------------------------------------
