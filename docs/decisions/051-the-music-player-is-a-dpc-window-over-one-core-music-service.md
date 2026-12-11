@@ -1675,6 +1675,20 @@ only, never for anything published or sold. Stock llama.cpp reads it at the pinn
 4. To use it as the QC judge set `[music] qc_judge_alias = music_flamingo`; leave `[music] qc_ranking`
    off until Mike decides (SPEC decision 12).
 
+
+### Player review tools, 2026-12-11
+
+Built on a musician's review relayed by Mike (DPC Project #48), words decided by Mike (#53, #56):
+
+- **Loop selection** (key L): a selected range of the waveform plays in a loop, in the Now playing
+  card and in the A/B review, until it is switched off or the selection goes; a seek never wraps.
+- **Source track** in the A/B review (button "Source", key O): the library track a job was made
+  from (edit, cover, same style, from lyrics) plays as one more entry, level-matched with the takes
+  by the same ebur128 measurement (`measure_music_track_loudness`, cached by content hash); Keep and
+  Discard stay on the takes. A region edit opens with the region plus 2 s each side selected and
+  looping, so the takes and the source track are heard on the same seconds.
+- The "N clipped samples" note jumps to the next clipped place on each click.
+
 ## Open Questions
 
 Each item is Mike's to decide. Reviewer positions are arguments, not decisions.

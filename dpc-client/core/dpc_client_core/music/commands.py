@@ -145,7 +145,7 @@ from .export import (
 )
 from .jobs import DEFAULT_AGENT_QUEUE_MAX, DEFAULT_TURN_JOBS_MAX, MusicJobError, MusicJobStore
 from .library import DEFAULT_POLL_INTERVAL_S, MusicLibrary, MusicLibraryError
-from .loudness import LoudnessError, measure_loudness
+from .loudness import LoudnessError, measure_loudness, track_loudness
 from .qa import qa_summary
 from .lineage import LineageError, build_lineage, write_lineage_files
 from .store import music_dir_of
@@ -2095,6 +2095,28 @@ class MusicCommandsMixin:
             return _error(exc)
 
     @slow_command
+    async def measure_music_track_loudness(self, track_id: Any = None, force: Any = False) -> Dict[str, Any]:
+        """A library track's integrated loudness, LRA and true peak with ffmpeg ebur128
+        (`loudness.py`), for the A/B review's Original: `{status, track_id, loudness, measured}`.
+        Cached by content hash (`music/loudness/`); the cached record is answered unless `force`.
+        Nothing in the library changes. Slow: ffmpeg reads the whole file. Errors:
+        `invalid_params`, `unknown_track`, `measure_failed` (no file, no ffmpeg, no summary)."""
+        try:
+            tid = _need_str(track_id, "track_id", "invalid_params")
+            library = await self._music()
+            entry = library.get_entry(tid)
+            path = library.get_track_path(entry["id"])
+            try:
+                record, cached = await asyncio.to_thread(
+                    track_loudness, path, entry.get("content_hash"), self.settings.dpc_home_dir,
+                    library._tools, force is True)
+            except LoudnessError as exc:
+                raise MusicJobError("measure_failed", str(exc))
+            return {"status": "ok", "track_id": entry["id"], "loudness": record, "measured": not cached}
+        except Exception as exc:
+            return _error(exc)
+
+    @slow_command
     async def list_music_discard_reasons(self, prefix: Any = None, limit: Any = None) -> Dict[str, Any]:
         """The Discard-reason dictionary: what the person typed, most used first."""
         try:
@@ -2710,6 +2732,7 @@ MUSIC_COMMANDS = (
     "discard_music_take",
     "reject_all_music_takes",
     "measure_music_take_loudness",
+    "measure_music_track_loudness",
     "list_music_discard_reasons",
     "set_music_discard_reason_class",
     "list_music_playlists",

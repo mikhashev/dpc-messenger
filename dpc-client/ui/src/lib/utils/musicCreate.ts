@@ -816,17 +816,19 @@ export async function askAgain<T extends { ok: boolean; unavailable?: boolean } 
 
 /** The display gains that play every take at the quietest one's integrated loudness:
  *  the louder ones are turned down, nothing is turned up (`volume` stops at 1). Without
- *  a usable measurement for every take nothing is changed and the label says so. */
-export function levelMatch(loudness: readonly (TakeLoudness | null | undefined)[]): LevelMatch {
+ *  a usable measurement for every take nothing is changed and the label says so. `names`
+ *  names the entries in the label (default the take letters; the review adds the Original). */
+export function levelMatch(loudness: readonly (TakeLoudness | null | undefined)[], names?: readonly string[]): LevelMatch {
     const n = loudness.length;
+    const nameOf = (i: number) => names?.[i] ?? takeLetter(i);
     const flat = (label: string): LevelMatch => ({ matched: false, db: Array(n).fill(0), gain: Array(n).fill(1), label });
     if (!n) return flat('not level-matched: no takes');
-    const missing = loudness.map((l, i) => (l && Number.isFinite(l.lufs_i) ? null : takeLetter(i))).filter(Boolean) as string[];
+    const missing = loudness.map((l, i) => (l && Number.isFinite(l.lufs_i) ? null : nameOf(i))).filter(Boolean) as string[];
     if (missing.length) {
         return flat(`not level-matched: the loudness of ${missing.join(', ')} is not measured yet`);
     }
     const lufs = loudness.map(l => l!.lufs_i);
-    const floor = lufs.map((v, i) => (v <= LUFS_FLOOR + 0.05 ? takeLetter(i) : null)).filter(Boolean) as string[];
+    const floor = lufs.map((v, i) => (v <= LUFS_FLOOR + 0.05 ? nameOf(i) : null)).filter(Boolean) as string[];
     if (floor.length) return flat(`not level-matched: ${floor.join(', ')} is silent or too short to measure`);
     const target = Math.min(...lufs);
     // A difference under LEVEL_MATCH_EPSILON_DB is not turned down at all, so the label "equal
@@ -837,7 +839,7 @@ export function levelMatch(loudness: readonly (TakeLoudness | null | undefined)[
         return d > -LEVEL_MATCH_EPSILON_DB ? 0 : d;
     });
     const gain = db.map(dbToGain);
-    const turned = db.map((d, i) => (d < 0 ? `${formatDb(d)} dB on ${takeLetter(i)}` : null)).filter(Boolean);
+    const turned = db.map((d, i) => (d < 0 ? `${formatDb(d)} dB on ${nameOf(i)}` : null)).filter(Boolean);
     const label = turned.length ? `matched: ${turned.join(', ')}` : 'matched: equal loudness, no change';
     return { matched: true, db, gain, label };
 }
@@ -856,18 +858,60 @@ export function abSwitchPosition(t: number, otherDuration: number | null | undef
 }
 
 /** The take a key selects: 'a'..'d' by letter; pressing the letter of the take already
- *  playing toggles back to the one before (so `B`, SPEC §9's A/B key, flips A and B). */
-export function abKeyTarget(key: string, count: number, current: number, previous: number | null): number | null {
+ *  playing toggles back to the one before (so `B`, SPEC §9's A/B key, flips A and B).
+ *  `original` is the index of the Original entry (after the takes), picked by O the same way. */
+export function abKeyTarget(key: string, count: number, current: number, previous: number | null, original: number | null = null): number | null {
     const k = key.toLowerCase();
     if (k.length !== 1 || k < 'a' || k > 'z') return null;
+    const valid = (j: number | null): j is number => j !== null && j !== current && (j < count || j === original);
+    if (k === ORIGINAL_KEY && original !== null) {
+        if (current !== original) return original;
+        return valid(previous) ? previous : null;
+    }
     const i = k.charCodeAt(0) - 97;
     if (i >= count) return null;
     if (i === current) {
-        if (previous !== null && previous !== current && previous < count) return previous;
+        if (valid(previous)) return previous;
         if (count === 2) return 1 - current;
         return null;
     }
     return i;
+}
+
+// -- the Original in the A/B (Mike, DPC Project #48, 2026-12-11) -------------------
+
+/** The key and the name of the source track's entry in the A/B review. */
+export const ORIGINAL_KEY = 'o';
+// Screen word "Source" (Mike, DPC Project #53/#56: GLOSSARY term `source track`); the key stays O.
+export const ORIGINAL_NAME = 'Source';
+
+/** Job types whose takes were made from a library track (core job_schemas: `track_id`, for a song
+ *  job also `params.source_track_id`): a region edit, same style, a cover, a song from its lyrics. */
+const SOURCE_JOB_TYPES = new Set(['edit', 'generate_similar', 'cover', 'generate_from_lyrics']);
+
+/** The library track a job's takes were made from, or null (a song from the person's own text). */
+export function jobSourceTrackId(job: Pick<MusicJob, 'type' | 'track_id' | 'params'>): string | null {
+    if (!SOURCE_JOB_TYPES.has(job.type)) return null;
+    const id = job.track_id ?? job.params?.source_track_id;
+    return typeof id === 'string' && id ? id : null;
+}
+
+/** The seconds of context on each side of a region edit's region: "Play region" starts this far
+ *  before it, and the review's selection reaches this far beyond it. */
+export const REGION_CONTEXT_S = 2;
+
+/** The selection a region edit's review opens on (looping, so A/B hears the same seconds of the
+ *  original and each take): the region with REGION_CONTEXT_S on each side, inside the track. */
+export function editReviewSelection(
+    job: Pick<MusicJob, 'type' | 'region'>,
+    duration?: number | null,
+): { start: number; end: number } | null {
+    const r = job.type === 'edit' ? job.region : null;
+    if (!r || !Number.isFinite(r.t_start) || !Number.isFinite(r.t_end) || !(r.t_end > r.t_start)) return null;
+    const start = Math.max(0, r.t_start - REGION_CONTEXT_S);
+    let end = r.t_end + REGION_CONTEXT_S;
+    if (typeof duration === 'number' && Number.isFinite(duration) && duration > 0) end = Math.min(duration, end);
+    return end > start ? { start, end } : null;
 }
 
 // -- the reason box (decision 35) -------------------------------------------------

@@ -26,22 +26,34 @@ stderr (an ffmpeg without the option is asked again without it). Only the text a
 last `Summary:` is read.
 
 These numbers are advisory (decision 29): they never gate, accept or reject a take.
+
+**A library track** (the A/B review's Original, the source a job was made from: Mike, DPC
+Project #48, 2026-12-11) is measured the same way by `measure_music_track_loudness`. It has no
+take record to hold the result, so it is cached as `<DPC home>/music/loudness/<content_hash>.json`
+(the record plus a version), keyed by content hash like the waveform peaks, so a rename or a
+relink keeps it; an entry whose hash is not known yet is measured but not cached.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Tuple
 
 from .identity import MediaTools
+from .peaks import write_atomic_bytes
+from .store import music_dir_of
 
 MEASURED_BY = "ffmpeg ebur128"
 LOUDNESS_KEYS = ("lufs_i", "lra", "true_peak_dbtp", "measured_by", "measured_at")
 LUFS_FLOOR = -70.0          # ffmpeg's ebur128 never reports below this
 MEASURE_TIMEOUT_S = 300.0
+TRACK_LOUDNESS_DIR_NAME = "loudness"
+TRACK_LOUDNESS_VERSION = 1
+_SAFE_HASH = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
 LoudnessMeter = Callable[[Path], Dict[str, object]]
 
@@ -133,3 +145,47 @@ def ffmpeg_loudness_meter(tools: Optional[MediaTools] = None) -> LoudnessMeter:
     def meter(path: Path) -> Dict[str, object]:
         return measure_loudness(path, tools)
     return meter
+
+
+def track_cache_path(dpc_home_dir: Path, content_hash: str) -> Optional[Path]:
+    """`<DPC home>/music/loudness/<hash>.json` (the hash's colon becomes `-`, as for the peaks);
+    None for a hash that is not a safe file name."""
+    name = (content_hash or "").replace(":", "-")
+    if not _SAFE_HASH.match(name):
+        return None
+    return music_dir_of(dpc_home_dir) / TRACK_LOUDNESS_DIR_NAME / f"{name}.json"
+
+
+def _read_track_cache(path: Path) -> Optional[Dict[str, object]]:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("version") != TRACK_LOUDNESS_VERSION:
+        return None
+    record = doc.get("loudness")
+    if not isinstance(record, dict) or not isinstance(record.get("lufs_i"), (int, float)):
+        return None
+    return {k: record.get(k) for k in LOUDNESS_KEYS}
+
+
+def track_loudness(path: Optional[Path], content_hash: Optional[str], dpc_home_dir: Path,
+                   tools: Optional[MediaTools] = None, force: bool = False) -> Tuple[Dict[str, object], bool]:
+    """`(record, cached)` for a library track: the cached record unless `force`, else a fresh
+    ebur128 measurement, cached when the hash is known. Blocking: call it through
+    `asyncio.to_thread`. Raises `LoudnessError`."""
+    cache = track_cache_path(dpc_home_dir, content_hash) if content_hash else None
+    if cache is not None and not force:
+        kept = _read_track_cache(cache)
+        if kept is not None:
+            return kept, True
+    if path is None:
+        raise LoudnessError("the track's file is not there")
+    record = measure_loudness(Path(path), tools)
+    if cache is not None:
+        try:
+            body = json.dumps({"version": TRACK_LOUDNESS_VERSION, "loudness": record}, separators=(",", ":"))
+            write_atomic_bytes(cache, body.encode("utf-8"))
+        except OSError:
+            pass  # the answer is still good; it is measured again next time
+    return record, False

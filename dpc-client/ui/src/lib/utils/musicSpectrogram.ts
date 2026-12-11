@@ -95,3 +95,73 @@ export function clippingNote(samples: number, sampleRate = 44100): string {
     const ms = (samples / sampleRate) * 1000;
     return ms >= 1000 ? `${samples} clipped samples (${(ms / 1000).toFixed(1)} s)` : `${samples} clipped samples`;
 }
+
+// -- the clipped places (the "N clipped samples" button) ----------------------------
+
+/** The core's column rate (music/spectrogram.py `COL_RATE`): a column is 20 ms before pooling. */
+export const SPECTROGRAM_COL_RATE = 50;
+
+/** The clipped columns of one answer: `clip[i]` counts the clipped samples of column `i`. */
+export type ClipColumns = Pick<SpectrogramWindow, 'clip' | 'cols' | 'from' | 'to'>;
+
+/** Where column `i` of an answer starts, in seconds. The core pools `n` 20 ms columns into `cols`
+ *  as `floor(i * n / cols)` (spectrogram.py `pool_columns`), so this is exact, not an estimate. */
+export function columnStartS(w: ClipColumns, i: number): number {
+    const n = Math.max(w.cols, Math.round((w.to - w.from) * SPECTROGRAM_COL_RATE));
+    return w.from + Math.floor((i * n) / Math.max(1, w.cols)) / SPECTROGRAM_COL_RATE;
+}
+
+/** How many seconds one column of an answer covers: the precision of a jump to a clip. */
+export function columnSeconds(w: ClipColumns): number {
+    return w.cols > 0 ? (w.to - w.from) / w.cols : 0;
+}
+
+/** The start of every run of consecutive clipped columns: one place a run, so a clip held over
+ *  several columns is one press, not one per 20 ms. */
+export function clipPlaces(w: ClipColumns | null | undefined): number[] {
+    const out: number[] = [];
+    if (!w || !(w.cols > 0)) return out;
+    const n = Math.min(w.cols, w.clip.length);
+    for (let i = 0; i < n; i++) {
+        if (w.clip[i] > 0 && (i === 0 || !(w.clip[i - 1] > 0))) out.push(columnStartS(w, i));
+    }
+    return out;
+}
+
+/** Whether an answer covers the whole track (the view was not zoomed when it was asked). */
+export function coversWholeTrack(w: ClipColumns, total: number): boolean {
+    return w.from <= 0.001 && (w.to >= total - 0.05 || !(total > 0));
+}
+
+/** The places of the zoomed window `fine` inside its seconds, and those of the whole-track grid
+ *  `whole` outside them, in time order. A coarse column that holds a fine place is dropped (one
+ *  clip is one place). */
+export function clipPlaceList(fine: ClipColumns | null | undefined, whole: ClipColumns | null | undefined): number[] {
+    const own = clipPlaces(fine);
+    if (!whole) return own;
+    const coarse = clipPlaces(whole);
+    if (!fine) return coarse;
+    const w = columnSeconds(whole);
+    const kept = coarse.filter(t => {
+        const end = t + w;
+        if (t >= fine.from && end <= fine.to) return false; // the window knows these seconds better
+        return !own.some(f => f >= t - 1e-6 && f < end);
+    });
+    return [...own, ...kept].sort((a, b) => a - b);
+}
+
+/** The first place strictly after `t` (by more than a millisecond, so a press at a place goes on
+ *  to the next one), else the first place (wrap); null when there is none. */
+export function nextClipPlace(places: readonly number[], t: number): number | null {
+    if (!places.length) return null;
+    const from = Number.isFinite(t) ? t : 0;
+    for (const p of places) if (p > from + 0.001) return p;
+    return places[0];
+}
+
+/** Where the search for the next place starts: the last jump's target while the playhead is still
+ *  near it (a seek can land a few ms early, which would find the same place again). */
+export function clipJumpFrom(position: number, lastJump: number | null, near = 0.25): number {
+    if (lastJump != null && Number.isFinite(position) && Math.abs(position - lastJump) < near) return Math.max(position, lastJump);
+    return position;
+}

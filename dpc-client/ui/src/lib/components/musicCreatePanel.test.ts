@@ -60,7 +60,7 @@ describe('review playback is the one playback path', () => {
     });
 
     it('the review goes through the service, which uses trackPlaybackUrl and waits for the duration', () => {
-        expect(review).toContain('await reviewPlay(t.library_track_id, { at, autoplay, gain: lm.gain[i] ?? 1 });');
+        expect(review).toContain('await reviewPlay(e.trackId, { at, autoplay, gain: lm.gain[i] ?? 1 });');
         const play = service.slice(service.indexOf('export async function reviewPlay('));
         expect(play).toContain('await trackPlaybackUrl(entry, await getPlaybackEnv())');
         expect(play).toContain('await waitForDuration(a, DURATION_WAIT_MS, () => token !== loadToken);');

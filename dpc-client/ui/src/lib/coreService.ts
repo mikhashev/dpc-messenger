@@ -153,7 +153,7 @@ import type { MusicComment } from './utils/musicComments';
 import type { PrepReport } from './utils/musicLyricsPrep';
 import type { RawTranscriptAnswer } from './utils/musicLyricsFilter';
 import { alignLyricsPayload, callMusic, type LibraryEntry, type LyricsAnswer, type MusicAnswer, type MusicFolder, type Playlist } from './utils/musicPlayer';
-import type { DiscardReason, MusicCapabilities, MusicEngine, MusicJob, MusicRequest, MusicTake } from './utils/musicCreate';
+import type { DiscardReason, MusicCapabilities, MusicEngine, MusicJob, MusicRequest, MusicTake, TakeLoudness } from './utils/musicCreate';
 import type { JobQc, TakeQc } from './utils/musicQc';
 import type { DeleteExportAnswer, MusicExportInfo, PlaylistExportAnswer, TrackExportAnswer } from './utils/musicExport';
 
@@ -1599,7 +1599,8 @@ export function sendCommand(command: string, payload: any = {}, commandId?: stri
                     // the 60 s default gave up with the backend still running.
                     timeout = TRANSCRIBE_QUEUE_WAIT_MS + TRANSCRIBE_WORK_MARGIN_MS;
                 } else if (command === 'start_music_engine' || command === 'stop_music_engine'
-                    || command === 'measure_music_take_loudness' || command === 'stop_local_engine') {
+                    || command === 'measure_music_take_loudness' || command === 'measure_music_track_loudness'
+                    || command === 'stop_local_engine') {
                     // 180s: an engine start waits up to 60 s for /health (yue2.cpp may first split
                     // its adapters and stop the other engine), a stop drains a running generation,
                     // and ebur128 reads a whole take (up to 10 minutes of audio).
@@ -2589,6 +2590,12 @@ export function rejectAllMusicTakes(jobId: string, reason: { reason_text?: strin
 /** The Discard-reason dictionary (grown from typed reasons), most used first. */
 export function listMusicDiscardReasons(prefix?: string, limit = 8): Promise<MusicAnswer<{ reasons: DiscardReason[] }>> {
     return callMusic(sendCommand, 'list_music_discard_reasons', prefix ? { prefix, limit } : { limit });
+}
+
+/** Measure a library track's loudness with ffmpeg ebur128, for the A/B review's Original (the core
+ *  caches it by content hash and answers the cached one unless `force`). */
+export function measureMusicTrackLoudness(trackId: string, force = false): Promise<MusicAnswer<{ track_id: string; loudness: TakeLoudness; measured: boolean }>> {
+    return callMusic(sendCommand, 'measure_music_track_loudness', force ? { track_id: trackId, force: true } : { track_id: trackId });
 }
 
 /** Measure a take's loudness with ffmpeg ebur128 (answered as stored unless `force`). */

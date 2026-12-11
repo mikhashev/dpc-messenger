@@ -21,6 +21,18 @@
   frame only moves the source rectangle of one drawImage; the layers and the fine peaks / spectrogram
   windows are asked again only when the view has used up a quarter of its margin.
 
+  Loop (L, when the parent passes `onloop`): the selection plays in a loop (the parent hands it to
+  services/music.ts and passes it back as `loop`). A wrap is a seek the person did not make: it is not a
+  jump, so it neither resumes a Follow the person paused by scrolling nor counts as scrolling away; the
+  page turns back to the start when the wrap lands off the page, and Follow keeps the loop's middle at
+  the centre while the loop fits in the view (utils/musicLoop.ts).
+
+  The red "N clipped samples" note is a button: each press seeks to the next clipped place after the
+  playhead (wrapping to the first), from the clipped columns in hand: the spectrogram window, and
+  for places outside it the whole-track grid (asked once, at most 4000 columns). It lands at the
+  start of the column (or run of columns) holding the clip: 20 ms columns, wider where the core
+  pooled them. Zoomed, the view moves there; not zoomed, it zooms to CLIP_VIEW_S around the place.
+
   A real range input stays in the DOM, visually hidden while the waveform shows: arrows, Home/End
   and screen readers keep working through it. While the peaks load a skeleton shows; when they
   cannot be made the old slider and marker strip come back with the reason.
@@ -69,7 +81,19 @@
     ZOOM_STEP,
     type View,
   } from '$lib/utils/musicWaveform';
-  import { clippingNote, freqTicks, paletteLut, spectrogramCols, spectrogramRgba, type SpectrogramWindow } from '$lib/utils/musicSpectrogram';
+  import {
+    clipJumpFrom,
+    clipPlaceList,
+    clippingNote,
+    coversWholeTrack,
+    freqTicks,
+    nextClipPlace,
+    paletteLut,
+    spectrogramCols,
+    spectrogramRgba,
+    type SpectrogramWindow,
+  } from '$lib/utils/musicSpectrogram';
+  import { isLoopWrapStep, loopHoldTolerance, loopedPlayhead, slideFocus, type LoopRange } from '$lib/utils/musicLoop';
   import { loadPeaks, loadPeakWindow, loadSpectrogram, type PeakWindow, type TrackPeaks } from '$lib/services/musicPeaks';
   import CommentMarkers from './CommentMarkers.svelte';
 
@@ -104,6 +128,10 @@
   // The bars layers of a slide reach this many views beyond each side of the view.
   const SLIDE_LAYER_MARGIN = 0.5;
   const OVERVIEW_EVERY_MS = 100;
+  // A jump to a clipped place from the whole-track view zooms to this many seconds around it.
+  const CLIP_VIEW_S = 4;
+  // The whole-track grid asked for the clipped places outside the zoomed window.
+  const CLIP_MAP_COLS = 4000;
 
   let {
     trackId = null,
@@ -116,9 +144,11 @@
     regionSignal = 0,
     spectrogramSignal = 0,
     playing = false,
+    loop = null,
     onseek,
     onregion,
     ondraftaway,
+    onloop,
   }: {
     trackId?: string | null;
     comments?: MusicComment[];
@@ -135,10 +165,14 @@
     spectrogramSignal?: number;
     /** The audio is playing: Follow runs the playhead on between the position updates. */
     playing?: boolean;
+    /** The selection playing in a loop, or null (Loop is off). */
+    loop?: LoopRange | null;
     onseek: (seconds: number) => void;
     onregion: (start: number, end: number) => void;
     /** A click landed outside the draft region: the caller may let the draft go. */
     ondraftaway?: () => void;
+    /** Loop on / off (the button and L); without it there is no Loop button. */
+    onloop?: () => void;
   } = $props();
 
   let status = $state<'empty' | 'loading' | 'ready' | 'failed'>('empty');
@@ -151,6 +185,8 @@
     reason = '';
     fine = null;
     specWin = null;
+    clipMap = null;
+    lastClipJump = null;
     specStatus = 'idle';
     viewState = null;
     slideStart = null;
@@ -259,7 +295,8 @@
   $effect(() => {
     const at = scrub ?? position;
     untrack(() => {
-      const jumped = Math.abs(at - lastAt) > 1.5;
+      // A wrap of the loop is not the person's jump (see the header).
+      const jumped = Math.abs(at - lastAt) > 1.5 && !isLoopWrapStep(lastAt, at, loop);
       lastAt = at;
       if (!isZoomed(view, total)) return;
       const inside = at >= view.start && at <= view.start + view.span;
@@ -338,6 +375,43 @@
   let specBlock = $derived(spec && showWave && status !== 'empty' ? SPEC_GAP + SPEC_HEIGHT : 0);
   let stageHeight = $derived(HEIGHT + specBlock);
   let clipNote = $derived(spec && specWin ? clippingNote(specWin.clippedSamples) : '');
+  // The whole-track clipped columns, for the places outside a zoomed window (see the header).
+  let clipMap = $state<SpectrogramWindow | null>(null);
+  let lastClipJump: number | null = null;
+  let clipBusy = $state(false);
+
+  $effect(() => {
+    const s = specWin;
+    if (s && coversWholeTrack(s, total)) untrack(() => (clipMap = s));
+  });
+
+  async function jumpToClip() {
+    const id = trackId;
+    if (!id || !(total > 0) || clipBusy) return;
+    if (!clipMap && !(specWin && coversWholeTrack(specWin, total))) {
+      clipBusy = true;
+      try {
+        const m = await loadSpectrogram(id, 0, total, CLIP_MAP_COLS);
+        if (id === trackId) clipMap = m;
+      } catch {
+        // the window in hand still answers for its own seconds
+      } finally {
+        clipBusy = false;
+      }
+      if (id !== trackId) return;
+    }
+    const places = clipPlaceList(specWin, clipMap);
+    const at = nextClipPlace(places, clipJumpFrom(headTime(), lastClipJump));
+    if (at == null) return;
+    lastClipJump = at;
+    if (zoomed) {
+      if (at < view.start || at > view.start + view.span) setView(clampView({ start: at - view.span / 2, span: view.span }, total, width));
+    } else {
+      setView(clampView({ start: at - CLIP_VIEW_S / 4, span: Math.max(CLIP_VIEW_S, minSpan(total, width)) }, total, width));
+    }
+    slidePaused = false;
+    onseek(at);
+  }
 
   function toggleSpectrogram() {
     if (!(total > 0) && !spec) return;
@@ -749,9 +823,9 @@
   function slideTick() {
     slideRaf = 0;
     if (!slideRunning) return;
-    const raw = scrub ?? Math.min(total, playheadAt(anchorPos, anchorAt, performance.now(), playing));
-    slideAt = scrub != null ? raw : holdBack(slideAt, raw);
-    slideStart = slideView(committedView, slideAt, total, width).start;
+    const raw = scrub ?? Math.min(total, loopedPlayhead(playheadAt(anchorPos, anchorAt, performance.now(), playing), anchorPos, loop));
+    slideAt = scrub != null ? raw : holdBack(slideAt, raw, loopHoldTolerance(loop));
+    slideStart = slideView(committedView, slideFocus(slideAt, loop, committedView.span), total, width).start;
     if (!layerWide || layerBuiltSpan !== view.span || layerNeedsRebuild(layerBuiltStart, view.start, view.span)) rebuildLayers();
     askFine();
     askSpec();
@@ -1021,6 +1095,11 @@
       e.preventDefault();
       e.stopPropagation();
       toggleSpectrogram();
+    } else if (!e.shiftKey && k.toLowerCase() === 'l') {
+      if (!onloop || (!draft && !loop)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onloop();
     } else if (k === '+' || k === '=') {
       if (!canZoomIn) return;
       e.preventDefault();
@@ -1114,6 +1193,17 @@
       onclick={() => (regionMode = !regionMode)}
       title="Drag across the waveform to select a region, or press R and click for a {DEFAULT_REGION_S} s one"
     >Region <kbd>R</kbd></button>
+    {#if onloop}
+      <button
+        type="button"
+        class="tool"
+        class:on={!!loop}
+        aria-pressed={!!loop}
+        disabled={!draft && !loop}
+        onclick={onloop}
+        title={loop || draft ? 'Play the selection in a loop until Loop selection is off or the selection goes (L)' : 'Select a region first (drag, or R and click), then loop it (L)'}
+      >Loop selection <kbd>L</kbd></button>
+    {/if}
     <button
       type="button"
       class="tool"
@@ -1141,7 +1231,9 @@
       >{tall ? 'Collapse' : 'Expand'}</button>
     {/if}
     {#if regionMode}<span class="hint">Click or drag on the waveform</span>{/if}
-    {#if clipNote}<span class="hint clip">{clipNote}</span>{/if}
+    {#if clipNote}<button type="button" class="tool clip" onclick={jumpToClip} disabled={clipBusy}
+      title="Go to the next clipped place after the playhead (wraps to the first); it lands at the start of the spectrogram column holding the clip"
+    >{clipNote}</button>{/if}
     {#if spec && specWin?.truncated}<span class="hint">spectrogram: first 20 minutes</span>{/if}
   </div>
 </div>
@@ -1238,6 +1330,6 @@
   .tool.on { border-color: var(--wf-played); color: var(--wf-played); }
   .tool kbd { font-family: inherit; font-size: 11px; opacity: 0.7; margin-left: 2px; }
   .hint { font-size: 12px; color: var(--wf-text); }
-  .hint.clip { color: #ff6b6b; }
+  .tool.clip { color: #ff6b6b; border-color: rgba(255, 107, 107, 0.5); }
   @keyframes wf-pulse { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 </style>

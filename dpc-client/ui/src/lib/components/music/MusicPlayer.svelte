@@ -12,8 +12,12 @@
   Non-modal: the chat stays usable beside it. The audio element and the playback
   state are not here but in services/music.ts, a singleton of the page, so playback
   goes on while the person switches chats and while this window is minimised or
-  closed. Keyboard shortcuts (Space, N, P, Shift+S, Shift+R, arrows to seek, Alt+Up /
+  closed. Keyboard shortcuts (Space, N, P, Shift+S, Shift+R, arrows to seek, L loop, Alt+Up /
   Alt+Down to move a playlist row) work only while focus is inside the window.
+
+  Loop (L, utils/musicLoop.ts): the waveform's selection plays in a loop until Loop is turned off,
+  the selection goes (its comment form closes, another track) or the window closes; minimised, it
+  goes on like the playback does.
 
   The playback source: the core's loopback track stream (ADR-051 N8, D28) on Linux and
   for files outside ~/.dpc, `asset:` for files under ~/.dpc on Windows and macOS. The
@@ -57,6 +61,7 @@
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { revealInFolder } from '$lib/utils/revealInFolder';
   import { isCommentShortcut } from '$lib/utils/musicComments';
+  import { loopRangeOf, loopStartFor } from '$lib/utils/musicLoop';
   import { ensureComments, musicComments } from '$lib/services/musicComments';
   import {
     clearExportStatus,
@@ -161,6 +166,7 @@
     seekBy,
     seekTo,
     setFavourite,
+    setPlaybackLoop,
     setPlaylistTracks,
     setShuffle,
     setVolume,
@@ -496,6 +502,7 @@
     regionRequest = { id: (regionRequest?.id ?? 0) + 1, start, end };
   }
 
+
   // -- playlist forms --------------------------------------------------------------
 
   let plForm = $state<{ mode: 'new' | 'rename'; name: string } | null>(null);
@@ -799,6 +806,29 @@
   });
   let curProblem = $derived(cur ? problemOf(cur) : null);
   let loaded = $derived(!!p.loadedId && p.loadedId === currentId(p.queue));
+
+  // -- Loop: the selection plays in a loop (see the header) ------------------------------------
+  let loopOn = $state(false);
+  let loopRange = $derived(loopOn && cur ? loopRangeOf(draftRegion, cur.id) : null);
+  function toggleLoop() {
+    if (loopOn) {
+      loopOn = false;
+      return;
+    }
+    const r = cur ? loopRangeOf(draftRegion, cur.id) : null;
+    if (!r) return;
+    loopOn = true;
+    const at = loopStartFor(r, loaded ? p.currentTime : 0);
+    if (at != null && loaded) seekTo(at, 'ui');
+  }
+  // The selection went, or the window closed: the loop ends with it.
+  $effect(() => {
+    if (loopOn && (!draftRegion || !open)) loopOn = false;
+  });
+  $effect(() => {
+    const r = loopRange;
+    untrack(() => setPlaybackLoop('queue', r));
+  });
   let shownDuration = $derived(resolveDuration(loaded && p.duration > 0 ? p.duration : null, cur?.duration_s, loaded ? p.currentTime : 0));
   let summary = $derived(
     $musicReview.active
@@ -863,6 +893,10 @@
       if (!cur) return;
       e.preventDefault();
       spectrogramSignal += 1;
+    } else if (kl === 'l' && !e.shiftKey) {
+      if (!draftRegion && !loopOn) return;
+      e.preventDefault();
+      toggleLoop();
     } else if (k === ' ') {
       if (a.tagName === 'BUTTON') return; // the button presses itself
       e.preventDefault();
@@ -1206,6 +1240,8 @@
                     onseek={(t) => seekTo(t, 'ui')}
                     onregion={pickRegion}
                     ondraftaway={() => (dismissSignal += 1)}
+                    loop={loopRange}
+                    onloop={toggleLoop}
                   />
                 </div>
                 <span class="time">{formatTime(shownDuration || null)}</span>
@@ -1224,7 +1260,7 @@
                 </label>
               </div>
               {@render exportLine(cur?.id)}
-              <p class="muted tiny">Space play/pause · N next · P previous · Shift+S shuffle · Shift+R repeat · ← → seek · C comment · R region · S spectrogram</p>
+              <p class="muted tiny">Space play/pause · N next · P previous · Shift+S shuffle · Shift+R repeat · ← → seek · C comment · R region · L loop selection · S spectrogram</p>
             </section>
 
             {#if similarMode && similarSource}

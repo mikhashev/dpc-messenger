@@ -30,6 +30,7 @@ import {
     listMusicJobs,
     listMusicTakes,
     measureMusicTakeLoudness,
+    measureMusicTrackLoudness,
     proposeMusicEdit,
     proposeMusicJob,
     proposeMusicSong,
@@ -68,6 +69,7 @@ import {
     type MusicJob,
     type MusicRequest,
     type MusicTake,
+    type TakeLoudness,
 } from '$lib/utils/musicCreate';
 import { loadMusicLibrary, noteTracksHidden } from '$lib/services/music';
 
@@ -405,6 +407,25 @@ export async function discardReasons(prefix: string): Promise<DiscardReason[]> {
 const measuring = new Set<string>();
 /** Wait before the one retry of a failed measurement. */
 const MEASURE_RETRY_DELAY_MS = 2000;
+
+/** The integrated loudness of library tracks (the A/B review's Original), by track id: kept for
+ *  the page's life, like a take's record; the core caches it by content hash. */
+export const musicTrackLoudness = writable<Record<string, TakeLoudness>>({});
+
+/** Measure a library track's loudness for the A/B review's Original (once at a time per track; a
+ *  failure is asked again once). The core answers a cached measurement without running ffmpeg. */
+export async function measureTrackLoudness(trackId: string): Promise<MusicAnswer<{ track_id: string; loudness: TakeLoudness; measured: boolean }> | null> {
+    const key = `track:${trackId}`;
+    if (measuring.has(key)) return null;
+    measuring.add(key);
+    try {
+        const a = await askAgain(() => measureMusicTrackLoudness(trackId), MEASURE_RETRY_DELAY_MS);
+        if (a.ok) musicTrackLoudness.update(m => ({ ...m, [trackId]: a.data.loudness }));
+        return a;
+    } finally {
+        measuring.delete(key);
+    }
+}
 
 /** Measure a take that has no loudness yet (once at a time per take; a failure is asked again once). */
 export async function measureTakeLoudness(takeId: string): Promise<MusicAnswer<{ take: MusicTake; measured: boolean }> | null> {

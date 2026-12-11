@@ -27,15 +27,30 @@
 
   A region edit's takes (ADR-051 row B4) are sibling files of the edited track, which stays as it
   is; the view names the region and "Play region" starts the take 2 s before it (SPEC flow 6).
+
+  The Original (Mike, DPC Project #48, 2026-12-11): a job made from a library track (a region edit,
+  same style, a cover, a song from its lyrics) has that track as one more entry, after the takes,
+  key O, played from the library like a take and level-matched with them (its loudness is the
+  core's ebur128 measurement of the library file, `measure_music_track_loudness`, cached by content
+  hash). Keep, Discard and "None of these" are for takes only.
+
+  Loop (L, utils/musicLoop.ts): the selection plays in a loop on whichever entry is playing. The
+  selection is seconds, the same on every entry, so a switch keeps it (the comment form, which
+  belongs to one take, closes); a region edit's review opens on the region with 2 s each side,
+  looping, so A / B / O hear the same seconds. A click outside a selection no form holds lets it go.
 -->
 
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { formatTime } from '$lib/utils/musicPlayer';
   import {
     abKeyTarget,
     abSwitchPosition,
+    editReviewSelection,
     formatDb,
+    jobSourceTrackId,
+    ORIGINAL_NAME,
+    REGION_CONTEXT_S,
     jobStateText,
     levelMatch,
     reasonPayload,
@@ -47,9 +62,12 @@
     type FailureClass,
     type MusicJob,
     type MusicTake,
+    type TakeLoudness,
   } from '$lib/utils/musicCreate';
+  import { loopRangeOf, loopStartFor } from '$lib/utils/musicLoop';
   import {
     endReview,
+    musicEntriesById,
     musicLibrary,
     musicPlayback,
     musicReview,
@@ -58,6 +76,7 @@
     reviewSeek,
     reviewSetGain,
     reviewTogglePlay,
+    setPlaybackLoop,
     setPlaylistTracks,
   } from '$lib/services/music';
   import {
@@ -68,9 +87,11 @@
     keepTake,
     measureTakeLoudness,
     measureTakeQa,
+    measureTrackLoudness,
     musicJobQc,
     musicJobQcError,
     musicTakes,
+    musicTrackLoudness,
     rejectAllTakes,
   } from '$lib/services/musicJobs';
   import { judgeOffered, lastAttemptLine, measureQaOffered, orderTakes, qcIssueCount, qcLine, qcUnavailableText } from '$lib/utils/musicQc';
@@ -115,6 +136,16 @@
     currentId = null;
     previousId = null;
     qcError = {};
+    // A region edit opens on its region with context, looping; any other job on no selection.
+    untrack(() => {
+      const sel = editReviewSelection(job, sourceEntry?.duration_s ?? null);
+      draftRegion = sel;
+      selectionFormOn = null;
+      loopOn = !!sel;
+      parked = sel?.start ?? 0;
+      askedTrack = '';
+      originalUnmeasured = '';
+    });
     fetchTakes(id).then(a => {
       if (!a.ok) loadError = a.message;
     });
@@ -134,23 +165,62 @@
     }
   });
 
-  let lm = $derived(levelMatch(takes.map(t => t.loudness)));
+  // The Original: the job's source track, one more entry after the takes (see the header). Only a
+  // track the library has: a missing one could neither play nor be measured.
+  const ORIGINAL_ID = 'original';
+  let sourceId = $derived(jobSourceTrackId(job));
+  let sourceEntry = $derived(sourceId ? ($musicEntriesById.get(sourceId) ?? null) : null);
+  let original = $derived(sourceEntry && !sourceEntry.missing ? sourceEntry : null);
+
+  interface AbEntry { id: string; name: string; trackId: string | null; title: string; duration: number | null; loudness: TakeLoudness | null | undefined }
+  let entries = $derived<AbEntry[]>([
+    ...takes.map((t, i) => ({
+      id: t.id, name: takeLetter(i), trackId: t.library_track_id ?? null, title: t.title,
+      duration: t.file?.duration_s ?? null, loudness: t.loudness,
+    })),
+    ...(original ? [{
+      id: ORIGINAL_ID, name: ORIGINAL_NAME, trackId: original.id, title: original.title,
+      duration: original.duration_s, loudness: $musicTrackLoudness[original.id] ?? null,
+    }] : []),
+  ]);
+  let originalIndex = $derived(original ? takes.length : null);
+
+  // The Original's loudness, once per track (the core answers its cached measurement). Until it
+  // arrives nothing is level-matched, as with a take; when it cannot be measured (a web track, no
+  // ffmpeg) the takes are matched among themselves and the Original plays as it is, and says so.
+  let askedTrack = '';
+  let originalUnmeasured = $state('');
+  $effect(() => {
+    const id = original?.id;
+    if (!id || $musicTrackLoudness[id] || askedTrack === id) return;
+    askedTrack = id;
+    measureTrackLoudness(id).then(a => {
+      if (a && !a.ok && id === original?.id) originalUnmeasured = a.message;
+    });
+  });
+
+  let lm = $derived.by(() => {
+    const n = original && originalUnmeasured ? takes.length : entries.length;
+    const m = levelMatch(entries.slice(0, n).map(e => e.loudness), entries.slice(0, n).map(e => e.name));
+    return n === entries.length ? m : { ...m, db: [...m.db, 0], gain: [...m.gain, 1] };
+  });
 
   // -- the transport ----------------------------------------------------------------
 
-  // The picked take is kept by id: a new display order (a judge ranked them) moves the letters, not the pick.
+  // The picked entry is kept by id: a new display order (a judge ranked them) moves the letters, not the pick.
   let currentId = $state<string | null>(null);
   let previousId = $state<string | null>(null);
-  let current = $derived(Math.max(0, takes.findIndex(t => t.id === currentId)));
-  let previousIndex = $derived(previousId === null ? -1 : takes.findIndex(t => t.id === previousId));
+  let current = $derived(Math.max(0, entries.findIndex(e => e.id === currentId)));
+  let previousIndex = $derived(previousId === null ? -1 : entries.findIndex(e => e.id === previousId));
   let previous = $derived<number | null>(previousIndex >= 0 ? previousIndex : null);
   let rv = $derived($musicReview);
-  let take = $derived<MusicTake | null>(takes[current] ?? null);
-  let loaded = $derived(!!take?.library_track_id && rv.active && rv.trackId === take.library_track_id);
+  let item = $derived<AbEntry | null>(entries[current] ?? null);
+  let onOriginal = $derived(item?.id === ORIGINAL_ID);
+  let loaded = $derived(!!item?.trackId && rv.active && rv.trackId === item.trackId);
   // Where the bar stands before anything is loaded (a pick of another take keeps it).
   let parked = $state(0);
   let position = $derived(loaded ? rv.currentTime : parked);
-  let duration = $derived(loaded && rv.duration > 0 ? rv.duration : (take?.file?.duration_s ?? 0));
+  let duration = $derived(loaded && rv.duration > 0 ? rv.duration : (item?.duration ?? 0));
 
   // The gain follows the measurement: a loudness that arrives while a take plays applies at once.
   $effect(() => {
@@ -158,18 +228,18 @@
     if (loaded) reviewSetGain(g);
   });
 
-  function playable(t: MusicTake | null): boolean {
-    return !!t?.library_track_id;
+  function playable(e: AbEntry | null): boolean {
+    return !!e?.trackId;
   }
 
   async function load(i: number, at: number, autoplay: boolean) {
-    const t = takes[i];
-    if (!t?.library_track_id) {
-      notice = `${takeLetter(i)} is not in the library, so it cannot play here.`;
+    const e = entries[i];
+    if (!e?.trackId) {
+      notice = `${e?.name ?? takeLetter(i)} is not in the library, so it cannot play here.`;
       return;
     }
     notice = '';
-    await reviewPlay(t.library_track_id, { at, autoplay, gain: lm.gain[i] ?? 1 });
+    await reviewPlay(e.trackId, { at, autoplay, gain: lm.gain[i] ?? 1 });
   }
 
   async function togglePlay() {
@@ -180,21 +250,21 @@
     await load(current, parked, true);
   }
 
-  /** Switch to take `i` at the same position. */
-  /** An edit's region with 2 s of context before it, on the take picked now. */
+  /** An edit's region with 2 s of context before it, on the entry picked now. */
   async function playRegion() {
     if (!job.region) return;
-    await load(current, Math.max(0, job.region.t_start - 2), true);
+    await load(current, Math.max(0, job.region.t_start - REGION_CONTEXT_S), true);
   }
 
+  /** Switch to entry `i` (a take or the Original) at the same position. */
   async function switchTo(i: number) {
-    if (i < 0 || i >= takes.length) return;
+    if (i < 0 || i >= entries.length) return;
     if (i === current && (loaded || !rv.active)) return;
     const at = loaded ? reviewPosition() : parked;
     const wasPlaying = loaded && rv.playing;
-    previousId = takes[current]?.id ?? null;
-    currentId = takes[i].id;
-    parked = abSwitchPosition(at, takes[i]?.file?.duration_s ?? null);
+    previousId = entries[current]?.id ?? null;
+    currentId = entries[i].id;
+    parked = abSwitchPosition(at, entries[i]?.duration ?? null);
     // Nothing is loaded yet: only pick it; the queue is not stopped until Play.
     if (!rv.active) return;
     await load(i, at, wasPlaying);
@@ -209,11 +279,50 @@
   let regionRequest = $state<{ id: number; start: number; end: number } | null>(null);
   let draftRegion = $state<{ start: number; end: number } | null>(null);
   let dismissSignal = $state(0);
+  // The entry whose comment form was opened on the selection; null when no form holds it (a region
+  // edit's opening selection, or the form closed with a switch: the selection stays).
+  let selectionFormOn: string | null = null;
   function pickRegion(start: number, end: number) {
     draftRegion = { start, end };
+    selectionFormOn = item?.id ?? null;
     regionRequest = { id: (regionRequest?.id ?? 0) + 1, start, end };
   }
-  let takeComments = $derived($musicComments[take?.library_track_id ?? ''] ?? []);
+  /** The comment form closed: saved or cancelled on the same entry, the selection goes with it;
+   *  closed by a switch, the selection stays for the next entry. */
+  function commentsClosed() {
+    const held = selectionFormOn;
+    selectionFormOn = null;
+    if (held !== null && held === item?.id) draftRegion = null;
+  }
+  /** A click outside the selection: a form holding it decides; otherwise the selection goes. */
+  function draftAway() {
+    if (selectionFormOn !== null && selectionFormOn === item?.id) dismissSignal += 1;
+    else draftRegion = null;
+  }
+
+  // -- Loop: the selection plays in a loop on whichever entry plays (see the header) ----
+  let loopOn = $state(false);
+  let loopRange = $derived(loopOn ? loopRangeOf(draftRegion) : null);
+  function toggleLoop() {
+    if (loopOn) {
+      loopOn = false;
+      return;
+    }
+    const r = loopRangeOf(draftRegion);
+    if (!r) return;
+    loopOn = true;
+    const at = loopStartFor(r, position);
+    if (at != null) seekComment(at);
+  }
+  $effect(() => {
+    if (loopOn && !draftRegion) loopOn = false;
+  });
+  $effect(() => {
+    const r = loopRange;
+    untrack(() => setPlaybackLoop('review', r));
+  });
+
+  let takeComments = $derived($musicComments[item?.trackId ?? ''] ?? []);
 
   function seekBy(delta: number) {
     if (loaded) reviewSeek(reviewPosition() + delta);
@@ -231,11 +340,15 @@
     } else if (e.key.toLowerCase() === 'r' && !e.shiftKey) {
       e.preventDefault();
       regionSignal += 1;
+    } else if (e.key.toLowerCase() === 'l' && !e.shiftKey) {
+      if (!draftRegion && !loopOn) return;
+      e.preventDefault();
+      toggleLoop();
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault();
       seekBy((e.key === 'ArrowLeft' ? -1 : 1) * (e.shiftKey ? 1 : 5));
     } else {
-      const target = abKeyTarget(e.key, takes.length, current, previous);
+      const target = abKeyTarget(e.key, takes.length, current, previous, originalIndex);
       if (target !== null) {
         e.preventDefault();
         switchTo(target);
@@ -358,6 +471,7 @@
   }
 
   onDestroy(() => {
+    setPlaybackLoop('review', null);
     void endReview();
   });
 </script>
@@ -380,8 +494,8 @@
   {#if job.type === 'edit' && job.region}
     <p class="muted small edit-line">
       {editJobLine(job)}: each take is a new file; the edited track stays as it is.
-      <button type="button" class="small-btn" onclick={playRegion} disabled={!playable(take)}
-        title="Play the picked take from 2 s before the region">Play region</button>
+      <button type="button" class="small-btn" onclick={playRegion} disabled={!playable(item)}
+        title="Play the picked entry from {REGION_CONTEXT_S} s before the region">Play region</button>
     </p>
   {/if}
 
@@ -399,12 +513,23 @@
           onclick={() => switchTo(i)}
         >{takeLetter(i)}</button>
       {/each}
+      {#if original && originalIndex !== null}
+        <button
+          type="button"
+          class="ab-btn original"
+          class:on={onOriginal}
+          aria-pressed={onOriginal}
+          aria-label="The source track: {original.title}"
+          title="The source track, level-matched with the takes (key O)"
+          onclick={() => switchTo(originalIndex ?? 0)}
+        >{ORIGINAL_NAME}</button>
+      {/if}
       <button
         type="button"
         class="t-btn play"
         onclick={togglePlay}
-        disabled={!playable(take)}
-        aria-label={loaded && rv.playing ? 'Pause the take' : `Play take ${takeLetter(current)}`}
+        disabled={!playable(item)}
+        aria-label={loaded && rv.playing ? (onOriginal ? 'Pause the source track' : 'Pause the take') : onOriginal ? 'Play the source track' : `Play take ${takeLetter(current)}`}
         title="Play / pause (Space)"
       >
         <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -416,40 +541,46 @@
       <span class="time">{formatTime(position)}</span>
       <div class="seek-col">
         <MusicWaveform
-          trackId={take?.library_track_id ?? null}
+          trackId={item?.trackId ?? null}
           comments={takeComments}
           {position}
           {duration}
           seekable={!!duration}
           playing={loaded && rv.playing}
-          ariaLabel="Position in take {takeLetter(current)}"
+          ariaLabel={onOriginal ? 'Position in the source track' : `Position in take ${takeLetter(current)}`}
           draft={draftRegion}
           {regionSignal}
           onseek={seekComment}
           onregion={pickRegion}
-          ondraftaway={() => (dismissSignal += 1)}
+          ondraftaway={draftAway}
+          loop={loopRange}
+          onloop={toggleLoop}
         />
       </div>
       <span class="time">{formatTime(duration || null)}</span>
     </div>
     <p class="level" class:warn={!lm.matched} role="status">{lm.label}</p>
+    {#if original && originalIndex !== null}
+      {@const ol = entries[originalIndex]?.loudness}
+      <p class="muted tiny original-line" class:warn={!!originalUnmeasured}>{ORIGINAL_NAME}: {original.title} · {originalUnmeasured ? `not level-matched, its loudness could not be measured: ${originalUnmeasured}` : ol && Number.isFinite(ol.lufs_i) ? `${formatDb(ol.lufs_i)} LUFS` : 'loudness not measured yet'}{lm.matched && (lm.db[originalIndex] ?? 0) <= -0.05 ? ` · ${formatDb(lm.db[originalIndex])} dB` : ''} · the source track: no Keep or Discard</p>
+    {/if}
     {#if measureError}<p class="muted tiny">{measureError}</p>{/if}
-    {#if rv.loading}<p class="muted tiny">Loading take {takeLetter(current)}…</p>{/if}
+    {#if rv.loading}<p class="muted tiny">Loading {onOriginal ? 'the source track' : `take ${takeLetter(current)}`}…</p>{/if}
     {#if rv.notice || notice}<p class="muted small" role="status" aria-live="polite">{rv.notice || notice}</p>{/if}
     {#if actionError}<p class="field-error" role="alert">{actionError}</p>{/if}
-    <p class="muted tiny">A / B{takes.length > 2 ? ` / ${takes.slice(2).map((_, i) => takeLetter(i + 2)).join(' / ')}` : ''} pick a take at the same position · Space play/pause · ← → seek · R region · your volume applies on top</p>
+    <p class="muted tiny">A / B{takes.length > 2 ? ` / ${takes.slice(2).map((_, i) => takeLetter(i + 2)).join(' / ')}` : ''} pick a take at the same position{original ? ' · O source' : ''} · Space play/pause · ← → seek · R region · L loop selection · your volume applies on top</p>
 
-    {#if take?.library_track_id}
+    {#if item?.trackId}
       <MusicComments
-        trackId={take.library_track_id}
+        trackId={item.trackId}
         currentTime={position}
         {duration}
         {loaded}
         onseek={seekComment}
         {regionRequest}
         {dismissSignal}
-        onclose={() => (draftRegion = null)}
-        label="COMMENTS ON {takeLetter(current)}"
+        onclose={commentsClosed}
+        label={onOriginal ? 'COMMENTS ON THE SOURCE TRACK' : `COMMENTS ON ${takeLetter(current)}`}
       />
     {/if}
 
@@ -567,4 +698,8 @@
   .qc-attempt { margin: 2px 0 0; }
   .qc-unavailable { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; margin: 4px 0; }
   .qc-actions { margin-top: 4px; }
+  /* The Original is a word, not a letter: its button is as wide as it needs. */
+  .ab-btn.original { padding: 0 10px; font-size: 14px; }
+  .original-line { margin: 0; }
+  .original-line.warn { color: #f0c674; }
 </style>

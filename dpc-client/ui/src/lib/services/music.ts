@@ -90,6 +90,7 @@ import {
     type PlaybackSource,
 } from '$lib/utils/musicPlayer';
 import { abSwitchPosition } from '../utils/musicCreate';
+import { loopEndedWraps, loopShouldWrap, loopWaitMs, type LoopRange } from '../utils/musicLoop';
 import { openTrackPlan } from '../utils/musicAttachment';
 
 // -- the library -----------------------------------------------------------------
@@ -508,17 +509,101 @@ function attachDiagnostics(a: HTMLAudioElement): void {
         dlogEvent('loadedmetadata', `loadedmetadata ${tag()} duration=${Number.isFinite(a.duration) ? a.duration.toFixed(2) : a.duration} ${snapshot(a)}`);
     });
     a.addEventListener('seeking', () => {
-        dlogEvent('seeking', `seeking ${tag()} requested=${seekRequested?.toFixed(2) ?? 'none'} actual=${a.currentTime.toFixed(2)} ${snapshot(a)}`);
+        loopSeeked = true;
+        // A wrap of the selection loop seeks every few seconds: its lines fold to one a second.
+        dlogEvent(loopWrapSeek ? 'loop-seeking' : 'seeking', `seeking ${tag()} requested=${seekRequested?.toFixed(2) ?? 'none'} actual=${a.currentTime.toFixed(2)} ${snapshot(a)}`);
     });
     a.addEventListener('seeked', () => {
         const delta = seekRequested == null ? 'n/a' : (a.currentTime - seekRequested).toFixed(2);
-        dlogEvent('seeked', `seeked ${tag()} requested=${seekRequested?.toFixed(2) ?? 'none'} actual=${a.currentTime.toFixed(2)} delta=${delta} ${snapshot(a)}`);
+        const kind = loopWrapSeek ? 'loop-seeked' : 'seeked';
+        loopWrapSeek = false;
+        dlogEvent(kind, `seeked ${tag()} requested=${seekRequested?.toFixed(2) ?? 'none'} actual=${a.currentTime.toFixed(2)} delta=${delta} ${snapshot(a)}`);
     });
     a.addEventListener('ended', () => dlogEvent('ended', `ended ${tag()} ${snapshot(a)} ${playerState()}`));
     a.addEventListener('error', () => {
         if (!a.getAttribute('src')) return;
         dlogEvent('error', `error ${tag()} code=${a.error?.code ?? 'none'} message=${JSON.stringify(a.error?.message ?? '')} ${snapshot(a)}`);
     });
+}
+
+// -- loop the selection (utils/musicLoop.ts) ---------------------------------------
+// The Now playing card and the A/B review each hand over their selection while Loop is on; the
+// one of whoever holds the element applies. A wrap is checked on every `timeupdate` and, near the
+// end, by a timer set for the end itself (`timeupdate` comes only every 15-250 ms).
+
+const loopRanges: Record<'queue' | 'review', LoopRange | null> = { queue: null, review: null };
+/** The position at the last look, or null before the first one (a new source, a new range). */
+let loopPrev: number | null = null;
+/** A seek happened since the last look: the playhead was put there, so it does not wrap. */
+let loopSeeked = false;
+/** The seek under way is a wrap (its log lines fold). */
+let loopWrapSeek = false;
+let loopTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearLoopTimer(): void {
+    if (loopTimer) clearTimeout(loopTimer);
+    loopTimer = null;
+}
+
+/** Repeat one makes the queue's element loop by itself; a selection loop takes the end over. */
+function queueElementLoops(): boolean {
+    return get(musicPlayback).repeat === 'one' && !loopRanges.queue;
+}
+
+/** The loop range that applies now: the holder's, and only on the track it was made on. */
+function activeLoop(): LoopRange | null {
+    const r = loopRanges[owner];
+    if (!r) return null;
+    if (r.trackId) {
+        const held = owner === 'review' ? get(musicReview).trackId : get(musicPlayback).loadedId;
+        if (held !== r.trackId) return null;
+    }
+    return r;
+}
+
+/** Loop `range` while `who` holds the element (null: stop looping). Nothing moves now. */
+export function setPlaybackLoop(who: 'queue' | 'review', range: LoopRange | null): void {
+    loopRanges[who] = range;
+    loopPrev = null;
+    clearLoopTimer();
+    if (who === 'queue' && audio && owner === 'queue') audio.loop = queueElementLoops();
+    loopCheck();
+}
+
+function noteLoopSeek(): void {
+    loopSeeked = true;
+    clearLoopTimer();
+}
+
+function loopWrap(a: HTMLAudioElement, r: LoopRange): void {
+    dlogEvent('loop-wrap', `loop wrap #${audioToken} from=${a.currentTime.toFixed(2)} to=${r.start.toFixed(2)}`);
+    seekRequested = r.start;
+    loopWrapSeek = true;
+    loopSeeked = true;
+    loopPrev = r.start;
+    clearLoopTimer();
+    a.currentTime = r.start;
+}
+
+function loopCheck(): void {
+    clearLoopTimer();
+    const a = audio;
+    const r = a ? activeLoop() : null;
+    if (!a || !r) {
+        loopPrev = null;
+        loopSeeked = false;
+        return;
+    }
+    const t = a.currentTime;
+    if (!a.paused && loopShouldWrap(r, loopPrev, t, loopSeeked)) {
+        loopWrap(a, r);
+        return;
+    }
+    loopSeeked = false;
+    loopPrev = t;
+    if (a.paused) return;
+    const wait = loopWaitMs(r, t, a.playbackRate);
+    if (wait != null) loopTimer = setTimeout(loopCheck, wait);
 }
 
 function ensureAudio(): HTMLAudioElement | null {
@@ -531,11 +616,17 @@ function ensureAudio(): HTMLAudioElement | null {
     a.preload = isLinuxWebview() && !detectWindows() ? 'auto' : 'metadata';
     a.volume = get(musicPlayback).volume;
     attachDiagnostics(a);
+    a.addEventListener('loadstart', () => {
+        loopPrev = null;
+        clearLoopTimer();
+    });
     a.addEventListener('play', () => {
+        loopCheck();
         if (owner === 'review') musicReview.update(r => ({ ...r, playing: true }));
         else musicPlayback.update(s => ({ ...s, playing: true }));
     });
     a.addEventListener('pause', () => {
+        clearLoopTimer();
         if (owner === 'review') musicReview.update(r => ({ ...r, playing: false }));
         else musicPlayback.update(s => ({ ...s, playing: false }));
     });
@@ -555,6 +646,7 @@ function ensureAudio(): HTMLAudioElement | null {
         }
         if (owner === 'review') musicReview.update(r => ({ ...r, currentTime: a.currentTime }));
         else musicPlayback.update(s => ({ ...s, currentTime: a.currentTime }));
+        loopCheck();
     });
     const takeDuration = () => {
         if (!current()) return;
@@ -570,6 +662,13 @@ function ensureAudio(): HTMLAudioElement | null {
     a.addEventListener('durationchange', takeDuration);
     a.addEventListener('ended', () => {
         if (!current()) return;
+        // A selection that runs to the track's end wraps here (the queue does not move on).
+        const sel = activeLoop();
+        if (sel && loopEndedWraps(sel, a.currentTime)) {
+            loopWrap(a, sel);
+            void a.play().catch(() => {});
+            return;
+        }
         // A take ends where it ends: the review never moves the queue on.
         if (owner === 'review') musicReview.update(r => ({ ...r, playing: false }));
         else void handleEnded(audioToken);
@@ -699,7 +798,7 @@ async function startAt(queue: QueueState, index: number, autoplay: boolean, resu
     seekRequested = null;
     releaseSource();
     releaseSource = source.release;
-    a.loop = get(musicPlayback).repeat === 'one';
+    a.loop = queueElementLoops();
     a.volume = get(musicPlayback).volume;
     a.src = source.url;
     audioToken = token;
@@ -896,7 +995,7 @@ export function setShuffle(on: boolean): void {
 export function cycleRepeatMode(): void {
     const repeat = cycleRepeat(get(musicPlayback).repeat);
     musicPlayback.update(s => ({ ...s, repeat }));
-    if (audio && owner === 'queue') audio.loop = repeat === 'one';
+    if (audio && owner === 'queue') audio.loop = queueElementLoops();
     dlogEvent('state', `repeat ${repeat} ${playerState()}`);
     remember();
     say(repeat === 'one' ? 'Repeat: one (the track loops; Next and Prev still move).'
@@ -910,6 +1009,7 @@ export function seekTo(seconds: number, origin: 'slider' | 'key' | 'ui' = 'ui'):
     const d = resolveDuration(audio.duration, entryOf(get(musicPlayback).loadedId)?.duration_s, audio.currentTime) || Infinity;
     const target = Math.max(0, Math.min(d, seconds));
     seekRequested = target;
+    noteLoopSeek();
     const sk = audio.seekable;
     let seekableEnd = 0;
     try { seekableEnd = sk && sk.length ? sk.end(sk.length - 1) : 0; } catch { /* unreadable */ }
@@ -1240,6 +1340,7 @@ export function reviewSeek(seconds: number): void {
     if (owner !== 'review' || !audio || !get(musicReview).trackId) return;
     const target = abSwitchPosition(seconds, get(musicReview).duration);
     seekRequested = target;
+    noteLoopSeek();
     dlogEvent('seek', `seek request (review) target=${target.toFixed(2)} from=${audio.currentTime.toFixed(2)} ${snapshot(audio)}`);
     audio.currentTime = target;
 }

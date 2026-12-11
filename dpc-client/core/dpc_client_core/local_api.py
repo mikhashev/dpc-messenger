@@ -158,6 +158,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "propose_music_job", "get_music_job", "list_music_jobs", "cancel_music_job",
     "list_music_takes", "keep_music_take", "discard_music_take", "reject_all_music_takes",
     "measure_music_take_loudness",
+    # A library track's loudness for the review's Original (music/loudness.py); measure_ is recorded
+    "measure_music_track_loudness",
     # QC of a take (music/qc_commands.py): the on-demand audio judge, the QC records and the ranking state
     "judge_music_take", "get_music_job_qc", "backfill_music_qa",
     # The describer of a same-style song (music/describe.py): the form's "Describe source"
