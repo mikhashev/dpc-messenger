@@ -1875,7 +1875,11 @@ def get_tools() -> List[ToolEntry]:
                 "params": {"type": "object",
                            "description": "generate_from_text: style (text, required), lyrics (text with "
                                           "[verse]/[chorus] tags; null for an instrumental), variants (1-4), "
-                                          "duration_s, engine (see music_capabilities), seed, vocal_language (below). "
+                                          "duration_s, engine (see music_capabilities), seed, vocal_language (below); on yue2 also "
+                                          "backbone (stock by default, or another one music_capabilities "
+                                          "lists under engines.yue2.backbones as present), cot (full, melody "
+                                          "or off) and adapters ([{name, music, sound}], at most 4, names from "
+                                          "engines.yue2.adapters; a voice adapter is for local listening only). "
                                           "edit: track_id "
                                           "(from music_list_library), action (regenerate_region, fix_seam or "
                                           "remove_region), region {t_start, t_end} in seconds (at most 30 s), "

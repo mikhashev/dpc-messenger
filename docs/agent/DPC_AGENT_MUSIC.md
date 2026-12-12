@@ -92,7 +92,7 @@ missing; do not propose a job for that engine (see "Errors").
 
 | `type` | Makes | Key params |
 |---|---|---|
-| `generate_from_text` | A new song | `style` (required), `lyrics` (with `[verse]` / `[chorus]` tags; `null` for an instrumental), `variants` 1-4, `duration_s`, `engine`, `seed`, `vocal_language` |
+| `generate_from_text` | A new song | `style` (required), `lyrics` (with `[verse]` / `[chorus]` tags; `null` for an instrumental), `variants` 1-4, `duration_s`, `engine`, `seed`, `vocal_language`; on `yue2` also `backbone`, `cot`, `adapters` (below) |
 | `edit` | Takes that change one region of a library track | `track_id`, `action`, `region` {`t_start`, `t_end`} in seconds, `text` (what is wrong there) |
 | `generate_similar` | A new song in the style of a library track | `track_id`, `caption`, `keep`, `lyrics_mode` |
 | `cover` | Same melody, new arrangement | `track_id`, `caption` (the target style, required), `lyrics_mode` |
@@ -103,6 +103,13 @@ Limits worth knowing before you ask:
 - **Duration.** For `yue2`, `duration_s` is a cap, not a length: the model ends the song on
   its own. 30 to 360 s, default 180. For `acestep`, 10 to 600 s, default 120.
 - **Takes.** `variants` is 1 to 4, default 2. YuE2's expected time is multiplied by it.
+- **YuE2's model.** `backbone` picks the YuE2 weights: `stock` by default, or another name
+  `music_capabilities` lists under `engines.yue2.backbones` with `present: true` (today `rs-tw`,
+  a fine-tune with its own non-commercial licence). `cot` is `full` (default), `melody` or `off`.
+  `adapters` is a list of at most 4 `{name, music, sound}`, names from `engines.yue2.adapters`;
+  a voice adapter is for local listening only (its note says so), and an instrumental takes
+  the instrumental adapter by rule. A backbone whose file is missing, or an adapter the folder
+  does not hold, is refused before the person is asked. None of the three exist on `acestep`.
 - **Edit actions.** `regenerate_region` and `fix_seam` repaint the region on **acestep.cpp**
   (the GPU) and make 2 takes. `remove_region` fades the region to silence in DPC's own code,
   makes 1 take and uses no GPU. A region is at most **30 s** and at least 50 ms, and must lie
@@ -371,9 +378,10 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   downloaded by hand; DPC starts and stops them but does not install them. Paths:
   [CONFIGURATION.md `[music]`](../CONFIGURATION.md#music). On Linux and macOS acestep.cpp has no
   recipe yet and reports `not_installed`.
-- **No music engines on peer nodes.** A peer running your job on its engines
-  ([ADR-054](../decisions/054-a-peer-runs-music-jobs-on-another-nodes-engines-through-a-remote-music-provider.md))
-  is decided but not built; a job runs on this node's engines.
+- **Only YuE2 on peer nodes.** A `generate_from_text` job on `yue2` can run on another node's
+  engine through `compute` (a `compute_sources` entry of `music_capabilities`,
+  [ADR-054](../decisions/054-a-peer-runs-music-jobs-on-another-nodes-engines-through-a-remote-music-provider.md));
+  every other job type and acestep.cpp run on this node's engines only.
 - **No file posting among the twelve.** `chat_post_file` is a separate tool: it can post a take
   into the chat as an audio attachment, and only when the person asks for it.
 - **No scoring.** `music_describe_track`, `music_inspect_track` and QA describe or measure; none of them says which take is best.
