@@ -1150,3 +1150,31 @@ daily history keep the 120 characters, so a full agent command is never written 
 and a finished entry has only those 120 characters, which the card says. A pid that
 changed hands, an entry with no start time, an unreadable command line and an unknown or
 ended entry are refused with a reason and a message, never an exception.
+
+## Amendment, 2026-12-12: DPC stops an agent command's ComfyUI to start its own
+
+*Proposed by CC in DPC Project #254; Anti (#257) and Zcode (#258) agreed, when Mike asked them
+for a recommendation (#255, #256).* Until now only a person's Kill reaches what a command left
+running; no automatic path kills an agent command's process. ADR-057 D1 needs one exception: a
+ComfyUI an agent started through `run_shell` (say with `start /b python main.py`, or ComfyUI's
+own `run_nvidia_gpu.bat`, which the shell gate does not read) is that command's child and dies at
+the next backend restart with its render, the defect ADR-057 starts from. So when DPC is about
+to start its own ComfyUI (`comfyui_server`) and finds such a process holding the configured
+port, it stops that process and starts its own.
+
+- **Only this case.** The process runs `main.py` of the configured `[comfyui] install_dir`, holds
+  the configured port (the OS names the listener; where it cannot, the port on its command
+  line), and belongs to an open registry entry of an agent command. Belonging is shown by one of:
+  the process is the entry's own; the entry is its ancestor, checked by start time; on Windows it
+  is a member of the command's job; on Linux and macOS it is in the command's session, also after
+  the command's root has exited. A ComfyUI that answers and belongs to no agent command is adopted
+  and never stopped (ADR-057 D1).
+- **Only that process.** `swap_out_command` checks the target by pid and start time, refuses the
+  backend and its ancestors, and kills the target and its descendants by parent link, not the
+  command's job, group or session: a command's other processes live on. The command's entry ends
+  `stopped`/`swap` only when the target was its root; else it stays open.
+- **Said in the log.** One line names the pid, the command, the agent, and whether ComfyUI had a
+  render running or pending at that moment; such a render is cut. Waiting for an empty queue
+  first is left to ADR-057 S2.0 (a job of DPC would otherwise wait on an outside render without
+  end).
+- No new stop word: `swap` already means an engine stopped to make room for another start.

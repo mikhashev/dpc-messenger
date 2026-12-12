@@ -164,7 +164,9 @@ in is offered to an agent.**
       A job that arrives while the stop is under way waits for the process to exit before the
       next start, so two starts never race for the port.
     - **A backend restart with a job running behaves as music does:** the engine is stopped with
-      the music engines' grace (15 s, `music/engine_base.py:84`, `:901`, Zcode); at the next start
+      the music engines' grace (15 s, `music/engine_base.py:84`, `:901`, Zcode), which for
+      ComfyUI is nominal: it ends on CTRL_BREAK at once and its render is cut (Zcode #258,
+      15 runs on Windows); at the next start
       a job with finished items goes to `review`, one without to `failed` "interrupted by
       restart", a `queued` job stays and runs (`music/jobs.py:389-410`, Zcode).
     - **A backend crash:** on Windows the job object ends ComfyUI with it
@@ -307,8 +309,11 @@ in is offered to an agent.**
       S1 with D1, not in S2d (Zcode #243): from S1 any ComfyUI tool starts the server itself, so
       the agent is not left without a way.
     - **What stays open, said plainly** (Zcode #221): an address built from parts; a ComfyUI the
-      agent starts on another port from another folder; the browser tool on ComfyUI's own page.
-      The gate is a speed bump; the outside-jobs watch (D7) is what sees the rest.
+      agent starts on another port from another folder; the browser tool on ComfyUI's own page;
+      a script that starts `main.py` (ComfyUI's own `run_nvidia_gpu.bat`, or one the agent
+      writes), and `python -c` running it (Zcode #258). The gate is a speed bump; the
+      outside-jobs watch (D7) is what sees the rest, and from S1 a ComfyUI so started on the
+      configured port is replaced by DPC's own (D1; ADR-046's amendment of 2026-12-12).
     - **The refusal of a POST lands last**, after S2b is seen live, so that an agent is never left
       without a way.
 - **D7. Jobs not queued through DPC.**
@@ -463,7 +468,8 @@ Two options rejected outright, and the six forks the reviews raised, each with i
 - [ ] A ComfyUI started by an agent's command is stopped through the registry and replaced by DPC's
   own, not adopted.
 - [ ] From S1, `run_shell` refuses starting the configured `main.py`; a neighbouring command in the
-  same folder that does not start it runs.
+  same folder that does not start it runs. A script that starts it is not refused (D6, what stays
+  open); on the configured port its ComfyUI is replaced by DPC's own at the next ComfyUI call.
 - [ ] A music job wakes its agent once from core (S2b).
 - [ ] The Music Player's lists show no `image` or `video` take; nothing is written under
   `~/.dpc/music/generated/` for them.
