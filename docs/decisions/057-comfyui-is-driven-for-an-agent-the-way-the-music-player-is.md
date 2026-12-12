@@ -10,14 +10,15 @@ informed: []
 depends_on: [ADR-051, ADR-052, ADR-053]
 related: [ADR-030, ADR-046, ADR-049, ADR-054, ADR-055]
 supersedes: []
-session: "DPC Project group chat, 2026-12-12, #159-#232, and CC session of the same day"
+session: "DPC Project group chat, 2026-12-12, #159-#243, and CC session of the same day"
 ---
 
 # ADR-057 — ComfyUI for an agent, the music player's way
 
 > **Proposed, 2026-12-12; revised the same day after two reviews** — Zcode (DPC Project #219
 > for Mike, #220 and #221 in detail) and Anti (#231) — **and Mike's answers** (#228, #229,
-> #230, #232). Nothing here is built.
+> #230, #232, #235-#238, #241); then after the final reviews, Anti (#242) and Zcode (#243).
+> Nothing here is built.
 >
 > **This is the Video Player's groundwork** (Mike, #215): the Video Player epic
 > (DPC-HAS-A-MUSIC-PLAYER-THAT-ALSO-GENERATES-AND-NO-VIDEO-PLAYER-OF-THE-SAME-KIND) is a player
@@ -28,7 +29,8 @@ session: "DPC Project group chat, 2026-12-12, #159-#232, and CC session of the s
 >
 > **How to read it.** Under Decision, a point marked **Decided** carries Mike's message number;
 > a point marked **Proposed** is CC's draft on the reviews and needs Mike's yes. Every reviewer
-> line reference is the reviewer's reading at `dab81267`, not repeated by CC unless said.
+> line reference is the reviewer's reading at `dab81267` (at `28767840` for #242 and #243), not
+> repeated by CC unless said.
 
 ## Context and Problem Statement
 
@@ -101,8 +103,9 @@ ComfyUI, the agents' image and video engine, has none of that (read 2026-12-12):
   are reviews and prompts, not prior art.
 - **(b) ComfyUI's own agent integration.** ComfyUI's documentation page on agent tools
   describes an MCP server, a built-in agent and a CLI, and says nothing about a person's approval
-  of a job or a check of a graph before it runs — per Zcode #221, not read by CC; the address
-  was not given in the review.
+  of a job or a check of a graph before it runs — per Zcode #221, not read by CC. The pages are
+  https://docs.comfy.org/agent-tools and https://comfy.org/mcp (per Zcode #243, unverified by
+  CC).
 - **(c) What we take.** ComfyUI's server API, as read by Zcode in upstream `master` on
   2026-12-12 (not verified by CC against Mike's installed version): `/object_info/{node_class}`
   (node inputs and outputs), `/system_stats` (`comfyui_version`), `/upload/image`, `/free`,
@@ -139,15 +142,23 @@ in is offered to an agent.**
     ComfyUI call of an agent whose firewall profile gives it the ComfyUI tools. **Decided (#173):**
     the install is a setting in the UI mirrored in `config.ini`; no path or address in code.
   - **Proposed:**
-    - The process is a registry subsystem (ADR-046), not an agent command's descendant; its
-      spawn takes an entry in ADR-046's allow-list.
+    - The process is a registry subsystem (ADR-046), `comfyui_server`, not an agent command's
+      descendant; its spawn takes an entry in ADR-046's allow-list, matched from the configured
+      `[comfyui] python` and `main.py` under `install_dir` and tested on Windows, Linux and macOS
+      (Anti #242). S1's names (Open Question 13) are proposed for acceptance with this ADR.
     - DPC passes `--listen 127.0.0.1 --port <the port of [comfyui] api_url>` itself and refuses
       `--listen` and `--port` in the extra arguments; it supervises only a loopback address.
     - **Decided (#235): idle stops the process.** A start takes about a minute, which is quick, so
       after `[comfyui] idle_unload_s` with nothing queued (5 min or less) DPC stops the ComfyUI it
       started, and the next job starts it again; the reviewers' `/free`-only proposal (Zcode #220,
       Anti #231) is not taken, since Mike does not use ComfyUI's window (#228). An adopted
-      ComfyUI is never stopped (below): for it idle stays `POST /free`.
+      ComfyUI is never stopped (below): for it idle stays `POST /free` (Mike confirmed both, #241).
+    - **Proposed (Anti #242, Zcode #243): what idle means and how the stop is clean.** Idle is
+      DPC's queue empty, ComfyUI's `/queue` empty (running and pending), and no batch with items
+      left: a batch lets the card go between items, and a 7-minute LLM turn between two items
+      must not stop ComfyUI mid-batch. At the stop DPC releases `external:comfyui-local` cleanly.
+      A job that arrives while the stop is under way waits for the process to exit before the
+      next start, so two starts never race for the port.
     - **A backend restart with a job running behaves as music does:** the engine is stopped with
       the music engines' grace (15 s, `music/engine_base.py:84`, `:901`, Zcode); at the next start
       a job with finished items goes to `review`, one without to `failed` "interrupted by
@@ -159,6 +170,12 @@ in is offered to an agent.**
     - **Adopt, never kill:** a ComfyUI already answering at the address that DPC did not start
       is used for jobs and never stopped. This is new: every engine DPC supervises today is its
       child.
+    - **Not adopted: a ComfyUI an agent started** (Zcode #243). A ComfyUI the process registry
+      knows as the child of an agent command (say Forge's `run_shell` from habit, as at 17:02)
+      would die at the next backend restart, the very defect this ADR starts from; DPC stops it
+      through the registry and starts its own. Only a ComfyUI the registry does not know as an
+      agent command's child is adopted. With this, `run_shell` refuses to start the configured
+      `main.py` from S1 on (D6).
     - **Cold start:** `comfyui_propose_job` does not wait for ComfyUI to be ready; the job is
       `queued` with the reason "ComfyUI is starting", and the runner waits. Today's 25 s ready
       wait in a tool (`_SUBMIT_READY_WAIT_S`, `comfyui.py:45`) goes.
@@ -184,6 +201,12 @@ in is offered to an agent.**
       the inputs, resolution and frames, the models, any cloud node, the expected time and the
       card cost. For 22 clips: "22 × clip_fl2va, 1344×768, 192-226 frames, models …, about 5 h of
       the card" (CC #225).
+    - **Where the expected time comes from** (Zcode #243): music computes it from the job's
+      parameters (`js.music_expected_s`, called in `_approval_about`,
+      `dpc_agent/tools/music.py:582`); for ComfyUI, from DPC's records of past runs of the same
+      saved workflow, summed over a batch's items. The first run of a workflow, and a raw
+      graph, have no time: the card says "time unknown — first run of this workflow" and the job
+      is treated as long (D4).
     - **Decided (#237): a batch** (Anti #231, in place of music's `variants`, Zcode #220): **one approval card,
       one place in the queue limits, N batch items accepted or cancelled each on its own, the
       card taken again between items, and one wake when the batch ends.** `variants` are tries of
@@ -196,19 +219,22 @@ in is offered to an agent.**
       path for ComfyUI to open.
     - **Path safety, checked before the card** (Anti #231): `filename_prefix` is only a safe
       relative name; nodes that read or write an arbitrary path (`LoadImageFromPath`,
-      `VHS_LoadVideoPath` and the like) are refused or shown in red on the card; a workflow comes
+      `VHS_LoadVideoPath` and the like) are refused, not shown in red (Zcode #243: DPC uploads the
+      inputs, so the agent has no need to give ComfyUI a path, and a red mark does not help the
+      person judge one); a workflow comes
       only from the agent's folder (`<agent_root>/comfy-ui-workflows/`) or the shared one, not any
       absolute path as `_resolve_workflow_path` allows today (`comfyui.py:405-422`); in a room with
       another person's node, inputs and workflows from private folders are refused (ADR-049,
       ADR-053).
-    - **Cloud (API) nodes** are found and named before the card; a ComfyUI that DPC starts runs
-      with `--disable-api-nodes` until the person allows them.
+    - **Cloud (API) nodes** are found and named before the card, and shown in red on it; a
+      ComfyUI that DPC starts runs with `--disable-api-nodes` until the person allows them.
     - **The checks before the card are approximate:** ComfyUI has no validate-only call and
       checks a graph when it is queued (`server.py:1206`, Zcode), so an approved job may still
       fail; the error is read from its history and given by `comfyui_check`.
     - **Core does the format work:** the UI-to-API conversion (`_convert_ui_to_api_schema`,
       `comfyui.py:188`) and the input filling (`_inject_prompt`, `:431`) move from the tool into
-      core.
+      core. The conversion becomes part of the job in S3; until then `comfyui_convert` stays, so
+      the agent is never without it (Zcode #243).
     - Refused: no job is made.
 - **D4. The job's life is the music job's**, in the shared job layer (D0).
   - **Decided (ADR-051 D48): Stop cancels the turn's queued jobs; a running one goes on.**
@@ -219,12 +245,15 @@ in is offered to an agent.**
   - **Proposed:**
     - **Decided (#236): one wake mechanism, core wakes the agent when its job or batch ends**
       (ComfyUI's today, `dpc_agent/tools/core.py:2649-2663`); music's ETA-based `check_back`
-      (ADR-051 D49, which named "a wake from core" as the later step) moves onto it with the job
-      layer.
+      (ADR-051 D49, which named "a wake from core" as the later step) moves onto it in S2b,
+      checked live by a music job waking its agent once from core (Zcode #243).
     - **Decided (#236): a long job is agreed explicitly.** The expected time is known roughly, so
       a job or batch over a threshold is approved through a toast that says plainly how long it
       will run ("about 5 h of the card"), so the person knows it will be long and can, for
-      example, go to sleep; the threshold is a setting (Proposed).
+      example, go to sleep; the threshold is a setting (Proposed). **Proposed (Anti #242, Zcode
+      #243):** this is the one approval of the job, with the time made prominent above the
+      threshold, not a second confirmation after the card; a job whose time is unknown (D3) is
+      treated as long. What the "toast" is on screen is Open Question 14.
     - **Cancel by id**, and only the agent's own jobs (ADR-051 D46). On a ComfyUI without
       cancel by id, `/interrupt` is sent only while the running prompt is this job's.
     - **Long jobs:** the main path is the wake; `comfyui_wait` keeps the self-wait rule (ADR-051
@@ -240,7 +269,8 @@ in is offered to an agent.**
       | `comfyui_wait` | stays, mirrors `music_wait` | S2c |
       | `comfyui_cancel_job` | new; own jobs only | S2c |
       | `comfyui_list_takes` | new, mirrors `music_list_takes`; a take by `take_id` | S3 |
-      | `comfyui_submit`, `comfyui_convert` | removed in S2b (conversion moves into core) | S2b |
+      | `comfyui_submit` | removed (replaced by `comfyui_propose_job`) | S2b |
+      | `comfyui_convert` | removed when the conversion becomes part of the job (D3); kept until then | S3 |
       | `comfyui_progress`, `comfyui_queue_status`, `comfyui_diagnose` | removed when their successor lands | S2a, S2c |
 
     - **The firewall profiles are migrated at start:** the profiles live in the person's
@@ -251,9 +281,16 @@ in is offered to an agent.**
   `output/` into a folder outside `~/.dpc/music/`, with a provenance record of the shared shape
   (models and their hashes, seed, prompts, workflow and its hash, the server version, the node it
   ran on, and the models' licences where known, else "unknown"), and the person's keep or discard.
+  ComfyUI keeps each prompt's graph in `/history/{prompt_id}` (per Zcode #243, reading
+  `server.py`; not verified by CC), a ready source for that record.
   A still is a take with `media_kind` `image`. An agent lists takes by `take_id`
   (`comfyui_list_takes`, ADR-051 D44). `chat_post_file` posts an image or video take into the
   chat when the person asks (ADR-051 D50 C), and the chat plays a video inline.
+  - **Until S3 there are no takes** (Zcode #243): the job record and `comfyui_check` list a
+    finished job's output files by their names under ComfyUI's `output/` (as `comfyui_check` does
+    today from `/history`), and the agent reads them as it does today. D3's path rules govern what
+    a job reads and writes (inputs, workflows, `filename_prefix`), not the agent's reading of its
+    own outputs.
 - **D6. No other way is offered.**
   - **Decided (#229): `run_shell` refuses a script or inline code that POSTs to the configured
     ComfyUI address, naming `comfyui_propose_job`.**
@@ -261,12 +298,15 @@ in is offered to an agent.**
     - Built on the existing hook that already reads a script the command runs
       (`_script_paths_out_of_sandbox`, `dpc_agent/tools/shell.py:2136`), and covering the direct
       forms too: `curl`, `Invoke-RestMethod`, `python -c` (Anti #231).
-    - Once D1 works, `run_shell` also refuses starting ComfyUI's `main.py` from the configured
-      folder (Anti #231), so the agent does not raise a ComfyUI of its own that a restart kills.
+    - `run_shell` also refuses starting ComfyUI's `main.py` from the configured folder (Anti
+      #231), so the agent does not raise a ComfyUI of its own that a restart kills. This lands in
+      S1 with D1, not in S2d (Zcode #243): from S1 any ComfyUI tool starts the server itself, so
+      the agent is not left without a way.
     - **What stays open, said plainly** (Zcode #221): an address built from parts; a ComfyUI the
       agent starts on another port from another folder; the browser tool on ComfyUI's own page.
       The gate is a speed bump; the outside-jobs watch (D7) is what sees the rest.
-    - **It lands last**, after S2b is seen live, so that an agent is never left without a way.
+    - **The refusal of a POST lands last**, after S2b is seen live, so that an agent is never left
+      without a way.
 - **D7. Jobs not queued through DPC.**
   - **Stands (Mike #185):** while such jobs run, DPC holds the card for them and an idle local
     model may be swapped out. Mike does not use ComfyUI's window (#228), so with D3 and D6 these
@@ -310,8 +350,9 @@ with a kind field, one service with two doors) is for its own ADR.
   are on the wire (#232). Two layers, because the job layer is nearly medium-free today and the
   library layer is not (Anti #231).
 - **D1.** Nobody owning the process is why a restart killed a render and why an agent spends
-  approvals to start it. `/free` frees the card without closing a window someone may have open;
-  restart and crash rules are music's so that the two players fail alike.
+  approvals to start it. Stopping its own process when idle frees host memory as well as the card,
+  and a start takes about a minute (#235); `/free` is kept for an adopted ComfyUI, which DPC did not
+  start and does not stop. Restart and crash rules are music's so that the two players fail alike.
 - **D2.** An agent that cannot build a graph from DPC's answer will read `/object_info` through
   the shell again.
 - **D3.** An approval of 22 JSON graphs is a stamp (#230); the card has to name what runs, on what
@@ -372,7 +413,7 @@ Two options rejected outright, and the six forks the reviews raised, each with i
 - Show only: agents keep their loaded model. Bad: a video model of about 29 GB beside a 35B model
   does not fit, and the person stops the model by hand (Zcode #219).
 
-#### A batch: N jobs (today) / one job with `variants` (Zcode #220) / one job with N batch items (proposed, Anti #231)
+#### A batch: N jobs (today) / one job with `variants` (Zcode #220) / one job with N batch items (chosen, #237)
 
 - N jobs: built. Bad: N approvals or none, and the per-agent queue limit of 2 refuses a real batch.
 - `variants`: reuses music's field. Bad: `variants` keep one winner and close the job; shots are
@@ -380,12 +421,14 @@ Two options rejected outright, and the six forks the reviews raised, each with i
 - Batch items: one approval and one queue place; items kept or redone singly; the card let go between
   items so a short turn does not wait hours. Bad: a new state per item in the shared job layer.
 
-#### Idle: `/free` (proposed) / stop the process
+#### Idle: `/free` (Zcode #220, Anti #231) / stop the process (chosen, #235)
 
 - `/free`: the card is freed, a window stays alive, no cold start next time. Bad: the process keeps
   host memory until the backend stops.
-- Stop: memory freed too, as ADR-055's background models exit when idle. Bad: closes ComfyUI under a
-  person's open window, and DPC has no Start button for a person (Zcode #220).
+- Stop: memory freed too, as ADR-055's background models exit when idle; a start takes about a
+  minute (#235). Bad: would close ComfyUI under a person's open window, and DPC has no Start button
+  for a person (Zcode #220) — Mike does not use that window (#228), and an adopted ComfyUI is never
+  stopped (D1).
 
 ## Consequences
 
@@ -405,8 +448,19 @@ Two options rejected outright, and the six forks the reviews raised, each with i
 - [ ] Every agent ComfyUI job shows an approval card, for the owner's own turn too; a refused card
   makes no job.
 - [ ] A batch is one card, one queue place and one wake; one item can be cancelled or redone alone.
-- [ ] A `filename_prefix` with `..` or an absolute path, and a path-reading node, are refused or shown
-  in red before the card; a neighbouring safe prefix passes.
+- [ ] A `filename_prefix` with `..` or an absolute path, and a path-reading node, are refused before
+  the card; a neighbouring safe prefix passes.
+- [ ] A cloud (API) node is named before the card and shown in red on it.
+- [ ] A long job's card shows its expected time prominently, in one approval; a first run of a
+  workflow shows "time unknown" and is treated as long.
+- [ ] After idle (DPC's queue and ComfyUI's `/queue` empty, no batch with items left) DPC stops the
+  ComfyUI it started and releases `external:comfyui-local`; an adopted one is not stopped and gets
+  only `/free`; a batch whose card is let go between items is not stopped mid-batch.
+- [ ] A ComfyUI started by an agent's command is stopped through the registry and replaced by DPC's
+  own, not adopted.
+- [ ] From S1, `run_shell` refuses starting the configured `main.py`; a neighbouring command in the
+  same folder that does not start it runs.
+- [ ] A music job wakes its agent once from core (S2b).
 - [ ] The Music Player's lists show no `image` or `video` take; nothing is written under
   `~/.dpc/music/generated/` for them.
 - [ ] A restart with a job running ends it as music does (`review` or `failed` "interrupted by
@@ -421,14 +475,14 @@ Two options rejected outright, and the six forks the reviews raised, each with i
 Paths under `dpc-client/core/dpc_client_core/` unless they start with `docs/`.
 
 - `managers/comfyui_card.py` — the runner side of the adapter; the outside-jobs watch (D7).
-- A new supervisor module for ComfyUI (D1; name in Open Question 12), registered as a subsystem in
-  the process registry and on ADR-046's allow-list.
+- A new supervisor module for ComfyUI (D1; names in Open Question 13), registered as a subsystem
+  in the process registry and on ADR-046's allow-list.
 - `settings.py` and the Background Models window — the `[comfyui]` install keys (D1).
 - `music/jobs.py`, `music/job_schemas.py` — `media_kind` and batch items (D0, before S2).
 - `music/library.py`, `music/schemas.py`, `music/provenance.py` — the library layer (S3).
 - `dpc_agent/tools/comfyui.py` — the new tools and the removals (D2-D5).
 - `dpc_agent/tools/core.py` — the one wake (D4).
-- `dpc_agent/tools/shell.py` — D6.
+- `dpc_agent/tools/shell.py` — D6 (the `main.py` refusal in S1, the POST refusal in S2d).
 - `dpc_agent/tools/chat_files.py` and the chat UI — video takes in the chat (D5).
 - `firewall.py` — the profile migration (D4).
 - UI: the ComfyUI approval card; the Music Player's `media_kind == audio` filter.
@@ -441,13 +495,13 @@ Each slice runs the full core suite before it is called green, and states what w
 
 | Slice | What | Closes | Live check |
 |---|---|---|---|
-| S1 | D1: supervised ComfyUI, install settings, adopt-not-kill, restart and crash rules | DPC-CANNOT-START-OR-STOP-ITS-COMFYUI-INSTANCE-SO-AN-AGENT-STARTS-IT-THROUGH-RUN-SHELL-AT-THE-COST-OF-APPROVALS | an agent's first ComfyUI call starts it with no approval; a restart stops it within the grace; an adopted one survives |
+| S1 | D1: supervised ComfyUI, install settings, idle stop, adopt-not-kill (an agent command's ComfyUI replaced), restart and crash rules; D6's `run_shell` refusal of the configured `main.py` | DPC-CANNOT-START-OR-STOP-ITS-COMFYUI-INSTANCE-SO-AN-AGENT-STARTS-IT-THROUGH-RUN-SHELL-AT-THE-COST-OF-APPROVALS | an agent's first ComfyUI call starts it with no approval; it stops after idle and starts again on the next call; a restart stops it within the grace; an adopted one survives; `run_shell` starting `main.py` is refused |
 | S2.0 | D0 job layer: `media_kind`, batch items; music unchanged | — | a music job is made, run and kept as before; a store written before the field opens |
 | S2a | D2: `comfyui_capabilities` | — | Forge builds a graph from it without reading `/object_info` through the shell |
-| S2b | D3 and D4's job life: propose, the card, the wake; firewall migration; descriptions and `DPC_AGENT_COMFYUI.md` | AGENT-TOOLS-ARE-OFFERED-IN-ANY-TURN-CLASS-SO-A-PEER-CAN-MAKE-THE-OWNERS-AGENT-RUN-COMFYUI-JOBS-ON-THE-OWNERS-GPU (its ComfyUI part) | Forge renders a batch of stills through one approval and is woken once |
-| S2c | D4: cancel, wait, Stop; `comfyui_progress` and `comfyui_diagnose` folded | COMFYUI-PROGRESS-BLOCKS-ABOUT-66-S-A-CALL-AND-GIVES-ONLY-QUEUE-REMAINING-COUNTS | one item of a batch cancelled, the rest finish; a Stop cancels a queued job only |
-| S2d | D6, only after S2b is seen live | RUN-SHELL-RUNS-AN-AGENTS-SCRIPT-THAT-POSTS-TO-COMFYUI-SO-ITS-JOBS-STILL-SKIP-THE-CARD-QUEUE | Forge's script is refused with the pointer; a script reading `/queue` runs |
-| S3 | D5: library layer, takes, provenance, keep or discard, `comfyui_list_takes`, video in the chat | CHAT-POST-FILE-REFUSES-EVERY-VIDEO-FILE-SO-A-RENDERED-CLIP-CANNOT-REACH-THE-CHAT; THE-COMFYUI-WAKE-MESSAGE-SHOWS-THE-PERSON-THE-AGENTS-RAW-TEXT-AND-NO-LINKS-TO-THE-FINISHED-FILES | a still and a clip are takes with provenance; the Music Player shows neither; a clip posted into the chat plays |
+| S2b | D3 and D4's job life: propose, the card with the expected time and the long-job rule, the wake; music's `check_back` moved onto core's wake; firewall migration; descriptions and `DPC_AGENT_COMFYUI.md` | AGENT-TOOLS-ARE-OFFERED-IN-ANY-TURN-CLASS-SO-A-PEER-CAN-MAKE-THE-OWNERS-AGENT-RUN-COMFYUI-JOBS-ON-THE-OWNERS-GPU (its ComfyUI part) | Forge renders a batch of stills through one approval and is woken once; a long batch's card shows its time; a music job wakes its agent once from core |
+| S2c | D4: cancel, wait, Stop; `comfyui_progress` and `comfyui_diagnose` folded | COMFYUI-PROGRESS-BLOCKS-ABOUT-66-S-A-CALL-AND-GIVES-ONLY-QUEUE-REMAINING-COUNTS | one item of a batch cancelled, the rest finish; a Stop mid-batch lets the running item finish and cancels the items not yet started |
+| S2d | D6's POST refusal, only after S2b is seen live | RUN-SHELL-RUNS-AN-AGENTS-SCRIPT-THAT-POSTS-TO-COMFYUI-SO-ITS-JOBS-STILL-SKIP-THE-CARD-QUEUE | Forge's script is refused with the pointer; a script reading `/queue` runs |
+| S3 | D5: library layer, takes, provenance, keep or discard, `comfyui_list_takes`, video in the chat; the conversion inside the job and `comfyui_convert` removed | CHAT-POST-FILE-REFUSES-EVERY-VIDEO-FILE-SO-A-RENDERED-CLIP-CANNOT-REACH-THE-CHAT; THE-COMFYUI-WAKE-MESSAGE-SHOWS-THE-PERSON-THE-AGENTS-RAW-TEXT-AND-NO-LINKS-TO-THE-FINISHED-FILES | a still and a clip are takes with provenance; the Music Player shows neither; a clip posted into the chat plays |
 
 Outside the slices: the 17:07 swap call-back and the Strata line (D7) are fixes of their own;
 THE-COMFYUI-CARD-COORDINATOR-CAN-KEEP-THE-CARD-FOREVER-LET-IT-GO-DURING-A-RENDER-AND-MISS-A-STOP
@@ -459,7 +513,7 @@ Open Question 7. S1 lessens, but does not close, the two `run_shell` approval ca
 ## Open Questions
 
 1. ~~Which wake stays~~ **Decided (#236):** core's wake for both players; a long job is agreed
-   through a toast naming its time.
+   through a toast naming its time (what the toast is: Open Question 14).
 2. ~~The batch shape~~ **Decided (#237):** batch items.
 3. **A non-local `[comfyui] api_url`** under `comfyui_propose_job` (Zcode #220: `comfyui_submit`
    reaches one today, `comfyui.py:981`, `:1050-1051`): accept it with the card and the job record,
@@ -491,15 +545,30 @@ Open Question 7. S1 lessens, but does not close, the two `run_shell` approval ca
     providers use it) and `allow_api_nodes`; "saved workflow" and "named inputs" (the main recipe)
     and "raw graph" (the expert path); the takes folder `~/.dpc/media/generated/`. Reused, not
     new: "batch item" (already `comfyui_submit`'s word), "provenance record" (`mp.provenance/1`,
-    in place of the draft's "passport", which is not a project word). — Mike.
+    in place of the draft's "passport", which is not a project word). — Mike. **S1's names**
+    (the subsystem `comfyui_server`; the `[comfyui]` keys `install_dir`, `python`, `extra_args`):
+    proposed for acceptance with the ADR, since S1 creates them (Anti #242); the rest stay open
+    until their slice.
+14. **What the long job's "toast" is** (#236; Zcode #243). Today a toast in DPC is a 5-second
+    message with no buttons (`ui/src/lib/components/Toast.svelte`), and an approval is a card in
+    the window and in Telegram that closes after 60 s without an answer. Example: Forge proposes
+    22 clips for about 5 hours while the person is still awake.
+    - (a) The same single approval card; for a long job it does not close by itself and shows
+      the time large ("about 5 h of the card"); when the window is not in focus, a toast with a
+      sound leads to the card. Good: no second surface, Telegram works as now. Bad: the card has
+      to learn to live longer than 60 s for long jobs.
+    - (b) A new toast with Approve and Reject buttons on it. Good: more visible. Bad: a second
+      approval door to build and test separately, and the two doors can drift apart.
+
+    Zcode's and CC's pick: (a), which is also the "one approval, not two" of D4. — Mike decides.
 
 ## Authors
 
 - **Mike** — direction and decisions (CC session and DPC Project #167, #173, #185, #215, #222,
-  #228-#230, #232)
+  #228-#230, #232, #235-#238, #241)
 - **CC** — analysis, draft, revision
-- **Zcode** — review (#219-#221)
-- **Anti** — review (#231)
+- **Zcode** — review (#219-#221), final review (#243)
+- **Anti** — review (#231), final review (#242)
 
 ## References
 
@@ -517,7 +586,7 @@ Open Question 7. S1 lessens, but does not close, the two `run_shell` approval ca
   Player); DPC-HAS-NO-BOOK-READER-WHERE-A-PERSON-AND-AN-AGENT-READ-A-BOOK-TOGETHER-OVER-THE-DPC-LIBRARY
 - `9044c641` — the outside-jobs watch and hold, `comfyui_submit` batch, `[comfyui] api_url`
 - `9731f9f0`, `dab81267` — this record's first draft and the Video Player note
-- DPC Project group chat, 2026-12-12: #181-#185 (the bypass options and decisions), #214-#232 (this
-  review); the 17:06 and 17:07 observations are on
+- DPC Project group chat, 2026-12-12: #181-#185 (the bypass options and decisions), #214-#243 (this
+  review, Mike's answers and the final reviews); the 17:06 and 17:07 observations are on
   RUN-SHELL-RUNS-AN-AGENTS-SCRIPT-THAT-POSTS-TO-COMFYUI-SO-ITS-JOBS-STILL-SKIP-THE-CARD-QUEUE and
   AN-AGENT-POSTS-WORKFLOWS-STRAIGHT-TO-THE-COMFYUI-HTTP-API-THROUGH-RUN-SHELL-SO-ITS-JOBS-SKIP-THE-CARD-QUEUE
