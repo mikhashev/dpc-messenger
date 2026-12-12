@@ -2321,6 +2321,21 @@ async def stop_local_engine(alias: str, timeout: Optional[float] = None) -> bool
     return stopped
 
 
+def local_engine_alias_of(pid: int) -> Optional[str]:
+    """The alias whose local engine child (configured or still draining) is `pid`, or None:
+    what a person's Kill of a `strata` or `llamacpp_server` row of the Agent map hands to
+    `stop_local_engine`. A draining child whose alias a new one took again is not named:
+    `stop_local_engine` would stop the new one."""
+    active = dict(_ACTIVE_SUPERVISORS)
+    supervisors = list(active.items())
+    supervisors += [(alias, pair[0]) for alias, pair in list(_RETIRING.items()) if alias not in active]
+    for alias, supervisor in supervisors:
+        proc = getattr(supervisor, "_proc", None)
+        if proc is not None and getattr(proc, "pid", None) == pid and proc.returncode is None:
+            return alias
+    return None
+
+
 @on_the_owner_loop
 async def stop_local_engine_with_live_saved(
     alias: str, timeout: Optional[float] = None,

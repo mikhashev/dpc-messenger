@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -209,10 +210,29 @@ def _kill_process_tree(
             pass
 
 
+# Every supervisor built in this process, so a person's Kill of a `model_child` row of the Agent
+# map finds the one that holds the pid (`supervisor_holding`). Weak: a supervisor its owner dropped
+# is not kept alive by this list.
+_SUPERVISORS: "weakref.WeakSet[ModelChild]" = weakref.WeakSet()
+_SUPERVISORS_LOCK = threading.Lock()
+
+
+def supervisor_holding(pid: int) -> Optional["ModelChild"]:
+    """The supervisor whose live child process is `pid`, or None."""
+    with _SUPERVISORS_LOCK:
+        supervisors = list(_SUPERVISORS)
+    for child in supervisors:
+        if child.holds_pid(pid):
+            return child
+    return None
+
+
 class ModelChild:
     """Supervises one idle-exiting background model child process over framed pipes."""
 
     def __init__(self, config: ChildConfig) -> None:
+        with _SUPERVISORS_LOCK:
+            _SUPERVISORS.add(self)
         self.config = config
         self._clock = config.clock
         self._lock = threading.RLock()
@@ -410,6 +430,19 @@ class ModelChild:
     def cancel(self) -> None:
         """Cancel running/queued calls immediately by killing the child tree (ADR-055 D2/D6)."""
         self.stop(stop_kind="cancelled", force=True)
+
+    def holds_pid(self, pid: int) -> bool:
+        """Whether `pid` is this supervisor's child process and it has not ended."""
+        with self._lock:
+            state = self._state
+            return state is not None and state.pid == pid and not state.ended
+
+    def stop_by_hand(self) -> bool:
+        """A person's Kill from the Agent map: kill the child tree now, with no shutdown frame
+        and no grace, the registry entry ending `stopped` with `ui_stop`; a call running or
+        queued fails with `ChildDiedError` (its owner's path for a stopped child). The next call
+        starts a new child. False when no child runs."""
+        return self._stop_impl(stop_kind="ui_stop", force=True)
 
     def shutdown(self) -> None:
         """Orderly backend shutdown stop."""

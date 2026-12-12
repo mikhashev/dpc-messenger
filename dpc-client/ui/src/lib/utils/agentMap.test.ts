@@ -21,7 +21,10 @@ import {
     formatBytes,
     formatMb,
     formatRun,
+    canKill,
     isAgentProcess,
+    killOutcome,
+    killWarning,
     pickSelected,
     processDetail,
     processKey,
@@ -611,5 +614,58 @@ describe('an expanded process', () => {
         ]));
         expect(more.system[0].key).toBe(ended.key);
         expect(more.system[0].details).toHaveLength(2);
+    });
+});
+
+describe('a live process row carries a Kill', () => {
+    it('a live row of the System branch and of an agent carries it; an ended one does not', () => {
+        const m = build({}, listing([
+            proc({ pid: 43300, launcher: 'model_child', launcher_kind: 'subsystem', agent_id: null,
+                   conversation_id: null, command: 'model_child:whisper:turbo-cpu' }),
+            proc({ pid: 200 }),
+            proc({ pid: 201, started_at: iso(300), ended_at: iso(200), exit_reason: 'exited', exit_code: 0 }),
+        ]));
+        const live = m.system.find(s => s.alive)!;
+        expect(live.details[0].killable).toBe(true);
+        expect(live.details[0].pid).toBe(43300);
+        const ark = m.agents.find(a => a.agent_id === 'agent_ark')!;
+        expect(ark.processes.find(p => p.pid === 200)!.detail.killable).toBe(true);
+        expect(ark.processes.find(p => p.pid === 201)!.detail.killable).toBe(false);
+    });
+
+    it('never on the backend\'s own pid, and a row whose listing gives no backend pid still has it', () => {
+        expect(canKill(proc({ pid: 34292 }), 34292)).toBe(false);
+        expect(canKill(proc({ pid: 34293 }), 34292)).toBe(true);
+        expect(canKill(proc({ pid: 34292 }), null)).toBe(true);
+        expect(canKill(proc({ pid: 34292, ended_at: iso(1), exit_reason: 'exited' }), null)).toBe(false);
+        const m = build({}, listing([proc({ pid: 34292, launcher: 'browser', launcher_kind: 'subsystem', agent_id: null })]));
+        expect(m.system[0].details[0].killable).toBe(false);
+    });
+
+    it('the armed Kill says what follows, by the process\'s owner', () => {
+        const sub = (launcher: string) => killWarning({ launcher, launcher_kind: 'subsystem' });
+        expect(sub('model_child')).toMatch(/model is unloaded/);
+        expect(sub('strata')).toMatch(/Stop engine/);
+        expect(sub('llamacpp_server')).toBe(sub('strata'));
+        expect(sub('yue2_server')).toMatch(/music job running on it fails/);
+        expect(sub('acestep_server')).toBe(sub('yue2_server'));
+        expect(sub('browser')).toMatch(/everything it started/);
+        expect(killWarning({ launcher: 'run_shell', launcher_kind: 'tool' })).toMatch(/turn goes on/);
+    });
+
+    it('after the kill the line names the ended record, or why it was not killed', () => {
+        const ended = proc({ ended_at: iso(0), exit_reason: 'stopped', stop_kind: 'ui_stop' });
+        expect(killOutcome(43300, { status: 'success', process: ended }))
+            .toEqual({ text: 'pid 43300 killed: stopped · ui_stop', failed: false });
+        expect(killOutcome(43300, { status: 'error', reason: 'own_process', message: 'pid 43300 is the backend\'s own process' }))
+            .toEqual({ text: 'pid 43300 not killed: pid 43300 is the backend\'s own process', failed: true });
+        expect(killOutcome(43300, { status: 'error' }).text).toBe('pid 43300 not killed: the backend gave no reason');
+        expect(killOutcome(43300, false).failed).toBe(true);
+    });
+
+    it('the map asks kill_process with the row\'s pid and start time, after a second press', () => {
+        expect(mapSrc).toMatch(/sendCommand\('kill_process', \{ pid: d\.pid, started_at: d\.startedAt \}\)/);
+        expect(mapSrc).toMatch(/if \(killArmed !== d\.key\) \{[^}]*killArmed = d\.key;[^}]*return;/s);
+        expect(mapSrc).toMatch(/Confirm kill/);
     });
 });

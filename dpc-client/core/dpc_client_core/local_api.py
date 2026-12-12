@@ -193,6 +193,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     # The process registry (ADR-046 point 8): what runs now, who started it
     "list_processes",
     "get_process_command",
+    # A person's Kill of one live process row of the Agent map, through its owner (process_commands.py)
+    "kill_process",
     "set_shell_memory_limit",
     # The peer cache by name, for the sidebar's cached-peers list (never the address)
     "list_cached_peers",

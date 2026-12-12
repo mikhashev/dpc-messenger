@@ -6,7 +6,8 @@
   default. Processes have no push event, so the open map reads list_processes
   on open, every PROCESS_POLL_MS and on each agent_turn_updated; a closed or
   minimised map reads nothing, and restoring it reads at once. Every line is
-  built in utils/agentMap.ts.
+  built in utils/agentMap.ts. Each live process row carries a Kill (kill_process), armed by a
+  first press and done by a second; the backend ends the process through its owner.
 
   The Card block under the memory bars is the GPU card's queue (ADR-052): who holds it
   since when, and who waits, in order, with the lease's own estimate. It reads
@@ -35,6 +36,7 @@
     SYSTEM_OPEN_BY_DEFAULT,
     buildAgentMap,
     buttonSummary,
+    killOutcome,
     pickSelected,
     plural,
     toggleExpanded,
@@ -296,6 +298,41 @@
     if (cardStopArmed === h.client) cardStopArmed = null;
   }
 
+  // A live process row's Kill (kill_process): armed by the first press, done by the second, as the
+  // card holder's Stop. The backend ends it through its owner; the row then shows the ended record,
+  // and the line under the System branch or the PROCESSES table says what came of it.
+  type KillWhere = 'system' | 'agent';
+  let killArmed = $state<string | null>(null);
+  let killBusy = $state<string | null>(null);
+  let killNote = $state<{ where: KillWhere; text: string; failed: boolean } | null>(null);
+
+  async function runKill(d: MapProcessDetail, where: KillWhere, event?: Event) {
+    if (killBusy) return;
+    if (killArmed !== d.key) {
+      logAction('process_kill', String(d.pid), event, 'arm');
+      killArmed = d.key;
+      killNote = null;
+      return;
+    }
+    logAction('process_kill', String(d.pid), event);
+    killArmed = null;
+    killBusy = d.key;
+    try {
+      const r: any = await sendCommand('kill_process', { pid: d.pid, started_at: d.startedAt });
+      killNote = { where, ...killOutcome(d.pid, r) };
+    } catch (e: any) {
+      killNote = { where, ...killOutcome(d.pid, { status: 'error', message: e?.message || String(e) }) };
+    } finally {
+      killBusy = null;
+      untrack(refresh);
+    }
+  }
+
+  function cancelKill(d: MapProcessDetail, event?: Event) {
+    logAction('process_kill_cancel', String(d.pid), event);
+    if (killArmed === d.key) killArmed = null;
+  }
+
   async function takeOutWaiter(w: CardWaiterLine, event?: Event) {
     if (cardBusyKey || w.arrival === null) return;
     logAction('card_take_out', `${w.where}:${w.client}:${w.arrival}`, event);
@@ -473,6 +510,37 @@
       </dl>
     {/if}
   </div>
+{/snippet}
+
+{#snippet killControl(d: MapProcessDetail, where: KillWhere)}
+  {#if d.killable}
+    <div class="kill-line">
+      {#if killArmed === d.key}
+        <span class="limit-warning small">Kill pid {d.pid}? {d.killWarning}</span>
+        <button
+          type="button"
+          class="limit-button kill-button"
+          disabled={killBusy !== null}
+          onclick={(e) => runKill(d, where, e)}
+        >Confirm kill</button>
+        <button type="button" class="limit-button" disabled={killBusy !== null} onclick={(e) => cancelKill(d, e)}>Cancel</button>
+      {:else}
+        <button
+          type="button"
+          class="limit-button kill-button"
+          disabled={killBusy !== null}
+          title="End this process (a second press confirms)"
+          onclick={(e) => runKill(d, where, e)}
+        >{killBusy === d.key ? 'Killing…' : 'Kill'}</button>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet killResult(where: KillWhere)}
+  {#if killNote?.where === where}
+    <div class="small {killNote.failed ? 'limit-error' : 'muted'}" role="status">{killNote.text}</div>
+  {/if}
 {/snippet}
 
 <svelte:window onkeydown={handleKeydown} onresize={refit} />
@@ -703,6 +771,7 @@
             </div>
             {#if systemOpen}
               <div class="system-branch">
+                {@render killResult('system')}
                 {#each map.system as s}
                   <div class="twig">
                     <div class="twig-line short"></div>
@@ -722,6 +791,7 @@
                         </span>
                         <span class="muted tiny">{s.line}</span>
                       </div>
+                      {#if s.alive && s.details.length === 1}{@render killControl(s.details[0], 'system')}{/if}
                       {#if expanded.has(s.key)}
                         <div class="system-details">
                           {#each s.details as d (d.key)}
@@ -782,6 +852,7 @@
               {#if map.finishedCapNote}
                 <span class="muted small">{map.finishedCapNote}</span>
               {/if}
+              {@render killResult('agent')}
               {#if selected.processes.length > 0}
                 <div class="table-scroll">
                   <div class="proc-table">
@@ -810,6 +881,7 @@
                           <span>{p.commit}</span>
                           <span class="end {p.endTone}">{p.end}</span>
                         </div>
+                        {@render killControl(p.detail, 'agent')}
                         {#if expanded.has(p.key)}
                           <div class="proc-detail">{@render commandDetail(p.detail)}</div>
                         {/if}
@@ -1024,7 +1096,11 @@
     cursor: pointer;
   }
   .limit-button:disabled { opacity: 0.5; cursor: default; }
+  /* Kill is red, as the agent's Kill is (AgentProgressCollapsible .kill-btn). */
+  .limit-button.kill-button { background: #991b1b; color: #fff; border-color: #f87171; }
+  .limit-button.kill-button:hover:not(:disabled) { background: #7f1d1d; }
   .card-action-warn { border-color: #d29922; color: #f0c674; }
+  .kill-line { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; padding: 2px 0 0; }
   .limit-warning { color: #d29922; }
   .limit-error { color: #f5a5a5; }
 

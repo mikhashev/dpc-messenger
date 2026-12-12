@@ -1688,34 +1688,114 @@ class ProcessRegistry:
         if not origin.agent_id or not origin.turn_id:
             return []
         self.note_kill_of_turn(origin.turn_id)
-        if kill_tree is None:
-            kill_tree = _kill_tree_of
-
-        def kill(target: Any) -> str:
-            return _kill_what_it_left(target) or kill_tree(target)
-
         shielded = own_and_ancestor_pids()
         ended: List[ProcessEntry] = []
         turn = (_bounded(origin.agent_id), _bounded(origin.conversation_id), _bounded(origin.turn_id))
         for entry in self.open_entries("tool"):
             if (entry.agent_id, entry.conversation_id, entry.turn_id) != turn or entry.pid in shielded:
                 continue
-            cwd = self._cwd_of(entry.pid)
-            handle = self.handle_of(entry.pid)
-            verdict = self._kill_command(entry, kill, wait_s, ended, reason="stopped", stop="ui_stop")
-            if verdict is not None and handle is not None:
-                _answer_the_waiting_call(handle, verdict)
-            if _something_was_killed(verdict) and _is_git(entry):
-                self._warn_of_index_lock(entry, cwd)
+            self._kill_one_by_hand(entry, kill_tree or _kill_tree_of, wait_s, ended)
         return ended
+
+    def _kill_one_by_hand(
+        self, entry: ProcessEntry, kill_tree: Callable[[Any], str], wait_s: float, ended: List[ProcessEntry],
+    ) -> Optional[str]:
+        """A person's kill of one entry, `stopped` with `ui_stop`: the Kill's (`stop_commands_of`)
+        and the Agent map's (`kill_by_hand`). A command whose root has exited while its call waits
+        loses what it left too, the waiting call is answered, a killed git's lock is named."""
+        if entry.launcher_kind == "tool":
+            def kill(target: Any) -> str:
+                return _kill_what_it_left(target) or kill_tree(target)
+        else:
+            kill = kill_tree
+        cwd = self._cwd_of(entry.pid)
+        handle = self.handle_of(entry.pid)
+        verdict = self._kill_command(entry, kill, wait_s, ended, reason="stopped", stop="ui_stop")
+        if verdict is not None and handle is not None and entry.launcher_kind == "tool":
+            _answer_the_waiting_call(handle, verdict)
+        if _something_was_killed(verdict) and _is_git(entry):
+            self._warn_of_index_lock(entry, cwd)
+        return verdict
+
+    # -- a person's Kill of one row of the Agent map ------------------------------------
+
+    def open_entry_of(
+        self,
+        pid: Any,
+        started_at: Any,
+        *,
+        probe: Callable[[int, Optional[float]], str] = probe_identity,
+    ) -> Tuple[Optional[ProcessEntry], str, str]:
+        """The open entry a person asked to kill, by `pid` and `started_at` as `list_processes`
+        returns them: (the entry, "", "") or (None, reason, message). Never the backend's own pid
+        or an ancestor's, never a pid the registry does not hold open, never a pid that now
+        belongs to another process. A command whose root has exited while its call waits is
+        still given (what it left can be killed through its handle). Never raises."""
+        if isinstance(pid, bool) or not isinstance(pid, int) or not isinstance(started_at, str) or not started_at:
+            return None, "no_entry", "pid must be a whole number and started_at the entry's start time"
+        if pid in own_and_ancestor_pids():
+            return None, "own_process", f"pid {pid} is the backend's own process or one of its ancestors; it is never killed"
+        found = [e for e in self.entries() if e.pid == pid and e.started_at == started_at]
+        if not found:
+            return None, "no_entry", f"no process {pid} started at {started_at} is in the process registry"
+        if not found[-1].is_open:
+            done = found[-1]
+            how = done.exit_reason or "ended"
+            if getattr(done, STOP_FIELD):
+                how = f"{how} · {getattr(done, STOP_FIELD)}"
+            return None, "ended", f"process {pid} has already ended ({how})"
+        with self._lock:
+            entry = self._open.get(pid)
+            live = self._live.get(pid)
+        if entry is None or entry.started_at != started_at:
+            return None, "ended", f"process {pid} has already ended"
+        handle = live.handle if live is not None else None
+        try:
+            identity = probe(entry.pid, entry.start_time)
+        except Exception as exc:
+            return None, "unreadable", f"process {pid} could not be checked ({type(exc).__name__}: {exc})"
+        if identity == "other":
+            return None, "other_process", f"pid {pid} now belongs to another process; nothing is killed"
+        if identity == "gone" and not (entry.launcher_kind == "tool" and handle is not None):
+            return None, "not_running", (f"process {pid} is no longer running; its entry closes when "
+                                         f"its owner ({entry.launcher}) sees it end")
+        if identity == "unverifiable" and handle is None:
+            return None, "unverifiable", (f"process {pid} has no recorded start time to check against "
+                                          "and the backend holds no handle on it, so it is not killed")
+        return entry, "", ""
+
+    def kill_by_hand(
+        self,
+        pid: Any,
+        started_at: Any,
+        *,
+        kill_tree: Optional[Callable[[Any], str]] = None,
+        probe: Callable[[int, Optional[float]], str] = probe_identity,
+        wait_s: float = 2.0,
+    ) -> Tuple[Optional[ProcessEntry], str, str]:
+        """A person's Kill of one entry from the Agent map, through the registry itself: the
+        tree is killed and the entry ends `stopped` with `ui_stop` (`_kill_one_by_hand`, the
+        Kill's own kill). For an agent's command, a process whose owner no longer holds it, or a
+        subsystem with no owner to ask. Returns (the entry as it stands after, the kill's
+        verdict, "") or (None, reason, message) as `open_entry_of` refuses; the entry is still
+        open when the process lives on. Call it off the event loop (it waits up to `wait_s`)."""
+        entry, reason, message = self.open_entry_of(pid, started_at, probe=probe)
+        if entry is None:
+            return None, reason, message
+        ended: List[ProcessEntry] = []
+        verdict = self._kill_one_by_hand(entry, kill_tree or _kill_tree_of, wait_s, ended)
+        if verdict is None:
+            return None, "ended", f"process {pid} ended before the kill"
+        after = [e for e in self.entries() if e.pid == entry.pid and e.started_at == entry.started_at]
+        return (after[-1] if after else entry), str(verdict), ""
 
     def _kill_command(
         self, entry: ProcessEntry, kill_tree: Callable[[Any], str], wait_s: float, ended: List[ProcessEntry],
         reason: str = "backend_stop", stop: Optional[str] = None,
     ) -> Optional[str]:
         """Announce, kill, record what the kill did; returns its verdict, None when
-        it had already ended. The orderly stop's, `cancel_by_agent`'s and
-        `stop_commands_of`'s one path.
+        it had already ended. The orderly stop's, `cancel_by_agent`'s,
+        `stop_commands_of`'s and `kill_by_hand`'s one path.
 
         The entry says the stop only when the process is gone and the kill reached
         something, and only then is it in `ended`. A process that lives has no end: the

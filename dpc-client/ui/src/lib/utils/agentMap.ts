@@ -112,10 +112,14 @@ export interface MapProcessDetail {
     live: boolean;
     /** What the card says about the cut: it differs for a live and a finished process. */
     cutNote: string;
-    /** With `startedAt`, what `get_process_command` is asked for. */
+    /** With `startedAt`, what `get_process_command` and `kill_process` are asked for. */
     pid: number;
     startedAt: string | null;
     fields: DetailField[];
+    /** True while the process runs and is not the backend's own: the row carries a Kill. */
+    killable: boolean;
+    /** What the armed Kill says will follow, by who owns the process (`killWarning`). */
+    killWarning: string;
 }
 
 export interface MapProcess {
@@ -452,9 +456,44 @@ export function processKey(p: ProcessEntry): string {
     return `${p.pid}@${p.start_time ?? p.started_at ?? ''}`;
 }
 
+/** The music engines' launchers (`acestep_server`, `yue2_server`): stopped as the card holder's Stop does. */
+const MUSIC_ENGINE_LAUNCHERS = ['acestep_server', 'yue2_server'];
+/** The local engines' launchers: stopped as Stop engine does. */
+const LOCAL_ENGINE_LAUNCHERS = ['strata', 'llamacpp_server'];
+
+/** What the armed Kill says will follow, by who owns the process: the backend's `kill_process`
+ *  goes through that owner (process_commands.py). */
+export function killWarning(p: Pick<ProcessEntry, 'launcher' | 'launcher_kind'>): string {
+    if (p.launcher_kind === 'tool') {
+        return 'The command and what it started are killed; the agent\'s call gets the kill as its answer and the turn goes on.';
+    }
+    if (p.launcher === 'model_child') return 'The model is unloaded; its next use starts a new model child and loads it again.';
+    if (LOCAL_ENGINE_LAUNCHERS.includes(p.launcher)) {
+        return 'The engine is stopped as Stop engine does: a running generation finishes first.';
+    }
+    if (MUSIC_ENGINE_LAUNCHERS.includes(p.launcher)) return 'The engine is stopped; a music job running on it fails.';
+    return 'The process and everything it started are killed.';
+}
+
+/** A live entry that is not the backend's own pid: its row carries a Kill. The backend refuses
+ *  any other pid as well; this only keeps the button off a row it would refuse. */
+export function canKill(p: ProcessEntry, backendPid: number | null | undefined): boolean {
+    return !p.ended_at && (backendPid == null || p.pid !== backendPid);
+}
+
+/** The line after a Kill: the end the row now shows (`stopped · ui_stop`), or why it was not killed. */
+export function killOutcome(pid: number, answer: any): { text: string; failed: boolean } {
+    if (answer === false || answer == null) return { text: `pid ${pid} not killed: not connected to the backend.`, failed: true };
+    if (answer.status === 'success' && answer.process) {
+        return { text: `pid ${pid} killed: ${endLabel(answer.process)}`, failed: false };
+    }
+    return { text: `pid ${pid} not killed: ${answer.message || 'the backend gave no reason'}`, failed: true };
+}
+
 /** The entry's fields that are set, under their own names, in a fixed order. A field
  *  the entry does not carry (null, empty or absent) is left out, not printed as a dash. */
-export function processDetail(p: ProcessEntry, chatOf: (id: string | null) => string): MapProcessDetail {
+export function processDetail(p: ProcessEntry, chatOf: (id: string | null) => string,
+                              backendPid: number | null = null): MapProcessDetail {
     const chat = chatOf(p.conversation_id);
     const rows: Array<[string, string | number | null | undefined]> = [
         ['launcher', p.launcher],
@@ -490,6 +529,8 @@ export function processDetail(p: ProcessEntry, chatOf: (id: string | null) => st
         fields: rows
             .filter(([, v]) => v !== null && v !== undefined && v !== '')
             .map(([label, v]) => ({ label, value: String(v) })),
+        killable: canKill(p, backendPid),
+        killWarning: killWarning(p),
     };
 }
 
@@ -500,11 +541,12 @@ export function toggleExpanded(expanded: ReadonlySet<string>, key: string): Set<
     return next;
 }
 
-function processRow(p: ProcessEntry, chatOf: (id: string | null) => string, nowMs: number): MapProcess {
+function processRow(p: ProcessEntry, chatOf: (id: string | null) => string, nowMs: number,
+                    backendPid: number | null = null): MapProcess {
     const alive = !p.ended_at;
     return {
         key: processKey(p),
-        detail: processDetail(p, chatOf),
+        detail: processDetail(p, chatOf, backendPid),
         pid: p.pid,
         command: p.command || p.launcher,
         chat: chatOf(p.conversation_id),
@@ -541,7 +583,8 @@ function endsSummary(ended: ProcessEntry[]): string {
     return [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([label, n]) => `${n} ${label}`).join(', ');
 }
 
-function systemItems(entries: ProcessEntry[], chatOf: (id: string | null) => string, nowMs: number): MapSystemItem[] {
+function systemItems(entries: ProcessEntry[], chatOf: (id: string | null) => string, nowMs: number,
+                     backendPid: number | null = null): MapSystemItem[] {
     const byLauncher = new Map<string, ProcessEntry[]>();
     for (const p of entries) {
         const list = byLauncher.get(p.launcher) ?? [];
@@ -564,7 +607,7 @@ function systemItems(entries: ProcessEntry[], chatOf: (id: string | null) => str
                 name: `${label} · pid ${p.pid}`,
                 line: parts.join(' · '),
                 alive: true,
-                details: [processDetail(p, chatOf)],
+                details: [processDetail(p, chatOf, backendPid)],
             });
         }
         const ended = list.filter(e => !!e.ended_at);
@@ -681,7 +724,7 @@ export function buildAgentMap(input: {
         const procs = (agentProcs.get(row.agent_id) ?? [])
             .filter(p => inAgentWindow(p, nowMs))
             .sort(byAliveThenNewest)
-            .map(p => processRow(p, chatOf, nowMs));
+            .map(p => processRow(p, chatOf, nowMs, listing?.backend_pid ?? null));
         return {
             agent_id: row.agent_id,
             name: row.name || row.agent_id,
@@ -700,7 +743,7 @@ export function buildAgentMap(input: {
         .map(x => x.a);
 
     const systemEntries = processes.filter(p => !isAgentProcess(p));
-    const system = systemItems(systemEntries, chatOf, nowMs);
+    const system = systemItems(systemEntries, chatOf, nowMs, listing?.backend_pid ?? null);
     const systemAlive = systemEntries.filter(p => !p.ended_at).length;
     const vram = systemEntries.filter(p => !p.ended_at && p.peak_vram_mib != null)
         .reduce((sum, p) => sum + (p.peak_vram_mib ?? 0), 0);
