@@ -143,8 +143,11 @@ in is offered to an agent.**
       spawn takes an entry in ADR-046's allow-list.
     - DPC passes `--listen 127.0.0.1 --port <the port of [comfyui] api_url>` itself and refuses
       `--listen` and `--port` in the extra arguments; it supervises only a loopback address.
-    - **Idle is `POST /free`, not a process stop** (Zcode #220, Anti #231): models leave the card
-      after `[comfyui] idle_unload_s`, as today; the process stops at backend shutdown.
+    - **Decided (#235): idle stops the process.** A start takes about a minute, which is quick, so
+      after `[comfyui] idle_unload_s` with nothing queued (5 min or less) DPC stops the ComfyUI it
+      started, and the next job starts it again; the reviewers' `/free`-only proposal (Zcode #220,
+      Anti #231) is not taken, since Mike does not use ComfyUI's window (#228). An adopted
+      ComfyUI is never stopped (below): for it idle stays `POST /free`.
     - **A backend restart with a job running behaves as music does:** the engine is stopped with
       the music engines' grace (15 s, `music/engine_base.py:84`, `:901`, Zcode); at the next start
       a job with finished items goes to `review`, one without to `failed` "interrupted by
@@ -181,7 +184,7 @@ in is offered to an agent.**
       the inputs, resolution and frames, the models, any cloud node, the expected time and the
       card cost. For 22 clips: "22 × clip_fl2va, 1344×768, 192-226 frames, models …, about 5 h of
       the card" (CC #225).
-    - **A batch** (Anti #231, in place of music's `variants`, Zcode #220): **one approval card,
+    - **Decided (#237): a batch** (Anti #231, in place of music's `variants`, Zcode #220): **one approval card,
       one place in the queue limits, N batch items accepted or cancelled each on its own, the
       card taken again between items, and one wake when the batch ends.** `variants` are tries of
       one song of which one is kept; a batch is N different shots, of which 21 may be kept and
@@ -209,13 +212,19 @@ in is offered to an agent.**
     - Refused: no job is made.
 - **D4. The job's life is the music job's**, in the shared job layer (D0).
   - **Decided (ADR-051 D48): Stop cancels the turn's queued jobs; a running one goes on.**
+    **Decided (#238), for a batch:** the running item finishes and the batch's items not yet
+    started are cancelled.
     ComfyUI already does this (`cancel_comfyui_jobs_of_stopped_turn` cancels queued jobs only,
     read by CC); Mike's #167 kept the existing behaviour ("it was meant so, I think").
   - **Proposed:**
-    - **One wake mechanism: core wakes the agent when its job or batch ends** (ComfyUI's today,
-      `dpc_agent/tools/core.py:2649-2663`); music's ETA-based `check_back` (ADR-051 D49, which
-      named "a wake from core" as the later step) moves onto it with the job layer. Open
-      Question 1.
+    - **Decided (#236): one wake mechanism, core wakes the agent when its job or batch ends**
+      (ComfyUI's today, `dpc_agent/tools/core.py:2649-2663`); music's ETA-based `check_back`
+      (ADR-051 D49, which named "a wake from core" as the later step) moves onto it with the job
+      layer.
+    - **Decided (#236): a long job is agreed explicitly.** The expected time is known roughly, so
+      a job or batch over a threshold is approved through a toast that says plainly how long it
+      will run ("about 5 h of the card"), so the person knows it will be long and can, for
+      example, go to sleep; the threshold is a setting (Proposed).
     - **Cancel by id**, and only the agent's own jobs (ADR-051 D46). On a ComfyUI without
       cancel by id, `/interrupt` is sent only while the running prompt is this job's.
     - **Long jobs:** the main path is the wake; `comfyui_wait` keeps the self-wait rule (ADR-051
@@ -449,16 +458,14 @@ Open Question 7. S1 lessens, but does not close, the two `run_shell` approval ca
 
 ## Open Questions
 
-1. **Which wake stays** (D4): core's wake on the job's end for both players (CC's pick), or music's
-   `check_back` beside it. — Mike.
-2. **The batch shape** (D3): batch items (CC's pick, Anti #231), music's `variants` (Zcode #220), or
-   N jobs. — Mike.
+1. ~~Which wake stays~~ **Decided (#236):** core's wake for both players; a long job is agreed
+   through a toast naming its time.
+2. ~~The batch shape~~ **Decided (#237):** batch items.
 3. **A non-local `[comfyui] api_url`** under `comfyui_propose_job` (Zcode #220: `comfyui_submit`
    reaches one today, `comfyui.py:981`, `:1050-1051`): accept it with the card and the job record,
    with no supervision and no card lease, marked "remote" on the card (CC's pick); or refuse until
    Open Question 10. — Mike.
-4. **Idle**: `/free` only (CC's pick, both reviewers), or also stop the process after a long idle,
-   now that Mike does not use ComfyUI's window (#228). — Mike.
+4. ~~Idle~~ **Decided (#235):** stop the process after 5 min idle or less; a start takes a minute.
 5. **Cloud (API) nodes**: how the person allows them (a setting, or per job on the card), default
    off. — Mike.
 6. **Saved workflows**: where the shared folder lives, how a workflow declares its named inputs,
@@ -474,8 +481,8 @@ Open Question 7. S1 lessens, but does not close, the two `run_shell` approval ca
 10. **Remote ComfyUI on another node** (as ADR-054 for music): out of scope here. — Mike, later.
 11. **The minimum ComfyUI version** (cancel by id, `/object_info/{node_class}`): read from
     upstream at S2a. — CC proposes, Mike approves.
-12. **Stop on a running batch**: by D48 a running job goes on; for a batch of hours, should Stop
-    also cancel its items not yet started (CC's pick) — Mike.
+12. ~~Stop on a running batch~~ **Decided (#238):** the running item finishes, the items not yet
+    started are cancelled.
 13. **The new names** (proposals; `rg --no-ignore` on 2026-12-12 found none of them in the code
     or the GLOSSARY): `media_kind` with `audio`, `image`, `video`; `comfyui_capabilities`,
     `comfyui_propose_job`, `comfyui_cancel_job`, `comfyui_list_takes`; the approval's `task_type`
