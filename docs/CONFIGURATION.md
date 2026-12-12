@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 175 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 176 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -977,6 +977,7 @@ An empty default means the key is written blank and the feature stays off until 
 | `poll_interval_s` | `60` | How often the music library re-reads its watched folders, in seconds (ADR-051; polling, no OS file events) |
 | `stream_port` | `9996` | The loopback port the player reads track bytes from (ADR-051 N8, 127.0.0.1 only, token-guarded). The app's CSP media-src names 9996, so another port also needs tauri.conf.json changed and the app rebuilt |
 | `stream_ranges_linux` | `true` | Whether the Linux player asks the track stream for HTTP Range (true, default) or a plain whole-file 200 (false). Range since 2026-12-12: a 51 MB 24-bit FLAC did not play on Linux without it, and with it the duration and forward seeks were right (Mike, DPC Project #116, #122); false is the older mode. Windows and macOS always use Range |
+| `peer_result_hold_h` | `24` | Hours a peer's music call stays held on this node once it is no longer running (ADR-054 D5, D7): an output the peer did not take, or a failure, so the same request is answered again and never run twice. A positive number; a bad value falls back to 24 with a warning |
 | `lrclib_enabled` | `true` | Allow the explicit "Find on LRCLIB" lookup (sends artist, title, album and duration to lrclib.net); false hides it. The automatic lyrics chain never goes online |
 | `default_engine` | `yue2` | Default music generation engine for new jobs (yue2 or acestep) |
 | `auto_align_lyrics` | `true` | Align generated vocal takes' known lyrics to audio with local Whisper when available (writes synced .lrc + library lyrics) |
@@ -2226,9 +2227,16 @@ bounds the call itself; nothing waits under it. The owner always goes first: a S
 owner's own job needing the engine, ends a running call, and the peer is told
 `cancelled_by_owner` (try again later), not that the engine failed. On the peer's side a
 variant refused as busy is tried again three times, 30 s apart, before its job fails.
-The output is sent to the peer and deleted here when the peer confirms it, or when the send
-fails; nothing of the call is kept. Lyrics transcription for a peer goes through
-`transcription`, not here.
+The output is sent to the peer and deleted here when the peer confirms it or cancels the call.
+An output the peer did not take (it left, the send failed, no confirmation came) and a call
+that failed are held for `[music] peer_result_hold_h` in `config.ini` (hours, default 24): a
+peer that asks again with the same request gets that output or that failure, and the engine
+never runs twice for one request. Once the engine runs, a peer that leaves no longer stops
+the call; one that leaves while the call still waits for the card drops it. A call cut by a
+restart of this node is held as failed `owner_restarted` and not run again; what is past its
+hold goes at the next start, or when a request meets it. What is held is the output file and
+a record of the call: its request, state, and for an output its passport and media fields.
+Lyrics transcription for a peer goes through `transcription`, not here.
 
 ### Who may send this node a file
 

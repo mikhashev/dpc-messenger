@@ -1130,7 +1130,7 @@ class MusicCommandsMixin:
             self._music_runner_instance.start()
         except Exception:
             logger.exception("music: the job runner did not start")
-        # ADR-054 D5: no peer's call is live at a start, so nothing in the door's folder is.
+        # ADR-054 D5, D7: no peer's call is live at a start; one left running is owner_restarted.
         coordinator = getattr(self, "p2p_coordinator", None)
         if coordinator is not None and hasattr(coordinator, "sweep_music_calls"):
             await asyncio.to_thread(coordinator.sweep_music_calls)

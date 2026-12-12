@@ -4,8 +4,8 @@ The peer's job runs on the peer; its yue2.cpp step is one typed call per variant
 node. The owner's door checks the proved key first, then the firewall `music` section for the step
 and its adapters, then that the card is free for a guest (Amendment 2: refused at once, never
 queued), one call per peer, and rebuilds the engine request itself (D3). The output travels as a
-WAV in hash-checked chunks with a passport; the owner deletes its copy on the peer's ACK, and on a
-failed send. The peer's take carries `computed_on`, a licence computed from its own table, and the
+WAV in hash-checked chunks with a passport; the owner deletes its copy on the peer's ACK or cancel,
+and holds it otherwise (S3, tests/test_a_music_call_is_held_and_fetched_again_but_never_run_twice.py). The peer's take carries `computed_on`, a licence computed from its own table, and the
 owner's word beside it as `asserted_by`. One served row on the owner, one consumed row on the peer.
 
 Two coordinators talk through a fake network that delivers every message as its own task, as the
@@ -99,9 +99,19 @@ class Net:
         else:
             await getattr(coord, ROUTES[cmd])(sender, payload)
 
-    async def settle(self):
+    async def settle(self, within_s: float = 120.0):
+        # Bounded: a message exchange that never ends fails here with what is still running, instead
+        # of hanging the suite (once in a full run, 2026-12-12).
+        deadline = asyncio.get_running_loop().time() + within_s
+        rounds = 0
         while self.tasks:
-            await asyncio.gather(*list(self.tasks), return_exceptions=True)
+            rounds += 1
+            left = deadline - asyncio.get_running_loop().time()
+            if left <= 0:
+                pending = "\n".join(f"{t!r}: {t.get_stack(limit=8)!r}" for t in self.tasks)
+                raise AssertionError(f"the net did not settle in {within_s:g} s ({rounds} rounds, "
+                                     f"{len(self.sent)} messages); still running:\n{pending}")
+            await asyncio.wait(list(self.tasks), timeout=left)
 
     def commands(self, who=None):
         return [m["command"] for w, m in self.sent if who is None or w == who]
@@ -464,7 +474,10 @@ def test_the_card_is_free_for_a_peer_only_with_no_owner_waiting_and_no_busy_or_u
 
 
 @pytest.mark.asyncio
-async def test_the_owners_copy_is_deleted_when_the_send_fails_and_the_peers_job_fails_with_a_reason(two_nodes):
+async def test_the_owners_copy_goes_when_the_peer_gives_up_after_a_failed_send_and_its_job_fails_with_a_reason(
+        two_nodes):
+    # The send fails, so the owner holds the output (S3); the peer, still connected, hears nothing,
+    # gives up at its bound and cancels, and the cancel deletes the held copy.
     n = two_nodes
     n.net.drop = lambda who, message: who == OWNER and message["command"] == "MUSIC_MEDIA_CHUNK"
     n.peer_node.runner._remote_engine = lambda node: RemoteMusicEngine(n.peer, node, wait_s=3.0)
@@ -474,6 +487,8 @@ async def test_the_owners_copy_is_deleted_when_the_send_fails_and_the_peers_job_
         done = await n.peer_node.wait_for(job["id"])
         await n.net.settle()
         assert done["state"] == js.FAILED and "did not finish the call within" in done["state_reason"]
+        await n.net.settle()
+        assert n.net.commands(PEER).count("MUSIC_CALL_CANCEL") == 1
         assert PeerCallFolder(n.owner_home).entries() == []
         assert n.net.payloads("MUSIC_CALL_ACK") == []
         assert n.peer_node.store.list_takes(job["id"]) == []
@@ -483,12 +498,14 @@ async def test_the_owners_copy_is_deleted_when_the_send_fails_and_the_peers_job_
 
 
 def test_the_door_folder_is_swept_at_a_start_and_a_neighbouring_file_goes_too(tmp_path):
+    # A folder with no record belongs to no call; the held calls are S3's sweep tests.
     folder = PeerCallFolder(tmp_path)
-    call = folder.new()
+    call = folder.for_call(PEER, "call-1")
+    call.mkdir(parents=True)
     (call / "output.wav").write_bytes(b"RIFF")
     (folder.root / "stray.part").write_bytes(b"x")
-    assert folder.sweep() == 2 and folder.entries() == []
-    assert PeerCallFolder(tmp_path / "never-made").sweep() == 0
+    assert folder.sweep(3600.0) == (2, 0) and folder.entries() == []
+    assert PeerCallFolder(tmp_path / "never-made").sweep(3600.0) == (0, 0)
 
 
 # -- the peer: what it accepts and what it builds --------------------------------------------------
@@ -889,7 +906,13 @@ async def test_the_peer_hears_cancelled_by_owner_when_the_owner_stops_the_engine
             n.rig.yue2._proc.kill()
         done = await n.peer_node.wait_for(job["id"])
         assert done["state"] == js.FAILED and done["state_reason"] == f"node Studio box: {reason}"
-        assert PeerCallFolder(n.owner_home).entries() == []
+        await n.net.settle()
+        # The failure is held, with no output, for the same request asked again (S3).
+        [entry] = PeerCallFolder(n.owner_home).entries()
+        held = PeerCallFolder(n.owner_home).root / entry
+        record = PeerCallFolder.read_record(held)
+        assert record["state"] == "failed" and f"({record['class']})" in reason
+        assert sorted(p.name for p in held.iterdir()) == ["call.json"]
     finally:
         await _stopped(n)
 
@@ -1096,30 +1119,40 @@ async def test_an_engine_stopped_while_the_backend_shuts_down_is_owner_restarted
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("leaves", [True, False], ids=["owner-leaves", "owner-stays"])
-async def test_the_peer_gives_up_a_call_at_once_when_the_owner_disconnects(tmp_path, leaves):
+@pytest.mark.parametrize("back", [None, "same-connection", "new-connection"])
+async def test_the_peer_waits_for_an_owner_that_disconnects_and_asks_again_once_it_is_back(tmp_path, back):
+    # S3 replaces the interim rule of 41e1a7b2 (give up at once): the owner finishes a running call
+    # and holds its output, so the peer waits within its bound and asks again by the same request.
     coord, svc = make_coordinator(peers={OWNER: ProvedConnection(OWNER)})
-    sent = asyncio.Event()
+    peers = svc.p2p_manager.peers
+    sent = []
 
-    async def send(_to, _message):
-        sent.set()
+    async def send(_to, message):
+        if OWNER not in peers:
+            raise ConnectionError("the owner left")
+        sent.append(message)
+        if message["command"] == "MUSIC_CALL_REQUEST" and len(sent) == 1:
+            asyncio.get_running_loop().create_task(owner_side(message["payload"]["request_id"]))
     svc.p2p_manager.send_message_to_peer = send
 
-    async def owner_side():
-        await sent.wait()
-        if leaves:
-            del svc.p2p_manager.peers[OWNER]
-    side = asyncio.create_task(owner_side())
-    loop = asyncio.get_running_loop()
-    t0 = loop.time()
-    answer = await coord.request_music_call(OWNER, kind="yue2.synth", params={}, seed=1, variant=1,
-                                            dest=tmp_path / "out.part", timeout_s=3.0 if leaves else 1.5)
-    await side
-    if leaves:
-        assert answer["status"] == "error" and "disconnected during the call" in answer["error"]
-        assert loop.time() - t0 < 2.5               # not the whole bound
+    async def owner_side(rid):
+        await coord.handle_music_call_status(OWNER, {"request_id": rid, "status": "running"})
+        held = peers.pop(OWNER)
+        if back is not None:
+            await asyncio.sleep(1.3)            # longer than one poll of the peer's wait
+            peers[OWNER] = held if back == "same-connection" else ProvedConnection(OWNER)
+    dest = tmp_path / "out.part"
+    answer = await coord.request_music_call(OWNER, kind="yue2.synth", params={"style": "x"}, seed=7, variant=2,
+                                            dest=dest, timeout_s=3.0)
+    assert answer["status"] == "error" and "did not finish the call within 3 s" in answer["error"]
+    requests = [m["payload"] for m in sent if m["command"] == "MUSIC_CALL_REQUEST"]
+    if back is None:
+        assert requests and len(requests) == 1
+        assert "MUSIC_CALL_CANCEL" not in [m["command"] for m in sent]      # no connection to send it on
     else:
-        assert answer["status"] == "error" and "did not finish the call within" in answer["error"]
+        assert len(requests) == 2 and requests[0] == requests[1]           # the same request, the same id
+        assert [m["command"] for m in sent].count("MUSIC_CALL_CANCEL") == 1  # given up while connected
+    assert not dest.exists() and coord._music_calls_out == {}
 
 
 # -- ADR-054 S3: the peer cancels its call (MUSIC_CALL_CANCEL) -----------------------------------------

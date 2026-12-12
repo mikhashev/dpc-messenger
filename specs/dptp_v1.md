@@ -3743,8 +3743,9 @@ applies and lists the receiver. A frame without `group_id` is only logged.
 
 A peer runs its music jobs on its own node and may call another node's music engines one
 step at a time (ADR-054). v1.19 carries the capability probe: which steps the other node
-shares with this one. v1.20 adds one call end to end (below); v1.21 lets the peer cancel it.
-Re-fetch and the other steps are later versions.
+shares with this one. v1.20 adds one call end to end (below); v1.21 lets the peer cancel it,
+holds an output the peer did not take, and answers a repeated request from its call. The other
+steps are later versions.
 
 #### MUSIC_CAPABILITIES_REQUEST
 
@@ -3839,8 +3840,8 @@ the sender gives up after its timeout (10 s by default) and shows no steps for t
 
 A peer's job runs on the peer; one of its model-backed steps is one call to the owner's node
 (ADR-054 S2). v1.20 carries one call end to end, for the step `yue2.synth` only: the request,
-its status, the output's passport and media, and the peer's acknowledgement. Cancel,
-idempotency across a restart, re-fetch and the other steps are a later version.
+its status, the output's passport and media, and the peer's acknowledgement. v1.21 adds the
+cancel, the hold and the repeated request (below); the other steps are a later version.
 
 ```
 peer                                   owner
@@ -3848,7 +3849,7 @@ peer                                   owner
  | <------------------- MUSIC_CALL_STATUS |  running (or not_allowed / busy / failed, and the call ends)
  | <------------------- MUSIC_CALL_RESULT |  passport + media {media_id, bytes, sha256, chunks}
  | <-------------- MUSIC_MEDIA_CHUNK x N  |  data lane, never a chat line
- | MUSIC_CALL_ACK ----------------------> |  received / rejected: the owner deletes its copy
+ | MUSIC_CALL_ACK ----------------------> |  received: the owner deletes its copy; else it is held (v1.21)
 ```
 
 #### MUSIC_CALL_REQUEST
@@ -3890,7 +3891,24 @@ it), else `busy` at once with "the owner's GPU is busy, try again later" (the ca
 in the card queue); no other call of this sender in flight, else `busy`; then the params,
 else `failed` with `class` `invalid_params`. The call runs under the owner's card lease as a
 peer's request, bounded by `music.peer_wait_s` (default 1800 s). The owner logs no lyrics, style
-or params and keeps no job, take or record of the call.
+or params and keeps no job or take of the call.
+
+**The same `request_id` again (v1.21):** checked after the proof and the `music` section (the
+permission is read again every time) and before the free card. The owner keeps each call it
+admitted by sender and `request_id` while it runs and, once it ends, for `[music]
+peer_result_hold_h` hours (default 24): an output the peer did not take (no ACK, `rejected`, the
+send failed, the peer gone) and a `failed` status, with its class and words. A repeated request
+for a call still running answers `running` and starts nothing; for a done call the owner sends
+MUSIC_CALL_RESULT and the chunks again from the first (the same `media`), with no engine and no
+second usage row; for a failed call the same `failed` status. The engine never runs twice for one
+`request_id`. A call the owner's restart cut is `failed` with `class` `owner_restarted`, never run
+again; a done output survives the restart and is served. A call past its hold, or taken (ACK
+`received`) or cancelled, is forgotten: the same `request_id` then is a new call. A peer that
+leaves while its call waits for the card drops the call; once the engine runs, the call finishes
+and its output is held. **The peer**, when the owner disconnects during a call, waits within its
+own bound and, once the owner is back on a proved key, sends the same MUSIC_CALL_REQUEST again
+(same `request_id`, `kind`, `params`, `seed`, `variant`), dropping whatever of the output had
+arrived: a transfer cut part-way is fetched again from the start.
 
 ---
 
@@ -3931,7 +3949,8 @@ holder) and checked for private data before it is sent; `licence` is the owner's
 own table. `media`: the output as the engine wrote it (`format` `wav`, wav24), its size, the
 sha256 of those bytes (the passport's `engine_output.sha256`), and how it is cut.
 
-**Receiver (the peer):** takes it only as the answer to its own call to that node, refuses a
+**Receiver (the peer):** takes it only as the answer to its own call to that node (once per
+delivery; a delivery after the peer asked again is taken afresh), refuses a
 passport over the provenance size cap or one that fails its own privacy check, and media out of
 bounds (over 256 MiB, a chunk count that does not match), answering MUSIC_CALL_ACK `rejected`.
 It computes the take's licence from its own table and the names in the passport; the owner's
@@ -3962,8 +3981,9 @@ of range, repeated or of the wrong length is ignored or ends the call (`rejected
 
 **Fields:** `status`: `received` (the bytes match `media.sha256`) or `rejected`; `sha256`: what the
 peer computed. **Receiver (the owner):** only from a proved key, only for that sender's own call.
-The owner deletes its copy on either answer, and also when the send fails or no ACK arrives within
-120 s: v1.20 holds no output for a later fetch.
+On `received` the owner deletes its copy. On `rejected`, when the send fails, or when no ACK
+arrives within 120 s, v1.21 holds the output for `peer_result_hold_h` and sends it again to a
+repeated request (above); a v1.20 owner deleted it in every case.
 
 **Older nodes:** a v1.19 node logs MUSIC_CALL_REQUEST as an unknown command and does not answer; the
 peer's call ends at its own bound.
@@ -3978,8 +3998,8 @@ peer's call ends at its own bound.
 cancelled the job, or the peer's own bound (`peer_wait_s` of its side) passed. Not sent when the
 connection is gone. **Receiver (the owner):** only from a proved key, only for that sender's own
 call; the engine job is cancelled at the call's next check (about every half second), no status
-is sent, an ACK it waits for ends as refused, and its copy is deleted. A cancel for another call or
-after the call ended is ignored. **Older nodes:** a v1.20 node logs it as an unknown command and the
+is sent, an ACK it waits for ends as refused, and its copy is deleted; a cancel for a held call
+deletes it. A cancel for another call, or for a call the owner no longer has, is ignored. **Older nodes:** a v1.20 node logs it as an unknown command and the
 call runs to its end; its output then waits 120 s for an ACK that does not come.
 
 **Source:** `dpc_protocol/protocol.py` (`create_music_call_*`, `create_music_media_chunk`);
@@ -4537,6 +4557,14 @@ DPTP is designed to be extensible. New commands can be added by:
   held, an engine start the owner cannot afford now answers `busy`, and a call stopped while the
   owner shuts down fails with class `owner_restarted`. **Additive:** an older owner ignores the
   cancel and finishes the call.
+- **§3.19 the same `request_id` again** (ADR-054 S3) — the owner keeps each admitted call by sender
+  and `request_id`, and holds an output not taken and a failure for `[music] peer_result_hold_h`
+  (24 h): a repeated request answers `running`, sends the output again from the first chunk, or
+  repeats the failure, and never runs the engine twice; a call cut by the owner's restart is
+  `failed` `owner_restarted`. Once the engine runs, a peer that leaves no longer stops the call.
+  The peer, when the owner disconnects mid-call, asks again with the same request once the owner
+  is back, and fetches the output from the start. **Additive:** a v1.20 owner runs a repeated
+  request as a new call (it kept nothing), and a v1.20 peer gives up when the owner disconnects.
 
 ### v1.20 (December 2026)
 - **§3.19 MUSIC_CALL_REQUEST, MUSIC_CALL_STATUS, MUSIC_CALL_RESULT, MUSIC_MEDIA_CHUNK,

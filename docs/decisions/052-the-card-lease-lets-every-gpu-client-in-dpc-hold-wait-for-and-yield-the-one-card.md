@@ -3621,6 +3621,8 @@ engines.
 
 ## Amendment, 2026-12-11 — a guest class for music, the lease ETA and the engine busy gate
 
+**Not taken (Mike, DPC Project #76 and #140, 2026-12-12).** A peer's music call is served the way the other shared resources already are: the owner's work on the owner's node goes first, a peer runs only on a free card and is refused at once with "the owner's GPU is busy" otherwise, as an inference peer is (ADR-054 Amendment 2). No guest class, admission rule, lease ETA or busy gate is built for it. The text below is kept as the record of the option considered; Zcode's review of it (#74) is not folded in, and its findings apply only if this option is ever reopened.
+
 **Status: proposed — for review. Nothing here is built.** Mike chose option (a) on 2026-12-11 (DPC
 Project #64): this amendment, which ADR-054 Q7 requires, is reviewed before ADR-054 S2 is coded. It
 covers the three preconditions Q7 names: generic guest classes with a typed compatibility key (Zcode

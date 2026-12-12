@@ -377,7 +377,9 @@ S2-S4 do (an amendment to ADR-052 L13 adding the music guest class).
   "shows, stores and logs none of" (`firewall.py:1763`, ADR-041 D7 amendment 2026-09-14);
   an engine log may still hold request text (**Assumption**, not read in engine code).
 - What the door does keep, for idempotency (D7): `request_id`, peer id, call kind, state,
-  output file name and hash, timestamps; no content; removed with the output.
+  output file name and hash, timestamps; no content; removed with the output. **Changed by
+  Amendment 3 below**: a held output keeps its passport beside it; the sweep runs at startup
+  and on lookup, not on a timer.
 
 ### D6. Ledger: one row per call
 
@@ -527,7 +529,7 @@ minutes; it is left to the owner (Q7).
   times on the transcription response; DPTP doc bump.
 - `firewall.py`: the `music` section (`steps`, `adapters`) and `can_request_music`.
 - `p2p_coordinator.py`: the music door (proof first, firewall, typed rebuild, status,
-  cancel, idempotency store, media, ack) and its sweep (startup + timer).
+  cancel, idempotency store, media, ack) and its sweep (startup + lookup, Amendment 3).
 - `managers/card_lease.py` and ADR-052: **amendment** for a long-guest class (Q7-A, also used
   by Q7-B).
 - `music/runner.py`, `music/engine_base.py`: the music-compute line shared with the door
@@ -563,7 +565,9 @@ Each slice runs the full core suite before it is called green.
 
 S2 built 2026-12-11: DPTP v1.20 `MUSIC_CALL_*` and `MUSIC_MEDIA_CHUNK`, `yue2.synth` only, admitted onto a free card per Amendment 2; with Amendment 1.
 
-S2's lease preconditions (Q7: the music guest class, the lease ETA, the engine busy gate) are drafted in [ADR-052, Amendment 2026-12-11](052-the-card-lease-lets-every-gpu-client-in-dpc-hold-wait-for-and-yield-the-one-card.md#amendment-2026-12-11--a-guest-class-for-music-the-lease-eta-and-the-engine-busy-gate) (proposed, for review; Mike's option (a), DPC Project #64).
+S3 in part, 2026-12-12: status, peer cancel (DPTP v1.21 `MUSIC_CALL_CANCEL`), idempotency, the hold and re-fetch for `yue2.synth`, per Amendment 3; the other D1 rows (acestep generate, cover, same style, repaint, describe, judge) and media in are still to build.
+
+S2's lease preconditions (Q7: the music guest class, the lease ETA, the engine busy gate) are drafted in [ADR-052, Amendment 2026-12-11](052-the-card-lease-lets-every-gpu-client-in-dpc-hold-wait-for-and-yield-the-one-card.md#amendment-2026-12-11--a-guest-class-for-music-the-lease-eta-and-the-engine-busy-gate) (not taken: Mike, DPC Project #140, 2026-12-12; a peer is refused at once while the card is busy, as Amendment 2 says).
 
 ## Open Questions
 
@@ -619,8 +623,26 @@ refuses at once with "the owner's GPU is busy, try again later" and the peer ret
 guest waits in the card queue, so Q7's load rule, the lease ETA and the compatibility key are not
 needed for S2. The ADR-052 amendment of 2026-12-11 (guest class, ETA, busy gate) stays
 **proposed** and is built only if these refusals get in the way in use (option B); Zcode's review
-of it (#74) is to be folded into its text before then. Q1's limits that still apply: one
+of it (#74) is to be folded into its text before then. Mike, #140 (2026-12-12): the option is not taken; remote music is served as the other shared resources are, and the amendment is marked so without folding #74. Q1's limits that still apply: one
 concurrent call per peer; `peer_wait_s` and the 24 h hold apply to the call once admitted.
+
+
+## Amendment 3 (2026-12-12): a held output keeps its passport
+
+Mike's call (DPC Project #136), on CC's option (a) in #135. To answer the same `request_id`
+again with the output, the door needs the output's passport, and the passport carries what went
+into the engine: the peer's lyrics and style. D5's "no content" is narrowed: the call's record
+(`call.json` in the call's folder, `music/peer_calls.py`) holds the passport and the media
+description beside the held WAV, at the same trust level as the WAV itself, and goes with it:
+on the peer's ACK, on a peer cancel, or when the hold ends. A failed call keeps its record
+(class and text, no passport, no output) for the hold, so a repeat gets the same refusal. A
+record left `running` by a restart becomes `failed: owner_restarted` at the next start and is
+never run again. The sweep runs at startup and on every lookup of a call; there is no timer, so
+an expired record stays on disk until the next start or the next request for it.
+
+Rejected: (b) the passport in memory only, which loses the output on an owner restart and makes
+the peer spend the card again; (c) the passport encrypted under a key held in memory, which is
+(b) after a restart with more code.
 
 ## Authors
 

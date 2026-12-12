@@ -6,8 +6,10 @@ the job's typed params, the seed and the variant (D3): they are checked with the
 rebuilt here with this node's own builder (`runner.build_yue2_body`), so the peer never names a
 model file, a step count, a batch size or an adapter split. What goes out is the engine's WAV and
 a passport (`provenance.build_passport`). Everything of a call lives in one folder this module
-owns (`PeerCallFolder`, D5): removed when the peer acknowledges the output, when the send fails,
-and at every start (S2 keeps no call across a restart; the 24 h hold and re-fetch are S3).
+owns (`PeerCallFolder`, D5), found by the peer and the request id, with the call's record: removed
+when the peer acknowledges the output or cancels; an output the peer did not take, and a failure,
+are held for `[music] peer_result_hold_h`, so the same request id is answered again and never runs
+twice (D7, S3).
 
 Words sent to the peer never carry an engine's own message or log tail: those can hold paths
 (`engine_base.with_log_tail`). The reason is logged here; the peer gets the failure class.
@@ -16,10 +18,13 @@ Words sent to the peer never carry an engine's own message or log tail: those ca
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import math
+import os
 import shutil
-import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Tuple
 
@@ -45,6 +50,14 @@ MEDIA_MAX_BYTES = 256 * 1024 * 1024
 # How long the door waits for the peer's MUSIC_CALL_ACK after the last chunk.
 ACK_WAIT_S = 120.0
 FOLDER_NAME = "peer_calls"
+# The call's record in its folder, and its states (ADR-054 D5, D7).
+RECORD_NAME = "call.json"
+CALL_RUNNING, CALL_DONE, CALL_FAILED = "running", "done", "failed"
+OUTPUT_NAME = "output.wav"
+# `[music] peer_result_hold_h`: how long a done or failed call is held for the peer to ask again.
+HOLD_H_DEFAULT = 24
+# What a call found running at a start is answered with: it is never run again (D7).
+RESTARTED_TEXT = "the owner's node restarted during the call; it is not run again"
 
 # Failure classes (ADR-054 D7) this version sends.
 NOT_SHARED, INVALID_PARAMS, ENGINE_FAILED, TIMED_OUT, PRIVACY_CHECK, CANCELLED_BY_OWNER, OWNER_RESTARTED = (
@@ -185,7 +198,7 @@ async def _synth_on_a_started_engine(engine: Any, backbone: str, adapters: Any, 
     latents = [(h, s, e) for h, s, e in parts if "application/octet-stream" in h.lower()]
     if len(audio) != 1:
         raise MusicEngineError("engine_failed", f"yue2.cpp returned {len(audio)} audio part(s) for one song")
-    wav = folder / "output.wav"
+    wav = folder / OUTPUT_NAME
     await asyncio.to_thread(copy_range, multipart, audio[0][1], audio[0][2], wav)
     replay: Dict[str, Any] = {}
     if replays:
@@ -211,17 +224,106 @@ def engine_output_of(wav: Path, latent_sha256: Optional[str]) -> Dict[str, Any]:
             "latent_sha256": latent_sha256}
 
 
+def hold_hours_of(raw: Any) -> float:
+    """`[music] peer_result_hold_h` as a positive number of hours, else the default with a warning."""
+    try:
+        value = float(str(raw).strip())
+        if math.isfinite(value) and value > 0:
+            return value
+    except (TypeError, ValueError):
+        pass
+    logger.warning("[music] peer_result_hold_h %r is not a positive number of hours; using %s", raw, HOLD_H_DEFAULT)
+    return float(HOLD_H_DEFAULT)
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _past_its_hold(record: Mapping[str, Any], now: datetime) -> bool:
+    """A call no longer running whose `hold_until` has passed, or is missing or unreadable."""
+    if record.get("state") == CALL_RUNNING:
+        return False
+    try:
+        until = datetime.fromisoformat(str(record.get("hold_until")).replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if until.tzinfo is None:
+        return True
+    return until <= now
+
+
 class PeerCallFolder:
-    """The one folder of the door's calls (D5): a sub-folder per call, named here (never by the
-    peer), removed when the call ends; whatever is left at a start belongs to no call."""
+    """The one folder of the door's calls (D5): a sub-folder per call, named here from the peer and
+    its request id (never a path the peer wrote), holding the call's record (`call.json`) and its
+    output. A call's record is how the same request id is answered again (D7)."""
 
     def __init__(self, dpc_home: Path):
         self.root = music_dir_of(Path(dpc_home)) / FOLDER_NAME
 
-    def new(self) -> Path:
-        path = self.root / uuid.uuid4().hex
-        path.mkdir(parents=True, exist_ok=False)
+    def for_call(self, peer_id: str, request_id: str) -> Path:
+        digest = hashlib.sha256(f"{peer_id}\n{request_id}".encode("utf-8")).hexdigest()
+        return self.root / digest[:32]
+
+    def open_call(self, peer_id: str, request_id: str, kind: str) -> Path:
+        """The call's folder, emptied, with a `running` record."""
+        path = self.for_call(peer_id, request_id)
+        if path.exists():
+            shutil.rmtree(path, ignore_errors=True)
+        path.mkdir(parents=True, exist_ok=True)
+        self.write_record(path, {"request_id": request_id, "peer_id": peer_id, "kind": kind,
+                                 "state": CALL_RUNNING})
         return path
+
+    @staticmethod
+    def write_record(path: Path, record: Mapping[str, Any], now: Optional[datetime] = None) -> Dict[str, Any]:
+        """Write the call's record atomically (a temp file, then `os.replace`)."""
+        out = {**record, "updated_at": _iso(now or datetime.now(timezone.utc))}
+        tmp = path / (RECORD_NAME + ".tmp")
+        tmp.write_bytes(json.dumps(out, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        os.replace(tmp, path / RECORD_NAME)
+        return out
+
+    @staticmethod
+    def read_record(path: Path) -> Optional[Dict[str, Any]]:
+        try:
+            record = json.loads((path / RECORD_NAME).read_bytes().decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        if not isinstance(record, dict) or record.get("state") not in (CALL_RUNNING, CALL_DONE, CALL_FAILED):
+            return None
+        if not isinstance(record.get("peer_id"), str) or not isinstance(record.get("request_id"), str):
+            return None
+        return record
+
+    def hold(self, path: Path, record: Mapping[str, Any], hold_s: float, now: Optional[datetime] = None,
+             **fields: Any) -> Dict[str, Any]:
+        """Write the record as no longer running, held `hold_s` from now; `fields` change it. A failed
+        call keeps no output."""
+        now = now or datetime.now(timezone.utc)
+        out = {**record, **fields, "hold_until": _iso(now + timedelta(seconds=hold_s))}
+        if out.get("state") == CALL_FAILED:
+            for entry in list(path.iterdir()):
+                if entry.name == RECORD_NAME:
+                    continue
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+        return self.write_record(path, out, now)
+
+    def lookup(self, peer_id: str, request_id: str,
+               now: Optional[datetime] = None) -> Optional[Tuple[Path, Dict[str, Any]]]:
+        """`(folder, record)` of this peer's call, or None; a record past its hold is removed and
+        reads as none."""
+        path = self.for_call(peer_id, request_id)
+        record = self.read_record(path)
+        if record is None or record["peer_id"] != peer_id or record["request_id"] != request_id:
+            return None
+        if _past_its_hold(record, now or datetime.now(timezone.utc)):
+            self.remove(path)
+            return None
+        return path, record
 
     def remove(self, path: Optional[Path]) -> None:
         if path is None:
@@ -230,18 +332,31 @@ class PeerCallFolder:
         if path.exists():
             logger.warning("music call: could not remove the call folder %s", path.name)
 
-    def sweep(self) -> int:
-        """Remove every call folder and file left behind; how many entries went."""
+    def sweep(self, hold_s: float, now: Optional[datetime] = None) -> Tuple[int, int]:
+        """At a start: a call still `running` was cut by the restart and becomes failed
+        `owner_restarted`, held and never run again; a call past its hold, a folder without a
+        readable record and any loose file go. `(entries removed, calls turned owner_restarted)`."""
         if not self.root.is_dir():
-            return 0
-        gone = 0
+            return 0, 0
+        now = now or datetime.now(timezone.utc)
+        gone = restarted = 0
         for entry in list(self.root.iterdir()):
+            record = self.read_record(entry) if entry.is_dir() else None
+            if record is not None and record["state"] == CALL_RUNNING:
+                self.hold(entry, record, hold_s, now, state=CALL_FAILED, error=RESTARTED_TEXT,
+                          **{"class": OWNER_RESTARTED})
+                restarted += 1
+                continue
+            servable = record is not None and (record["state"] != CALL_DONE
+                                               or (entry / str(record.get("output") or "")).is_file())
+            if servable and not _past_its_hold(record, now):
+                continue
             if entry.is_dir():
                 shutil.rmtree(entry, ignore_errors=True)
             else:
                 entry.unlink(missing_ok=True)
             gone += 0 if entry.exists() else 1
-        return gone
+        return gone, restarted
 
     def entries(self) -> list:
         return sorted(p.name for p in self.root.iterdir()) if self.root.is_dir() else []
