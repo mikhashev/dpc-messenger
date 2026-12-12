@@ -1079,7 +1079,8 @@ if not VERB and "--roadmap" not in sys.argv and SNAPSHOT_ON_CLOCK:
 
 def _flag(name, default=None):
     # a flag read here and missing from _VALUE_FLAGS would be refused at the top: fail loudly
-    assert name in _VALUE_FLAGS, f"--{name}= is read but not listed in _VALUE_FLAGS"
+    if name not in _VALUE_FLAGS:   # not an assert: it would vanish under python -O (Zcode #177)
+        raise SystemExit(f"--{name}= is read but not listed in _VALUE_FLAGS")
     for a in sys.argv[1:]:
         if a.startswith(f"--{name}="):
             return a.split("=", 1)[1]
