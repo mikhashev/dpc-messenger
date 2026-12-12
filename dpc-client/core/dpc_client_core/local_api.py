@@ -299,6 +299,9 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "save_history_sync_config",
     "get_hf_config",
     "save_hf_config",
+    # This node's ComfyUI address and its queue watch (Mike, DPC Project #173, #182)
+    "get_comfyui_config",
+    "save_comfyui_config",
     "set_conversation_transcription",
     "get_conversation_transcription",
     "transcribe_audio",
@@ -478,6 +481,7 @@ READ_ONLY_COMMANDS: frozenset = frozenset({
     "get_knowledge_extraction_config",
     "get_history_sync_config",
     "get_hf_config",
+    "get_comfyui_config",
     "get_conversation_transcription",
     "get_groups",
     "get_group_audience",  # ADR-049: asked after every roster change

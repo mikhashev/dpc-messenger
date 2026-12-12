@@ -16,6 +16,8 @@ Responsibilities:
   (the Extract Knowledge action)
 - get/save of [history] reject_unsigned (the record gate, live or synced)
 - get/save of [hf] offline_mode (three states: auto / on / off)
+- get/save of [comfyui] api_url, queue_poll_s and idle_unload_s (Mike, DPC Project #173 and
+  #182: this node's ComfyUI address is set in the UI, beside the background-model keys)
 
 NOT in scope (stays where it is):
 - the readers themselves (the P2P image doors, conversation_monitor, run_service's own
@@ -176,4 +178,36 @@ class FeatureSettingsService:
             return {"status": "error", "message": str(e)}
         except Exception as e:
             logger.error("Error saving hf config: %s", e, exc_info=True)
+            return {"status": "error", "message": str(e)}
+
+    async def get_comfyui_config(self) -> Dict[str, Any]:
+        """The `[comfyui]` keys as their readers resolve them: `api_url` (this node's ComfyUI
+        server, used by every comfyui_* tool and the card coordinator when no api_url is given),
+        `queue_poll_s` and `idle_unload_s` (seconds, 0 = never)."""
+        try:
+            return {"status": "success", **self.settings.get_comfyui_settings()}
+        except Exception as e:
+            logger.error("Error getting comfyui config: %s", e, exc_info=True)
+            return {"status": "error", "message": str(e)}
+
+    async def save_comfyui_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """Save the `[comfyui]` keys. A key left out keeps its stored value; an invalid one is
+        refused with its reason and nothing is written. Each is read at its next use, so no
+        restart is needed."""
+        if not isinstance(config, dict):
+            return {"status": "error", "message": "ComfyUI config must be an object of its config.ini keys."}
+        try:
+            unknown = set(config) - {"api_url", "queue_poll_s", "idle_unload_s", "status"}
+            if unknown:
+                return {"status": "error",
+                        "message": f"Unknown comfyui key(s): {', '.join(sorted(unknown))}"}
+            self.settings.set_comfyui_settings(
+                **{k: v for k, v in config.items() if k != "status"})
+            stored = self.settings.get_comfyui_settings()
+            await self.local_api.broadcast_event("comfyui_config_updated", stored)
+            return {"status": "success", "message": "ComfyUI settings saved successfully", **stored}
+        except ValueError as e:
+            return {"status": "error", "message": str(e)}
+        except Exception as e:
+            logger.error("Error saving comfyui config: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}

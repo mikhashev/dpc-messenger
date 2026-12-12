@@ -506,10 +506,10 @@ Agent-controlled image/video generation via a ComfyUI backend. Opt-in.
 
 | Tool | Description | Default |
 |------|-------------|---------|
-| `comfyui_submit` | Submit a workflow (filename + prompt) to the ComfyUI queue | ⛔ opt-in |
+| `comfyui_submit` | Submit a workflow (filename + prompt), or a batch of graphs in one call, to DPC's card queue for ComfyUI | ⛔ opt-in |
 | `comfyui_check` | Check a submitted job's status | ⛔ opt-in |
 | `comfyui_wait` | Wait for a job to finish (agent-controlled timeout) | ⛔ opt-in |
-| `comfyui_queue_status` | Read the ComfyUI queue status | ⛔ opt-in |
+| `comfyui_queue_status` | Read the ComfyUI queue status, marking DPC's jobs and those not queued through DPC | ⛔ opt-in |
 | `comfyui_progress` | One WebSocket snapshot of progress: step, executing node, s/it and ETA | ⛔ opt-in |
 | `comfyui_convert` | Convert an animated WEBP output to MP4 with ffmpeg (fallback when the workflow has no SaveVideo) | ⛔ opt-in |
 | `comfyui_diagnose` | After a failed job: status, failed node, exception and traceback, optional server log tail | ⛔ opt-in |

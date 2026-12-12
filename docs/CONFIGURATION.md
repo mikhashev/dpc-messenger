@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 176 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 178 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -781,6 +781,8 @@ An empty default means the key is written blank and the feature stays off until 
 | Key | Default | Notes |
 |---|---|---|
 | `idle_unload_s` | `300` | Unload ComfyUI models via POST /free (frees VRAM) after this many idle seconds; 0 = never |
+| `api_url` | `http://127.0.0.1:8188` | This node's ComfyUI server, used when a tool is given no api_url |
+| `queue_poll_s` | `5` | How often DPC reads ComfyUI's queue for jobs not queued through DPC; 0 = never |
 
 #### `[connection]`
 
@@ -1148,6 +1150,20 @@ and starts a card child, which exits when the pass ends or when an owner's reque
 the card. `[memory] embedding_device` keeps its meaning. A child that dies is logged at WARNING
 and started again on the next call; a model not on disk opens the download consent without
 starting a child.
+
+**ComfyUI (`[comfyui]`, Sidebar -> Background Models -> ComfyUI):** `api_url` is this node's
+ComfyUI server (`http://127.0.0.1:8188` by default; `DPC_COMFYUI_API_URL` overrides it). Every
+`comfyui_*` agent tool speaks to it when the call names no `api_url`, so an instance on another
+port is set here once, not passed on every call (Mike, DPC Project #173: no address is
+hardcoded; the code's constant is only this documented default). A tool that cannot reach it
+answers with an error the agent loop marks as one. While `queue_poll_s` is above 0 (`5` s by
+default) and the address is on this machine, DPC reads ComfyUI's `/queue` every that many
+seconds; a job there that DPC did not submit (an agent's own script, curl, ComfyUI's own page)
+makes ComfyUI a busy holder of the card in DPC's card queue, shown on the Agent map's card
+queue as ComfyUI with "N jobs not queued through DPC", so a local model start waits for it or is refused
+instead of loading on top. DPC cannot stop such jobs; when none is left, the hold ends and
+`idle_unload_s` applies as after DPC's own jobs (Mike, DPC Project #182). All three keys are
+read at their next use, without a restart.
 
 *Anything written between the markers above is replaced by
 `tools/config_reference.py`, which builds the tables from the inline comments in

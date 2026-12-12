@@ -195,6 +195,8 @@ def _no_card_claims_cross_tests():
         if comfyui_mod is not None:
             comfyui_mod.reset_comfyui_coordinator_for_tests()
             comfyui_mod.set_comfyui_idle_unload_source(None)
+            comfyui_mod.set_comfyui_api_url_source(None)
+            comfyui_mod.set_comfyui_queue_poll_source(None)
         card_lease._CARD_LEASES.clear()
         card_lease._LEASE_LINE.clear()
         card_lease._YIELDS.clear()

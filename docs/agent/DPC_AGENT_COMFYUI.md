@@ -4,9 +4,15 @@ This document answers the agent's own question "how do I make an image or a vide
 owner's question "what do I have to switch on?". The agent can read this file directly.
 
 ComfyUI is a node-graph image and video generator that runs as its own program on the owner's
-machine. DPC does not start, stop or install it: the owner runs it (the tools expect it at
-`http://127.0.0.1:8188`), and the agent drives it through seven `comfyui_*` tools. Video is made
-the same way as an image, by a workflow that saves a video; there is no separate video tool.
+machine. DPC does not start, stop or install it: the owner runs it (at the address set for this
+node, `[comfyui] api_url`, `http://127.0.0.1:8188` by default), and the agent drives it through
+seven `comfyui_*` tools. Video is made the same way as an image, by a workflow that saves a video;
+there is no separate video tool.
+
+**Queue every render through `comfyui_submit`; never POST to ComfyUI's HTTP API yourself** (a
+script, curl, `run_shell`). Many graphs go in one call as a `batch` (section 3.2). A job you post
+yourself skips DPC's card queue: DPC then finds it in ComfyUI's queue, treats ComfyUI as holding
+the GPU card until it is gone, cannot stop it, and never wakes you for it (section 4).
 
 The tools are in `dpc-client/core/dpc_client_core/dpc_agent/tools/comfyui.py`; the one-line tool
 table is in [DPC_AGENT_GUIDE.md](DPC_AGENT_GUIDE.md#comfyui-tools-phase-1-forge-spike).
@@ -17,7 +23,8 @@ table is in [DPC_AGENT_GUIDE.md](DPC_AGENT_GUIDE.md#comfyui-tools-phase-1-forge-
 
 Every ComfyUI tool is opt-in (`default_enabled=False`), so a fresh agent cannot render anything.
 
-1. Start ComfyUI yourself and check that it answers on `http://127.0.0.1:8188`.
+1. Start ComfyUI yourself and check that it answers. If it listens anywhere but
+   `http://127.0.0.1:8188`, set its address in **Background Models -> ComfyUI** (`[comfyui] api_url`).
 2. In the UI open **Agent Permissions**, pick the agent, **Edit**, and tick the tools under
    **ComfyUI Tools (image/video generation)**. `comfyui_diagnose` is not in that group; it is under
    **Other Registered Tools**. Save. The choice is kept per agent in `~/.dpc/privacy_rules.json`
@@ -25,10 +32,17 @@ Every ComfyUI tool is opt-in (`default_enabled=False`), so a fresh agent cannot 
 3. Put workflow files in `~/.dpc/agents/<agent_id>/comfy-ui-workflows/` (see section 3), or give the
    agent absolute paths.
 
-The only DPC setting is `[comfyui] idle_unload_s` in `config.ini` (default `300`; `0` = never):
-after that many idle seconds DPC asks ComfyUI to unload its models, so the card is free for a
-local LLM again ([CONFIGURATION.md](../CONFIGURATION.md)). There is no setting for the server
-address or the workflows folder; the address is the `api_url` argument of each tool.
+The DPC settings are in **Background Models -> ComfyUI**, mirrored in `config.ini`
+([CONFIGURATION.md](../CONFIGURATION.md)):
+
+- `[comfyui] api_url` (default `http://127.0.0.1:8188`): this node's ComfyUI server. Every tool uses
+  it when a call names no `api_url`; an agent should not pass `api_url` for this node's own server.
+- `[comfyui] queue_poll_s` (default `5`; `0` = never): how often DPC reads ComfyUI's queue for jobs
+  it did not submit (section 4).
+- `[comfyui] idle_unload_s` (default `300`; `0` = never): after that many idle seconds DPC asks
+  ComfyUI to unload its models, so the card is free for a local LLM again.
+
+There is no setting for the workflows folder.
 
 Who is asked: the owner's own requests run as the profile says, with no card. When someone else
 asked for the turn (another person, or an agent of another node), every call goes to the owner as
@@ -40,15 +54,17 @@ an approval card first ([ADR-053](../decisions/053-who-asked-decides-what-an-age
 
 | Tool | Takes | Returns |
 |---|---|---|
-| `comfyui_submit` | `workflow` (file name or absolute path) or `workflow_json` (API-format dict); `prompt`; `save_prefix`; `api_url` | `Queued. prompt_id=... (job_id=...)`, or `Queued for GPU card (job_id=...)` |
+| `comfyui_submit` | `workflow` (file name or absolute path) or `workflow_json` (API-format dict); `prompt`; `save_prefix`; `api_url`; or `batch` (a list of such graphs, at most 64) | `Queued. prompt_id=... (job_id=...)`, or `Queued for GPU card (job_id=...)`; for a batch one line per graph |
 | `comfyui_check` | `prompt_id` (a `prompt_id` or a `comfy_...` `job_id`) | one status line, instantly |
 | `comfyui_wait` | `prompt_id`; `timeout` (30-600 s, default 300) | the final line, or `Still rendering after ...` |
-| `comfyui_queue_status` | none | `running=N, pending=M` and one line per job with its full id |
+| `comfyui_queue_status` | none | `running=N, pending=M (DPC's: A, not queued through DPC: B)`, one line per job with its full id and whose it is, and DPC's jobs still waiting for the card |
 | `comfyui_progress` | `timeout` (3-60 s, default 10) | `step 12/30`, seconds per step and an ETA |
 | `comfyui_diagnose` | `prompt_id` (default: the latest run); `include_logs`; `log_keyword` | status, duration, failed node, exception, traceback |
 | `comfyui_convert` | `input_path` (animated WEBP); `output_path`; `fps`; `codec` | `Done. output=..., frames=..., fps=...` |
 
-Every tool also takes `api_url` (default `http://127.0.0.1:8188`). Note that `comfyui_convert`
+Every tool also takes `api_url`; leave it out for this node's own server (`[comfyui] api_url`).
+A tool that cannot reach ComfyUI answers `⚠️ Error: cannot connect to ComfyUI at <url> ...`, which
+the agent loop counts as an error. Note that `comfyui_convert`
 turns an animated WEBP into an MP4 with ffmpeg; it does not convert workflow formats, whatever an
 older table says. `comfyui_submit` converts a UI-format workflow itself.
 
@@ -99,6 +115,25 @@ On a local server the answer is one of three:
   model, so the render cannot start before you finish your reply.
 
 Submit waits up to 25 s for the render to start and then answers either way. The `job_id` (`comfy_...`) and the `prompt_id` are both accepted by check and wait.
+
+**Many graphs: one call with `batch`.** When you build one graph per shot or per still, do not
+write a script that posts them to ComfyUI; put them all in one `comfyui_submit`:
+
+```
+comfyui_submit {"batch": [
+  {"workflow_json": {...shot 1 graph...}, "save_prefix": "S01"},
+  {"workflow_json": {...shot 2 graph...}, "save_prefix": "S02"},
+  {"workflow": "still_api.json", "prompt": "the harbour at night", "save_prefix": "still_03"}
+]}
+```
+
+Each item takes `workflow` or `workflow_json`, and its own `prompt` and `save_prefix`; at most 64
+items a call (send the rest in a second call). Every item is read and converted first: if one
+fails, nothing is queued and the answer lists what to fix per item. Otherwise each item becomes one
+job in DPC's card queue, handed to ComfyUI one by one, and the answer lists every item's `job_id`
+(and `prompt_id` once sent). You are woken once, when the whole batch (and anything else you
+queued in this chat) has finished, or at once if a job fails. Do not combine `batch` with
+`workflow`, `workflow_json`, `prompt` or `save_prefix` at the top level.
 
 ### 3.3 End the turn; DPC wakes you
 
@@ -168,6 +203,15 @@ one job at a time behind a **card lease** named `external:comfyui-local`:
 - A busy holder is waited for, and the job's `state_reason` names it. `card_status` (on by default)
   shows who holds the card and how much VRAM is free.
 - When the queue has been empty for `idle_unload_s` seconds, DPC unloads ComfyUI's models.
+- **Jobs not queued through DPC.** Anything put into ComfyUI's queue some other way (an agent's
+  script, curl, the owner in ComfyUI's own page) still loads onto the card. While `queue_poll_s` is
+  above 0, DPC reads ComfyUI's queue every that many seconds; while such a job is there, ComfyUI
+  holds the card in DPC's card lease as a busy holder, shown on the Agent map as ComfyUI with
+  "N jobs not queued through DPC". A local model start waits for it or is refused instead of
+  loading on top; DPC never asks ComfyUI to let go then, because it cannot stop those jobs. When
+  none is left the hold ends and the idle unload above applies. `comfyui_queue_status` marks each
+  job `[DPC job comfy_...]` or `[NOT queued through DPC]` and says whether DPC holds the card for
+  them. Your own jobs posted this way get no wake and no `job_id`: use `comfyui_submit`.
 - A job still waiting is cancelled by the person's Stop or Kill of the turn; a running one is left
   alone. If DPC restarts, a job not yet sent is cancelled
   (`Render was not submitted: DPC restarted before ComfyUI submission.`) and a running one is
@@ -175,8 +219,8 @@ one job at a time behind a **card lease** named `external:comfyui-local`:
 
 For an `api_url` that is not this machine there is no lease, no queue and no wake: `comfyui_submit`
 posts straight to that server and answers `Queued. prompt_id=...`; you must `comfyui_wait` or
-`comfyui_check` yourself. On a request of someone who is not the owner only the default local
-server is used.
+`comfyui_check` yourself. On a request of someone who is not the owner only this node's own
+server (`[comfyui] api_url`) is used.
 
 ---
 
@@ -190,8 +234,8 @@ renders and reloads when done." 60 s without an answer is a refusal. Refusals yo
 
 - `⚠️ Not run: comfyui_submit on a request of <who>, who is not the owner, runs only after the
   owner approves this very call.`
-- `⚠️ Not run: on a request of someone who is not the owner only the local ComfyUI server
-  (http://127.0.0.1:8188) is used, not <api_url>.`
+- `⚠️ Not run: on a request of someone who is not the owner only the local ComfyUI server set
+  for this node (<the [comfyui] api_url address>) is used, not <api_url>.`
 - `⚠️ Not run: ...` from the file gate, when a workflow or convert path is closed to the turn.
 
 Do not retry a refused call in a loop; tell the person it needs the owner's approval.
@@ -233,10 +277,11 @@ if it brings nothing and the queue shows no job.
 
 | What you read | Meaning and action |
 |---|---|
-| `Error: cannot connect to ComfyUI at http://127.0.0.1:8188. Is it running?` | The server is down. Tell the owner to start ComfyUI; do not retry in a loop. |
+| `⚠️ Error: cannot connect to ComfyUI at <url>. Is it running there? ...` | The server is down, or this node's ComfyUI address (`[comfyui] api_url`) is not where it listens. Tell the owner; do not retry in a loop, and do not guess another port. |
 | `Error: ComfyUI unreachable at <url>: ...` | The same, found by the queued job. The job is `failed` and a wake follows. |
 | `Error: workflow file not found: <name> (searched: absolute path, cwd, <agent_root>/comfy-ui-workflows/). ...` | Wrong name. Check the folder, or pass an absolute path. |
 | `Error: provide either workflow (filename) or workflow_json (dict).` | Pass one of the two. |
+| `Error: nothing queued; fix these batch items: ...` | One or more batch items could not be read or converted; nothing of the batch was queued. Fix the items named and send the batch again. |
 | `Error: UI-format workflow contains node types this tool cannot convert ...` | Only when `/object_info` is unreachable. Export "Save (API Format)" and submit that. |
 | `Error: ComfyUI validation failed (HTTP 400 ...)` or `ComfyUI validation failed (HTTP 400): ... nodes=...` | The server rejected the graph (a missing model or a bad value). Read the node names; fix the workflow. |
 | `Queued for GPU card (job_id=...; waiting for the card: ... hold it)` | Another engine holds the card. This is waiting, not an error; end the turn. `card_status` shows who. |

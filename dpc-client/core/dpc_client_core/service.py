@@ -1199,8 +1199,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         set_unloaded_listener(self._on_whisper_unloaded)
         set_circuit_open_listener(self._on_model_child_circuit_open)
         from .managers.comfyui_card import (
+            set_comfyui_api_url_source,
             set_comfyui_idle_unload_source,
             set_comfyui_job_failed_listener,
+            set_comfyui_queue_poll_source,
             set_comfyui_local_model_checker,
             set_comfyui_own_addresses_source,
             set_comfyui_quiet_done_listener,
@@ -1210,6 +1212,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             set_comfyui_wake_handler,
         )
         set_comfyui_idle_unload_source(self.settings.get_comfyui_idle_unload_s)
+        set_comfyui_api_url_source(self.settings.get_comfyui_api_url)
+        set_comfyui_queue_poll_source(self.settings.get_comfyui_queue_poll_s)
         set_comfyui_own_addresses_source(
             lambda: getattr(getattr(self, "p2p_manager", None), "own_addresses", None)
         )
@@ -4391,6 +4395,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             raise
         except Exception:
             logger.warning("ComfyUI startup job recovery failed", exc_info=True)
+        # After the recovery, so a job DPC submitted before the restart is known as DPC's and
+        # never read as one not queued through DPC (Mike, DPC Project #182).
+        try:
+            from .managers.comfyui_card import get_comfyui_coordinator
+
+            get_comfyui_coordinator().start_outside_watch()
+        except Exception:
+            logger.warning("ComfyUI: the watch for jobs not queued through DPC did not start",
+                           exc_info=True)
 
     async def _wake_agent_for_comfyui(self, event: Any) -> Any:
         """Schedule an approval-free wake-up task once an agent's ComfyUI queue finishes or fails."""
@@ -7867,6 +7880,14 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     async def get_hf_config(self) -> dict:
         """Delegated to FeatureSettingsService."""
         return await self.feature_settings_service.get_hf_config()
+
+    async def get_comfyui_config(self) -> dict:
+        """Delegated to FeatureSettingsService."""
+        return await self.feature_settings_service.get_comfyui_config()
+
+    async def save_comfyui_config(self, config: dict) -> dict:
+        """Delegated to FeatureSettingsService."""
+        return await self.feature_settings_service.save_comfyui_config(config)
 
     async def save_hf_config(self, config: dict) -> dict:
         """Delegated to FeatureSettingsService."""

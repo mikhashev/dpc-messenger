@@ -102,7 +102,7 @@ class TestTheStartupLine:
                 b"idle_unload_s", b"queue_wait_s", b"cpu_max_s", b"cpu_max_audio_s",
                 b"cpu_contention_factor", b"max_duration_seconds")) +
             b"\n[music]\nauto_align_lyrics = true\ndefault_engine = yue2\n"
-            b"\n[comfyui]\nidle_unload_s = 1\n"
+            b"\n[comfyui]\nidle_unload_s = 1\napi_url = http://127.0.0.1:8188\nqueue_poll_s = 5\n"
             b"\n[knowledge_graph]\ngliner_idle_unload_s = 1\n"
             b"\n[background_models]\nmodel_child = false\nwhisper_idle_s = 30\ngliner_idle_s = 30\nembedding_idle_s = 30\n"
             b"\n[local_engines]\nmin_free_ram_mib = 2048\nmin_free_commit_mib = 4096\nmin_free_cpu_cores = 1\n")

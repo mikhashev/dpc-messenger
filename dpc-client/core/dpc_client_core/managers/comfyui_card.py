@@ -8,6 +8,17 @@ process. Instead, `ComfyUICardCoordinator` holds one `CardLease`
 monitors `/history/{prompt_id}` and `/queue`, and yields or idles off the
 card via `POST /free` (`{"unload_models": True, "free_memory": True}`)
 verified against free VRAM readings.
+
+Jobs DPC did not submit (Mike, DPC Project #182, 2026-12-12): an agent's script, curl or
+ComfyUI's own web page can queue work straight into ComfyUI's HTTP API, and that work loads
+onto the card all the same. While `[comfyui] queue_poll_s` is above 0, the coordinator reads
+the configured local ComfyUI's `/queue` every that many seconds (`_outside_watch_loop`); an
+entry whose prompt id or `client_id` is none of DPC's jobs is a job not queued through DPC.
+While any is there, the same lease holds one open use labelled "N jobs not queued through
+DPC" (`_hold_for_outside_jobs`): the lease is busy, never asked to yield (DPC cannot stop
+those jobs), so a local engine waits or is refused by the busy-holder rules instead of loading
+on top. When none is left the use closes and the usual idle handling (`POST /free` after
+`[comfyui] idle_unload_s`) follows. Only for a local address (`is_local_comfyui_url`).
 """
 
 from __future__ import annotations
@@ -40,6 +51,16 @@ from .card_lease_state import write_atomically
 logger = logging.getLogger(__name__)
 
 DEFAULT_IDLE_UNLOAD_S = 300.0
+# The documented default of `[comfyui] api_url` (settings `_SEEDED_KEYS`; Mike #173: the person
+# sets the address in the UI, the constant is only its default). Pinned equal to the seed and to
+# `tools/comfyui.DEFAULT_API_URL` by test_comfyui_jobs_not_queued_through_dpc_hold_the_card.py.
+DEFAULT_COMFYUI_API_URL = "http://127.0.0.1:8188"
+# The default of `[comfyui] queue_poll_s`: seconds between reads of ComfyUI's /queue for jobs
+# not queued through DPC; 0 = never.
+DEFAULT_QUEUE_POLL_S = 5.0
+# How soon the watch looks at its settings again while `queue_poll_s` is 0 or the address is not
+# this machine's, so a change made in the UI is taken without a restart.
+OUTSIDE_WATCH_IDLE_RECHECK_S = 5.0
 VRAM_FREE_TIMEOUT_S = 15.0
 VRAM_FREE_POLL_S = 0.5
 VRAM_FREE_MIN_DROP_MIB = 256
@@ -89,6 +110,8 @@ class _WakeHandoff:
     baseline_waiters: Set[Tuple[str, Any, Any]]
 
 _idle_unload_s_source: Optional[Callable[[], float]] = None
+_api_url_source: Optional[Callable[[], str]] = None
+_queue_poll_s_source: Optional[Callable[[], float]] = None
 _own_addresses_source: Optional[Callable[[], Any]] = None
 _job_failed_listener: Optional[Callable[["ComfyUIJob"], Any]] = None
 _vram_stuck_listener: Optional[Callable[[Dict[str, Any]], Any]] = None
@@ -103,6 +126,48 @@ def set_comfyui_idle_unload_source(fn: Optional[Callable[[], float]]) -> None:
     """Register where ComfyUI reads `[comfyui] idle_unload_s` (seconds, 0 = never)."""
     global _idle_unload_s_source
     _idle_unload_s_source = fn
+
+
+def set_comfyui_api_url_source(fn: Optional[Callable[[], str]]) -> None:
+    """Register where ComfyUI reads `[comfyui] api_url` (this node's ComfyUI server)."""
+    global _api_url_source
+    _api_url_source = fn
+
+
+def set_comfyui_queue_poll_source(fn: Optional[Callable[[], float]]) -> None:
+    """Register where ComfyUI reads `[comfyui] queue_poll_s` (seconds, 0 = never)."""
+    global _queue_poll_s_source
+    _queue_poll_s_source = fn
+
+
+def get_comfyui_api_url(default: str = DEFAULT_COMFYUI_API_URL) -> str:
+    """This node's ComfyUI address (`[comfyui] api_url`) without a trailing slash, or `default`
+    when no source is registered or the source fails."""
+    if _api_url_source is None:
+        return default
+    try:
+        value = str(_api_url_source() or "").strip().rstrip("/")
+    except Exception:
+        logger.warning("ComfyUI: [comfyui] api_url is unreadable; using %s", default)
+        return default
+    return value or default
+
+
+def get_comfyui_queue_poll_s() -> float:
+    """Configured seconds between reads of ComfyUI's /queue for jobs not queued through DPC
+    (`0.0` = never)."""
+    if _queue_poll_s_source is None:
+        return DEFAULT_QUEUE_POLL_S
+    try:
+        value = float(_queue_poll_s_source())
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite queue_poll_s: {value!r}")
+    except Exception:
+        logger.warning(
+            "ComfyUI: [comfyui] queue_poll_s is unreadable; using %g s", DEFAULT_QUEUE_POLL_S
+        )
+        return DEFAULT_QUEUE_POLL_S
+    return value if value > 0.0 else 0.0
 
 
 def set_comfyui_own_addresses_source(fn: Optional[Callable[[], Any]]) -> None:
@@ -713,6 +778,25 @@ def _queue_has_prompt(queue_data: Any, prompt_id: str) -> bool:
     return False
 
 
+def _queue_rows(queue_data: Any) -> List[Tuple[str, str, Optional[str], Any]]:
+    """`(where, prompt_id, client_id, item)` of each `/queue` entry, `where` being `running` or
+    `pending`, running first; a malformed entry is skipped."""
+    rows: List[Tuple[str, str, Optional[str], Any]] = []
+    if not isinstance(queue_data, dict):
+        return rows
+    for section, where in (("queue_running", "running"), ("queue_pending", "pending")):
+        entries = queue_data.get(section)
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if not isinstance(item, (list, tuple)) or len(item) < 2 or not item[1]:
+                continue
+            extra = item[3] if len(item) > 3 and isinstance(item[3], dict) else {}
+            client_id = extra.get("client_id")
+            rows.append((where, str(item[1]), str(client_id) if client_id else None, item))
+    return rows
+
+
 def _matches_prompt_tuple(
     item: Any,
     prompt_id: str,
@@ -870,6 +954,8 @@ class ComfyUICardCoordinator:
         task_queued_checker: Optional[Callable[[str, str, List[str]], bool]] = None,
         use_global_hooks: bool = False,
         holder: str = "external:comfyui-local",
+        queue_poll_s: Optional[float] = None,
+        api_url_fn: Optional[Callable[[], str]] = None,
     ) -> None:
         self._client_getter = client_getter or _default_client_getter
         self._vram_free_fn = vram_free_fn if vram_free_fn is not None else _sup._free_vram_mib
@@ -932,6 +1018,19 @@ class ComfyUICardCoordinator:
         self._card_op_lock: Optional[asyncio.Lock] = None
         self._card_op_lock_loop: Optional[asyncio.AbstractEventLoop] = None
         self._state_lock = threading.Lock()
+        # Jobs not queued through DPC (Mike #182): the watch, the hold it opens, and what it saw.
+        self._queue_poll_s_override: Optional[float] = (
+            None if queue_poll_s is None else max(0.0, float(queue_poll_s))
+        )
+        self._api_url_fn = api_url_fn
+        self._outside_watch_task: Optional[asyncio.Task] = None
+        self._outside_hold_task: Optional[asyncio.Task] = None
+        self._outside_jobs: List[Dict[str, Any]] = []
+        self._outside_api_url: Optional[str] = None
+        self._outside_seen_at: Optional[float] = None
+        self._outside_use: Any = None
+        self._outside_card_wait: Optional[List[str]] = None
+        self._outside_changed: Optional[asyncio.Event] = None
 
         self.card_lease = CardLease(
             holder,
@@ -1301,6 +1400,268 @@ class ComfyUICardCoordinator:
     def get_job(self, job_or_prompt_id: str) -> Optional[ComfyUIJob]:
         """Look up a job by `job_id` or ComfyUI `prompt_id`."""
         return self._jobs_by_id.get(job_or_prompt_id) or self._jobs_by_prompt.get(job_or_prompt_id)
+
+    # -- jobs not queued through DPC (Mike, DPC Project #182) --
+
+    def job_of_queue_entry(self, prompt_id: str, client_id: Optional[str] = None) -> Optional[ComfyUIJob]:
+        """The DPC job a ComfyUI `/queue` entry is, or None for a job not queued through DPC.
+
+        DPC submits each job with its own `prompt_id` (`requested_prompt_id`) and the
+        `client_id` `dpc:<job_id>`, so an entry is DPC's when either names a job this
+        coordinator knows (jobs reloaded after a restart included)."""
+        if prompt_id:
+            job = self._jobs_by_prompt.get(prompt_id)
+            if job is not None:
+                return job
+        for job in list(self._jobs_by_id.values()):
+            if prompt_id and prompt_id in (job.prompt_id, job.requested_prompt_id):
+                return job
+            if client_id and client_id == f"dpc:{job.job_id}":
+                return job
+        return None
+
+    def split_queue(self, queue_data: Any) -> List[Dict[str, Any]]:
+        """Each `/queue` entry as `{"where", "prompt_id", "job_id", "item"}`: `job_id` is the DPC
+        job's, or None for a job not queued through DPC. Running entries first."""
+        rows: List[Dict[str, Any]] = []
+        for where, prompt_id, client_id, item in _queue_rows(queue_data):
+            job = self.job_of_queue_entry(prompt_id, client_id)
+            rows.append({
+                "where": where,
+                "prompt_id": prompt_id,
+                "job_id": job.job_id if job is not None else None,
+                "item": item,
+            })
+        return rows
+
+    def waiting_jobs(self) -> List[ComfyUIJob]:
+        """DPC's jobs still in its own card queue (not yet handed to ComfyUI), in order."""
+        return [job for job in list(self._pending) if job.state == "queued"]
+
+    def outside_jobs_view(self) -> Dict[str, Any]:
+        """What the last read of ComfyUI's queue found that DPC did not submit, and whether the
+        card is held for it: `count`, `running`, `pending`, `prompt_ids`, `api_url`, `seen_at`
+        (wall clock of that read), `holds_the_card`, `waits_for` (holders it waits behind)."""
+        jobs = list(self._outside_jobs)
+        return {
+            "count": len(jobs),
+            "running": sum(1 for j in jobs if j.get("where") == "running"),
+            "pending": sum(1 for j in jobs if j.get("where") == "pending"),
+            "prompt_ids": [j.get("prompt_id") for j in jobs],
+            "api_url": self._outside_api_url,
+            "seen_at": self._outside_seen_at,
+            "holds_the_card": self._outside_use is not None,
+            "waits_for": list(self._outside_card_wait or []),
+        }
+
+    def _outside_label(self) -> str:
+        count = len(self._outside_jobs)
+        return f"{count} job{'' if count == 1 else 's'} not queued through DPC"
+
+    def _queue_poll_s(self) -> float:
+        if self._queue_poll_s_override is not None:
+            return self._queue_poll_s_override
+        return get_comfyui_queue_poll_s()
+
+    def _watched_api_url(self) -> Optional[str]:
+        """The configured ComfyUI address when it is this machine's, else None."""
+        try:
+            url = (self._api_url_fn() if self._api_url_fn is not None else get_comfyui_api_url())
+        except Exception:
+            logger.debug("ComfyUI: api_url source failed", exc_info=True)
+            return None
+        url = (url or "").strip().rstrip("/")
+        return url if url and is_local_comfyui_url(url) else None
+
+    def _outside_event(self) -> asyncio.Event:
+        if self._outside_changed is None:
+            self._outside_changed = asyncio.Event()
+        return self._outside_changed
+
+    def start_outside_watch(self) -> None:
+        """Start reading the configured local ComfyUI's /queue for jobs not queued through DPC, on
+        the running loop (the backend's start, after `recover_on_startup`). Idempotent."""
+        if self._shutting_down:
+            return
+        task = self._outside_watch_task
+        if task is not None and not task.done():
+            return
+        loop = asyncio.get_running_loop()
+        if self._loop is None:
+            self._loop = loop
+        # A fresh context: the watch and its hold are DPC's own work, never a turn's card hold.
+        self._outside_watch_task = loop.create_task(
+            self._outside_watch_loop(), context=contextvars.Context()
+        )
+
+    async def _outside_watch_loop(self) -> None:
+        current = asyncio.current_task()
+        try:
+            while not self._shutting_down:
+                interval = self._queue_poll_s()
+                api_url = self._watched_api_url() if interval > 0.0 else None
+                if api_url is None:
+                    self._set_outside_jobs([], None)
+                    await asyncio.sleep(
+                        interval if interval > 0.0 else OUTSIDE_WATCH_IDLE_RECHECK_S
+                    )
+                    continue
+                try:
+                    await self.read_outside_jobs(api_url)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning("ComfyUI: reading %s/queue for outside jobs failed", api_url,
+                                   exc_info=True)
+                await asyncio.sleep(interval)
+        finally:
+            if self._outside_watch_task is current:
+                self._outside_watch_task = None
+
+    async def read_outside_jobs(self, api_url: str) -> Optional[List[Dict[str, Any]]]:
+        """Read `api_url`'s /queue once and take what DPC did not submit; open or end the hold
+        for it. Returns those entries, or None when the answer could not be read (what was seen
+        last stands: an unreadable queue is not an empty one). ComfyUI not answering at all
+        (connection refused) holds nothing."""
+        api_url = (api_url or "").rstrip("/")
+        client = self._client_getter()
+        try:
+            resp = await client.get(f"{api_url}/queue", timeout=5.0)
+        except httpx.ConnectError:
+            self._set_outside_jobs([], api_url)
+            return []
+        except Exception as exc:
+            logger.debug("ComfyUI: GET %s/queue failed: %s", api_url, exc)
+            return None
+        if resp.status_code != 200:
+            logger.debug("ComfyUI: GET %s/queue answered HTTP %s", api_url, resp.status_code)
+            return None
+        try:
+            data = resp.json()
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        outside = [
+            {"where": row["where"], "prompt_id": row["prompt_id"]}
+            for row in self.split_queue(data)
+            if row["job_id"] is None
+        ]
+        self._set_outside_jobs(outside, api_url)
+        return outside
+
+    def _set_outside_jobs(self, jobs: List[Dict[str, Any]], api_url: Optional[str]) -> None:
+        before = [(j.get("where"), j.get("prompt_id")) for j in self._outside_jobs]
+        after = [(j.get("where"), j.get("prompt_id")) for j in jobs]
+        self._outside_jobs = list(jobs)
+        if api_url is not None:
+            self._outside_seen_at = time.time()
+            if jobs:
+                self._outside_api_url = api_url
+        if before != after:
+            if jobs and not before:
+                logger.info("ComfyUI at %s runs %s; DPC holds the card for them",
+                            api_url, self._outside_label())
+            elif before and not jobs:
+                logger.info("ComfyUI: no job not queued through DPC is left")
+            self._outside_event().set()
+            use = self._outside_use
+            if use is not None and jobs:
+                self.card_lease.relabel_use(use, self._outside_label())
+        if jobs and not self._shutting_down and api_url is not None:
+            task = self._outside_hold_task
+            if task is None or task.done():
+                loop = asyncio.get_running_loop()
+                self._outside_hold_task = loop.create_task(
+                    self._hold_for_outside_jobs(api_url), context=contextvars.Context()
+                )
+
+    async def _hold_for_outside_jobs(self, api_url: str) -> None:
+        """Hold the card in DPC's lease while ComfyUI runs or holds jobs DPC did not submit.
+
+        One open use of the coordinator's own lease: busy for the card, so it is never asked to
+        yield, and a DPC job's own use beside it is admitted as on any granted lease (ComfyUI
+        queues the two itself). It is asked for as a DPC job asks (`wait_s=None`), so it waits
+        in the line behind a busy holder like one; the wait ends when no such job is left."""
+        current = asyncio.current_task()
+        ended_by_check = False
+
+        async def check() -> None:
+            nonlocal ended_by_check
+            if self._shutting_down or not self._outside_jobs:
+                ended_by_check = True
+                raise asyncio.CancelledError()
+
+        def on_wait(info: Dict[str, Any]) -> None:
+            raw = info.get("holders") or info.get("behind") or []
+            self._outside_card_wait = [str(h) for h in raw] or [
+                str(h.get("alias")) for h in holders_in_the_way(self.card_lease) if h.get("alias")
+            ]
+
+        try:
+            async with self.card_lease.use(
+                self._outside_label(), wait_s=None, check=check, on_wait=on_wait
+            ) as use:
+                self._outside_card_wait = None
+                self._outside_use = use if use is not None else True
+                self._cancel_idle_task()
+                # What those jobs load stays in ComfyUI after them: the usual /free after idle.
+                self._record_warm_url(api_url)
+                if use is not None and getattr(use, "what", None) != self._outside_label():
+                    self.card_lease.relabel_use(use, self._outside_label())
+                while not self._shutting_down and self._outside_jobs:
+                    event = self._outside_event()
+                    event.clear()
+                    if not self._outside_jobs:
+                        break
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(
+                            event.wait(), timeout=max(0.05, self._queue_poll_s() or 1.0)
+                        )
+        except asyncio.CancelledError:
+            if not ended_by_check:
+                raise
+        except LeaseRefusal as exc:
+            logger.info("ComfyUI: the card was not held for jobs not queued through DPC: %s", exc)
+        except Exception:
+            logger.warning("ComfyUI: holding the card for jobs not queued through DPC failed",
+                           exc_info=True)
+        finally:
+            self._outside_use = None
+            self._outside_card_wait = None
+            if self._outside_hold_task is current:
+                self._outside_hold_task = None
+            self._after_outside_hold()
+
+    def _after_outside_hold(self) -> None:
+        """The usual idle handling once the hold for outside jobs has closed its use."""
+        if self._shutting_down or not self.card_lease.granted:
+            return
+        if self._pending or self._active_job is not None or self._waking_keys:
+            return
+        worker = self._worker_task
+        if worker is not None and not worker.done():
+            return
+        if self._warm_urls:
+            self._schedule_idle_unload(next(reversed(self._warm_urls)))
+        else:
+            self._vram_free_before_use = None
+            self.card_lease.release_when_empty("comfyui_outside_jobs_done")
+
+    async def _stop_outside_watch(self) -> None:
+        try:
+            running_loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        for name in ("_outside_watch_task", "_outside_hold_task"):
+            task = getattr(self, name, None)
+            setattr(self, name, None)
+            if task is None or task.done():
+                continue
+            task.cancel()
+            if task.get_loop() is running_loop:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
 
     def cancel_queued_of_turn(self, turn_id: str, agent_id: Optional[str] = None) -> int:
         """Cancel queued jobs of `turn_id`, suppress wakes for running/terminal jobs of that stopped turn."""
@@ -3672,7 +4033,8 @@ class ComfyUICardCoordinator:
 
     async def _yield_card(self, why: str) -> YieldOutcome:
         async with self._get_card_op_lock():
-            if self._active_job is not None:
+            if self._active_job is not None or self._outside_jobs:
+                # DPC cannot stop a job it did not submit: while one is queued it does not let go.
                 return "refused"
             return await self._free_warm_urls(while_stopping=self._shutting_down, why=why)
 
@@ -3741,6 +4103,7 @@ class ComfyUICardCoordinator:
         # startup reconciliation knows what was still queued or running in ComfyUI.
         self._save_state()
         self._shutting_down = True
+        await self._stop_outside_watch()
         now = time.time()
         while self._pending:
             job = self._pending.popleft()
@@ -3839,6 +4202,11 @@ def reset_comfyui_coordinator_for_tests(
         if old._worker_task is not None and not old._worker_task.done():
             with contextlib.suppress(RuntimeError):
                 old._worker_task.cancel()
+        for name in ("_outside_watch_task", "_outside_hold_task"):
+            task = getattr(old, name, None)
+            if task is not None and not task.done():
+                with contextlib.suppress(RuntimeError):
+                    task.cancel()
         old.card_lease.release("test_reset")
 
 

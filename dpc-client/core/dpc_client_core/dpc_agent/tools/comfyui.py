@@ -4,11 +4,17 @@ DPC Agent — ComfyUI tools (comfyui_submit, comfyui_check, comfyui_wait, comfyu
 HTTP client tools for submitting workflows to a local ComfyUI server
 and retrieving results. Transport layer for Phase 1 Forge spike.
 comfyui_convert wraps ffmpeg for WEBP→MP4 conversion.
+
+A call that names no `api_url` speaks to this node's ComfyUI address, `[comfyui] api_url`, set
+in the UI (Mike, DPC Project #173); `DEFAULT_API_URL` is only that key's documented default.
+`comfyui_submit` takes a batch of graphs in one call, so an agent never needs to POST to
+ComfyUI itself (Mike, DPC Project #182).
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import logging
@@ -28,7 +34,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# The documented default of `[comfyui] api_url` only (Mike #173); a call reads the setting
+# through `_resolve_api_url`. Pinned equal to `comfyui_card.DEFAULT_COMFYUI_API_URL` and the seed.
 DEFAULT_API_URL = "http://127.0.0.1:8188"
+# The most graphs one comfyui_submit batch takes; each becomes one DPC job in the card queue.
+MAX_BATCH_GRAPHS = 64
 POLL_INTERVAL_SEC = 3
 POLL_MAX_ITERATIONS = 120
 _STOP_CHECK_S = 0.2
@@ -45,6 +55,25 @@ _UNFINISHED_STATES = frozenset({"queued", "running"})
 
 _client: Optional[httpx.AsyncClient] = None
 _client_lock = threading.Lock()
+
+
+def _resolve_api_url(api_url: Any = "") -> str:
+    """`api_url` as given, else this node's ComfyUI address (`[comfyui] api_url`, set in the
+    UI), else the documented default."""
+    text = str(api_url or "").strip()
+    if text:
+        return text
+    from ...managers.comfyui_card import get_comfyui_api_url
+    return get_comfyui_api_url(default=DEFAULT_API_URL)
+
+
+def _unreachable(api_url: str, detail: str = "") -> str:
+    """The answer when ComfyUI does not answer at all: marked as an error for the agent loop
+    (`loop.is_a_refusal_result` reads the warning mark), with what to check."""
+    tail = f" ({detail})" if detail else ""
+    return (f"⚠️ Error: cannot connect to ComfyUI at {api_url}{tail}. Is it running there? "
+            f"This node's ComfyUI address is set in Settings ([comfyui] api_url); "
+            f"do not retry in a loop, tell the owner.")
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -785,7 +814,7 @@ def _job_of_this_chat(ctx: ToolContext, prompt_id: str, api_url: str) -> bool:
     if not prompt_id:
         return False
     from ...managers.comfyui_card import get_comfyui_coordinator, is_local_comfyui_url
-    if not is_local_comfyui_url(api_url or DEFAULT_API_URL):
+    if not is_local_comfyui_url(_resolve_api_url(api_url)):
         return False
     job = get_comfyui_coordinator().get_job(str(prompt_id))
     agent_id, conversation_id, _ = _turn_context(ctx)
@@ -794,7 +823,7 @@ def _job_of_this_chat(ctx: ToolContext, prompt_id: str, api_url: str) -> bool:
 
 
 def _room_refusal(ctx: ToolContext, tool: str, prompt_id: str = "",
-                  api_url: str = DEFAULT_API_URL) -> Optional[str]:
+                  api_url: str = "") -> Optional[str]:
     """Why `tool` may not answer in this room, or None (ADR-049 Decision 9)."""
     if tool not in _ROOM_CLOSED_TOOLS:
         return None
@@ -824,8 +853,88 @@ async def _is_prompt_in_queue(client: httpx.AsyncClient, api_url: str, prompt_id
         return None
 
 
-def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workflow_json: dict = None, save_prefix: str = "", api_url: str = DEFAULT_API_URL) -> str:
-    """Submit a ComfyUI workflow. Pass workflow filename + prompt, or raw workflow_json."""
+def _load_workflow(ctx: ToolContext, workflow: str, workflow_json: Any) -> Tuple[Optional[dict], Optional[str]]:
+    """The graph a submit names, read from `workflow` (a file) or taken as `workflow_json`, or
+    the error text (without the leading 'Error: ')."""
+    wf_data = workflow_json if not workflow else None
+    if workflow:
+        wf_path = _resolve_workflow_path(ctx, workflow)
+        if wf_path is None:
+            return None, (
+                f"workflow file not found: {workflow} "
+                f"(searched: absolute path, cwd, <agent_root>/comfy-ui-workflows/). "
+                f"Pass an absolute path for workflows kept elsewhere."
+            )
+        try:
+            wf_data = json.loads(wf_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            return None, f"reading workflow: {e}"
+    if not wf_data:
+        return None, "provide either workflow (filename) or workflow_json (dict)."
+    if not isinstance(wf_data, dict):
+        return None, "workflow must be a JSON object."
+    return wf_data, None
+
+
+async def _prepare_graph(
+    client: httpx.AsyncClient, api_url: str, wf_data: dict, prompt: str, save_prefix: str
+) -> Tuple[Optional[Dict[str, Any]], str, List[str], Optional[str]]:
+    """`(graph in API format with str keys, effective-params note, conversion warnings, error)`.
+
+    UI/graph format -> API format: the generic /object_info-driven converter (any installed
+    custom node), or the fixed whitelist converter when object_info is unreachable. Then the
+    prompt goes into the positive prompt source and `save_prefix` onto every save node. The
+    graph given is copied first: two batch items may be the same object, and each keeps its own
+    prompt and prefix."""
+    graph = copy.deepcopy(wf_data)
+    conv_warnings: List[str] = []
+    if _is_ui_format(graph):
+        object_info = await _fetch_object_info(client, api_url)
+        if object_info:
+            graph, conv_warnings = _convert_ui_to_api_schema(graph, object_info)
+        else:
+            try:
+                graph = _convert_ui_to_api(graph)
+            except ValueError as e:
+                return None, "", conv_warnings, str(e)
+    if prompt:
+        inject_warn = _inject_prompt(graph, prompt)
+        if inject_warn:
+            conv_warnings.append(inject_warn)
+    if save_prefix:
+        sp_warn = _set_save_prefix(graph, save_prefix)
+        if sp_warn:
+            conv_warnings.append(sp_warn)
+    wf_str_keys = {str(k): v for k, v in graph.items()}
+    return wf_str_keys, _effective_params(wf_str_keys), conv_warnings, None
+
+
+def _batch_items(batch: Any) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """The batch as a list of item dicts, or why it is refused."""
+    if not isinstance(batch, list) or not batch:
+        return [], "batch must be a non-empty list of graphs."
+    if len(batch) > MAX_BATCH_GRAPHS:
+        return [], (f"batch has {len(batch)} graphs; one call takes at most {MAX_BATCH_GRAPHS}. "
+                    f"Submit the rest in a second call.")
+    known = {"workflow", "workflow_json", "prompt", "save_prefix"}
+    items: List[Dict[str, Any]] = []
+    for n, item in enumerate(batch, 1):
+        if not isinstance(item, dict):
+            return [], f"batch item {n} is not an object."
+        unknown = sorted(set(item) - known)
+        if unknown:
+            return [], (f"batch item {n} has unknown field(s) {', '.join(unknown)}; an item takes "
+                        f"workflow or workflow_json, and optionally prompt and save_prefix.")
+        if item.get("workflow") and item.get("workflow_json"):
+            return [], f"batch item {n} gives both workflow and workflow_json; give one."
+        items.append(item)
+    return items, None
+
+
+def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workflow_json: dict = None,
+                   save_prefix: str = "", api_url: str = "", batch: list = None) -> str:
+    """Submit a ComfyUI workflow. Pass workflow filename + prompt, or raw workflow_json, or a
+    `batch` of such graphs (each with its own prompt and save_prefix)."""
     # The second check (Zcode #154 P3): a direct call bypasses the registry's gate, so a
     # foreign asker runs only with the gate's per-call approval of this very call.
     from ..owner_approval import may_run_owner_tool, turn_asker
@@ -834,63 +943,29 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
         log.warning("comfyui_submit refused: a call of %s the owner did not approve", who)
         return (f"⚠️ Not run: comfyui_submit on a request of {who}, who is not the owner, "
                 f"runs only after the owner approves this very call.")
+    api_url = _resolve_api_url(api_url)
     loop = ctx.agent_event_loop
     if loop is None:
         return "Error: no event loop available (agent_event_loop not set)."
 
-    wf_data = workflow_json if not workflow else None
-    if workflow:
-        wf_path = _resolve_workflow_path(ctx, workflow)
-        if wf_path is None:
-            return (
-                f"Error: workflow file not found: {workflow} "
-                f"(searched: absolute path, cwd, <agent_root>/comfy-ui-workflows/). "
-                f"Pass an absolute path for workflows kept elsewhere."
-            )
-        try:
-            wf_data = json.loads(wf_path.read_text(encoding="utf-8"))
-        except Exception as e:
-            return f"Error reading workflow: {e}"
+    if batch is not None:
+        if workflow or workflow_json or prompt or save_prefix:
+            return ("Error: pass either batch or workflow/workflow_json; inside a batch each item "
+                    "carries its own prompt and save_prefix.")
+        return _submit_batch(ctx, loop, batch, api_url)
 
-    if not wf_data:
-        return "Error: provide either workflow (filename) or workflow_json (dict)."
-    if not isinstance(wf_data, dict):
-        return "Error: workflow must be a JSON object."
+    wf_data, load_error = _load_workflow(ctx, workflow, workflow_json)
+    if load_error:
+        return f"Error: {load_error}" if not load_error.startswith("reading") else f"Error {load_error}"
 
     async def _submit():
-        graph = wf_data
-        conv_warnings: List[str] = []
         try:
             client = _get_client()
-
-            # UI/graph format -> API format. Prefer the generic /object_info-driven
-            # converter (handles any installed custom node); fall back to the fixed
-            # whitelist converter only if object_info is unreachable.
-            if _is_ui_format(graph):
-                object_info = await _fetch_object_info(client, api_url)
-                if object_info:
-                    graph, conv_warnings = _convert_ui_to_api_schema(graph, object_info)
-                else:
-                    try:
-                        graph = _convert_ui_to_api(graph)
-                    except ValueError as e:
-                        return f"Error: {e}"
-
-            # Inject prompt into the positive prompt source — direct CLIPTextEncode
-            # widget, or trace the text link back to a batcher/text node.
-            if prompt:
-                inject_warn = _inject_prompt(graph, prompt)
-                if inject_warn:
-                    conv_warnings.append(inject_warn)
-
-            # Override save-node filename_prefix so files are named, not colliding.
-            if save_prefix:
-                sp_warn = _set_save_prefix(graph, save_prefix)
-                if sp_warn:
-                    conv_warnings.append(sp_warn)
-
-            wf_str_keys = {str(k): v for k, v in graph.items()}
-            effective_params = _effective_params(wf_str_keys)
+            wf_str_keys, effective_params, conv_warnings, prep_error = await _prepare_graph(
+                client, api_url, wf_data, prompt, save_prefix
+            )
+            if prep_error is not None:
+                return f"Error: {prep_error}"
             warnings_suffix = (
                 "\nConversion warnings:\n  " + "\n  ".join(conv_warnings)
                 if conv_warnings else ""
@@ -959,6 +1034,8 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                 owner_kw = _job_owner_kwargs(ctx)
                 if job.state == "failed":
                     coordinator.mark_job_observed(job.job_id, **owner_kw)
+                    if str(job.error or "").startswith("ComfyUI unreachable"):
+                        return _unreachable(api_url)
                     return f"Error: {job.error}"
                 if job.state == "cancelled":
                     coordinator.mark_job_observed(job.job_id, **owner_kw)
@@ -996,7 +1073,7 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
             result += warnings_suffix
             return result
         except httpx.ConnectError:
-            return f"Error: cannot connect to ComfyUI at {api_url}. Is it running?"
+            return _unreachable(api_url)
         except Exception as e:
             log.warning("comfyui_submit failed: %s", e)
             return f"Error: {e}"
@@ -1005,8 +1082,156 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
     return future.result(timeout=45)
 
 
-def comfyui_check(ctx: ToolContext, prompt_id: str, api_url: str = DEFAULT_API_URL) -> str:
+def _submit_batch(ctx: ToolContext, loop: Any, batch: Any, api_url: str) -> str:
+    """comfyui_submit's batch: every graph is loaded and prepared first, and nothing is queued
+    when one of them fails; then each becomes one DPC job in the card queue (local ComfyUI) and
+    the agent is woken once when its queue in this chat has finished, as for several submits in
+    one turn (Mike, DPC Project #182)."""
+    items, refusal = _batch_items(batch)
+    if refusal:
+        return f"Error: nothing queued: {refusal}"
+    loaded: List[Tuple[Dict[str, Any], dict]] = []
+    errors: List[str] = []
+    for n, item in enumerate(items, 1):
+        wf_data, load_error = _load_workflow(ctx, str(item.get("workflow") or ""), item.get("workflow_json"))
+        if load_error:
+            errors.append(f"  item {n}: {load_error}")
+        else:
+            loaded.append((item, wf_data))
+    if errors:
+        return "Error: nothing queued; fix these batch items:\n" + "\n".join(errors)
+
+    async def _run() -> str:
+        try:
+            client = _get_client()
+            prepared: List[Tuple[Dict[str, Any], Dict[str, Any], str, List[str]]] = []
+            prep_errors: List[str] = []
+            for n, (item, wf_data) in enumerate(loaded, 1):
+                graph, note, warns, err = await _prepare_graph(
+                    client, api_url, wf_data, str(item.get("prompt") or ""),
+                    str(item.get("save_prefix") or ""),
+                )
+                if err is not None:
+                    prep_errors.append(f"  item {n}: {err}")
+                else:
+                    prepared.append((item, graph, note, warns))
+            if prep_errors:
+                return "Error: nothing queued; fix these batch items:\n" + "\n".join(prep_errors)
+
+            from ...managers.comfyui_card import (
+                COMFYUI_MAX_WAKE_DEPTH,
+                get_comfyui_coordinator,
+                is_local_comfyui_url,
+                new_comfyui_job,
+            )
+
+            def _item_line(n: int, item: Dict[str, Any], head: str, note: str, warns: List[str]) -> str:
+                name = item.get("workflow") or "workflow_json"
+                prefix = f" save_prefix={item['save_prefix']}" if item.get("save_prefix") else ""
+                line = f"  {n}. {head} {name}{prefix}{note}"
+                if warns:
+                    line += " (warnings: " + "; ".join(warns) + ")"
+                return line
+
+            if not is_local_comfyui_url(api_url):
+                lines: List[str] = []
+                queued = 0
+                for n, (item, graph, note, warns) in enumerate(prepared, 1):
+                    resp = await client.post(f"{api_url.rstrip('/')}/prompt", json={"prompt": graph})
+                    data = resp.json()
+                    pid = data.get("prompt_id") if isinstance(data, dict) else None
+                    err = data.get("error") if isinstance(data, dict) else None
+                    if err or resp.status_code >= 400 or not pid:
+                        detail = err.get("message", str(err)) if isinstance(err, dict) else (err or f"HTTP {resp.status_code}")
+                        lines.append(_item_line(n, item, "NOT queued:", f" | {detail}", warns))
+                    else:
+                        queued += 1
+                        lines.append(_item_line(n, item, f"prompt_id={pid}", note, warns))
+                return (f"Batch sent to the remote ComfyUI at {api_url}: {queued} of {len(prepared)} "
+                        f"queued (a remote server does not use this node's card).\n" + "\n".join(lines))
+
+            if _turn_stopped(ctx):
+                return "Cancelled before ComfyUI started."
+            agent_id, conversation_id, turn_id = _turn_context(ctx)
+            routing = _wake_routing_context(ctx)
+            wake_requested = routing["wake_depth"] < COMFYUI_MAX_WAKE_DEPTH
+            coordinator = get_comfyui_coordinator()
+            jobs = []
+            for item, graph, note, _warns in prepared:
+                job = new_comfyui_job(
+                    api_url=api_url,
+                    workflow_api=graph,
+                    workflow_label=str(item.get("workflow") or "workflow_json"),
+                    effective_params_note=note,
+                    agent_id=agent_id,
+                    conversation_id=conversation_id,
+                    turn_id=turn_id,
+                    wake_requested=wake_requested,
+                    **routing,
+                )
+                # Every job is registered with the turn before any is queued, so the batch
+                # finishes as one: the wake waits for the turn and for every job of this chat.
+                _register_comfyui_turn(ctx, coordinator, job)
+                jobs.append(job)
+            for job in jobs:
+                enq = coordinator.enqueue(job)
+                if inspect.iscoroutine(enq):
+                    await enq
+            if not wake_requested:
+                coordinator.notify_wake_depth_cap(jobs[0])
+
+            if wake_requested:
+                notice = (
+                    "Queued for automatic wake-on-completion: DPC wakes you once when this whole "
+                    "batch (and anything else you queued in this chat) has finished, or at once if a "
+                    "job fails. Do NOT poll or schedule a timed check_back, and never POST to ComfyUI "
+                    "yourself: finish your reply."
+                )
+            else:
+                notice = _comfyui_wake_notice(jobs[0].job_id, wake_requested=False,
+                                              max_depth=COMFYUI_MAX_WAKE_DEPTH)
+            alias = _local_alias_held()
+            if not alias:
+                await coordinator.wait_for_ready(
+                    jobs[0],
+                    _SUBMIT_READY_WAIT_S,
+                    stop_event=getattr(ctx, "turn_stop_event", None),
+                    kill_event=getattr(ctx, "turn_kill_event", None),
+                )
+                first = jobs[0]
+                if first.state == "failed" and not first.prompt_id:
+                    if str(first.error or "").startswith("ComfyUI unreachable"):
+                        return _unreachable(api_url, f"the first of {len(jobs)} batch jobs failed")
+            lines = []
+            for n, (job, (item, _g, note, warns)) in enumerate(zip(jobs, prepared), 1):
+                if job.prompt_id:
+                    head = f"job_id={job.job_id} prompt_id={job.prompt_id} ({job.state})"
+                elif job.state in ("failed", "cancelled"):
+                    head = f"job_id={job.job_id} {job.state}: {job.error or ''}".rstrip()
+                else:
+                    head = f"job_id={job.job_id} queued for the card"
+                lines.append(_item_line(n, item, head, note, warns))
+            if alias:
+                header = (f"Queued a batch of {len(jobs)} ComfyUI jobs for the GPU card. This turn runs on "
+                          f"the local model '{alias}' and holds the card, so ComfyUI swaps in and runs "
+                          f"them one by one as soon as this turn ends.")
+            else:
+                header = (f"Queued a batch of {len(jobs)} ComfyUI jobs in DPC's card queue; DPC hands "
+                          f"them to ComfyUI one by one.")
+            return header + " " + notice + "\n" + "\n".join(lines)
+        except httpx.ConnectError:
+            return _unreachable(api_url)
+        except Exception as e:
+            log.warning("comfyui_submit batch failed: %s", e)
+            return f"Error: {e}"
+
+    future = asyncio.run_coroutine_threadsafe(_run(), loop)
+    return future.result(timeout=45)
+
+
+def comfyui_check(ctx: ToolContext, prompt_id: str, api_url: str = "") -> str:
     """Single non-blocking status check. Returns pending/done/error immediately."""
+    api_url = _resolve_api_url(api_url)
     room = _room_refusal(ctx, "comfyui_check", prompt_id, api_url)
     if room:
         return room
@@ -1081,7 +1306,7 @@ def comfyui_check(ctx: ToolContext, prompt_id: str, api_url: str = DEFAULT_API_U
             return "Done. outputs=" + ", ".join(outputs)
 
         except httpx.ConnectError:
-            return f"Error: cannot connect to ComfyUI at {api_url}. Is it running?"
+            return _unreachable(api_url)
         except Exception as e:
             log.warning("comfyui_check failed: %s", e)
             return f"Error: {e}"
@@ -1090,8 +1315,9 @@ def comfyui_check(ctx: ToolContext, prompt_id: str, api_url: str = DEFAULT_API_U
     return future.result(timeout=15)
 
 
-def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: str = DEFAULT_API_URL) -> str:
+def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: str = "") -> str:
     """Blocking wait for workflow completion. Agent controls timeout."""
+    api_url = _resolve_api_url(api_url)
     room = _room_refusal(ctx, "comfyui_wait", prompt_id, api_url)
     if room:
         return room
@@ -1225,7 +1451,7 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
                     coordinator.exit_waiter(job.job_id, **owner_kw)
 
         except httpx.ConnectError:
-            return f"Error: cannot connect to ComfyUI at {api_url}. Is it running?"
+            return _unreachable(api_url)
         except Exception as e:
             log.warning("comfyui_wait failed: %s", e)
             return f"Error: {e}"
@@ -1276,7 +1502,7 @@ def _queue_item_label(item) -> tuple:
     return prompt_id, (input_label or save_label)
 
 
-def comfyui_queue_status(ctx: ToolContext, api_url: str = DEFAULT_API_URL) -> str:
+def comfyui_queue_status(ctx: ToolContext, api_url: str = "") -> str:
     """Check ComfyUI queue — counts plus what each task actually is.
 
     Reports the running/pending counts and, for every queued job, its full
@@ -1284,7 +1510,11 @@ def comfyui_queue_status(ctx: ToolContext, api_url: str = DEFAULT_API_URL) -> st
     'C3_00012.png'), so the agent knows exactly which clip is rendering
     instead of guessing from bare counts. Fast (single GET, no WS) — for the
     live step X/Y + ETA of the running job, call comfyui_progress.
+
+    On this node's own ComfyUI each entry is marked DPC's (with its job id) or not queued
+    through DPC, and DPC's jobs still waiting for the card are listed (Mike #182).
     """
+    api_url = _resolve_api_url(api_url)
     room = _room_refusal(ctx, "comfyui_queue_status", "", api_url)
     if room:
         return room
@@ -1300,18 +1530,54 @@ def comfyui_queue_status(ctx: ToolContext, api_url: str = DEFAULT_API_URL) -> st
             data = resp.json()
             running = data.get("queue_running", []) or []
             pending = data.get("queue_pending", []) or []
-            lines = [f"running={len(running)}, pending={len(pending)}"]
+            from ...managers.comfyui_card import get_comfyui_coordinator, is_local_comfyui_url
+            coordinator = get_comfyui_coordinator() if is_local_comfyui_url(api_url) else None
+            whose: Dict[str, Optional[str]] = {}
+            if coordinator is not None:
+                whose = {row["prompt_id"]: row["job_id"] for row in coordinator.split_queue(data)}
+            outside = sum(1 for job_id in whose.values() if job_id is None)
+            head = f"running={len(running)}, pending={len(pending)}"
+            if coordinator is not None:
+                head += f" (DPC's: {len(whose) - outside}, not queued through DPC: {outside})"
+            lines = [head]
+
+            def _mark(pid: str) -> str:
+                if coordinator is None or pid not in whose:
+                    return ""
+                job_id = whose[pid]
+                return f"  [DPC job {job_id}]" if job_id else "  [NOT queued through DPC]"
+
             for item in running:
                 pid, label = _queue_item_label(item)
-                lines.append(f"  RUNNING  {pid or '?'}  {label or '(unlabeled)'}")
+                lines.append(f"  RUNNING  {pid or '?'}  {label or '(unlabeled)'}{_mark(pid)}")
             for item in pending:
                 pid, label = _queue_item_label(item)
-                lines.append(f"  PENDING  {pid or '?'}  {label or '(unlabeled)'}")
+                lines.append(f"  PENDING  {pid or '?'}  {label or '(unlabeled)'}{_mark(pid)}")
             if running:
                 lines.append("  (call comfyui_progress for live step X/Y + ETA)")
+            if coordinator is not None:
+                waiting = coordinator.waiting_jobs()
+                if waiting:
+                    lines.append(f"DPC's card queue: {len(waiting)} job(s) not yet handed to ComfyUI: "
+                                 + ", ".join(j.job_id for j in waiting[:20])
+                                 + (" ..." if len(waiting) > 20 else ""))
+                if outside:
+                    view = coordinator.outside_jobs_view()
+                    if view["holds_the_card"]:
+                        card = "DPC holds the GPU card for them until they finish"
+                    elif view["waits_for"]:
+                        card = ("DPC asks the GPU card for them, behind " + ", ".join(view["waits_for"])
+                                + " (they run on the card all the same)")
+                    else:
+                        card = "DPC takes the GPU card for them at its next read of this queue"
+                    lines.append(
+                        f"{outside} job(s) here were not queued through DPC (a script, curl or "
+                        f"ComfyUI's own page): {card}, and DPC cannot stop them. Queue your renders "
+                        f"through comfyui_submit (a batch if many), never POST to ComfyUI directly."
+                    )
             return "\n".join(lines)
         except httpx.ConnectError:
-            return f"Error: cannot connect to ComfyUI at {api_url}."
+            return _unreachable(api_url)
         except Exception as e:
             return f"Error: {e}"
 
@@ -1378,7 +1644,7 @@ def _format_progress_timing(samples: list, api_url: str, prompt_id: str = "") ->
     return "timing: " + " | ".join(parts)
 
 
-def comfyui_progress(ctx: ToolContext, timeout: int = 10, api_url: str = DEFAULT_API_URL) -> str:
+def comfyui_progress(ctx: ToolContext, timeout: int = 10, api_url: str = "") -> str:
     """Report ComfyUI generation progress, waiting for a real sampler step.
 
     Slow models (Bernini ~27s/step) emit a 'progress' event only once per
@@ -1389,6 +1655,7 @@ def comfyui_progress(ctx: ToolContext, timeout: int = 10, api_url: str = DEFAULT
     is the *minimum* listen window once a step is seen; a hard cap
     (HARD_CAP) bounds the wait so it never hangs even between slow steps.
     """
+    api_url = _resolve_api_url(api_url)
     from ..owner_approval import is_multi_node_group
     room_closed = is_multi_node_group(ctx)
     loop = ctx.agent_event_loop
@@ -1458,6 +1725,8 @@ def comfyui_progress(ctx: ToolContext, timeout: int = 10, api_url: str = DEFAULT
                         continue
         except Exception as e:
             if not events:
+                if isinstance(e, OSError):
+                    return _unreachable(api_url, f"WebSocket: {e}")
                 return f"Error: cannot connect to ComfyUI WebSocket: {e}"
             events.append(f"(connection closed: {e})")
 
@@ -1617,10 +1886,11 @@ def _format_history_entry(prompt_id: str, entry: dict) -> str:
 
 
 def comfyui_diagnose(ctx: ToolContext, prompt_id: str = "", include_logs: bool = True,
-                     log_keyword: str = "", api_url: str = DEFAULT_API_URL) -> str:
+                     log_keyword: str = "", api_url: str = "") -> str:
     """Post-failure diagnosis: parse a prompt's execution history (exception,
     failed node, traceback, timing) + optionally tail the server logs. Call after
     a render fails — NOT in a poll loop (comfyui_check is the fast poller)."""
+    api_url = _resolve_api_url(api_url)
     room = _room_refusal(ctx, "comfyui_diagnose", prompt_id, api_url)
     if room:
         return room
@@ -1650,7 +1920,7 @@ def comfyui_diagnose(ctx: ToolContext, prompt_id: str = "", include_logs: bool =
                 pid, entry = list(hist.items())[-1]  # most recent execution
                 out.append(_format_history_entry(pid, entry))
         except httpx.ConnectError:
-            return f"Error: cannot connect to ComfyUI at {api_url}. Is it running?"
+            return _unreachable(api_url)
         except Exception as e:  # noqa: BLE001
             log.warning("comfyui_diagnose history failed: %s", e)
             out.append(f"Error reading history: {e}")
@@ -1677,6 +1947,11 @@ def comfyui_diagnose(ctx: ToolContext, prompt_id: str = "", include_logs: bool =
 
 
 def get_tools() -> List[ToolEntry]:
+    configured = _resolve_api_url("")
+    api_url_doc = (
+        "ComfyUI API URL. Omit it: the tool then uses this node's ComfyUI address, set by the "
+        f"owner in Settings ([comfyui] api_url; {configured} when these tools were loaded)."
+    )
     return [
         ToolEntry(
             name="comfyui_submit",
@@ -1691,10 +1966,17 @@ def get_tools() -> List[ToolEntry]:
                     "etc.) convert as long as they are installed; nodes missing from /object_info "
                     "are skipped with a warning. API-format graphs are submitted as-is. "
                     "Alternative: pass workflow_json directly (a dict already in API format). "
+                    "Many graphs (one per shot, a pack of stills): pass them all at once in batch, "
+                    "each item with its own workflow or workflow_json, prompt and save_prefix; each "
+                    "becomes one job in DPC's card queue and you are woken once for the batch. "
                     "For local ComfyUI, coordinates GPU card access (an idle local LLM engine yields "
                     "the card and reloads when done) and returns prompt_id and/or job_id; DPC wakes "
                     "you once automatically when your queued local ComfyUI render(s) finish (or "
                     "immediately if a job fails) — no polling or timed check_back is needed. "
+                    "Always queue through this tool: never POST to ComfyUI's HTTP API yourself (a "
+                    "script, curl, run_shell). Such jobs skip DPC's card queue; DPC then sees them "
+                    "in ComfyUI's queue, treats ComfyUI as holding the GPU card, and cannot stop "
+                    "them or wake you for them. "
                     "How-to: docs/agent/DPC_AGENT_COMFYUI.md."
                 ),
                 "parameters": {
@@ -1727,7 +2009,37 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "api_url": {
                             "type": "string",
-                            "description": f"ComfyUI API URL (default: {DEFAULT_API_URL}).",
+                            "description": api_url_doc,
+                        },
+                        "batch": {
+                            "type": "array",
+                            "maxItems": MAX_BATCH_GRAPHS,
+                            "description": (
+                                f"Optional, instead of workflow/workflow_json: up to {MAX_BATCH_GRAPHS} "
+                                "graphs queued in one call. Nothing is queued if any item cannot be "
+                                "read or converted; the answer lists every item's job_id."
+                            ),
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "workflow": {
+                                        "type": "string",
+                                        "description": "Workflow filename or absolute path, as for workflow.",
+                                    },
+                                    "workflow_json": {
+                                        "type": "object",
+                                        "description": "A graph in API format, as for workflow_json.",
+                                    },
+                                    "prompt": {
+                                        "type": "string",
+                                        "description": "Text injected into this graph's positive prompt.",
+                                    },
+                                    "save_prefix": {
+                                        "type": "string",
+                                        "description": "filename_prefix for this graph's save nodes.",
+                                    },
+                                },
+                            },
                         },
                     },
                     "required": [],
@@ -1760,7 +2072,7 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "api_url": {
                             "type": "string",
-                            "description": f"ComfyUI API URL (default: {DEFAULT_API_URL}).",
+                            "description": api_url_doc,
                         },
                     },
                     "required": ["prompt_id"],
@@ -1798,7 +2110,7 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "api_url": {
                             "type": "string",
-                            "description": f"ComfyUI API URL (default: {DEFAULT_API_URL}).",
+                            "description": api_url_doc,
                         },
                     },
                     "required": ["prompt_id"],
@@ -1816,15 +2128,20 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "comfyui_queue_status",
                 "description": (
-                    "Check ComfyUI queue status — running and pending task counts. "
-                    "Use before comfyui_submit to avoid OOM from concurrent generation."
+                    "Check ComfyUI queue status — running and pending task counts, each job's "
+                    "prompt_id and label. On this node's ComfyUI it marks which jobs are DPC's "
+                    "(with their job_id) and which were not queued through DPC, and lists DPC's "
+                    "jobs still waiting for the card. While any job not queued through DPC is "
+                    "there, DPC treats ComfyUI as holding the GPU card (local models wait) and "
+                    "cannot stop those jobs. Queue your own renders only through comfyui_submit "
+                    "(a batch if many), never by POSTing to ComfyUI directly."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "api_url": {
                             "type": "string",
-                            "description": f"ComfyUI API URL (default: {DEFAULT_API_URL}).",
+                            "description": api_url_doc,
                         },
                     },
                     "required": [],
@@ -1851,7 +2168,10 @@ def get_tools() -> List[ToolEntry]:
                     "On slow models (>~22s/step, e.g. Bernini ~28s) pass timeout=60 so two "
                     "real steps are captured in a single call — a short poll catches one step "
                     "and, right after a clip finishes in a batch, cannot compute a trustworthy "
-                    "rate (it says 'poll again') rather than emitting an inflated number."
+                    "rate (it says 'poll again') rather than emitting an inflated number. "
+                    "It blocks the turn while it listens (up to about 65 s): to see what is queued "
+                    "and whose it is, call comfyui_queue_status instead; after comfyui_submit do "
+                    "not poll at all, DPC wakes you when your queue finishes."
                 ),
                 "parameters": {
                     "type": "object",
@@ -1862,7 +2182,7 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "api_url": {
                             "type": "string",
-                            "description": f"ComfyUI API URL (default: {DEFAULT_API_URL}).",
+                            "description": api_url_doc,
                         },
                     },
                     "required": [],
@@ -1948,7 +2268,7 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "api_url": {
                             "type": "string",
-                            "description": f"ComfyUI API URL (default: {DEFAULT_API_URL}).",
+                            "description": api_url_doc,
                         },
                     },
                     "required": [],
@@ -1973,12 +2293,19 @@ def get_tools() -> List[ToolEntry]:
 def _comfyui_foreign_refusal(ctx: ToolContext, args: Dict[str, Any]) -> Optional[str]:
     """Why this foreign-request call is refused before any card, or None."""
     api_url = args.get("api_url")
-    if api_url and api_url != DEFAULT_API_URL:
+    configured = _resolve_api_url("")
+    if api_url and str(api_url).strip().rstrip("/") != configured.rstrip("/"):
         return (f"⚠️ Not run: on a request of someone who is not the owner only the local "
-                f"ComfyUI server ({DEFAULT_API_URL}) is used, not {api_url}.")
+                f"ComfyUI server set for this node ({configured}) is used, not {api_url}.")
     paths = []
-    if args.get("workflow"):
-        found = _resolve_workflow_path(ctx, str(args["workflow"]))
+    workflows = [args.get("workflow")]
+    batch = args.get("batch")
+    if isinstance(batch, list):
+        workflows += [item.get("workflow") for item in batch if isinstance(item, dict)]
+    for workflow in workflows:
+        if not workflow:
+            continue
+        found = _resolve_workflow_path(ctx, str(workflow))
         if found is not None:
             paths.append((str(found.resolve()), False))
     if args.get("input_path"):
@@ -2001,7 +2328,7 @@ def _comfyui_approval(name: str = "", cost: str = ""):
         from ..owner_approval import Ask, Refuse, default_details
         # The room before any card: a card would ask the owner for what is not shown here.
         refusal = (_room_refusal(ctx, name, str(args.get("prompt_id") or ""),
-                                 str(args.get("api_url") or DEFAULT_API_URL))
+                                 _resolve_api_url(args.get("api_url")))
                    or _comfyui_foreign_refusal(ctx, args))
         if refusal:
             return Refuse(refusal)
@@ -2015,8 +2342,14 @@ def _comfyui_submit_approval(ctx: ToolContext, args: Dict[str, Any]):
     refusal = _comfyui_foreign_refusal(ctx, args)
     if refusal:
         return Refuse(refusal)
-    api_url = str(args.get("api_url") or DEFAULT_API_URL)
+    api_url = _resolve_api_url(args.get("api_url"))
     cost = COMFYUI_CARD_COST_LINE if is_local_comfyui_url(api_url) else REMOTE_COMFYUI_COST_LINE
+    batch = args.get("batch")
+    if isinstance(batch, list) and batch:
+        names = [str((item or {}).get("workflow") or "a raw workflow") if isinstance(item, dict)
+                 else "(not a graph)" for item in batch]
+        return Ask(clip(f"run a batch of {len(batch)} ComfyUI workflows: " + ", ".join(names)),
+                   cost=cost)
     what = args.get("workflow") or ("a raw workflow" if args.get("workflow_json") else "(no workflow)")
     prompt = str(args.get("prompt") or "")
     return Ask(clip(f"run ComfyUI workflow {what}" + (f" with the prompt: {prompt}" if prompt else "")),

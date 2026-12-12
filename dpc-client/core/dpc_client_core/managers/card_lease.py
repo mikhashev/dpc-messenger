@@ -684,15 +684,26 @@ class CardLease:
         """Acquire if not granted, then one open use for the body (re-entrant: a granted lease opens
         one more). While a contender waits for this lease no new use is admitted (L5). The use
         closes however the body ends; the grant stays (a warm grant: granted with no use) until the
-        client releases it or yields."""
+        client releases it or yields. The body gets the open use (`as`), for `relabel_use`."""
         # The ticket is the caller's: a caller on another loop cancelled just as the owner loop
         # opened its use never sees the answer, and still closes what was opened for it.
         ticket = _Ticket()
         try:
             await self._open_a_use(what, ticket, **acquire_kw)
-            yield
+            yield ticket.use
         finally:
             _on_the_owner_loop_now(self._close_ticket_now, ticket)
+
+    def relabel_use(self, use: Any, what: str) -> None:
+        """Say anew what an open use of this lease is for (the snapshot's `uses` and `purpose`,
+        the Agent map's row): a holder whose work changes under one use, such as ComfyUI's count
+        of jobs not queued through DPC. A use that is not open here is left alone."""
+        _on_the_owner_loop_now(self._relabel_now, use, what)
+
+    def _relabel_now(self, use: Any, what: str) -> None:
+        if use in self._uses and isinstance(what, str) and what and use.what != what:
+            use.what = what
+            _note_changed()
 
     def release(self, why: str) -> None:
         """Let go of the card, from any path and any thread: unload, stop, child exit, shutdown, a

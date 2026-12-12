@@ -7,7 +7,7 @@ import re
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, FrozenSet, List, Optional, Dict
+from typing import Any, FrozenSet, List, Optional, Dict, Tuple
 from urllib.parse import urlparse
 import configparser
 
@@ -51,6 +51,23 @@ def _figure_text(value: float) -> str:
     keeps its decimals (300.5 -> '300.5'). Both read back through `float()` unchanged."""
     number = float(value)
     return str(int(number)) if number.is_integer() else str(number)
+
+
+def _comfyui_url_or_error(raw: Any) -> str:
+    """`[comfyui] api_url` as the tools and the card coordinator read it: an http(s) URL with a
+    host, without the trailing slash. ValueError, one sentence, otherwise."""
+    text = str(raw if raw is not None else "").strip().rstrip("/")
+    parsed = urlparse(text)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError(
+            "comfyui.api_url must be an http:// or https:// address with a host, "
+            "such as http://127.0.0.1:8188."
+        )
+    try:
+        parsed.port
+    except ValueError as e:
+        raise ValueError(f"comfyui.api_url has a port that is not a number ({e}).") from None
+    return text
 
 
 # A [webrtc]/[turn] server entry as its readers parse it (webrtc_peer.py hands
@@ -191,6 +208,16 @@ _SEEDED_KEYS: Dict[tuple, tuple] = {
         'yue2', 'Default music generation engine for new jobs (yue2 or acestep)'),
     ('comfyui', 'idle_unload_s'): (
         '300', 'Unload ComfyUI models via POST /free (frees VRAM) after this many idle seconds; 0 = never'),
+    # Mike, DPC Project #173 (2026-12-12): no address is hardcoded; the code's constant is only
+    # this documented default (comfyui_card.DEFAULT_COMFYUI_API_URL, tools/comfyui.DEFAULT_API_URL).
+    ('comfyui', 'api_url'): (
+        'http://127.0.0.1:8188', "This node's ComfyUI server: every comfyui_* tool and the card "
+                                 "coordinator use it when no api_url is given"),
+    # Mike, DPC Project #182 (2026-12-12): DPC watches the local ComfyUI's /queue for jobs it did
+    # not submit and holds the card for them.
+    ('comfyui', 'queue_poll_s'): (
+        '5', "How often DPC reads this node's ComfyUI queue for jobs not queued through DPC, "
+             "which then hold the card; 0 = never"),
     ('local_engines', 'min_free_ram_mib'): (
         '2048', 'Minimum free physical RAM in MiB required before starting a local engine; 0 = disabled'),
     ('local_engines', 'min_free_commit_mib'): (
@@ -734,7 +761,9 @@ class Settings:
         }
 
         self._config['comfyui'] = {
-            'idle_unload_s': _SEEDED_KEYS[('comfyui', 'idle_unload_s')][0]  # Unload ComfyUI models via POST /free (frees VRAM) after this many idle seconds; 0 = never
+            'idle_unload_s': _SEEDED_KEYS[('comfyui', 'idle_unload_s')][0],  # Unload ComfyUI models via POST /free (frees VRAM) after this many idle seconds; 0 = never
+            'api_url': _SEEDED_KEYS[('comfyui', 'api_url')][0],  # This node's ComfyUI server, used when a tool is given no api_url
+            'queue_poll_s': _SEEDED_KEYS[('comfyui', 'queue_poll_s')][0]  # How often DPC reads ComfyUI's queue for jobs not queued through DPC; 0 = never
         }
 
         self._config['vision'] = {
@@ -2310,6 +2339,63 @@ class Settings:
             logger.warning("[comfyui] idle_unload_s is unreadable (%r); using %s", raw, default)
             return float(default)
         return value if value > 0 else 0.0
+
+    def get_comfyui_api_url(self) -> str:
+        """`[comfyui] api_url`: this node's ComfyUI server, which every comfyui_* tool and the
+        card coordinator use when no api_url is given (Mike, DPC Project #173). A value that is
+        not an http(s) URL with a host reads as the seed table's default, said in the log."""
+        default = _SEEDED_KEYS[('comfyui', 'api_url')][0]
+        raw = self.get('comfyui', 'api_url', default)
+        try:
+            return _comfyui_url_or_error(raw)
+        except ValueError as e:
+            logger.warning("[comfyui] api_url is unreadable (%s); using %s", e, default)
+            return default
+
+    def get_comfyui_queue_poll_s(self) -> float:
+        """`[comfyui] queue_poll_s`: how often DPC reads the local ComfyUI's /queue for jobs
+        it did not submit (Mike, DPC Project #182). 0 = never. The default is the seed
+        table's (`_SEEDED_KEYS`, 5)."""
+        default = _SEEDED_KEYS[('comfyui', 'queue_poll_s')][0]
+        raw = self.get('comfyui', 'queue_poll_s', default)
+        try:
+            value = float(str(raw).strip())
+            if not math.isfinite(value):
+                raise ValueError(raw)
+        except (TypeError, ValueError):
+            logger.warning("[comfyui] queue_poll_s is unreadable (%r); using %s", raw, default)
+            return float(default)
+        return value if value > 0 else 0.0
+
+    def get_comfyui_settings(self) -> Dict[str, Any]:
+        """The three `[comfyui]` keys as their readers resolve them now."""
+        return {
+            "api_url": self.get_comfyui_api_url(),
+            "queue_poll_s": self.get_comfyui_queue_poll_s(),
+            "idle_unload_s": self.get_comfyui_idle_unload_s(),
+        }
+
+    def set_comfyui_settings(
+        self, api_url: Optional[str] = None, queue_poll_s: Optional[float] = None,
+        idle_unload_s: Optional[float] = None,
+    ) -> None:
+        """Write the `[comfyui]` keys; a left-out key keeps its stored value.
+
+        ValueError, one sentence, and nothing written, unless `api_url` is an http(s) URL with a
+        host and the two figures are seconds >= 0 (0 = never). Every key is checked before any
+        is written. All three are read at their next use, so no restart is needed."""
+        writes: List[Tuple[str, str]] = []
+        if api_url is not None:
+            writes.append(('api_url', _comfyui_url_or_error(api_url)))
+        for key, figure in (('queue_poll_s', queue_poll_s), ('idle_unload_s', idle_unload_s)):
+            if figure is None:
+                continue
+            if isinstance(figure, bool) or not isinstance(figure, (int, float)) \
+                    or not math.isfinite(float(figure)) or float(figure) < 0:
+                raise ValueError(f"comfyui.{key} must be a number of seconds >= 0 (0 = never).")
+            writes.append((key, _figure_text(figure)))
+        for key, text in writes:
+            self.set('comfyui', key, text)
 
     def get_local_transcription_queue_wait_s(self) -> int:
         """`[local_transcription] queue_wait_s`: the dictation bound, seconds a person's

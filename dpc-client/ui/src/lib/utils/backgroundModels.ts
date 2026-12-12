@@ -79,3 +79,27 @@ export function parseWhisperIdleSeconds(
 ): { ok: true; value: number } | { ok: false; error: string } {
     return parseIdleSeconds(raw, 'whisper_idle_s');
 }
+
+/** The documented default of `[comfyui] api_url` (the backend's seed table; Mike, DPC Project
+ * #173): this node's ComfyUI server, which the person sets here. */
+export const COMFYUI_DEFAULT_API_URL = 'http://127.0.0.1:8188';
+
+/** Validate `[comfyui] api_url` before sending it: an http:// or https:// address with a host,
+ * returned without its trailing slash, as the backend's own check takes it. */
+export function parseComfyuiApiUrl(
+    raw: unknown
+): { ok: true; value: string } | { ok: false; error: string } {
+    const bad = 'api_url must be an http:// or https:// address with a host, such as http://127.0.0.1:8188.';
+    if (typeof raw !== 'string') return { ok: false, error: bad };
+    const text = raw.trim().replace(/\/+$/, '');
+    let parsed: URL;
+    try {
+        parsed = new URL(text);
+    } catch {
+        return { ok: false, error: bad };
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+        return { ok: false, error: bad };
+    }
+    return { ok: true, value: text };
+}

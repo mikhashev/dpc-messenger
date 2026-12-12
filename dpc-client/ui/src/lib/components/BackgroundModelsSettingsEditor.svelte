@@ -6,16 +6,22 @@
 <!-- effect, as the readers say it (settings.get_background_model_settings). -->
 <!-- Also [hf] offline_mode (config-parity card, order 7): three states, because with the -->
 <!-- key absent run_service's own cache check decides per start. -->
+<!-- Also the [comfyui] keys (Mike, DPC Project #173 and #182): this node's ComfyUI address, -->
+<!-- which every comfyui_* tool and the card coordinator use, how often DPC reads its queue for -->
+<!-- jobs not queued through DPC, and the idle unload. ComfyUI is a GPU card client like the -->
+<!-- background models, and the UI had no ComfyUI settings place before. -->
 
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
   import { sendCommand } from '$lib/coreService';
   import {
     allowedValue,
+    COMFYUI_DEFAULT_API_URL,
     EMBEDDING_DEVICES,
     formatWhisperIdleSeconds,
     GLINER_DEVICES,
     KG_BACKENDS,
+    parseComfyuiApiUrl,
     parseIdleSeconds,
     parseWhisperIdleSeconds,
   } from '$lib/utils/backgroundModels';
@@ -58,6 +64,16 @@
   let hfError = '';
   let hfSaved = false;
 
+  // [comfyui] api_url, queue_poll_s and idle_unload_s: every one is read at its next use.
+  let comfyDraft = {
+    api_url: COMFYUI_DEFAULT_API_URL,
+    queue_poll_s: '5',
+    idle_unload_s: '300',
+  };
+  let comfyBusy = false;
+  let comfyError = '';
+  let comfySaved = false;
+
   // Loads the section each time the editor opens (the only dependency named is
   // `open`, so the statement runs exactly when it flips).
   $: if (open) loadAll();
@@ -89,10 +105,22 @@
       } else if (hf?.status === 'error' && !loadError) {
         loadError = hf.message || 'Could not read the HuggingFace offline mode';
       }
+      const comfy = await sendCommand('get_comfyui_config', {});
+      if (comfy?.status === 'success') {
+        comfyDraft = {
+          api_url: typeof comfy.api_url === 'string' && comfy.api_url ? comfy.api_url : COMFYUI_DEFAULT_API_URL,
+          queue_poll_s: formatWhisperIdleSeconds(comfy.queue_poll_s, '5'),
+          idle_unload_s: formatWhisperIdleSeconds(comfy.idle_unload_s, '300'),
+        };
+      } else if (comfy?.status === 'error' && !loadError) {
+        loadError = comfy.message || 'Could not read the ComfyUI settings';
+      }
       bmSaved = false;
       bmError = '';
       hfSaved = false;
       hfError = '';
+      comfySaved = false;
+      comfyError = '';
     } catch (error) {
       loadError = `Error: ${error}`;
     } finally {
@@ -152,6 +180,50 @@
       bmSaved = false;
     } finally {
       bmBusy = false;
+    }
+  }
+
+  async function saveComfyui() {
+    const parsedUrl = parseComfyuiApiUrl(comfyDraft.api_url);
+    if (!parsedUrl.ok) {
+      comfyError = parsedUrl.error;
+      comfySaved = false;
+      return;
+    }
+    const parsedPoll = parseIdleSeconds(comfyDraft.queue_poll_s, 'queue_poll_s');
+    if (!parsedPoll.ok) {
+      comfyError = parsedPoll.error;
+      comfySaved = false;
+      return;
+    }
+    const parsedIdleUnload = parseIdleSeconds(comfyDraft.idle_unload_s, 'idle_unload_s');
+    if (!parsedIdleUnload.ok) {
+      comfyError = parsedIdleUnload.error;
+      comfySaved = false;
+      return;
+    }
+    comfyBusy = true;
+    comfyError = '';
+    try {
+      const r = await sendCommand('save_comfyui_config', {
+        config: {
+          api_url: parsedUrl.value,
+          queue_poll_s: parsedPoll.value,
+          idle_unload_s: parsedIdleUnload.value,
+        },
+      });
+      if (r?.status === 'success') {
+        comfySaved = true;
+        if (typeof r.api_url === 'string') comfyDraft = { ...comfyDraft, api_url: r.api_url };
+      } else {
+        comfyError = r?.message || 'Could not save the ComfyUI settings';
+        comfySaved = false;
+      }
+    } catch (error) {
+      comfyError = `Error: ${error}`;
+      comfySaved = false;
+    } finally {
+      comfyBusy = false;
     }
   }
 
@@ -311,6 +383,69 @@
           </div>
           <button class="btn-save" on:click={saveBackgroundModels} disabled={bmBusy || loading}>
             {bmBusy ? 'Saving...' : 'Save background models'}
+          </button>
+        </section>
+
+        <section class="settings-section">
+          <h3>ComfyUI</h3>
+          <p class="section-hint">
+            This node's ComfyUI server. Every comfyui_* tool uses this address when an agent
+            names none, and DPC holds the GPU card for ComfyUI's work. Each key is read at its
+            next use — no restart needed.
+          </p>
+          {#if comfyError}
+            <p class="section-error">{comfyError}</p>
+          {:else if comfySaved}
+            <p class="section-saved">Saved.</p>
+          {/if}
+          <div class="form-row">
+            <label for="comfyui-api-url">ComfyUI address</label>
+            <input
+              id="comfyui-api-url"
+              type="text"
+              bind:value={comfyDraft.api_url}
+              disabled={comfyBusy}
+              placeholder={COMFYUI_DEFAULT_API_URL}
+            />
+            <span class="field-hint">
+              config.ini [comfyui] api_url (DPC_COMFYUI_API_URL overrides it). The default is
+              {COMFYUI_DEFAULT_API_URL}; set the port your ComfyUI listens on.
+            </span>
+          </div>
+          <div class="form-row">
+            <label for="comfyui-queue-poll-s">Read ComfyUI's queue every N s (0 = never)</label>
+            <input
+              id="comfyui-queue-poll-s"
+              type="text"
+              inputmode="decimal"
+              bind:value={comfyDraft.queue_poll_s}
+              disabled={comfyBusy}
+              placeholder="5"
+            />
+            <span class="field-hint">
+              Jobs queued straight into ComfyUI (a script, curl, ComfyUI's own page) instead of
+              through DPC still load onto the card. While DPC sees any, ComfyUI holds the card in
+              DPC's card queue and local models wait for it; the Agent map names them. Only for an
+              address on this machine.
+            </span>
+          </div>
+          <div class="form-row">
+            <label for="comfyui-idle-unload-s">Unload ComfyUI's models after N s idle (0 = never)</label>
+            <input
+              id="comfyui-idle-unload-s"
+              type="text"
+              inputmode="decimal"
+              bind:value={comfyDraft.idle_unload_s}
+              disabled={comfyBusy}
+              placeholder="300"
+            />
+            <span class="field-hint">
+              Seconds after ComfyUI's last job before DPC asks it to unload its models (POST /free)
+              and lets go of the card.
+            </span>
+          </div>
+          <button class="btn-save" on:click={saveComfyui} disabled={comfyBusy || loading}>
+            {comfyBusy ? 'Saving...' : 'Save ComfyUI'}
           </button>
         </section>
 
