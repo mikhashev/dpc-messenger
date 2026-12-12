@@ -346,6 +346,16 @@ class MusicModelSet:
     def location(self, config: Optional[Dict[str, Any]] = None) -> str:
         return str(self.models_dir(config))
 
+    def drop_parts_of_present(self, config: Optional[Dict[str, Any]] = None,
+                              missing: Optional[List[PinnedFile]] = None) -> None:
+        """Remove the .part of every file already in place: it came another way, nothing
+        continues it (Zcode #177, 4; #195, also when nothing is left to download)."""
+        folder = self.models_dir(config)
+        todo = self.missing(config) if missing is None else missing
+        for pinned in self.FILES:
+            if pinned not in todo:
+                _drop_parts(folder / pinned.target)
+
     # -- the download ------------------------------------------------------------------
 
     def download(self, on_progress: Optional[Callable[[int, int], None]] = None,
@@ -353,9 +363,7 @@ class MusicModelSet:
         """Fetch every missing file, one bar across them; blocking, run it in a thread."""
         folder = self.models_dir(config)
         todo = self.missing(config)
-        for pinned in self.FILES:
-            if pinned not in todo:
-                _drop_parts(folder / pinned.target)   # it came another way: nothing continues it (Zcode #177, 4)
+        self.drop_parts_of_present(config, todo)
         total = sum(f.size for f in todo)
         done = 0
         for pinned in todo:

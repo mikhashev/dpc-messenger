@@ -405,6 +405,21 @@ class TestTheCommand:
         assert host.api.named("model_download_required") == []
 
     @pytest.mark.asyncio
+    async def test_all_present_also_removes_a_part_left_beside_a_file(self, host, site, monkeypatch):
+        # Zcode #195: the files were copied in by hand while a .part of an earlier try stayed.
+        data = _blob(2000)
+        files = (_pin(site, "YuE2-3B-Q8_0.gguf", data, "serveurperso/YuE2-3B-Q8_0.gguf", "backbone"),)
+        monkeypatch.setattr(mmf.YUE2_MODELS, "FILES", files)
+        dest = host.home / "models" / "music" / "yue2" / "serveurperso" / "YuE2-3B-Q8_0.gguf"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        part = mmf._part_of(dest, files[0])
+        part.write_bytes(data[:500])
+        out = await _install(host)
+        assert out["status"] == "ok" and out["asked"] is False
+        assert not part.exists() and dest.read_bytes() == data and site.requests == []
+
+    @pytest.mark.asyncio
     async def test_a_second_press_while_it_downloads_gets_the_already_downloading_answer(self, host):
         assert host.model_download_service.claim("yue2-models")
         out = await _install(host)

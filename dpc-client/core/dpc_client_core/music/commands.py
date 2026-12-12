@@ -1459,6 +1459,7 @@ class MusicCommandsMixin:
                                    "files are not offered; DPC cannot install the program yet"}
             config = models.download_config(self.settings)
             if await asyncio.to_thread(models.is_present, config):
+                await asyncio.to_thread(models.drop_parts_of_present, config)   # Zcode #195
                 return {"status": "ok", "download_name": name, "asked": False,
                         "message": f"the {chosen.DISPLAY} model files are already in {config['models_dir']}"}
             asked = await service.reset_decline(name)
