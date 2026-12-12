@@ -130,6 +130,21 @@ def main():
         code, out = run(work, "--check")
         check("the fixture backlog starts clean", code == 0, out[-400:])
 
+        # --- asking for help, and a flag the script does not read ---------------------
+        # Both used to fall through to a plain run, which rebuilds and writes the board.
+        def state():
+            return {f.name: f.read_bytes() for f in work.iterdir() if f.is_file()}
+        before = state()
+        code, out = run(work, "--help")
+        check("--help prints the usage and writes nothing",
+              code == 0 and "Render backlog.md" in out and state() == before, out[-300:])
+        code, out = run(work, "--chek")
+        check("an unknown flag is refused and nothing is written",
+              code == 2 and "unknown flag" in out and state() == before, out[-300:])
+        code, out = run(work, "append", "ALPHA-ENTRY-EXISTS", "--text=x", "--by", "CC")
+        check("a value flag written with a space is refused, not run as something else",
+              code == 2 and "unknown flag(s): --by" in out and state() == before, out[-300:])
+
         # --- add -------------------------------------------------------------------
         code, out = run(work, "add", "GAMMA-ENTRY-WAS-ADDED",
                         "--desc=an entry written by the add verb",

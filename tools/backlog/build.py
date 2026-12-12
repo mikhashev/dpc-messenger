@@ -67,6 +67,31 @@ ROOT = Path(__file__).resolve().parents[2]   # tools/backlog/build.py -> repo ro
 VERBS = ("add", "append", "close", "delete", "move", "priority", "rename")
 VERB = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in VERBS else ""
 
+# Asking for help must not write anything. `--help` used to fall through: an unknown flag
+# is ignored, and a run with no verb renders, so it rebuilt and wrote this project's board
+# and graph (CC ran it on 2026-12-12 and Mike called it a bug). It now prints the usage
+# above and stops, before any file is read, copied or written.
+if any(a in ("-h", "--help") for a in sys.argv[1:]):
+    print(__doc__.strip())
+    sys.exit(0)
+
+# An unknown flag is refused, for the same reason: it used to be dropped without a word,
+# so a typo (`--chek`) or a value flag written with a space (`--by CC`) ran something else
+# than was asked, a plain run that writes. Every flag this script reads is listed here;
+# a new one joins the list where it is first read.
+_VALUE_FLAGS = {"out", "by", "date", "to", "text", "reason", "resolution", "evidence",
+                "session", "desc", "priority", "origin", "axis", "section", "observed",
+                "inferred", "first-step", "body"}
+_BARE_FLAGS = {"check", "snapshot", "roadmap", "dry-run", "force"}
+_unknown = [a for a in sys.argv[1:] if a.startswith("-") and not (
+    a[2:] in _BARE_FLAGS if "=" not in a else a[2:].split("=", 1)[0] in _VALUE_FLAGS)]
+if _unknown:
+    print(f"unknown flag(s): {' '.join(_unknown)}. Value flags take `=`: "
+          f"{', '.join('--' + f + '=' for f in sorted(_VALUE_FLAGS))}; bare flags: "
+          f"{', '.join('--' + f for f in sorted(_BARE_FLAGS))}; --help prints the usage. "
+          f"Nothing was read or written.")
+    sys.exit(2)
+
 # An explicit path lets --check run against any project's backlog (and against a fixture,
 # which is how the rules below are tested). Without one it reads this project's.
 # A positional is a file only if it ends in `.md`; the rest are the verb's own arguments
@@ -1053,6 +1078,8 @@ if not VERB and "--roadmap" not in sys.argv and SNAPSHOT_ON_CLOCK:
 # that a rename cannot leave the inbound references behind.
 
 def _flag(name, default=None):
+    # a flag read here and missing from _VALUE_FLAGS would be refused at the top: fail loudly
+    assert name in _VALUE_FLAGS, f"--{name}= is read but not listed in _VALUE_FLAGS"
     for a in sys.argv[1:]:
         if a.startswith(f"--{name}="):
             return a.split("=", 1)[1]
