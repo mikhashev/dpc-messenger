@@ -8638,3 +8638,177 @@ async def test_wake52_late_mark_turn_active_after_finish_turn_is_ignored_and_bou
     finally:
         await coord.shutdown()
         await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason,local",
+    [("job_failed", True), ("job_interrupted", True), ("job_failed", False)],
+)
+async def test_wake53_a_delivered_wake_lifts_the_pause_so_the_chats_next_clip_starts_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str, local: bool
+):
+    """A pause left by an earlier refused /free must end when the wake is delivered: the clip the
+    woken agent queues next in that chat starts at once, not at the next retry tick (60 s here)."""
+    from dpc_client_core.managers.comfyui_card import _wake_key
+
+    server = FakeComfyServer()
+    server.on_prompt = _mark_done_on_prompt([{"filename": "next.png", "subfolder": ""}])
+    woken: List[ComfyUIWakeEvent] = []
+
+    async def wake_handler(ev: ComfyUIWakeEvent):
+        woken.append(ev)
+        return True
+
+    coord, client = _install_coordinator(
+        monkeypatch,
+        server,
+        state_path=tmp_path / f"delivered_{reason}_{local}.json",
+        wake_handler=wake_handler,
+        is_local_model_fn=lambda _a, _p: local,
+        vram_retry_s=60.0,
+        wake_handoff_timeout_s=0.05,
+    )
+    try:
+        a_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-paused",
+            conversation_id="conv-paused",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        if reason == "job_failed":
+            a_job.state = "failed"
+            a_job.error = "oom"
+        else:
+            a_job.state = "cancelled"
+            a_job.external_cancel = True
+        coord._jobs_by_id[a_job.job_id] = a_job
+        key = _wake_key(a_job)
+        assert key is not None
+        # What an earlier attempt leaves when /free was refused by another chat's render.
+        coord._pending_vram_wake_keys[key] = reason
+
+        assert await coord._evaluate_wake_for_key(key) is True
+        assert len(woken) == 1 and woken[0].reason == reason
+        assert key not in coord._pending_vram_wake_keys
+
+        b_job = new_comfyui_job(
+            cf.DEFAULT_API_URL,
+            SIMPLE_WORKFLOW,
+            agent_id="agent-paused",
+            conversation_id="conv-paused",
+            provider_alias="local-qwen",
+            message_source="ui",
+            wake_requested=True,
+        )
+        await coord.enqueue(b_job)
+        await until(lambda: b_job.state == "done")
+    finally:
+        await coord.shutdown()
+        await client.aclose()
+
+
+def _wake_prompt_for(jobs, remaining=()):
+    from dpc_client_core.managers.comfyui_card import ComfyUIWakeEvent, format_comfyui_wake_prompt
+
+    return format_comfyui_wake_prompt(
+        ComfyUIWakeEvent(
+            agent_id="agent-q",
+            conversation_id="conv-q",
+            reason="queue_complete",
+            jobs=list(jobs),
+            remaining_jobs=list(remaining),
+            vram_cleared=True,
+        )
+    )
+
+
+def _done_summary(job_id: str, n_outputs: int):
+    from dpc_client_core.managers.comfyui_card import ComfyUIWakeJobSummary
+
+    return ComfyUIWakeJobSummary(
+        job_id=job_id,
+        prompt_id=f"pid-{job_id}",
+        workflow_label="clip",
+        effective_params_note="steps=20",
+        state="done",
+        outputs=[f"C:/out/{job_id}_{i:03d}_" + ("f" * 150) + ".png" for i in range(n_outputs)],
+    )
+
+
+@pytest.mark.parametrize("big_at", [0, 1])
+def test_wake54_q2_a_job_line_too_long_for_the_prompt_is_shortened_not_hidden(big_at: int):
+    """Q2: a finished job whose output list alone exceeds the prompt limit is still named, with its
+    first output and the count of the rest; the jobs after it are not hidden. Both as the first line
+    and as a later one."""
+    from dpc_client_core.managers.comfyui_card import MAX_WAKE_PROMPT_LEN
+
+    jobs = [_done_summary("comfy_small_a", 1), _done_summary("comfy_small_b", 1)]
+    jobs.insert(big_at, _done_summary("comfy_big", 40))
+    prompt = _wake_prompt_for(jobs)
+
+    assert len(prompt) <= MAX_WAKE_PROMPT_LEN
+    for j in jobs:
+        assert j.job_id in prompt
+    assert "comfy_big_000_" in prompt
+    assert "(+39 more output file(s) not listed)" in prompt
+    assert "more job(s) omitted" not in prompt
+    for line in prompt.splitlines():
+        if "[UNTRUSTED " in line:
+            assert line.count("[UNTRUSTED ") == line.count("]")
+
+
+def test_wake55_q3_a_cut_remaining_list_always_says_how_many_it_hides():
+    """Q3: whatever the sizes, a remaining-jobs list that is cut ends with its 'N more' note and
+    the count is right; a list that fits has no note."""
+    from dpc_client_core.managers.comfyui_card import MAX_WAKE_PROMPT_LEN, ComfyUIWakeJobSummary
+
+    cut_cases = 0
+    for label_len in range(0, 90):
+        for n_jobs in (8, 9, 10):
+            remaining = [
+                ComfyUIWakeJobSummary(
+                    job_id=f"comfy_rem_{i:03d}",
+                    prompt_id=None,
+                    workflow_label="r" * label_len or "workflow",
+                    effective_params_note="",
+                    state="queued",
+                )
+                for i in range(120)
+            ]
+            prompt = _wake_prompt_for(
+                [_done_summary(f"comfy_done_{i}", 1) for i in range(n_jobs)], remaining
+            )
+            assert len(prompt) <= MAX_WAKE_PROMPT_LEN
+            assert "Remaining queued/running jobs in this chat: 120" in prompt
+            shown = sum(1 for r in remaining if f"{r.job_id} (" in prompt)
+            if shown < len(remaining):
+                cut_cases += 1
+                assert f"  ... ({len(remaining) - shown} more remaining job(s))" in prompt, (
+                    label_len,
+                    n_jobs,
+                )
+    assert cut_cases > 0
+
+    few = [
+        ComfyUIWakeJobSummary(
+            job_id="comfy_rem_one", prompt_id=None, workflow_label="q", effective_params_note="", state="queued"
+        )
+    ]
+    prompt = _wake_prompt_for([_done_summary(f"comfy_done_{i}", 1) for i in range(12)], few)
+    assert "comfy_rem_one (" in prompt
+    assert "more remaining job(s)" not in prompt
+
+
+@pytest.mark.parametrize("tool_name", ["comfyui_wait", "comfyui_check"])
+def test_a_job_id_is_passed_in_prompt_id_and_the_description_says_so(tool_name: str):
+    """Live check 2026-12-04: the description read as if `job_id` were a parameter and a call with
+    job_id= was refused. The only id parameter is prompt_id; the description must say a job_id goes there."""
+    schema = {t.name: t.schema for t in cf.get_tools()}[tool_name]
+    props = schema["parameters"]["properties"]
+    assert "job_id" not in props and "prompt_id" in props
+    assert "in the prompt_id parameter" in schema["description"]
+    assert "no job_id parameter" in schema["description"]

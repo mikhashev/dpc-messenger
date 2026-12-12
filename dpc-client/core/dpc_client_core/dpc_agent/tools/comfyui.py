@@ -2058,7 +2058,7 @@ def get_tools() -> List[ToolEntry]:
                 "name": "comfyui_check",
                 "description": (
                     "Non-blocking single check of ComfyUI workflow status. "
-                    "Accepts either prompt_id or local job_id (comfy_...). "
+                    "Pass either the prompt_id or the local job_id (comfy_...) in the prompt_id parameter; there is no job_id parameter. "
                     "Returns queued/pending/not_found, 'Done. outputs=...', 'Cancelled: ...', or 'Error: ...'. "
                     "For long local renders, do not poll in a loop — DPC wakes you once automatically "
                     "when your queue finishes (or immediately on failure)."
@@ -2090,7 +2090,8 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "comfyui_wait",
                 "description": (
-                    "Blocking wait for ComfyUI workflow completion (accepts prompt_id or local job_id). "
+                    "Blocking wait for ComfyUI workflow completion. Pass either the prompt_id or the local job_id "
+                    "(comfy_...) in the prompt_id parameter; there is no job_id parameter. "
                     "Waits for the local GPU card swap if needed and returns output filenames on success. "
                     "On a local-LLM turn holding the card, returns immediately because DPC wakes you "
                     "once automatically once the render queue finishes (or immediately if a job fails). "
