@@ -19,6 +19,12 @@ session: "DPC Project group chat, 2026-12-12, #159-#185 and CC session of the sa
 > the flow and the tools for ComfyUI are the music player's, by the same logic; DPC starts
 > ComfyUI itself, on demand, for an agent the firewall allows; the person approves every
 > ComfyUI job of an agent, as a music job. Nothing here is built.
+>
+> **This is the Video Player's groundwork** (Mike, DPC Project #215): the Video Player epic
+> (DPC-HAS-A-MUSIC-PLAYER-THAT-ALSO-GENERATES-AND-NO-VIDEO-PLAYER-OF-THE-SAME-KIND) is a player
+> that also generates, as the Music Player is, and ComfyUI is its engine. The two players are
+> built alike on purpose: one set of words and one flow, two kinds of media (see "One shape
+> for both players" below).
 
 ## Context and Problem Statement
 
@@ -80,6 +86,26 @@ ComfyUI, the agents' image and video engine, has none of that (read 2026-12-12):
   the watch for jobs not queued through DPC (9044c641) stays for what a person queues in
   ComfyUI's own interface.
 
+## One shape for both players
+
+What a person and an agent meet is the same in both; only the engine and the medium differ.
+
+| | Music Player (ADR-051, built) | Video Player (this ADR + the epic) |
+|---|---|---|
+| Engines, supervised by DPC | yue2.cpp, acestep.cpp | ComfyUI (D1) |
+| What the engines can do now | `music_capabilities` | `comfyui_capabilities` (D2) |
+| A job, approved by the person | `music_propose_job` | `comfyui_propose_job` (D3) |
+| The job's life | job store, card lease, one wake, `music_check` / `music_wait` / `music_cancel_job` | the same (D4) |
+| What a job leaves | takes in the library, with a passport, kept or discarded by the person | takes in the library, with a passport, kept or discarded (D5) |
+| Watching and reviewing | the player window: waveform, comments, A/B, lineage | the player window: frames and timeline, comments, A/B, lineage (the epic) |
+| Sharing with a peer | ADR-054 (remote music) | later, the same door (Open Question 4) |
+
+The rule for the code: what is the same is one piece, not two copies — the job store and its
+approval and wake, the library and the take record, the passport's shape, the review actions —
+with the medium as a field; what differs (the engine adapter, the media checks, frames versus
+samples, assembling clips with ffmpeg) is per medium. How far ADR-051's music service becomes a
+media service is decided in the epic's own ADR, before S3.
+
 ## Considered Options
 
 - **Keep `comfyui_submit` with stronger words** (what 9044c641 did): rejected by the evidence
@@ -100,6 +126,10 @@ ComfyUI, the agents' image and video engine, has none of that (read 2026-12-12):
    `comfyui_submit` stays only as the owner's manual path, or goes; the firewall profiles that
    list it need a migration either way.
 4. **Remote ComfyUI** on another node (as ADR-054 for music): out of scope here.
+5. **One media service or two services alike**: the Music Player's job store, library and
+   passport are music-only today (ADR-051); S3 needs either their generalisation to a medium
+   field or a video twin. CC's pick: generalise, so that the two players cannot drift; decided
+   in the Video Player epic's ADR before S3.
 
 ## Implementation Plan (slices)
 
@@ -107,7 +137,7 @@ ComfyUI, the agents' image and video engine, has none of that (read 2026-12-12):
 |---|---|---|
 | S1 | D1: supervised ComfyUI, the install settings, adopt-not-kill, clean stop at restart | a backend restart stops a DPC-started ComfyUI with no job cut; an adopted one survives |
 | S2 | D2 + D3 + D4: capabilities, propose with the approval card, cancel; D6 script refusal | Forge renders a batch of stills through one approval and is woken once |
-| S3 | D5: takes in the media library with a passport, keep or discard, video into the chat | a rendered clip plays in DPC with its passport |
+| S3 | D5: takes in the media library with a passport, keep or discard, video into the chat (after the epic's ADR on one media service, Open Question 5) | a rendered clip plays in DPC with its passport |
 
 Each slice runs the full core suite before it is called green.
 
