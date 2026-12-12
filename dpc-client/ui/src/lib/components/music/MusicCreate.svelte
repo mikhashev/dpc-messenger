@@ -394,7 +394,7 @@
       <div class="form-row" data-install-model-files>
         <button type="button" class="small-btn" onclick={installModelFiles} disabled={installBusy}
           aria-label="Install the {engineChoice.label} model files">{installBusy ? 'Asking…' : 'Install model files'}</button>
-        <span class="muted tiny">downloads the {engineChoice.label} model files after you agree; the size, free space and licence are shown first</span>
+        <span class="muted tiny">downloads the {engineChoice.label} model files after you agree; the size, free space and licence are shown first{#if selectedEngine === 'yue2'}. This is enough for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
       </div>
     {:else if installOffer?.kind === 'program_missing'}
       <p class="warn-text" role="status" data-engine-program-missing>{programMissingText(engineChoice.label)}</p>

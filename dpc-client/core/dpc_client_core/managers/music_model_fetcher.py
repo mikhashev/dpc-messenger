@@ -78,6 +78,10 @@ class DownloadError(RuntimeError):
     """A file did not arrive whole; what is in its .part is kept for the next try."""
 
 
+class _RangeNotContinued(DownloadError):
+    """The server answered the range from another byte: the .part cannot be continued."""
+
+
 # -- the pins (Hugging Face tree listings of these commits, read 2026-12-12) ----------------
 
 YUE2_REPO = "Serveurperso/YuE2-GGUF"
@@ -107,8 +111,24 @@ ACESTEP_FILES: Tuple[PinnedFile, ...] = (
 # -- one file -------------------------------------------------------------------------------
 
 
-def _part_of(dest: Path) -> Path:
-    return dest.with_name(dest.name + ".part")
+def _part_of(dest: Path, pinned: PinnedFile) -> Path:
+    """The .part of `dest` for this pin: named by the pin's sha256, so a .part an older pin left is
+    never continued into a file that cannot match (Zcode #177, 3)."""
+    return dest.with_name(f"{dest.name}.{pinned.sha256[:12]}.part")
+
+
+def _parts_of(dest: Path) -> List[Path]:
+    """Every .part beside `dest`, of any pin, and the unnamed one an earlier version wrote."""
+    found = list(dest.parent.glob(f"{dest.name}.*.part")) if dest.parent.is_dir() else []
+    bare = dest.with_name(dest.name + ".part")
+    return found + ([bare] if bare.is_file() else [])
+
+
+def _drop_parts(dest: Path, keep: Optional[Path] = None) -> None:
+    for part in _parts_of(dest):
+        if part != keep:
+            logger.info("%s: removing %s, which no download continues", dest.name, part.name)
+            part.unlink(missing_ok=True)
 
 
 def _seed(part: Path, have: int) -> "hashlib._Hash":
@@ -155,8 +175,8 @@ def _one_request(pinned: PinnedFile, part: Path, landed: _Landed,
         if landed.have and status == 206:
             start = _range_start(resp.headers.get("Content-Range"))
             if start != landed.have:
-                raise DownloadError(f"{pinned.name}: the server answered the range from byte {start}, "
-                                    f"not {landed.have}")
+                raise _RangeNotContinued(f"{pinned.name}: the server answered the range from byte {start}, "
+                                         f"not {landed.have}")
             mode = "ab"
         elif status == 200:
             length = resp.headers.get("Content-Length")
@@ -181,6 +201,9 @@ def _one_request(pinned: PinnedFile, part: Path, landed: _Landed,
                 landed.have += len(chunk)
                 if progress:
                     progress(landed.have)
+            # On disk before it can be renamed: "present" is read from the size alone (Zcode #177).
+            out.flush()
+            os.fsync(out.fileno())
 
 
 # A dropped or stalled connection: the next try continues from the .part.
@@ -193,7 +216,8 @@ def fetch_file(pinned: PinnedFile, dest: Path, progress: Optional[Callable[[int]
     the bytes of this file on disk so far. ValueError on a sha256 or size the pin does not
     match (the .part is deleted); DownloadError when the file did not arrive whole (kept)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    part = _part_of(dest)
+    part = _part_of(dest, pinned)
+    _drop_parts(dest, keep=part)
     if part.is_file() and part.stat().st_size > pinned.size:
         logger.warning("%s: %s holds more than the pinned size; starting again", pinned.name, part)
         part.unlink()
@@ -208,6 +232,12 @@ def fetch_file(pinned: PinnedFile, dest: Path, progress: Optional[Callable[[int]
             time.sleep(_RETRY_PAUSE_S * (attempt - 1))
         try:
             _one_request(pinned, part, landed, progress)
+        except _RangeNotContinued as e:
+            logger.warning("%s: %s; starting again", pinned.name, e)
+            part.unlink(missing_ok=True)
+            landed.restart()
+            last_error = e
+            continue
         except urllib.error.HTTPError as e:
             if e.code == 416 and landed.have:
                 # The server cannot give this range: the .part is not a start of this file.
@@ -300,8 +330,18 @@ class MusicModelSet:
         return not self.missing(config)
 
     def size_bytes(self, config: Optional[Dict[str, Any]] = None) -> int:
-        """The bytes still to fetch: the pinned sizes of the files not present."""
-        return sum(f.size for f in self.missing(config))
+        """The bytes still to fetch: the pinned sizes of the files not present, less what a .part of
+        the same pin already holds (the dialog's size and the free-space check, Zcode #177, 1)."""
+        folder = self.models_dir(config)
+        left = 0
+        for f in self.missing(config):
+            part = _part_of(folder / f.target, f)
+            try:
+                have = part.stat().st_size if part.is_file() else 0
+            except OSError:
+                have = 0
+            left += f.size - min(have, f.size)
+        return left
 
     def location(self, config: Optional[Dict[str, Any]] = None) -> str:
         return str(self.models_dir(config))
@@ -313,6 +353,9 @@ class MusicModelSet:
         """Fetch every missing file, one bar across them; blocking, run it in a thread."""
         folder = self.models_dir(config)
         todo = self.missing(config)
+        for pinned in self.FILES:
+            if pinned not in todo:
+                _drop_parts(folder / pinned.target)   # it came another way: nothing continues it (Zcode #177, 4)
         total = sum(f.size for f in todo)
         done = 0
         for pinned in todo:

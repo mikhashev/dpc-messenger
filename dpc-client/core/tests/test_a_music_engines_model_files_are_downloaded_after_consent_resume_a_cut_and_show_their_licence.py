@@ -178,7 +178,7 @@ class TestOneFile:
     def test_a_part_left_by_an_earlier_install_is_continued_not_fetched_again(self, site, tmp_path):
         data = _blob(300_000)
         pinned = _pin(site, "a.gguf", data)
-        (tmp_path / "a.gguf.part").write_bytes(data[:50_000])
+        mmf._part_of(tmp_path / "a.gguf", pinned).write_bytes(data[:50_000])
         mmf.fetch_file(pinned, tmp_path / "a.gguf")
         assert (tmp_path / "a.gguf").read_bytes() == data
         assert site.requests == [("a.gguf", "bytes=50000-")]
@@ -187,7 +187,7 @@ class TestOneFile:
         data = _blob(300_000)
         pinned = _pin(site, "a.gguf", data)
         site.ranges = False
-        (tmp_path / "a.gguf.part").write_bytes(b"\0" * 50_000)   # not even the right bytes
+        mmf._part_of(tmp_path / "a.gguf", pinned).write_bytes(b"\0" * 50_000)   # not even the right bytes
         mmf.fetch_file(pinned, tmp_path / "a.gguf")
         assert (tmp_path / "a.gguf").read_bytes() == data
         assert site.requests == [("a.gguf", "bytes=50000-")]
@@ -197,16 +197,16 @@ class TestOneFile:
         pinned = _pin(site, "a.gguf", data, sha="0" * 64)
         with pytest.raises(ValueError, match="sha256 mismatch"):
             mmf.fetch_file(pinned, tmp_path / "a.gguf")
-        assert not (tmp_path / "a.gguf.part").exists() and not (tmp_path / "a.gguf").exists()
+        assert not mmf._part_of(tmp_path / "a.gguf", pinned).exists() and not (tmp_path / "a.gguf").exists()
 
     def test_a_resumed_part_with_wrong_early_bytes_fails_the_whole_file_hash(self, site, tmp_path):
         data = _blob(300_000)
         pinned = _pin(site, "a.gguf", data)
-        (tmp_path / "a.gguf.part").write_bytes(b"\xff" * 50_000)
+        mmf._part_of(tmp_path / "a.gguf", pinned).write_bytes(b"\xff" * 50_000)
         with pytest.raises(ValueError, match="sha256 mismatch"):
             mmf.fetch_file(pinned, tmp_path / "a.gguf")
         assert site.requests == [("a.gguf", "bytes=50000-")]
-        assert not (tmp_path / "a.gguf.part").exists() and not (tmp_path / "a.gguf").exists()
+        assert not mmf._part_of(tmp_path / "a.gguf", pinned).exists() and not (tmp_path / "a.gguf").exists()
 
     def test_a_connection_that_keeps_dropping_keeps_the_part_and_says_install_again(self, site, tmp_path):
         data = _blob(300_000)
@@ -214,7 +214,7 @@ class TestOneFile:
         site.cut["a.gguf"], site.cuts["a.gguf"] = 10_000, 99
         with pytest.raises(mmf.DownloadError, match="install again to continue"):
             mmf.fetch_file(pinned, tmp_path / "a.gguf", attempts=3)
-        assert (tmp_path / "a.gguf.part").stat().st_size == 30_000
+        assert mmf._part_of(tmp_path / "a.gguf", pinned).stat().st_size == 30_000
         assert not (tmp_path / "a.gguf").exists()
         site.cuts["a.gguf"] = 0
         mmf.fetch_file(pinned, tmp_path / "a.gguf")
@@ -226,7 +226,32 @@ class TestOneFile:
         site.files["a.gguf"] = data
         with pytest.raises(ValueError, match="not the file we pinned"):
             mmf.fetch_file(pinned, tmp_path / "a.gguf")
-        assert not (tmp_path / "a.gguf.part").exists()
+        assert not mmf._part_of(tmp_path / "a.gguf", pinned).exists()
+
+
+    def test_a_range_answered_from_another_byte_starts_the_file_again(self, site, tmp_path, monkeypatch):
+        # Zcode #177, 2: the .part is dropped as on a 416, not asked for again with the same range.
+        data = _blob(300_000)
+        pinned = _pin(site, "a.gguf", data)
+        mmf._part_of(tmp_path / "a.gguf", pinned).write_bytes(data[:50_000])
+        real = mmf._range_start
+        answers = iter([7])                      # the first 206 claims byte 7, the next ones are right
+        monkeypatch.setattr(mmf, "_range_start", lambda header: next(answers, None) or real(header))
+        mmf.fetch_file(pinned, tmp_path / "a.gguf")
+        assert (tmp_path / "a.gguf").read_bytes() == data
+        assert site.requests == [("a.gguf", "bytes=50000-"), ("a.gguf", None)]
+
+    def test_a_part_of_an_older_pin_is_dropped_not_continued(self, site, tmp_path):
+        # Zcode #177, 3: a .part another pin left (and the unnamed one an earlier version wrote).
+        data = _blob(300_000)
+        pinned = _pin(site, "a.gguf", data)
+        older = tmp_path / ("a.gguf." + "f" * 12 + ".part")
+        older.write_bytes(data[:50_000])
+        (tmp_path / "a.gguf.part").write_bytes(data[:60_000])
+        mmf.fetch_file(pinned, tmp_path / "a.gguf")
+        assert (tmp_path / "a.gguf").read_bytes() == data
+        assert site.requests == [("a.gguf", None)]
+        assert not older.exists() and not (tmp_path / "a.gguf.part").exists()
 
 
 class TestWhatIsPresent:
@@ -240,6 +265,29 @@ class TestWhatIsPresent:
         models.download(None, config)
         assert [n for n, _ in site.requests] == ["b.gguf"]
         assert models.is_present(config) and models.size_bytes(config) == 0
+
+    def test_the_size_still_to_fetch_counts_what_a_part_of_this_pin_holds(self, site, tmp_path):
+        # Zcode #177, 1: the dialog's size and the free-space check are what is left to fetch.
+        a, b = _blob(300_000), _blob(1000, 3)
+        pa, pb = _pin(site, "a.gguf", a), _pin(site, "b.gguf", b)
+        models = _small_set([pa, pb])
+        config = {"models_dir": str(tmp_path)}
+        assert models.size_bytes(config) == 301_000
+        mmf._part_of(tmp_path / "a.gguf", pa).write_bytes(a[:200_000])
+        assert models.size_bytes(config) == 101_000
+        # A .part of another pin is not counted: it will be dropped.
+        (tmp_path / ("b.gguf." + "0" * 12 + ".part")).write_bytes(b[:500])
+        assert models.size_bytes(config) == 101_000
+
+    def test_a_part_beside_a_file_that_came_another_way_is_removed(self, site, tmp_path):
+        # Zcode #177, 4: the file was copied in by hand; its .part continues nothing.
+        a, b = _blob(1000), _blob(2000, 3)
+        pa, pb = _pin(site, "a.gguf", a), _pin(site, "b.gguf", b)
+        (tmp_path / "a.gguf").write_bytes(a)
+        mmf._part_of(tmp_path / "a.gguf", pa).write_bytes(a[:400])
+        _small_set([pa, pb]).download(None, {"models_dir": str(tmp_path)})
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.gguf", "b.gguf"]
+        assert site.requests == [("b.gguf", None)]
 
     def test_a_file_of_another_size_in_place_is_not_present(self, site, tmp_path):
         a = _blob(1000)
@@ -271,7 +319,11 @@ class FakeApi:
 
 
 class _Engine(SimpleNamespace):
-    pass
+    binary_present = True
+
+    def install_info(self):
+        return {"binary_present": self.binary_present, "model_files_present": False,
+                "download_name": f"{self.KEY}-models"}
 
 
 @pytest.fixture
@@ -360,6 +412,16 @@ class TestTheCommand:
         assert host.api.named("model_download_required") == []
 
     @pytest.mark.asyncio
+    async def test_no_program_no_dialog_and_the_answer_says_why(self, host):
+        # Zcode #177, 5: the rule holds outside the UI too; acestep with its program still asks.
+        host._music_engine("yue2").binary_present = False
+        out = await _install(host, "yue2")
+        assert out["status"] == "error" and out["code"] == "program_missing" and "program" in out["message"]
+        assert host.api.named("model_download_required") == []
+        out = await _install(host, "acestep")
+        assert out["status"] == "ok" and out["asked"] is True
+
+    @pytest.mark.asyncio
     async def test_an_unknown_engine_is_refused(self, host):
         out = await _install(host, "nope")
         assert out["status"] == "error" and out["code"] == "invalid_engine"
@@ -406,7 +468,7 @@ class TestTheConfirm:
         await _install(host)
         out = await host.model_download_service.download_model("yue2-models")
         assert out["status"] == "error" and "install again" in out["error"]
-        part = host.home / "models" / "music" / "yue2" / "serveurperso" / "YuE2-3B-Q8_0.gguf.part"
+        part = mmf._part_of(host.home / "models" / "music" / "yue2" / "serveurperso" / "YuE2-3B-Q8_0.gguf", files[0])
         assert part.stat().st_size == 1000 * mmf._ATTEMPTS
 
 

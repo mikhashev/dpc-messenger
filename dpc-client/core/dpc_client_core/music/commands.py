@@ -1452,6 +1452,11 @@ class MusicCommandsMixin:
                 return {"status": "error", "code": "already_downloading",
                         "message": service.already_downloading(name)["error"], "download_name": name}
             service.release(name)
+            if not (await asyncio.to_thread(chosen.install_info)).get("binary_present"):
+                # Model files with nothing to run them: the program comes first (Zcode #177, 5).
+                return {"status": "error", "code": "program_missing", "download_name": name,
+                        "message": f"the {chosen.DISPLAY} program is not installed here, so its model "
+                                   "files are not offered; DPC cannot install the program yet"}
             config = models.download_config(self.settings)
             if await asyncio.to_thread(models.is_present, config):
                 return {"status": "ok", "download_name": name, "asked": False,
