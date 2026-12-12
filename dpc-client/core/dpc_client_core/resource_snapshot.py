@@ -29,7 +29,11 @@ _NVML_SUCCESS = 0
 _NVML_LOCK = threading.Lock()
 _NVML_LIBRARIES: Dict[str, Any] = {}
 
-_CPU_LOCK = threading.Lock()
+# Re-entrant: a coroutine dropped mid-way is closed by the garbage collector on whatever runs
+# then, so its `async_log_operation_resources` exit can take a snapshot from inside this very
+# read (seen 2026-12-12: a supervisor's stop finalised inside psutil.cpu_percent, which held a
+# plain Lock and hung the thread for good).
+_CPU_LOCK = threading.RLock()
 _CPU_SAMPLE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
     weakref.WeakKeyDictionary()
 )
@@ -38,7 +42,7 @@ _last_cpu_sample_at: Optional[float] = None
 _cpu_sample_seq = 0
 CORE_BUSY_THRESHOLD_PCT = 50.0
 
-_PROC_CPU_LOCK = threading.Lock()
+_PROC_CPU_LOCK = threading.RLock()  # re-entrant for the same reason as _CPU_LOCK
 _PROC_CPU_HANDLES: Dict[Tuple[int, Optional[float]], Any] = {}
 
 
