@@ -1933,3 +1933,34 @@ Each item is Mike's to decide. Reviewer positions are arguments, not decisions.
 - `~/.dpc/logs/dpc-client.log.1:75624-75625`: the silent group-file send of 2026-11-19.
 - `~/.dpc/config.ini:181`: `swap_wait_s = 1800` on this node.
 - AI Studio group chat, 2026-11-19 06:03-06:33: the three reviews of this record.
+
+
+## Amendment 2026-12-12 — DPC installs the music engines: it builds their programs and pins their model files
+
+Mike's call (DPC Project #150, #160, #165), on CC's option (A) in #158. D30's "built from source,
+Windows only" ends: a new user installs yue2.cpp and acestep.cpp from DPC on Windows, Linux and
+macOS, through the same consent, pin and download mechanism as llama.cpp and Strata
+(`model_download_service.py`, the `managers/*_fetcher.py` modules). Backlog:
+A-NEW-USER-CANNOT-INSTALL-THE-MUSIC-ENGINES-OR-THEIR-WEIGHTS-FROM-DPC-SO-THE-MUSIC-PLAYER-ONLY-SAYS-ENGINE-NOT-INSTALLED.
+
+- **Programs: built by DPC's CI and published with DPC's releases.** Neither upstream
+  (ServeurpersoCom/yue2.cpp, ServeurpersoCom/acestep.cpp) publishes release binaries (read
+  2026-12-12); acestep.cpp's README points at a temporary Windows folder on the author's site.
+  DPC's CI builds both from pinned upstream commits, yue2.cpp with the patch of its open PR 27
+  (a request body up to 2 GiB) until that merges, for Windows x64 (CUDA), Linux x64 (CUDA and
+  Vulkan or CPU) and macOS arm64 (Metal), and publishes each asset with its sha256 and size; a
+  fetcher pins them as `llama_server_fetcher.py` pins llama.cpp. Both are MIT: each asset carries
+  the licence text and copyright. CUDA runtime libraries shipped beside a binary are the
+  redistributable files of NVIDIA's CUDA EULA, as llama.cpp's releases ship them. The engines run
+  as separate processes beside the GPL v3 client. The third-party code inside each engine's
+  repository is read for its licences before the first published build (not yet done).
+- **Model files: downloaded by the person from their authors, never hosted by DPC.** Pinned by
+  Hugging Face repository, revision and per-file sha256 (`Serveurperso/YuE2-GGUF`, licence
+  cc-by-nc-4.0; `Serveurperso/ACE-Step-1.5-GGUF`, licence mit), resumed after a cut, and shown
+  with their licence in the consent dialog before the person agrees.
+- **Order:** (1) model files, with resume, the licence in the dialog and an Install action in
+  Create; (2) the CI builds and the program pins; (3) optional files (the cover and same-style
+  parts, rs-tw, the instrumental adapter, a larger backbone once yue2.cpp is shown to load it).
+- **Rejected:** (B) building on the person's machine with the upstream scripts, which needs a
+  compiler, cmake and a CUDA toolkit a new user does not have; (C) the author's prebuilt
+  Windows folder, which is temporary, unpinned and Windows-only.
