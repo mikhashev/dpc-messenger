@@ -16,6 +16,7 @@ from ..model_child.whisper_handler import (
     segments_from_mlx as _handler_segments_from_mlx,
     words_from_chunks as _handler_words_from_chunks,
 )
+from ..managers.llama_server_supervisor import on_the_owner_loop
 from ..resource_snapshot import async_log_operation_resources, module_tensor_mb as _module_tensor_mb
 from .base import AIProvider, ModelNotCachedError
 from .model_sizes import model_size_bytes
@@ -2200,8 +2201,22 @@ class LocalWhisperProvider(AIProvider):
         it would free the load lock while the unload still runs in its thread."""
         self._idle_epoch += 1
         task, self._idle_task = self._idle_task, None
-        if task is not None and not self._unloading and not task.done():
+        if task is None or self._unloading or task.done():
+            return
+        loop = task.get_loop()
+        if loop.is_closed():
+            return  # its loop is gone: the task can never run, and cancel() would raise
+        try:
+            here = asyncio.get_running_loop()
+        except RuntimeError:
+            here = None
+        if here is loop:
             task.cancel()
+        else:
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass  # closed between the check and the call
 
     def schedule_idle_unload(self) -> None:
         """(Re)start the idle timer for the loaded model, or the deferred unload at once.
@@ -2576,6 +2591,7 @@ class LocalWhisperProvider(AIProvider):
         """Normalise mlx_whisper segments into `{start, end, text}`."""
         return _handler_segments_from_mlx(raw_segments, duration_seconds, detail=detail)
 
+    @on_the_owner_loop
     async def transcribe(self, audio_path: str, release_if_loaded_here: bool = False,
                          language: Optional[str] = None, task: Optional[str] = None, *,
                          purpose: Optional[str] = None, wait_s: Optional[float] = None,
@@ -2691,9 +2707,10 @@ class LocalWhisperProvider(AIProvider):
                     counted = self._current_owner()
                     if counted is not self:
                         self._copy_state_to(counted)
+                    # The timer goes first: counted, the use must reach the finally below.
+                    counted._cancel_idle_task()
                     counted._active_transcriptions += 1
                     counted._drained.clear()
-                    counted._cancel_idle_task()
             except BaseException:
                 _CPU_RUNS.pop(id(run), None)  # a load that failed, was cancelled or was refused counts no more
                 raise
