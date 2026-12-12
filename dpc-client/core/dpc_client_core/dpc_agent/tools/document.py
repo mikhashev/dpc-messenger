@@ -38,6 +38,7 @@ What it deliberately does **not** do:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -49,9 +50,10 @@ import shutil
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from ...managers.llama_server_supervisor import (
     a_card_borrow,
@@ -590,8 +592,9 @@ def _read_page(doc, number: int) -> Dict[str, Any]:
 #
 # DjVu has no reader in this process: DjVuLibre is a set of command-line
 # binaries, and the three used here do one job each. They run as subprocesses
-# inside the executor thread a tool already runs in, one call per page, each
-# bounded by DJVU_CALL_SECONDS.
+# from a worker thread (`read_document` hands them to `asyncio.to_thread`, so
+# the event loop never waits on one), one call per page, each bounded by
+# DJVU_CALL_SECONDS.
 
 DJVU_SUFFIXES = (".djvu", ".djv")
 DJVU_TOOLS = ("djvutxt", "ddjvu", "djvused")
@@ -1134,20 +1137,46 @@ def _mark_stopped_vision_pages(stopped_pages: List[Dict[str, Any]], notes: List[
     notes.append(f"Stopped by user — skipped remaining vision page(s) {nums}.")
 
 
+def _load_cached_page(cache: Path) -> Optional[Any]:
+    """The parsed cache entry, or None when there is none or it does not parse."""
+    if not cache.exists():
+        return None
+    try:
+        return json.loads(cache.read_text(encoding="utf-8"))
+    except Exception as exc:
+        log.debug("unreadable cache entry %s: %s", cache, exc)
+        return None
+
+
+def _store_cached_page(cache: Path, record: Dict[str, Any], number: int, digest: str) -> None:
+    try:
+        cache.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:
+        log.debug("could not cache page %s of %s: %s", number, digest[:8], exc)
+
+
+def _base64_ascii(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
 async def _read_page_with_vision(
     ctx: ToolContext,
-    render: Callable[[int, int], Tuple[Optional[bytes], Optional[str], Optional[str]]],
+    render: Callable[[int, int], Tuple[Optional[bytes], Optional[str], Optional[str], Optional[str]]],
     entry: Dict[str, Any],
     digest: str,
     model: Optional[str],
     dpi: int,
     requested: bool = False,
+    off_loop: Callable[..., Awaitable[Any]] = asyncio.to_thread,
 ) -> None:
     """Fill a page's text in by looking at it. Mutates `entry` in place.
 
     `render` hands back image bytes, their media type, an error and an optional
-    note (a reduced dpi), or the reason there are no bytes. What produced them — pdfium here, ddjvu in a subprocess — is the
-    caller's business; from here a page is a picture with a type on it.
+    note (a reduced dpi), or the reason there are no bytes. What produced them —
+    pdfium here, ddjvu in a subprocess — is the caller's business; from here a
+    page is a picture with a type on it. It is blocking work, so it runs through
+    `off_loop` (a worker thread; PDFium's own for a PDF), and the cache read and
+    write and the picture's base64 run in a worker thread for the same reason.
 
     `requested` says the caller asked for the model (mode='vision') rather than
     the page proving it has no text, which is what the note has to distinguish:
@@ -1161,10 +1190,10 @@ async def _read_page_with_vision(
     alias = model or "default"
     llm = getattr(getattr(ctx, "dpc_service", None), "llm_manager", None)
     pixel_limit = _pixel_limit_for(llm, model)
-    cache = _cache_path(ctx, digest, number, alias, dpi, pixel_limit)
-    if cache.exists():
+    cache = await asyncio.to_thread(_cache_path, ctx, digest, number, alias, dpi, pixel_limit)
+    cached = await asyncio.to_thread(_load_cached_page, cache)
+    if cached is not None:
         try:
-            cached = json.loads(cache.read_text(encoding="utf-8"))
             note = f"page {number} was read by a vision model earlier and is served from cache"
             if cached.get("render_note"):
                 # the reduced dpi is a fact about the bitmap the model saw, so it travels
@@ -1184,12 +1213,13 @@ async def _read_page_with_vision(
         _vision_failed(entry, had_layer, "no_model_reachable", msg, msg)
         return
 
-    image, mime, problem, render_note = render(number, dpi)
+    image, mime, problem, render_note = await off_loop(render, number, dpi)
     if image is None:
         _vision_failed(
             entry, had_layer, "render_failed", problem or "the page could not be rendered", problem
         )
         return
+    image_b64 = await asyncio.to_thread(_base64_ascii, image)
 
     started = time.perf_counter()
     try:
@@ -1197,7 +1227,7 @@ async def _read_page_with_vision(
             prompt=VISION_PROMPT,
             provider_alias=model,  # None → the configured vision provider
             images=[{
-                "base64": base64.b64encode(image).decode("ascii"),
+                "base64": image_b64,
                 "mime_type": mime or "image/png",
             }],
             return_metadata=True,
@@ -1250,17 +1280,117 @@ async def _read_page_with_vision(
         route="vision", text=text, chars=len(text), model=used, cached=False,
         seconds=seconds, note=note,
     )
+    await asyncio.to_thread(
+        _store_cached_page,
+        cache,
+        {"text": text, "model": used, "seconds": seconds, "render_note": render_note,
+         "image_notes": image_notes},
+        number,
+        digest,
+    )
+
+
+# ------------------------------------------------- off the event loop
+#
+# read_document is a coroutine, and the loop it runs on may be the service loop
+# that every chat, P2P session and UI message shares. So everything here that
+# waits on a disk, a subprocess or PDFium runs in a worker thread, and the
+# coroutine itself only routes pages and awaits.
+#
+# PDFium is not thread-safe: two of its calls must never run at once, on any two
+# documents (pypdfium2's "Incompatibility with Threading"). Every PDFium call
+# this tool makes therefore goes through one worker thread, which serialises
+# concurrent reads and keeps each document opened, used and closed on the
+# thread that opened it.
+_PDFIUM_THREAD = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dpc-pdfium")
+
+PDFIUM_MISSING = (
+    "⚠️ PDF reading is not installed. It is an optional extra, because its "
+    "wheel does not exist for every platform and the source build fetches "
+    "PDFium over the network. Add it without disturbing anything else: "
+    "`uv sync --extra pdf --inexact` in dpc-client/core. Leave `--inexact` "
+    "out and uv makes the environment match the command exactly, which "
+    "UNINSTALLS every extra the line does not name."
+)
+
+
+async def _on_pdfium_thread(fn: Callable[..., Any], *args: Any) -> Any:
+    return await asyncio.get_running_loop().run_in_executor(_PDFIUM_THREAD, partial(fn, *args))
+
+
+def _open_pdf(source: Path) -> Tuple[Any, Optional[int], Optional[str]]:
+    """(document, page count, refusal); on the PDFium thread, import included."""
     try:
-        cache.write_text(
-            json.dumps(
-                {"text": text, "model": used, "seconds": seconds, "render_note": render_note,
-                 "image_notes": image_notes},
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
+        import pypdfium2 as pdfium
+    except ImportError:
+        return None, None, PDFIUM_MISSING
+    try:
+        doc = pdfium.PdfDocument(source)
+        total = len(doc)
     except Exception as exc:
-        log.debug("could not cache page %s of %s: %s", number, digest[:8], exc)
+        low = str(exc).lower()
+        if "password" in low or "encrypt" in low:
+            return None, None, (
+                f"⚠️ '{source.name}' is encrypted and this reader has no password for it."
+            )
+        return None, None, f"⚠️ Could not open '{source.name}': {type(exc).__name__}: {exc}"
+    return doc, total, None
+
+
+def _close_pdf(doc: Any) -> None:
+    """Close on the PDFium thread, so the garbage collector never does it from another."""
+    try:
+        doc.close()
+    except Exception as exc:
+        log.debug("closing a PDF document failed: %s", exc)
+
+
+def _read_pages(read_one: Callable[[int], Dict[str, Any]], wanted: List[int]) -> List[Dict[str, Any]]:
+    return [read_one(n) for n in wanted]
+
+
+def _locate(ctx: ToolContext, path: str) -> Tuple[Optional[Path], Optional[str]]:
+    """(the resolved source, a refusal)."""
+    try:
+        source = _resolve_file_path(ctx, path, require_write=False)
+    except PermissionError as e:
+        return None, f"⚠️ Access denied: {e}"
+    if not source.exists():
+        return None, f"⚠️ File not found: {path}"
+    if not source.is_file():
+        return None, f"⚠️ Not a file: {path}"
+    return source, None
+
+
+def _save_pages(
+    ctx: ToolContext,
+    save_to: str,
+    per_page: List[Dict[str, Any]],
+    source: Path,
+    wanted: List[int],
+    total: int,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Append the pages to `save_to`: (the path written, a warning)."""
+    try:
+        target = _resolve_file_path(ctx, save_to, require_write=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        body = NL2.join(
+            (PAGE_HEADING.format(n=e['page']) + (e.get('text') or '')).rstrip()
+            for e in per_page
+        )
+        header = FILE_HEADING.format(
+            name=source.name, first=wanted[0], last=wanted[-1], total=total
+        )
+        existing = target.read_text(encoding='utf-8') if target.exists() else ''
+        target.write_text(
+            (existing + NL2 if existing else header) + body + NL,
+            encoding='utf-8',
+        )
+        return str(target), None
+    except PermissionError as exc:
+        return None, f"could not write to '{save_to}': {exc}"
+    except OSError as exc:
+        return None, f"could not write to '{save_to}': {type(exc).__name__}: {exc}"
 
 
 async def read_document(
@@ -1308,15 +1438,9 @@ async def read_document(
         an answer in which no page was read.
     """
     started = time.perf_counter()
-    try:
-        source = _resolve_file_path(ctx, path, require_write=False)
-    except PermissionError as e:
-        return f"⚠️ Access denied: {e}"
-
-    if not source.exists():
-        return f"⚠️ File not found: {path}"
-    if not source.is_file():
-        return f"⚠️ Not a file: {path}"
+    source, refusal = await asyncio.to_thread(_locate, ctx, path)
+    if source is None:
+        return refusal
     suffix = source.suffix.lower()
     if suffix not in (".pdf",) + DJVU_SUFFIXES:
         return (
@@ -1327,55 +1451,39 @@ async def read_document(
 
     # The digest identifies the document in the answer, keys the page cache and
     # names the ASCII link below, so it is taken before anything is opened. It
-    # streams a megabyte at a time, and tools run in an executor thread
-    # (`dpc_agent/loop.py:378`), so neither memory nor the service's event loop
-    # pays for a large file — only the read itself, once per call.
-    digest = _file_digest(source)
+    # streams a megabyte at a time, so memory does not pay for a large file, and
+    # it runs in a worker thread, so neither does the event loop this coroutine
+    # is on — which may be the service's own.
+    digest = await asyncio.to_thread(_file_digest, source)
 
     # Everything from here on is the read; `staged` is what the finally at the
     # end removes, and is None on every platform but Windows and for every
-    # path that is already ASCII.
+    # path that is already ASCII. `doc` is the open PDF, closed there too.
     staged: Optional[Path] = None
+    doc: Any = None
     try:
         if suffix in DJVU_SUFFIXES:
             fmt = "djvu"
-            tools = _djvulibre()
+            off_loop: Callable[..., Awaitable[Any]] = asyncio.to_thread
+            tools = await off_loop(_djvulibre)
             if tools is None:
                 return DJVULIBRE_MISSING
             # The binaries get `handle`; every string the caller reads stays
             # `source`, which is the path that was asked for.
-            handle, staged, refusal = _stage_ascii_path(source, digest)
+            handle, staged, refusal = await off_loop(_stage_ascii_path, source, digest)
             if handle is None:
                 return refusal
-            total, problem = _djvu_page_count(tools, handle)
+            total, problem = await off_loop(_djvu_page_count, tools, handle)
             if total is None:
                 return f"⚠️ Could not open '{source.name}': {problem}"
             read_one = partial(_read_djvu_page, tools, handle)
             render_one = partial(_render_djvu_page, tools, handle)
         else:
             fmt = "pdf"
-            try:
-                import pypdfium2 as pdfium
-            except ImportError:
-                return (
-                    "⚠️ PDF reading is not installed. It is an optional extra, because its "
-                    "wheel does not exist for every platform and the source build fetches "
-                    "PDFium over the network. Add it without disturbing anything else: "
-                    "`uv sync --extra pdf --inexact` in dpc-client/core. Leave `--inexact` "
-                    "out and uv makes the environment match the command exactly, which "
-                    "UNINSTALLS every extra the line does not name."
-                )
-
-            try:
-                doc = pdfium.PdfDocument(source)
-                total = len(doc)
-            except Exception as exc:
-                low = str(exc).lower()
-                if "password" in low or "encrypt" in low:
-                    return (
-                        f"⚠️ '{source.name}' is encrypted and this reader has no password for it."
-                    )
-                return f"⚠️ Could not open '{source.name}': {type(exc).__name__}: {exc}"
+            off_loop = _on_pdfium_thread
+            doc, total, refusal = await off_loop(_open_pdf, source)
+            if doc is None:
+                return refusal
             read_one = partial(_read_page, doc)
             render_one = partial(_render_page, doc)
 
@@ -1383,7 +1491,7 @@ async def read_document(
         if not wanted:
             notes = notes or ["no readable page numbers in the range"]
 
-        per_page = [read_one(n) for n in wanted]
+        per_page = await off_loop(_read_pages, read_one, wanted)
         if fmt == "djvu":
             # Structural, not a prose accident: a DjVu text layer has no fonts, so
             # `pages_with_unreliable_math` is empty whatever the pages hold.
@@ -1457,7 +1565,7 @@ async def read_document(
                         emit(f"Reading page {entry['page']} with vision ({idx}/{total_vis})...")
                     await _read_page_with_vision(
                         ctx, render_one, entry, digest, vision_model, VISION_DPI,
-                        requested=(mode == "vision"),
+                        requested=(mode == "vision"), off_loop=off_loop,
                     )
                     if idx < total_vis and _turn_stopped(ctx):
                         _mark_stopped_vision_pages(candidates[idx:], notes)
@@ -1534,26 +1642,11 @@ async def read_document(
         # split into — it has to land somewhere and be read from there.
         saved_to = None
         if save_to:
-            try:
-                target = _resolve_file_path(ctx, save_to, require_write=True)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                body = NL2.join(
-                    (PAGE_HEADING.format(n=e['page']) + (e.get('text') or '')).rstrip()
-                    for e in per_page
-                )
-                header = FILE_HEADING.format(
-                    name=source.name, first=wanted[0], last=wanted[-1], total=total
-                )
-                existing = target.read_text(encoding='utf-8') if target.exists() else ''
-                target.write_text(
-                    (existing + NL2 if existing else header) + body + NL,
-                    encoding='utf-8',
-                )
-                saved_to = str(target)
-            except PermissionError as exc:
-                warnings.append(f"could not write to '{save_to}': {exc}")
-            except OSError as exc:
-                warnings.append(f"could not write to '{save_to}': {type(exc).__name__}: {exc}")
+            saved_to, save_warning = await asyncio.to_thread(
+                _save_pages, ctx, save_to, per_page, source, wanted, total
+            )
+            if save_warning:
+                warnings.append(save_warning)
 
         # Fill to the budget, then stop and say so. A page is kept whole or not at
         # all: half a page of text with no marker is the failure this is preventing.
@@ -1643,6 +1736,13 @@ async def read_document(
             )
         return json.dumps(payload, ensure_ascii=False)
     finally:
+        if doc is not None:
+            # Queued, not awaited: it runs after any PDFium work still on that
+            # thread, and a cancelled call cannot skip it.
+            try:
+                _PDFIUM_THREAD.submit(_close_pdf, doc)
+            except RuntimeError as exc:  # the interpreter is shutting down
+                log.debug("could not queue the PDF close: %s", exc)
         _unstage_ascii_path(staged)
 
 

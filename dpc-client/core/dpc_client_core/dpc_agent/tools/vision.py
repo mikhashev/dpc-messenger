@@ -16,6 +16,7 @@ absolute → firewall extended-path check.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -124,7 +125,10 @@ def _build_vision_prompt(question: Optional[str]) -> str:
 
 
 def _prepare_image(ctx: ToolContext, raw_path: str):
-    """Validate, resolve, and base64-encode an image file without touching the GPU."""
+    """Validate, resolve, and base64-encode an image file without touching the GPU.
+
+    Blocking (a stat, a read of up to 20 MB and its base64): callers on the event
+    loop run it through `asyncio.to_thread`."""
     try:
         source = _resolve_file_path(ctx, raw_path, require_write=False)
     except PermissionError as e:
@@ -168,7 +172,10 @@ async def _query_one_prepared(
 ) -> str:
     """Query `llm_manager` (or return turn-cached result) for one prepared image."""
     images = [{"base64": image_b64, "mime_type": mime_type}]
-    key = description_key(images, "describe_image", alias, str(source), prompt)
+    # A sha256 over the whole base64 (up to ~27 MB): off the event loop.
+    key = await asyncio.to_thread(
+        description_key, images, "describe_image", alias, str(source), prompt
+    )
     kept = turn_description(key)
     if kept is not None:
         log.info("describe_image: %s already answered in this turn", source)
@@ -264,7 +271,7 @@ async def describe_image(
     if image_paths is None:
         if not isinstance(image_path, str) or not image_path.strip():
             return "⚠️ describe_image: give image_path or image_paths."
-        source, image_b64, mime_type, err = _prepare_image(ctx, image_path)
+        source, image_b64, mime_type, err = await asyncio.to_thread(_prepare_image, ctx, image_path)
         if err:
             return err
         ctx.emit_progress(f"Looking at {source.name}...")
@@ -286,7 +293,7 @@ async def describe_image(
     prepared: List[tuple] = []
     valid_indices: List[int] = []
     for i, raw in enumerate(cleaned_paths):
-        source, image_b64, mime_type, err = _prepare_image(ctx, raw)
+        source, image_b64, mime_type, err = await asyncio.to_thread(_prepare_image, ctx, raw)
         prepared.append((raw, source, image_b64, mime_type, err))
         if err is None:
             valid_indices.append(i)
