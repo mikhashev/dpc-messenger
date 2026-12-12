@@ -15,6 +15,9 @@ The kill goes through whoever owns the process, so the owner's own state stays t
 - a local engine (`strata`, `llamacpp_server`): `stop_local_engine` with the alias that runs it;
 - a music engine (`acestep_server`, `yue2_server`): `stop_music_engine` with `force` (a job running
   on it fails, as the card holder's armed Stop does);
+- the ComfyUI DPC started (`comfyui_server`, ADR-057 D1): its supervisor's stop, with the music
+  engines' grace (a job rendering on it fails as for a ComfyUI that went away); the next job starts
+  it again;
 - an agent's command, anything else, and a process its owner no longer holds: the registry's own
   kill (`ProcessRegistry.kill_by_hand`, the Kill's kill for one entry; the call waiting on a command
   is answered and the turn goes on).
@@ -83,8 +86,8 @@ class ProcessCommandsMixin:
     @slow_command
     async def kill_process(self, pid: Any = None, started_at: Any = None) -> Dict[str, Any]:
         """Kill one live process of the process registry by its owner's way (the module's docstring).
-        Success carries `through` (`model_child`, `stop_local_engine`, `stop_music_engine` or
-        `process_registry`), `message` and `process`, the entry as it ended. A refusal is
+        Success carries `through` (`model_child`, `stop_local_engine`, `stop_music_engine`,
+        `comfyui_server` or `process_registry`), `message` and `process`, the entry as it ended. A refusal is
         `status: error` with `reason`: `no_entry`, `own_process`, `ended`, `other_process`,
         `not_running`, `unverifiable`, `unreadable` (the entry), `refused` (its owner said no) or
         `still_running` (it lives on after the kill), and `message`. Slow: a local engine's stop
@@ -132,6 +135,14 @@ class ProcessCommandsMixin:
                     if answer.get("status") == "success":
                         return "stop_local_engine", True, f"the local engine '{alias}' was stopped"
                     return "stop_local_engine", False, answer.get("message") or f"'{alias}' did not stop"
+            elif entry.launcher == "comfyui_server":
+                from .managers.comfyui_server_supervisor import get_comfyui_server_supervisor
+
+                supervisor = get_comfyui_server_supervisor()
+                if supervisor.owns_pid(entry.pid):
+                    if await supervisor.stop("ui_stop"):
+                        return "comfyui_server", True, "the ComfyUI DPC started was stopped"
+                    return "comfyui_server", False, "the ComfyUI DPC started did not stop"
             else:
                 key = self._music_engine_running(entry)
                 if key is not None:

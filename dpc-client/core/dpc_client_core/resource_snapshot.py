@@ -675,7 +675,7 @@ def read_loaded_models(
 
             engines = process_registry.ENGINES
         except Exception:
-            engines = ("strata", "llamacpp_server", "acestep_server", "yue2_server")
+            engines = ("strata", "llamacpp_server", "acestep_server", "yue2_server", "comfyui_server")
         tracked = set(engines) | {"model_child"}
         for proc in dpc_processes:
             name = proc.get("name")

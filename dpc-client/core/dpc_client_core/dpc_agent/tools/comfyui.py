@@ -76,6 +76,40 @@ def _unreachable(api_url: str, detail: str = "") -> str:
             f"do not retry in a loop, tell the owner.")
 
 
+async def _start_comfyui_if_down(api_url: str) -> Any:
+    """ADR-057 D1: the first ComfyUI call of an agent starts this node's ComfyUI when DPC
+    supervises the address and nothing answers there; never waits for it, asks no approval. The
+    supervisor's `ServerReadiness`; `not_supervised` (no install configured, or not this node's
+    loopback address) leaves the tool as it was before S1."""
+    from ...managers.comfyui_server_supervisor import get_comfyui_server_supervisor
+
+    return await get_comfyui_server_supervisor().ensure(api_url, wait=False)
+
+
+def _starting_text(api_url: str) -> str:
+    return (f"ComfyUI was not running at {api_url}, so it holds no queue and no history now; DPC is "
+            f"starting it (a start takes about a minute). Queue renders through comfyui_submit: a job "
+            f"waits in DPC's queue until ComfyUI answers. Do not start ComfyUI yourself.")
+
+
+# A graph in UI format is converted with ComfyUI's node list (/object_info), which a ComfyUI still
+# starting cannot give, so the fixed converter was used and refused it.
+_STARTING_CONVERT_HINT = ("\nComfyUI is starting now (DPC started it; about a minute): a graph in UI "
+                          "format converts fully once it answers, so submit it again then, or pass "
+                          "the graph in API format.")
+
+
+async def _not_answering(api_url: str, detail: str = "") -> str:
+    """The answer when nothing answers at `api_url`: DPC's ComfyUI is started when it supervises
+    the address (ADR-057 D1), else the unreachable error as before."""
+    ready = await _start_comfyui_if_down(api_url)
+    if ready.state == "starting":
+        return _starting_text(api_url)
+    if ready.state == "failed":
+        return _unreachable(api_url, ready.message)
+    return _unreachable(api_url, detail)
+
+
 def _get_client() -> httpx.AsyncClient:
     """Lazy-init module-level httpx client for connection reuse."""
     global _client
@@ -961,11 +995,15 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
     async def _submit():
         try:
             client = _get_client()
+            server = await _start_comfyui_if_down(api_url)
+            if server.state == "failed":
+                return _unreachable(api_url, server.message)
+            starting = server.state == "starting"
             wf_str_keys, effective_params, conv_warnings, prep_error = await _prepare_graph(
                 client, api_url, wf_data, prompt, save_prefix
             )
             if prep_error is not None:
-                return f"Error: {prep_error}"
+                return f"Error: {prep_error}" + (_STARTING_CONVERT_HINT if starting else "")
             warnings_suffix = (
                 "\nConversion warnings:\n  " + "\n  ".join(conv_warnings)
                 if conv_warnings else ""
@@ -977,6 +1015,7 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                 is_local_comfyui_url,
                 new_comfyui_job,
             )
+            from ...managers.comfyui_server_supervisor import STARTING_REASON
 
             if is_local_comfyui_url(api_url):
                 if _turn_stopped(ctx):
@@ -996,6 +1035,8 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                     wake_requested=wake_requested,
                     **routing,
                 )
+                if starting:
+                    job.state_reason = STARTING_REASON
                 _register_comfyui_turn(ctx, coordinator, job)
                 enq = coordinator.enqueue(job)
                 if inspect.iscoroutine(enq):
@@ -1008,6 +1049,15 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                     wake_requested=wake_requested,
                     max_depth=COMFYUI_MAX_WAKE_DEPTH,
                 )
+                if starting:
+                    # ADR-057 D1, cold start: no wait for ComfyUI here; the job waits in DPC's queue.
+                    return (
+                        f"Queued for GPU card (job_id={job.job_id}; {STARTING_REASON}: DPC started it "
+                        f"now, a start takes about a minute, and the job runs once it answers). "
+                        + notice
+                        + effective_params
+                        + warnings_suffix
+                    )
                 alias = _local_alias_held()
                 if alias:
                     return (
@@ -1073,7 +1123,7 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
             result += warnings_suffix
             return result
         except httpx.ConnectError:
-            return _unreachable(api_url)
+            return await _not_answering(api_url)
         except Exception as e:
             log.warning("comfyui_submit failed: %s", e)
             return f"Error: {e}"
@@ -1104,6 +1154,10 @@ def _submit_batch(ctx: ToolContext, loop: Any, batch: Any, api_url: str) -> str:
     async def _run() -> str:
         try:
             client = _get_client()
+            server = await _start_comfyui_if_down(api_url)
+            if server.state == "failed":
+                return _unreachable(api_url, server.message)
+            starting = server.state == "starting"
             prepared: List[Tuple[Dict[str, Any], Dict[str, Any], str, List[str]]] = []
             prep_errors: List[str] = []
             for n, (item, wf_data) in enumerate(loaded, 1):
@@ -1116,7 +1170,8 @@ def _submit_batch(ctx: ToolContext, loop: Any, batch: Any, api_url: str) -> str:
                 else:
                     prepared.append((item, graph, note, warns))
             if prep_errors:
-                return "Error: nothing queued; fix these batch items:\n" + "\n".join(prep_errors)
+                return ("Error: nothing queued; fix these batch items:\n" + "\n".join(prep_errors)
+                        + (_STARTING_CONVERT_HINT if starting else ""))
 
             from ...managers.comfyui_card import (
                 COMFYUI_MAX_WAKE_DEPTH,
@@ -1169,6 +1224,9 @@ def _submit_batch(ctx: ToolContext, loop: Any, batch: Any, api_url: str) -> str:
                     wake_requested=wake_requested,
                     **routing,
                 )
+                if starting:
+                    from ...managers.comfyui_server_supervisor import STARTING_REASON
+                    job.state_reason = STARTING_REASON
                 # Every job is registered with the turn before any is queued, so the batch
                 # finishes as one: the wake waits for the turn and for every job of this chat.
                 _register_comfyui_turn(ctx, coordinator, job)
@@ -1191,7 +1249,7 @@ def _submit_batch(ctx: ToolContext, loop: Any, batch: Any, api_url: str) -> str:
                 notice = _comfyui_wake_notice(jobs[0].job_id, wake_requested=False,
                                               max_depth=COMFYUI_MAX_WAKE_DEPTH)
             alias = _local_alias_held()
-            if not alias:
+            if not alias and not starting:
                 await coordinator.wait_for_ready(
                     jobs[0],
                     _SUBMIT_READY_WAIT_S,
@@ -1218,9 +1276,12 @@ def _submit_batch(ctx: ToolContext, loop: Any, batch: Any, api_url: str) -> str:
             else:
                 header = (f"Queued a batch of {len(jobs)} ComfyUI jobs in DPC's card queue; DPC hands "
                           f"them to ComfyUI one by one.")
+            if starting and not alias:
+                header += (" ComfyUI is starting: DPC started it now, a start takes about a minute, and "
+                           "the first job runs once it answers.")
             return header + " " + notice + "\n" + "\n".join(lines)
         except httpx.ConnectError:
-            return _unreachable(api_url)
+            return await _not_answering(api_url)
         except Exception as e:
             log.warning("comfyui_submit batch failed: %s", e)
             return f"Error: {e}"
@@ -1306,7 +1367,7 @@ def comfyui_check(ctx: ToolContext, prompt_id: str, api_url: str = "") -> str:
             return "Done. outputs=" + ", ".join(outputs)
 
         except httpx.ConnectError:
-            return _unreachable(api_url)
+            return await _not_answering(api_url)
         except Exception as e:
             log.warning("comfyui_check failed: %s", e)
             return f"Error: {e}"
@@ -1451,7 +1512,7 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
                     coordinator.exit_waiter(job.job_id, **owner_kw)
 
         except httpx.ConnectError:
-            return _unreachable(api_url)
+            return await _not_answering(api_url)
         except Exception as e:
             log.warning("comfyui_wait failed: %s", e)
             return f"Error: {e}"
@@ -1577,7 +1638,7 @@ def comfyui_queue_status(ctx: ToolContext, api_url: str = "") -> str:
                     )
             return "\n".join(lines)
         except httpx.ConnectError:
-            return _unreachable(api_url)
+            return await _not_answering(api_url)
         except Exception as e:
             return f"Error: {e}"
 
@@ -1726,7 +1787,7 @@ def comfyui_progress(ctx: ToolContext, timeout: int = 10, api_url: str = "") -> 
         except Exception as e:
             if not events:
                 if isinstance(e, OSError):
-                    return _unreachable(api_url, f"WebSocket: {e}")
+                    return await _not_answering(api_url, f"WebSocket: {e}")
                 return f"Error: cannot connect to ComfyUI WebSocket: {e}"
             events.append(f"(connection closed: {e})")
 
@@ -1920,7 +1981,7 @@ def comfyui_diagnose(ctx: ToolContext, prompt_id: str = "", include_logs: bool =
                 pid, entry = list(hist.items())[-1]  # most recent execution
                 out.append(_format_history_entry(pid, entry))
         except httpx.ConnectError:
-            return _unreachable(api_url)
+            return await _not_answering(api_url)
         except Exception as e:  # noqa: BLE001
             log.warning("comfyui_diagnose history failed: %s", e)
             out.append(f"Error reading history: {e}")

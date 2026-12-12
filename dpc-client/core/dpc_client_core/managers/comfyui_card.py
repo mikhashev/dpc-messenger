@@ -1459,6 +1459,62 @@ class ComfyUICardCoordinator:
         """DPC's jobs still in its own card queue (not yet handed to ComfyUI), in order."""
         return [job for job in list(self._pending) if job.state == "queued"]
 
+    # -- the ComfyUI DPC starts itself (ADR-057 D1, `comfyui_server_supervisor`) --
+
+    def has_jobs_left(self) -> bool:
+        """Whether a job of DPC's is not finished: queued (in the queue, or taken by the worker and
+        waiting for the card), handed over or rendering, a batch's next item included (the card is
+        let go between items, so a free card does not mean the batch is done)."""
+        if self._active_job is not None:
+            return True
+        return any(job.state in ("queued", "running") for job in list(self._jobs_by_id.values()))
+
+    def server_stopped(self, api_url: str, why: str) -> None:
+        """The ComfyUI DPC started at `api_url` is gone, `why` saying how (`idle_unload`,
+        `ui_stop`, `backend_stop`, `comfyui_exited`, `comfyui_settings_changed`): nothing of it is on
+        the card, so `external:comfyui-local` is let go once no use is open, under that reason."""
+        self._drop_warm_url(api_url.rstrip("/"))
+        if self._last_api_url and self._last_api_url.rstrip("/") == api_url.rstrip("/"):
+            self._last_api_url = None
+        if not self._warm_urls:
+            self._warm_loaded = False
+            self._vram_free_before_use = None
+        if self.card_lease.granted and self._active_job is None and not self._shutting_down:
+            self.card_lease.release_when_empty(why)
+
+    async def _wait_for_the_server(self, job: ComfyUIJob, api_url: str, expected_state: str) -> bool:
+        """Before a job takes the card: the ComfyUI DPC supervises at `api_url` answers, started
+        now if nothing did (the job's reason says "ComfyUI is starting" meanwhile). True to go on;
+        False when the job ended here (the start failed, the job was cancelled, or the backend
+        stops). Nothing happens for an address DPC does not supervise."""
+        from .comfyui_server_supervisor import STARTING_REASON, get_comfyui_server_supervisor
+
+        def stop_waiting() -> bool:
+            return job.state != expected_state or self._shutting_down
+
+        def on_starting() -> None:
+            job.state_reason = STARTING_REASON
+
+        ready = await get_comfyui_server_supervisor().ensure(
+            api_url, wait=True, check=stop_waiting, on_starting=on_starting)
+        if job.state_reason == STARTING_REASON:
+            job.state_reason = None
+        if ready.state == "cancelled" or stop_waiting():
+            if job.state == "queued":
+                job.state = "cancelled"
+                job.error = "Cancelled on shutdown." if self._shutting_down else "Cancelled before ComfyUI submission."
+                job.finished_at = time.time()
+            job.ready_event.set()
+            return False
+        if ready.state == "failed":
+            job.state = "failed"
+            job.error = ready.message or "ComfyUI did not start."
+            job.finished_at = time.time()
+            job.ready_event.set()
+            self._notify_job_failed(job)
+            return False
+        return True
+
     def outside_jobs_view(self) -> Dict[str, Any]:
         """What the last read of ComfyUI's queue found that DPC did not submit, and whether the
         card is held for it: `count`, `running`, `pending`, `prompt_ids`, `api_url`, `seen_at`
@@ -2990,6 +3046,9 @@ class ComfyUICardCoordinator:
 
         api_url = (job.api_url or "").rstrip("/")
         try:
+            # Outside the card: a ComfyUI booting holds nothing on it worth a lease (ADR-057 D1).
+            if not reattach and not await self._wait_for_the_server(job, api_url, expected_state):
+                return
             while not self._shutting_down:
                 # Wait for any in-flight /free + handoff arming to settle before acquiring the
                 # card lease, and respect any active local-agent wake handoff window.
@@ -4094,7 +4153,7 @@ class ComfyUICardCoordinator:
                     or not self.card_lease.granted
                 ):
                     return
-                outcome = await self._free_warm_urls(while_stopping=False, why="idle_unload")
+                outcome = await self._idle_end_of(api_url)
                 if (
                     epoch != self._idle_epoch
                     or self._shutting_down
@@ -4116,6 +4175,18 @@ class ComfyUICardCoordinator:
         finally:
             if self._idle_task is current:
                 self._idle_task = None
+
+    async def _idle_end_of(self, api_url: str) -> YieldOutcome:
+        """The idle unload: the ComfyUI DPC started is stopped (ADR-057 D1, Mike #235), which its
+        supervisor refuses while anything is left for it; any other is freed by `POST /free`."""
+        from .comfyui_server_supervisor import get_comfyui_server_supervisor
+
+        supervisor = get_comfyui_server_supervisor()
+        if not supervisor.runs_at(api_url):
+            return await self._free_warm_urls(while_stopping=False, why="idle_unload")
+        if await supervisor.stop_when_idle():
+            return "let_go"
+        return "refused" if supervisor.runs_at(api_url) else "nothing_to_give"
 
     async def shutdown(self) -> None:
         """Stop queued jobs, cancel background tasks, free ComfyUI VRAM if idle, and release lease."""

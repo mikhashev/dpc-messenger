@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 178 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 181 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -783,6 +783,9 @@ An empty default means the key is written blank and the feature stays off until 
 | `idle_unload_s` | `300` | Unload ComfyUI models via POST /free (frees VRAM) after this many idle seconds; 0 = never |
 | `api_url` | `http://127.0.0.1:8188` | This node's ComfyUI server, used when a tool is given no api_url |
 | `queue_poll_s` | `5` | How often DPC reads ComfyUI's queue for jobs not queued through DPC; 0 = never |
+| `install_dir` | *(empty)* | ComfyUI's folder (holding main.py); with python set, DPC starts and stops ComfyUI itself |
+| `python` | *(empty)* | The Python interpreter that runs ComfyUI's main.py; set together with install_dir |
+| `extra_args` | *(empty)* | More arguments for main.py; --listen and --port are DPC's |
 
 #### `[connection]`
 
@@ -1164,6 +1167,30 @@ queue as ComfyUI with "N jobs not queued through DPC", so a local model start wa
 instead of loading on top. DPC cannot stop such jobs; when none is left, the hold ends and
 `idle_unload_s` applies as after DPC's own jobs (Mike, DPC Project #182). All three keys are
 read at their next use, without a restart.
+
+**The ComfyUI DPC starts itself (`install_dir`, `python`, `extra_args`; ADR-057 D1):** with
+`install_dir` (ComfyUI's folder, the one holding `main.py`) and `python` (the interpreter of
+ComfyUI's own venv or embedded Python) both set, and `api_url` an `http://` address on
+`127.0.0.1` or `localhost`, DPC starts ComfyUI on the first ComfyUI call of an agent that finds
+nothing answering there, with no approval: `<python> <install_dir>/main.py --listen 127.0.0.1
+--port <the port of api_url> <extra_args>`. `extra_args` is split like a command line (quotes
+group, a backslash is kept) and may not carry `--listen` or `--port`, which DPC passes itself; a
+save of a folder without `main.py`, an interpreter that is not a file, one of `install_dir` and
+`python` without the other, or such an argument is refused and writes nothing. An install that is
+half there all the same (a key set by hand, a path moved) starts nothing: DPC uses a ComfyUI that
+answers at the address, as before, and says why in the log. The tool does not wait for the start: its job waits in DPC's queue
+as "ComfyUI is starting" and runs once ComfyUI answers. After `idle_unload_s` with no job of
+DPC's left (a batch's next item included) and ComfyUI's own `/queue` empty, DPC stops the process
+instead of `POST /free`, and the next job starts it again; 0 = never. The process is the
+registry subsystem `comfyui_server`, logs to `<DPC home>/logs/comfyui-server.log`, and is stopped
+with the music engines' 15 s grace at a backend stop and by the Agent map's Kill, also while it
+is still starting. A ComfyUI already answering that DPC did not start is adopted: used, never
+stopped, its idle stays `POST /free`, and while its port stays bound a slow answer does not fail a
+job. One of this install that an agent started through `run_shell` and that holds (or by its
+`--port` will hold) the configured port is not adopted: DPC kills that ComfyUI and what it
+started, not the rest of the agent's command, and starts its own, since a backend restart would
+kill it mid-render. With `install_dir` and `python`
+empty (the default) DPC starts nothing and the tools behave as before.
 
 *Anything written between the markers above is replaced by
 `tools/config_reference.py`, which builds the tables from the inline comments in

@@ -211,14 +211,16 @@ _OLD_STOP_FIELD = "stop_reason"  # read from an older file, never written
 # (`AuthBrowser.close` in `dpc_agent/tools/browser.py`); `idle_unload` waits on
 # the owner's open choice of who unloads an idle engine; `swap` is the stop of a local
 # engine that held the card another start needed (`_stop_for_the_swap`), made with no
-# person's press.
+# person's press, and of an agent command's ComfyUI that DPC replaces by its own
+# (`swap_out_command`, ADR-057 D1).
 STOP_VALUES = ("idle_unload", "ui_stop", "engine_died", "failed_start", "browser_closed", "swap", "cancelled")
 LAUNCHER_KINDS = ("tool", "subsystem")
 # A subsystem's launcher is one of these words; a tool's is the tool's name.
 # `acestep_server` and `yue2_server` are the music engines DPC supervises (ADR-051 D30, D35;
-# `music/acestep.py`, `music/yue2.py`).
+# `music/acestep.py`, `music/yue2.py`); `comfyui_server` is the ComfyUI DPC starts itself
+# (ADR-057 D1, `managers/comfyui_server_supervisor.py`).
 SUBSYSTEMS = ("strata", "llamacpp_server", "browser", "device_probe", "git_helper", "acestep_server",
-              "yue2_server", "model_child")
+              "yue2_server", "model_child", "comfyui_server")
 # What the backend's stop still lets be born (ADR-046 point 7), and only when its
 # caller says so (`while_stopping`): the stop itself runs one device probe,
 # Strata's VRAM check after its engine. A device probe only reads the machine, is
@@ -276,9 +278,9 @@ PEAK_WRITE_RISE = 0.25
 PEAK_WRITE_MIN_MB = 64.0
 PEAK_WRITE_MIN_VRAM_MIB = 256.0
 PEAK_WRITE_MIN_INTERVAL_S = 10.0
-# The subsystems whose VRAM is read: the two local engines (provider types) and the
-# music engines (`acestep_server`, `yue2_server`).
-ENGINES = ("strata", "llamacpp_server", "acestep_server", "yue2_server")
+# The subsystems whose VRAM is read: the two local engines (provider types), the
+# music engines (`acestep_server`, `yue2_server`) and the ComfyUI DPC starts (`comfyui_server`).
+ENGINES = ("strata", "llamacpp_server", "acestep_server", "yue2_server", "comfyui_server")
 # Subsystems whose VRAM is sampled by ResourceSampler (ADR-055 D6 adds `model_child`).
 VRAM_SUBSYSTEMS = ENGINES + ("model_child",)
 _MB = 1024 * 1024
@@ -1789,6 +1791,54 @@ class ProcessRegistry:
         after = [e for e in self.entries() if e.pid == entry.pid and e.started_at == entry.started_at]
         return (after[-1] if after else entry), str(verdict), ""
 
+    def swap_out_command(
+        self,
+        pid: Any,
+        started_at: Any,
+        *,
+        target_pid: int,
+        target_start_time: Optional[float],
+        probe: Callable[[int, Optional[float]], str] = probe_identity,
+        wait_s: float = 5.0,
+    ) -> Tuple[Optional[ProcessEntry], str, str]:
+        """Kill one process an agent's command runs, and that process's own subtree, with no
+        person's press: a ComfyUI an agent started through `run_shell`, which DPC replaces by its
+        own (ADR-057 D1, "Not adopted"). Nothing else of the command is touched (`start /b python
+        main.py && python train.py` keeps train.py). `target_pid` is checked against
+        `target_start_time` first, so a reused pid is never killed. When the target is the command's
+        root, the entry ends `stopped` with `swap`; otherwise the entry stays open for its call.
+        Returns (the entry as it stands after, the verdict, "") or (None, reason, message):
+        `not_a_command`, `own_process` (the target is the backend or an ancestor), `other_process`,
+        `ended`, or `open_entry_of`'s reasons. Blocks: call it off
+        the event loop."""
+        entry, reason, message = self.open_entry_of(pid, started_at, probe=probe)
+        if entry is None:
+            return None, reason, message
+        if entry.launcher_kind != "tool":
+            return None, "not_a_command", f"process {pid} is a subsystem ({entry.launcher}), not an agent's command"
+        if target_pid in own_and_ancestor_pids():
+            return None, "own_process", (f"pid {target_pid} is the backend's own process or one of its "
+                                         "ancestors; it is never killed")
+        identity = probe(target_pid, target_start_time)
+        if identity == "gone":
+            return None, "ended", f"process {target_pid} ended before the kill"
+        if identity != "same":
+            return None, "other_process", (f"process {target_pid} is not the one seen ({identity}); "
+                                           "nothing is killed")
+        root = target_pid == entry.pid
+        if root:
+            self.note_stop_sent(entry.pid, "stopped", "swap")
+        verdict = _kill_subtree(target_pid, wait_s)
+        if root:
+            if probe(target_pid, target_start_time) == "same":
+                self._take_back_stop(entry.pid, ("stopped", "swap"))
+            else:
+                self.end(entry.pid, self._returncode_of(self.handle_of(entry.pid), wait_s))
+        logger.warning("process registry: pid %s of %s (agent %s) swapped out by DPC: %s",
+                       target_pid, entry.launcher, entry.agent_id, verdict)
+        after = [e for e in self.entries() if e.pid == entry.pid and e.started_at == entry.started_at]
+        return (after[-1] if after else entry), verdict, ""
+
     def _kill_command(
         self, entry: ProcessEntry, kill_tree: Callable[[Any], str], wait_s: float, ended: List[ProcessEntry],
         reason: str = "backend_stop", stop: Optional[str] = None,
@@ -2020,6 +2070,29 @@ def _kill_pid_tree(pid: int) -> str:
     from .dpc_agent.tools import process as _process
 
     return _process.kill_pid_tree(pid)
+
+
+def _kill_subtree(pid: int, wait_s: float) -> str:
+    """Kill `pid` and its descendants by parent link, and nothing else: not its process group or
+    session (on POSIX an agent's command shares one with everything it ran) nor its command job."""
+    import psutil
+
+    try:
+        top = psutil.Process(pid)
+        tree = [top] + top.children(recursive=True)
+    except psutil.NoSuchProcess:
+        return "the process had already ended"
+    for proc in tree:
+        try:
+            proc.kill()
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.Error as exc:
+            logger.warning("process registry: could not kill pid %s: %s", proc.pid, exc)
+    _gone, alive = psutil.wait_procs(tree, timeout=wait_s)
+    if alive:
+        return f"{len(alive)} of {len(tree)} processes of pid {pid} are still running after the kill"
+    return f"pid {pid} and its {len(tree) - 1} descendant(s) were killed"
 
 
 def _kill_what_it_left(target: Any) -> Optional[str]:

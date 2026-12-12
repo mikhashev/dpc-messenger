@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import ntpath
 import os
 import platform
+import posixpath
 import re
 import subprocess
 import sys
@@ -26,7 +28,7 @@ import threading
 import time
 import unicodedata
 import warnings
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Callable, List, NamedTuple, Optional, Tuple
 from pathlib import Path
 
 from .registry import ToolEntry, ToolContext, agent_display_name, conversation_origin
@@ -2095,8 +2097,11 @@ class _Cwd:
     starting directory as well, so a move can only add places the gate looks.
     """
 
-    def __init__(self, base_dir: str):
-        self.base = os.path.normpath(base_dir)
+    def __init__(self, base_dir: str, path_module=os.path):
+        # `path_module` lets a check read one platform's spelling on another (ntpath or
+        # posixpath); every other caller keeps the host's own.
+        self._path = path_module
+        self.base = self._path.normpath(base_dir)
         self.here = self.base
         self._stack: list[str] = []
         self._previous = self.base
@@ -2113,10 +2118,10 @@ class _Cwd:
         was = self.here
         if move.kind == "unknown":
             self.here = ""
-        elif os.path.isabs(move.target):
-            self.here = os.path.normpath(move.target)
+        elif self._path.isabs(move.target):
+            self.here = self._path.normpath(move.target)
         else:
-            self.here = os.path.normpath(os.path.join(was, move.target)) if was else ""
+            self.here = self._path.normpath(self._path.join(was, move.target)) if was else ""
         self._previous = was
 
     @property
@@ -2211,6 +2216,316 @@ def _reads_as_a_filesystem_path(body: str, hit: "re.Match") -> bool:
     return bool(re.match(r"^/[^/:\s]+/", text))
 
 
+# ---------------------------------------------------------------------------
+# ComfyUI is started by DPC, never by a command (ADR-057 D1, D6)
+# ---------------------------------------------------------------------------
+#
+# A ComfyUI an agent's command starts is that command's child, and the next backend
+# restart kills it with its render (ADR-057's starting defect). From S1 DPC starts the
+# configured install itself on the first ComfyUI tool call, so the agent is never left
+# without a way. A speed bump like the script gate: another folder, another port or a
+# script that starts it stay open (D6, "What stays open").
+
+# `python`, `python3.12`, `pythonw`, `py`, `pyw`, by the stem `_verb_of` gives.
+_PYTHON_STEM_RE = re.compile(r"^(?:python[\d.]*w?|pyw?)$")
+# `-c`/`-m`, alone or at the end of a bundle of value-less switches (`-Bm`, `-uc`).
+_PY_CODE_OR_MODULE_RE = re.compile(r"-[bBdEiIOPqRsSuvx]*([cm])")
+_PY_VALUE_SWITCHES = {"-W", "-X", "--check-hash-based-pycs"}
+# Tools that start what follows their `run` inside an environment.
+_ENV_RUNNERS = {"uv", "conda", "mamba", "micromamba", "poetry", "pipenv", "pixi", "rye", "hatch"}
+_RUNNER_VALUE_SWITCHES = {
+    "-n", "--name", "-p", "--prefix", "--python", "--with", "--project", "-e", "--env",
+    "--environment", "--directory", "--extra", "--group",
+}
+_START_PROCESS_VERBS = {"start-process", "saps"}
+# Start-Process switches that take no value, by the prefix PowerShell accepts for each.
+_START_PROCESS_BARE = ("-non", "-wa", "-pa", "-use", "-lo", "-wh", "-con")
+_LAUNCH_WRAPPERS = _KILL_WRAPPERS | {"setsid", "nice", "caffeinate"}
+_ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_]\w*=")
+_SET_LOCATION_RE = re.compile(
+    r"^\s*(?:set-location|sl)\s+(?:-(?:literal)?path\s+)?(?P<target>.+?)\s*$", re.I
+)
+
+
+class _ComfyUIInstall(NamedTuple):
+    """The configured ComfyUI, in the spelling of the platform the command runs on."""
+
+    path: object        # ntpath or posixpath
+    windows: bool
+    folder: str         # as configured, for the refusal's text
+    dir_key: str
+    main_key: str
+    python: str
+    python_key: str
+
+    def resolve(self, word: str, here: str) -> str:
+        text = os.path.expanduser(str(word).strip().strip("\"'"))
+        if not text:
+            return ""
+        if not self.path.isabs(text):
+            if not here:
+                return ""
+            text = self.path.join(here, text)
+        return self.path.normpath(text)
+
+    def key(self, path: str) -> str:
+        # Windows paths are case-blind; normpath has already made both separators one.
+        return path.casefold() if self.windows else path
+
+    def is_main(self, word: str, here: str) -> bool:
+        resolved = self.resolve(word, here)
+        return bool(resolved) and self.key(resolved) == self.main_key
+
+    def is_install_dir(self, here: str) -> bool:
+        return bool(here) and self.key(self.path.normpath(here)) == self.dir_key
+
+    def is_python(self, word: str, here: str) -> bool:
+        if _PYTHON_STEM_RE.match(_verb_of(word)):
+            return True
+        if not self.python:
+            return False
+        resolved = self.resolve(word, here)
+        return (_verb_of(word) == _verb_of(self.python)
+                or (bool(resolved) and self.key(resolved) == self.python_key))
+
+
+def _dpc_starts_this_comfyui(read: Callable[..., str]) -> bool:
+    """Whether DPC itself would start the configured ComfyUI: the supervisor's own judgement
+    (`read_server_config`: install_dir and python both set and there, api_url an http loopback
+    address). Only then is an agent's start of main.py refused; a half-written install starts
+    nothing, so the agent keeps its way (ADR-057 D1, D6)."""
+    from ...managers.comfyui_server_supervisor import read_server_config
+    from ...settings import _SEEDED_KEYS
+
+    values = {key: read(key) for key in ("install_dir", "python", "extra_args")}
+    values["api_url"] = read("api_url", _SEEDED_KEYS[("comfyui", "api_url")][0])
+    config, _problem = read_server_config(values)
+    return config is not None
+
+
+def _comfyui_install_of(ctx: Optional["ToolContext"]) -> Optional[_ComfyUIInstall]:
+    """`[comfyui] install_dir` and `python` as set, or None when DPC would not start ComfyUI
+    from them (`_dpc_starts_this_comfyui`).
+
+    Read with `Settings.get`, so a config that predates the keys reads as unset."""
+    settings = getattr(getattr(ctx, "dpc_service", None), "settings", None)
+    getter = getattr(settings, "get", None)
+    if not callable(getter):
+        return None
+
+    def read(key: str, fallback: str = "") -> str:
+        try:
+            value = getter("comfyui", key, fallback)
+        except Exception:
+            return ""
+        # A test double's attribute is not a setting.
+        return value.strip() if isinstance(value, str) else ""
+
+    install_dir = read("install_dir")
+    if not install_dir or not _dpc_starts_this_comfyui(read):
+        return None
+    windows = _on_windows()
+    path = ntpath if windows else posixpath
+    folder = os.path.expandvars(os.path.expanduser(install_dir.strip("\"'")))
+    if not path.isabs(folder):
+        return None
+    folder = path.normpath(folder)
+    python = read("python").strip("\"'")
+    fold = (lambda p: p.casefold()) if windows else (lambda p: p)
+    python_path = path.normpath(os.path.expanduser(python)) if python else ""
+    return _ComfyUIInstall(
+        path, windows, folder, fold(folder), fold(path.join(folder, "main.py")),
+        python, fold(python_path) if python_path else "",
+    )
+
+
+def _python_runs_main_py(args: list, here: str, install: _ComfyUIInstall) -> bool:
+    """Whether a Python interpreter given these arguments starts the install's main.py."""
+    j = 0
+    while j < len(args):
+        arg = args[j]
+        if arg in _PY_VALUE_SWITCHES:
+            j += 2
+            continue
+        flag = _PY_CODE_OR_MODULE_RE.fullmatch(arg)
+        if flag:
+            if flag.group(1) == "c":
+                return False        # inline code: S2d's POST refusal reads that
+            module = args[j + 1] if j + 1 < len(args) else ""
+            return module == "main" and install.is_install_dir(here)
+        if arg.startswith("-") and len(arg) > 1:
+            j += 1                  # `-s`, `-u`, py's `-3.11`, `-V:3.12`
+            continue
+        return install.is_main(arg, here)
+    return False
+
+
+def _start_process_runs_main_py(args: list, here: str, install: _ComfyUIInstall,
+                                depth: int) -> bool:
+    """PowerShell's Start-Process: `-FilePath`, `-ArgumentList` and `-WorkingDirectory`,
+    named (any prefix, `-Name:value` too) or positional."""
+    file_path, arg_list, workdir, positional = "", [], "", []
+    j = 0
+    while j < len(args):
+        arg = args[j]
+        low = arg.lower()
+        if not (low.startswith("-") and len(low) > 1 and low[1].isalpha()):
+            positional.append(arg)
+            j += 1
+            continue
+        name, _, inline = low.partition(":")
+        value = arg.split(":", 1)[1] if inline else ""
+        if name.startswith(_START_PROCESS_BARE):
+            j += 1
+            continue
+        if not inline:
+            j += 1
+            value = args[j] if j < len(args) else ""
+        values = [value]
+        while values[-1].rstrip().endswith(",") and j + 1 < len(args):
+            j += 1
+            values.append(args[j])
+        j += 1
+        if name.startswith("-f"):
+            file_path = value
+        elif name.startswith("-a"):
+            arg_list.extend(values)
+        elif name.startswith("-wo"):
+            workdir = value
+    if not file_path and positional:
+        file_path = positional.pop(0)
+    arg_list.extend(positional)
+    words = [w for v in arg_list for w in _argument_list_words(v)]
+    if workdir:
+        here = install.resolve(workdir, here)
+    return _launches_main_py([file_path] + [w for w in words if w], here, install, depth)
+
+
+def _argument_list_words(value: str) -> list:
+    """One `-ArgumentList` value as the program it starts receives it: split at commas and at
+    blanks outside quotes, a quoted part kept whole (`'"C:\\Program Files\\ComfyUI\\main.py"'`)."""
+    out, buf, quote, quoted = [], [], "", False
+    for ch in value.strip().strip("@()"):
+        if quote:
+            if ch == quote:
+                quote = ""
+            else:
+                buf.append(ch)
+            continue
+        if ch in "\"'":
+            quote, quoted = ch, True
+            continue
+        if ch.isspace() or ch == ",":
+            if buf or quoted:
+                out.append("".join(buf))
+            buf, quoted = [], False
+            continue
+        buf.append(ch)
+    if buf or quoted:
+        out.append("".join(buf))
+    return out
+
+
+def _launches_main_py(tokens: list, here: str, install: _ComfyUIInstall, depth: int = 0) -> bool:
+    """Whether one command, read verb-first like `_kill_verb`, starts the install's main.py.
+
+    Verb-first so that `type main.py`, `git log main.py` and `grep python main.py` in the
+    install's folder are reads, not starts."""
+    titles, wrapped, start, after_title = 0, False, False, False
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        verb = _verb_of(token)
+        if install.is_python(token, here):
+            return _python_runs_main_py(tokens[i + 1:], here, install)
+        if install.is_main(token, here) and not after_title:
+            # `main.py`, `./main.py`: run by association or shebang. Not after a word taken
+            # as `start`'s title: the quotes that made it one are gone, so in
+            # `start "" notepad main.py` that word is the program and main.py its argument.
+            return True
+        if verb in _START_PROCESS_VERBS:
+            return depth < _WRAPPER_DEPTH and _start_process_runs_main_py(
+                tokens[i + 1:], here, install, depth + 1)
+        if verb in _ENV_RUNNERS and i + 1 < len(tokens) and tokens[i + 1].lower() == "run":
+            j = i + 2
+            while j < len(tokens) and tokens[j].startswith("-"):
+                j += 2 if tokens[j].lower() in _RUNNER_VALUE_SWITCHES else 1
+            return _launches_main_py(tokens[j:], here, install, depth)
+        if verb in _LAUNCH_WRAPPERS:
+            wrapped = True
+            start = verb == "start"
+            titles += 1 if verb in _TITLE_TAKING_WRAPPERS else 0
+            i += 1
+            continue
+        if _ENV_ASSIGNMENT_RE.match(token):
+            i += 1
+            continue
+        if wrapped and token.startswith(("-", "/")):
+            # cmd's `start /D <dir>` moves where the command runs.
+            if start and token.lower() == "/d" and i + 1 < len(tokens):
+                here = install.resolve(tokens[i + 1], here)
+                i += 2
+                continue
+            if start and token.lower().startswith("/d") and len(token) > 2:
+                here = install.resolve(token[2:], here)
+            i += 1
+            continue
+        if titles > 0:
+            titles -= 1
+            after_title = True
+            i += 1
+            continue
+        return False
+    return False
+
+
+def _location_move(text: str) -> Optional[_Move]:
+    """`_cd_move`, and PowerShell's Set-Location read as the cd it is."""
+    match = _SET_LOCATION_RE.match(text)
+    if match:
+        return _cd_move("cd " + match.group("target"))
+    return _cd_move(text)
+
+
+def _main_py_started_in(command: str, here: str, install: _ComfyUIInstall, depth: int) -> bool:
+    """Whether any segment of `command`, or a command handed to a shell inside it, starts
+    the install's main.py; the directory travels with the segments as in `_closed_shell_path`."""
+    env = _child_environment()
+    walk = _Cwd(here or ".", install.path)
+    walk.here = install.path.normpath(here) if here else ""   # "" = a move it could not read
+    for segment in (seg.strip() for seg in _split_segments(command)):
+        where = walk.here
+        view = _expand_for_path_check(segment, env, install.windows, where)
+        move = _location_move(view.text)
+        if move is not None:
+            if not (install.windows and _is_bare_cd(view.text)):
+                walk.apply(move)
+            continue
+        if _launches_main_py(_tokens(view.text), where, install, depth):
+            return True
+        if depth < _WRAPPER_DEPTH:
+            for _shell, inner in _inner_command_strings(segment):
+                if _main_py_started_in(inner, where, install, depth + 1):
+                    return True
+    return False
+
+
+def _comfyui_main_py_refusal(command: str, ctx: Optional["ToolContext"], cwd: str = "") -> str:
+    """Why this command may not run because it starts the configured ComfyUI, or ""."""
+    install = _comfyui_install_of(ctx)
+    if install is None:
+        return ""
+    base = os.path.expanduser(cwd) if cwd else str(getattr(ctx, "agent_root", "") or "")
+    if not _main_py_started_in(_normalize_command(command), base, install, 0):
+        return ""
+    return (
+        f"this command starts ComfyUI's main.py from [comfyui] install_dir ({install.folder}). "
+        f"DPC starts ComfyUI itself on the first ComfyUI tool call and stops it after idle, "
+        f"and a ComfyUI started by a command dies at the next backend restart; call the "
+        f"comfyui_* tool you need instead"
+    )
+
+
 def _validate_command(
     command: str, ctx: Optional["ToolContext"] = None, cwd: str = ""
 ) -> Optional[Tuple[str, str]]:
@@ -2241,6 +2556,12 @@ def _validate_command(
         for pattern in HARDLINE_PATTERNS:
             if pattern.search(segment):
                 return ("tier2", f"Blocked by HARDLINE pattern: {pattern.pattern}")
+
+    # Tier 2, not an approval: DPC starts the configured ComfyUI on the first ComfyUI tool
+    # call (ADR-057 D6), so no card should ever start a second, restart-killed one.
+    refusal = _comfyui_main_py_refusal(command, ctx, cwd)
+    if refusal:
+        return ("tier2", refusal)
 
     # Reasons accumulate rather than stopping at the first. The reason is
     # what a person reads in the approval dialog, and naming only the first

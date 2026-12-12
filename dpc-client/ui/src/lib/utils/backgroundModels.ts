@@ -103,3 +103,75 @@ export function parseComfyuiApiUrl(
     }
     return { ok: true, value: text };
 }
+
+/** `[comfyui] install_dir` and `python` go together (ADR-057 D1): DPC starts ComfyUI only with
+ * both, and one without the other is refused, as the backend's save refuses it
+ * (settings.set_comfyui_settings). Returns both trimmed. */
+export function parseComfyuiInstall(
+    installDir: unknown,
+    python: unknown
+): { ok: true; install_dir: string; python: string } | { ok: false; error: string } {
+    const dir = typeof installDir === 'string' ? installDir.trim() : '';
+    const py = typeof python === 'string' ? python.trim() : '';
+    if (Boolean(dir) !== Boolean(py)) {
+        return {
+            ok: false,
+            error: 'The ComfyUI folder and its Python go together: fill in both for DPC to start ComfyUI, or leave both empty.',
+        };
+    }
+    return { ok: true, install_dir: dir, python: py };
+}
+
+// The flags DPC passes itself when it starts ComfyUI (ADR-057 D1), from the address.
+const COMFYUI_FLAGS_DPC_SETS = ['--listen', '--port'];
+
+/** Validate `[comfyui] extra_args` as the backend reads it (settings.split_comfyui_extra_args):
+ * split on whitespace, single or double quotes group, a backslash is a plain character. An
+ * unclosed quote is refused, and so is `--listen` or `--port` in any form argparse would take
+ * (`--port=8189`, the prefix `--po`). Returns the text trimmed, as it is stored. */
+export function parseComfyuiExtraArgs(
+    raw: unknown
+): { ok: true; value: string } | { ok: false; error: string } {
+    if (raw !== undefined && raw !== null && typeof raw !== 'string') {
+        return { ok: false, error: 'extra_args must be text.' };
+    }
+    const text = (raw ?? '').trim();
+    const tokens: string[] = [];
+    let buf = '';
+    let inToken = false;
+    let quote = '';
+    for (const ch of text) {
+        if (quote) {
+            if (ch === quote) quote = '';
+            else buf += ch;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            inToken = true;
+            continue;
+        }
+        if (/\s/.test(ch)) {
+            if (inToken) tokens.push(buf);
+            buf = '';
+            inToken = false;
+            continue;
+        }
+        buf += ch;
+        inToken = true;
+    }
+    if (quote) {
+        return { ok: false, error: 'extra_args has a quote that is never closed.' };
+    }
+    if (inToken) tokens.push(buf);
+    for (const token of tokens) {
+        const flag = token.split('=', 1)[0];
+        if (flag.length > 2 && flag.startsWith('--') && COMFYUI_FLAGS_DPC_SETS.some((full) => full.startsWith(flag))) {
+            return {
+                ok: false,
+                error: `extra_args may not carry ${flag}: DPC sets --listen 127.0.0.1 and the port of the ComfyUI address itself.`,
+            };
+        }
+    }
+    return { ok: true, value: text };
+}

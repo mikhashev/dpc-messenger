@@ -1225,6 +1225,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         set_comfyui_task_queued_checker(self._is_comfyui_wake_already_queued)
         set_comfyui_local_model_checker(self._is_agent_on_local_model)
         set_comfyui_wake_handler(self._wake_agent_for_comfyui)
+        # ADR-057 D1: the ComfyUI DPC starts itself, from [comfyui] install_dir and python.
+        from .managers.comfyui_server_supervisor import set_comfyui_server_source
+        set_comfyui_server_source(self.settings.get_comfyui_settings, home)
 
         # Register callback for re-injecting CoreService after providers reload
         self.llm_manager.set_on_providers_reload(self._inject_service_into_providers)
@@ -2497,6 +2500,14 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             await shutdown_comfyui_card()
         except Exception as e:
             logger.error(f"Error shutting down ComfyUI card coordinator: {e}", exc_info=True)
+
+        # The ComfyUI DPC started (ADR-057 D1): stopped with the music engines' grace; an adopted
+        # one is left running.
+        try:
+            from .managers.comfyui_server_supervisor import shutdown_comfyui_server
+            await shutdown_comfyui_server()
+        except Exception as e:
+            logger.error(f"Error stopping the ComfyUI DPC started: {e}", exc_info=True)
 
         # Shutdown LLMManager (close async HTTP clients to prevent event loop errors)
         try:

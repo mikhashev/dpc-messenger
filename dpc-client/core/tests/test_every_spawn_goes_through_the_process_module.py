@@ -67,6 +67,12 @@ ALLOWED: Dict[Tuple[str, str], Dict[str, Optional[str]]] = {
                   "the shared supervisor registers each child at _spawn and reports its end "
                   "(ADR-046 point 5, ADR-051 D30, D35)",
     },
+    ("dpc_client_core/managers/comfyui_server_supervisor.py", "ComfyUIServerSupervisor._spawn"): {
+        "reason": "as the music engines: the ComfyUI DPC starts itself streams to a log file and is "
+                  "stopped with CTRL_BREAK / SIGTERM to its group; the spawn takes only [comfyui] python "
+                  "and main.py under [comfyui] install_dir, registers the child as the subsystem "
+                  "comfyui_server and reports its end (ADR-046 point 5, ADR-057 D1)",
+    },
     ("dpc_client_core/job_object.py", "_launch_explorer"): {
         "reason": "a hand-off whose purpose is to leave the backend's kill-on-close job: "
                   "explorer.exe passes the URL to the running shell and exits at once, and "

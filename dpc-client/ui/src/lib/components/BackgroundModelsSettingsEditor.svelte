@@ -10,6 +10,8 @@
 <!-- which every comfyui_* tool and the card coordinator use, how often DPC reads its queue for -->
 <!-- jobs not queued through DPC, and the idle unload. ComfyUI is a GPU card client like the -->
 <!-- background models, and the UI had no ComfyUI settings place before. -->
+<!-- Also the install keys install_dir, python and extra_args (ADR-057 D1, slice S1): the -->
+<!-- ComfyUI DPC starts itself when an agent needs it and stops after idle. -->
 
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
@@ -22,6 +24,8 @@
     GLINER_DEVICES,
     KG_BACKENDS,
     parseComfyuiApiUrl,
+    parseComfyuiExtraArgs,
+    parseComfyuiInstall,
     parseIdleSeconds,
     parseWhisperIdleSeconds,
   } from '$lib/utils/backgroundModels';
@@ -65,10 +69,14 @@
   let hfSaved = false;
 
   // [comfyui] api_url, queue_poll_s and idle_unload_s: every one is read at its next use.
+  // install_dir, python and extra_args: read the next time DPC starts ComfyUI; empty = never.
   let comfyDraft = {
     api_url: COMFYUI_DEFAULT_API_URL,
     queue_poll_s: '5',
     idle_unload_s: '300',
+    install_dir: '',
+    python: '',
+    extra_args: '',
   };
   let comfyBusy = false;
   let comfyError = '';
@@ -111,6 +119,9 @@
           api_url: typeof comfy.api_url === 'string' && comfy.api_url ? comfy.api_url : COMFYUI_DEFAULT_API_URL,
           queue_poll_s: formatWhisperIdleSeconds(comfy.queue_poll_s, '5'),
           idle_unload_s: formatWhisperIdleSeconds(comfy.idle_unload_s, '300'),
+          install_dir: textOf(comfy.install_dir),
+          python: textOf(comfy.python),
+          extra_args: textOf(comfy.extra_args),
         };
       } else if (comfy?.status === 'error' && !loadError) {
         loadError = comfy.message || 'Could not read the ComfyUI settings';
@@ -126,6 +137,10 @@
     } finally {
       loading = false;
     }
+  }
+
+  function textOf(value: unknown): string {
+    return typeof value === 'string' ? value : '';
   }
 
   function close() {
@@ -202,6 +217,18 @@
       comfySaved = false;
       return;
     }
+    const parsedExtraArgs = parseComfyuiExtraArgs(comfyDraft.extra_args);
+    if (!parsedExtraArgs.ok) {
+      comfyError = parsedExtraArgs.error;
+      comfySaved = false;
+      return;
+    }
+    const parsedInstall = parseComfyuiInstall(comfyDraft.install_dir, comfyDraft.python);
+    if (!parsedInstall.ok) {
+      comfyError = parsedInstall.error;
+      comfySaved = false;
+      return;
+    }
     comfyBusy = true;
     comfyError = '';
     try {
@@ -210,11 +237,17 @@
           api_url: parsedUrl.value,
           queue_poll_s: parsedPoll.value,
           idle_unload_s: parsedIdleUnload.value,
+          install_dir: parsedInstall.install_dir,
+          python: parsedInstall.python,
+          extra_args: parsedExtraArgs.value,
         },
       });
       if (r?.status === 'success') {
         comfySaved = true;
         if (typeof r.api_url === 'string') comfyDraft = { ...comfyDraft, api_url: r.api_url };
+        for (const key of ['install_dir', 'python', 'extra_args'] as const) {
+          if (typeof r[key] === 'string') comfyDraft = { ...comfyDraft, [key]: r[key] };
+        }
       } else {
         comfyError = r?.message || 'Could not save the ComfyUI settings';
         comfySaved = false;
@@ -391,7 +424,8 @@
           <p class="section-hint">
             This node's ComfyUI server. Every comfyui_* tool uses this address when an agent
             names none, and DPC holds the GPU card for ComfyUI's work. Each key is read at its
-            next use — no restart needed.
+            next use — no restart needed; the folder, Python and start options at the next time
+            DPC starts ComfyUI.
           </p>
           {#if comfyError}
             <p class="section-error">{comfyError}</p>
@@ -441,7 +475,55 @@
             />
             <span class="field-hint">
               Seconds after ComfyUI's last job before DPC asks it to unload its models (POST /free)
-              and lets go of the card.
+              and lets go of the card. A ComfyUI that DPC started itself is stopped instead.
+            </span>
+          </div>
+          <div class="form-row">
+            <label for="comfyui-install-dir">ComfyUI folder</label>
+            <input
+              id="comfyui-install-dir"
+              type="text"
+              bind:value={comfyDraft.install_dir}
+              disabled={comfyBusy}
+              placeholder="empty = DPC does not start ComfyUI"
+            />
+            <span class="field-hint">
+              The folder that holds ComfyUI's main.py. When an agent needs ComfyUI, DPC starts it
+              from this folder with the Python below, and stops it after the idle time above.
+              Fill in both this and the Python below, or leave both empty: then DPC does not start
+              ComfyUI and uses one that already runs at the address. config.ini [comfyui] install_dir
+              (DPC_COMFYUI_INSTALL_DIR overrides it).
+            </span>
+          </div>
+          <div class="form-row">
+            <label for="comfyui-python">Python for ComfyUI</label>
+            <input
+              id="comfyui-python"
+              type="text"
+              bind:value={comfyDraft.python}
+              disabled={comfyBusy}
+              placeholder="needed with the ComfyUI folder"
+            />
+            <span class="field-hint">
+              The Python program DPC starts ComfyUI with, usually the one in ComfyUI's own
+              environment (venv\Scripts\python.exe on Windows, venv/bin/python elsewhere).
+              Needed together with the ComfyUI folder above. config.ini [comfyui] python
+              (DPC_COMFYUI_PYTHON overrides it).
+            </span>
+          </div>
+          <div class="form-row">
+            <label for="comfyui-extra-args">Extra start options</label>
+            <input
+              id="comfyui-extra-args"
+              type="text"
+              bind:value={comfyDraft.extra_args}
+              disabled={comfyBusy}
+              placeholder="--lowvram"
+            />
+            <span class="field-hint">
+              Options DPC adds to ComfyUI's command line when it starts it, such as --lowvram.
+              Not --listen or --port: DPC sets both from the address above. config.ini
+              [comfyui] extra_args (DPC_COMFYUI_EXTRA_ARGS overrides it).
             </span>
           </div>
           <button class="btn-save" on:click={saveComfyui} disabled={comfyBusy || loading}>

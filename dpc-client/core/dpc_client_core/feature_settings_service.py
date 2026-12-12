@@ -17,7 +17,8 @@ Responsibilities:
 - get/save of [history] reject_unsigned (the record gate, live or synced)
 - get/save of [hf] offline_mode (three states: auto / on / off)
 - get/save of [comfyui] api_url, queue_poll_s and idle_unload_s (Mike, DPC Project #173 and
-  #182: this node's ComfyUI address is set in the UI, beside the background-model keys)
+  #182: this node's ComfyUI address is set in the UI, beside the background-model keys), and
+  install_dir, python and extra_args (ADR-057 D1: the ComfyUI DPC starts itself)
 
 NOT in scope (stays where it is):
 - the readers themselves (the P2P image doors, conversation_monitor, run_service's own
@@ -183,7 +184,8 @@ class FeatureSettingsService:
     async def get_comfyui_config(self) -> Dict[str, Any]:
         """The `[comfyui]` keys as their readers resolve them: `api_url` (this node's ComfyUI
         server, used by every comfyui_* tool and the card coordinator when no api_url is given),
-        `queue_poll_s` and `idle_unload_s` (seconds, 0 = never)."""
+        `queue_poll_s` and `idle_unload_s` (seconds, 0 = never), and `install_dir`, `python` and
+        `extra_args`, the ComfyUI DPC starts itself (ADR-057 D1; empty = DPC does not start it)."""
         try:
             return {"status": "success", **self.settings.get_comfyui_settings()}
         except Exception as e:
@@ -197,7 +199,8 @@ class FeatureSettingsService:
         if not isinstance(config, dict):
             return {"status": "error", "message": "ComfyUI config must be an object of its config.ini keys."}
         try:
-            unknown = set(config) - {"api_url", "queue_poll_s", "idle_unload_s", "status"}
+            unknown = set(config) - {"api_url", "queue_poll_s", "idle_unload_s", "install_dir",
+                                     "python", "extra_args", "status"}
             if unknown:
                 return {"status": "error",
                         "message": f"Unknown comfyui key(s): {', '.join(sorted(unknown))}"}

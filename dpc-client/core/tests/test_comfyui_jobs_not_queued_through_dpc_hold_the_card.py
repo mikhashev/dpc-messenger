@@ -292,7 +292,8 @@ def test_the_comfyui_keys_are_written_read_overridden_and_a_bad_value_writes_not
     monkeypatch.delenv("DPC_COMFYUI_API_URL", raising=False)
     home = tmp_path / "fresh"
     s = Settings(home)
-    assert s.get_comfyui_settings() == {"api_url": LOCAL, "queue_poll_s": 5.0, "idle_unload_s": 300.0}
+    assert s.get_comfyui_settings() == {"api_url": LOCAL, "queue_poll_s": 5.0, "idle_unload_s": 300.0,
+                                        "install_dir": "", "python": "", "extra_args": ""}
 
     s.set_comfyui_settings(api_url=OTHER_PORT + "/", queue_poll_s=2.5, idle_unload_s=0)
     parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
@@ -588,13 +589,15 @@ async def test_the_comfyui_config_commands_save_from_the_form_and_refuse_a_bad_v
     host = SimpleNamespace(feature_settings_service=FeatureSettingsService(Settings(tmp_path), api))
 
     got = await CoreService.get_comfyui_config(host)
-    assert got == {"status": "success", "api_url": LOCAL, "queue_poll_s": 5.0, "idle_unload_s": 300.0}
+    assert got == {"status": "success", "api_url": LOCAL, "queue_poll_s": 5.0, "idle_unload_s": 300.0,
+                   "install_dir": "", "python": "", "extra_args": ""}
 
     out = await CoreService.save_comfyui_config(host, config={"api_url": OTHER_PORT, "queue_poll_s": 0})
     assert out["status"] == "success" and out["api_url"] == OTHER_PORT and out["queue_poll_s"] == 0.0
     assert out["idle_unload_s"] == 300.0  # left out, kept
     assert api.events[-1] == ("comfyui_config_updated",
-                              {"api_url": OTHER_PORT, "queue_poll_s": 0.0, "idle_unload_s": 300.0})
+                              {"api_url": OTHER_PORT, "queue_poll_s": 0.0, "idle_unload_s": 300.0,
+                               "install_dir": "", "python": "", "extra_args": ""})
 
     for bad in ({"api_url": "8189"}, {"queue_poll_s": "often"}, {"port": 8189}):
         refused = await CoreService.save_comfyui_config(host, config=bad)

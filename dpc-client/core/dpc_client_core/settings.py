@@ -70,6 +70,39 @@ def _comfyui_url_or_error(raw: Any) -> str:
     return text
 
 
+# DPC passes these to the ComfyUI it starts itself (ADR-057 D1); `[comfyui] extra_args` may not.
+_COMFYUI_FLAGS_DPC_SETS = ("--listen", "--port")
+
+
+def split_comfyui_extra_args(raw: Any) -> List[str]:
+    """`[comfyui] extra_args` as the tokens DPC adds to ComfyUI's command line: split on
+    whitespace, double or single quotes group, a backslash is a plain character (a Windows path
+    stays whole). ValueError, one sentence, for an unclosed quote or a flag DPC sets itself:
+    `--listen`, `--port`, the `=value` forms, and any shorter prefix of them that argparse would
+    read as one (`--po`, `--lis`)."""
+    import shlex
+
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return []
+    lexer = shlex.shlex(text, posix=True)
+    lexer.whitespace_split = True
+    lexer.escape = ""
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError as e:
+        raise ValueError(f"comfyui.extra_args cannot be read ({e}).") from None
+    for token in tokens:
+        flag = token.split("=", 1)[0]
+        if len(flag) > 2 and flag.startswith("--") and any(full.startswith(flag) for full in _COMFYUI_FLAGS_DPC_SETS):
+            raise ValueError(
+                f"comfyui.extra_args may not carry {flag}: DPC passes --listen 127.0.0.1 and the "
+                f"port of comfyui.api_url itself."
+            )
+    return tokens
+
+
 # A [webrtc]/[turn] server entry as its readers parse it (webrtc_peer.py hands
 # each to aiortc's RTCIceServer): scheme stun/turn/turns, then a host with an
 # optional port and an optional ?query — no whitespace, no path.
@@ -218,6 +251,17 @@ _SEEDED_KEYS: Dict[tuple, tuple] = {
     ('comfyui', 'queue_poll_s'): (
         '5', "How often DPC reads this node's ComfyUI queue for jobs not queued through DPC, "
              "which then hold the card; 0 = never"),
+    # ADR-057 D1, S1 (accepted 2026-12-12, Mike #245): DPC starts and stops this node's ComfyUI
+    # itself. Empty by default: no path is written in code (Mike #173).
+    ('comfyui', 'install_dir'): (
+        '', "ComfyUI's folder (the one holding main.py); with python set, DPC starts ComfyUI on the "
+            "first ComfyUI call of an agent and stops it when idle; empty = DPC does not start it"),
+    ('comfyui', 'python'): (
+        '', "The Python interpreter that runs ComfyUI's main.py (its own venv or embedded Python); "
+            "set together with install_dir, or both empty"),
+    ('comfyui', 'extra_args'): (
+        '', "More arguments for ComfyUI's main.py; DPC passes --listen 127.0.0.1 and the port of "
+            "api_url itself, so --listen and --port are refused here"),
     ('local_engines', 'min_free_ram_mib'): (
         '2048', 'Minimum free physical RAM in MiB required before starting a local engine; 0 = disabled'),
     ('local_engines', 'min_free_commit_mib'): (
@@ -763,7 +807,10 @@ class Settings:
         self._config['comfyui'] = {
             'idle_unload_s': _SEEDED_KEYS[('comfyui', 'idle_unload_s')][0],  # Unload ComfyUI models via POST /free (frees VRAM) after this many idle seconds; 0 = never
             'api_url': _SEEDED_KEYS[('comfyui', 'api_url')][0],  # This node's ComfyUI server, used when a tool is given no api_url
-            'queue_poll_s': _SEEDED_KEYS[('comfyui', 'queue_poll_s')][0]  # How often DPC reads ComfyUI's queue for jobs not queued through DPC; 0 = never
+            'queue_poll_s': _SEEDED_KEYS[('comfyui', 'queue_poll_s')][0],  # How often DPC reads ComfyUI's queue for jobs not queued through DPC; 0 = never
+            'install_dir': _SEEDED_KEYS[('comfyui', 'install_dir')][0],  # ComfyUI's folder (holding main.py); with python set, DPC starts and stops ComfyUI itself
+            'python': _SEEDED_KEYS[('comfyui', 'python')][0],  # The Python interpreter that runs ComfyUI's main.py; set together with install_dir
+            'extra_args': _SEEDED_KEYS[('comfyui', 'extra_args')][0]  # More arguments for main.py; --listen and --port are DPC's
         }
 
         self._config['vision'] = {
@@ -2367,23 +2414,48 @@ class Settings:
             return float(default)
         return value if value > 0 else 0.0
 
+    def _get_comfyui_text(self, key: str) -> str:
+        raw = self.get('comfyui', key, _SEEDED_KEYS[('comfyui', key)][0])
+        return str(raw if raw is not None else "").strip()
+
+    def get_comfyui_install_dir(self) -> str:
+        """`[comfyui] install_dir`: ComfyUI's folder, the one holding `main.py` (ADR-057 D1).
+        Empty (the default) means DPC does not start ComfyUI."""
+        return self._get_comfyui_text('install_dir')
+
+    def get_comfyui_python(self) -> str:
+        """`[comfyui] python`: the interpreter that runs ComfyUI's `main.py` (ADR-057 D1).
+        Empty (the default) means DPC does not start ComfyUI."""
+        return self._get_comfyui_text('python')
+
+    def get_comfyui_extra_args(self) -> str:
+        """`[comfyui] extra_args` as written; `split_comfyui_extra_args` reads it into tokens
+        and refuses `--listen` and `--port`, which DPC passes itself."""
+        return self._get_comfyui_text('extra_args')
+
     def get_comfyui_settings(self) -> Dict[str, Any]:
-        """The three `[comfyui]` keys as their readers resolve them now."""
+        """The `[comfyui]` keys as their readers resolve them now."""
         return {
             "api_url": self.get_comfyui_api_url(),
             "queue_poll_s": self.get_comfyui_queue_poll_s(),
             "idle_unload_s": self.get_comfyui_idle_unload_s(),
+            "install_dir": self.get_comfyui_install_dir(),
+            "python": self.get_comfyui_python(),
+            "extra_args": self.get_comfyui_extra_args(),
         }
 
     def set_comfyui_settings(
         self, api_url: Optional[str] = None, queue_poll_s: Optional[float] = None,
-        idle_unload_s: Optional[float] = None,
+        idle_unload_s: Optional[float] = None, install_dir: Optional[str] = None,
+        python: Optional[str] = None, extra_args: Optional[str] = None,
     ) -> None:
         """Write the `[comfyui]` keys; a left-out key keeps its stored value.
 
         ValueError, one sentence, and nothing written, unless `api_url` is an http(s) URL with a
-        host and the two figures are seconds >= 0 (0 = never). Every key is checked before any
-        is written. All three are read at their next use, so no restart is needed."""
+        host, the two figures are seconds >= 0 (0 = never), `install_dir` is empty or a folder
+        holding `main.py`, `python` is empty or a file, the two are set together or both empty, and
+        `extra_args` reads and carries neither `--listen` nor `--port` (DPC passes both). Every key is checked before any is written.
+        All are read at their next use, so no restart is needed."""
         writes: List[Tuple[str, str]] = []
         if api_url is not None:
             writes.append(('api_url', _comfyui_url_or_error(api_url)))
@@ -2394,6 +2466,29 @@ class Settings:
                     or not math.isfinite(float(figure)) or float(figure) < 0:
                 raise ValueError(f"comfyui.{key} must be a number of seconds >= 0 (0 = never).")
             writes.append((key, _figure_text(figure)))
+        for key, value in (('install_dir', install_dir), ('python', python), ('extra_args', extra_args)):
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise ValueError(f"comfyui.{key} must be text.")
+            text = value.strip()
+            if text and key == 'install_dir':
+                folder = Path(os.path.expanduser(text))
+                if not (folder / 'main.py').is_file():
+                    raise ValueError(f"comfyui.install_dir {text} holds no main.py; name ComfyUI's own folder.")
+            elif text and key == 'python':
+                if not Path(os.path.expanduser(text)).is_file():
+                    raise ValueError(f"comfyui.python {text} is not a file; name the interpreter itself.")
+            elif key == 'extra_args':
+                split_comfyui_extra_args(text)
+            writes.append((key, text))
+        # One without the other starts nothing and reads as a broken install (ADR-057 D1).
+        after = dict(writes)
+        install_after = after.get('install_dir', self.get_comfyui_install_dir())
+        python_after = after.get('python', self.get_comfyui_python())
+        if bool(install_after) != bool(python_after):
+            raise ValueError("comfyui.install_dir and comfyui.python go together: set both for DPC to "
+                             "start ComfyUI, or leave both empty.")
         for key, text in writes:
             self.set('comfyui', key, text)
 
