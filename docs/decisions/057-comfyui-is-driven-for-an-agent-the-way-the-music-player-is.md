@@ -1,7 +1,7 @@
 ---
 adr: 057
 title: "Drive ComfyUI for an agent the way the music player is driven"
-status: proposed
+status: accepted
 date: 2026-12-12
 axis: reach, honesty
 deciders: [Mike]
@@ -15,6 +15,10 @@ session: "DPC Project group chat, 2026-12-12, #159-#243, and CC session of the s
 
 # ADR-057 — ComfyUI for an agent, the music player's way
 
+> **Accepted, 2026-12-12 (Mike, DPC Project #245, on the last open question before S1; both
+> final reviews found no blocker, #242, #243).** Open Questions 3, 5-11 and 13 are answered
+> at the slices that need them; S1's names (Open Question 13) are taken with this acceptance.
+>
 > **Proposed, 2026-12-12; revised the same day after two reviews** — Zcode (DPC Project #219
 > for Mike, #220 and #221 in detail) and Anti (#231) — **and Mike's answers** (#228, #229,
 > #230, #232, #235-#238, #241); then after the final reviews, Anti (#242) and Zcode (#243).
@@ -560,7 +564,7 @@ Open Question 7. S1 lessens, but does not close, the two `run_shell` approval ca
     - (b) A new toast with Approve and Reject buttons on it. Good: more visible. Bad: a second
       approval door to build and test separately, and the two doors can drift apart.
 
-    Zcode's and CC's pick: (a), which is also the "one approval, not two" of D4. — Mike decides.
+    **Decided (#245): (a)**, which is also the "one approval, not two" of D4.
 
 ## Authors
 
