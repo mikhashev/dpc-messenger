@@ -28,6 +28,7 @@
     completedToastText,
     withoutSupersededStrataModel,
   } from '$lib/utils/strataModelDownload';
+  import { isMusicModelDownload } from '$lib/utils/musicModelDownload';
   import ModelDownloadDialog from '$lib/components/ModelDownloadDialog.svelte';
   import Toast from '$lib/components/Toast.svelte';
 
@@ -109,7 +110,15 @@
     const payload = $modelDownloadRequired;
     if (!payload || payload === lastHandled) return;
     const isStrataModel = payload.model_name === STRATA_MODEL_DOWNLOAD;
-    if (!isStrataModel && seenModels.has(payload.model_name)) return;
+    // A music engine's model files are asked for by the owner's own press ("Install model
+    // files"), asked again on each press: not deduped by name, only while it is already shown.
+    const isMusicModels = isMusicModelDownload(payload.model_name);
+    if (!isStrataModel && !isMusicModels && seenModels.has(payload.model_name)) return;
+    if (isMusicModels && (current?.model_name === payload.model_name
+        || queue.some((p) => p.model_name === payload.model_name))) {
+      lastHandled = payload;
+      return;
+    }
     console.log('[ModelDownload] Model download required:', payload);
     lastHandled = payload;
     seenModels.add(payload.model_name);
@@ -281,6 +290,7 @@
   sizeBytesMin={current?.size_bytes_min ?? null}
   installedBytesMin={current?.installed_bytes_min ?? null}
   providerAlias={current?.provider_alias ?? null}
+  licence={current?.licence ?? null}
   downloading={isDownloadingModel}
   progressPercent={current ? (progressMap[current.model_name]?.progress_percent ?? null) : null}
   bytesDone={current ? (progressMap[current.model_name]?.bytes_done ?? null) : null}

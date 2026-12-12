@@ -1,0 +1,470 @@
+"""The music engines' model files through the model download consent flow (step 1 of the install card).
+
+`managers/music_model_fetcher.py` gives two download modules, `yue2-models` and `acestep-models`,
+each a set of pinned Hugging Face files (repo, revision, sha256, size). `install_music_model_files`
+raises the consent dialog with the weights' licence; the confirm downloads the missing files into
+the folder the engine reads, continuing a cut file from its `.part` with a Range request and
+checking the sha256 over the whole file.
+
+No internet and nothing under `~/.dpc`: a local HTTP server on 127.0.0.1 serves small files (with
+or without Range support, cutting connections on demand), `HF_BASE` points at it, and the sets'
+pins are swapped for small ones where a download runs.
+"""
+
+import asyncio
+import hashlib
+import os
+import socket
+import stat
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from dpc_client_core import model_download_service as mds
+from dpc_client_core.local_api import ALLOWED_COMMANDS
+from dpc_client_core.managers import music_model_fetcher as mmf
+from dpc_client_core.model_download_service import ModelDownloadService
+from dpc_client_core.music import acestep, yue2
+from dpc_client_core.music.capabilities import MusicCapabilities
+from dpc_client_core.music.commands import MUSIC_COMMANDS
+from dpc_client_core.service import CoreService
+from dpc_client_core.settings import Settings
+
+REPO = "Test/Music-GGUF"
+REV = "0123456789abcdef0123456789abcdef01234567"
+
+
+# -- a local Hugging Face stand-in ---------------------------------------------------------------
+
+
+class _Site:
+    def __init__(self):
+        self.files = {}           # name -> bytes
+        self.ranges = True        # honours a Range request (206)
+        self.cut = {}             # name -> bytes to send before dropping, for the next `cuts[name]` requests
+        self.cuts = {}
+        self.requests = []        # (name, Range header or None)
+
+
+def _handler(site: _Site):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            prefix = f"/{REPO}/resolve/{REV}/"
+            name = self.path[len(prefix):] if self.path.startswith(prefix) else None
+            rng = self.headers.get("Range")
+            site.requests.append((name, rng))
+            data = site.files.get(name) if name else None
+            if data is None:
+                self.send_error(404)
+                return
+            start = 0
+            if site.ranges and rng and rng.startswith("bytes="):
+                start = int(rng[6:].split("-", 1)[0])
+                if start >= len(data):
+                    self.send_error(416)
+                    return
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+            else:
+                self.send_response(200)
+            body = data[start:]
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if site.cuts.get(name, 0) > 0:
+                site.cuts[name] -= 1
+                self.wfile.write(body[:site.cut[name]])
+                self.wfile.flush()
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            self.wfile.write(body)
+
+    return Handler
+
+
+@pytest.fixture
+def site(monkeypatch):
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(var, raising=False)
+    s = _Site()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(s))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr(mmf, "HF_BASE", f"http://127.0.0.1:{server.server_address[1]}")
+    monkeypatch.setattr(mmf, "_RETRY_PAUSE_S", 0)
+    yield s
+    server.shutdown()
+    server.server_close()
+
+
+def _pin(site: _Site, name: str, data: bytes, target: str = None, role: str = "x", sha: str = None):
+    site.files[name] = data
+    return mmf.PinnedFile(REPO, REV, name, target or name, len(data),
+                          sha or hashlib.sha256(data).hexdigest(), role)
+
+
+def _small_set(files, engine="acestep"):
+    return mmf.MusicModelSet(engine=engine, download_name=f"test-{engine}-models", purpose="p", consequence="c",
+                             licence={"key": "mit", "url": "u", "note": "n"}, files=files,
+                             models_subdir=("x",))
+
+
+def _blob(n: int, seed: int = 1) -> bytes:
+    return bytes((i * 31 + seed) % 251 for i in range(n))
+
+
+# -- the pins -----------------------------------------------------------------------------------
+
+
+class TestThePins:
+    def test_each_file_goes_where_its_engine_reads_first(self):
+        yue2_targets = {f.role: f.target for f in mmf.YUE2_MODELS.FILES}
+        assert yue2_targets == {"backbone": yue2.BACKBONE_FILES["stock"][0], "vae": yue2.VAE_FILES[0]}
+        assert yue2_targets["backbone"].startswith("serveurperso/")
+        assert {f.role: f.target for f in mmf.ACESTEP_MODELS.FILES} == dict(acestep.MODEL_FILES)
+
+    def test_every_file_is_pinned_by_repo_commit_sha256_and_size(self):
+        for f in mmf.YUE2_MODELS.FILES + mmf.ACESTEP_MODELS.FILES:
+            assert len(f.revision) == 40 and int(f.revision, 16) >= 0
+            assert len(f.sha256) == 64 and int(f.sha256, 16) >= 0
+            assert f.size > 100_000_000
+            assert f.url() == f"https://huggingface.co/{f.repo}/resolve/{f.revision}/{f.name}"
+        assert {f.repo for f in mmf.YUE2_MODELS.FILES} == {"Serveurperso/YuE2-GGUF"}
+        assert {f.repo for f in mmf.ACESTEP_MODELS.FILES} == {"Serveurperso/ACE-Step-1.5-GGUF"}
+
+    def test_the_two_downloads_are_registered_in_both_tables(self):
+        for models in (mmf.YUE2_MODELS, mmf.ACESTEP_MODELS):
+            assert mds._OTHER_DOWNLOADS[models.DOWNLOAD_NAME] is models
+            assert mds._KNOWN_CONSENT_MODELS[models.DOWNLOAD_NAME]["purpose"] == models.PURPOSE
+        assert mmf.YUE2_MODELS.DOWNLOAD_NAME == "yue2-models"
+        assert mmf.ACESTEP_MODELS.DOWNLOAD_NAME == "acestep-models"
+        assert mmf.YUE2_MODELS.LICENCE["key"] == "cc-by-nc-4.0" and "non-commercial" in mmf.YUE2_MODELS.LICENCE["note"]
+        assert mmf.ACESTEP_MODELS.LICENCE["key"] == "mit"
+
+
+# -- one file: full, resumed, restarted, refused ------------------------------------------------
+
+
+class TestOneFile:
+    def test_a_full_download_reports_progress_and_lands_under_its_name(self, site, tmp_path):
+        data = _blob(300_000)
+        models = _small_set([_pin(site, "a.gguf", data), _pin(site, "b.gguf", _blob(1000, 7))])
+        seen = []
+        models.download(lambda done, total: seen.append((done, total)), {"models_dir": str(tmp_path)})
+        assert (tmp_path / "a.gguf").read_bytes() == data
+        assert (tmp_path / "b.gguf").read_bytes() == _blob(1000, 7)
+        assert not list(tmp_path.glob("*.part"))
+        assert seen[-1] == (301_000, 301_000)
+        assert [d for d, _ in seen] == sorted(d for d, _ in seen)
+        assert [r for _, r in site.requests] == [None, None]
+
+    def test_a_cut_connection_is_continued_with_a_range_from_what_arrived(self, site, tmp_path):
+        data = _blob(300_000)
+        pinned = _pin(site, "a.gguf", data)
+        site.cut["a.gguf"], site.cuts["a.gguf"] = 120_000, 1
+        mmf.fetch_file(pinned, tmp_path / "a.gguf")
+        assert (tmp_path / "a.gguf").read_bytes() == data
+        assert site.requests == [("a.gguf", None), ("a.gguf", "bytes=120000-")]
+
+    def test_a_part_left_by_an_earlier_install_is_continued_not_fetched_again(self, site, tmp_path):
+        data = _blob(300_000)
+        pinned = _pin(site, "a.gguf", data)
+        (tmp_path / "a.gguf.part").write_bytes(data[:50_000])
+        mmf.fetch_file(pinned, tmp_path / "a.gguf")
+        assert (tmp_path / "a.gguf").read_bytes() == data
+        assert site.requests == [("a.gguf", "bytes=50000-")]
+
+    def test_a_server_without_range_support_is_read_again_from_zero(self, site, tmp_path):
+        data = _blob(300_000)
+        pinned = _pin(site, "a.gguf", data)
+        site.ranges = False
+        (tmp_path / "a.gguf.part").write_bytes(b"\0" * 50_000)   # not even the right bytes
+        mmf.fetch_file(pinned, tmp_path / "a.gguf")
+        assert (tmp_path / "a.gguf").read_bytes() == data
+        assert site.requests == [("a.gguf", "bytes=50000-")]
+
+    def test_a_sha256_mismatch_deletes_the_part_and_says_so(self, site, tmp_path):
+        data = _blob(300_000)
+        pinned = _pin(site, "a.gguf", data, sha="0" * 64)
+        with pytest.raises(ValueError, match="sha256 mismatch"):
+            mmf.fetch_file(pinned, tmp_path / "a.gguf")
+        assert not (tmp_path / "a.gguf.part").exists() and not (tmp_path / "a.gguf").exists()
+
+    def test_a_resumed_part_with_wrong_early_bytes_fails_the_whole_file_hash(self, site, tmp_path):
+        data = _blob(300_000)
+        pinned = _pin(site, "a.gguf", data)
+        (tmp_path / "a.gguf.part").write_bytes(b"\xff" * 50_000)
+        with pytest.raises(ValueError, match="sha256 mismatch"):
+            mmf.fetch_file(pinned, tmp_path / "a.gguf")
+        assert site.requests == [("a.gguf", "bytes=50000-")]
+        assert not (tmp_path / "a.gguf.part").exists() and not (tmp_path / "a.gguf").exists()
+
+    def test_a_connection_that_keeps_dropping_keeps_the_part_and_says_install_again(self, site, tmp_path):
+        data = _blob(300_000)
+        pinned = _pin(site, "a.gguf", data)
+        site.cut["a.gguf"], site.cuts["a.gguf"] = 10_000, 99
+        with pytest.raises(mmf.DownloadError, match="install again to continue"):
+            mmf.fetch_file(pinned, tmp_path / "a.gguf", attempts=3)
+        assert (tmp_path / "a.gguf.part").stat().st_size == 30_000
+        assert not (tmp_path / "a.gguf").exists()
+        site.cuts["a.gguf"] = 0
+        mmf.fetch_file(pinned, tmp_path / "a.gguf")
+        assert (tmp_path / "a.gguf").read_bytes() == data
+
+    def test_a_server_offering_another_size_is_refused(self, site, tmp_path):
+        data = _blob(300_000)
+        pinned = mmf.PinnedFile(REPO, REV, "a.gguf", "a.gguf", 299_999, hashlib.sha256(data).hexdigest(), "x")
+        site.files["a.gguf"] = data
+        with pytest.raises(ValueError, match="not the file we pinned"):
+            mmf.fetch_file(pinned, tmp_path / "a.gguf")
+        assert not (tmp_path / "a.gguf.part").exists()
+
+
+class TestWhatIsPresent:
+    def test_a_file_already_in_place_is_not_downloaded_again(self, site, tmp_path):
+        a, b = _blob(1000), _blob(2000, 3)
+        models = _small_set([_pin(site, "a.gguf", a), _pin(site, "b.gguf", b)])
+        (tmp_path / "a.gguf").write_bytes(a)
+        config = {"models_dir": str(tmp_path)}
+        assert [f.name for f in models.missing(config)] == ["b.gguf"]
+        assert models.size_bytes(config) == 2000 and not models.is_present(config)
+        models.download(None, config)
+        assert [n for n, _ in site.requests] == ["b.gguf"]
+        assert models.is_present(config) and models.size_bytes(config) == 0
+
+    def test_a_file_of_another_size_in_place_is_not_present(self, site, tmp_path):
+        a = _blob(1000)
+        models = _small_set([_pin(site, "a.gguf", a)])
+        (tmp_path / "a.gguf").write_bytes(a[:999])
+        assert not models.is_present({"models_dir": str(tmp_path)})
+
+    def test_yue2_counts_a_role_file_found_where_the_engine_also_reads(self, tmp_path):
+        config = {"models_dir": str(tmp_path)}
+        assert len(mmf.YUE2_MODELS.missing(config)) == 2
+        (tmp_path / "converted").mkdir()
+        (tmp_path / "converted" / "YuE2-3B-Q8_0.gguf").write_bytes(b"own conversion")
+        assert [f.role for f in mmf.YUE2_MODELS.missing(config)] == ["vae"]
+        assert mmf.YUE2_MODELS.size_bytes(config) == 530497344
+
+
+# -- through the service: consent, licence, free space, the folder -------------------------------
+
+
+class FakeApi:
+    def __init__(self):
+        self.events = []
+
+    async def broadcast_event(self, name, payload):
+        self.events.append((name, payload))
+
+    def named(self, name):
+        return [p for n, p in self.events if n == name]
+
+
+class _Engine(SimpleNamespace):
+    pass
+
+
+@pytest.fixture
+def host(tmp_path):
+    settings = Settings(tmp_path / "home")
+    api = FakeApi()
+    service = ModelDownloadService(llm_manager=None, settings=settings, local_api=api)
+    engines = {"yue2": _Engine(KEY="yue2", DISPLAY="yue2.cpp"), "acestep": _Engine(KEY="acestep", DISPLAY="acestep.cpp")}
+
+    def pick(engine=None):
+        if engine not in (None, "yue2", "acestep"):
+            from dpc_client_core.music.engine_base import MusicEngineError
+            raise MusicEngineError("invalid_engine", "engine must be yue2 or acestep")
+        return engines[engine or "yue2"]
+    return SimpleNamespace(settings=settings, model_download_service=service, api=api, _music_engine=pick,
+                           home=tmp_path / "home")
+
+
+async def _install(host, engine="yue2"):
+    return await CoreService.install_music_model_files(host, engine)
+
+
+class TestTheCommand:
+    def test_the_command_is_allowed_slow_and_a_music_command(self):
+        assert "install_music_model_files" in ALLOWED_COMMANDS
+        assert "install_music_model_files" in MUSIC_COMMANDS
+        assert getattr(CoreService.install_music_model_files, "dpc_slow", False)
+
+    @pytest.mark.asyncio
+    async def test_it_asks_with_the_licence_and_downloads_nothing(self, host):
+        out = await _install(host)
+        assert out == {"status": "ok", "download_name": "yue2-models", "asked": True}
+        [payload] = host.api.named("model_download_required")
+        assert payload["model_name"] == "yue2-models"
+        assert payload["licence"] == mmf.YUE2_MODELS.LICENCE
+        assert payload["size_bytes"] == 3810232064 + 530497344 and payload["size_source"] is None
+        assert payload["cache_path"] == str(host.home / "models" / "music" / "yue2")
+        assert payload["installed_bytes"] is None
+        assert host.api.named("model_download_started") == []
+        assert not (host.home / "models" / "music").exists()
+
+    @pytest.mark.asyncio
+    async def test_acestep_asks_for_its_own_set_and_its_own_licence(self, host):
+        await _install(host, "acestep")
+        [payload] = host.api.named("model_download_required")
+        assert payload["model_name"] == "acestep-models" and payload["licence"]["key"] == "mit"
+        assert payload["cache_path"] == str(host.home / "models" / "music" / "ace-step")
+
+    @pytest.mark.asyncio
+    async def test_a_models_folder_set_in_music_settings_is_the_one_filled(self, host, tmp_path):
+        own = tmp_path / "elsewhere"
+        host.settings.set("music", "yue2_models_dir", str(own))
+        await _install(host)
+        [payload] = host.api.named("model_download_required")
+        assert payload["cache_path"] == str(own)
+
+    @pytest.mark.asyncio
+    async def test_a_download_without_a_licence_carries_no_licence_key(self, host, monkeypatch, tmp_path):
+        plain = SimpleNamespace(is_present=lambda: False, size_bytes=lambda: 10, location=lambda: str(tmp_path),
+                                download=lambda on_progress=None: None)
+        monkeypatch.setitem(mds._OTHER_DOWNLOADS, "plain-download", plain)
+        await host.model_download_service.maybe_emit_required("plain-download", purpose="p", consequence_if_declined="c")
+        [payload] = host.api.named("model_download_required")
+        assert "licence" not in payload
+
+    @pytest.mark.asyncio
+    async def test_every_press_asks_again_even_after_dont_remind_me(self, host):
+        host.settings.set_model_download_declined("yue2-models")
+        await _install(host)
+        await _install(host)
+        assert len(host.api.named("model_download_required")) == 2
+        assert not host.settings.get_model_download_declined("yue2-models")
+
+    @pytest.mark.asyncio
+    async def test_files_already_present_are_answered_with_no_dialog(self, host, monkeypatch):
+        monkeypatch.setattr(mmf.YUE2_MODELS, "is_present", lambda config=None: True)
+        out = await _install(host)
+        assert out["status"] == "ok" and out["asked"] is False and "already" in out["message"]
+        assert host.api.named("model_download_required") == []
+
+    @pytest.mark.asyncio
+    async def test_a_second_press_while_it_downloads_gets_the_already_downloading_answer(self, host):
+        assert host.model_download_service.claim("yue2-models")
+        out = await _install(host)
+        assert out["status"] == "error" and out["code"] == "already_downloading"
+        assert host.api.named("model_download_required") == []
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_engine_is_refused(self, host):
+        out = await _install(host, "nope")
+        assert out["status"] == "error" and out["code"] == "invalid_engine"
+
+
+class TestTheConfirm:
+    @pytest.mark.asyncio
+    async def test_too_little_free_space_refuses_before_any_request(self, host, site, monkeypatch):
+        monkeypatch.setattr(mds, "_free_bytes", lambda path: 1_000_000)
+        await _install(host)
+        out = await host.model_download_service.download_model("yue2-models")
+        assert out["status"] == "error" and "not enough free disk space" in out["error"]
+        assert site.requests == [] and host.api.named("model_download_started") == []
+        [failed] = host.api.named("model_download_failed")
+        assert failed["model_name"] == "yue2-models"
+
+    @pytest.mark.asyncio
+    async def test_the_confirm_downloads_the_set_with_progress_into_the_engine_folder(self, host, site, monkeypatch):
+        backbone, vae = _blob(200_000), _blob(50_000, 5)
+        files = (_pin(site, "YuE2-3B-Q8_0.gguf", backbone, "serveurperso/YuE2-3B-Q8_0.gguf", "backbone"),
+                 _pin(site, "YuE2-Vae-F32.gguf", vae, "serveurperso/YuE2-Vae-F32.gguf", "vae"))
+        monkeypatch.setattr(mmf.YUE2_MODELS, "FILES", files)
+        await _install(host)
+        [payload] = host.api.named("model_download_required")
+        assert payload["size_bytes"] == 250_000
+        out = await host.model_download_service.download_model("yue2-models")
+        assert out == {"status": "success", "model_name": "yue2-models"}
+        await asyncio.sleep(0.05)   # the last progress report is sent from the download's thread
+        folder = host.home / "models" / "music" / "yue2" / "serveurperso"
+        assert (folder / "YuE2-3B-Q8_0.gguf").read_bytes() == backbone
+        assert (folder / "YuE2-Vae-F32.gguf").read_bytes() == vae
+        assert [p["model_name"] for p in host.api.named("model_download_completed")] == ["yue2-models"]
+        assert host.api.named("model_download_progress")[-1]["bytes_done"] == 250_000
+        assert host.model_download_service.get_status("yue2-models")["state"] == "cached"
+        again = await _install(host)
+        assert again["asked"] is False
+
+    @pytest.mark.asyncio
+    async def test_a_failed_download_is_reported_and_keeps_its_part(self, host, site, monkeypatch):
+        data = _blob(200_000)
+        files = (_pin(site, "YuE2-3B-Q8_0.gguf", data, "serveurperso/YuE2-3B-Q8_0.gguf", "backbone"),)
+        monkeypatch.setattr(mmf.YUE2_MODELS, "FILES", files)
+        site.cut["YuE2-3B-Q8_0.gguf"], site.cuts["YuE2-3B-Q8_0.gguf"] = 1000, 99
+        await _install(host)
+        out = await host.model_download_service.download_model("yue2-models")
+        assert out["status"] == "error" and "install again" in out["error"]
+        part = host.home / "models" / "music" / "yue2" / "serveurperso" / "YuE2-3B-Q8_0.gguf.part"
+        assert part.stat().st_size == 1000 * mmf._ATTEMPTS
+
+
+# -- the Create panel's install line: what the capability report says ------------------------------
+
+
+def _binary(home: Path, engine: str, name: str) -> None:
+    build = home / "engines" / engine / "build"
+    build.mkdir(parents=True, exist_ok=True)
+    exe = build / name
+    exe.write_bytes(b"fake")
+    exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+
+
+def _report(home: Path):
+    get = lambda section, key, fallback=None: fallback  # noqa: E731
+    engines = {"yue2": yue2.Yue2Server(yue2.read_config(get, home), dpc_home=home),
+               "acestep": acestep.AceStepServer(acestep.read_config(get, home), dpc_home=home)}
+    return MusicCapabilities(engines=engines).report()["engines"]
+
+
+class TestTheReport:
+    def test_program_here_and_model_files_missing_is_what_the_button_needs(self, tmp_path):
+        _binary(tmp_path, "yue2.cpp", yue2.BINARY_NAME)
+        _binary(tmp_path, "acestep.cpp", acestep.BINARY_NAME)
+        engines = _report(tmp_path)
+        assert engines["yue2"]["state"] == "not_installed"
+        assert engines["yue2"]["install"] == {"binary_present": True, "model_files_present": False,
+                                              "download_name": "yue2-models"}
+        assert engines["acestep"]["install"] == {"binary_present": True, "model_files_present": False,
+                                                 "download_name": "acestep-models"}
+
+    def test_program_missing_is_said_whatever_the_model_files(self, tmp_path):
+        models = tmp_path / "models" / "music" / "ace-step"
+        models.mkdir(parents=True)
+        for name in acestep.MODEL_FILES.values():
+            (models / name).write_bytes(b"m")
+        engines = _report(tmp_path)
+        assert engines["acestep"]["install"]["binary_present"] is False
+        assert engines["acestep"]["install"]["model_files_present"] is True
+        assert engines["yue2"]["install"]["binary_present"] is False
+        assert engines["yue2"]["install"]["model_files_present"] is False
+
+    def test_yue2_model_files_are_present_with_any_backbone_and_the_vae(self, tmp_path):
+        _binary(tmp_path, "yue2.cpp", yue2.BINARY_NAME)
+        models = tmp_path / "models" / "music" / "yue2"
+        (models / "rs-tw").mkdir(parents=True)
+        (models / yue2.BACKBONE_FILES["rs-tw"][0]).write_bytes(b"b")
+        assert _report(tmp_path)["yue2"]["install"]["model_files_present"] is False   # no VAE yet
+        (models / "serveurperso").mkdir()
+        (models / yue2.VAE_FILES[0]).write_bytes(b"v")
+        engines = _report(tmp_path)
+        assert engines["yue2"]["install"]["model_files_present"] is True
+        assert engines["yue2"]["state"] == "stopped"
+
+    @pytest.mark.skipif(os.name == "nt", reason="the execute bit is a POSIX matter")
+    def test_a_program_without_the_execute_bit_is_not_present(self, tmp_path):
+        _binary(tmp_path, "acestep.cpp", acestep.BINARY_NAME)
+        exe = tmp_path / "engines" / "acestep.cpp" / "build" / acestep.BINARY_NAME
+        exe.chmod(0o644)
+        assert _report(tmp_path)["acestep"]["install"]["binary_present"] is False

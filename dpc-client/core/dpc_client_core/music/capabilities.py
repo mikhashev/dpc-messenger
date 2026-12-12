@@ -342,6 +342,19 @@ class MusicCapabilities:
             return {k: status for k in js.FROM_TEXT_ENGINES}
         return {k: self.engine_status(k) for k in js.FROM_TEXT_ENGINES}
 
+    def _install_info(self, key: str) -> Dict[str, Any]:
+        """`{"install": {binary_present, model_files_present, download_name}}` from a supervisor
+        that has `install_info()`; nothing for a probe without it."""
+        engine = self._engines.get(key)
+        info = getattr(engine, "install_info", None)
+        if not callable(info):
+            return {}
+        try:
+            return {"install": dict(info())}
+        except Exception:
+            logger.warning("music: reading the %s install info failed", key, exc_info=True)
+            return {}
+
     def _form_info(self, key: str) -> Dict[str, Any]:
         engine = self._engines.get(key)
         info = getattr(engine, "form_info", None)
@@ -739,6 +752,7 @@ class MusicCapabilities:
                 "limits": self._engine_limits(k),
                 **_engine_licence_info(k),
                 **self._form_info(k),
+                **self._install_info(k),
             }
         dmin, dmax, ddefault = js.DURATION_LIMITS[effective_default]
         actions = self.action_statuses(statuses.get(js.ENGINE_ACESTEP))

@@ -187,6 +187,38 @@ export interface EngineInfo extends MusicEngine {
     backbone_default?: string;
     adapters?: EngineAdapter[];
     adapter_note?: string;
+    /** What the Create panel's install line needs (core `install_info`): whether the engine program
+     *  and its model files are here, and the model files' download (`yue2-models`, `acestep-models`). */
+    install?: EngineInstall;
+}
+
+export interface EngineInstall {
+    binary_present: boolean;
+    model_files_present: boolean;
+    download_name: string;
+}
+
+/** What the engine card offers for a not-installed engine: the model files' download when only
+ *  they are missing, a plain line when the program itself is missing (DPC does not fetch it yet),
+ *  else nothing. Read from the live state and the report's `install`. */
+export type EngineInstallOffer =
+    | { kind: 'model_files'; downloadName: string }
+    | { kind: 'program_missing' }
+    | null;
+
+export function engineInstallOffer(engine: MusicEngine | null | undefined,
+                                   info: EngineInfo | null | undefined): EngineInstallOffer {
+    const install = info?.install;
+    if (!engine || engine.state !== 'not_installed' || !install) return null;
+    if (!install.binary_present) return { kind: 'program_missing' };
+    if (!install.model_files_present) return { kind: 'model_files', downloadName: install.download_name };
+    return null;
+}
+
+/** The plain line when the engine program is missing: no download is offered for it. */
+export function programMissingText(label: string): string {
+    return `The ${label} program itself is not installed yet. DPC cannot download it for you yet; ` +
+        'it has to be built by hand (the reason above names where DPC looked).';
 }
 
 export interface MusicCapabilities {

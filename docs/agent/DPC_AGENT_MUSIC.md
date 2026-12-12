@@ -354,7 +354,7 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 
 | What you see | Meaning | Do |
 |---|---|---|
-| `music_propose_job failed: unsupported: ... the acestep.cpp server binary is missing (...)` or `model file(s) missing in ...: ...` | That engine is not installed | Tell the owner what is missing; propose with the other engine if `music_capabilities` shows it `available`; engines are installed by hand |
+| `music_propose_job failed: unsupported: ... the acestep.cpp server binary is missing (...)` or `model file(s) missing in ...: ...` | That engine is not installed | Tell the owner what is missing; propose with the other engine if `music_capabilities` shows it `available`; missing model files the person installs from Create, a missing program is built by hand |
 | `unsupported: needs acestep.cpp: ...` | A repaint edit with no acestep.cpp | The same; `remove_region` needs only ffmpeg |
 | `ffmpeg is not on PATH; an edit decodes the track with it (install ffmpeg)` | Edits need ffmpeg | Tell the owner to install it |
 | `invalid_params: ...` (names the field) | A param is out of range or wrongly typed | Fix it from the message; nothing was asked |
@@ -374,8 +374,9 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 - **No keeping, discarding, rejecting or exporting by an agent.** The A/B review's Keep and
   Discard, "accept as a new version", and the MP3 / Opus export are the person's actions in
   the window. There is no accept-as-v2.
-- **No engine installer.** acestep.cpp and yue2.cpp and their model files are built or
-  downloaded by hand; DPC starts and stops them but does not install them. Paths:
+- **No engine program installer yet.** The person can install an engine's model files from
+  the Create panel ("Install model files", with consent); the acestep.cpp and yue2.cpp
+  programs are still built by hand. DPC starts and stops them. You cannot install either. Paths:
   [CONFIGURATION.md `[music]`](../CONFIGURATION.md#music). On Linux and macOS acestep.cpp has no
   recipe yet and reports `not_installed`.
 - **Only YuE2 on peer nodes.** A `generate_from_text` job on `yue2` can run on another node's

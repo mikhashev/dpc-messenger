@@ -562,6 +562,15 @@ export interface ModelDownloadRequiredEvent {
     // 'strata-model' only: the owner's choice, which the confirm does not carry back
     // (the backend keeps the last one asked); gguf_dir is null when absent.
     strata_model?: { family: string; model: string; images: boolean; gguf_dir: string | null } | null;
+    // The weights' licence, shown before the person agrees (a music engine's model files);
+    // absent for a download that states none.
+    licence?: DownloadLicence | null;
+}
+
+export interface DownloadLicence {
+    key: string;              // e.g. 'cc-by-nc-4.0', 'mit'
+    url?: string | null;      // the licence text
+    note?: string | null;     // one line, e.g. 'CC BY-NC 4.0: non-commercial use only'
 }
 
 export interface ModelDownloadStartedEvent {

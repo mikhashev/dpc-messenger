@@ -24,7 +24,7 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 from . import camoufox_binary
-from .managers import llama_server_fetcher, strata_fetcher, strata_model_fetcher
+from .managers import llama_server_fetcher, music_model_fetcher, strata_fetcher, strata_model_fetcher
 from .providers.model_sizes import (
     hf_cache_path,
     is_model_cached,
@@ -166,6 +166,16 @@ _KNOWN_CONSENT_MODELS: Dict[str, Dict[str, str]] = {
         "consequence_if_declined": strata_fetcher.CONSEQUENCE_IF_DECLINED,
         "on_decline": "block",
     },
+    # The music engines' model files (music_model_fetcher.py): asked for by the Create panel's
+    # "Install model files", never by a job; declining leaves that engine not installed.
+    **{
+        models.DOWNLOAD_NAME: {
+            "purpose": models.PURPOSE,
+            "consequence_if_declined": models.CONSEQUENCE_IF_DECLINED,
+            "on_decline": "degrade",
+        }
+        for models in music_model_fetcher.SETS.values()
+    },
 }
 
 # Downloads that are not Hugging Face repositories, by the name the events
@@ -178,6 +188,7 @@ _OTHER_DOWNLOADS: Dict[str, Any] = {
     llama_server_fetcher.DOWNLOAD_NAME: llama_server_fetcher,
     strata_fetcher.DOWNLOAD_NAME: strata_fetcher,
     strata_model_fetcher.DOWNLOAD_NAME: strata_model_fetcher,
+    **{models.DOWNLOAD_NAME: models for models in music_model_fetcher.SETS.values()},
 }
 
 
@@ -445,6 +456,11 @@ class ModelDownloadService:
             "installed_bytes_min": installed_min,
             "provider_alias": provider_alias,
         }
+        licence = getattr(other, "LICENCE", None) if other is not None else None
+        if licence:
+            # The weights' licence ({key, url, note}), shown before the person agrees; a download
+            # module that states none adds no key, so its payload is as it was.
+            payload["licence"] = dict(licence)
         if strata_model is not None:
             # What the owner asked for; the confirm carries only model_name and provider_alias,
             # so download_other reads the choice back from _last_required_payload.
@@ -501,7 +517,11 @@ class ModelDownloadService:
     ) -> Optional[Dict[str, Any]]:
         """What a download module's reads and its download get as `config`: the alias's provider
         config, and for `strata-model` the owner's choice (the one asked for now, else the one the
-        last consent payload carried) with the model files folder it goes to."""
+        last consent payload carried) with the model files folder it goes to. A download module
+        with `download_config(settings)` (a music engine's model files) gets that: its folder."""
+        build = getattr(_OTHER_DOWNLOADS.get(model_name), "download_config", None)
+        if build is not None:
+            return build(self.settings)
         if model_name != strata_model_fetcher.DOWNLOAD_NAME:
             return self._alias_config(provider_alias)
         choice = strata_model or (self._last_required_payload.get(model_name) or {}).get("strata_model")

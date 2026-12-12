@@ -215,6 +215,9 @@ class AceStepServer(SupervisedEngine):
             problems.append(f"model file(s) missing in {self.config.models_dir}: {', '.join(missing)}")
         return "; ".join(problems) if problems else None
 
+    def model_files_present(self) -> bool:
+        return all((self.config.models_dir / name).is_file() for name in MODEL_FILES.values())
+
     def status_models(self) -> Dict[str, str]:
         return dict(MODEL_FILES)
 

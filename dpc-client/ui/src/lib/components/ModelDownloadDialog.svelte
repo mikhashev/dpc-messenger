@@ -3,6 +3,8 @@
   import { spaceVerdict } from '$lib/utils/downloadSpace';
   import { modelTableSizeText, modelTableSpaceText, strataModelExtrasLine } from '$lib/utils/strataModelDownload';
   import { logAction } from '$lib/utils/actionLog';
+  import { licenceText, licenceUrl } from '$lib/utils/downloadLicence';
+  import type { DownloadLicence } from '$lib/types';
 
   // Props — generic across any download (Whisper, bge-m3, the Camoufox
   // browser binary, ...), so no text below names one source. No numeric
@@ -25,6 +27,9 @@
   export let sizeBytesMin: number | null = null;
   export let installedBytesMin: number | null = null;
   export let providerAlias: string | null = null;
+  // The weights' licence, shown before the person agrees; null = the download states none,
+  // and the dialog shows no licence line.
+  export let licence: DownloadLicence | null = null;
   export let downloading: boolean = false;
   // From model_download_progress; null until the first report arrives.
   export let progressPercent: number | null = null;
@@ -55,6 +60,8 @@
   $: shortOfSpace = verdict === 'short';
   $: upTo = sizeSource === 'package_max' ? 'up to ' : '';
   $: extrasLine = strataModelExtrasLine(modelName);
+  $: licenceLine = licenceText(licence);
+  $: licenceLink = licenceUrl(licence);
   $: spaceText = [
     sizeBytes != null ? (sizeSource === 'model_table' ? modelTableSpaceText(sizeBytes) : `downloads ${upTo}~${gb(sizeBytes)} GB`) : null,
     installedBytes != null ? `occupies ${upTo}~${gb(installedBytes)} GB` : null,
@@ -123,6 +130,9 @@
           {/if}
           {#if providerAlias}
             <p><strong>Provider:</strong> {providerAlias}</p>
+          {/if}
+          {#if licenceLine}
+            <p class="licence-line" data-download-licence><strong>Licence:</strong> {licenceLine}{#if licenceLink} — <a href={licenceLink} target="_blank" rel="noopener noreferrer">licence text</a>{/if}</p>
           {/if}
         </div>
 
@@ -281,6 +291,14 @@
 
   .info-box .space-warning {
     color: #e2c08d;
+  }
+
+  .info-box .licence-line {
+    color: #e2c08d;
+  }
+
+  .info-box .licence-line a {
+    color: #4a9eff;
   }
 
   .info-box code {

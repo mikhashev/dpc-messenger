@@ -24,6 +24,7 @@ import {
     getMusicJob,
     getMusicJobQc,
     getMusicSettings as getMusicSettingsCommand,
+    installMusicModelFiles,
     judgeMusicTake,
     keepMusicTake,
     listMusicDiscardReasons,
@@ -457,6 +458,21 @@ export async function startEngine(engine?: string, backbone?: string): Promise<M
         if (all.ok) musicJobs.update(x => ({ ...x, engines: { ...x.engines, ...(all.data.engines ?? {}) } }));
     }
     return a;
+}
+
+/** "Install model files" for `engine`: the consent dialog follows (ModelDownloadPanel); files
+ *  already present read the engines again at once. */
+export async function installEngineModelFiles(engine: EngineKey): Promise<MusicAnswer<{
+    download_name: string; asked: boolean; message?: string }>> {
+    const a = await installMusicModelFiles(engine);
+    if (a.ok && !a.data.asked) await loadMusicJobs();
+    return a;
+}
+
+/** A music engine's model files finished downloading: read the engines and the capabilities
+ *  again, so Create shows the engine available (once the panel has loaded them). */
+export function noteMusicModelFilesInstalled(): void {
+    if (get(musicJobs).status !== 'idle') void loadMusicJobs();
 }
 
 export async function stopEngine(engine?: string): Promise<MusicAnswer<{ engine: MusicEngine; stopped: boolean }>> {

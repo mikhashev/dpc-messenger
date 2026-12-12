@@ -44,6 +44,7 @@
     defaultEngineOf,
     engineCanStart,
     engineCanStop,
+    engineInstallOffer,
     engineKeyOf,
     engineLicenceLabel,
     engineStatusText,
@@ -69,6 +70,7 @@
     remoteSupport,
     jobNodeText,
     remoteInstrumentalText,
+    programMissingText,
     type EngineKey,
     type FormErrors,
     type MusicEngine,
@@ -76,6 +78,7 @@
   } from '$lib/utils/musicCreate';
   import {
     cancelJob,
+    installEngineModelFiles,
     loadMusicJobs,
     loadMusicSettings,
     musicCreateDraft,
@@ -117,6 +120,8 @@
       ?? caps?.engines?.[selectedEngine]
       ?? null);
   let limits = $derived(limitsFrom(caps, selectedEngine));
+  // The install line: the model files' download, or a plain line for a missing program.
+  let installOffer = $derived(engineInstallOffer(engine, caps?.engines?.[selectedEngine]));
   // ADR-054 S2: the node whose engine runs the job (null: this node's own).
   let computeNode = $derived<string | null>($musicCreateDraft.computeNode ?? null);
   let support = $derived(computeNode ? remoteSupport(caps, computeNode, selectedEngine) : fromTextSupport(caps, selectedEngine));
@@ -177,6 +182,21 @@
       if (!a.ok && !/timed out/i.test(a.message)) engineError = a.message;
     } finally {
       engineBusy = false;
+    }
+  }
+
+  // "Install model files": the core asks the owner in the model download dialog (size,
+  // free space, licence); the engines are read again when the download completes.
+  let installBusy = $state(false);
+
+  async function installModelFiles() {
+    installBusy = true;
+    engineError = '';
+    try {
+      const a = await installEngineModelFiles(selectedEngine);
+      if (!a.ok) engineError = a.message;
+    } finally {
+      installBusy = false;
     }
   }
 
@@ -370,6 +390,15 @@
       {/if}
     </div>
     {#if engineError}<p class="field-error" role="alert">{engineError}</p>{/if}
+    {#if installOffer?.kind === 'model_files'}
+      <div class="form-row" data-install-model-files>
+        <button type="button" class="small-btn" onclick={installModelFiles} disabled={installBusy}
+          aria-label="Install the {engineChoice.label} model files">{installBusy ? 'Asking…' : 'Install model files'}</button>
+        <span class="muted tiny">downloads the {engineChoice.label} model files after you agree; the size, free space and licence are shown first</span>
+      </div>
+    {:else if installOffer?.kind === 'program_missing'}
+      <p class="warn-text" role="status" data-engine-program-missing>{programMissingText(engineChoice.label)}</p>
+    {/if}
     <div class="form-row default-engine-row">
       <label class="field-label" for="mc-default-engine">Default engine</label>
       <select

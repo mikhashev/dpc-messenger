@@ -152,6 +152,7 @@ import { historyRestored, newSessionProposal, newSessionResult, conversationRese
 import type { MusicComment } from './utils/musicComments';
 import type { PrepReport } from './utils/musicLyricsPrep';
 import type { RawTranscriptAnswer } from './utils/musicLyricsFilter';
+import { isMusicModelDownload } from './utils/musicModelDownload';
 import { alignLyricsPayload, callMusic, type LibraryEntry, type LyricsAnswer, type MusicAnswer, type MusicFolder, type Playlist } from './utils/musicPlayer';
 import type { DiscardReason, MusicCapabilities, MusicEngine, MusicJob, MusicRequest, MusicTake, TakeLoudness } from './utils/musicCreate';
 import type { JobQc, TakeQc } from './utils/musicQc';
@@ -1102,6 +1103,11 @@ export async function connectToCoreService() {
                 else if (message.event === "model_download_completed") {
                     console.log("Model download completed:", message.payload);
                     modelDownloadCompleted.set(message.payload);
+                    // A music engine's model files: the Create panel reads its engines again.
+                    if (isMusicModelDownload(message.payload?.model_name)) {
+                        const { noteMusicModelFilesInstalled } = await import("$lib/services/musicJobs");
+                        noteMusicModelFilesInstalled();
+                    }
                 }
                 else if (message.event === "model_download_progress") {
                     modelDownloadProgress.set(message.payload);
@@ -2637,6 +2643,14 @@ export function startMusicEngine(engine?: string, backbone?: string): Promise<Mu
     if (engine) payload.engine = engine;
     if (backbone) payload.backbone = backbone;
     return callMusic(sendCommand, 'start_music_engine', payload);
+}
+
+/** "Install model files": the core raises the model download consent dialog for the engine's
+ *  model files (`yue2-models`, `acestep-models`); nothing downloads before the owner agrees.
+ *  `asked: false` when they are already present. */
+export function installMusicModelFiles(engine: string): Promise<MusicAnswer<{
+    download_name: string; asked: boolean; message?: string }>> {
+    return callMusic(sendCommand, 'install_music_model_files', { engine });
 }
 
 export function stopMusicEngine(engine?: string): Promise<MusicAnswer<{ engine: MusicEngine; stopped: boolean }>> {

@@ -856,6 +856,11 @@ class Yue2Server(SupervisedEngine):
             problems.append(f"the VAE is missing in {self.config.models_dir} (looked for {', '.join(VAE_FILES)})")
         return "; ".join(problems) if problems else None
 
+    def model_files_present(self) -> bool:
+        """A backbone (any) and the VAE, as `installed_problem` asks without a backbone."""
+        return (any(self.backbone_path(c).is_file() for c in js.YUE2_BACKBONES)
+                and self.vae_path().is_file())
+
     def status_models(self) -> Dict[str, str]:
         choice = self.running_backbone or self.config.backbone
         return {"backbone": self.backbone_path(choice).name, "backbone_choice": choice, "vae": self.vae_path().name}

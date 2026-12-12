@@ -155,6 +155,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     # ADR-054 S1: which music steps the connected peers share
     "query_remote_music_capabilities",
     "start_music_engine", "stop_music_engine",
+    # An engine's model files through the model download consent dialog (music_model_fetcher.py)
+    "install_music_model_files",
     "propose_music_job", "get_music_job", "list_music_jobs", "cancel_music_job",
     "list_music_takes", "keep_music_take", "discard_music_take", "reject_all_music_takes",
     "measure_music_take_loudness",

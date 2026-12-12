@@ -369,6 +369,22 @@ class SupervisedEngine:
         """Why the engine cannot be started, naming what is missing; None when it can."""
         raise NotImplementedError
 
+    def model_files_present(self) -> bool:
+        """Whether the model files the engine needs to start are in its models folder."""
+        raise NotImplementedError
+
+    def install_info(self) -> Dict[str, Any]:
+        """What the Create panel's install line needs: whether the program and the model files
+        are here, and the name of the model files' download (`music_model_fetcher`). The program
+        is not downloaded by DPC yet; the model files are."""
+        from ..managers import music_model_fetcher
+        binary = self.config.binary
+        return {
+            "binary_present": binary.is_file() and (os.name == "nt" or os.access(binary, os.X_OK)),
+            "model_files_present": self.model_files_present(),
+            "download_name": music_model_fetcher.for_engine(self.KEY).DOWNLOAD_NAME,
+        }
+
     def _check_props(self, props: Any) -> None:
         """Raise `MusicEngineError("start_failed", ...)` when `/props` shows the wrong models."""
         if not isinstance(props, dict):

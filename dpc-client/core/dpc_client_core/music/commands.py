@@ -1432,6 +1432,35 @@ class MusicCommandsMixin:
         except Exception as exc:
             return _error(exc)
 
+    @slow_command
+    async def install_music_model_files(self, engine: Any = None) -> Dict[str, Any]:
+        """Ask the owner to download an engine's model files (`engine`: yue2 or acestep; the default
+        when omitted): the Create panel's "Install model files". It raises the model download consent
+        dialog (`model_download_required` for `yue2-models` or `acestep-models`, with the weights'
+        `licence`); the confirm (`download_model`) fetches the pinned files with progress, resuming a
+        cut file (`managers/music_model_fetcher.py`). The press is the owner's own request, so it is
+        asked again each time and clears an earlier "don't remind me" (`reset_decline`). Files already
+        present are answered at once with no dialog; a second press while the download runs gets the
+        "already downloading" answer. The engine program itself is not downloaded here."""
+        from ..managers import music_model_fetcher
+        try:
+            chosen = self._music_engine(engine)
+            models = music_model_fetcher.for_engine(chosen.KEY)
+            name = models.DOWNLOAD_NAME
+            service = self.model_download_service
+            if not service.claim(name):
+                return {"status": "error", "code": "already_downloading",
+                        "message": service.already_downloading(name)["error"], "download_name": name}
+            service.release(name)
+            config = models.download_config(self.settings)
+            if await asyncio.to_thread(models.is_present, config):
+                return {"status": "ok", "download_name": name, "asked": False,
+                        "message": f"the {chosen.DISPLAY} model files are already in {config['models_dir']}"}
+            asked = await service.reset_decline(name)
+            return {"status": "ok", "download_name": name, "asked": asked}
+        except Exception as exc:
+            return _error(exc)
+
     async def _music_hide_for_discard(self, take: Dict[str, Any]) -> Dict[str, Any]:
         """Decision 35: Discard removes the library entry (hides it); the file stays. A
         failure here never undoes the take's decision."""
@@ -2836,6 +2865,7 @@ MUSIC_COMMANDS = (
     "set_music_default_engine",
     "start_music_engine",
     "stop_music_engine",
+    "install_music_model_files",
     "propose_music_job",
     "get_music_job",
     "list_music_jobs",
