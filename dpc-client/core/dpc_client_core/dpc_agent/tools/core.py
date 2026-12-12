@@ -415,8 +415,44 @@ def shown_path(ctx: ToolContext, given: str, resolved: Path) -> str:
     return str(resolved)
 
 
+def glued_chat_file(ctx: ToolContext, path: str) -> Optional[str]:
+    """The marker's `conversations/<chat>/files/...` inside an absolute path a model built
+    from it, or None.
+
+    The marker says to pass that path as written; a model still glues its own folder in
+    front of it, and the file was "not found" (Forge, 2026-12-11 and 12-12). Such a path is
+    read as its tail, through sandbox_or_chat_file and its gate. None when the path is
+    relative, lies outside the agent's folder, has no such tail, or exists as given."""
+    import os
+    from .registry import names_chat_files
+    if not os.path.isabs(path):
+        return None
+    given = Path(path).expanduser()
+    try:
+        tail = given.relative_to(Path(ctx.agent_root)).as_posix()
+    except ValueError:
+        return None
+    if names_chat_files(tail) and not given.exists():
+        return tail
+    return None
+
+
+def chat_file_hint(path: str) -> str:
+    """A sentence for a "not found" answer on a path that names a chat's files, else ""."""
+    from .registry import CHAT_FILES_ROOT, _relative_parts
+    if CHAT_FILES_ROOT not in _relative_parts(path):
+        return ""
+    return (f". A file sent into a chat opens by the path its history marker gives, "
+            f"`{CHAT_FILES_ROOT}/<chat folder>/files/...`, passed exactly as written: "
+            f"relative, with no folder in front of it")
+
+
 def _resolve_file_path_ungated(ctx: ToolContext, path: str, require_write: bool = False) -> Path:
     import os
+    if not require_write:
+        tail = glued_chat_file(ctx, path)
+        if tail is not None:
+            return ctx.sandbox_or_chat_file(tail)
     if os.path.isabs(path):
         if not require_write and _is_shared_knowledge_read(ctx, path):
             return Path(path).expanduser().resolve()
@@ -549,7 +585,7 @@ def read_file(ctx: ToolContext, path: str, offset: int | None = None, limit: int
         file_path = _resolve_file_path(ctx, path)
 
         if not file_path.exists():
-            return f"⚠️ File not found: {path}"
+            return f"⚠️ File not found: {path}{chat_file_hint(path)}"
 
         if not file_path.is_file():
             return f"⚠️ Not a file: {path}"

@@ -1356,7 +1356,8 @@ def _locate(ctx: ToolContext, path: str) -> Tuple[Optional[Path], Optional[str]]
     except PermissionError as e:
         return None, f"⚠️ Access denied: {e}"
     if not source.exists():
-        return None, f"⚠️ File not found: {path}"
+        from .core import chat_file_hint
+        return None, f"⚠️ File not found: {path}{chat_file_hint(path)}"
     if not source.is_file():
         return None, f"⚠️ Not a file: {path}"
     return source, None

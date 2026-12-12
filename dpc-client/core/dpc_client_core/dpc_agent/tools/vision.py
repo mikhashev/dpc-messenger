@@ -135,7 +135,8 @@ def _prepare_image(ctx: ToolContext, raw_path: str):
         return None, None, None, f"⚠️ Access denied: {e}"
 
     if not source.exists():
-        return None, None, None, f"⚠️ File not found: {raw_path}"
+        from .core import chat_file_hint
+        return None, None, None, f"⚠️ File not found: {raw_path}{chat_file_hint(raw_path)}"
     if not source.is_file():
         return None, None, None, f"⚠️ Not a file: {raw_path}"
     if source.suffix.lower() not in _SUPPORTED_EXT:

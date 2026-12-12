@@ -195,7 +195,8 @@ async def transcribe_audio_file(
         return f"⚠️ Access denied: {e}"
 
     if not source.exists():
-        return f"⚠️ File not found: {audio_path}"
+        from .core import chat_file_hint
+        return f"⚠️ File not found: {audio_path}{chat_file_hint(audio_path)}"
     if not source.is_file():
         return f"⚠️ Not a file: {audio_path}"
 

@@ -300,3 +300,63 @@ def test_a_marker_without_a_conversations_path_keeps_the_older_wording():
     (marker,) = image_attachment_markers({"attachments": [att]})
     assert "this chat's files folder, as x.png" in marker
     assert "pass this path" not in marker
+
+
+# --- the marker's path glued to the agent's own folder (Forge, 2026-12-11 and 12-12) -------
+
+def test_the_marker_path_glued_to_the_agents_folder_opens_the_chats_file(world):
+    glued = str(world.root / _marker_path(world))
+    source, _b, mime, err = _prepare_image(_ctx(world), glued)
+    assert err is None and mime == "image/png"
+    assert source == (world.group / "files" / "screenshots" / "paste_1.png").resolve()
+
+
+@pytest.mark.parametrize("sep", ["\\", "/"], ids=["backslashes", "slashes"])
+def test_a_glued_file_path_opens_with_either_separator_and_extended_reads_off(world, sep):
+    glued = str(world.root) + sep + sep.join(["conversations", GROUP_DIR, "files", "note.txt"])
+    assert read_file(_ctx(world), glued) == f"NOTE OF {GROUP_DIR}"
+
+
+def test_a_glued_path_to_a_chat_the_agent_is_not_in_is_refused_as_written(world):
+    ctx = _ctx(world)
+    answer = read_file(ctx, str(world.root / "conversations" / STRANGER_DIR / "files" / "note.txt"))
+    assert "Access denied" in answer and "NOTE OF" not in answer
+    assert "neither in the agent directory nor a file of this agent's chats" in answer
+
+
+def test_a_glued_dot_dot_path_does_not_escape(world):
+    glued = str(world.root) + f"/conversations/{GROUP_DIR}/files/../../../secret.txt"
+    answer = read_file(_ctx(world), glued)
+    assert "HOME SECRET" not in answer and "Access denied" in answer
+
+
+def test_a_file_that_is_at_the_glued_path_is_not_taken_for_the_chats(world):
+    """Such an absolute path is judged as any other one (here: extended reads off)."""
+    in_sandbox = world.root / "conversations" / GROUP_DIR / "files" / "note.txt"
+    in_sandbox.parent.mkdir(parents=True)
+    in_sandbox.write_text("SANDBOX COPY", encoding="utf-8")
+    answer = read_file(_ctx(world), str(in_sandbox))
+    assert "Extended path read access is disabled" in answer and "NOTE OF" not in answer
+
+
+def test_a_glued_path_is_never_a_write_into_the_chat(world):
+    ctx = _ctx(world)
+    glued = str(world.root / "conversations" / GROUP_DIR / "files" / "new.txt")
+    write_file(ctx, glued, "x")
+    assert not (world.group / "files" / "new.txt").exists()
+
+
+def test_a_missing_chat_file_answer_says_how_to_pass_the_path(world):
+    ctx = _ctx(world)
+    absent = f"conversations/{GROUP_DIR}/files/screenshots/absent.png"
+    _s, _b, _m, err = _prepare_image(ctx, absent)
+    assert "File not found" in err and "passed exactly as written" in err
+    glued_absent = str(world.root / absent)
+    _s, _b, _m, err = _prepare_image(ctx, glued_absent)
+    assert "File not found" in err and "passed exactly as written" in err
+    assert "passed exactly as written" in read_file(ctx, absent)
+
+
+def test_a_missing_file_outside_any_chat_keeps_the_plain_answer(world):
+    answer = read_file(_ctx(world), "notes/absent.txt")
+    assert answer == "⚠️ File not found: notes/absent.txt"
