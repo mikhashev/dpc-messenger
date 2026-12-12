@@ -643,10 +643,13 @@ class TestWhatOutlivesItsRequest:
 
 class TestTheWayBack:
     @pytest.mark.asyncio
-    async def test_a_look_that_outlasts_the_way_back_s_bound_ends_the_turn_in_words_naming_the_holder(
+    async def test_a_tool_timeout_during_a_long_look_cancels_it_and_the_turn_goes_on(
         self, tmp_path, settings, swaps,
     ):
-        # The one written way a borrow can cost a turn (Mike's call, 2026-11-04).
+        # Was the one written way a borrow could cost a turn (Mike's call, 2026-11-04): a look left
+        # running past its tool's timeout held the vision alias past the way back's bound. Async
+        # tools now run on the service loop and a timeout cancels them (DPC Project #194 condition
+        # 2, #218 option (a), Zcode #219), so the look ends with its call and the alias comes back.
         settings.set_local_engine_swap(True, 1, 0)
         base_mod.bind_owner_loop(asyncio.get_running_loop())
         a, b, blind, eyes, manager = _pair(tmp_path, rounds=3)
@@ -668,11 +671,11 @@ class TestTheWayBack:
         agent.tools.get_timeout = lambda name: 0.8
         answer = await asyncio.wait_for(agent.process("look", "chat", message_source="ui"), 30)
 
-        assert agent._last_trace.get("turn_end") == "failed"
-        assert f"alias '{B}', busy for" in answer and "gave up" in answer
-        assert "agent_johnny" not in answer, "a turn is not named as its own blocker"
-        assert swaps[0] == (A, B)
-        await asyncio.sleep(3)  # the thread's look ends on the test's own loop
+        assert agent._last_trace.get("turn_end") is None and answer == "the answer"
+        assert swaps[:2] == [(A, B), (B, A)], "the cancelled look gave the alias back"
+        # The next round asked again; past its one second for the card it was refused, and the
+        # refusal is the tool's answer, not the turn's end.
+        assert eyes.asked == 2 and eyes.looks == 1
 
     @pytest.mark.asyncio
     async def test_a_tool_timeout_during_the_look_does_not_cost_the_turn(self, tmp_path, settings, swaps):
@@ -700,7 +703,9 @@ class TestTheWayBack:
         answer = await asyncio.wait_for(agent.process("look", "chat", message_source="ui"), 30)
 
         assert answer == "the answer" and agent._last_trace.get("turn_end") is None
-        assert blind.round == 3 and eyes.looks == 1
+        # The first look is cancelled with its call (#218 (a)); the next round asks again and, on a
+        # loaded machine, may be refused by its own time for the card - the turn goes on either way.
+        assert blind.round == 3 and eyes.asked == 2 and eyes.looks in (1, 2)
         assert swaps[:2] == [(A, B), (B, A)] and _alive(a)
 
     async def _an_older_request_on_the_borrowed_alias(self, b):

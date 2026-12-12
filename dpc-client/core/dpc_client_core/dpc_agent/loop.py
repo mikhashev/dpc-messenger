@@ -539,7 +539,9 @@ def shutdown_shared_executor() -> None:
     """Stop the tool pool, so that a stuck tool cannot hold the exit silently.
 
     `wait_for` in `execute_tool_with_timeout` cancels the *await*, never the
-    thread: a tool that outlives its timeout keeps running. So this waits for
+    thread: a sync tool that outlives its timeout keeps running (an async one
+    is cancelled on the service loop through the call's handle, and its worker
+    returns). So this waits for
     what is still inside a worker — but only for a bounded grace, and a worker
     that ignores it is named in the log and then left behind. It can be left
     behind because it is a daemon thread in no atexit map; that is the whole
@@ -1605,15 +1607,16 @@ def _answer_without_unrun_calls(
 def timeout_result_text(fn_name: str, timeout_sec: int) -> str:
     """What the model reads when the loop stopped waiting for a tool.
 
-    The loop abandons the call, it does not cancel it: the worker thread runs
-    on and the effect may happen, or may already have. So this is not a
+    The loop gives up on the call: a sync tool's worker thread runs on and the
+    effect may happen, or may already have; an async tool is cancelled where it
+    stands on the service loop, after whatever it already did. So this is not a
     failure report; it says the outcome is unknown and what to do about it.
     The first words keep the `TOOL_TIMEOUT` marker, which `_classify_tool_error`
     and the logs read."""
     return (
         f"⚠️ TOOL_TIMEOUT ({fn_name}): exceeded {timeout_sec}s limit. "
-        f"The outcome is UNKNOWN: the call was abandoned, not cancelled, and it may "
-        f"still complete or may already have taken effect. Do NOT report it as "
+        f"The outcome is UNKNOWN: the call was given up on, and it may still complete "
+        f"or may already have taken effect. Do NOT report it as "
         f"succeeded and do NOT report it as failed. Check the effect first (read the "
         f"file, list the directory, query the state) and retry only if it is not "
         f"there; tell the user the outcome was unknown."
@@ -1896,14 +1899,18 @@ async def _execute_with_timeout(
     # The moment this call is given up on. A worker that outlives it is not stopped, so an
     # owner's approval that arrives later must start nothing (ADR-053 D-c).
     from .owner_approval import run_with_call_deadline
+    from .tools.registry import ToolCallHandle, run_with_call_handle
     deadline = t0 + timeout_sec if timeout_sec else None
+    # A coroutine handler runs on the service loop (registry._run_on_service_loop): giving up
+    # on the call (the timeout below, or a Kill cancelling this await) cancels it there.
+    handle = ToolCallHandle()
     try:
         # Use run_in_executor to avoid blocking the event loop
         result = await asyncio.wait_for(
             loop.run_in_executor(
                 executor,
                 lambda: run_with_call_deadline(
-                    deadline, _execute_single_tool_for,
+                    deadline, run_with_call_handle, handle, _execute_single_tool_for,
                     origin, tools, tc, logs_dir, task_id, round_number, session_id, ctx=ctx,
                     agent_id=origin.agent_id, card_hold=card_hold,
                 ),
@@ -1911,7 +1918,11 @@ async def _execute_with_timeout(
             timeout=timeout_sec
         )
         return result
+    except asyncio.CancelledError:
+        handle.cancel()
+        raise
     except asyncio.TimeoutError:
+        handle.cancel()
         duration_ms = round((time.monotonic() - t0) * 1000)
         result = timeout_result_text(fn_name, timeout_sec)
         # Log to both events.jsonl and tools.jsonl (previously only events.jsonl)

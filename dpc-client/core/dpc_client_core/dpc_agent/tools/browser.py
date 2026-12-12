@@ -1258,7 +1258,8 @@ def _get_session_lock(agent_id: str) -> asyncio.Lock:
     against the same AuthBrowser instance (ADR-029 Task 006 §Failure
     handling). The cache stores the loop each lock was made for, and a
     lock is replaced only when the running loop is a different one
-    (registry.py execute() runs handlers on a fresh loop). The loop is
+    (registry.py runs handlers on the service loop, or on a fresh loop when
+    there is none or DPC_AGENT_TOOLS_THROWAWAY_LOOP=1). The loop is
     recorded here, never read back from the lock: `asyncio.Lock._loop`
     is None until first contended, so an unused lock looked foreign."""
     try:
@@ -6071,7 +6072,8 @@ async def _fetch_js_text(url: str, agent_id: Optional[str]) -> Optional[str]:
         try:
             session = await _get_or_create_fetch_session(agent_id)
             html = await _run_in_session(session, "fetch_html", url)
-            return _html_to_markdown(html)
+            # trafilatura in a thread: this coroutine runs on the service loop.
+            return await asyncio.to_thread(_html_to_markdown, html)
         except (CamoufoxBinaryMissing, NonHtmlContentError):
             # Re-raise binary-missing and non-HTML refusals directly.
             raise
@@ -6448,7 +6450,8 @@ async def browse_page(
             )
             return _non_html_refusal(url, non_html, ct)
         try:
-            text = _html_to_markdown(html)
+            # trafilatura in a thread: this coroutine runs on the service loop.
+            text = await asyncio.to_thread(_html_to_markdown, html)
         except NonHtmlContentError as e:
             _web_auth_mod.audit_append(
                 agent_id, use_auth, url, status=f"non_html:{e.file_type}",
@@ -6534,7 +6537,8 @@ async def browse_page(
         if non_html:
             return _non_html_refusal(url, non_html, ct)
         try:
-            text = _html_to_markdown(html)
+            # trafilatura in a thread: this coroutine runs on the service loop.
+            text = await asyncio.to_thread(_html_to_markdown, html)
         except NonHtmlContentError as e:
             return _non_html_refusal(e.url or url, e.file_type, e.content_type)
         saved_to, save_warning = _save_page_markdown(ctx, save_to, text)

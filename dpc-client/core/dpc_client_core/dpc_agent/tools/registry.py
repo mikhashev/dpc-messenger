@@ -16,12 +16,16 @@ ToolRegistry collects all tools, provides schemas() and execute().
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextvars
 import inspect
 import json
 import logging
 import math
+import os
 import pathlib
 import re
+import threading
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -331,6 +335,7 @@ class ToolContext:
 
     # Main asyncio event loop — set by DpcAgent.process() so sync tools running in
     # executor threads can schedule async calls back via asyncio.run_coroutine_threadsafe.
+    # The registry runs coroutine handlers on it too (`_live_service_loop`).
     agent_event_loop: Optional[Any] = None
 
     # How many check_back wake-ups deep this turn already is. Set by the task
@@ -696,6 +701,82 @@ RESTRICTED_TOOL_NAMES = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Where a coroutine handler runs: the service loop, else a throwaway loop
+# ---------------------------------------------------------------------------
+
+# TEMPORARY (2026-12-12): "1" sends every coroutine handler back to a throwaway loop of its own,
+# as before ASYNC-TOOL-HANDLERS-RUN-ON-A-THROWAWAY-EVENT-LOOP; read per call, so it needs no
+# restart. To be removed after a week of live work on the service loop.
+THROWAWAY_LOOP_ENV = "DPC_AGENT_TOOLS_THROWAWAY_LOOP"
+
+# With the loop's deadline known, the loop gives up first and cancels through the call's handle
+# (loop._execute_with_timeout); the registry's own wait is the backstop, this much later, so the
+# model reads one timeout text and not whichever of two won a race.
+LOOP_GIVES_UP_FIRST_S = 2.0
+
+
+class ToolCallHandle:
+    """One tool call as its waiter holds it: `cancel()` stops a coroutine handler that runs on
+    the service loop (a timeout or a Kill in the agent loop). A cancel that comes before the
+    handler was scheduled is kept and applied when it is. A sync handler has nothing to cancel."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._future: Optional[concurrent.futures.Future] = None
+        self.cancelled = False
+
+    def attach(self, future: concurrent.futures.Future) -> None:
+        with self._lock:
+            self._future = future
+            cancelled = self.cancelled
+        if cancelled:
+            future.cancel()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancelled = True
+            future = self._future
+        if future is not None:
+            future.cancel()
+
+
+_CALL_HANDLE: contextvars.ContextVar[Optional[ToolCallHandle]] = contextvars.ContextVar(
+    "tool_call_handle", default=None)
+
+
+def run_with_call_handle(handle: Optional[ToolCallHandle], fn, *args, **kwargs):
+    """Run `fn` with this call's handle set, on the calling (worker) thread."""
+    token = _CALL_HANDLE.set(handle)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        try:
+            _CALL_HANDLE.reset(token)
+        except ValueError:
+            _CALL_HANDLE.set(None)
+
+
+def _live_service_loop(ctx: Optional["ToolContext"]) -> Optional[asyncio.AbstractEventLoop]:
+    """The loop a coroutine handler of this call runs on, or None for a throwaway loop.
+
+    The context's `agent_event_loop` (the service loop, set by DpcAgent.process) when it is a
+    loop that runs and is not this thread's own: waiting on it from its own thread would block
+    the loop the coroutine needs. None as well when the temporary switch asks for the old path."""
+    if os.environ.get(THROWAWAY_LOOP_ENV, "").strip() == "1":
+        return None
+    loop = getattr(ctx, "agent_event_loop", None)
+    if not isinstance(loop, asyncio.AbstractEventLoop):
+        return None
+    if loop.is_closed() or not loop.is_running():
+        return None
+    try:
+        here: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+    except RuntimeError:
+        here = None
+    return None if here is loop else loop
+
+
 class ToolRegistry:
     """
     DPC Agent tool registry (SSOT with sandbox enforcement).
@@ -862,8 +943,9 @@ class ToolRegistry:
         """
         Execute a tool by name with the given arguments.
 
-        Handles both sync and async handlers. Async handlers are awaited
-        using a properly managed event loop to prevent memory leaks.
+        Handles both sync and async handlers. An async handler runs on the
+        context's live service loop (`agent_event_loop`), else on a throwaway
+        loop of its own (`_run_handler`).
 
         Args:
             ctx: Explicit context for this call. When provided, avoids reading
@@ -953,8 +1035,11 @@ class ToolRegistry:
             result = entry.handler(_ctx, **args)
             # Handle async handlers
             if asyncio.iscoroutine(result):
-                # Run the coroutine in a properly managed event loop
-                # This is safe because execute() is called from a ThreadPoolExecutor
+                service_loop = _live_service_loop(_ctx)
+                if service_loop is not None:
+                    return self._run_on_service_loop(entry, name, result, service_loop)
+                # No live service loop (tests, bare contexts, a closed loop, the switch):
+                # the coroutine runs on a loop of its own in this worker thread.
                 loop = asyncio.new_event_loop()
                 try:
                     asyncio.set_event_loop(loop)
@@ -998,6 +1083,50 @@ class ToolRegistry:
         except Exception as e:
             log.error(f"Tool error in {name}: {e}", exc_info=True)
             return f"⚠️ TOOL_ERROR ({name}): {type(e).__name__}: {e}"
+
+    @staticmethod
+    def _run_on_service_loop(entry: "ToolEntry", name: str, coro: Any,
+                             loop: asyncio.AbstractEventLoop) -> Any:
+        """Run the handler's coroutine on the service loop and wait for it from this thread.
+
+        Every client, timer, future and lock the handler makes belongs to the loop that lives
+        (ASYNC-TOOL-HANDLERS-RUN-ON-A-THROWAWAY-EVENT-LOOP, option (a), Mike's call 2026-12-12).
+        No `close_this_loop` here: on the service loop it would close the service's own clients.
+        Contextvars travel (`run_coroutine_threadsafe` schedules from this thread's context).
+
+        The wait ends at the call's deadline: the agent loop's (plus `LOOP_GIVES_UP_FIRST_S`,
+        since the loop cancels through the call's handle itself), else the tool's `timeout_sec`.
+        At the end the coroutine is cancelled where it stands on the service loop. Errors raised
+        by the handler come out of `result()` as they would have from `run_until_complete`."""
+        from ..owner_approval import call_seconds_left
+        left = call_seconds_left()
+        if left is not None:
+            wait: Optional[float] = left + LOOP_GIVES_UP_FIRST_S
+            limit = entry.timeout_sec
+        else:
+            wait = float(entry.timeout_sec) if entry.timeout_sec else None
+            limit = entry.timeout_sec
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        handle = _CALL_HANDLE.get()
+        if handle is not None:
+            handle.attach(future)
+        try:
+            return future.result(timeout=wait)
+        except concurrent.futures.TimeoutError:
+            if future.done():
+                # The handler's own TimeoutError (asyncio's is the builtin one), or an answer
+                # that came as the wait ended: what the call ended with, as on the old path.
+                return future.result()
+            future.cancel()
+            log.warning("Tool %s: no answer within %ss; cancelled on the service loop", name, limit)
+            from ..loop import timeout_result_text
+            return timeout_result_text(name, limit)
+        except concurrent.futures.CancelledError:
+            log.info("Tool %s: cancelled on the service loop before it answered", name)
+            return f"⚠️ TOOL_ERROR ({name}): CancelledError: the call was stopped before it answered"
+        except BaseException:
+            future.cancel()
+            raise
 
     def override_handler(self, name: str, handler: Callable) -> None:
         """Override the handler for a registered tool (used for closure injection).
