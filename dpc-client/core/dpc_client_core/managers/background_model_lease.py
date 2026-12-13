@@ -39,11 +39,14 @@ compute call), so no compute runs mid-move; and the lease is never asked for whi
 is held (ADR-052 Risks, "locks inside a client"). Taking the card at a stint's start and letting it
 go at a stint's end are serialised by a second lock (`_gate`), so a stint that opens while the last
 one closes asks for a new use only after the old one was closed and released (both are handed to the
-owner loop in that order).
+owner loop in that order). A stint reads whether the card is held under the device lock and leaves
+it before asking: a let-go from a compute call or from `let_go` runs whole under that lock, so a
+stint that sees nothing held asks only after the let-go's close and release are on the owner loop.
 
 **Joining stints ask too.** A stint that opens while others run asks for the card, under the same
 `_gate` and by the same background ask, when nothing of this model is on the card and the items of
 all open stints together are worth it: a large pass that joins a small one is not left on the CPU.
+A joining stint of no items never asks.
 The stints already running move to the card at their next compute call, which reads the device.
 
 Pure Python and the same on Windows, Linux and macOS; torch is the client's concern, through its
@@ -178,10 +181,17 @@ class BackgroundModelLease:
                 self._open_items += items
                 first = self._stints == 1
                 together = self._open_items
+            # Read under the device lock: a let-go running now (an owner waits, the child died) has
+            # then handed its close and release to the owner loop, so this ask is queued after them.
+            # Leave the lock before asking: the lease is never asked under it.
+            with self.device_lock:
+                held_now = self._held is not None
+                on_gpu_now = self._on_gpu
             if first:
-                ask = self.worth_the_card(items)
+                ask = not held_now and self.worth_the_card(items)
             else:
-                ask = self._held is None and not self._on_gpu and self.worth_the_card(together)
+                # A joining stint of no items asks for nothing.
+                ask = items > 0 and not held_now and not on_gpu_now and self.worth_the_card(together)
             if ask:
                 self._take_the_card(what, together)
         try:

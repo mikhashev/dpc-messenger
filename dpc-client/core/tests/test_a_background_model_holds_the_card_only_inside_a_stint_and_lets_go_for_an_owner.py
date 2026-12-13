@@ -9,6 +9,7 @@ serialised by the device lock. Real `CardLease`s, fake models (a list of moves),
 """
 
 import asyncio
+import contextlib
 import threading
 
 import pytest
@@ -740,4 +741,135 @@ async def test_the_card_a_joining_stint_took_is_let_go_once_by_the_last_to_close
     assert model.moves == ["cuda", "cpu"]
     await until(lambda: not c._lease.granted and c._lease._uses == [])
     assert c._open_items == 0 and not c.in_stint
+    await nothing_left()
+
+
+# -- a stint that joins while the card is let go asks only after the close and release --
+
+
+def hold_the_release(monkeypatch, why_starts, on_enter=lambda: None):
+    """Holds the first release whose reason starts with `why_starts` on the calling thread: the
+    let-go has cleared `_held` and handed the use's close over, and its release has not reached the
+    lease yet. Returns (in_window, go_on)."""
+    in_window, go_on = threading.Event(), threading.Event()
+    real = card_lease.CardLease.release
+
+    def held(self, why, *a, **kw):
+        if why.startswith(why_starts) and not in_window.is_set():
+            on_enter()
+            in_window.set()
+            assert go_on.wait(BOUND)
+        return real(self, why, *a, **kw)
+
+    monkeypatch.setattr(card_lease.CardLease, "release", held)
+    return in_window, go_on
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("let_go_from", ["compute", "let_go"], ids=["an-owner-waits", "the-child-died"])
+async def test_a_stint_that_joins_while_the_card_is_let_go_never_holds_the_card_without_a_grant(
+        monkeypatch, let_go_from):
+    """Review of 3b3183b9: a join that read "nothing held" between the let-go clearing `_held` and its
+    release reaching the lease opened a use on the old grant; the release then dropped the grant and
+    left the model on the card with a use and no grant."""
+    base_mod.bind_owner_loop(asyncio.get_running_loop())
+    model = FakeModel()
+    c = client(model)
+    waits = {"now": False}
+    monkeypatch.setattr(card_lease, "an_owner_waits_for_the_card", lambda lease=None: waits["now"])
+    why = "yield for" if let_go_from == "compute" else "the embedding card child died"
+    in_window, go_on = hold_the_release(monkeypatch, why, on_enter=lambda: waits.update(now=False))
+    b_in, b_go = threading.Event(), threading.Event()
+    seen = {}
+
+    def a():
+        with c.stint("pass A", 40):
+            with c.compute(1) as d:
+                seen["a_first"] = d
+            if let_go_from == "compute":
+                waits["now"] = True
+                with c.compute(1) as d:
+                    seen["a_after"] = d
+            else:
+                c.let_go("the embedding card child died")
+            assert b_go.wait(BOUND)
+
+    def b():
+        assert in_window.wait(BOUND)
+        with c.stint("pass B", 40) as device:
+            seen["b_opens_on"] = device
+            b_in.set()
+            assert b_go.wait(BOUND)
+
+    ta = asyncio.create_task(asyncio.to_thread(a))
+    tb = asyncio.create_task(asyncio.to_thread(b))
+    await asyncio.wait_for(asyncio.to_thread(in_window.wait, BOUND), BOUND)
+    lease = c._lease
+    with contextlib.suppress(asyncio.TimeoutError):
+        # Room for a join that does not wait for the let-go to open its use on the old grant.
+        await until(lambda: any(u.what == "pass B" for u in lease._uses), 0.5)
+    go_on.set()
+    await asyncio.wait_for(asyncio.to_thread(b_in.wait, BOUND), BOUND)
+    await asyncio.sleep(0)
+    assert seen["a_first"] == "cuda"
+    assert not (c.on_gpu and not lease.granted), "the model is on the card without a grant"
+    assert lease.granted or lease._uses == [], "a use is left open without a grant"
+    if c.on_gpu:
+        assert seen["b_opens_on"] == "cuda" and [u.what for u in lease._uses] == ["pass B"]
+    else:
+        assert seen["b_opens_on"] == "cpu"
+    b_go.set()
+    await asyncio.wait_for(asyncio.gather(ta, tb), BOUND)
+    await until(lambda: not lease.granted and lease._uses == [])
+    assert model.where == "cpu"
+    await nothing_left()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("a_items,b_items,joiner_asks", [(5, 0, False), (40, 0, False), (40, 1, True)],
+                         ids=["small-first-empty-join", "large-first-on-the-cpu-empty-join",
+                              "large-first-on-the-cpu-one-item-join"])
+async def test_a_joining_stint_of_no_items_never_asks(monkeypatch, a_items, b_items, joiner_asks):
+    """`together` counts what the open stints opened with, so an empty join would ask on the first
+    stint's items alone. A first stint of 40 is on the CPU here because a whisper held the card when
+    it opened; the whisper has let go by the time the join opens."""
+    base_mod.bind_owner_loop(asyncio.get_running_loop())
+    w = whisper()
+    release = asyncio.Event()
+    holder = asyncio.create_task(hold_open(w.lease, "dictation", release))
+    await until(lambda: holding() == ["whisper:turbo"])
+    model = FakeModel()
+    c = client(model)
+    asked = record_asks(monkeypatch)
+    a_in, b_out = threading.Event(), threading.Event()
+    seen = {}
+
+    def a():
+        with c.stint("pass A", a_items) as device:
+            seen["a"] = device
+            a_in.set()
+            assert b_out.wait(BOUND)
+
+    def b():
+        with c.stint("pass B", b_items) as device:
+            seen["b"] = device
+        b_out.set()
+
+    ta = asyncio.create_task(asyncio.to_thread(a))
+    await asyncio.wait_for(asyncio.to_thread(a_in.wait, BOUND), BOUND)
+    release.set()
+    await asyncio.wait_for(holder, BOUND)
+    w.lease.release("dictation done")  # its use closed; the warm grant goes too
+    await until(lambda: holding() == [])
+    await asyncio.wait_for(asyncio.to_thread(b), BOUND)
+    await asyncio.wait_for(ta, BOUND)
+    assert seen["a"] == "cpu"
+    first_asked = ["pass A"] if a_items == 40 else []
+    if joiner_asks:
+        assert [what for what, _ in asked] == first_asked + ["pass B"]
+        assert seen["b"] == "cuda" and model.moves == ["cuda", "cpu"]
+        await until(lambda: not c._lease.granted and c._lease._uses == [])
+    else:
+        assert [what for what, _ in asked] == first_asked, "the empty join asks for nothing"
+        assert seen["b"] == "cpu" and model.moves == []
     await nothing_left()
