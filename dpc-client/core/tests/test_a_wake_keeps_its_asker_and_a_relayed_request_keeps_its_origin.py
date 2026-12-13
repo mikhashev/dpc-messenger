@@ -251,7 +251,7 @@ def _peer_handler(service, invoked):
     handler.logger = logging.getLogger("test")
 
     async def invoke(group_id, text, sender_name, trigger=None, mention_depth=0,
-                     sender_node_id=None, asker=None):
+                     sender_node_id=None, asker=None, agent_id=None):
         invoked.append(asker)
 
     handler._invoke_agent = invoke

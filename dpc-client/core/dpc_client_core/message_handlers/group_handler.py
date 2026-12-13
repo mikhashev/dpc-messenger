@@ -773,8 +773,10 @@ class GroupTextHandler(MessageHandler):
         """
         from dpc_client_core.service import (
             CROSS_NODE_MENTION_DEPTH_LIMIT,
+            EXTERNAL_AGENT_PREFIX,
             external_agents_to_wake,
-            mentions_in,
+            group_agents_to_wake,
+            mentions_in_order,
         )
 
         message_id = payload.get("message_id")
@@ -795,7 +797,8 @@ class GroupTextHandler(MessageHandler):
         asker = peer_post_asker(sender_node_id, sender_name, verification, is_agent_post,
                                 getattr(self.service.p2p_manager, "node_id", None))
 
-        mention_names = mentions_in(text)
+        mentions_list = mentions_in_order(text)
+        mention_names = set(mentions_list)
         self.logger.debug(
             "_handle_agent_mentions (peer path): mentions=%s in group %s (sender=%s)",
             mention_names, group_id, sender_name)
@@ -816,20 +819,27 @@ class GroupTextHandler(MessageHandler):
         node_id = self.service.p2p_manager.node_id
         allowed_agents = set(group.agents.get(node_id, [])) if group else set()
 
-        # Check if any mention matches agent name or agent_id
-        agent_id = self.service._get_default_agent_id()
-        agent_name = self.service._get_agent_display_name(agent_id).lower()
-        if agent_name == sender_lower:
-            pass  # never the sender itself, as on the send path
-        elif agent_name in mention_names or agent_id in mention_names:
-            if agent_id in allowed_agents:
-                self.logger.info(wake_line, agent_name, sender_name,
-                                 f"invoking agent {agent_id}", group_id)
-                await self._invoke_agent(group_id, text, sender_name,
-                                         message_id, mention_depth=reply_depth,
-                                         sender_node_id=sender_node_id, asker=asker)
-            else:
-                self.logger.debug("Skipping @%s — agent %s not in metadata.agents for %s", agent_name, agent_id, group_id)
+        # Every embedded agent listed for this node, matched and ordered as on the send
+        # path (service.group_agents_to_wake); until 2026-12-14 only the default agent was
+        # asked, so a peer's @mention of any other agent here woke nobody, silently. A peer's
+        # `@all` wakes no embedded agent here: it never did, and this does not widen it.
+        woken_agents = group_agents_to_wake(self.service, allowed_agents, mentions_list,
+                                            mention_all=False, sender_name=sender_name)
+        for aid, _aname, matched in woken_agents:
+            self.logger.info(wake_line, matched, sender_name, f"invoking agent {aid}", group_id)
+            await self._invoke_agent(group_id, text, sender_name,
+                                     message_id, mention_depth=reply_depth,
+                                     sender_node_id=sender_node_id, asker=asker,
+                                     agent_id=aid)
+        # A name no listed agent answers to, so the next silence explains itself.
+        answered = {m for _aid, _aname, m in woken_agents} | {
+            a[len(EXTERNAL_AGENT_PREFIX):].lower() for a in allowed_agents
+            if a.startswith(EXTERNAL_AGENT_PREFIX)}
+        for name in mentions_list:
+            if name != "all" and name != sender_lower and name not in answered:
+                self.logger.debug("Skipping @%s — no embedded agent listed for this node in "
+                                  "metadata.agents for %s answers to it (listed: %s)",
+                                  name, group_id, sorted(allowed_agents))
 
         # External agents. The embedded path above asks whether the agent is
         # registered to THIS node; until 2026-09-03 this path asked nothing at all,
@@ -901,8 +911,10 @@ class GroupTextHandler(MessageHandler):
                             trigger_message_id: Optional[str] = None,
                             mention_depth: int = 0,
                             sender_node_id: Optional[str] = None,
-                            asker: Optional[Any] = None) -> None:
-        """Invoke the default agent and post response to the group.
+                            asker: Optional[Any] = None,
+                            agent_id: Optional[str] = None) -> None:
+        """Invoke `agent_id` (the node's default agent when None) and post its response
+        to the group. `get_manager` creates the manager when none is loaded yet.
 
         `asker` (ADR-053) goes to the agent and with its post: an own agent the post
         wakes on this node inherits it (Q2)."""
@@ -911,7 +923,7 @@ class GroupTextHandler(MessageHandler):
             if not dpc_provider:
                 self.logger.warning("_invoke_agent: dpc_agent provider not found")
                 return
-            agent_id = self.service._get_default_agent_id()
+            agent_id = agent_id or self.service._get_default_agent_id()
             manager = dpc_provider.get_manager(agent_id)
             prompt = f"[Group chat — {sender_name} says]: {text}"
             response = await manager.process_message(

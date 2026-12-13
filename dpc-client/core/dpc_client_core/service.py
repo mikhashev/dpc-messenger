@@ -447,6 +447,40 @@ def _agent_wake_model_key(service: Any, agent_id: str, loaded_aliases: Set[str])
     return is_loaded, host_lower, alias_lower
 
 
+def group_agents_to_wake(service: Any, allowed_agents, ordered_mentions: Sequence[str], *,
+                         mention_all: bool, sender_name: str = "") -> List[Tuple[str, str, str]]:
+    """The embedded agents of this node a group post wakes, as `(agent_id, name, matched)`
+    in wake order.
+
+    Called from both mention paths, like `external_agents_to_wake`: the peer path
+    once checked only the node's default agent, so a peer's `@Giga` woke nobody
+    on a node whose first loaded manager was another agent (2026-12-14). Every
+    agent listed for this node in `allowed_agents` is a candidate, matched by
+    display name or id; external ids are not embedded agents, and the sender is
+    never woken by its own name.
+    """
+    mentions = set(ordered_mentions)
+    sender_lower = (sender_name or "").lower()
+    matched_agents: List[Tuple[str, str, str]] = []
+    for aid in allowed_agents:
+        if aid.startswith(EXTERNAL_AGENT_PREFIX):
+            continue
+        aname = service._get_agent_display_name(aid).lower()
+        if aname == sender_lower:
+            continue
+        if mention_all or aname in mentions or aid.lower() in mentions:
+            matched = "all" if mention_all else (aname if aname in mentions else aid.lower())
+            matched_agents.append((aid, aname, matched))
+
+    loaded_aliases = _loaded_local_provider_aliases(service) if mention_all else set()
+    return order_group_agents_to_wake(
+        matched_agents,
+        mention_all=mention_all,
+        ordered_mentions=ordered_mentions,
+        model_key_of=lambda aid: _agent_wake_model_key(service, aid, loaded_aliases),
+    )
+
+
 def external_agents_to_wake(allowed_agents, mention_names, cc_display_name,
                             mention_all=False, sender_name="", fallback_allowed=True):
     """Which external agents on this node a mention wakes, and whether to warn.
@@ -9047,26 +9081,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         # @all expands to all agents + CC — but only when a human sends the message
         mention_all = "all" in mentions and not is_agent_sender
 
-        # Collect matching embedded agents, then order by loaded model (on @all) or written order.
+        # Matching embedded agents, ordered by loaded model (on @all) or written order.
         sender_lower = sender_name.lower() if sender_name else ""
-        matched_agents: List[Tuple[str, str, str]] = []
-        for aid in allowed_agents:
-            if aid.startswith(EXTERNAL_AGENT_PREFIX):
-                continue
-            aname = self._get_agent_display_name(aid).lower()
-            if aname == sender_lower:
-                continue
-            if mention_all or aname in mentions or aid.lower() in mentions:
-                matched = "all" if mention_all else (aname if aname in mentions else aid.lower())
-                matched_agents.append((aid, aname, matched))
-
-        loaded_aliases = _loaded_local_provider_aliases(self) if mention_all else set()
-        ordered_agents = order_group_agents_to_wake(
-            matched_agents,
-            mention_all=mention_all,
-            ordered_mentions=mentions_list,
-            model_key_of=lambda aid: _agent_wake_model_key(self, aid, loaded_aliases),
-        )
+        ordered_agents = group_agents_to_wake(self, allowed_agents, mentions_list,
+                                              mention_all=mention_all, sender_name=sender_name)
         for aid, _aname, matched in ordered_agents:
             logger.info("Group @%s mention detected from %s — invoking agent %s in group %s",
                         matched, sender_words, aid, group_id)
