@@ -33,7 +33,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **A** — [accepted_request](#accepted_request) · [action ledger](#action-ledger) · [action row](#action-row) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`audience`](#audience) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
 
-**B** — [background call](#background-call) · [`before_message_id`](#before_message_id) · [billing](#billing) · [Block / Unblock](#block--unblock) · [`block_peer` / `unblock_peer`](#block_peer--unblock_peer) · [`blocked_nodes`](#blocked_nodes) · [board / backlog](#board--backlog) · [bridge](#bridge) · [burst](#burst) · [bytes_per_second](#bytes_per_second)
+**B** — [background call](#background-call) · [`batch`](#batch) · [`before_message_id`](#before_message_id) · [billing](#billing) · [Block / Unblock](#block--unblock) · [`block_peer` / `unblock_peer`](#block_peer--unblock_peer) · [`blocked_nodes`](#blocked_nodes) · [board / backlog](#board--backlog) · [bridge](#bridge) · [burst](#burst) · [bytes_per_second](#bytes_per_second)
 
 **C** — [caller_kind / route](#caller_kind--route) · [caller_window](#caller_window) · [cancel_knowledge_extraction](#cancel_knowledge_extraction) · [card ask](#card-ask) · [card hold](#card-hold) · [card lease](#card-lease) · [card queue](#card-queue) · [card-borrow](#card-borrow) · [CDN manifest](#cdn-manifest) · [CDN refusal](#cdn-refusal) · [chat folder](#chat-folder) · [chat kind](#chat-kind) · [chat_post_file](#chat_post_file) · [check_back](#check_back) · [CLI](#cli) · [closure line](#closure-line) · [collective](#collective) · [ComfyUI card coordinator](#comfyui-card-coordinator) · [`comfyui_server`](#comfyui_server) · [command job](#command-job) · [commit_mb](#commit_mb) · [common_part](#common_part) · [compaction](#compaction) · [composer / pending file](#composer--pending-file) · [compute_sources](#compute_sources) · [computed_on / asserted_by](#computed_on--asserted_by) · [compute.currency](#computecurrency) · [config_version](#config_version) · [conflict](#conflict) · [connection tier (1–6)](#connection-tier-16) · [consensus / devil's advocate](#consensus--devils-advocate) · [consent_required](#consent_required) · [constraint (C1–C10)](#constraint-c1c10) · [context window](#context-window) · [Control](#control) · [control (region edit)](#control-region-edit) · [conversation_id / chat](#conversation_id--chat) · [conversation_spill_mib](#conversation_spill_mib) · [cost_amount](#cost_amount) · [cost_reference](#cost_reference) · [counts_source](#counts_source) · [creator](#creator) · [cut call](#cut-call) · [cut with shift](#cut-with-shift)
 
@@ -43,7 +43,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **F** — [feed](#feed) · [FILE_OFFER `text`](#file_offer-text) · [FILE_REQUEST / FILE_REQUEST_DECLINED](#file_request--file_request_declined) · [firewall / privacy rules](#firewall--privacy-rules) · [free commit](#free-commit) · [free_nodes / free_groups](#free_nodes--free_groups)
 
-**G** — [gateway / IDE door](#gateway--ide-door) · [generated block](#generated-block) · [group](#group) · [group `chat_context`](#group-chat_context) · [group knowledge](#group-knowledge) · [guest_conversation_cache](#guest_conversation_cache)
+**G** — [gateway / IDE door](#gateway--ide-door) · [`generate_from_workflow`](#generate_from_workflow) · [generated block](#generated-block) · [group](#group) · [group `chat_context`](#group-chat_context) · [group knowledge](#group-knowledge) · [guest_conversation_cache](#guest_conversation_cache)
 
 **H** — [`has_older`](#has_older) · [HELLO](#hello) · [HELLO preimage](#hello-preimage) · [history sync](#history-sync) · [honesty](#honesty) · [host_scope](#host_scope) · [Hub](#hub) · [Human Coordinator](#human-coordinator)
 
@@ -55,7 +55,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **L** — [`last_attempt`](#last_attempt) · [launcher / launcher_kind](#launcher--launcher_kind) · [`layer_audience`](#layer_audience) · [lease line](#lease-line) · [`level_guard`](#level_guard) · [`limit` (local API)](#limit-local-api) · [lineage](#lineage) · [`LINK_PING`, `LINK_PONG`](#link_ping-link_pong) · [`link_ping`](#link_ping) · [`link_silence_timeout`](#link_silence_timeout) · [`list_cached_peers`](#list_cached_peers) · [live-history boundary](#live-history-boundary) · [local engine swap](#local-engine-swap) · [`local_addresses`](#local_addresses) · [loop selection](#loop-selection) · [`lyrics_prep`](#lyrics_prep)
 
-**M** — [Match sections](#match-sections) · [`MAX_HELLO_FRAME_BYTES`](#max_hello_frame_bytes) · [max_output_tokens](#max_output_tokens) · [`max_proved_connections_per_ip`](#max_proved_connections_per_ip) · [memory layers (L1–L7)](#memory-layers-l1l7) · [memory limit per command](#memory-limit-per-command) · [memory system](#memory-system) · [`memory_layers:` / `skills:shareable`](#memory_layers--skillsshareable) · [mention](#mention) · [mention_depth](#mention_depth) · [menu row / menu](#menu-row--menu) · [message signing / preimage](#message-signing--preimage) · [message source](#message-source) · [`mmproj_kind`](#mmproj_kind) · [model child](#model-child) · [model download consent](#model-download-consent) · [model files folder](#model-files-folder) · [month summary](#month-summary) · [morning brief](#morning-brief) · [mp.lineage/1](#mplineage1) · [mp.qa/1](#mpqa1) · [mp.qc/1](#mpqc1) · [music job `variants`](#music-job-variants) · [music QA gate](#music-qa-gate) · [music_* tools](#music_-tools)
+**M** — [Match sections](#match-sections) · [`MAX_HELLO_FRAME_BYTES`](#max_hello_frame_bytes) · [max_output_tokens](#max_output_tokens) · [`max_proved_connections_per_ip`](#max_proved_connections_per_ip) · [`media_kind`](#media_kind) · [memory layers (L1–L7)](#memory-layers-l1l7) · [memory limit per command](#memory-limit-per-command) · [memory system](#memory-system) · [`memory_layers:` / `skills:shareable`](#memory_layers--skillsshareable) · [mention](#mention) · [mention_depth](#mention_depth) · [menu row / menu](#menu-row--menu) · [message signing / preimage](#message-signing--preimage) · [message source](#message-source) · [`mmproj_kind`](#mmproj_kind) · [model child](#model-child) · [model download consent](#model-download-consent) · [model files folder](#model-files-folder) · [month summary](#month-summary) · [morning brief](#morning-brief) · [mp.lineage/1](#mplineage1) · [mp.qa/1](#mpqa1) · [mp.qc/1](#mpqc1) · [music job `variants`](#music-job-variants) · [music QA gate](#music-qa-gate) · [music_* tools](#music_-tools)
 
 **N** — [network](#network) · [New Session](#new-session) · [no_answer](#no_answer) · [node](#node) · [node group](#node-group) · [node ledger](#node-ledger) · [node_id](#node_id) · [not_held / busy / not_the_requested_file](#not_held--busy--not_the_requested_file) · [not_offered / upload_limit](#not_offered--upload_limit)
 
@@ -395,6 +395,24 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Met in:** code, screen
 - **Meaning:** `params.variants` of a music job: the number of takes one job makes, a whole number from 1 to 4, default 2 (`VARIANTS_MIN`, `VARIANTS_MAX`, `VARIANTS_DEFAULT`). Not the **variant** of a **menu row**, which is a build name.
 - **Defined in:** [music/job_schemas.py — Limits per engine](../dpc-client/core/dpc_client_core/music/job_schemas.py)
+
+### `media_kind`
+
+- **Met in:** code, rules
+- **Meaning:** On a job in the shared job layer: what the job makes, `audio`, `image` or `video` (`MEDIA_KINDS`). Every music type is `audio` and is written without the key, so a record without it, every store written before, reads as `audio` (`media_kind_of`); an unknown value is refused. Not the take's kind (`edit` / `new_track`), nor `requested_by.kind`. Mike's word, 2026-12-13.
+- **Defined in:** [decisions/057 — D0](decisions/057-comfyui-is-driven-for-an-agent-the-way-the-music-player-is.md#decision), code: `music/job_schemas.py`
+
+### `generate_from_workflow`
+
+- **Met in:** code, rules
+- **Meaning:** The job type of an image or video job in the shared job layer: its `params` are opaque there and read by the adapter (ComfyUI's, from S2b), it has no source track, and it may carry a **`batch`**. Kept out of the music `JOB_TYPES`, so the Music Player's capabilities and Create list never show it. Not the approval's `task_type` `comfyui_job`. Mike's word, 2026-12-13.
+- **Defined in:** [decisions/057 — Amendment, 2026-12-13](decisions/057-comfyui-is-driven-for-an-agent-the-way-the-music-player-is.md#amendment-2026-12-13-the-job-layer-of-s20), code: `music/job_schemas.py`
+
+### `batch`
+
+- **Met in:** code, rules
+- **Meaning:** On an image or video job: its batch items, one approval and one place in the agent limits however many there are, each item with its own `state` (the job's state words), `state_reason`, `params` (its recipe, opaque to the job layer) and `outputs`. A single job has no `batch` key; an empty list is refused; a music job has **music job `variants`** instead. Stop cancels the items not yet started and lets a running one finish (`cancel_queued_batch_items`). The tool parameter of the same name on `comfyui_submit` is the list such a job is made from. Mike's word, 2026-12-13.
+- **Defined in:** [decisions/057 — D3, D4](decisions/057-comfyui-is-driven-for-an-agent-the-way-the-music-player-is.md#decision), code: `music/job_schemas.py`, `music/jobs.py`
 
 ### music QA gate
 

@@ -21,7 +21,18 @@ parse is moved aside as `job.json.corrupt-<UTC time>`, and one that fails its sc
 becomes `failed` with "interrupted by restart". With takes it goes to `review` with that
 reason, because SPEC §4 fails a job only when no take of it is usable, and the finished
 variants are already files. A `queued` job stays queued; its card wait is cleared, since
-the holder named before the restart may be gone.
+the holder named before the restart may be gone. A running batch (below) ends the same way by
+its items: with a finished item it goes to `review`, without one to `failed`; its running item
+fails and its items not started are cancelled, both with "interrupted by restart", as a music
+job's unfinished variants are never made.
+
+**Media and batches** (ADR-057 D0, D3). A job carries `media_kind` (`job_schemas.media_kind_of`):
+every music type is `audio`, written without the key. An image or video job has the type
+`GENERATE_FROM_WORKFLOW`, opaque params for its adapter, and may carry a `batch` of items, each
+with its own state: one job in the agent limits however many items it has. This store neither
+asks the music capabilities about it nor runs it (the music runner does not take it): its
+adapter does. When a batch job is cancelled, fails or is unsupported, its open items end with it;
+`cancel_queued_batch_items` is Stop's rule for a batch (D4, Mike #238).
 
 **Payloads** (SPEC §3 "show and store the payload before an expensive job runs";
 PROVENANCE payload rule). The body the engine will receive is written before it is sent:
@@ -389,7 +400,15 @@ class MusicJobStore:
     def _after_restart(self, job_id: str) -> None:
         job = self._jobs[job_id]
         before, before_takes = copy.deepcopy(job), copy.deepcopy(self._takes[job_id])
-        if job["state"] == js.RUNNING:
+        if job["state"] == js.RUNNING and job.get("batch"):
+            batch = job["batch"]
+            finished = sum(1 for item in batch if item["state"] in js.BATCH_ITEM_FINISHED)
+            self._close_batch_items(job, js.FAILED, RESTART_REASON)
+            if finished:
+                self._move(job, js.REVIEW, f"{RESTART_REASON} after {finished} of {len(batch)} batch item(s)")
+            else:
+                self._move(job, js.FAILED, RESTART_REASON)
+        elif job["state"] == js.RUNNING:
             takes = self._takes[job_id]
             if takes:
                 wanted = (job["params"].get("variants") if job["type"] == js.GENERATE_FROM_TEXT
@@ -436,6 +455,21 @@ class MusicJobStore:
         job["updated_at"] = at
         if state != js.QUEUED:
             job["card_wait"] = None
+        if job.get("batch") and state in (js.CANCELLED, js.FAILED, js.UNSUPPORTED):
+            self._close_batch_items(job, state, reason)
+
+    @staticmethod
+    def _close_batch_items(job: dict, state: str, reason: Optional[str]) -> None:
+        """End a batch's open items with their job: a running item fails with a failing job and is
+        cancelled otherwise; a queued item is cancelled."""
+        for item in job["batch"]:
+            if item["state"] == js.RUNNING:
+                item["state"] = js.FAILED if state == js.FAILED else js.CANCELLED
+            elif item["state"] == js.QUEUED:
+                item["state"] = js.CANCELLED
+            else:
+                continue
+            item["state_reason"] = reason
 
     def _new_job(self, job_type: str, params: dict, *, track_id, base_version_id, comment_id, action, region,
                  prompt, idempotency_key, requested_by, request=None) -> dict:
@@ -489,8 +523,11 @@ class MusicJobStore:
         comment_id: Optional[str] = None,
         action: Optional[str] = None,
         region: Optional[Mapping[str, Any]] = None,
+        media_kind: Optional[str] = None,
+        batch: Optional[List[dict]] = None,
     ) -> str:
-        """The idempotency key of an agent request that gave none: agent, turn and what is asked."""
+        """The idempotency key of an agent request that gave none: agent, turn and what is asked.
+        A music job's key is what it was before `media_kind` and `batch` existed."""
         payload = {
             "type": job_type,
             "params": params,
@@ -501,6 +538,10 @@ class MusicJobStore:
             "region": MusicJobStore._canonical_region(region),
             "conversation_id": requested_by.get("conversation_id"),
         }
+        if media_kind not in (None, js.MEDIA_KIND_AUDIO):
+            payload["media_kind"] = media_kind
+        if batch is not None:
+            payload["batch"] = [item["params"] for item in batch]
         body = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
         return f"turn:{requested_by['agent_id']}:{requested_by['turn_id']}:{digest}"
@@ -545,6 +586,8 @@ class MusicJobStore:
         source: Optional[Mapping[str, Any]] = None,
         compute: Optional[Mapping[str, Any]] = None,
         compute_check: Optional[Callable[[dict], tuple]] = None,
+        media_kind: Optional[str] = None,
+        batch: Optional[List[Mapping[str, Any]]] = None,
         _check_only: bool = False,
     ) -> dict:
         """Propose a job (SPEC §6 `propose_job`) and return it: `queued` when its type can
@@ -571,6 +614,11 @@ class MusicJobStore:
         engine step on another node: this node's engines are not consulted; `compute_check(params)`
         answers `(params, engine_choice, unsupported reason or None)` from that node's report.
 
+        `media_kind` (None is audio) must be audio for every music type; a `GENERATE_FROM_WORKFLOW`
+        job is image or video, has no source fields, keeps its params as given (plain JSON) and is
+        queued without asking the music capabilities (ADR-057 D0). `batch`, a list of per-item params,
+        is for such a job only (D3); a music job has `variants`.
+
         Raises `MusicJobError`: `invalid_type`, `invalid_params` (with `field`),
         `invalid_source`, `idempotency_conflict`, `requester_queue_full`, `turn_job_limit`."""
         with self._lock:
@@ -583,9 +631,23 @@ class MusicJobStore:
             except js.ParamsError as exc:
                 raise MusicJobError("invalid_params", exc.message, field=exc.field)
             is_agent = requester["kind"] == js.REQUESTER_AGENT
-            if job_type not in js.JOB_TYPES:
+            if job_type not in js.JOB_TYPES and job_type not in js.NON_AUDIO_JOB_TYPES:
                 raise MusicJobError("invalid_type", f"{job_type!r} is not a job type; one of {', '.join(js.JOB_TYPES)}",
                                     field="type")
+            non_audio = job_type in js.NON_AUDIO_JOB_TYPES
+            try:
+                media = js.check_media_kind(js.MEDIA_KIND_AUDIO if media_kind is None else media_kind)
+                items = js.check_batch(batch) if batch is not None else None
+            except js.ParamsError as exc:
+                raise MusicJobError("invalid_params", exc.message, field=exc.field)
+            if non_audio and media == js.MEDIA_KIND_AUDIO:
+                raise MusicJobError("invalid_params", f"a {job_type} job is image or video; music has its own "
+                                                      "job types", field="media_kind")
+            if not non_audio and media != js.MEDIA_KIND_AUDIO:
+                raise MusicJobError("invalid_params", f"a {job_type} job is audio", field="media_kind")
+            if not non_audio and items is not None:
+                raise MusicJobError("invalid_params", "a batch is for an image or video job; a music job has "
+                                                      "variants", field="batch")
             if idempotency_key is not None and (not isinstance(idempotency_key, str) or not idempotency_key.strip()):
                 raise MusicJobError("invalid_params", "idempotency_key must be non-empty text", field="idempotency_key")
             remote_reason: Optional[str] = None
@@ -622,6 +684,18 @@ class MusicJobStore:
                 except js.ParamsError as exc:
                     raise MusicJobError("invalid_params", exc.message, field=exc.field)
                 prompt = params["style"]
+            elif non_audio:
+                if any(v is not None for v in (track_id, base_version_id, comment_id, action, region)):
+                    raise MusicJobError("invalid_source", f"a {job_type} job has no source track, version, "
+                                                          "comment or region")
+                if not isinstance(params, Mapping):
+                    raise MusicJobError("invalid_params", "params must be an object", field="params")
+                try:
+                    params = json.loads(json.dumps(params, ensure_ascii=False, allow_nan=False))
+                except (TypeError, ValueError) as exc:
+                    raise MusicJobError("invalid_params", f"params must be plain JSON: {exc}", field="params")
+                if prompt is not None and not isinstance(prompt, str):
+                    raise MusicJobError("invalid_params", "prompt must be text", field="prompt")
             else:
                 params = self._check_other_source(job_type, params, track_id, base_version_id, comment_id, action, region)
                 if prompt is not None and not isinstance(prompt, str):
@@ -643,6 +717,8 @@ class MusicJobStore:
                     comment_id=comment_id,
                     action=action,
                     region=region,
+                    media_kind=media,
+                    batch=items,
                 )
             if idempotency_key is not None and idempotency_key in self._by_key:
                 old = self._jobs[self._by_key[idempotency_key]]
@@ -655,6 +731,8 @@ class MusicJobStore:
                     or old.get("action") != action
                     or self._canonical_region(old.get("region")) != self._canonical_region(region)
                     or old.get("compute") != compute
+                    or js.media_kind_of(old) != media
+                    or [i["params"] for i in old.get("batch") or []] != [i["params"] for i in items or []]
                 ):
                     raise MusicJobError("idempotency_conflict",
                                         f"idempotency_key {idempotency_key!r} belongs to job {old['id']} with other params")
@@ -667,8 +745,9 @@ class MusicJobStore:
                                          self.agent_queue_max if agent_queue_max is None else agent_queue_max,
                                          self.turn_jobs_max if turn_jobs_max is None else turn_jobs_max)
             if _check_only:
-                reason = remote_reason if compute is not None else self.capabilities.unsupported_reason(
-                    job_type, params if job_type in _PARAMS_CHECKED else None, action=action)
+                reason = remote_reason if compute is not None else None if non_audio else \
+                    self.capabilities.unsupported_reason(job_type, params if job_type in _PARAMS_CHECKED else None,
+                                                         action=action)
                 if reason is not None:
                     raise MusicJobError("unsupported", reason)
                 return {"repeat": None, "params": copy.deepcopy(params)}
@@ -678,8 +757,13 @@ class MusicJobStore:
             job["engine_choice"] = engine_choice
             if compute is not None:
                 job["compute"] = compute
-            reason = remote_reason if compute is not None else self.capabilities.unsupported_reason(
-                job_type, params if job_type in _PARAMS_CHECKED else None, action=action)
+            if media != js.MEDIA_KIND_AUDIO:
+                job["media_kind"] = media
+            if items is not None:
+                job["batch"] = items
+            reason = remote_reason if compute is not None else None if non_audio else \
+                self.capabilities.unsupported_reason(job_type, params if job_type in _PARAMS_CHECKED else None,
+                                                     action=action)
             if reason is not None:
                 self._move(job, js.UNSUPPORTED, reason)
             self._jobs[job["id"]] = job
@@ -887,6 +971,37 @@ class MusicJobStore:
                     continue
                 out.append(self._change(job["id"], lambda j: self._move(j, js.CANCELLED, TURN_STOPPED_REASON)))
             return out
+
+    def cancel_queued_batch_items(self, job_id: str, reason: Optional[str] = None) -> dict:
+        """Stop's rule for a batch (ADR-057 D4, Mike #238): the items not yet started are cancelled
+        and a running item goes on. A queued batch has started nothing, so the job is cancelled. When
+        nothing runs any more the batch has ended: `review` with a finished item, else `cancelled`. A
+        job already past running is returned as it is; a job without a batch is refused
+        (`invalid_type`). No owner check: the caller's door does it, as for `cancel_jobs_of_turn`."""
+        why = reason or CANCEL_REASON
+        with self._lock:
+            self._ready()
+            job = self._job(job_id)
+            if not job.get("batch"):
+                raise MusicJobError("invalid_type", f"job {job_id} has no batch")
+            if job["state"] not in (js.QUEUED, js.RUNNING):
+                return copy.deepcopy(job)
+
+            def change(j: dict) -> None:
+                if j["state"] == js.QUEUED:
+                    self._move(j, js.CANCELLED, why)
+                    return
+                for item in j["batch"]:
+                    if item["state"] == js.QUEUED:
+                        item["state"], item["state_reason"] = js.CANCELLED, why
+                j["updated_at"] = self._now()
+                if any(item["state"] == js.RUNNING for item in j["batch"]):
+                    return
+                if any(item["state"] in js.BATCH_ITEM_FINISHED for item in j["batch"]):
+                    self._move(j, js.REVIEW, why)
+                else:
+                    self._move(j, js.CANCELLED, why)
+            return self._change(job_id, change)
 
     def start_job(self, job_id: str) -> dict:
         """The runner takes a queued job: `queued -> running`. Refused (`no_payload`) until

@@ -559,6 +559,8 @@ Open Question 7. S1 lessens, but does not close, the two `run_shell` approval ca
     (the subsystem `comfyui_server`; the `[comfyui]` keys `install_dir`, `python`, `extra_args`):
     proposed for acceptance with the ADR, since S1 creates them (Anti #242); the rest stay open
     until their slice.
+    **Decided for S2.0 (#285, #294, 2026-12-13):** `media_kind`, `batch` (the job's list of batch
+    items) and the job type `generate_from_workflow`; see the amendment of 2026-12-13.
 14. **What the long job's "toast" is** (#236; Zcode #243). Today a toast in DPC is a 5-second
     message with no buttons (`ui/src/lib/components/Toast.svelte`), and an approval is a card in
     the window and in Telegram that closes after 60 s without an answer. Example: Forge proposes
@@ -600,3 +602,30 @@ Open Question 7. S1 lessens, but does not close, the two `run_shell` approval ca
   review, Mike's answers and the final reviews); the 17:06 and 17:07 observations are on
   RUN-SHELL-RUNS-AN-AGENTS-SCRIPT-THAT-POSTS-TO-COMFYUI-SO-ITS-JOBS-STILL-SKIP-THE-CARD-QUEUE and
   AN-AGENT-POSTS-WORKFLOWS-STRAIGHT-TO-THE-COMFYUI-HTTP-API-THROUGH-RUN-SHELL-SO-ITS-JOBS-SKIP-THE-CARD-QUEUE
+
+## Amendment, 2026-12-13: the job layer of S2.0
+
+Mike's go on the set (#285, #294), with Zcode (#289) and Anti (#293) agreeing.
+
+- **Names.** A job carries `media_kind` (`audio`, `image`, `video`); a music job is written without
+  the key and a record without it reads as `audio`, so every store written before opens unchanged;
+  an unknown value is refused. An image or video job has the type `generate_from_workflow` (the
+  `generate_from_*` pattern; "workflow" is `comfyui_submit`'s word for a saved workflow and a raw
+  graph alike), kept out of the music `JOB_TYPES` so the Music Player never lists it. Its `batch`
+  is the list of batch items, each with `state` (the job's state words but `unsupported`),
+  `state_reason`, `params` (its recipe, opaque to the layer) and `outputs`; a single job has no
+  `batch` key at all.
+- **A restart in the middle of a batch** ends it as music ends a job: the running item `failed`,
+  the items not started `cancelled`, both "interrupted by restart"; the job goes to `review` with
+  "after n of N batch item(s)" if an item finished, else to `failed`. Resuming the rest after a
+  restart is not built; for S2b, the wake on such a job lists the items not made, so the agent can
+  order the rest without a new question to the person (Zcode #289).
+- **The limit of two queued or running jobs per agent is shared** by every `media_kind`: one card
+  serves them all, and a batch counts as one.
+- **A failed job holds no finished item** (with one it ends in `review`), and a finished item
+  names at least one output file (Zcode #289).
+- **For S2b** (Zcode #289, Anti #293, not yet built): `comfyui_propose_job` bounds the number of
+  batch items, about 100, so the approval card stays readable and a job does not hold the card for
+  a day; a person's Cancel marks the running item `cancelled` at once, so the adapter stops its
+  render; until S2c wires Stop to `cancel_queued_batch_items`, a Stop leaves a running batch as it
+  is.

@@ -62,6 +62,14 @@ record without them is valid against both shapes:
   left; `fell_back`, null or `{from, adapters, why, at}`, set when the job did move.
   `reason` is the sentence the job card shows. No paths in it: it is copied into the take's
   provenance record.
+- `mp.job/1`: `media_kind` (ADR-057 D0), `audio`, `image` or `video`. A music job is `audio` and is
+  written without the key, so a record written before reads the same (`media_kind_of`); only an image
+  or video job (`GENERATE_FROM_WORKFLOW`, whose params are the adapter's) writes it.
+- `mp.job/1`: `batch` (ADR-057 D3), on an image or video job only: N different shots in one job and
+  one queue place, each item `{state, state_reason, params, outputs}`. A single job has no `batch`.
+  An item's state is a job state but `unsupported`; a `failed` item needs its reason. A queued job's
+  items are queued or cancelled, a running job runs one item at a time, and a job past running has
+  no item queued or running (`_check_batch`).
 - `mp.job/1`: `requested_by`, `{kind: "person"|"agent", agent_id?, conversation_id?, turn_id?}`:
   who proposed the job (music tools, part 1, 2026-11-24). A job from the UI carries
   `{kind: "person"}`; one an agent proposed carries `kind` "agent" and its `agent_id` (required
@@ -143,6 +151,18 @@ TRANSITIONS: Dict[str, frozenset] = {
     CANCELLED: frozenset(), UNSUPPORTED: frozenset(),
 }
 REASON_REQUIRED = frozenset({FAILED, UNSUPPORTED})
+
+# ADR-057 D0: the medium of a job. A record without `media_kind` is a music job, audio.
+MEDIA_KIND_AUDIO, MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO = "audio", "image", "video"
+MEDIA_KINDS = (MEDIA_KIND_AUDIO, MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO)
+# The type of an image or video job; its params are opaque here (D0). Kept out of JOB_TYPES, which
+# the music capabilities report lists. Mike's word, 2026-12-13 (ADR-057 amendment of that date).
+GENERATE_FROM_WORKFLOW = "generate_from_workflow"
+NON_AUDIO_JOB_TYPES = (GENERATE_FROM_WORKFLOW,)
+# D3: a batch item's states are the job's but `unsupported`, which answers for the whole job.
+BATCH_ITEM_STATES = tuple(s for s in JOB_STATES if s != UNSUPPORTED)
+BATCH_ITEM_FINISHED = frozenset({REVIEW, ACCEPTED, REJECTED})
+_BATCH_ITEM_KEYS = {"state", "state_reason", "params", "outputs"}
 
 EDIT_ACTIONS = ("note", "regenerate_region", "extend_ending", "fix_seam", "remove_region")
 
@@ -238,7 +258,7 @@ _JOB_KEYS = set(_JOB_REQUIRED) | {
     "history", "updated_at",
     # extensions, see the module docstring
     "idempotency_key", "payloads", "card_wait", "engine_choice", "requested_by", "request",
-    "compute",
+    "compute", "media_kind", "batch",
 }
 REQUESTER_PERSON, REQUESTER_AGENT = "person", "agent"
 REQUESTER_KINDS = (REQUESTER_PERSON, REQUESTER_AGENT)
@@ -387,6 +407,36 @@ def requested_by_of(job: Mapping[str, Any]) -> dict:
     field existed."""
     rb = job.get("requested_by")
     return dict(rb) if isinstance(rb, Mapping) else {"kind": REQUESTER_PERSON}
+
+
+def check_media_kind(value: Any) -> str:
+    """`value` if it is one of `MEDIA_KINDS`, or `ParamsError` (field `media_kind`)."""
+    if not _is_str(value) or value not in MEDIA_KINDS:
+        raise ParamsError("media_kind", f"media_kind must be one of {', '.join(MEDIA_KINDS)}, got {value!r}")
+    return value
+
+
+def media_kind_of(job: Mapping[str, Any]) -> str:
+    """The medium of `job`: its `media_kind`, or audio for a record without it (every music job)."""
+    kind = job.get("media_kind")
+    return MEDIA_KIND_AUDIO if kind is None else kind
+
+
+def check_batch(value: Any) -> List[dict]:
+    """The batch items of a new job from the door's list of per-item params, each `queued`, or
+    `ParamsError` (field `batch`): a non-empty list of objects of plain JSON."""
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ParamsError("batch", "batch must be a non-empty list of item params; a single job carries no batch")
+    items = []
+    for n, params in enumerate(value, 1):
+        if not isinstance(params, Mapping):
+            raise ParamsError("batch", f"batch item {n} must be an object")
+        try:
+            clean = json.loads(json.dumps(dict(params), ensure_ascii=False, allow_nan=False))
+        except (TypeError, ValueError) as exc:
+            raise ParamsError("batch", f"batch item {n} must be plain JSON: {exc}")
+        items.append({"state": QUEUED, "state_reason": None, "params": clean, "outputs": []})
+    return items
 
 
 def _clip_request_text(text: str, limit: int, *, collapse_ws: bool = False) -> str:
@@ -1402,12 +1452,69 @@ def _check_history(schema: str, history: Any) -> None:
             _expect(schema, item["state"] in TRANSITIONS[prev], f"history[{i}]: {prev} -> {item['state']} is not a transition")
 
 
+def _check_media(s: str, job: Mapping[str, Any]) -> None:
+    """`media_kind` and `batch` (ADR-057 D0, D3): music types are audio, an image or video job is not."""
+    if "media_kind" in job:
+        try:
+            check_media_kind(job["media_kind"])
+        except ParamsError as exc:
+            _fail(s, exc.message)
+    kind = media_kind_of(job)
+    if job["type"] in NON_AUDIO_JOB_TYPES:
+        _expect(s, kind != MEDIA_KIND_AUDIO, f"a {job['type']} job is image or video, not audio")
+        try:
+            plain = json.loads(json.dumps(job["params"], ensure_ascii=False, allow_nan=False))
+        except (TypeError, ValueError) as exc:
+            _fail(s, f"params must be plain JSON: {exc}")
+        _expect(s, plain == dict(job["params"]), "params must be plain JSON")
+    else:
+        _expect(s, kind == MEDIA_KIND_AUDIO, f"a {job['type']} job is audio")
+    if "batch" in job:
+        _expect(s, kind != MEDIA_KIND_AUDIO, "only an image or video job carries a batch; a music job has variants")
+        _check_batch(s, job)
+
+
+def _check_batch(s: str, job: Mapping[str, Any]) -> None:
+    batch = job["batch"]
+    _expect(s, isinstance(batch, list) and batch, "'batch' must be a non-empty array; a single job has none")
+    counts: Dict[str, int] = {}
+    for i, item in enumerate(batch):
+        w = f"batch[{i}]"
+        _expect(s, isinstance(item, Mapping) and set(item) == _BATCH_ITEM_KEYS,
+                f"{w} must have exactly {sorted(_BATCH_ITEM_KEYS)}")
+        _expect(s, item["state"] in BATCH_ITEM_STATES, f"{w}.state {item['state']!r} is not a batch item state")
+        reason = item["state_reason"]
+        _expect(s, reason is None or _is_str(reason), f"{w}.state_reason must be a string or null")
+        if item["state"] in REASON_REQUIRED:
+            _expect(s, _is_str(reason) and bool(reason.strip()), f"{w}: a {item['state']} item needs a reason")
+        _expect(s, isinstance(item["params"], Mapping), f"{w}.params must be an object")
+        _expect(s, isinstance(item["outputs"], list) and all(_is_str(o) and o for o in item["outputs"]),
+                f"{w}.outputs must be an array of file names")
+        if item["state"] in (REVIEW, ACCEPTED):
+            _expect(s, bool(item["outputs"]), f"{w}: a {item['state']} item names at least one output file")
+        counts[item["state"]] = counts.get(item["state"], 0) + 1
+    state = job["state"]
+    if state == QUEUED:
+        _expect(s, set(counts) <= {QUEUED, CANCELLED} and counts.get(QUEUED, 0) > 0,
+                "a queued job's batch items are queued or cancelled, at least one queued")
+    elif state == RUNNING:
+        _expect(s, counts.get(RUNNING, 0) <= 1, "a batch runs one item at a time")
+    else:
+        _expect(s, not (counts.get(QUEUED) or counts.get(RUNNING)), f"a {state} job has no batch item queued or running")
+    if state in (REVIEW, ACCEPTED, REJECTED):
+        _expect(s, any(counts.get(x) for x in BATCH_ITEM_FINISHED), f"a {state} job has a finished batch item")
+    if state == FAILED:
+        # A job with a finished item ends in review, as at a restart: failing it would bury the file.
+        _expect(s, not any(counts.get(x) for x in BATCH_ITEM_FINISHED),
+                "a failed job has no finished batch item; with one it ends in review")
+
+
 def validate_job(job: Any) -> None:
     """Raise `SchemaError` unless `job` is an `mp.job/1` the core may write."""
     s = JOB
     _check_keys(s, job, _JOB_REQUIRED, _JOB_KEYS)
     _expect(s, _is_str(job["id"]) and bool(JOB_ID_RE.match(job["id"])), "'id' must be job_ + 16 hex")
-    _expect(s, job["type"] in JOB_TYPES, f"'type' {job['type']!r} is not a job type")
+    _expect(s, job["type"] in JOB_TYPES or job["type"] in NON_AUDIO_JOB_TYPES, f"'type' {job['type']!r} is not a job type")
     _expect(s, job["state"] in JOB_STATES, f"'state' {job['state']!r} is not a job state")
     _expect(s, isinstance(job["params"], Mapping), "'params' must be an object")
     _expect(s, _is_str(job["created_at"]), "'created_at' must be a string")
@@ -1422,6 +1529,9 @@ def validate_job(job: Any) -> None:
         if isinstance(job["params"], Mapping) and "engine" not in job["params"]:
             normalized.pop("engine", None)
         _expect(s, normalized == dict(job["params"]), "params of generate_from_text must carry every key")
+    elif job["type"] in NON_AUDIO_JOB_TYPES:
+        _expect(s, job["track_id"] is None and job["base_version_id"] is None,
+                f"a {job['type']} job has track_id and base_version_id null")
     else:
         _expect(s, _is_str(job["track_id"]) and _is_str(job["base_version_id"]),
                 f"a {job['type']} job has string track_id and base_version_id")
@@ -1443,6 +1553,7 @@ def validate_job(job: Any) -> None:
             _expect(s, check_compute(job["compute"]) == job["compute"], "'compute' must be {kind, node_id}")
         except ParamsError as exc:
             _fail(s, exc.message)
+    _check_media(s, job)
     for k in ("prompt", "state_reason", "result_text", "updated_at", "idempotency_key"):
         if k in job:
             _expect(s, job[k] is None or _is_str(job[k]), f"'{k}' must be a string or null")
