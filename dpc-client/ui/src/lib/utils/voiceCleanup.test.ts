@@ -82,26 +82,25 @@ describe('ChatPanel.svelte voice temp cleanup wiring', () => {
     expect(cancelBlock).toContain('discardVoicePreview');
   });
 
-  it('removes pending voicePreview temp file on chat switch and component destroy unless actively transcribing', () => {
+  it('parks voicePreview on chat switch and removes active and parked temp files on destroy unless transcribing', () => {
     expect(chatPanelSrc).not.toMatch(/if\s*\(voicePreview\s*!==\s*null\)\s*voicePreview\s*=\s*null;/);
     const switchStart = chatPanelSrc.indexOf('// Save / restore draft when chat switches');
     expect(switchStart).toBeGreaterThan(-1);
     const switchBlock = chatPanelSrc.slice(switchStart, switchStart + 750);
-    expect(switchBlock).toContain('discardVoicePreview');
-    expect(switchBlock).toContain('keepTempFile');
-    expect(switchBlock).toContain('isTranscribing');
-    expect(switchBlock).toContain('transcribingPreviews');
+    expect(switchBlock).toContain('switchChatAttachments');
+    expect(switchBlock).not.toContain('discardVoicePreview');
 
     const destroyStart = chatPanelSrc.indexOf('onDestroy(() =>');
     expect(destroyStart).toBeGreaterThan(-1);
-    const destroyBlock = chatPanelSrc.slice(destroyStart, destroyStart + 450);
+    const destroyBlock = chatPanelSrc.slice(destroyStart, destroyStart + 650);
+    expect(destroyBlock).toContain('collectParkedVoicePreviews');
     expect(destroyBlock).toContain('discardVoicePreview');
     expect(destroyBlock).toContain('keepTempFile');
     expect(destroyBlock).toContain('isTranscribing');
     expect(destroyBlock).toContain('transcribingPreviews');
   });
 
-  it('cleans up transcribed voice temp file in finally even after chat switch cleared voicePreview', () => {
+  it('cleans up transcribed voice temp file in finally even when voicePreview is parked in another chat', () => {
     const transcribeStart = chatPanelSrc.indexOf('async function handleTranscribeVoiceMessage()');
     expect(transcribeStart).toBeGreaterThan(-1);
     const transcribeEnd = chatPanelSrc.indexOf('function handleCancelVoicePreview', transcribeStart);
@@ -109,6 +108,8 @@ describe('ChatPanel.svelte voice temp cleanup wiring', () => {
 
     expect(transcribeBlock).toContain('transcribingPreviews.add(preview)');
     expect(transcribeBlock).toContain('transcribingPreviews.delete(preview)');
+    expect(transcribeBlock).toContain('hasParkedVoicePreview');
+    expect(transcribeBlock).toContain('clearParkedVoicePreview');
     expect(transcribeBlock).toContain('cleanupTranscribedVoicePreview');
     expect(transcribeBlock).toContain('finally');
   });

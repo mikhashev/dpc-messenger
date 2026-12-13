@@ -5,7 +5,20 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { appendToChatDraft, switchChatDraft, type ChatDraftState } from './chatDraftInputs';
+import chatPanelSrc from '../panels/ChatPanel.svelte?raw';
+import {
+    appendToChatDraft,
+    clearParkedFile,
+    clearParkedVoicePreview,
+    collectParkedVoicePreviews,
+    hasParkedVoicePreview,
+    parkImageInChat,
+    switchChatAttachments,
+    switchChatDraft,
+    type ChatComposerAttachmentsState,
+    type ChatDraftState,
+    type ParkedComposerAttachments,
+} from './chatDraftInputs';
 
 const A = 'dpc-node-aaaa';
 const B = 'group-bbbb';
@@ -63,5 +76,143 @@ describe('appendToChatDraft', () => {
     it('changes nothing for an empty transcription', () => {
         const state: ChatDraftState = { drafts: new Map(), currentInput: 'draft of B' };
         expect(appendToChatDraft(state, B, A, '')).toBe(state);
+    });
+});
+
+describe('switchChatAttachments', () => {
+    type Img = { dataUrl: string; filename: string; sizeBytes: number };
+    type FileRef = { filePath: string; fileName: string; sizeBytes: number };
+    type VoiceRef = { blob: object; duration: number; filePath?: string };
+
+    const empty = (
+        over: Partial<ChatComposerAttachmentsState<Img, FileRef, VoiceRef>> = {},
+    ): ChatComposerAttachmentsState<Img, FileRef, VoiceRef> => ({
+        parked: new Map(),
+        pendingImage: null,
+        describeForAgents: false,
+        pendingFile: null,
+        voicePreview: null,
+        ...over,
+    });
+
+    it('keeps a pasted screenshot and describeForAgents when switching to another chat and back', () => {
+        const imgA: Img = { dataUrl: 'data:image/png;base64,AAA', filename: 'paste_1.png', sizeBytes: 42 };
+        let state = empty({ pendingImage: imgA, describeForAgents: true });
+
+        state = switchChatAttachments(state, A, B);
+        expect(state.pendingImage).toBeNull();
+        expect(state.describeForAgents).toBe(false);
+        expect(state.parked.get(A)).toEqual({
+            pendingImage: imgA,
+            describeForAgents: true,
+            pendingFile: null,
+            voicePreview: null,
+        });
+
+        state = switchChatAttachments(state, B, A);
+        expect(state.pendingImage).toBe(imgA);
+        expect(state.describeForAgents).toBe(true);
+        expect(state.parked.has(A)).toBe(false);
+    });
+
+    it('keeps picked files isolated per chat without leaking across chats', () => {
+        const fileA: FileRef = { filePath: '/tmp/a.pdf', fileName: 'a.pdf', sizeBytes: 10 };
+        const fileB: FileRef = { filePath: '/tmp/b.pdf', fileName: 'b.pdf', sizeBytes: 20 };
+
+        let state = empty({ pendingFile: fileA });
+        state = switchChatAttachments(state, A, B);
+        expect(state.pendingFile).toBeNull();
+
+        state = { ...state, pendingFile: fileB };
+        state = switchChatAttachments(state, B, A);
+        expect(state.pendingFile).toBe(fileA);
+        expect(state.parked.get(B)?.pendingFile).toBe(fileB);
+
+        state = switchChatAttachments(state, A, B);
+        expect(state.pendingFile).toBe(fileB);
+        expect(state.parked.get(A)?.pendingFile).toBe(fileA);
+    });
+
+    it('keeps a voice preview per chat across switches', () => {
+        const voiceA: VoiceRef = { blob: {}, duration: 7.5, filePath: '/tmp/rec_a.wav' };
+        let state = empty({ voicePreview: voiceA });
+
+        state = switchChatAttachments(state, A, B);
+        expect(state.voicePreview).toBeNull();
+        expect(hasParkedVoicePreview(state.parked, A, voiceA)).toBe(true);
+
+        state = switchChatAttachments(state, B, A);
+        expect(state.voicePreview).toBe(voiceA);
+        expect(hasParkedVoicePreview(state.parked, A, voiceA)).toBe(false);
+    });
+
+    it('drops cleared attachments instead of resurrecting them on switch back', () => {
+        const imgA: Img = { dataUrl: 'data:image/png;base64,AAA', filename: 'paste_1.png', sizeBytes: 42 };
+        let state = empty({ pendingImage: imgA, describeForAgents: true });
+
+        state = switchChatAttachments(state, A, B);
+        state = switchChatAttachments(state, B, A);
+        expect(state.pendingImage).toBe(imgA);
+
+        // User clears or sends the image in A before switching again.
+        state = { ...state, pendingImage: null, describeForAgents: false };
+        state = switchChatAttachments(state, A, B);
+        expect(state.parked.has(A)).toBe(false);
+
+        state = switchChatAttachments(state, B, A);
+        expect(state.pendingImage).toBeNull();
+        expect(state.describeForAgents).toBe(false);
+    });
+
+    it('parks an async paste into the originating chat, replacing its parked file but keeping voicePreview', () => {
+        const fileA: FileRef = { filePath: '/tmp/a.pdf', fileName: 'a.pdf', sizeBytes: 10 };
+        const voiceA: VoiceRef = { blob: {}, duration: 5, filePath: '/tmp/rec_a.wav' };
+        const imgA: Img = { dataUrl: 'data:image/png;base64,LATE', filename: 'late.png', sizeBytes: 99 };
+
+        let state = empty({ pendingFile: fileA, voicePreview: voiceA });
+        state = switchChatAttachments(state, A, B);
+        const updatedParked = parkImageInChat(state.parked, A, imgA);
+
+        expect(updatedParked.get(A)).toEqual({
+            pendingImage: imgA,
+            describeForAgents: false,
+            pendingFile: null,
+            voicePreview: voiceA,
+        });
+    });
+
+    it('clears exact parked file/voice references and leaves newer replacements untouched', () => {
+        const fileA1: FileRef = { filePath: '/tmp/a1.pdf', fileName: 'a1.pdf', sizeBytes: 10 };
+        const fileA2: FileRef = { filePath: '/tmp/a2.pdf', fileName: 'a2.pdf', sizeBytes: 12 };
+        const voiceA1: VoiceRef = { blob: {}, duration: 3, filePath: '/tmp/v1.wav' };
+        const voiceA2: VoiceRef = { blob: {}, duration: 4, filePath: '/tmp/v2.wav' };
+
+        let parked = new Map<string, ParkedComposerAttachments<Img, FileRef, VoiceRef>>([
+            [A, { pendingImage: null, describeForAgents: false, pendingFile: fileA1, voicePreview: voiceA1 }],
+            [B, { pendingImage: null, describeForAgents: false, pendingFile: fileA2, voicePreview: voiceA2 }],
+        ]);
+        expect(collectParkedVoicePreviews(parked)).toEqual([voiceA1, voiceA2]);
+
+        // Clearing an older reference does not touch a different object.
+        expect(clearParkedFile(parked, A, fileA2)).toBe(parked);
+        expect(clearParkedVoicePreview(parked, A, voiceA2)).toBe(parked);
+
+        parked = clearParkedFile(parked, A, fileA1);
+        expect(parked.get(A)?.pendingFile).toBeNull();
+        expect(parked.get(A)?.voicePreview).toBe(voiceA1);
+
+        parked = clearParkedVoicePreview(parked, A, voiceA1);
+        expect(parked.has(A)).toBe(false);
+        expect(collectParkedVoicePreviews(parked)).toEqual([voiceA2]);
+    });
+
+    it('ChatPanel wires chat switching through switchChatAttachments without discarding attachments', () => {
+        const switchStart = chatPanelSrc.indexOf('// Save / restore draft when chat switches');
+        expect(switchStart).toBeGreaterThan(-1);
+        const switchBlock = chatPanelSrc.slice(switchStart, switchStart + 700);
+        expect(switchBlock).toContain('switchChatAttachments');
+        expect(switchBlock).not.toContain('pendingImage = null');
+        expect(switchBlock).not.toContain('pendingFile = null');
+        expect(switchBlock).not.toContain('discardVoicePreview');
     });
 });

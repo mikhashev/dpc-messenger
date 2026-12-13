@@ -49,7 +49,17 @@
   import { offerOpensDialog, offerQuestion } from '$lib/fileTransferPermission';
   import { untrack, onDestroy } from 'svelte';
   import { confirmAsync } from '$lib/utils/dialog';
-  import { appendToChatDraft, switchChatDraft } from '$lib/utils/chatDraftInputs';
+  import {
+    appendToChatDraft,
+    clearParkedFile,
+    clearParkedVoicePreview,
+    collectParkedVoicePreviews,
+    hasParkedVoicePreview,
+    parkImageInChat,
+    switchChatAttachments,
+    switchChatDraft,
+    type ParkedComposerAttachments,
+  } from '$lib/utils/chatDraftInputs';
   import { chatInstructionSet } from '$lib/utils/aiChatStore';
   import { agentAliasToSend } from '$lib/utils/rememberedProvider';
   import { applyUserMessageConfirmed, unconfirmedUserBubbles } from '$lib/utils/liveMessageIdentity';
@@ -199,11 +209,15 @@
   // ---------------------------------------------------------------------------
   let chatDraftInputs = $state(new Map<string, string>());
   type VoicePreview = { blob: Blob; duration: number; filePath?: string };
+  type PendingImage = { dataUrl: string; filename: string; sizeBytes: number };
   let voicePreview = $state<VoicePreview | null>(null);
   let isTranscribing = $state(false);
   const transcribingPreviews = new Set<VoicePreview>();
-  let pendingImage = $state<{ dataUrl: string; filename: string; sizeBytes: number } | null>(null);
+  let pendingImage = $state<PendingImage | null>(null);
   let describeForAgents = $state(false); // "Describe for agents (VL)" toggle, group image sends only
+  let parkedAttachments = $state(
+    new Map<string, ParkedComposerAttachments<PendingImage, PendingFile, VoicePreview>>()
+  );
 
   // Resize
   let isResizing = $state(false);
@@ -234,12 +248,16 @@
     heldSendTimers.clear();
     heldAgentSends.clear();
     unconfirmedAgentSends.clear();
-    if (voicePreview !== null) {
-      const keepTempFile = isTranscribing && transcribingPreviews.has(voicePreview);
+    const previewsToCleanup: VoicePreview[] = [];
+    if (voicePreview !== null) previewsToCleanup.push(voicePreview);
+    previewsToCleanup.push(...collectParkedVoicePreviews(parkedAttachments));
+    parkedAttachments = new Map();
+    for (const preview of previewsToCleanup) {
+      const keepTempFile = isTranscribing && transcribingPreviews.has(preview);
       void discardVoicePreview(
-        voicePreview,
+        preview,
         () => {
-          voicePreview = null;
+          if (voicePreview === preview) voicePreview = null;
         },
         { keepTempFile },
       );
@@ -353,19 +371,17 @@
       const next = switchChatDraft({ drafts: chatDraftInputs, currentInput }, previousChatId, currentChat);
       chatDraftInputs = next.drafts;
       currentInput = next.currentInput;
-      if (pendingImage !== null) pendingImage = null;
-      if (pendingFile !== null) pendingFile = null;
       untrack(() => {
-        if (voicePreview !== null) {
-          const keepTempFile = isTranscribing && transcribingPreviews.has(voicePreview);
-          void discardVoicePreview(
-            voicePreview,
-            () => {
-              voicePreview = null;
-            },
-            { keepTempFile },
-          );
-        }
+        const nextAtt = switchChatAttachments(
+          { parked: parkedAttachments, pendingImage, describeForAgents, pendingFile, voicePreview },
+          previousChatId,
+          currentChat,
+        );
+        parkedAttachments = nextAtt.parked;
+        pendingImage = nextAtt.pendingImage;
+        describeForAgents = nextAtt.describeForAgents;
+        pendingFile = nextAtt.pendingFile;
+        voicePreview = nextAtt.voicePreview;
       });
       previousChatId = currentChat;
     }
@@ -690,9 +706,11 @@
   async function _sendImageMessage() {
     const text = currentInput.trim();
     const imageData = pendingImage!;
+    const dfa = describeForAgents;
     currentInput = '';
     chatDraftInputs = new Map(chatDraftInputs).set(activeChatId, '');
     pendingImage = null;
+    describeForAgents = false;
 
     if ($aiChats.has(activeChatId) && !activeChatId.startsWith('telegram-')) {
       // AI vision; send_image carries no command id to match the confirmation by
@@ -795,8 +813,6 @@
     } else if (activeChatId.startsWith('group-')) {
       // Group image: caption + "Describe for agents (VL)" are already set on the
       // inline preview, so send directly — no redundant confirmation dialog.
-      const dfa = describeForAgents;
-      describeForAgents = false;
       // Optimistic pending bubble: show the image immediately and, when a VL pass
       // is requested, a "Describing… (VL)" indicator while the backend runs vision.
       // The group_file_received broadcast replaces this bubble (matched by
@@ -832,7 +848,6 @@
       try {
         const imageSizeMB = (imageData.dataUrl.length * 0.75) / (1024 * 1024);
         if (imageSizeMB > 25 && !(await confirmAsync(`This screenshot is ${imageSizeMB.toFixed(1)} MB. Continue?`))) {
-          pendingImage = null;
           return;
         }
         await sendCommand('send_p2p_image', { node_id: activeChatId, image_base64: imageData.dataUrl, filename: imageData.filename, text });
@@ -1020,6 +1035,14 @@
     chatDraftInputs = next.drafts;
     pendingFile = next.pendingFile;
     voicePreview = next.voicePreview;
+    if (next.draftCleared && held.chatId !== activeChatId) {
+      if (late.file !== null) {
+        parkedAttachments = clearParkedFile(parkedAttachments, held.chatId, late.file);
+      }
+      if (late.recording !== null) {
+        parkedAttachments = clearParkedVoicePreview(parkedAttachments, held.chatId, late.recording);
+      }
+    }
     unconfirmedUserBubbles.set(held.bubbleId, commandId);
     let thinking = false;
     chatHistories.update(h => {
@@ -1125,6 +1148,7 @@
       // Sent. The person may have moved to another chat meanwhile: only this
       // chat's chip and words belong to the message.
       if (pendingFile === file) pendingFile = null;
+      parkedAttachments = clearParkedFile(parkedAttachments, chatId, file);
       chatDraftInputs = new Map(chatDraftInputs).set(chatId, '');
       if (activeChatId === chatId && currentInput.trim() === text) currentInput = '';
       if (!(groupResult && reportNotOffered(chatId, groupResult))) {
@@ -1208,6 +1232,7 @@
   async function handlePaste(e: ClipboardEvent) {
     const items = e.clipboardData?.items;
     if (!items) return;
+    const pasteChatId = activeChatId;
 
     for (const item of items) {
       if (item.type.startsWith('image/')) {
@@ -1217,7 +1242,12 @@
         const reader = new FileReader();
         reader.onload = (ev) => {
           const dataUrl = ev.target?.result as string;
-          setPendingImage({ dataUrl, filename: `paste_${Date.now()}.${item.type.split('/')[1] || 'png'}`, sizeBytes: blob.size });
+          const img = { dataUrl, filename: `paste_${Date.now()}.${item.type.split('/')[1] || 'png'}`, sizeBytes: blob.size };
+          if (activeChatId === pasteChatId) {
+            setPendingImage(img);
+          } else if (!isSendingFile) {
+            parkedAttachments = parkImageInChat(parkedAttachments, pasteChatId, img);
+          }
         };
         reader.readAsDataURL(blob);
         return;
@@ -1235,7 +1265,12 @@
             const reader = new FileReader();
             reader.onload = (ev) => {
               const dataUrl = ev.target?.result as string;
-              setPendingImage({ dataUrl, filename: `paste_${Date.now()}.${type.split('/')[1] || 'png'}`, sizeBytes: blob.size });
+              const img = { dataUrl, filename: `paste_${Date.now()}.${type.split('/')[1] || 'png'}`, sizeBytes: blob.size };
+              if (activeChatId === pasteChatId) {
+                setPendingImage(img);
+              } else if (!isSendingFile) {
+                parkedAttachments = parkImageInChat(parkedAttachments, pasteChatId, img);
+              }
             };
             reader.readAsDataURL(blob);
             return;
@@ -1254,6 +1289,7 @@
 
   async function handleSendVoiceMessage(event?: Event) {
     if (!voicePreview) return;
+    const sendChatId = activeChatId;
     logAction('send_voice', activeChatId, event);
     const preview = voicePreview;
     const blob = preview.blob;
@@ -1325,6 +1361,7 @@
           ? recordingAttachment(blob.type || 'audio/wav', duration, { filePath: preview.filePath })
           : recordingAttachment(blob.type || 'audio/webm', duration, { audioBase64: await _blobToBase64(blob) });
         if (voicePreview === preview) voicePreview = null;
+        parkedAttachments = clearParkedVoicePreview(parkedAttachments, sendChatId, preview);
         await _sendAgentAttachment(currentInput.trim(), attachment, blob.size, { recording: preview });
         return;
       } else if (activeChatId === 'local_ai' || activeChatId.startsWith('ai_') || activeChatId.startsWith('agent_')) {
@@ -1334,10 +1371,11 @@
         await sendVoiceMessage(activeChatId, blob, duration);
       }
 
-      const tempFilePath = voicePreview === preview ? preview.filePath : undefined;
+      const wasStillOurs = voicePreview === preview || hasParkedVoicePreview(parkedAttachments, sendChatId, preview);
       if (voicePreview === preview) voicePreview = null;
-      if (tempFilePath) {
-        await removeVoiceTempFile(tempFilePath);
+      parkedAttachments = clearParkedVoicePreview(parkedAttachments, sendChatId, preview);
+      if (wasStillOurs && preview.filePath) {
+        await removeVoiceTempFile(preview.filePath);
       }
     } catch (error) {
       fileOfferToastMessage = `Failed to send voice: ${error}`;
@@ -1383,6 +1421,7 @@
       succeeded = true;
 
       if (voicePreview === preview) voicePreview = null;
+      parkedAttachments = clearParkedVoicePreview(parkedAttachments, originChatId, preview);
 
       if (originChatId !== inputOwnerChatId) {
         if (transcription) {
@@ -1407,9 +1446,10 @@
       isTranscribing = transcribingPreviews.size > 0;
       await cleanupTranscribedVoicePreview(preview, {
         succeeded,
-        isStillActivePreview: voicePreview === preview,
+        isStillActivePreview: voicePreview === preview || hasParkedVoicePreview(parkedAttachments, originChatId, preview),
         clearActivePreview: () => {
           if (voicePreview === preview) voicePreview = null;
+          parkedAttachments = clearParkedVoicePreview(parkedAttachments, originChatId, preview);
         },
       });
     }
