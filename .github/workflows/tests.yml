@@ -113,10 +113,8 @@ jobs:
       # dpc-protocol declares no test dependency at all, so a bare `uv sync` leaves its six
       # test files unrunnable. `--with pytest` supplies it for the run instead of editing a
       # shared package's pyproject.toml from CI's side; move it into a dev group there when
-      # someone touches that file for its own reasons. `--with pyyaml` for the same reason:
-      # dpc_protocol/markdown_manager.py imports yaml when it is imported and the package
-      # declares only cryptography, so its one importer failed to import on 2026-11-28. Its
-      # proper home is that package's `dependencies`, not this line.
+      # someone touches that file for its own reasons. PyYAML is no longer supplied here: the
+      # package declares it (2026-12-14), so a missing declaration fails this job again.
       - name: Pytest
         working-directory: dpc-protocol
-        run: uv run --with pytest --with pyyaml python -m pytest -q
+        run: uv run --with pytest python -m pytest -q

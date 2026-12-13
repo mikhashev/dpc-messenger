@@ -9,6 +9,9 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "cryptography>=50.0.0,<51.0.0",
+    # markdown_manager.py imports it at module load; it reached the client only through
+    # the voice-memory and browser extras, so a base install could not load knowledge.
+    "pyyaml>=6.0,<7",
 ]
 
 
