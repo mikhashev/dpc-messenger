@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **34 sections, 181 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 182 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -856,6 +856,12 @@ An empty default means the key is written blank and the feature stays off until 
 | `rate_limit_global_window` | `3600` | Global window in seconds |
 | `response_delay_seconds` | `3` | Pause before the bot answers |
 | `url_whitelist` | *(empty)* | Comma-separated domains whose links are kept in user text, others removed; empty = no filtering |
+
+#### `[dpc_agent]`
+
+| Key | Default | Notes |
+|---|---|---|
+| `unbacked_claim_return_round` | `true` | Withhold an answer reporting a job with an id nothing produced in a tool-less turn and ask once more; false = show it marked |
 
 #### `[file_transfer]`
 

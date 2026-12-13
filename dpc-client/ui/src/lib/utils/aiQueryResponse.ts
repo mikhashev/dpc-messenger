@@ -26,6 +26,7 @@ export interface AiQueryResponseParams {
     turnEnd?: any;
     speedSummary?: any;
     stopNotes?: any;
+    unbackedClaim?: any;
     now?: () => number;
     newId?: () => string;
 }
@@ -66,6 +67,7 @@ export function applyAiQueryResponse<T extends Record<string, any>>(
         turnEnd,
         speedSummary,
         stopNotes,
+        unbackedClaim,
         now = () => Date.now(),
         newId = () => crypto.randomUUID(),
     } = params;
@@ -95,6 +97,7 @@ export function applyAiQueryResponse<T extends Record<string, any>>(
                 turnEnd: turnEnd ?? m.turnEnd,
                 speed_summary: speedSummary ?? m.speed_summary,
                 stop_notes: stopNotes ?? m.stop_notes,
+                unbacked_claim: unbackedClaim ?? m.unbacked_claim,
             };
         });
         tagPrecedingUntaggedUser(next, existingIdx, userMsgIndex);
@@ -131,6 +134,7 @@ export function applyAiQueryResponse<T extends Record<string, any>>(
                 turnEnd,
                 speed_summary: speedSummary ?? m.speed_summary,
                 stop_notes: stopNotes ?? m.stop_notes,
+                unbacked_claim: unbackedClaim,
                 commandId: undefined,
             };
         });
@@ -168,6 +172,7 @@ export function applyAiQueryResponse<T extends Record<string, any>>(
         turnEnd,
         speed_summary: speedSummary,
         stop_notes: stopNotes,
+        unbacked_claim: unbackedClaim,
     } as unknown as T);
     return {
         messages: next,

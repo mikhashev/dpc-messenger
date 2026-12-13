@@ -7,6 +7,7 @@
 // Single source of truth — do not redefine locally in components.
 
 import type { StopNote } from './utils/stopNotes';
+import type { UnbackedClaim } from './utils/unbackedClaim';
 
 export type Mention = {
   node_id: string;
@@ -93,6 +94,7 @@ export type Message = {
   }>;
   speed_summary?: SpeedSummary; // The finished turn's strip (history `speed_summary`, beside tool_calls)
   stop_notes?: StopNote[];      // The Stop lines of a stopped turn (history `stop_notes`)
+  unbacked_claim?: UnbackedClaim; // The answer reported actions its turn never performed (history `unbacked_claim`)
   verification?: string;        // Signature verdict of the record's author (group records, DPC #111)
 };
 
@@ -425,6 +427,8 @@ export interface AgentTextChunkEvent {
     conversation_id: string;
     chunk: string;
     ts?: string;
+    // The text streamed so far in this turn is withdrawn (loop on_stream_discard); no chunk.
+    reset?: boolean;
 }
 
 export interface AgentTelegramLinkedEvent {

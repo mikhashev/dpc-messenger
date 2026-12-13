@@ -71,7 +71,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **T** — [tag](#tag) · [take_id](#take_id) · [tariff](#tariff) · [task_type](#task_type) · [`telegram_chat_id`](#telegram_chat_id) · [`telegram_owner_user_id`](#telegram_owner_user_id) · [thinking_source](#thinking_source) · [timbre reference](#timbre-reference) · [tokens_paid_by](#tokens_paid_by) · [transcription send-to](#transcription-send-to) · [turn](#turn) · [turn command](#turn-command) · [turn_end](#turn_end) · [turn_id](#turn_id)
 
-**U** — [unit](#unit) · [unpriceable](#unpriceable) · [unpriced](#unpriced) · [unrated](#unrated) · [untariffed](#untariffed) · [usage row](#usage-row)
+**U** — [unbacked claim](#unbacked-claim) · [unit](#unit) · [unpriceable](#unpriceable) · [unpriced](#unpriced) · [unrated](#unrated) · [untariffed](#untariffed) · [usage row](#usage-row)
 
 **V** — [variant](#variant) · [vendor account](#vendor-account) · [vendor_request_quotas](#vendor_request_quotas) · [verdict (verified / unverified / legacy / own)](#verdict-verified--unverified--legacy--own) · [verdict block](#verdict-block) · [voice-memory](#voice-memory) · [`vram_free_mib`, `vram_total_mib`](#vram_free_mib-vram_total_mib)
 
@@ -1539,6 +1539,13 @@ line under each agent in the sidebar; the open chat shows no line of its own (Mi
 - **Met in:** code, rules
 - **Meaning:** A tool call the **output limit** ended inside its arguments, so it is not whole. The gateway door does not hand it to the client: it takes out any call marked `unreadable_arguments` and, under an output-limit `finish_reason`, a last call with no arguments (an earlier call was finished before the next began and stays), keeps what the call had written in `<DPC home>/gateway/unexecuted/<request id>.txt` (the newest 20 stay), and appends one note to the reply text saying the call was not executed, where what it wrote is, and to make it again with less in it. `finish_reason` stays `length` (`max_tokens` in the Messages form). The agent loop does the same for an agent in `_take_out_cut_calls`. Mike's call, 2026-11-05.
 - **Defined in:** code: `gateway.py`, `dpc_agent/loop.py`
+
+### unbacked claim
+
+- **Term note:** (`unbacked_claim_in`, `UnbackedClaim.acts`, `known_traces`, trace `unbacked_claim` and `unbacked_claim_returns`, `UNBACKED_CLAIM_LINE`, "## Previous answer", `[dpc_agent] unbacked_claim_return_round`)
+- **Met in:** code, rules, screen
+- **Meaning:** An agent's answer in a **turn** that made no tool call and carried no image, reporting a job with a strong trace of a tool's output (a keyed id such as `prompt_id: ...`, or a `prefix_<hex>` job id) that nothing the model was given this turn holds, verbatim or two edits away. The loop withholds it once, takes it out of the history and the live text (`agent_text_chunk` with `reset`), and asks again in one return round; with no round left (Stop, Kill, the round limit, the budget, or the switch off) it is shown with the mark. A marked answer carries the mark on its record and in the UI, ends with `UNBACKED_CLAIM_LINE` so Telegram and peers see it (Mike's call, 2026-12-13), and the agent's next turn in that chat opens with "## Previous answer". A claim word with no unknown trace acts on nothing and is only logged. Local: the mark is outside the signed text and is never sent to a peer; the line is part of the text. Not `unbacked_test_numbers`, the warning on tool-less test counts. The narrow rule by team consensus, 2026-12-13.
+- **Defined in:** code: `dpc_agent/unbacked_claim.py`, `dpc_agent/loop.py`
 
 ### turn command
 

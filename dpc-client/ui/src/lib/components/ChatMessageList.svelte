@@ -565,12 +565,13 @@
         {/if}
 
         <!-- Tool calls collapsible (ADR-030 v3 / UI-AGENT-ACTIONS-COLLAPSIBLE) -->
-        {#if isAiSender(msg.sender, msg) && ((msg.tool_calls && msg.tool_calls.length > 0) || (msg.stop_notes && msg.stop_notes.length > 0)) && ownsToolCalls(msg)}
+        {#if isAiSender(msg.sender, msg) && ((msg.tool_calls && msg.tool_calls.length > 0) || (msg.stop_notes && msg.stop_notes.length > 0) || msg.unbacked_claim) && ownsToolCalls(msg)}
           <AgentProgressCollapsible
             toolCalls={msg.tool_calls ?? []}
             agentName={msg.senderName || ''}
             speed={msg.speed_summary || null}
             savedStopNotes={msg.stop_notes ?? []}
+            unbackedClaim={msg.unbacked_claim ?? null}
           />
         {/if}
 

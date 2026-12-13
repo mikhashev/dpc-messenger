@@ -37,6 +37,10 @@ from .context import (
     estimate_messages_tokens, text_of_messages,
 )
 from . import prompt_divergence
+from .unbacked_claim import (
+    UNBACKED_CLAIM_TURN, unbacked_claim_in, unbacked_claim_request, with_unbacked_claim_line,
+    without_unbacked_claim_line,
+)
 from .tool_ledger import record_attempt, sweep_unfinished
 from dpc_protocol.protocol import PeerRefused
 
@@ -2590,7 +2594,7 @@ async def _finalize_after_guard_stop(
     return stop_msg or fallback_reason, accumulated_usage, llm_trace
 
 
-async def run_llm_loop(
+async def _run_llm_loop(
     messages: List[Dict[str, Any]],
     tools: "ToolRegistry",
     llm: DpcLlmAdapter,
@@ -2608,9 +2612,12 @@ async def run_llm_loop(
     kill_event: Optional[asyncio.Event] = None,
     after_first_answer: Optional[Callable[[], None]] = None,
     message_id: str = "",
+    on_stream_discard: Optional[Callable[[str], Awaitable[None]]] = None,
+    unbacked_claim_return_round: bool = True,
+    unbacked_return: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """
-    Core LLM-with-tools loop.
+    Core LLM-with-tools loop; callers use `run_llm_loop`.
 
     `stop_event` (Stop) ends the work at the next round or between two tool
     calls, and one more call, tools off, writes the summary of where it stopped
@@ -2641,6 +2648,13 @@ async def run_llm_loop(
             been answered (a reply came back; not a refusal, an error or a Kill). The
             caller's "this prompt was seen" mark, e.g. the one-shot morning brief.
             A failure inside it is logged and does not touch the turn.
+        on_stream_discard: Awaited with the conversation id when an answer already streamed
+            is withdrawn (the return round of an unbacked claim): what was streamed so far in
+            this turn is to leave the live text and the stored stream.
+        unbacked_claim_return_round: `[dpc_agent] unbacked_claim_return_round`; False shows
+            such an answer with the mark at once, as when no return round is possible.
+        unbacked_return: Filled by the loop for `run_llm_loop` (the withdrawn answer, and
+            whether the return round answered).
 
     Returns:
         (final_text, accumulated_usage, llm_trace) tuple. A turn that ends
@@ -2693,7 +2707,8 @@ async def run_llm_loop(
     hooks.register(ToolLimitGuard())
     hooks.register(ResearchLimitGuard())
     hooks.register(LoopGuard())
-    hooks.register(BudgetLimitGuard(budget_remaining_usd=budget_remaining_usd))
+    _budget_guard = BudgetLimitGuard(budget_remaining_usd=budget_remaining_usd)
+    hooks.register(_budget_guard)
     # The sixth, ContextLimitGuard, is registered below, once the compaction state exists:
     # its stop text says whether a summariser was there to try.
 
@@ -2924,6 +2939,8 @@ async def run_llm_loop(
         return True
 
     round_idx = 0
+    # An answer that reports actions in a turn with no tool call gets one return round a turn.
+    unbacked_claim_returned = False
     empty_retry_count = 0
     empty_rounds_in_the_turn = 0
     MAX_EMPTY_RETRIES = 3
@@ -3502,6 +3519,57 @@ async def run_llm_loop(
                     if _copied_stop:
                         llm_trace["turn_end"] = "guard"
                         return clean_content, accumulated_usage, llm_trace
+                    # A turn that called no tool cannot have done what its answer reports. A
+                    # call that ran and failed is in the list too, so a tool outage is not this.
+                    # What the model was given this turn is the prompt itself: an id found there
+                    # was handed over (the person, a wake text, the history), not invented.
+                    _unbacked = (None if _written or _accumulated_tool_calls
+                                 else unbacked_claim_in(clean_content, 0, given=text_of_messages(messages)))
+                    if _unbacked is not None and not _unbacked.acts:
+                        # A claim with no unknown trace: measured, never acted on.
+                        log.info("Round %d: unbacked claim, verb only, not acted on: %s; known traces: %d",
+                                 round_idx, _unbacked.described(), _unbacked.known_traces)
+                    elif _unbacked is not None and _carries_an_image(messages):
+                        # The model read a picture: an id it names may be in the pixels, which the
+                        # prompt's text does not hold.
+                        log.info("Round %d: unbacked claim in a turn that carried an image, not acted "
+                                 "on: %s", round_idx, _unbacked.described())
+                    elif _unbacked is not None:
+                        _returnable = unbacked_claim_return_round and not (
+                            unbacked_claim_returned or _cut_in_the_text or continues_in_the_answer
+                            or words_before_the_retry or _window_full
+                            or (stop_event is not None and stop_event.is_set())
+                            or (kill_event is not None and kill_event.is_set())
+                            or round_idx >= max_rounds
+                            or _budget_guard.would_stop_at(accumulated_usage.get("cost", 0.0)))
+                        if _returnable:
+                            # Not shown and out of the history: the model is not to remember it
+                            # as a record. One return round in the turn.
+                            unbacked_claim_returned = True
+                            llm_trace.setdefault("unbacked_claim_returns", []).append(
+                                {"round": round_idx, **_unbacked.as_record()})
+                            if unbacked_return is not None:
+                                # Kept for the wrapper: if the round brings no answer of its own,
+                                # this one is shown with the mark, the last answer there is.
+                                unbacked_return.update(text=clean_content, record=_unbacked.as_record())
+                            log.warning("Round %d answer reports actions with no tool call in the turn "
+                                        "(%s); not shown, one return round", round_idx, _unbacked.described())
+                            _ask_again(messages, "", unbacked_claim_request(_unbacked),
+                                       in_place=UNBACKED_CLAIM_TURN)
+                            if on_stream_discard is not None:
+                                # What was streamed of it leaves the live text and the record too.
+                                try:
+                                    await on_stream_discard(conversation_id or "")
+                                except Exception:
+                                    log.warning("Round %d: the streamed answer could not be withdrawn",
+                                                round_idx, exc_info=True)
+                            emit_progress("The answer reported actions no tool performed in this turn; "
+                                          "asking again.", None, round_idx, None, _round_speed)
+                            continue
+                        llm_trace["unbacked_claim"] = _unbacked.as_record()
+                        log.warning("Round %d answer reports actions with no tool call in the turn (%s; "
+                                    "matched %s); shown with the mark", round_idx, _unbacked.described(),
+                                    list(_unbacked.claims) + list(_unbacked.traces))
                     # Intermediate per-round text is shown per-round (round_text), not
                     # assembled into the final answer (Variant 2). Final = this last round.
                     llm_trace["assistant_notes"].append(clean_content.strip()[:320])
@@ -3519,6 +3587,8 @@ async def run_llm_loop(
                         clean_content = f"{clean_content.rstrip()}\n\n⚠️ {_NO_ROOM_LEFT}"
                     elif continues_in_the_answer and not _written:
                         clean_content = f"{clean_content.rstrip()}\n\n{_continued_note(last_cut_at, continues_in_the_answer)}"
+                    if unbacked_return is not None:
+                        unbacked_return["answered"] = True
                     return clean_content, accumulated_usage, llm_trace
                 if ("prompt_tokens" in usage
                         and usage.get("prompt_tokens") == 0
@@ -3736,3 +3806,61 @@ async def run_llm_loop(
             finish_comfyui_turn(_loop_ctx, turn_id)
         except Exception:
             log.warning("ComfyUI turn finish hook failed for turn %s", turn_id, exc_info=True)
+
+
+async def run_llm_loop(*args: Any, **kwargs: Any) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+    """Core LLM-with-tools loop (`_run_llm_loop`, which documents the arguments), and the answer
+    an unbacked claim's return round withdrew kept when that round brought no answer of its own:
+    an error, a guard's stop, nothing written. It is the last answer there is, so it is shown,
+    with the mark. A Stop or a Kill in the round ends the turn as a Stop or a Kill does."""
+    returned: Dict[str, Any] = {}
+    text, usage, trace = await _run_llm_loop(*args, unbacked_return=returned, **kwargs)
+    text, usage, trace = _the_withdrawn_answer_if_nothing_came_back(text, usage, trace, returned)
+    if trace.get("unbacked_claim") and isinstance(text, str):
+        text = with_unbacked_claim_line(text)
+    else:
+        text = without_unbacked_claim_line(text)
+    return text, usage, trace
+
+
+# Under a withdrawn answer shown because its return round failed; the error itself is logged.
+UNBACKED_CLAIM_CHECK_FAILED = "⚠️ The check after this answer failed."
+
+
+def _the_withdrawn_answer_if_nothing_came_back(
+    text: str, usage: Dict[str, Any], trace: Dict[str, Any], returned: Dict[str, Any],
+) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+    # A guard's closing call that wrote an answer is the turn's answer.
+    if (not returned.get("text") or returned.get("answered") or trace.get("accumulated_tool_calls")
+            or trace.get("guard_answered") or trace.get("turn_end") in ("stopped", "killed")):
+        return text, usage, trace
+    ended = trace.pop("turn_end", None) or "answer"
+    if trace.get("unbacked_claim_returns"):
+        trace["unbacked_claim_returns"][-1]["ended"] = ended
+    trace["unbacked_claim"] = returned["record"]
+    log.warning("The return round brought no answer of its own (%s%s); the withdrawn answer is shown "
+                "with the mark", ended, f": {(text or '').strip()[:2000]}" if ended == "failed" else "")
+    shown = returned["text"]
+    if ended == "failed":
+        # The engine's error is the owner's and is in the log: under an answer it would reach the
+        # record and, in a group, every member (send_group_agent_message hides it by turn_end).
+        shown = f"{shown.rstrip()}\n\n{UNBACKED_CLAIM_CHECK_FAILED}"
+    elif ended == "refused" and (text or "").strip():
+        # The host's refusal is a notice written for the room (peer_refusal_notice).
+        shown = f"{shown.rstrip()}\n\n{text.strip()}"
+    return shown, usage, trace
+
+
+_IMAGE_BLOCKS = ("image_url", "image", "input_image")
+
+
+def _carries_an_image(messages: List[Dict[str, Any]]) -> bool:
+    """Whether a person's turn in the prompt carries a picture (the blocks the adapter reads for
+    vision, `_extract_images_from_messages`): sent as pixels or described into a copy by the
+    adapter, the loop's own messages keep the block either way."""
+    for msg in messages:
+        content = msg.get("content")
+        if msg.get("role") == "user" and isinstance(content, list):
+            if any(isinstance(b, dict) and b.get("type") in _IMAGE_BLOCKS for b in content):
+                return True
+    return False

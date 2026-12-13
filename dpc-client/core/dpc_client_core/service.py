@@ -9194,6 +9194,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                                     turn_end=trace.get("turn_end"),
                                                     speed_summary=trace.get("speed_summary"),
                                                     stop_notes=stop_notes or None,
+                                                    unbacked_claim=trace.get("unbacked_claim"),
                                                     stopped_by=next((n.get("who") for n in stop_notes
                                                                      if n.get("who")), None))
         except Exception as e:
@@ -9501,6 +9502,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         stopped_by: Optional[str] = None,
         asker: Optional[Any] = None,
         from_bridge: bool = False,
+        unbacked_claim: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         """Send a group message attributed to an agent.
 
@@ -9525,6 +9527,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             stop_notes: The Stop lines of a stopped turn (`DpcAgentManager.take_stop_notes`):
                 stored with the record and sent to this node's UI, like `speed_summary`;
                 unsigned, and never sent to a peer.
+            unbacked_claim: The loop's mark on an answer that reported actions its turn never
+                performed (`{claims, traces}`): stored and sent to this node's UI like
+                `stop_notes`; unsigned, and never sent to a peer.
             stopped_by: The person who pressed Stop on a `stopped` or `killed` turn, named
                 in the first line of the post (`loop.group_stop_post_text`); None reads
                 "the user". That line is the room's only sign of a stop: the signed
@@ -9619,6 +9624,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             mention_depth=mention_depth or None,
             speed_summary=speed_summary or None,
             stop_notes=stop_notes or None,
+            unbacked_claim=unbacked_claim or None,
             # The writer's kind, as every peer will store it for this post
             # (GroupTextHandler asks the same of our registrations): a bridge
             # registered as an `ext:` agent is an external agent here too,
@@ -9658,6 +9664,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             payload["speed_summary"] = speed_summary
         if stop_notes:
             payload["stop_notes"] = stop_notes
+        if unbacked_claim:
+            payload["unbacked_claim"] = unbacked_claim
         if mention_depth:
             # Inside the v3 preimage; absent means 0.
             payload["mention_depth"] = mention_depth
@@ -9671,7 +9679,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         # Relay to P2P peers so remote members see the agent response
         for_peers = {k: v for k, v in payload.items()
-                     if k not in ("tool_calls", "speed_summary", "stop_notes")}
+                     if k not in ("tool_calls", "speed_summary", "stop_notes", "unbacked_claim")}
         await self._broadcast_to_group(group_id, {"command": "GROUP_TEXT", "payload": for_peers})
 
         # Update token count — use agent's tokens_after_last_response if available
@@ -12324,6 +12332,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             turn_end = None
             speed_summary = None
             stop_notes = None
+            unbacked_claim = None
             if monitor and monitor.message_history:
                 if monitor.message_history[-1].get("role") == "assistant":
                     assistant_msg_index = monitor.message_history[-1].get("msg_index", 0)
@@ -12331,6 +12340,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     turn_end = monitor.message_history[-1].get("turn_end")
                     speed_summary = monitor.message_history[-1].get("speed_summary")
                     stop_notes = monitor.message_history[-1].get("stop_notes")
+                    unbacked_claim = monitor.message_history[-1].get("unbacked_claim")
                 if len(monitor.message_history) >= 2 and monitor.message_history[-2].get("role") == "user":
                     user_msg_index = monitor.message_history[-2].get("msg_index", 0)
 
@@ -12360,6 +12370,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     **({"turn_end": turn_end} if turn_end else {}),
                     **({"speed_summary": speed_summary} if speed_summary else {}),
                     **({"stop_notes": stop_notes} if stop_notes else {}),
+                    **({"unbacked_claim": unbacked_claim} if unbacked_claim else {}),
                 }
             )
 

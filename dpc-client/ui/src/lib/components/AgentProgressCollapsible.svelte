@@ -14,6 +14,7 @@
     import { firstRound, roundJumpLabel, roundJumpTitle } from '$lib/utils/roundJump';
     import { sendCommand, agentStopNotes } from '$lib/coreService';
     import type { StopNote } from '$lib/utils/stopNotes';
+    import { UNBACKED_CLAIM_MARK, unbackedClaimTitle, type UnbackedClaim } from '$lib/utils/unbackedClaim';
     import { classifyActionEvent, logAction } from '$lib/utils/actionLog';
     import {
         STOP_DEBOUNCE_MS,
@@ -52,6 +53,7 @@
         agentId = '',
         speed = null,
         savedStopNotes = [],
+        unbackedClaim = null,
     }: {
         toolCalls: ToolCall[];
         agentName?: string;
@@ -64,6 +66,7 @@
         agentId?: string;
         speed?: Record<string, any> | null;
         savedStopNotes?: StopNote[];
+        unbackedClaim?: UnbackedClaim | null;
     } = $props();
 
     // Open while the run is live, and the reader owns it from then on — the run
@@ -269,7 +272,7 @@
     }
 </script>
 
-{#if toolCalls.length > 0 || isLive || stopNotes.length > 0}
+{#if toolCalls.length > 0 || isLive || stopNotes.length > 0 || unbackedClaim}
     <div class="tool-calls-collapsible" class:live={isLive} bind:this={rootEl}>
         <button
             class="tool-calls-header"
@@ -283,7 +286,10 @@
                 <span class="agent-label">{agentName}</span>
             {/if}
             <span class="action-count">
-                {#if toolCalls.length === 0 && !isLive}
+                {#if unbackedClaim && !isLive}
+                    <!-- The turn made no call, yet its answer reports actions (unbackedClaim.ts). -->
+                    <span class="unbacked-claim" title={unbackedClaimTitle(unbackedClaim)}>{UNBACKED_CLAIM_MARK}</span>
+                {:else if toolCalls.length === 0 && !isLive}
                     no actions
                 {:else}
                     {roundCount} {roundCount === 1 ? 'round' : 'rounds'} · {toolCalls.length} {toolCalls.length === 1 ? 'action' : 'actions'}{isLive ? '...' : ''}
@@ -340,6 +346,10 @@
 
         {#if expanded}
             <div class="tool-calls-list">
+                {#if unbackedClaim && !isLive}
+                    <!-- Expanded, the mark says what matched; with no calls it is the block's only line. -->
+                    <div class="unbacked-claim-detail">{unbackedClaimTitle(unbackedClaim)}</div>
+                {/if}
                 {#each groupByRound(toolCalls) as group}
                     {@const roundCollapsed = collapsedRounds.has(group.round)}
                     <div class="round-group">
@@ -465,6 +475,19 @@
         padding: 8px 10px;
         background: #1e293b;
         border-radius: 0 6px 6px 0;
+    }
+
+    .unbacked-claim {
+        color: #c62828;
+        font-weight: 600;
+    }
+
+    .unbacked-claim-detail {
+        padding: 3px 8px;
+        font-size: 0.85em;
+        color: #c62828;
+        border-left: 2px solid #c62828;
+        border-radius: 0 3px 3px 0;
     }
 
     .stop-footer {

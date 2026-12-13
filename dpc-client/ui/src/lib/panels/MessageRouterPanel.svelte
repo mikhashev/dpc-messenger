@@ -8,6 +8,7 @@
   import type { Writable } from 'svelte/store';
   import { mapBackendMessage, speedSummaryOf, turnEndOf } from '$lib/utils/messageMapper';
   import { stopNotesOf } from '$lib/utils/stopNotes';
+  import { unbackedClaimOf } from '$lib/utils/unbackedClaim';
   import { imageAnswerBubble } from '$lib/utils/imageAnswerBubble';
   import { liveBubbleId } from '$lib/utils/liveMessageIdentity';
   import { groupFileAgentFields } from '$lib/utils/musicAttachment';
@@ -377,6 +378,7 @@
         const turnEnd = message.status === 'OK' ? turnEndOf(message.payload.turn_end) : undefined;
         const speedSummary = message.status === 'OK' ? speedSummaryOf(message.payload.speed_summary) : undefined;
         const stopNotes = message.status === 'OK' ? stopNotesOf(message.payload.stop_notes) : undefined;
+        const unbackedClaim = message.status === 'OK' ? unbackedClaimOf(message.payload.unbacked_claim) : undefined;
 
         // Show toast notification for errors (helps remote users see host failures)
         if (message.status !== 'OK') {
@@ -445,6 +447,7 @@
               turnEnd,
               speedSummary,
               stopNotes,
+              unbackedClaim,
             });
             if (applied.matchedExisting) {
               console.log(`[execute_ai_query] Enriched existing record for chatId=${chatId}`);

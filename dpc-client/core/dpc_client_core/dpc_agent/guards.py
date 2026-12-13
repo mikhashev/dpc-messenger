@@ -393,12 +393,16 @@ class BudgetLimitGuard(GuardMiddleware):
         self._max_fraction = max_fraction
         self._last_cost = 0.0
 
+    def would_stop_at(self, cost: float) -> bool:
+        """Whether `between_rounds` stops at this spend; the loop asks before it adds a round
+        of its own (the return round of an unbacked claim)."""
+        return self._budget is not None and self._budget > 0 and cost > self._budget * self._max_fraction
+
     async def between_rounds(self, ctx: HookContext) -> Optional[HookAction]:
         if self._budget is None or self._budget <= 0:
             return None
         self._last_cost = ctx.accumulated_cost_usd
-        threshold = self._budget * self._max_fraction
-        if ctx.accumulated_cost_usd > threshold:
+        if self.would_stop_at(ctx.accumulated_cost_usd):
             log.warning(
                 "BudgetLimitGuard: $%.4f exceeded %.0f%% of the budget of $%.4f",
                 ctx.accumulated_cost_usd,

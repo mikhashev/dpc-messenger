@@ -38,6 +38,7 @@ from .context import (
     context_reserve_of, recall_off_loop, text_of_messages, _row_predicate,
 )
 from .sent_annotations import SentAnnotationStore
+from .unbacked_claim import unbacked_claim_note
 from .loop import (
     CallKilled, _chat_unless_killed, note_a_tool_less_turn, run_llm_loop, RECORDED_USAGE_FIELDS, task_cost_fields,
     unmeasured_task_cost,
@@ -799,6 +800,28 @@ class DpcAgent:
         names = getattr(getattr(self, "tools", None), "owner_only_names", None)
         return set(names()) if callable(names) else set()
 
+    def _previous_answer_notes(self) -> Dict[str, str]:
+        """Per conversation, the line the next turn reads about an answer that reported actions
+        its turn never performed (loop trace `unbacked_claim`). In memory: a restart drops it.
+        The agent manager hands every agent object of one agent the same dict, so the next turn
+        reads it on whichever alias it runs; made on first use otherwise (tests build agents
+        without __init__)."""
+        return self.__dict__.setdefault("_unbacked_claim_notes", {})
+
+    def _unbacked_claim_return_round(self) -> bool:
+        """`[dpc_agent] unbacked_claim_return_round` from the service's settings, read per turn;
+        True with no settings to read (an agent built without the service)."""
+        settings = getattr(getattr(self, "_service", None), "settings", None)
+        read = getattr(settings, "get_unbacked_claim_return_round", None)
+        if not callable(read):
+            return True
+        try:
+            return bool(read())
+        except Exception:
+            log.warning("[dpc_agent] unbacked_claim_return_round could not be read; the return "
+                        "round stays on", exc_info=True)
+            return True
+
     def _posted_by_conversation(self) -> Dict[str, List[Dict[str, Any]]]:
         """The per-conversation store of posted attachments, made on first use for an
         agent built without __init__ (tests do)."""
@@ -843,6 +866,7 @@ class DpcAgent:
         trigger_message_id: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
         kill_event: Optional[asyncio.Event] = None,
+        on_stream_discard: Optional[Callable[[str], Any]] = None,
     ) -> str:
         """
         Process a user message and return response.
@@ -855,6 +879,8 @@ class DpcAgent:
             system_prompt: Optional custom system prompt
             emit_progress: Optional callback for progress updates
             on_stream_chunk: Optional async callback for streaming: await on_stream_chunk(chunk, conversation_id)
+            on_stream_discard: Optional async callback: await on_stream_discard(conversation_id) when
+                what was streamed so far in this turn is withdrawn (`run_llm_loop`)
             session_state: Optional session state from ConversationMonitor
                           (tokens_used, tokens_limit, usage_percent, etc.)
             conversation_monitor: Optional ConversationMonitor for knowledge extraction
@@ -989,6 +1015,10 @@ class DpcAgent:
                      self.agent_root.name, conversation_id or message_source or "unnamed source",
                      audience_class, closed)
 
+        # Read now, taken only when this turn ends with an answer (an empty or failed turn
+        # leaves it for the next one).
+        _previous_answer_note = self._previous_answer_notes().get(conversation_id)
+
         # Searched in a worker thread under a bound: the loop keeps serving guests,
         # the gateway and the UI while the queries are encoded.
         recall_results = await recall_off_loop(
@@ -1027,6 +1057,7 @@ class DpcAgent:
             skill_visibility=skills_visible,
             owner_only_withheld=(self._owner_only_names_for_prompt()
                                  if audience_class != OWNER_TURN else None),
+            previous_answer_note=_previous_answer_note,
         )
 
         # Remember the tail exactly as it went out, keyed by the message it went out
@@ -1203,6 +1234,8 @@ class DpcAgent:
                     context_window=_ctx_window,
                     context_reserve=_reserve,
                     after_first_answer=_consume_brief if _brief_sent else None,
+                    on_stream_discard=on_stream_discard,
+                    unbacked_claim_return_round=self._unbacked_claim_return_round(),
                     message_id=current_message_id or "",
                 )
             except BaseException:
@@ -1213,6 +1246,15 @@ class DpcAgent:
         # Store last usage and trace for session state access by agent_manager
         self._last_usage = usage
         self._last_trace = trace
+        # The line about the previous answer is spent once a turn that carried it answers; an
+        # answer shown with the unbacked-claim mark leaves one for the next turn.
+        _notes = self._previous_answer_notes()
+        if (_previous_answer_note and not (trace or {}).get("turn_end")
+                and _notes.get(conversation_id) == _previous_answer_note):
+            _notes.pop(conversation_id, None)
+        _unbacked = (trace or {}).get("unbacked_claim")
+        if _unbacked:
+            _notes[conversation_id] = unbacked_claim_note(_unbacked)
         # The files chat_post_file kept in this turn ride on its answer record (ADR-051
         # D40, D41): the agent manager takes them for _record_answer.
         if ctx.posted_attachments:
@@ -2002,6 +2044,7 @@ class DpcAgent:
             return result
         sender = getattr(self, "display_name", None) or self.agent_root.name
         turn_end = (getattr(self, "_last_trace", None) or {}).get("turn_end")
+        unbacked_claim = (getattr(self, "_last_trace", None) or {}).get("unbacked_claim")
         try:
             # The task's asker goes with the post: an own agent it wakes inherits it (Q2). A
             # row stored before the asker was (D-g): its door's, or foreign for a group.
@@ -2016,6 +2059,7 @@ class DpcAgent:
                 agent_name=sender,
                 text=post_text,
                 **({"turn_end": turn_end} if turn_end else {}),
+                **({"unbacked_claim": unbacked_claim} if unbacked_claim else {}),
                 asker=relay,
             )
         except Exception as e:

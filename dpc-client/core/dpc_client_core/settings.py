@@ -268,6 +268,10 @@ _SEEDED_KEYS: Dict[tuple, tuple] = {
         '4096', 'Minimum Windows free commit in MiB (GlobalMemoryStatusEx) required before starting a local engine; 0 = disabled, ignored off Windows'),
     ('local_engines', 'min_free_cpu_cores'): (
         '1', 'Minimum free logical CPU cores (<50% load over a primed start window) required before starting a local engine; 0 = disabled'),
+    # Board card A-TURN-THAT-CLAIMS-A-COMPLETED-WRITE-AND-MADE-NO-TOOL-CALL-IS-DETECTABLE.
+    ('dpc_agent', 'unbacked_claim_return_round'): (
+        'true', "An agent answer that reports a job with an id nothing produced, in a turn that called "
+                "no tool, is withheld and the agent asked once more; false shows it at once with the mark"),
 }
 
 
@@ -839,6 +843,10 @@ class Settings:
         # Agent Telegram linking is now per-agent via ~/.dpc/agents/{id}/config.json.
         # Use the main [telegram] bot (same token) and link agents via the UI.
         # See docs/DPC_AGENT_TELEGRAM.md for migration guide.
+
+        self._config['dpc_agent'] = {
+            'unbacked_claim_return_round': _SEEDED_KEYS[('dpc_agent', 'unbacked_claim_return_round')][0]  # Withhold an answer reporting a job with an id nothing produced in a tool-less turn and ask once more; false = show it marked
+        }
 
         self._config['agent_chat'] = {
             'cc_display_name': 'CC'  # The name an external agent (Claude Code, ZCode or another harness) goes by in 1:1 agent chats without --as, and in groups where this node registered no tag (mentions match it)
@@ -1904,6 +1912,24 @@ class Settings:
         if text in ('0', 'false', 'no', 'off'):
             return False
         logger.warning("[music] auto_align_lyrics %r is not a boolean; using true", raw)
+        return True
+
+    def get_unbacked_claim_return_round(self) -> bool:
+        """`[dpc_agent] unbacked_claim_return_round`: whether an agent answer that reports a job
+        with an id nothing produced, in a turn that called no tool, gets one return round (loop
+        `run_llm_loop`); False shows it with the mark at once. Default True."""
+        default = _SEEDED_KEYS[('dpc_agent', 'unbacked_claim_return_round')][0]
+        try:
+            raw = self.get('dpc_agent', 'unbacked_claim_return_round', default)
+        except configparser.Error as e:
+            logger.warning("[dpc_agent] unbacked_claim_return_round is unreadable (%s); using %s", e, default)
+            return True
+        text = str(raw).strip().lower() if raw is not None else default
+        if text in ('1', 'true', 'yes', 'on'):
+            return True
+        if text in ('0', 'false', 'no', 'off'):
+            return False
+        logger.warning("[dpc_agent] unbacked_claim_return_round %r is not a boolean; using true", raw)
         return True
 
     def get_music_default_engine(self) -> str:

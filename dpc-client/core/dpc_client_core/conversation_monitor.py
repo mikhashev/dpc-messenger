@@ -820,6 +820,9 @@ class Message:
     # Outside every hash and never from the wire, like `speed_summary`: the Stop lines of
     # this node's own agent turn (add_message `stop_notes`).
     stop_notes: Optional[List[Dict[str, Any]]] = None
+    # Outside every hash and never from the wire, like `stop_notes`: this node's own agent
+    # answer reported actions its turn never performed (add_message `unbacked_claim`).
+    unbacked_claim: Optional[Dict[str, Any]] = None
     # Outside every hash and never from the wire, like `verification`: the
     # writer's kind as this node decided it at arrival — "external agent" for a
     # sender registered as an `ext:` agent of the group. Absent for everything
@@ -1041,6 +1044,7 @@ class ConversationMonitor:
                         mention_depth=getattr(message, "mention_depth", None),
                         speed_summary=getattr(message, "speed_summary", None),
                         stop_notes=getattr(message, "stop_notes", None),
+                        unbacked_claim=getattr(message, "unbacked_claim", None),
                         author_kind=getattr(message, "author_kind", None))
         logger.debug(f"Added message to history: role={role}, text_len={len(message.text)}")
 
@@ -2501,7 +2505,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                     speed_summary: Optional[Dict[str, Any]] = None,
                     stop_notes: Optional[List[Dict[str, Any]]] = None,
                     verification: Optional[str] = None,
-                    author_kind: Optional[str] = None):
+                    author_kind: Optional[str] = None,
+                    unbacked_claim: Optional[Dict[str, Any]] = None):
         """Add a message to the conversation history
 
         Args:
@@ -2531,6 +2536,9 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 text}]` (loop.py STOP_NOTE_KINDS), shown again in the finished
                 message's progress block. Local like `speed_summary`: set after the
                 hashes and the signature, never exported, never kept from a peer
+            unbacked_claim: `{claims, traces}` of an agent answer that reported actions in
+                a turn that made no tool call (loop trace `unbacked_claim`), drawn as a mark
+                under the answer. Local like `stop_notes`
             verification: The record's signature verdict, as the readers and the
                 UI know the word. An own record (no `signature_fields`) is marked
                 "own" — this node wrote it, so no signature was checked because
@@ -2685,6 +2693,9 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             message_dict["speed_summary"] = dict(speed_summary)
         if stop_notes:
             message_dict["stop_notes"] = [dict(n) for n in stop_notes if isinstance(n, dict)]
+        if unbacked_claim:
+            message_dict["unbacked_claim"] = {k: list(v) for k, v in dict(unbacked_claim).items()
+                                              if k in ("claims", "traces")}
 
         self.message_history.append(message_dict)
 
@@ -4884,6 +4895,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             # The strip is the storing node's own and unsigned: a peer's is not kept.
             checked.pop("speed_summary", None)
             checked.pop("stop_notes", None)
+            checked.pop("unbacked_claim", None)
             # So is a `file_verdict`, and it goes before anything reads it: the
             # merge into our own note below (`_drop_local_file_note`) took a
             # planted `verified` for a checked one and kept the peer's junk

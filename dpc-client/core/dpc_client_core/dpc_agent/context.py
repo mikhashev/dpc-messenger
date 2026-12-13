@@ -1250,6 +1250,7 @@ def build_llm_messages(
     owner_only_withheld: Optional[set] = None,
     open_groups: Optional[frozenset] = None,
     skill_visibility: Optional[str] = None,
+    previous_answer_note: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Build the full LLM message context for a task.
@@ -1310,6 +1311,9 @@ def build_llm_messages(
                           that user message when it was the current one. Replayed
                           byte-identically behind the message so the prompt stays a
                           pure append of the previous prompt (see sent_annotations.py).
+        previous_answer_note: The line about this agent's previous answer in this chat
+                          (`unbacked_claim.unbacked_claim_note`), first in this turn's
+                          tail; replayed with that tail like the rest of it.
 
     Returns:
         (messages, cap_info) tuple:
@@ -1437,6 +1441,8 @@ def build_llm_messages(
     # the first byte of this block (measured: lcp 20150 of 111797, f_keep 0.18, on
     # an agent's own next turn — the previous conversation was in the cache whole).
     turn_parts: List[str] = []
+    if previous_answer_note:
+        turn_parts.append(previous_answer_note)
     if recall_text:
         turn_parts.append(recall_text)
     turn_parts.append(

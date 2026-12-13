@@ -131,12 +131,12 @@ describe('the lines a record keeps', () => {
 describe('the finished message draws them', () => {
     it('the list gives the block the lines of its record and shows it for a turn with no tools', () => {
         expect(list).toContain('savedStopNotes={msg.stop_notes ?? []}');
-        expect(list).toMatch(/msg\.stop_notes && msg\.stop_notes\.length > 0\)\) && ownsToolCalls\(msg\)/);
+        expect(list).toMatch(/\(msg\.stop_notes && msg\.stop_notes\.length > 0\) \|\| msg\.unbacked_claim\) && ownsToolCalls\(msg\)/);
     });
 
     it('the block draws the saved lines with the same markup as the live ones, and is shown for them alone', () => {
         expect(panel).toContain('savedStopNotes = []');
-        expect(panel).toContain('{#if toolCalls.length > 0 || isLive || stopNotes.length > 0}');
+        expect(panel).toContain('{#if toolCalls.length > 0 || isLive || stopNotes.length > 0 || unbackedClaim}');
         expect(panel.match(/class="stop-notes"/g)?.length).toBe(1);
     });
 

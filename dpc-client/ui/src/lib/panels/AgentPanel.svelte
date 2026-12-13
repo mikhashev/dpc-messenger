@@ -354,8 +354,11 @@
   // DPC Agent streaming text — throttled chunk accumulation
   $effect(() => {
     if ($agentTextChunk) {
-      const { conversation_id, chunk } = $agentTextChunk;
-      if (isActiveChatConv(conversation_id)) {
+      const { conversation_id, chunk, reset } = $agentTextChunk;
+      if (isActiveChatConv(conversation_id) && reset) {
+        // The loop withdrew what it streamed (an answer that reported actions no tool performed).
+        clearAgentStreaming();
+      } else if (isActiveChatConv(conversation_id)) {
         streamingBuffer += chunk;
 
         // Throttle state updates — flush buffer to state every 100ms

@@ -937,6 +937,7 @@ class GroupTextHandler(MessageHandler):
                                                             asker=asker,
                                                             turn_end=trace.get("turn_end"),
                                                             stop_notes=stop_notes or None,
+                                                            unbacked_claim=trace.get("unbacked_claim"),
                                                             stopped_by=next((n.get("who") for n in stop_notes
                                                                              if n.get("who")), None))
         except Exception as e:

@@ -283,10 +283,18 @@ class DpcAgentManager:
 
         return new_agent
 
+    def _previous_answer_notes(self) -> Dict[str, str]:
+        """The per-conversation lines about an answer that reported actions its turn never
+        performed (DpcAgent._previous_answer_notes), one dict for every agent object of this
+        agent: a chat switched to another alias reads the line on the next turn, and one
+        switched back does not read a line already spent. In memory."""
+        return self.__dict__.setdefault("_unbacked_claim_notes", {})
+
     def _wire_alias_agent(self, agent: DpcAgent, provider_alias: str) -> None:
         """Give a per-alias agent what the default agent has for scheduled tasks:
         the one queue, the alias its tasks wake on, and the run's chat progress,
         Stop and Telegram delivery (the default agent's wiring is in start())."""
+        agent._unbacked_claim_notes = self._previous_answer_notes()
         if self._agent is not None:
             agent.queue = self._agent.queue
         agent._wake_alias = provider_alias
@@ -415,6 +423,7 @@ class DpcAgentManager:
         # start takes this queue now.
         self._agent._task_agent_for = self._agent_for_task
         self._agent._task_notice_fn = self._post_task_notice
+        self._agent._unbacked_claim_notes = self._previous_answer_notes()
         for alias, cached in self._agents.items():
             self._wire_alias_agent(cached, alias)
 
@@ -1616,6 +1625,10 @@ class DpcAgentManager:
                 # Note: We do NOT call on_stream_chunk here to avoid callback chain issues
                 # The broadcast above is sufficient for UI updates
 
+            async def discard_stream(conv_id: str):
+                del _stream_chunks[:]
+                await self._broadcast_stream_reset(conv_id)
+
             # Phase 3: Get provider-specific agent if agent_llm_provider is specified
             agent = self._get_or_create_agent_for_provider(agent_llm_provider) if agent_llm_provider else self.agent
             self._apply_media_aliases(agent)
@@ -1674,6 +1687,7 @@ class DpcAgentManager:
                     conversation_id=conversation_id,
                     emit_progress=emit_progress_with_context,
                     on_stream_chunk=emit_stream_chunk,
+                    on_stream_discard=discard_stream,
                     session_state=session_state,
                     conversation_monitor=monitor,  # For knowledge extraction tool
                     task_id=task_id,  # Unique per-message ID for event logging
@@ -1914,6 +1928,7 @@ class DpcAgentManager:
             message_source=message_source,
             speed_summary=trace.get("speed_summary"),
             stop_notes=stop_notes or None,
+            unbacked_claim=trace.get("unbacked_claim"),
             attachments=list(attachments) if attachments else None,
         )
         monitor.save_history()
@@ -1959,6 +1974,21 @@ class DpcAgentManager:
                 })
         except Exception as e:
             log.debug(f"Failed to emit text chunk: {e}")
+
+    async def _broadcast_stream_reset(self, conversation_id: str) -> None:
+        """Tell the UI that the text streamed so far in this turn is withdrawn: the
+        agent_text_chunk event with `reset` and no chunk (loop `on_stream_discard`)."""
+        try:
+            local_api = getattr(self.service, "local_api", None)
+            if local_api and hasattr(local_api, "broadcast_event"):
+                await local_api.broadcast_event("agent_text_chunk", {
+                    "conversation_id": conversation_id,
+                    "chunk": "",
+                    "reset": True,
+                    "ts": utc_now_iso(),
+                })
+        except Exception as e:
+            log.debug(f"Failed to emit the stream reset: {e}")
 
     @contextlib.asynccontextmanager
     async def _task_progress_scope(self, conversation_id: str, run: Optional[Dict[str, Any]] = None):
@@ -2070,6 +2100,10 @@ class DpcAgentManager:
             streamed.append(chunk)
             await self._broadcast_text_chunk(chunk, conv_id)
 
+        async def discard_stream(conv_id: str):
+            del streamed[:]
+            await self._broadcast_stream_reset(conv_id)
+
         interrupt_ev = asyncio.Event()
         kill_ev = asyncio.Event()
         self._interrupt_events[conversation_id] = interrupt_ev
@@ -2079,6 +2113,7 @@ class DpcAgentManager:
             live_kwargs: Dict[str, Any] = {
                 "emit_progress": emit_progress_with_context,
                 "on_stream_chunk": emit_stream_chunk,
+                "on_stream_discard": discard_stream,
                 "stop_event": interrupt_ev,
                 "kill_event": kill_ev,
                 "reasoning_effort": reasoning_effort,

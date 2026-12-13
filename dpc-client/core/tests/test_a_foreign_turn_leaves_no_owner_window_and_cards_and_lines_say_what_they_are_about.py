@@ -101,7 +101,7 @@ def test_a_foreign_turn_with_no_window_starts_nothing(tmp_path, sessions):
 
 def test_the_loop_ends_every_turn_through_the_foreign_turn_check():
     import inspect
-    source = inspect.getsource(agent_loop.run_llm_loop)
+    source = inspect.getsource(agent_loop._run_llm_loop)
     assert "_end_foreign_turn(" in source
 
 
