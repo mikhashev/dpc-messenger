@@ -1789,21 +1789,28 @@ class ContextFirewall:
             return profiles[profile_name].copy()
         return None
 
-    def get_agent_permissions_summary(self, agent_id: str = "agent_001") -> Dict[str, Any]:
+    def get_agent_permissions_summary(self, agent_id: Optional[str] = "agent_001") -> Dict[str, Any]:
         """
         Get a complete permissions summary for an agent — for UI transparency.
 
-        Returns all access paths, tools, and capabilities so the user can see
-        exactly what the agent has access to.
+        Every field is read the way enforcement reads it for this profile: the
+        profile's own value, else the global dpc_agent block. An empty id or
+        "default" is the node's default profile (the global block itself): it has
+        no agent folder, so agent_root is None.
 
         Args:
-            agent_id: Agent identifier (e.g., "agent_001")
+            agent_id: Agent identifier (e.g. "agent_001"), or ""/"default" for the node default
 
         Returns:
-            Dict with sandbox_paths, tools, capabilities, and archive_access
+            Dict with scope, sandbox_paths, tools, capabilities, and archive_access
         """
-        # Determine which tool set to use (per-profile or global)
-        allowed_tools = self.get_allowed_agent_tools_for_profile(agent_id)
+        is_default = not agent_id or agent_id == "default"
+        profile = None if is_default else agent_id
+
+        if profile is None:
+            allowed_tools = self.get_allowed_agent_tools()
+        else:
+            allowed_tools = self.get_allowed_agent_tools_for_profile(profile)
 
         # Categorize tools
         from .dpc_agent.tools.registry import CORE_TOOL_NAMES, RESTRICTED_TOOL_NAMES
@@ -1811,14 +1818,31 @@ class ContextFirewall:
         restricted_enabled = sorted(allowed_tools & RESTRICTED_TOOL_NAMES)
         other_enabled = sorted(allowed_tools - CORE_TOOL_NAMES - RESTRICTED_TOOL_NAMES)
 
+        # The paths the sandbox check itself uses (is_extended_path_allowed).
+        ext = self.get_extended_paths(profile_name=profile)
+
+        def _ctx(context_type: str) -> bool:
+            # The check enforcement runs; the node default is asked as the global block,
+            # without can_agent_access_context's missing-profile warning.
+            if profile is None and self.dpc_agent_enabled:
+                return {
+                    "personal": self.dpc_agent_personal_context_access,
+                    "device": self.dpc_agent_device_context_access,
+                    "knowledge": self.dpc_agent_human_knowledge_access,
+                }[context_type]
+            return self.can_agent_access_context(context_type, profile_name=profile) if profile else False
+
         from dpc_protocol.paths import dpc_home
         return {
-            "agent_id": agent_id,
-            "enabled": self.dpc_agent_enabled,
+            "agent_id": "default" if is_default else agent_id,
+            "scope": "node_default" if is_default else "agent",
+            "enabled": self.dpc_agent_enabled if is_default else self.get_agent_enabled(profile),
             "sandbox_paths": {
-                "agent_root": str(dpc_home() / "agents" / agent_id),
-                "read_only": self.sandbox_read_only_paths,
-                "read_write": self.sandbox_read_write_paths,
+                "agent_root": None if is_default else str(dpc_home() / "agents" / agent_id),
+                "read_only": ext["read_only"],
+                "read_write": ext["read_write"],
+                "extended_read_enabled": self.get_extended_read_enabled(profile),
+                "extended_write_enabled": self.get_extended_write_enabled(profile),
             },
             "tools": {
                 "core_enabled": core_enabled,
@@ -1827,11 +1851,12 @@ class ContextFirewall:
                 "other_enabled": other_enabled,
             },
             "capabilities": {
-                "personal_context_access": self.dpc_agent_personal_context_access,
-                "device_context_access": self.dpc_agent_device_context_access,
-                "human_knowledge_access": self.dpc_agent_human_knowledge_access,
+                "personal_context_access": _ctx("personal"),
+                "device_context_access": _ctx("device"),
+                "human_knowledge_access": _ctx("knowledge"),
             },
-            "archive_access": True,  # read_session_archive is a core tool, always available
+            # read_session_archive is a core tool: open exactly when the tool set holds it.
+            "archive_access": "read_session_archive" in allowed_tools,
         }
 
     def get_allowed_agent_tools_for_profile(self, profile_name: str) -> Set[str]:

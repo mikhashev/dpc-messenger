@@ -11,6 +11,7 @@
   import { openPath } from '@tauri-apps/plugin-opener';
   import { onMount } from 'svelte';
   import { appendPickedPath } from '$lib/utils/pathList';
+  import { summaryAgentKey, replyIsForSelectedAgent, summaryIsStale } from '$lib/utils/permissionsSummaryReply';
 
   export let displaySettings: any = null;  // Settings for display mode
   export let editSettings: any = null;     // Settings for edit mode (bindable)
@@ -490,27 +491,40 @@
   let permissionsSummary: any = null;
   let permissionsLoading = false;
   let permissionsExpanded = false;
+  // The agent the held summary was loaded for ('' = the node default), and the one
+  // a request is in flight for; a reply for another agent than the selected is dropped.
+  let permissionsLoadedFor: string | null = null;
+  let permissionsRequestedFor: string | null = null;
 
   async function loadPermissionsSummary() {
-    if (permissionsSummary || permissionsLoading) return;
+    const requestedFor = summaryAgentKey(conversationId);
+    if (permissionsLoading && permissionsRequestedFor === requestedFor) return;
     permissionsLoading = true;
+    permissionsRequestedFor = requestedFor;
+    permissionsSummary = null;
     try {
-      const agentId = conversationId || 'agent_001';
-      const result = await sendCommand('get_agent_permissions', { agent_id: agentId });
-      if (result.status === 'ok') {
-        permissionsSummary = result;
+      const result = await sendCommand('get_agent_permissions', { agent_id: requestedFor });
+      if (replyIsForSelectedAgent(requestedFor, conversationId)) {
+        if (result.status === 'ok') {
+          permissionsSummary = result;
+          permissionsLoadedFor = requestedFor;
+        }
       }
     } catch (e) {
       console.error('Failed to load permissions summary:', e);
     }
-    permissionsLoading = false;
+    if (permissionsRequestedFor === requestedFor) {
+      permissionsLoading = false;
+    }
   }
 
   function togglePermissions() {
     permissionsExpanded = !permissionsExpanded;
-    if (permissionsExpanded && !permissionsSummary) {
-      loadPermissionsSummary();
-    }
+  }
+
+  // Load when the block opens, and again when another agent is selected while it is open.
+  $: if (permissionsExpanded && summaryIsStale(permissionsLoadedFor, conversationId)) {
+    loadPermissionsSummary();
   }
 
   // Derived: near-limit warning threshold.
@@ -608,8 +622,13 @@
           {:else if permissionsSummary}
             <div class="permissions-summary">
               <div class="perm-group">
-                <strong>Agent Root:</strong>
-                <code class="perm-path">{permissionsSummary.sandbox_paths?.agent_root || '~/.dpc/agents/agent_001'}</code>
+                {#if permissionsSummary.sandbox_paths?.agent_root}
+                  <strong>Agent Root:</strong>
+                  <code class="perm-path">{permissionsSummary.sandbox_paths.agent_root}</code>
+                {:else}
+                  <strong>Node default profile</strong>
+                  <span class="help-text-small">no agent folder; the settings every agent without its own inherits</span>
+                {/if}
               </div>
 
               {#if permissionsSummary.sandbox_paths?.read_only?.length > 0}
