@@ -45,6 +45,7 @@ export interface MusicRequest {
 export interface MusicJob {
     id: string;
     type: string;
+    media_kind?: 'audio' | 'image' | 'video' | string | null;
     state: JobState | string;
     state_reason?: string | null;
     progress?: number;
@@ -419,18 +420,92 @@ export function jobStateText(job: MusicJob): string {
     }
 }
 
-/** The job's request title, else the style it was made with, cut for a row. */
-export function jobTitle(job: MusicJob, limit = 70): string {
-    const reqTitle = typeof job.request?.title === 'string'
-        ? job.request.title.replace(/\s+/g, ' ').trim()
-        : '';
-    if (reqTitle) {
-        return reqTitle.length > limit ? `${reqTitle.slice(0, limit - 1)}…` : reqTitle;
+/** Job types from `job_schemas.JOB_TYPES` that are analysis-only and never listed in Create. */
+const NON_CREATE_JOB_TYPES = new Set(['transcribe', 'qc']);
+/** Fallback song/edit types (`job_schemas.NEW_TRACK_TYPES` + `'edit'`) while capabilities are unloaded. */
+const FALLBACK_LISTED_JOB_TYPES = new Set([
+    'generate_from_text',
+    'edit',
+    'generate_similar',
+    'cover',
+    'generate_from_lyrics',
+    'generate_from_melody',
+    'voice_clone',
+]);
+
+/** Whether a job belongs in the Music Create jobs list, derived from `caps.job_types` when loaded. */
+export function isListedMusicJob(
+    job: Pick<MusicJob, 'type' | 'media_kind'>,
+    caps?: MusicCapabilities | null,
+): boolean {
+    if (job.media_kind && job.media_kind !== 'audio') return false;
+    if (NON_CREATE_JOB_TYPES.has(job.type)) return false;
+    if (caps?.job_types && typeof caps.job_types === 'object' && Object.keys(caps.job_types).length > 0) {
+        return Object.prototype.hasOwnProperty.call(caps.job_types, job.type);
     }
-    const style = String((job.type === 'edit' ? job.prompt : null) ?? job.params?.style ?? job.prompt ?? '')
-        .replace(/\s+/g, ' ').trim();
-    if (!style) return job.id;
-    return style.length > limit ? `${style.slice(0, limit - 1)}…` : style;
+    return FALLBACK_LISTED_JOB_TYPES.has(job.type);
+}
+
+function cleanText(value: unknown): string {
+    return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+}
+
+function firstText(...values: unknown[]): string {
+    for (const v of values) {
+        const s = cleanText(v);
+        if (s) return s;
+    }
+    return '';
+}
+
+/** Full unclipped title for a music job (used for hover tooltips and clipped by `jobTitle`). */
+export function jobFullTitle(job: Pick<MusicJob, 'id' | 'type' | 'prompt' | 'params' | 'request'>): string {
+    const title = job.type === 'edit'
+        ? firstText(job.request?.title, job.prompt, job.params?.style, job.params?.caption)
+        : firstText(
+            job.request?.title,
+            job.params?.style,
+            job.params?.caption,
+            job.params?.source_caption,
+            job.params?.source_title,
+            job.prompt,
+        );
+    return title || job.id;
+}
+
+/** The job's request title, else the style/caption it was made with, cut for a row. */
+export function jobTitle(job: MusicJob, limit = 70): string {
+    const text = jobFullTitle(job);
+    if (text === job.id) return job.id;
+    return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+}
+
+function formatJobSeconds(seconds: unknown): string | null {
+    if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return null;
+    return seconds >= 1 ? `${Math.round(seconds)} s` : `${Number(seconds.toFixed(1))} s`;
+}
+
+/** Formatted target length for a job row (cover falls back to its source length, never `? s`). */
+export function jobDurationText(job: Pick<MusicJob, 'type' | 'params'>): string {
+    const d = formatJobSeconds(job.params?.duration_s);
+    if (d) return d;
+    if (job.type === 'cover') return formatJobSeconds(job.params?.source_duration_s) ?? 'source length';
+    return '? s';
+}
+
+/** Short label for non-default song job types in a row, or '' for `generate_from_text` and `edit`. */
+export function jobTypeLabel(job: Pick<MusicJob, 'type'>): string {
+    switch (job.type) {
+        case 'generate_similar': return 'Same style';
+        case 'cover': return 'Cover';
+        case 'generate_from_lyrics': return 'From lyrics';
+        case 'generate_from_text':
+        case 'edit':
+        case '':
+            return '';
+        default:
+            return job.type.replace(/_/g, ' ');
+    }
 }
 
 // -- the event -> jobs reducer ----------------------------------------------------

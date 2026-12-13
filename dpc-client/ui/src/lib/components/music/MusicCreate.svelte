@@ -53,8 +53,11 @@
     fromTextSupport,
     instrumentalChoiceText,
     isActive,
+    jobDurationText,
+    jobFullTitle,
     jobStateText,
     jobTitle,
+    jobTypeLabel,
     jobVoiceName,
     limitsFrom,
     shortCapWarning,
@@ -754,7 +757,7 @@
         {@const holders = cardHolders(job)}
         <li class="row job" class:current={job.id === $musicReviewJobId} class:failed={job.state === 'failed' || job.state === 'unsupported'}>
           <div class="job-main">
-            <span class="track-title" title={job.params?.style ?? ''}>{jobTitle(job)}</span>
+            <span class="track-title" title={jobFullTitle(job)}>{jobTitle(job)}</span>
             <span class="muted tiny job-state" role="status" aria-live="polite">{jobStateText(job)}</span>
             {#if job.state === 'running'}
               <progress class="job-progress" max="1" value={job.progress ?? 0} aria-label="Progress of {jobTitle(job, 40)}"></progress>
@@ -762,7 +765,7 @@
             {#if job.type === 'edit'}
               <span class="muted tiny">{editJobLine(job)} · {new Date(job.created_at).toLocaleString()}</span>
             {:else}
-              <span class="muted tiny">{job.params?.engine === 'yue2' ? 'YuE2' : 'ACE-Step'}{job.compute ? ` ${jobNodeText(job, caps)}` : ''} · {job.params?.variants ?? '?'} × {job.params?.duration_s ?? '?'} s{job.params?.seed != null ? ` · seed ${job.params.seed}` : ''}{jobVoiceName(job) ? ` · voice ${jobVoiceName(job)}` : ''} · {new Date(job.created_at).toLocaleString()}</span>
+              <span class="muted tiny">{jobTypeLabel(job) ? `${jobTypeLabel(job)} · ` : ''}{job.params?.engine === 'yue2' ? 'YuE2' : 'ACE-Step'}{job.compute ? ` ${jobNodeText(job, caps)}` : ''} · {job.params?.variants ?? '?'} × {jobDurationText(job)}{job.params?.seed != null ? ` · seed ${job.params.seed}` : ''}{jobVoiceName(job) ? ` · voice ${jobVoiceName(job)}` : ''} · {new Date(job.created_at).toLocaleString()}</span>
             {/if}
             {#if job.engine_choice?.reason}<span class="muted tiny">{job.engine_choice.reason}</span>{/if}
           </div>

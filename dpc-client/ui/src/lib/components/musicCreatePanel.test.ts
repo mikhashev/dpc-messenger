@@ -126,3 +126,17 @@ describe('the tutorial link is readable on the dark card', () => {
         expect(create).toContain('color: #58a6ff;');
     });
 });
+
+describe('Create lists every song job type from the schema and renders caption and cover length', () => {
+    it('uses isListedMusicJob instead of a hardcoded FROM_TEXT+EDIT set', () => {
+        expect(jobs).toContain('isListedMusicJob(');
+        expect(jobs).not.toContain('LISTED_TYPES');
+    });
+
+    it('renders jobFullTitle hover tooltip, jobTypeLabel, and jobDurationText (not params?.duration_s ?? "?")', () => {
+        expect(create).toContain('title={jobFullTitle(job)}');
+        expect(create).toContain('jobTypeLabel(job)');
+        expect(create).toContain('jobDurationText(job)');
+        expect(create).not.toContain("job.params?.duration_s ?? '?'");
+    });
+});

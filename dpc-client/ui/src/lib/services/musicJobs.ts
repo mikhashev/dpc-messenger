@@ -57,6 +57,7 @@ import {
     askAgain,
     emptyFromTextForm,
     engineKeyOf,
+    isListedMusicJob,
     jobsToPoll,
     mergeJobs,
     reduceMusicEvent,
@@ -77,8 +78,6 @@ import { loadMusicLibrary, noteTracksHidden } from '$lib/services/music';
 
 export const FROM_TEXT = 'generate_from_text';
 export const EDIT = 'edit';
-/** The job types the Create panel lists: songs from text and region edits. */
-const LISTED_TYPES = new Set([FROM_TEXT, EDIT]);
 
 export type JobsStatus = 'idle' | 'loading' | 'ready' | 'unavailable' | 'error';
 
@@ -169,7 +168,8 @@ function refreshCapabilitiesSoon(): void {
 export function noteMusicEvent(event: string, payload: any): void {
     const s = get(musicJobs);
     if (event === 'music_job_updated' && payload?.job?.id) {
-        putJob(payload.job as MusicJob);
+        const job = payload.job as MusicJob;
+        if (isListedMusicJob(job, s.capabilities)) putJob(job);
         return;
     }
     const next = reduceMusicEvent({ jobs: s.jobs, engine: s.engine, engines: s.engines }, event, payload);
@@ -253,9 +253,9 @@ export async function loadMusicJobs(): Promise<void> {
         musicJobs.update(x => ({ ...x, ...failure(bad) }));
         return;
     }
-    const list = ((jobs as any).data.jobs as MusicJob[]).filter(j => LISTED_TYPES.has(j.type));
-    for (const j of list) seen(j.id);
     const nextCaps = (caps as any).data.capabilities ?? null;
+    const list = ((jobs as any).data.jobs as MusicJob[]).filter(j => isListedMusicJob(j, nextCaps));
+    for (const j of list) seen(j.id);
     musicJobs.update(x => ({
         ...x,
         status: 'ready',

@@ -31,8 +31,13 @@ import {
     formFieldOf,
     formatDb,
     fromTextSupport,
+    isListedMusicJob,
+    jobDurationText,
+    jobFullTitle,
     jobIsNewer,
     jobStateText,
+    jobTitle,
+    jobTypeLabel,
     jobsToPoll,
     levelMatch,
     LEVEL_MATCH_EPSILON_DB,
@@ -802,5 +807,90 @@ describe('Create on another node (ADR-054 S2)', () => {
         expect(remoteInstrumentalText({ instrumental: true }, none, NODE)).toContain('refused');
         expect(jobNodeText({ compute: { kind: 'remote_node', node_id: NODE } }, caps)).toBe('on node Studio box');
         expect(jobNodeText({ compute: null }, caps)).toBe('');
+    });
+});
+
+describe('Create lists every song and edit job type (not just generate_from_text and edit)', () => {
+    const schemaCaps: MusicCapabilities = {
+        job_types: {
+            edit: { status: 'supported', reason: '' },
+            generate_similar: { status: 'supported', reason: '' },
+            cover: { status: 'supported', reason: '' },
+            generate_from_lyrics: { status: 'supported', reason: '' },
+            transcribe: { status: 'planned', reason: '' },
+            qc: { status: 'planned', reason: '' },
+            generate_from_melody: { status: 'planned', reason: '' },
+            voice_clone: { status: 'unsupported', reason: '' },
+            generate_from_text: { status: 'supported', reason: '' },
+        },
+    };
+
+    it('derives listed types from capabilities.job_types while excluding analysis-only types and non-audio media_kind', () => {
+        for (const t of ['generate_from_text', 'edit', 'generate_similar', 'cover', 'generate_from_lyrics', 'generate_from_melody', 'voice_clone']) {
+            expect(isListedMusicJob({ type: t }, schemaCaps)).toBe(true);
+            expect(isListedMusicJob({ type: t, media_kind: 'audio' }, schemaCaps)).toBe(true);
+        }
+        // Future song job types advertised by capabilities.job_types are listed without another hand list.
+        expect(isListedMusicJob({ type: 'future_song_type' }, {
+            job_types: { ...schemaCaps.job_types, future_song_type: { status: 'supported', reason: '' } },
+        })).toBe(true);
+        // Analysis-only types and non-audio workflow jobs stay out of Create.
+        expect(isListedMusicJob({ type: 'transcribe' }, schemaCaps)).toBe(false);
+        expect(isListedMusicJob({ type: 'qc' }, schemaCaps)).toBe(false);
+        expect(isListedMusicJob({ type: 'generate_from_workflow', media_kind: 'video' }, schemaCaps)).toBe(false);
+        expect(isListedMusicJob({ type: 'generate_from_text', media_kind: 'image' }, schemaCaps)).toBe(false);
+    });
+
+    it('falls back cleanly when capabilities or job_types are unloaded', () => {
+        for (const caps of [null, undefined, {} as MusicCapabilities, { job_types: {} }]) {
+            expect(isListedMusicJob({ type: 'generate_similar' }, caps)).toBe(true);
+            expect(isListedMusicJob({ type: 'cover' }, caps)).toBe(true);
+            expect(isListedMusicJob({ type: 'generate_from_lyrics' }, caps)).toBe(true);
+            expect(isListedMusicJob({ type: 'edit' }, caps)).toBe(true);
+            expect(isListedMusicJob({ type: 'transcribe' }, caps)).toBe(false);
+            expect(isListedMusicJob({ type: 'qc' }, caps)).toBe(false);
+            expect(isListedMusicJob({ type: 'generate_from_workflow' }, caps)).toBe(false);
+            expect(isListedMusicJob({ type: 'generate_similar', media_kind: 'video' }, caps)).toBe(false);
+        }
+    });
+
+    it('reads params.caption and describer fallbacks in jobTitle / jobFullTitle and clips only jobTitle', () => {
+        const longCaption = 'midnight bossa nova guitars with warm analog tape saturation and brushed drums across the bridge';
+        const coverJob = job({
+            type: 'cover',
+            params: { caption: longCaption, source_title: 'Original Song', variants: 2 },
+            prompt: null,
+        });
+        expect(jobFullTitle(coverJob)).toBe(longCaption);
+        expect(jobTitle(coverJob, 40)).toBe(`${longCaption.slice(0, 39)}…`);
+
+        // Empty caption (valid for same style on YuE2 when describer fills it) falls through to source_caption / source_title.
+        expect(jobTitle(job({
+            type: 'generate_similar',
+            params: { caption: '   ', source_caption: 'dreamy synthwave', source_title: 'Night Drive' },
+        }))).toBe('dreamy synthwave');
+        expect(jobTitle(job({
+            type: 'generate_similar',
+            params: { caption: '', source_title: 'Night Drive' },
+        }))).toBe('Night Drive');
+
+        // Edit preserves request.title -> prompt -> params.style/caption -> id.
+        expect(jobTitle(job({ type: 'edit', prompt: 'fix vocal click', params: { caption: 'ignored' } }))).toBe('fix vocal click');
+        expect(jobTitle(job({ type: 'generate_from_lyrics', params: {}, prompt: null }))).toBe('job_0000000000000001');
+    });
+
+    it('formats cover duration without "2 × ? s" and labels non-default song types', () => {
+        expect(jobDurationText({ type: 'cover', params: { duration_s: 183.427, variants: 2 } })).toBe('183 s');
+        expect(jobDurationText({ type: 'cover', params: { source_duration_s: 201.6, variants: 2 } })).toBe('202 s');
+        expect(jobDurationText({ type: 'cover', params: { variants: 2 } })).toBe('source length');
+        expect(jobDurationText({ type: 'generate_from_text', params: { duration_s: 0.5 } })).toBe('0.5 s');
+        expect(jobDurationText({ type: 'generate_similar', params: { duration_s: 120 } })).toBe('120 s');
+        expect(jobDurationText({ type: 'generate_from_text', params: {} })).toBe('? s');
+
+        expect(jobTypeLabel({ type: 'generate_similar' })).toBe('Same style');
+        expect(jobTypeLabel({ type: 'cover' })).toBe('Cover');
+        expect(jobTypeLabel({ type: 'generate_from_lyrics' })).toBe('From lyrics');
+        expect(jobTypeLabel({ type: 'generate_from_text' })).toBe('');
+        expect(jobTypeLabel({ type: 'edit' })).toBe('');
     });
 });
