@@ -181,7 +181,6 @@
           'general',
           50.0, 200,
           target.computeHost,
-          target.contextWindow,
           selectedRetrievalVector,
           selectedRetrievalText,
         );

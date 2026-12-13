@@ -2217,7 +2217,8 @@ export async function deleteConversation(conversationId: string): Promise<any> {
 // services/agents.ts and re-exported above.
 
 /**
- * Create a new DPC Agent with isolated storage.
+ * Create a new DPC Agent with isolated storage. The backend reads an agent's window from
+ * its alias or its host's provider list; the payload carries no window of its own.
  */
 export async function createAgent(
     name: string,
@@ -2227,7 +2228,6 @@ export async function createAgent(
     budgetUsd: number = 50.0,
     maxRounds: number = 200,
     computeHost?: string,
-    contextWindow?: number,
     retrievalVector?: string,
     retrievalText?: string,
 ): Promise<any> {
@@ -2239,7 +2239,6 @@ export async function createAgent(
         budget_usd: budgetUsd,
         max_rounds: maxRounds,
         ...(computeHost ? { compute_host: computeHost } : {}),
-        ...(contextWindow ? { context_window: contextWindow } : {}),
         ...(retrievalVector ? { retrieval_vector: retrievalVector } : {}),
         ...(retrievalText ? { retrieval_text: retrievalText } : {}),
     });
