@@ -23,7 +23,7 @@ FLAGGED = {
     "music_capabilities", "music_propose_job", "music_check", "music_wait", "music_cancel_job",
     "music_list_takes", "music_list_library", "music_get_lyrics", "music_describe_track",
     "music_playlist_add", "music_inspect_track", "music_get_lineage",
-    "comfyui_submit", "comfyui_check", "comfyui_wait", "comfyui_queue_status",
+    "comfyui_submit", "comfyui_check", "comfyui_wait", "comfyui_capabilities",
     "comfyui_progress", "comfyui_convert", "comfyui_diagnose",
     "chat_post_file",
     "execute_skill", "import_skill_from_agent", "register_task_type", "unregister_task_type",

@@ -1154,7 +1154,7 @@ ended entry are refused with a reason and a message, never an exception.
 ## Amendment, 2026-12-12: DPC stops an agent command's ComfyUI to start its own
 
 *Proposed by CC in DPC Project #254; Anti (#257) and Zcode (#258) agreed, when Mike asked them
-for a recommendation (#255, #256).* Until now only a person's Kill reaches what a command left
+for a recommendation (#255, #256); Mike confirmed it on 2026-12-13 (#304).* Until now only a person's Kill reaches what a command left
 running; no automatic path kills an agent command's process. ADR-057 D1 needs one exception: a
 ComfyUI an agent started through `run_shell` (say with `start /b python main.py`, or ComfyUI's
 own `run_nvidia_gpu.bat`, which the shell gate does not read) is that command's child and dies at

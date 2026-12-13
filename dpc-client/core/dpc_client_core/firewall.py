@@ -90,13 +90,20 @@ def _is_tool_key(name: str) -> bool:
     return not name.startswith('_') and not name.endswith(TOOL_SETTING_SUFFIXES)
 
 
+# A removed tool -> the tool that took it in. At start its value in each `tools` block is
+# carried to that tool when the block does not name it yet, before the prune drops the old key,
+# so an agent keeps what the person allowed (ADR-057 D4).
+REPLACED_TOOLS = {
+    'comfyui_queue_status': 'comfyui_capabilities',  # ADR-057 S2a
+}
+
 # Tool names that are no longer registered but are still accepted in config:
 # older keys that the loader maps onto the tools that replaced them.
 LEGACY_TOOL_ALIASES = frozenset({
     'repo_read', 'repo_write_commit', 'drive_read', 'drive_write',
     'extended_path_read', 'extended_path_write',
     'repo_list', 'drive_list', 'extended_path_list',
-})
+}) | frozenset(REPLACED_TOOLS)
 
 _known_tool_names_cache: Optional[Set[str]] = None
 
@@ -1140,6 +1147,30 @@ class ContextFirewall:
         value = read(self.rules.get('dpc_agent'))
         return default if value is None else value
 
+    def _carry_replaced_tool_values(self, registry_defaults: Dict[str, bool]) -> bool:
+        """Give each tool in `REPLACED_TOOLS` the value its removed name has in every `tools`
+        block (global and per profile) that does not name it yet; a value already there wins.
+        Runs before the seed, which would give it the registry default, and before the prune,
+        which drops the old key. Returns True iff self.rules was modified."""
+        modified = False
+
+        def carry(tools: Dict[str, Any], where: str) -> None:
+            nonlocal modified
+            for old, new in REPLACED_TOOLS.items():
+                if old in tools and new not in tools and new in registry_defaults:
+                    tools[new] = tools[old]
+                    modified = True
+                    logger.info("Carried %s.%s=%s to %s", where, old, tools[old], new)
+
+        dpc_agent = self.rules.get('dpc_agent')
+        if isinstance(dpc_agent, dict) and isinstance(dpc_agent.get('tools'), dict):
+            carry(dpc_agent['tools'], 'dpc_agent.tools')
+        profiles = self.rules.get('agent_profiles')
+        for profile_name, profile in (profiles.items() if isinstance(profiles, dict) else ()):
+            if isinstance(profile, dict) and isinstance(profile.get('tools'), dict):
+                carry(profile['tools'], f'agent_profiles.{profile_name}.tools')
+        return modified
+
     def _prune_dead_tool_keys(self, registry_defaults: Dict[str, bool],
                               load_failures: int) -> bool:
         """Drop keys from every `tools` block that name no registered tool.
@@ -1253,6 +1284,7 @@ class ContextFirewall:
         # including whether any module failed to import.
         registry_defaults, load_failures = self._get_registered_tool_defaults()
         changed = self._migrate_tool_settings_out_of_tools()
+        changed = self._carry_replaced_tool_values(registry_defaults) or changed
         changed = self._seed_missing_tools_into_rules(registry_defaults) or changed
         changed = self._prune_dead_tool_keys(registry_defaults, load_failures) or changed
         if changed:

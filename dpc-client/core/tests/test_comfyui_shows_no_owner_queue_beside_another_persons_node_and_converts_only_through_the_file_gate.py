@@ -2,7 +2,7 @@
 
 ADR-049 Decision 9: while a node that is not one of the owner's is in the room, the owner's
 ComfyUI queue, history and server log are not shown, whoever asks: comfyui_check,
-comfyui_wait, comfyui_queue_status and comfyui_diagnose refuse, except check, wait and
+comfyui_wait, comfyui_capabilities and comfyui_diagnose refuse, except check, wait and
 diagnose on a job this agent started in this chat; diagnose then leaves the server log out.
 comfyui_progress shows only the running job of this chat there (Mike #150).
 
@@ -63,7 +63,7 @@ def _job(prompt_id, agent_id="agent_ark", conversation_id=GID):
 CLOSED = {
     "comfyui_check": {"prompt_id": "p-owner"},
     "comfyui_wait": {"prompt_id": "p-owner"},
-    "comfyui_queue_status": {},
+    "comfyui_capabilities": {},
     "comfyui_diagnose": {},
 }
 
@@ -101,14 +101,14 @@ def test_a_job_of_another_chat_agent_or_server_stays_closed(tmp_path, jobs, job,
 
 def test_the_queue_stays_closed_even_with_a_job_of_this_chat(tmp_path, jobs):
     jobs["p-here"] = _job("p-here")
-    result = comfyui.comfyui_queue_status(_room_ctx(tmp_path, [ME, FRIEND]))
+    result = comfyui.comfyui_capabilities(_room_ctx(tmp_path, [ME, FRIEND]))
     assert result.startswith("⚠️") and ROOM in result
 
 
 def test_the_card_is_not_raised_for_what_the_room_closes(tmp_path, jobs):
     from dpc_client_core.dpc_agent.owner_approval import Refuse
     ctx = _room_ctx(tmp_path, [ME, FRIEND])
-    verdict = comfyui._comfyui_approval("comfyui_queue_status")(ctx, {})
+    verdict = comfyui._comfyui_approval("comfyui_capabilities")(ctx, {})
     assert isinstance(verdict, Refuse) and ROOM in verdict.text
     assert not isinstance(comfyui._comfyui_approval("comfyui_progress")(ctx, {}), Refuse)
 

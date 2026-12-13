@@ -4,12 +4,16 @@ This document answers the agent's own question "how do I make an image or a vide
 owner's question "what do I have to switch on?". The agent can read this file directly.
 
 ComfyUI is a node-graph image and video generator that runs as its own program on the owner's
-machine. DPC does not start, stop or install it: the owner runs it (at the address set for this
-node, `[comfyui] api_url`, `http://127.0.0.1:8188` by default), and the agent drives it through
-seven `comfyui_*` tools. Video is made the same way as an image, by a workflow that saves a video;
-there is no separate video tool.
+machine, at the address set for this node (`[comfyui] api_url`, `http://127.0.0.1:8188` by
+default). DPC does not install it. When the owner has set its install in Settings, DPC starts it
+on an agent's first ComfyUI call and stops it when idle
+([ADR-057](../decisions/057-comfyui-is-driven-for-an-agent-the-way-the-music-player-is.md) D1);
+otherwise the owner runs it. The agent drives it through seven `comfyui_*` tools. Video is made the
+same way as an image, by a workflow that saves a video; there is no separate video tool.
 
-**Queue every render through `comfyui_submit`; never POST to ComfyUI's HTTP API yourself** (a
+**Read what ComfyUI can do from `comfyui_capabilities`** (node types and their inputs, model
+files, saved workflows); never read `/object_info` or the model folders through the shell or a
+script. **Queue every render through `comfyui_submit`; never POST to ComfyUI's HTTP API yourself** (a
 script, curl, `run_shell`). Many graphs go in one call as a `batch` (section 3.2). A job you post
 yourself skips DPC's card queue: DPC then finds it in ComfyUI's queue, treats ComfyUI as holding
 the GPU card until it is gone, cannot stop it, and never wakes you for it (section 4).
@@ -23,8 +27,10 @@ table is in [DPC_AGENT_GUIDE.md](DPC_AGENT_GUIDE.md#comfyui-tools-phase-1-forge-
 
 Every ComfyUI tool is opt-in (`default_enabled=False`), so a fresh agent cannot render anything.
 
-1. Start ComfyUI yourself and check that it answers. If it listens anywhere but
-   `http://127.0.0.1:8188`, set its address in **Background Models -> ComfyUI** (`[comfyui] api_url`).
+1. In **Background Models -> ComfyUI** set ComfyUI's folder and its Python (`[comfyui]
+   install_dir`, `python`), and DPC starts it on demand; or start ComfyUI yourself and check that it
+   answers. If it listens anywhere but `http://127.0.0.1:8188`, set its address there
+   (`[comfyui] api_url`).
 2. In the UI open **Agent Permissions**, pick the agent, **Edit**, and tick the tools under
    **ComfyUI Tools (image/video generation)**. `comfyui_diagnose` is not in that group; it is under
    **Other Registered Tools**. Save. The choice is kept per agent in `~/.dpc/privacy_rules.json`
@@ -57,7 +63,7 @@ an approval card first ([ADR-053](../decisions/053-who-asked-decides-what-an-age
 | `comfyui_submit` | `workflow` (file name or absolute path) or `workflow_json` (API-format dict); `prompt`; `save_prefix`; `api_url`; or `batch` (a list of such graphs, at most 64) | `Queued. prompt_id=... (job_id=...)`, or `Queued for GPU card (job_id=...)`; for a batch one line per graph |
 | `comfyui_check` | `prompt_id` (a `prompt_id` or a `comfy_...` `job_id`) | one status line, instantly |
 | `comfyui_wait` | `prompt_id`; `timeout` (30-600 s, default 300) | the final line, or `Still rendering after ...` |
-| `comfyui_queue_status` | none | `running=N, pending=M (DPC's: A, not queued through DPC: B)`, one line per job with its full id and whose it is, and DPC's jobs still waiting for the card |
+| `comfyui_capabilities` | none; or `node_class` (a class name, up to 4 separated by commas, or a category name); or `model_folder` (e.g. `loras`) | without arguments: the instance's state, `Queue: running=N, pending=M (DPC's: A, not queued through DPC: B)` with one line per job, the version and the minimum DPC relies on, node types by category with totals, model files by folder with counts, the saved workflows, the cloud nodes present and the limits; with an argument only that detail (section 3.1) |
 | `comfyui_progress` | `timeout` (3-60 s, default 10) | `step 12/30`, seconds per step and an ETA |
 | `comfyui_diagnose` | `prompt_id` (default: the latest run); `include_logs`; `log_keyword` | status, duration, failed node, exception, traceback |
 | `comfyui_convert` | `input_path` (animated WEBP); `output_path`; `fps`; `codec` | `Done. output=..., frames=..., fps=...` |
@@ -77,6 +83,34 @@ Status lines of `comfyui_check`: `Status: queued (job_id=...)`, `Status: pending
 ## 3. Step by step
 
 ### 3.1 Pick the workflow
+
+Ask `comfyui_capabilities` first. Without arguments it answers, in one bounded text:
+
+- whether ComfyUI is running and who started it: DPC (stopped after `idle_unload_s`), adopted (a
+  ComfyUI DPC did not start, never stopped by DPC), not supervised, or starting. While it starts the
+  answer says so at once and gives what DPC knows (its own queue, your saved workflows, the
+  limits); call again in about a minute;
+- its queue, each job marked DPC's or not queued through DPC (section 4);
+- its version, and the minimum DPC relies on (`MIN_COMFYUI_VERSION`, 0.3.57); an older server is
+  named;
+- node types: the total and the classes by category (cloud and deprecated nodes counted, not
+  listed). `node_class="KSampler"` (up to 4 names, comma-separated) gives each class's required and
+  optional inputs with their types, defaults, ranges and choices, and its outputs: enough to build a
+  graph. A category name (`node_class="loaders"`) lists the classes in it; an unknown name gets the
+  close ones;
+- model files: a count per folder; `model_folder="loras"` lists one folder's file names, as the
+  loader nodes take them;
+- the saved workflows `workflow` takes by name (below), each with its format and whether `prompt`
+  has a place in it; a workflow's own named inputs come with ADR-057 S2b;
+- the API (cloud) nodes present. A cloud node sends its inputs to an outside paid service, and
+  today nothing stops a job that uses one: do not use one unless the owner has allowed it. The
+  setting (off by default) and the red mark on the approval card come with ADR-057 S2b;
+- the limits of a job (ADR-057 S2b, shared with music jobs) and what `comfyui_submit` takes today.
+
+When one endpoint fails, the rest is answered and a line after the version names what was not
+read. The queue, the cloud nodes, the workflows and the limits come before the node types and the
+model files, so a cut at 10 000 characters falls on what `node_class="<category>"` and
+`model_folder` detail. A category asked by name gets most of the answer (about 9 000 characters).
 
 `workflow` is looked up as an absolute path, then relative to the working directory, then under
 `~/.dpc/agents/<agent_id>/comfy-ui-workflows/`. Both formats work:
@@ -209,7 +243,7 @@ one job at a time behind a **card lease** named `external:comfyui-local`:
   holds the card in DPC's card lease as a busy holder, shown on the Agent map as ComfyUI with
   "N jobs not queued through DPC". A local model start waits for it or is refused instead of
   loading on top; DPC never asks ComfyUI to let go then, because it cannot stop those jobs. When
-  none is left the hold ends and the idle unload above applies. `comfyui_queue_status` marks each
+  none is left the hold ends and the idle unload above applies. `comfyui_capabilities` marks each
   job `[DPC job comfy_...]` or `[NOT queued through DPC]` and says whether DPC holds the card for
   them. Your own jobs posted this way get no wake and no `job_id`: use `comfyui_submit`.
 - A job still waiting is cancelled by the person's Stop or Kill of the turn; a running one is left
@@ -244,7 +278,7 @@ Do not retry a refused call in a loop; tell the person it needs the owner's appr
 ([ADR-049](../decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md),
 Decision 9), the owner's ComfyUI queue, history and server log are not shown, whoever asks:
 
-- `comfyui_queue_status` refuses: `⚠️ comfyui_queue_status was not run: another person's node is
+- `comfyui_capabilities` refuses: `⚠️ comfyui_capabilities was not run: another person's node is
   in this chat ...`.
 - `comfyui_check`, `comfyui_wait` and `comfyui_diagnose` answer only for a job you started in this
   chat, by its id; `comfyui_diagnose` leaves the server log out.
@@ -259,7 +293,7 @@ else is in the owner's queue.
 
 ## 6. Timeouts and `TOOL_TIMEOUT`
 
-Each call has its own limit: submit 45 s, check 15 s, queue status 10 s, progress 80 s, convert
+Each call has its own limit: submit 45 s, check 15 s, capabilities 45 s, progress 80 s, convert
 120 s, diagnose 30 s, wait 610 s. A call that runs past it returns
 
 `⚠️ TOOL_TIMEOUT (comfyui_submit): exceeded 45s limit. The outcome is UNKNOWN ...`
@@ -267,7 +301,8 @@ Each call has its own limit: submit 45 s, check 15 s, queue status 10 s, progres
 That is not a failure and not a success: the call was abandoned, not cancelled. For a submit,
 **do not submit again at once**, or the same image is rendered twice. The job may already be queued,
 and then the wake will come. A job that still waits for the card is not on the ComfyUI server's
-queue yet, so an empty `comfyui_queue_status` does not prove that nothing was submitted. Say to
+queue yet, so an empty ComfyUI queue in `comfyui_capabilities` does not prove that nothing was
+submitted. Say to
 the person that the outcome is unknown, end the turn, and see what the wake brings; resubmit only
 if it brings nothing and the queue shows no job.
 

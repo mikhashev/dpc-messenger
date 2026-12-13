@@ -172,7 +172,10 @@ agent does for that group.
   result of an earlier turn is not told there. ComfyUI is not changed yet: `comfyui_check`,
   `comfyui_wait`, `comfyui_queue_status` and `comfyui_diagnose` still answer in a mixed room,
   and `comfyui_convert` writes its output without the file gate (Zcode #128); both are on the
-  board, and Confirmation item 9 stays open.
+  board, and Confirmation item 9 stays open. (Later, `93a0694c`: the four are closed in a mixed
+  room, `comfyui_check`, `comfyui_wait` and `comfyui_diagnose` still answering for a job started
+  in that chat, and `comfyui_convert` writes through the file gate; ADR-057 S2a folded
+  `comfyui_queue_status` into `comfyui_capabilities`, closed there the same way.)
 - **The owner's settings files.** Write tools refuse `privacy_rules.json` and a chat's
   `settings.json`, and any file with a second name (a hard link). `run_shell` refuses a command
   naming `privacy_rules` or a DPC-home `settings.json` anywhere in its text, and one that runs

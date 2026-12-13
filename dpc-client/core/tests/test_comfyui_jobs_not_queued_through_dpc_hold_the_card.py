@@ -16,7 +16,7 @@ HTTP API from its own script and a local model could have loaded on top of a ful
 - An unreachable ComfyUI is an error to the agent loop (the warning mark).
 - (C) comfyui_submit takes a batch: each graph is one DPC job with its own save_prefix, one wake
   for the batch; one bad item queues nothing.
-- comfyui_queue_status marks DPC's jobs and the others.
+- comfyui_capabilities (which took in comfyui_queue_status) marks DPC's jobs and the others.
 
 Every wait is bounded by `until`'s 5 s or a poll of at least 20 ms slack (CLAUDE.md test rules).
 """
@@ -343,35 +343,36 @@ async def test_the_address_a_tool_uses_is_the_setting_then_the_argument(tmp_path
     import httpx
 
     loop = asyncio.get_running_loop()
-    seen: List[str] = []
+    seen: List[tuple] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(f"{request.url.scheme}://{request.url.host}:{request.url.port}{request.url.path}")
+        seen.append((f"{request.url.scheme}://{request.url.host}:{request.url.port}", request.url.path))
         return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False)
     monkeypatch.setattr(cf, "_get_client", lambda: client)
     ctx = _make_ctx(tmp_path, loop=loop)
+
+    async def bases(**kwargs) -> set:
+        seen.clear()
+        await asyncio.to_thread(cf.comfyui_capabilities, ctx, **kwargs)
+        assert "/queue" in {path for _, path in seen}
+        return {base for base, _ in seen}
+
     try:
-        await asyncio.to_thread(cf.comfyui_queue_status, ctx)                 # no source: the default
+        assert await bases() == {"http://127.0.0.1:8188"}                    # no source: the default
         set_comfyui_api_url_source(lambda: OTHER_PORT)
-        await asyncio.to_thread(cf.comfyui_queue_status, ctx)                 # the setting
-        await asyncio.to_thread(cf.comfyui_queue_status, ctx, "http://localhost:8190")  # the argument
+        assert await bases() == {"http://127.0.0.1:8189"}                    # the setting
+        assert await bases(api_url="http://localhost:8190") == {"http://localhost:8190"}  # the argument
         set_comfyui_api_url_source(lambda: "")                               # an empty setting
-        await asyncio.to_thread(cf.comfyui_queue_status, ctx)
-        assert seen == [
-            "http://127.0.0.1:8188/queue",
-            "http://127.0.0.1:8189/queue",
-            "http://localhost:8190/queue",
-            "http://127.0.0.1:8188/queue",
-        ]
+        assert await bases() == {"http://127.0.0.1:8188"}
     finally:
         await client.aclose()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool, args", [
-    ("comfyui_queue_status", ()),
+    ("comfyui_capabilities", ()),
     ("comfyui_check", ("p-1",)),
     ("comfyui_wait", ("p-1", 30)),
     ("comfyui_diagnose", ("p-1",)),
@@ -418,9 +419,8 @@ async def test_queue_status_marks_dpcs_jobs_and_the_others_and_says_who_holds_th
     try:
         await coord.read_outside_jobs(LOCAL)
         await until(lambda: coord.outside_jobs_view()["holds_the_card"])
-        out = await asyncio.to_thread(cf.comfyui_queue_status, ctx)
-        lines = out.splitlines()
-        assert lines[0] == "running=1, pending=1 (DPC's: 1, not queued through DPC: 1)"
+        out = await asyncio.to_thread(cf.comfyui_capabilities, ctx)
+        assert "Queue: running=1, pending=1 (DPC's: 1, not queued through DPC: 1)" in out
         assert "RUNNING  ext-1  S01  [NOT queued through DPC]" in out
         assert f"PENDING  dpc-pid  (unlabeled)  [DPC job {job.job_id}]" in out
         assert "DPC holds the GPU card for them" in out
@@ -429,8 +429,8 @@ async def test_queue_status_marks_dpcs_jobs_and_the_others_and_says_who_holds_th
         # The neighbour: only DPC's jobs, and no word about the others.
         server.queue_running = []
         await coord.read_outside_jobs(LOCAL)
-        out = await asyncio.to_thread(cf.comfyui_queue_status, ctx)
-        assert out.splitlines()[0] == "running=0, pending=1 (DPC's: 1, not queued through DPC: 0)"
+        out = await asyncio.to_thread(cf.comfyui_capabilities, ctx)
+        assert "Queue: running=0, pending=1 (DPC's: 1, not queued through DPC: 0)" in out
         assert "never POST" not in out
     finally:
         await coord.shutdown()
@@ -552,8 +552,9 @@ def test_the_tool_descriptions_tell_the_agent_to_queue_through_submit():
     submit = tools["comfyui_submit"]
     assert "never POST to ComfyUI's HTTP API yourself" in submit["description"]
     assert submit["parameters"]["properties"]["batch"]["maxItems"] == cf.MAX_BATCH_GRAPHS
-    assert "not queued through DPC" in tools["comfyui_queue_status"]["description"]
-    assert "comfyui_queue_status" in tools["comfyui_progress"]["description"]
+    assert "not queued through DPC" in tools["comfyui_capabilities"]["description"]
+    assert "comfyui_capabilities" in tools["comfyui_progress"]["description"]
+    assert "comfyui_queue_status" not in tools
     for schema in tools.values():
         api = schema["parameters"]["properties"].get("api_url")
         if api is not None:

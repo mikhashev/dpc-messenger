@@ -1000,13 +1000,13 @@ async def test_a_tool_that_finds_nothing_answering_says_comfyui_is_starting(tmp_
     reset_comfyui_server_supervisor_for_tests(_Answer())
     ctx = _make_ctx(tmp_path, loop=loop)
     try:
-        out = await asyncio.to_thread(cf.comfyui_queue_status, ctx)
+        out = await asyncio.to_thread(cf.comfyui_capabilities, ctx)
         if starting:
             assert out.startswith("ComfyUI was not running at http://127.0.0.1:8188") and "DPC is starting it" in out
-            assert not is_a_refusal_result("comfyui_queue_status", out)
+            assert not is_a_refusal_result("comfyui_capabilities", out)
         else:
             assert out.startswith("⚠️ Error: cannot connect to ComfyUI"), out
-            assert is_a_refusal_result("comfyui_queue_status", out)
+            assert is_a_refusal_result("comfyui_capabilities", out)
             if answer.message:
                 assert answer.message in out
     finally:

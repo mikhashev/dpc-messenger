@@ -1,9 +1,11 @@
 """
-DPC Agent — ComfyUI tools (comfyui_submit, comfyui_check, comfyui_wait, comfyui_convert).
+DPC Agent — ComfyUI tools (comfyui_capabilities, comfyui_submit, comfyui_check, comfyui_wait,
+comfyui_convert, ...).
 
 HTTP client tools for submitting workflows to a local ComfyUI server
 and retrieving results. Transport layer for Phase 1 Forge spike.
-comfyui_convert wraps ffmpeg for WEBP→MP4 conversion.
+comfyui_convert wraps ffmpeg for WEBP→MP4 conversion. comfyui_capabilities (ADR-057 D2) tells an
+agent what the server can do, so it never reads `/object_info` or the model folders itself.
 
 A call that names no `api_url` speaks to this node's ComfyUI address, `[comfyui] api_url`, set
 in the UI (Mike, DPC Project #173); `DEFAULT_API_URL` is only that key's documented default.
@@ -43,6 +45,20 @@ POLL_INTERVAL_SEC = 3
 POLL_MAX_ITERATIONS = 120
 _STOP_CHECK_S = 0.2
 _SUBMIT_READY_WAIT_S = 25.0
+# ADR-057 Open Question 11, Mike's call 2026-12-13: the oldest upstream tag whose server
+# has every call ADR-057 relies on; `/interrupt` with a `prompt_id` came last (v0.3.57).
+MIN_COMFYUI_VERSION = "0.3.57"
+# comfyui_capabilities: an agent's context is small, so the answer gives totals and is cut here.
+_CAPABILITIES_MAX_CHARS = 10000
+_CAPABILITIES_SECTION_CHARS = 2500
+# node_class="<category>" is the agent's only way to a package's class names (it may not read
+# /object_info itself), and such an answer holds little else: it gets most of the limit.
+_CAPABILITIES_CATEGORY_CHARS = 9000
+_CAPABILITIES_READ_S = 5.0
+_OBJECT_INFO_READ_S = 15.0
+_MAX_NODE_CLASSES = 4
+# ComfyUI lists these beside the model folders; they hold no models.
+_NOT_MODEL_FOLDERS = frozenset({"custom_nodes", "configs"})
 
 COMFYUI_CARD_TOOL_NAMES = frozenset({"comfyui_submit", "comfyui_check", "comfyui_wait"})
 COMFYUI_CARD_COST_LINE = (
@@ -838,7 +854,7 @@ def _gated_file(ctx: ToolContext, path: str, write: bool) -> pathlib.Path:
 # ADR-049 Decision 9: while a node that is not one of the owner's is in the room, the owner's
 # ComfyUI queue, history and server log are not shown, whoever asks and whatever the chat's
 # audience mark says. A job started in this chat stays checkable by its id.
-_ROOM_CLOSED_TOOLS = frozenset({"comfyui_check", "comfyui_wait", "comfyui_queue_status",
+_ROOM_CLOSED_TOOLS = frozenset({"comfyui_check", "comfyui_wait", "comfyui_capabilities",
                                 "comfyui_diagnose"})
 _ROOM_OWN_JOB_TOOLS = frozenset({"comfyui_check", "comfyui_wait", "comfyui_diagnose"})
 
@@ -1563,87 +1579,534 @@ def _queue_item_label(item) -> tuple:
     return prompt_id, (input_label or save_label)
 
 
-def comfyui_queue_status(ctx: ToolContext, api_url: str = "") -> str:
-    """Check ComfyUI queue — counts plus what each task actually is.
+def _queue_lines(data: Any, api_url: str, max_entries: Optional[int] = None) -> List[str]:
+    """ComfyUI's `/queue` answer as lines: the counts and, for every entry, its full prompt_id and
+    label (`_queue_item_label`). On this node's own ComfyUI each entry is marked DPC's (with its
+    job id) or not queued through DPC, and DPC's jobs still waiting for the card are listed
+    (Mike #182). `max_entries` bounds the entry lines."""
+    if not isinstance(data, dict):
+        raise ValueError("the /queue answer is not an object")
+    running = data.get("queue_running", []) or []
+    pending = data.get("queue_pending", []) or []
+    from ...managers.comfyui_card import get_comfyui_coordinator, is_local_comfyui_url
+    coordinator = get_comfyui_coordinator() if is_local_comfyui_url(api_url) else None
+    whose: Dict[str, Optional[str]] = {}
+    if coordinator is not None:
+        whose = {row["prompt_id"]: row["job_id"] for row in coordinator.split_queue(data)}
+    outside = sum(1 for job_id in whose.values() if job_id is None)
+    head = f"running={len(running)}, pending={len(pending)}"
+    if coordinator is not None:
+        head += f" (DPC's: {len(whose) - outside}, not queued through DPC: {outside})"
+    lines = [head]
 
-    Reports the running/pending counts and, for every queued job, its full
-    prompt_id and a label = its input frame (LoadImage.image, e.g.
-    'C3_00012.png'), so the agent knows exactly which clip is rendering
-    instead of guessing from bare counts. Fast (single GET, no WS) — for the
-    live step X/Y + ETA of the running job, call comfyui_progress.
+    def _mark(pid: str) -> str:
+        if coordinator is None or pid not in whose:
+            return ""
+        job_id = whose[pid]
+        return f"  [DPC job {job_id}]" if job_id else "  [NOT queued through DPC]"
 
-    On this node's own ComfyUI each entry is marked DPC's (with its job id) or not queued
-    through DPC, and DPC's jobs still waiting for the card are listed (Mike #182).
-    """
+    entries = [("RUNNING", item) for item in running] + [("PENDING", item) for item in pending]
+    shown = entries if max_entries is None else entries[:max_entries]
+    for kind, item in shown:
+        pid, label = _queue_item_label(item)
+        lines.append(f"  {kind}  {pid or '?'}  {label or '(unlabeled)'}{_mark(pid)}")
+    if len(shown) < len(entries):
+        lines.append(f"  ... and {len(entries) - len(shown)} more entries")
+    if running:
+        lines.append("  (call comfyui_progress for live step X/Y + ETA)")
+    if coordinator is not None:
+        lines.extend(_dpc_waiting_lines(coordinator))
+        if outside:
+            view = coordinator.outside_jobs_view()
+            if view["holds_the_card"]:
+                card = "DPC holds the GPU card for them until they finish"
+            elif view["waits_for"]:
+                card = ("DPC asks the GPU card for them, behind " + ", ".join(view["waits_for"])
+                        + " (they run on the card all the same)")
+            else:
+                card = "DPC takes the GPU card for them at its next read of this queue"
+            lines.append(
+                f"{outside} job(s) here were not queued through DPC (a script, curl or "
+                f"ComfyUI's own page): {card}, and DPC cannot stop them. Queue your renders "
+                f"through comfyui_submit (a batch if many), never POST to ComfyUI directly."
+            )
+    return lines
+
+
+def _dpc_waiting_lines(coordinator: Any) -> List[str]:
+    waiting = coordinator.waiting_jobs()
+    if not waiting:
+        return []
+    return [f"DPC's card queue: {len(waiting)} job(s) not yet handed to ComfyUI: "
+            + ", ".join(j.job_id for j in waiting[:20])
+            + (" ..." if len(waiting) > 20 else "")]
+
+
+# -- comfyui_capabilities (ADR-057 D2) --------------------------------------------------------------
+
+
+def _version_tuple(text: Any) -> Optional[Tuple[int, int, int]]:
+    """`0.37.0`, `v0.3.57` or `0.4` as a comparable triple; None when it is not a version."""
+    match = re.match(r"^\s*v?(\d+)\.(\d+)(?:\.(\d+))?", str(text or ""))
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)
+
+
+def _fit(items: List[str], budget: int, sep: str = ", ") -> str:
+    """`items` joined while they fit in `budget` characters, then how many were left out."""
+    out: List[str] = []
+    used = 0
+    for n, item in enumerate(items):
+        cost = len(item) + (len(sep) if out else 0)
+        if out and used + cost > budget:
+            return sep.join(out) + f"{sep}+{len(items) - n} more"
+        out.append(item)
+        used += cost
+    return sep.join(out)
+
+
+def _cut(text: str, budget: int, what: str) -> str:
+    if len(text) <= budget:
+        return text
+    return text[:budget].rstrip() + f"\n  ... ({what} cut at {budget} characters)"
+
+
+def _read_error(exc: BaseException, timeout: float) -> str:
+    if isinstance(exc, httpx.ConnectError):
+        return "not answering"
+    if isinstance(exc, httpx.TimeoutException):
+        return f"no answer in {timeout:g} s"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    if isinstance(exc, ValueError):
+        return "not a JSON answer"
+    return f"{type(exc).__name__}: {exc}"
+
+
+async def _read_json(client: httpx.AsyncClient, url: str, timeout: float) -> Tuple[Any, Optional[str]]:
+    """`(the JSON, None)` or `(None, why not)`; every read is bounded by `timeout`."""
+    try:
+        resp = await client.get(url, timeout=timeout)
+        resp.raise_for_status()
+        return resp.json(), None
+    except Exception as exc:  # noqa: BLE001 - one endpoint down is reported, not fatal
+        return None, _read_error(exc, timeout)
+
+
+def _instance_line(api_url: str, ready: Any) -> str:
+    """What S1's supervisor said of the ComfyUI at `api_url`."""
+    state = getattr(ready, "state", "")
+    if state == "running":
+        who = ("running, started by DPC (DPC stops it after [comfyui] idle_unload_s with nothing "
+               "queued, and the next ComfyUI call starts it again)")
+    elif state == "adopted":
+        who = "running, adopted: DPC did not start it, uses it and never stops it"
+        if getattr(ready, "message", ""):
+            who += f" (DPC cannot start one itself: {ready.message})"
+    else:
+        who = ("not supervised by DPC (no ComfyUI install set in Settings, or not this node's own "
+               "address): used as it answers")
+    return f"ComfyUI at {api_url}: {who}."
+
+
+def _server_lines(stats: Any) -> List[str]:
+    system = stats.get("system") if isinstance(stats, dict) else None
+    version = str(system.get("comfyui_version") or "").strip() if isinstance(system, dict) else ""
+    found = _version_tuple(version)
+    floor = f"DPC relies on ComfyUI {MIN_COMFYUI_VERSION} or newer"
+    if not version:
+        lines = [f"Version: not reported ({floor})."]
+    elif found is None:
+        lines = [f"Version: {version}, which DPC cannot compare ({floor})."]
+    elif found < _version_tuple(MIN_COMFYUI_VERSION):
+        lines = [f"Version: {version}, OLDER than {MIN_COMFYUI_VERSION}, the oldest DPC relies on: some "
+                 f"answers below may be missing (the cloud-node marks need 0.3.30). Tell the owner to "
+                 f"update ComfyUI."]
+    else:
+        lines = [f"Version: {version} ({floor})."]
+    devices = stats.get("devices") if isinstance(stats, dict) else None
+    if isinstance(devices, list) and devices and isinstance(devices[0], dict):
+        dev = devices[0]
+        name = str(dev.get("name") or dev.get("type") or "?")
+        try:
+            gib = 1024 ** 3
+            lines.append(f"Device: {name}, {int(dev['vram_free']) / gib:.1f} of "
+                         f"{int(dev['vram_total']) / gib:.1f} GiB VRAM free.")
+        except (KeyError, TypeError, ValueError):
+            lines.append(f"Device: {name}.")
+    return lines
+
+
+def _top_category(node: dict) -> str:
+    return str(node.get("category") or "uncategorized").split("/", 1)[0] or "uncategorized"
+
+
+def _node_list_lines(info: Dict[str, Any]) -> List[str]:
+    """Node classes by top category, bounded: totals first, then as many names per category as
+    fit; API (cloud) nodes and deprecated ones are counted, not listed."""
+    nodes = {name: d for name, d in info.items() if isinstance(d, dict)}
+    api = {n for n, d in nodes.items() if d.get("api_node") is True}
+    deprecated = {n for n, d in nodes.items() if d.get("deprecated") is True} - api
+    groups: Dict[str, List[str]] = {}
+    for name in sorted(nodes):
+        if name not in api and name not in deprecated:
+            groups.setdefault(_top_category(nodes[name]), []).append(name)
+    listed = sum(len(v) for v in groups.values())
+    head = (f"Node types: {len(nodes)} ({listed} in {len(groups)} categories below; "
+            f"{len(api)} API (cloud) and {len(deprecated)} deprecated not listed).")
+    budget = _CAPABILITIES_SECTION_CHARS
+    cats = sorted(groups, key=str.lower)
+    shown: Dict[str, List[str]] = {cat: [] for cat in cats}
+
+    def row_of(cat: str) -> str:
+        names, some = groups[cat], shown[cat]
+        row = f"  {cat} ({len(names)})"
+        if some:
+            row += ": " + ", ".join(some) + (", ..." if len(some) < len(names) else "")
+        return row
+
+    # Every category with its count first, then one name per category per round while the
+    # section has room: with many categories each still shows a name or two, not none.
+    used = sum(len(row_of(c)) + 1 for c in cats)
+    for depth in range(8):
+        added = False
+        for cat in cats:
+            if len(groups[cat]) <= depth:
+                continue
+            before = len(row_of(cat))
+            shown[cat].append(groups[cat][depth])
+            grow = len(row_of(cat)) - before
+            if used + grow > budget:
+                shown[cat].pop()
+                continue
+            used += grow
+            added = True
+        if not added:
+            break
+    rows = [row_of(c) for c in cats]
+    kept: List[str] = []
+    used = 0
+    for row in rows:
+        if used + len(row) + 1 > budget:
+            kept.append(f"  ... and {len(rows) - len(kept)} more categories")
+            break
+        kept.append(row)
+        used += len(row) + 1
+    return [head, *kept,
+            f'  Detail: node_class="KSampler" (up to {_MAX_NODE_CLASSES}, comma-separated) gives a '
+            f'class\'s inputs and outputs; node_class="<category>" lists the classes in a category.']
+
+
+def _api_node_line(info: Dict[str, Any]) -> str:
+    api = sorted(n for n, d in info.items() if isinstance(d, dict) and d.get("api_node") is True)
+    tail = ("A cloud node sends its inputs to an outside paid service, and today nothing stops a job "
+            "that uses one: do not use one unless the owner has allowed it. The setting (off by "
+            "default) and the red mark on the approval card come with S2b (ADR-057 Open Question 5).")
+    if not api:
+        return "API (cloud) nodes present: none."
+    return f"API (cloud) nodes present: {len(api)}: {_fit(api, 600)}. {tail}"
+
+
+def _input_line(name: str, spec: Any) -> str:
+    if not isinstance(spec, (list, tuple)) or not spec:
+        return f"    {name}: (no type given)"
+    kind = spec[0]
+    opts = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
+    choices = None
+    if isinstance(kind, list):
+        choices, kind = kind, "COMBO"
+    elif kind == "COMBO" and isinstance(opts.get("options"), list):
+        choices = opts["options"]
+    parts = [str(kind)]
+    if "default" in opts:
+        parts.append("default " + json.dumps(opts["default"], ensure_ascii=False, default=str)[:80])
+    if "min" in opts or "max" in opts:
+        parts.append(f"{opts.get('min', '')}..{opts.get('max', '')}")
+    if choices is not None:
+        parts.append(f"{len(choices)} choices: " + _fit([str(c) for c in choices], 600))
+    return f"    {name}: " + "; ".join(parts)
+
+
+def _node_detail(name: str, node: dict) -> str:
+    """A class's inputs (required, optional) with types, defaults and choices, and its outputs."""
+    marks = [m for m, on in (("output node", node.get("output_node")),
+                             ("API (cloud) node", node.get("api_node")),
+                             ("deprecated", node.get("deprecated"))) if on is True]
+    lines = [f"{name} [{node.get('category') or 'uncategorized'}]" + (f" ({', '.join(marks)})" if marks else "") + ":"]
+    inputs = node.get("input") if isinstance(node.get("input"), dict) else {}
+    order = node.get("input_order") if isinstance(node.get("input_order"), dict) else {}
+    for part in ("required", "optional"):
+        specs = inputs.get(part)
+        if not isinstance(specs, dict) or not specs:
+            continue
+        lines.append(f"  {part}:")
+        names = [n for n in (order.get(part) or []) if n in specs]
+        names += [n for n in specs if n not in names]
+        lines.extend(_input_line(n, specs[n]) for n in names)
+    outputs = node.get("output") if isinstance(node.get("output"), (list, tuple)) else []
+    out_names = node.get("output_name") if isinstance(node.get("output_name"), (list, tuple)) else []
+    shown = []
+    for n, kind in enumerate(outputs):
+        label = str(out_names[n]) if n < len(out_names) else str(kind)
+        shown.append(str(kind) if label == str(kind) else f"{label}: {kind}")
+    lines.append("  outputs: " + (", ".join(shown) if shown else "none"))
+    return _cut("\n".join(lines), _CAPABILITIES_SECTION_CHARS, name)
+
+
+def _category_or_unknown(name: str, info: Dict[str, Any]) -> str:
+    """For a `node_class` that is no class: the classes of the category it names, or close names."""
+    import difflib
+
+    nodes = {n: d for n, d in info.items() if isinstance(d, dict)}
+    want = name.strip().lower().rstrip("/")
+    in_cat = sorted(n for n, d in nodes.items()
+                    if str(d.get("category") or "").lower() == want
+                    or str(d.get("category") or "").lower().startswith(want + "/"))
+    if in_cat:
+        return _cut(f"Category {name} ({len(in_cat)} class{'' if len(in_cat) == 1 else 'es'}): "
+                    f"{_fit(in_cat, _CAPABILITIES_CATEGORY_CHARS)}",
+                    _CAPABILITIES_CATEGORY_CHARS, name)
+    same_case = [n for n in nodes if n.lower() == want]
+    close = same_case + [n for n in difflib.get_close_matches(name, list(nodes), n=5, cutoff=0.6)
+                         if n not in same_case]
+    if close:
+        return f"{name}: no such node class or category on this server; close names: {', '.join(close)}."
+    return f"{name}: no such node class or category on this server (call without node_class for the list)."
+
+
+def _model_lines(folders: Any, counts: Dict[str, Optional[list]]) -> List[str]:
+    if not isinstance(folders, list):
+        return []
+    held = [(f, len(files)) for f, files in counts.items() if files]
+    empty = sorted(f for f, files in counts.items() if files == [])
+    total = sum(n for _, n in held)
+    held.sort(key=lambda fn: (-fn[1], fn[0]))
+    line = f"Model files: {total} in {len(held)} folders: " + _fit([f"{f} {n}" for f, n in held], 1000)
+    if empty:
+        line += "; empty: " + _fit(empty, 300)
+    return [line + '. model_folder="<folder>" lists one folder\'s files.']
+
+
+def _folder_lines(folder: str, files: Any, folders: Any) -> List[str]:
+    if isinstance(files, list):
+        names = [str(f) for f in files]
+        return [_cut(f"Model files in {folder}: {len(names)}: " + (_fit(names, 4000) if names else "none"),
+                     4200, folder)]
+    known = [f for f in folders if f not in _NOT_MODEL_FOLDERS] if isinstance(folders, list) else []
+    return [f"{folder}: no such model folder on this server" + (f"; folders: {', '.join(known)}." if known else ".")]
+
+
+def _prompt_slot(graph: dict, ui: bool) -> str:
+    """Whether comfyui_submit's `prompt` has a place in `graph`: a CLIPTextEncode not titled
+    negative (`_inject_prompt`'s rule)."""
+    if ui:
+        found = any(isinstance(n, dict) and n.get("type") == "CLIPTextEncode"
+                    and "negative" not in str(n.get("title") or "").lower() for n in graph.get("nodes", []))
+        return "prompt: yes" if found else "prompt: no place"
+    has_encoder = any(isinstance(n, dict) and n.get("class_type") == "CLIPTextEncode"
+                      and "negative" not in str((n.get("_meta") or {}).get("title", "")).lower()
+                      for n in graph.values())
+    if not has_encoder:
+        return "prompt: no place"
+    warn = _inject_prompt(copy.deepcopy(graph), "x")
+    return "prompt: yes" if warn is None else "prompt: not placed (" + warn + ")"
+
+
+def _workflow_lines(ctx: ToolContext) -> List[str]:
+    """The saved workflows comfyui_submit's `workflow` resolves by name: the agent's
+    `comfy-ui-workflows/` folder. Named inputs do not exist yet (ADR-057 D3, S2b)."""
+    folder = pathlib.Path(ctx.agent_root) / "comfy-ui-workflows" if ctx.agent_root else None
+    tail = ("comfyui_submit fills two things in any of them: prompt (the first CLIPTextEncode not "
+            "titled negative) and save_prefix (every save node's filename_prefix); a workflow's own "
+            "named inputs come with S2b. A graph can also be given as workflow_json.")
+    if folder is None or not folder.is_dir():
+        return ["Saved workflows: none (no comfy-ui-workflows folder in your agent folder). " + tail]
+    files = sorted((p for p in folder.rglob("*.json") if p.is_file()), key=lambda p: p.as_posix().lower())
+    rows: List[str] = []
+    for path in files[:30]:
+        rel = path.relative_to(folder).as_posix()
+        try:
+            if path.stat().st_size > 4 * 1024 * 1024:
+                rows.append(f"  {rel} (over 4 MB, not read here)")
+                continue
+            graph = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            rows.append(f"  {rel} (unreadable: {type(exc).__name__})")
+            continue
+        if not isinstance(graph, dict):
+            rows.append(f"  {rel} (not a workflow: not a JSON object)")
+            continue
+        ui = _is_ui_format(graph)
+        count = len(graph["nodes"]) if ui else sum(1 for v in graph.values() if isinstance(v, dict))
+        rows.append(f"  {rel} ({'UI' if ui else 'API'} format, {count} nodes, {_prompt_slot(graph, ui)})")
+    if len(files) > 30:
+        rows.append(f"  ... and {len(files) - 30} more")
+    head = f"Saved workflows (workflow=\"<name>\" in comfyui_submit, from your comfy-ui-workflows folder): {len(files)}"
+    return [head, *rows, "  " + tail]
+
+
+def _limit_lines(ctx: ToolContext) -> List[str]:
+    """The limits of an agent's media jobs, read where music keeps them (ADR-051 D45; shared by
+    every media_kind, ADR-057 amendment of 2026-12-13)."""
+    from ...music.jobs import DEFAULT_AGENT_QUEUE_MAX, DEFAULT_TURN_JOBS_MAX
+    from .music import _limit_of
+
+    turn_max = _limit_of(ctx, "_music_turn_jobs_max") or DEFAULT_TURN_JOBS_MAX
+    queue_max = _limit_of(ctx, "_music_agent_queue_max") or DEFAULT_AGENT_QUEUE_MAX
+    return [f"Limits of comfyui_propose_job (S2b), as for music jobs: one job per call, at most {turn_max} "
+            f"per turn, at most {queue_max} of your jobs queued or running at once, counted together with "
+            f"your music jobs; a batch is one job. Until it lands, comfyui_submit takes up to "
+            f"{MAX_BATCH_GRAPHS} graphs per call, each its own job in DPC's card queue."]
+
+
+def _node_class_names(node_class: Any) -> Tuple[List[str], Optional[str]]:
+    if node_class is None or node_class == "":
+        return [], None
+    if isinstance(node_class, str):
+        names = [part.strip() for part in node_class.split(",")]
+    elif isinstance(node_class, list):
+        names = [str(part).strip() for part in node_class]
+    else:
+        return [], "node_class is a node class name, or several separated by commas."
+    names = list(dict.fromkeys(n for n in names if n))
+    if len(names) > _MAX_NODE_CLASSES:
+        return [], f"node_class names {len(names)} classes; one call takes at most {_MAX_NODE_CLASSES}."
+    return names, None
+
+
+def _capabilities_bounded(text: str) -> str:
+    if len(text) <= _CAPABILITIES_MAX_CHARS:
+        return text
+    note = (f"\n... (answer cut at {_CAPABILITIES_MAX_CHARS} characters: node types and model files "
+            f"come last; node_class=\"<category>\" lists a category's classes and "
+            f"model_folder=\"<folder>\" one folder's files)")
+    return text[:_CAPABILITIES_MAX_CHARS - len(note)].rstrip() + note
+
+
+def comfyui_capabilities(ctx: ToolContext, node_class: Any = "", model_folder: str = "",
+                         api_url: str = "") -> str:
+    """What this node's ComfyUI can do (ADR-057 D2): its state and queue, its version, node types,
+    model files, the saved workflows, the cloud nodes present and the limits. With `node_class`
+    or `model_folder` only that detail. Every read is bounded; an endpoint that fails is named and
+    the rest is answered. A ComfyUI DPC is starting is not waited for."""
     api_url = _resolve_api_url(api_url)
-    room = _room_refusal(ctx, "comfyui_queue_status", "", api_url)
+    room = _room_refusal(ctx, "comfyui_capabilities", "", api_url)
     if room:
         return room
     loop = ctx.agent_event_loop
     if loop is None:
         return "Error: no event loop available."
+    classes, refusal = _node_class_names(node_class)
+    if refusal:
+        return f"Error: {refusal}"
+    folder = str(model_folder or "").strip()
+    overview = not classes and not folder
+    # DPC's own side, read here (files and settings), never on the event loop.
+    dpc_side = (_workflow_lines(ctx) + _limit_lines(ctx)) if overview else []
 
-    async def _status():
-        try:
-            client = _get_client()
-            resp = await client.get(f"{api_url.rstrip('/')}/queue")
-            resp.raise_for_status()
-            data = resp.json()
-            running = data.get("queue_running", []) or []
-            pending = data.get("queue_pending", []) or []
+    async def _read() -> str:
+        from urllib.parse import quote
+
+        ready = await _start_comfyui_if_down(api_url)
+        if ready.state == "starting":
+            lines = [_starting_text(api_url)]
             from ...managers.comfyui_card import get_comfyui_coordinator, is_local_comfyui_url
-            coordinator = get_comfyui_coordinator() if is_local_comfyui_url(api_url) else None
-            whose: Dict[str, Optional[str]] = {}
-            if coordinator is not None:
-                whose = {row["prompt_id"]: row["job_id"] for row in coordinator.split_queue(data)}
-            outside = sum(1 for job_id in whose.values() if job_id is None)
-            head = f"running={len(running)}, pending={len(pending)}"
-            if coordinator is not None:
-                head += f" (DPC's: {len(whose) - outside}, not queued through DPC: {outside})"
-            lines = [head]
+            if is_local_comfyui_url(api_url):
+                lines += _dpc_waiting_lines(get_comfyui_coordinator())
+            lines.append(f"Version, node types and model files are read once it answers: call "
+                         f"comfyui_capabilities again in about a minute (DPC relies on ComfyUI "
+                         f"{MIN_COMFYUI_VERSION} or newer).")
+            return "\n".join(lines + dpc_side)
+        if ready.state == "failed":
+            return "\n".join([_unreachable(api_url, ready.message)] + dpc_side)
 
-            def _mark(pid: str) -> str:
-                if coordinator is None or pid not in whose:
-                    return ""
-                job_id = whose[pid]
-                return f"  [DPC job {job_id}]" if job_id else "  [NOT queued through DPC]"
+        client = _get_client()
+        base = api_url.rstrip("/")
+        reads: Dict[str, Tuple[str, float]] = {"/system_stats": ("/system_stats", _CAPABILITIES_READ_S)}
+        if overview:
+            reads["/queue"] = ("/queue", _CAPABILITIES_READ_S)
+            reads["/object_info"] = ("/object_info", _OBJECT_INFO_READ_S)
+            reads["/models"] = ("/models", _CAPABILITIES_READ_S)
+        for name in classes:
+            reads[f"/object_info/{name}"] = (f"/object_info/{quote(name, safe='')}", _CAPABILITIES_READ_S)
+        if folder:
+            reads["/models"] = ("/models", _CAPABILITIES_READ_S)
+            reads[f"/models/{folder}"] = (f"/models/{quote(folder, safe='')}", _CAPABILITIES_READ_S)
+        keys = list(reads)
+        got = await asyncio.gather(*(_read_json(client, base + reads[k][0], reads[k][1]) for k in keys))
+        answers = {k: data for k, (data, err) in zip(keys, got) if err is None}
+        failed = {k: err for k, (_d, err) in zip(keys, got) if err is not None}
+        for name in classes:
+            if failed.get(f"/object_info/{name}") == "HTTP 404":
+                del failed[f"/object_info/{name}"]  # no such class: said below, with close names
+                answers[f"/object_info/{name}"] = {}
+        if folder and failed.get(f"/models/{folder}") == "HTTP 404":
+            del failed[f"/models/{folder}"]  # no such folder: said below, with the folders there are
+        if failed and not answers and all(err == "not answering" for err in failed.values()):
+            return "\n".join([await _not_answering(api_url)] + dpc_side)
 
-            for item in running:
-                pid, label = _queue_item_label(item)
-                lines.append(f"  RUNNING  {pid or '?'}  {label or '(unlabeled)'}{_mark(pid)}")
-            for item in pending:
-                pid, label = _queue_item_label(item)
-                lines.append(f"  PENDING  {pid or '?'}  {label or '(unlabeled)'}{_mark(pid)}")
-            if running:
-                lines.append("  (call comfyui_progress for live step X/Y + ETA)")
-            if coordinator is not None:
-                waiting = coordinator.waiting_jobs()
-                if waiting:
-                    lines.append(f"DPC's card queue: {len(waiting)} job(s) not yet handed to ComfyUI: "
-                                 + ", ".join(j.job_id for j in waiting[:20])
-                                 + (" ..." if len(waiting) > 20 else ""))
-                if outside:
-                    view = coordinator.outside_jobs_view()
-                    if view["holds_the_card"]:
-                        card = "DPC holds the GPU card for them until they finish"
-                    elif view["waits_for"]:
-                        card = ("DPC asks the GPU card for them, behind " + ", ".join(view["waits_for"])
-                                + " (they run on the card all the same)")
-                    else:
-                        card = "DPC takes the GPU card for them at its next read of this queue"
-                    lines.append(
-                        f"{outside} job(s) here were not queued through DPC (a script, curl or "
-                        f"ComfyUI's own page): {card}, and DPC cannot stop them. Queue your renders "
-                        f"through comfyui_submit (a batch if many), never POST to ComfyUI directly."
-                    )
-            return "\n".join(lines)
-        except httpx.ConnectError:
-            return await _not_answering(api_url)
-        except Exception as e:
-            return f"Error: {e}"
+        lines = [_instance_line(api_url, ready)]
+        if "/system_stats" in answers:
+            lines += _server_lines(answers["/system_stats"])
+        failed_at = len(lines)  # the "Not read" line goes here, ahead of anything a cut drops
+        info = answers.get("/object_info")
+        if overview:
+            # The queue, the cloud nodes, the workflows and the limits come first: no argument
+            # asks for them alone. Node types and model files, which node_class and
+            # model_folder detail, come last, where a cut at the limit falls.
+            if "/queue" in answers:
+                try:
+                    lines += ["Queue: " + "\n".join(_queue_lines(answers["/queue"], api_url, 20))]
+                except Exception as exc:  # noqa: BLE001
+                    failed["/queue"] = _read_error(exc, _CAPABILITIES_READ_S)
+            if isinstance(info, dict):
+                lines.append(_api_node_line(info))
+            lines += dpc_side
+            if isinstance(info, dict):
+                lines += _node_list_lines(info)
+            folders = answers.get("/models")
+            if isinstance(folders, list):
+                wanted = [f for f in folders if isinstance(f, str) and f not in _NOT_MODEL_FOLDERS]
+                listed = await asyncio.gather(*(_read_json(client, f"{base}/models/{quote(f, safe='')}",
+                                                           _CAPABILITIES_READ_S) for f in wanted))
+                counts: Dict[str, Optional[list]] = {}
+                for f, (files, err) in zip(wanted, listed):
+                    if err is not None:
+                        failed[f"/models/{f}"] = err
+                    elif isinstance(files, list):
+                        counts[f] = files
+                lines += _model_lines(folders, counts)
+        full_info: Optional[Dict[str, Any]] = None
+        for name in classes:
+            found = answers.get(f"/object_info/{name}")
+            if isinstance(found, dict) and isinstance(found.get(name), dict):
+                lines.append(_node_detail(name, found[name]))
+            elif f"/object_info/{name}" in answers:
+                # No such class: the full list says whether it names a category, or what is close.
+                if full_info is None:
+                    full_info, err = await _read_json(client, f"{base}/object_info", _OBJECT_INFO_READ_S)
+                    if err is not None or not isinstance(full_info, dict):
+                        failed["/object_info"] = err or "not an object"
+                        full_info = {}
+                if full_info:
+                    lines.append(_category_or_unknown(name, full_info))
+                else:
+                    lines.append(f"{name}: no such node class on this server.")
+        if folder and (f"/models/{folder}" in answers or "/models" in answers):
+            lines += _folder_lines(folder, answers.get(f"/models/{folder}"), answers.get("/models"))
+        if failed:
+            lines.insert(failed_at, "Not read: " + "; ".join(f"{k} ({v})" for k, v in failed.items())
+                         + ". The rest was read.")
+        return "\n".join(lines)
 
-    future = asyncio.run_coroutine_threadsafe(_status(), loop)
-    return future.result(timeout=10)
+    future = asyncio.run_coroutine_threadsafe(_read(), loop)
+    try:
+        return _capabilities_bounded(future.result(timeout=40))
+    except Exception as e:  # noqa: BLE001
+        future.cancel()
+        log.warning("comfyui_capabilities failed: %s", e)
+        return f"Error: {type(e).__name__}: {e}"
 
 
 # Last progress sample per api_url: (step, max, loop_time, prompt_id). Lets a
@@ -2038,6 +2501,8 @@ def get_tools() -> List[ToolEntry]:
                     "script, curl, run_shell). Such jobs skip DPC's card queue; DPC then sees them "
                     "in ComfyUI's queue, treats ComfyUI as holding the GPU card, and cannot stop "
                     "them or wake you for them. "
+                    "Node types, their inputs, model files and the saved workflows come from "
+                    "comfyui_capabilities; never read /object_info or the model folders yourself. "
                     "How-to: docs/agent/DPC_AGENT_COMFYUI.md."
                 ),
                 "parameters": {
@@ -2186,21 +2651,42 @@ def get_tools() -> List[ToolEntry]:
             owner_approval_for_others=True,  # ADR-053: was owner_only (ADR-051 D43)
         ),
         ToolEntry(
-            name="comfyui_queue_status",
+            name="comfyui_capabilities",
             schema={
-                "name": "comfyui_queue_status",
+                "name": "comfyui_capabilities",
                 "description": (
-                    "Check ComfyUI queue status — running and pending task counts, each job's "
-                    "prompt_id and label. On this node's ComfyUI it marks which jobs are DPC's "
-                    "(with their job_id) and which were not queued through DPC, and lists DPC's "
-                    "jobs still waiting for the card. While any job not queued through DPC is "
-                    "there, DPC treats ComfyUI as holding the GPU card (local models wait) and "
-                    "cannot stop those jobs. Queue your own renders only through comfyui_submit "
+                    "What this node's ComfyUI can do, in one compact answer: whether DPC started it, "
+                    "adopted it or is starting it; its queue (each job's prompt_id and label, DPC's "
+                    "jobs marked with their job_id and the jobs not queued through DPC marked, plus "
+                    "DPC's jobs still waiting for the card); its version and the minimum DPC relies "
+                    "on; node types by category with totals; model files by folder with counts; the "
+                    "saved workflows comfyui_submit takes by name; the API (cloud) nodes present; "
+                    "and the job limits. With node_class, a class's inputs (types, defaults, "
+                    "choices) and outputs, enough to build a graph; with model_folder, one "
+                    "folder's file names. Read node types, models and workflows here, never "
+                    "from /object_info or the model folders through the shell or a script. While "
+                    "any job not queued through DPC is in the queue, DPC treats ComfyUI as holding "
+                    "the GPU card and cannot stop it: queue your renders only through comfyui_submit "
                     "(a batch if many), never by POSTing to ComfyUI directly."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "node_class": {
+                            "type": "string",
+                            "description": (
+                                f"Optional. A node class name (e.g. 'KSampler'), or up to "
+                                f"{_MAX_NODE_CLASSES} separated by commas: their inputs and "
+                                f"outputs. A category name (e.g. 'loaders') lists its classes."
+                            ),
+                        },
+                        "model_folder": {
+                            "type": "string",
+                            "description": (
+                                "Optional. A model folder (e.g. 'checkpoints', 'loras', 'vae'): "
+                                "its file names, as a workflow's loader nodes take them."
+                            ),
+                        },
                         "api_url": {
                             "type": "string",
                             "description": api_url_doc,
@@ -2209,10 +2695,12 @@ def get_tools() -> List[ToolEntry]:
                     "required": [],
                 },
             },
-            handler=comfyui_queue_status,
+            handler=comfyui_capabilities,
             is_code_tool=False,
-            timeout_sec=10,
+            timeout_sec=45,
             is_core=False,
+            # Read-only, but it reads the owner's model and queue outside the sandbox and starts
+            # ComfyUI on demand (ADR-057 D1): off by default, as comfyui_queue_status was.
             default_enabled=False,
             owner_approval_for_others=True,  # ADR-053: was owner_only (ADR-051 D43)
         ),
@@ -2232,7 +2720,7 @@ def get_tools() -> List[ToolEntry]:
                     "and, right after a clip finishes in a batch, cannot compute a trustworthy "
                     "rate (it says 'poll again') rather than emitting an inflated number. "
                     "It blocks the turn while it listens (up to about 65 s): to see what is queued "
-                    "and whose it is, call comfyui_queue_status instead; after comfyui_submit do "
+                    "and whose it is, call comfyui_capabilities instead; after comfyui_submit do "
                     "not poll at all, DPC wakes you when your queue finishes."
                 ),
                 "parameters": {

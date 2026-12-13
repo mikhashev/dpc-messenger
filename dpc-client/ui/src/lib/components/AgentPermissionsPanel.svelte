@@ -165,7 +165,7 @@
         { key: 'comfyui_submit', label: 'Submit Workflow', desc: 'Submit ComfyUI workflow for execution' },
         { key: 'comfyui_check', label: 'Check Status', desc: 'Check status of submitted workflow' },
         { key: 'comfyui_wait', label: 'Wait Complete', desc: 'Wait for workflow to complete (blocking)' },
-        { key: 'comfyui_queue_status', label: 'Queue Status', desc: 'Check ComfyUI queue length and running jobs' },
+        { key: 'comfyui_capabilities', label: 'Capabilities', desc: 'Check ComfyUI status, queue, node classes, models, and saved workflows' },
         { key: 'comfyui_progress', label: 'Progress', desc: 'Get real-time progress of running workflow' },
         { key: 'comfyui_convert', label: 'Convert Workflow', desc: 'Convert UI-format workflow to API format' },
       ]

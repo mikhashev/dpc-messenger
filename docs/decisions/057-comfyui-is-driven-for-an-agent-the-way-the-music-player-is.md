@@ -186,8 +186,11 @@ in is offered to an agent.**
       `queued` with the reason "ComfyUI is starting", and the runner waits. Today's 25 s ready
       wait in a tool (`_SUBMIT_READY_WAIT_S`, `comfyui.py:45`) goes.
     - The card lease `external:comfyui-local` stays the one holder for this ComfyUI.
-- **D2. `comfyui_capabilities`, read-only** (Proposed). The instance's state and queue (its own
-  and outside jobs marked, which `comfyui_queue_status` does today); the server version
+- **D2. `comfyui_capabilities`, read-only** (S2a; its names, the minimum version and the room
+  rule decided by Mike, #304, 2026-12-13: see Open Questions 11 and 13). The instance's state and
+  queue (its own and outside jobs marked, as `comfyui_queue_status` did before this tool took it
+  in; asking starts a stopped ComfyUI as any first call does, D1, since node types and model files
+  come only from a running server: Mike #309, 2026-12-13); the server version
   (`/system_stats`) and the minimum version this ADR relies on; node types, and for a named node
   class its inputs and outputs with their types (`/object_info/{node_class}`), enough to build a
   graph; model files; the saved workflows the agent may use, each with its named inputs; the API
@@ -528,10 +531,15 @@ Open Question 7. S1 lessens, but does not close, the two `run_shell` approval ca
 3. **A non-local `[comfyui] api_url`** under `comfyui_propose_job` (Zcode #220: `comfyui_submit`
    reaches one today, `comfyui.py:981`, `:1050-1051`): accept it with the card and the job record,
    with no supervision and no card lease, marked "remote" on the card (CC's pick); or refuse until
-   Open Question 10. — Mike.
+   Open Question 10. — Mike. **Decided (#304, 2026-12-13): accept it** with the card and the job
+   record, no start or idle stop and no card lease, "remote" on the card; the expected time on
+   the card is unknown for such a machine. Built at S2b.
 4. ~~Idle~~ **Decided (#235):** stop the process after 5 min idle or less; a start takes a minute.
 5. **Cloud (API) nodes**: how the person allows them (a setting, or per job on the card), default
-   off. — Mike.
+   off. — Mike. **Decided (#304, 2026-12-13): both.** A setting, off by default: off, a graph with
+   a cloud node is refused before the card and the ComfyUI DPC starts gets `--disable-api-nodes`;
+   on, each cloud node is still shown in red on the card (Zcode #243). The setting's name
+   (`allow_api_nodes` proposed) stays in Open Question 13 until S2b.
 6. **Saved workflows**: where the shared folder lives, how a workflow declares its named inputs,
    and who writes the descriptions (Forge or Mike). — Mike, at S2b.
 7. **Models and installation**: where model licences come from; whether DPC installs the models a
@@ -544,7 +552,11 @@ Open Question 7. S1 lessens, but does not close, the two `run_shell` approval ca
    — Mike, in the epic's ADR.
 10. **Remote ComfyUI on another node** (as ADR-054 for music): out of scope here. — Mike, later.
 11. **The minimum ComfyUI version** (cancel by id, `/object_info/{node_class}`): read from
-    upstream at S2a. — CC proposes, Mike approves.
+    upstream at S2a. — CC proposes, Mike approves. **Decided (#304, 2026-12-13): 0.3.57**, where
+    `/interrupt` first takes a `prompt_id` (cancel by id, `/api/jobs/{id}/cancel`, is 0.26.0;
+    every endpoint dated against upstream's 240 tags). So cancel has two paths: by id where the
+    server has it, else `/interrupt` of DPC's own running job. An older server is not refused:
+    `comfyui_capabilities` adds a line that it is older than 0.3.57.
 12. ~~Stop on a running batch~~ **Decided (#238):** the running item finishes, the items not yet
     started are cancelled.
 13. **The new names** (proposals; `rg --no-ignore` on 2026-12-12 found none of them in the code
@@ -561,6 +573,13 @@ Open Question 7. S1 lessens, but does not close, the two `run_shell` approval ca
     until their slice.
     **Decided for S2.0 (#285, #294, 2026-12-13):** `media_kind`, `batch` (the job's list of batch
     items) and the job type `generate_from_workflow`; see the amendment of 2026-12-13.
+    **Decided for S2a (#304, 2026-12-13):** `comfyui_capabilities` with its arguments `node_class`
+    (ComfyUI's own word) and `model_folder`, the constant `MIN_COMFYUI_VERSION`, and the
+    firewall's `REPLACED_TOOLS` (old tool to new, so a profile that enabled
+    `comfyui_queue_status` gets `comfyui_capabilities` with the same value); the tool stays closed
+    whole in a room with another person's node, as the queue was. S1's code names
+    (`ComfyUIServerSupervisor`, `swap_out_command`, the readiness states, `split_comfyui_extra_args`)
+    were confirmed the same day, read through the GLOSSARY.
 14. **What the long job's "toast" is** (#236; Zcode #243). Today a toast in DPC is a 5-second
     message with no buttons (`ui/src/lib/components/Toast.svelte`), and an approval is a card in
     the window and in Telegram that closes after 60 s without an answer. Example: Forge proposes
@@ -577,7 +596,7 @@ Open Question 7. S1 lessens, but does not close, the two `run_shell` approval ca
 ## Authors
 
 - **Mike** — direction and decisions (CC session and DPC Project #167, #173, #185, #215, #222,
-  #228-#230, #232, #235-#238, #241)
+  #228-#230, #232, #235-#238, #241, #245, #285, #294, #304)
 - **CC** — analysis, draft, revision
 - **Zcode** — review (#219-#221), final review (#243)
 - **Anti** — review (#231), final review (#242)
