@@ -397,7 +397,10 @@ class ModelDownloadService:
             if model_name not in self._emitted_this_session:
                 self._emitted_this_session.add(model_name)
                 logger.warning("Not offering the %s download: %s", model_name, error)
-                await self.emit_failed(model_name, error)
+                if model_name in _GRAPH_NER_PACKAGE:
+                    await self.emit_failed(model_name, error, extra="graph-ner", command=GRAPH_NER_COMMAND)
+                else:
+                    await self.emit_failed(model_name, error, extra="voice-memory", command=VOICE_MEMORY_COMMAND)
             return False
         other = _OTHER_DOWNLOADS.get(model_name)
         if other is not None:
@@ -717,12 +720,18 @@ class ModelDownloadService:
         except Exception:
             logger.debug("broadcast_event(model_download_completed) failed", exc_info=True)
 
-    async def emit_failed(self, model_name: str, error: str) -> None:
+    async def emit_failed(
+        self, model_name: str, error: str, *, extra: Optional[str] = None, command: Optional[str] = None
+    ) -> None:
+        # `extra` and `command` say "nothing failed, an optional extra is not installed":
+        # the UI shows a notice with the command instead of the red error.
         self._set_status(model_name, "failed", error=error)
+        payload: Dict[str, Any] = {"model_name": model_name, "error": error}
+        if extra is not None:
+            payload["extra"] = extra
+            payload["command"] = command
         try:
-            await self.local_api.broadcast_event(
-                "model_download_failed", {"model_name": model_name, "error": error}
-            )
+            await self.local_api.broadcast_event("model_download_failed", payload)
         except Exception:
             logger.debug("broadcast_event(model_download_failed) failed", exc_info=True)
 

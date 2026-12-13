@@ -590,6 +590,9 @@ export interface ModelDownloadCompletedEvent {
 export interface ModelDownloadFailedEvent {
     model_name: string;
     error: string;
+    // Both set only when nothing failed: an optional extra is not installed.
+    extra?: 'voice-memory' | 'graph-ner';
+    command?: string;
 }
 
 // At most one per 0.5 s per download (model_download_service.py,

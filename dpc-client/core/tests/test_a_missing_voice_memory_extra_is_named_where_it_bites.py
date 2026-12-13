@@ -103,3 +103,33 @@ def test_ollama_token_count_logs_the_command_once_without_transformers(monkeypat
         assert mgr._get_tokenizer_for_ollama("llama3.1:70b") is None
     hits = [r for r in caplog.records if COMMAND in r.getMessage()]
     assert len(hits) == 1
+
+
+def _svc(tmp_path):
+    api = _FakeLocalApi()
+    return ModelDownloadService(llm_manager=None, settings=Settings(tmp_path), local_api=api), api
+
+
+def test_the_failed_event_for_a_missing_voice_memory_extra_carries_extra_and_command(tmp_path, monkeypatch):
+    monkeypatch.setattr(importlib.util, "find_spec", _without("sentence_transformers"))
+    svc, api = _svc(tmp_path)
+    asyncio.run(svc.maybe_emit_required("BAAI/bge-m3", purpose="p", consequence_if_declined="c"))
+    payload = api.events[0][1]
+    assert payload["extra"] == "voice-memory" and payload["command"] == COMMAND
+    assert COMMAND in payload["error"] and payload["model_name"] == "BAAI/bge-m3"
+
+
+def test_the_failed_event_for_a_missing_graph_ner_extra_carries_its_own_extra(tmp_path, monkeypatch):
+    monkeypatch.setattr(importlib.util, "find_spec", _without("gliner"))
+    svc, api = _svc(tmp_path)
+    asyncio.run(svc.maybe_emit_required("urchade/gliner_multi-v2.1", purpose="p", consequence_if_declined="c"))
+    assert [n for n, _ in api.events] == ["model_download_failed"]
+    payload = api.events[0][1]
+    assert payload["extra"] == "graph-ner"
+    assert payload["command"] == "uv sync --extra graph-ner --inexact"
+
+
+def test_a_real_download_failure_carries_no_extra(tmp_path):
+    svc, api = _svc(tmp_path)
+    asyncio.run(svc.emit_failed("BAAI/bge-m3", "network down"))
+    assert api.events == [("model_download_failed", {"model_name": "BAAI/bge-m3", "error": "network down"})]

@@ -29,6 +29,7 @@
     withoutSupersededStrataModel,
   } from '$lib/utils/strataModelDownload';
   import { isMusicModelDownload } from '$lib/utils/musicModelDownload';
+  import { modelDownloadFailedToast } from '$lib/utils/modelDownloadFailedToast';
   import ModelDownloadDialog from '$lib/components/ModelDownloadDialog.svelte';
   import Toast from '$lib/components/Toast.svelte';
 
@@ -58,6 +59,8 @@
   let showModelDownloadToast = $state(false);
   let modelDownloadToastMessage = $state('');
   let modelDownloadToastType = $state<'info' | 'error' | 'warning'>('info');
+  // Set while the toast is the missing-extra notice: a click copies it.
+  let modelDownloadToastCommand = $state<string | null>(null);
 
   // model_name -> status entry, from get_model_download_status
   let statusMap = $state<Record<string, ModelDownloadStatusEntry>>({});
@@ -184,6 +187,7 @@
       }
       modelDownloadToastMessage = completedToastText(info, payload);
       modelDownloadToastType = 'info';
+      modelDownloadToastCommand = null;
       showModelDownloadToast = true;
       modelDownloadCompleted.set(null);
       refreshStatus();
@@ -197,8 +201,10 @@
       console.error('[ModelDownload] Download failed:', payload);
       isDownloadingModel = false;
       finishRunning(payload.model_name);
-      modelDownloadToastMessage = `❌ ${payload.model_name} download failed: ${payload.error}`;
-      modelDownloadToastType = 'error';
+      const toast = modelDownloadFailedToast(payload);
+      modelDownloadToastMessage = toast.message;
+      modelDownloadToastType = toast.type;
+      modelDownloadToastCommand = toast.command;
       showModelDownloadToast = true;
       modelDownloadFailed.set(null);
       refreshStatus();
@@ -335,8 +341,11 @@
   <Toast
     message={modelDownloadToastMessage}
     type={modelDownloadToastType}
-    duration={modelDownloadToastType === 'error' ? 10000 : 5000}
+    duration={modelDownloadToastType === 'error' || modelDownloadToastCommand ? 10000 : 5000}
     dismissible={true}
+    onClick={modelDownloadToastCommand
+      ? () => { navigator.clipboard.writeText(modelDownloadToastCommand ?? '').catch(() => {}); }
+      : null}
     onDismiss={() => {
       showModelDownloadToast = false;
       modelDownloadToastMessage = '';
