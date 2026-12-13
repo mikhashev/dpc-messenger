@@ -252,6 +252,49 @@ path, ref, file or name that starts with `-` and put a path after `--`.
 folder outside its tool results and, since ADR-049, its chat folder; a report made in a 1:1
 chat reaches that group only through the owner.
 
+## Amendment 2 — one own node group for the node, an agent may name another (proposed, 2026-12-13)
+
+**What was seen.** On 2026-12-13 Mike joined his old PC (a second node of his) to DPC Research.
+The backend log at start said, for every agent, "memory.own_node_group is not set", so the room
+turned into a group with another node for all of them. To make the old PC his he has to add it to a
+node group in Firewall Rules and then pick that group under Agent Permissions in each agent's
+profile, one save per agent; a new agent starts without it. Mike found it too long and asked why
+the first step is not enough (DPC Project #316); his lean is a single setting for the node (#321),
+after asking that the decisions on record be weighed first (#320).
+
+**Why it is two steps today.** Item 2 (a2) put the mark in the agent's profile and rejected a
+reserved group name; ADR-053 D-m added that knowledge takes the union of every profile's group and
+that "no node-level setting exists". `node_groups` stays a plain named roster serving compute,
+transcription, music and `personal.json` disclosure, so being in a group cannot by itself mean
+"this is me": a group made to share inference with friends must not let them skip the card.
+
+**Proposed decision.**
+- **One value for the node.** `dpc_agent.memory.own_node_group` (the global `dpc_agent` block that
+  already backs `memory.include_group_knowledge` and `history.archive_include_groups`) names the
+  node's own node group. An agent's profile `memory.own_node_group`, when present, wins for that
+  agent; absent, the agent takes the node's value. The key and its validation are those of a2: a
+  name that is not in `node_groups` is refused on save; no reserved name, no new word.
+- **One place in the UI.** Firewall Rules → Node Groups gets a "These are my own nodes" choice on
+  one group (choosing it on another moves it; "none" clears it), which writes the node's value.
+  Agent Permissions → Memory Settings → Own node group shows "Node's group (home-boxes)" as its
+  default and keeps the per-agent choice as an override.
+- **One reader.** The four places that read the key today (`agent._own_nodes`,
+  `KnowledgeService._own_nodes`, and the group header's `own_nodes_of` and `no_agent_own_nodes` in
+  `service.py`) read it through one firewall function, profile then node, so the turn class, the
+  approval rule (ADR-053 point 4), the knowledge union (D-m) and the group header cannot disagree.
+- **What does not change.** Being in a node group still grants no file rights; the signature of a
+  post is still what proves a node; `blocked_nodes` still wins; an agent with its own value keeps it.
+
+**Open for review.**
+1. Can an agent opt out of the node's group (say an agent that should treat even the owner's other
+   node as foreign)? Proposed: yes, by naming an empty node group; no separate "none" value, since
+   absent already means "take the node's".
+2. Does the startup line per agent say where its group came from ("from the node" / "from its
+   profile")? Proposed: yes.
+
+**Cost.** One more place where a value is read profile-then-node, and an amendment to ADR-053 D-m.
+Mike's existing per-agent values keep working unchanged.
+
 ## Scope
 
 - `dpc_agent/agent.py` — `turn_class`, `open_layers`, `layer_audience`, `turn_audience`,
