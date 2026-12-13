@@ -22,7 +22,7 @@ describe('the consent dialog shows the licence before the person agrees', () => 
 
     it('the panel passes the payload\'s licence and asks a music download again on each press', () => {
         expect(panel).toContain('licence={current?.licence ?? null}');
-        expect(panel).toContain('if (!isStrataModel && !isMusicModels && seenModels.has(payload.model_name)) return;');
+        expect(panel).toContain('if (!isStrataModel && !isMusicModels && !isExtra && seenModels.has(payload.model_name)) return;');
     });
 });
 

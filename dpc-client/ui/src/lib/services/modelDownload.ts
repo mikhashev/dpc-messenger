@@ -39,6 +39,11 @@ export async function resetModelDownloadDecline(modelName: string, sendCmd: Send
     return sendCmd('reset_model_download_decline', { model_name: modelName });
 }
 
+// An optional extra (voice-memory, graph-ner): the dialog follows, or a refusal with the terminal command.
+export async function installOptionalExtra(extra: string, sendCmd: SendCommandFn): Promise<any> {
+    return sendCmd('install_optional_extra', { extra });
+}
+
 export async function getModelDownloadStatus(sendCmd: SendCommandFn, modelName?: string): Promise<{ status: string; models: Record<string, ModelDownloadStatusEntry> }> {
     return sendCmd('get_model_download_status', modelName ? { model_name: modelName } : {});
 }

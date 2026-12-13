@@ -4,6 +4,7 @@
   import { modelTableSizeText, modelTableSpaceText, strataModelExtrasLine } from '$lib/utils/strataModelDownload';
   import { logAction } from '$lib/utils/actionLog';
   import { licenceText, licenceUrl } from '$lib/utils/downloadLicence';
+  import { optionalExtraLine } from '$lib/utils/optionalExtraDownload';
   import type { DownloadLicence } from '$lib/types';
 
   // Props — generic across any download (Whisper, bge-m3, the Camoufox
@@ -60,6 +61,8 @@
   $: shortOfSpace = verdict === 'short';
   $: upTo = sizeSource === 'package_max' ? 'up to ' : '';
   $: extrasLine = strataModelExtrasLine(modelName);
+  // An optional extra installs packages and needs a restart: said beside the size.
+  $: extraInstallLine = optionalExtraLine(modelName);
   $: licenceLine = licenceText(licence);
   $: licenceLink = licenceUrl(licence);
   $: spaceText = [
@@ -122,6 +125,9 @@
           <p><strong>Download Size:</strong> {sizeText}</p>
           {#if extrasLine}
             <p class="space-warning">{extrasLine}</p>
+          {/if}
+          {#if extraInstallLine}
+            <p class="space-warning" data-extra-install-line>{extraInstallLine}</p>
           {/if}
           <p><strong>Cache Location:</strong> <code>{cachePath}</code></p>
           <p class:space-short={shortOfSpace}><strong>Disk Space:</strong> {spaceText}{shortOfSpace ? ' — not enough; free some space first' : ''}</p>

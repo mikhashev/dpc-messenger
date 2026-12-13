@@ -218,9 +218,10 @@ LAUNCHER_KINDS = ("tool", "subsystem")
 # A subsystem's launcher is one of these words; a tool's is the tool's name.
 # `acestep_server` and `yue2_server` are the music engines DPC supervises (ADR-051 D30, D35;
 # `music/acestep.py`, `music/yue2.py`); `comfyui_server` is the ComfyUI DPC starts itself
-# (ADR-057 D1, `managers/comfyui_server_supervisor.py`).
+# (ADR-057 D1, `managers/comfyui_server_supervisor.py`); `uv_sync` is the uv that adds an optional
+# extra to the backend's own environment at the owner's Install (`managers/optional_extra_fetcher.py`).
 SUBSYSTEMS = ("strata", "llamacpp_server", "browser", "device_probe", "git_helper", "acestep_server",
-              "yue2_server", "model_child", "comfyui_server")
+              "yue2_server", "model_child", "comfyui_server", "uv_sync")
 # What the backend's stop still lets be born (ADR-046 point 7), and only when its
 # caller says so (`while_stopping`): the stop itself runs one device probe,
 # Strata's VRAM check after its engine. A device probe only reads the machine, is

@@ -14010,6 +14010,41 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             return {"status": "error", "message": str(e) or type(e).__name__}
         return {"status": "success", "asked": asked}
 
+    @slow_command
+    async def install_optional_extra(self, extra: Any = None) -> Dict[str, Any]:
+        """Raise the consent dialog for an optional extra (`voice-memory`, `graph-ner`); the
+        confirm (`download_model`) runs uv. Where DPC cannot run it, the answer is a refusal with
+        `code` and the terminal `command` (`managers/optional_extra_fetcher.py` names the codes)."""
+        from .managers import optional_extra_fetcher as fetcher
+
+        try:
+            chosen = fetcher.for_name(extra)
+        except fetcher.InstallRefused as refused:
+            return {"status": "error", "code": refused.code, "message": refused.message}
+        answer = {"extra": chosen.EXTRA, "command": chosen.COMMAND}
+        service = self.model_download_service
+        if not service.claim(chosen.DOWNLOAD_NAME):
+            return {"status": "error", "code": "already_downloading",
+                    "message": service.already_downloading(chosen.DOWNLOAD_NAME)["error"], **answer}
+        service.release(chosen.DOWNLOAD_NAME)
+        try:
+            if await asyncio.to_thread(chosen.is_present):
+                return {"status": "success", "asked": False, "installed": True, **answer,
+                        "message": f"the {chosen.EXTRA} extra is installed; if its features are still off, "
+                                   "restart DPC to turn them on"}
+            unfinished = await asyncio.to_thread(chosen.unfinished_install)
+            if unfinished:
+                answer["message"] = f"a previous install of {unfinished} did not finish; it is offered again"
+            await asyncio.to_thread(chosen.check)
+            asked = await service.reset_decline(chosen.DOWNLOAD_NAME)
+        except fetcher.InstallRefused as refused:
+            logger.info("install_optional_extra %s refused: %s", chosen.EXTRA, refused.message)
+            return {"status": "error", "code": refused.code, "message": refused.message, **answer}
+        except Exception as e:
+            logger.error("install_optional_extra failed: %s", e, exc_info=True)
+            return {"status": "error", "code": "uv_failed", "message": str(e) or type(e).__name__, **answer}
+        return {"status": "success", "asked": asked, "installed": False, **answer}
+
     async def set_shell_memory_limit(self, mb: int) -> Dict[str, Any]:
         """Set the memory limit on an agent command and everything it started, summed
         (`[system] shell_memory_limit_mb`), in MiB.

@@ -592,6 +592,7 @@ export interface ModelDownloadFailedEvent {
     error: string;
     // Both set only when nothing failed: an optional extra is not installed.
     extra?: 'voice-memory' | 'graph-ner';
+    // Also set alone when an optional extra's own install failed (model_name is the extra).
     command?: string;
 }
 

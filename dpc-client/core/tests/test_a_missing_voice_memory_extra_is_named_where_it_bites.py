@@ -7,6 +7,7 @@ import asyncio
 import importlib.util
 import logging
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,10 @@ from dpc_client_core.dpc_agent import faiss_index  # noqa: E402
 from dpc_client_core.managers.token_count_manager import TokenCountManager  # noqa: E402
 from dpc_client_core.model_download_service import ModelDownloadService  # noqa: E402
 from dpc_client_core.settings import Settings  # noqa: E402
+
+# What a fake find_spec answers for a package that is there: a spec with an origin (a bare
+# folder without __init__.py has none, and optional_extra_fetcher reads that as missing).
+_FOUND_SPEC = types.SimpleNamespace(origin="installed")
 
 COMMAND = "uv sync --extra voice-memory --inexact"
 _real_find_spec = importlib.util.find_spec
@@ -51,7 +56,7 @@ def test_startup_warns_once_with_the_command_when_torch_is_missing(monkeypatch, 
 
 
 def test_startup_is_silent_when_the_extra_is_installed(monkeypatch, caplog):
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: _FOUND_SPEC)
     with caplog.at_level(logging.WARNING):
         run_service._warn_if_voice_memory_missing()
     assert not caplog.records
@@ -76,7 +81,7 @@ def test_consent_is_not_offered_for_bge_m3_without_the_package(tmp_path, monkeyp
 
 
 def test_consent_is_still_offered_when_the_package_is_there(tmp_path, monkeypatch):
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: _FOUND_SPEC)
     api = _FakeLocalApi()
     svc = ModelDownloadService(llm_manager=None, settings=Settings(tmp_path), local_api=api)
     offered = asyncio.run(svc.maybe_emit_required(

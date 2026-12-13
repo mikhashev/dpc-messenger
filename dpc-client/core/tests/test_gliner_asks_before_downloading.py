@@ -34,6 +34,10 @@ from dpc_client_core.providers import model_sizes
 from dpc_client_core.providers.base import ModelNotCachedError
 from dpc_client_core.settings import Settings
 
+# What a fake find_spec answers for a package that is there: a spec with an origin (a bare
+# folder without __init__.py has none, and optional_extra_fetcher reads that as missing).
+_FOUND_SPEC = types.SimpleNamespace(origin="installed")
+
 
 class _FakeLocalApi:
     def __init__(self):
@@ -144,7 +148,7 @@ def test_unrelated_oserror_is_not_mistaken_for_cache_miss(monkeypatch):
 
 
 def test_gliner_consent_flow_decline_and_reset_after_restart(tmp_path, monkeypatch):
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: _FOUND_SPEC)
     svc = _service(tmp_path)
 
     asked = asyncio.run(svc.maybe_emit_required(
@@ -195,7 +199,7 @@ def test_download_model_fetches_gliner_and_backbone_without_loading_weights(tmp_
         return real_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, "__import__", guarded)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: _FOUND_SPEC)
     monkeypatch.setattr("dpc_client_core.model_download_service.hf_cache_path", lambda: str(tmp_path / "hf"))
     monkeypatch.setattr("dpc_client_core.model_download_service.model_size_bytes", lambda _n: (1000, "measured"))
 
@@ -230,7 +234,7 @@ def test_download_model_fetches_gliner_and_backbone_without_loading_weights(tmp_
 
 
 def test_sleep_pipeline_emits_download_required_and_completes_when_gliner_missing(tmp_path, monkeypatch):
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: _FOUND_SPEC)
     home_dir = tmp_path / "home"
     (home_dir / "agents" / "agent_sleep" / "knowledge").mkdir(parents=True)
     monkeypatch.setenv("DPC_HOME", str(home_dir))
@@ -292,7 +296,7 @@ def test_sleep_pipeline_records_entities_skipped_and_warns_on_unexpected_gliner_
 ):
     import logging
 
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: _FOUND_SPEC)
     home_dir = tmp_path / "home"
     (home_dir / "agents" / "agent_sleep" / "knowledge").mkdir(parents=True)
     monkeypatch.setenv("DPC_HOME", str(home_dir))

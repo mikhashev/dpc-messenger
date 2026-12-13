@@ -4,6 +4,7 @@
 // the dialog's wording for its size and extras is here.
 
 import type { ModelDownloadCompletedEvent, ModelDownloadRequiredEvent } from '$lib/types';
+import { isOptionalExtraDownload, restartText } from './optionalExtraDownload';
 
 export const STRATA_MODEL_DOWNLOAD = 'strata-model';
 
@@ -46,5 +47,6 @@ export function completedToastText(
         const { family, model } = info.strata_model;
         return `✅ ${family} ${model} installed${done.run_config ? ` (${done.run_config})` : ''}.`;
     }
+    if (isOptionalExtraDownload(done.model_name)) return `✅ ${restartText(done.model_name)}`;
     return `✅ ${done.model_name} downloaded. ${info?.purpose || 'It'} is now available.`;
 }

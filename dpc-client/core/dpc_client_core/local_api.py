@@ -190,6 +190,9 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "get_music_settings", "save_music_settings",
     "list_strata_models",
     "install_strata_model",
+    # An optional extra (voice-memory, graph-ner) through the model download consent dialog
+    # (managers/optional_extra_fetcher.py); refused with the terminal command where DPC cannot run uv
+    "install_optional_extra",
     # The process registry (ADR-046 point 8): what runs now, who started it
     "list_processes",
     "get_process_command",

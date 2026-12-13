@@ -21,6 +21,10 @@ from dpc_client_core.providers import model_sizes
 from dpc_client_core.providers.whisper_provider import LocalWhisperProvider
 from dpc_client_core.settings import Settings
 
+# What a fake find_spec answers for a package that is there: a spec with an origin (a bare
+# folder without __init__.py has none, and optional_extra_fetcher reads that as missing).
+_FOUND_SPEC = types.SimpleNamespace(origin="installed")
+
 
 class _FakeLocalApi:
     def __init__(self):
@@ -51,7 +55,7 @@ def _forbid_imports(monkeypatch, forbidden_roots):
 def test_whisper_download_uses_snapshot_download_without_loading_model_or_torch(tmp_path, monkeypatch):
     _forbid_imports(monkeypatch, ("torch", "transformers"))
     monkeypatch.setattr(model_sizes, "hf_cache_path", lambda: str(tmp_path / "hf"))
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: _FOUND_SPEC)
 
     calls = []
 
@@ -85,7 +89,7 @@ def test_whisper_download_uses_snapshot_download_without_loading_model_or_torch(
 
 def test_whisper_download_falls_back_to_bin_when_no_safetensors_present(tmp_path, monkeypatch):
     monkeypatch.setattr(model_sizes, "hf_cache_path", lambda: str(tmp_path / "hf"))
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: _FOUND_SPEC)
 
     calls = []
     snap = tmp_path / "snap"
@@ -114,7 +118,7 @@ def test_whisper_download_falls_back_to_bin_when_no_safetensors_present(tmp_path
 
 def test_whisper_download_failure_returns_error_dict(tmp_path, monkeypatch):
     monkeypatch.setattr(model_sizes, "hf_cache_path", lambda: str(tmp_path / "hf"))
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: _FOUND_SPEC)
 
     import huggingface_hub
     monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **_kw: (_ for _ in ()).throw(OSError("network down")))
@@ -135,7 +139,7 @@ def test_embedding_download_uses_snapshot_download_without_loading_model_or_torc
     _forbid_imports(monkeypatch, ("torch", "sentence_transformers"))
     monkeypatch.setattr("dpc_client_core.model_download_service.hf_cache_path", lambda: str(tmp_path / "hf"))
     monkeypatch.setattr("dpc_client_core.model_download_service.model_size_bytes", lambda _n: (1000, "measured"))
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: _FOUND_SPEC)
 
     calls = []
     fake_hf = types.ModuleType("huggingface_hub")

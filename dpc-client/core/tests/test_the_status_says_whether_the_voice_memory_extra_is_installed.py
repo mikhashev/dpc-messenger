@@ -17,6 +17,10 @@ from dpc_client_core.service import CoreService
 
 _real_find_spec = importlib.util.find_spec
 
+# What a fake find_spec answers for a package that is there: a spec with an origin (a bare
+# folder without __init__.py has none, and optional_extra_fetcher reads that as missing).
+_FOUND_SPEC = SimpleNamespace(origin="installed")
+
 
 def _status_stub() -> SimpleNamespace:
     """The narrowest object `get_status` can run against."""
@@ -53,7 +57,7 @@ def _without(*names):
 
 @pytest.mark.asyncio
 async def test_the_status_is_true_when_every_package_can_be_found(monkeypatch):
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: _FOUND_SPEC)
     status = await CoreService.get_status(_status_stub())
     assert status["voice_memory_installed"] is True
 

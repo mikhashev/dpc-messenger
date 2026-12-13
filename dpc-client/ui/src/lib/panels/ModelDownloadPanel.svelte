@@ -21,6 +21,7 @@
     declineModelDownload,
     resetModelDownloadDecline,
     getModelDownloadStatus,
+    installOptionalExtra,
   } from '$lib/services/modelDownload';
   import type { ModelDownloadRequiredEvent, ModelDownloadStatusEntry, ModelDownloadProgressEvent } from '$lib/types';
   import {
@@ -29,7 +30,15 @@
     withoutSupersededStrataModel,
   } from '$lib/utils/strataModelDownload';
   import { isMusicModelDownload } from '$lib/utils/musicModelDownload';
+  import { copyText } from '$lib/utils/clipboard';
   import { modelDownloadFailedToast } from '$lib/utils/modelDownloadFailedToast';
+  import {
+    isOptionalExtraDownload,
+    noticeForFailedEvent,
+    noticeAfterInstallAnswer,
+    restartText,
+    type OptionalExtraNotice,
+  } from '$lib/utils/optionalExtraDownload';
   import ModelDownloadDialog from '$lib/components/ModelDownloadDialog.svelte';
   import Toast from '$lib/components/Toast.svelte';
 
@@ -61,6 +70,11 @@
   let modelDownloadToastType = $state<'info' | 'error' | 'warning'>('info');
   // Set while the toast is the missing-extra notice: a click copies it.
   let modelDownloadToastCommand = $state<string | null>(null);
+
+  // A missing optional extra (voice-memory, graph-ner), by extra: what is off, Install, the command.
+  let extraNotices = $state<OptionalExtraNotice[]>([]);
+  // Extras installed in this run: their features turn on after a restart of DPC.
+  let restartNeeded = $state<string[]>([]);
 
   // model_name -> status entry, from get_model_download_status
   let statusMap = $state<Record<string, ModelDownloadStatusEntry>>({});
@@ -116,8 +130,10 @@
     // A music engine's model files are asked for by the owner's own press ("Install model
     // files"), asked again on each press: not deduped by name, only while it is already shown.
     const isMusicModels = isMusicModelDownload(payload.model_name);
-    if (!isStrataModel && !isMusicModels && seenModels.has(payload.model_name)) return;
-    if (isMusicModels && (current?.model_name === payload.model_name
+    // An optional extra is asked for by the owner's Install press too, again on each press.
+    const isExtra = isOptionalExtraDownload(payload.model_name);
+    if (!isStrataModel && !isMusicModels && !isExtra && seenModels.has(payload.model_name)) return;
+    if ((isMusicModels || isExtra) && (current?.model_name === payload.model_name
         || queue.some((p) => p.model_name === payload.model_name))) {
       lastHandled = payload;
       return;
@@ -185,10 +201,16 @@
         showModelDownloadDialog = false;
         current = null;
       }
-      modelDownloadToastMessage = completedToastText(info, payload);
-      modelDownloadToastType = 'info';
-      modelDownloadToastCommand = null;
-      showModelDownloadToast = true;
+      if (isOptionalExtraDownload(payload.model_name)) {
+        // Not a toast: the restart is still to do, so the notice stays until dismissed.
+        if (!restartNeeded.includes(payload.model_name)) restartNeeded = [...restartNeeded, payload.model_name];
+        extraNotices = extraNotices.filter((n) => n.extra !== payload.model_name);
+      } else {
+        modelDownloadToastMessage = completedToastText(info, payload);
+        modelDownloadToastType = 'info';
+        modelDownloadToastCommand = null;
+        showModelDownloadToast = true;
+      }
       modelDownloadCompleted.set(null);
       refreshStatus();
     }
@@ -201,11 +223,18 @@
       console.error('[ModelDownload] Download failed:', payload);
       isDownloadingModel = false;
       finishRunning(payload.model_name);
-      const toast = modelDownloadFailedToast(payload);
-      modelDownloadToastMessage = toast.message;
-      modelDownloadToastType = toast.type;
-      modelDownloadToastCommand = toast.command;
-      showModelDownloadToast = true;
+      const notice = noticeForFailedEvent(payload);
+      if (notice) {
+        // A missing extra, or its own install that failed: a notice that offers Install (again)
+        // with the terminal command, kept until acted on.
+        extraNotices = [...extraNotices.filter((n) => n.extra !== notice.extra), notice];
+      } else {
+        const toast = modelDownloadFailedToast(payload);
+        modelDownloadToastMessage = toast.message;
+        modelDownloadToastType = toast.type;
+        modelDownloadToastCommand = toast.command;
+        showModelDownloadToast = true;
+      }
       modelDownloadFailed.set(null);
       refreshStatus();
     }
@@ -252,6 +281,11 @@
   // re-asks if still missing); for a merely-missing one (dialog dismissed,
   // nothing persisted), just re-open the dialog we already have data for.
   function handleAskAgain(modelName: string, state: string) {
+    if (isOptionalExtraDownload(modelName)) {
+      // Through the Install command, so DPC checks again that it can run uv here.
+      handleInstallExtra({ extra: modelName, command: '', text: '', installable: true, reason: null });
+      return;
+    }
     if (state === 'declined') {
       seenModels.delete(modelName);
       resetModelDownloadDecline(modelName, sendCommand).then(refreshStatus);
@@ -261,6 +295,36 @@
         queue = [...queue, payload];
       }
     }
+  }
+
+  // Install on a missing-extra notice: the consent dialog follows, or the notice keeps the
+  // reason DPC gave and the terminal command.
+  async function handleInstallExtra(notice: OptionalExtraNotice) {
+    seenModels.delete(notice.extra);
+    let answer = null;
+    try {
+      answer = await installOptionalExtra(notice.extra, sendCommand);
+    } catch (e) {
+      console.error('[ModelDownload] install_optional_extra failed:', e);
+    }
+    const next = noticeAfterInstallAnswer(notice, answer);
+    const rest = extraNotices.filter((n) => n.extra !== notice.extra);
+    extraNotices = next ? [...rest, next] : rest;
+    refreshStatus();
+  }
+
+  function dismissExtraNotice(extra: string) {
+    extraNotices = extraNotices.filter((n) => n.extra !== extra);
+  }
+
+  // copyText falls back to execCommand when the webview refuses the clipboard API.
+  async function copyCommand(command: string) {
+    if (!command) return;
+    const ok = await copyText(command);
+    modelDownloadToastMessage = ok ? 'Command copied' : `Copy failed: select the command and copy it: ${command}`;
+    modelDownloadToastType = ok ? 'info' : 'warning';
+    modelDownloadToastCommand = null;
+    showModelDownloadToast = true;
   }
 
   // Running downloads get a notice with a bar, except the one whose dialog is
@@ -308,8 +372,31 @@
 
 <!-- Running downloads, shown whether or not the dialog is open, and ask-again
      notices for models the user declined or never decided on -->
-{#if askAgainModels.length > 0 || visibleRunning.length > 0}
+{#if askAgainModels.length > 0 || visibleRunning.length > 0 || extraNotices.length > 0 || restartNeeded.length > 0}
   <div class="model-download-notices">
+    {#each restartNeeded as extra (extra)}
+      <div class="model-download-notice restart" data-extra-restart>
+        <span class="notice-text">{restartText(extra)}</span>
+        <button class="notice-action" onclick={() => { restartNeeded = restartNeeded.filter((x) => x !== extra); }} aria-label="Dismiss">✕</button>
+      </div>
+    {/each}
+    {#each extraNotices as notice (notice.extra)}
+      <div class="model-download-notice extra" data-extra-notice>
+        <span class="notice-text">
+          {notice.text}
+          {#if notice.reason}<span class="notice-reason">{notice.reason}</span>{/if}
+        </span>
+        <span class="notice-buttons">
+          {#if notice.installable}
+            <button class="notice-action" onclick={() => handleInstallExtra(notice)}>Install…</button>
+          {/if}
+          {#if notice.command}
+            <button class="notice-action" title={notice.command} onclick={() => copyCommand(notice.command)}>Copy command</button>
+          {/if}
+          <button class="notice-action" onclick={() => dismissExtraNotice(notice.extra)} aria-label="Dismiss">✕</button>
+        </span>
+      </div>
+    {/each}
     {#if visibleRunning.length > 0}
       {#each visibleRunning as name (name)}
         {@const p = progressMap[name]}
@@ -344,7 +431,7 @@
     duration={modelDownloadToastType === 'error' || modelDownloadToastCommand ? 10000 : 5000}
     dismissible={true}
     onClick={modelDownloadToastCommand
-      ? () => { navigator.clipboard.writeText(modelDownloadToastCommand ?? '').catch(() => {}); }
+      ? () => { copyCommand(modelDownloadToastCommand ?? ''); }
       : null}
     onDismiss={() => {
       showModelDownloadToast = false;
@@ -411,6 +498,23 @@
     font-size: 0.8rem;
     cursor: pointer;
     white-space: nowrap;
+  }
+
+  .notice-reason {
+    display: block;
+    margin-top: 4px;
+    color: #b0b0b0;
+    font-size: 0.8rem;
+  }
+
+  .notice-buttons {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .model-download-notice.restart {
+    border-left-color: #28a745;
   }
 
   .notice-action:hover {

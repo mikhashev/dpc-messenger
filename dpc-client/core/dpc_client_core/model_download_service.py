@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import importlib.util
 import inspect
 import logging
 import os
@@ -24,7 +23,13 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 from . import camoufox_binary
-from .managers import llama_server_fetcher, music_model_fetcher, strata_fetcher, strata_model_fetcher
+from .managers import (
+    llama_server_fetcher,
+    music_model_fetcher,
+    optional_extra_fetcher,
+    strata_fetcher,
+    strata_model_fetcher,
+)
 from .providers.model_sizes import (
     hf_cache_path,
     is_model_cached,
@@ -176,6 +181,16 @@ _KNOWN_CONSENT_MODELS: Dict[str, Dict[str, str]] = {
         }
         for models in music_model_fetcher.SETS.values()
     },
+    # An optional extra (optional_extra_fetcher.py), under the extra's own name: asked for by the
+    # owner's Install press (`install_optional_extra`), never by a feature; declining keeps it off.
+    **{
+        extra.DOWNLOAD_NAME: {
+            "purpose": extra.PURPOSE,
+            "consequence_if_declined": extra.CONSEQUENCE_IF_DECLINED,
+            "on_decline": "degrade",
+        }
+        for extra in optional_extra_fetcher.EXTRAS.values()
+    },
 }
 
 # Downloads that are not Hugging Face repositories, by the name the events
@@ -189,6 +204,7 @@ _OTHER_DOWNLOADS: Dict[str, Any] = {
     strata_fetcher.DOWNLOAD_NAME: strata_fetcher,
     strata_model_fetcher.DOWNLOAD_NAME: strata_model_fetcher,
     **{models.DOWNLOAD_NAME: models for models in music_model_fetcher.SETS.values()},
+    **{extra.DOWNLOAD_NAME: extra for extra in optional_extra_fetcher.EXTRAS.values()},
 }
 
 
@@ -216,14 +232,15 @@ _HF_EMBEDDING_IGNORE_PATTERNS = (
     "sparse_linear.pt",
 )
 
-VOICE_MEMORY_COMMAND = "uv sync --extra voice-memory --inexact"
+# What adds an optional extra by hand, from dpc-client/core (the extra's own `COMMAND`).
+VOICE_MEMORY_COMMAND = optional_extra_fetcher.VOICE_MEMORY.COMMAND
 
 _VOICE_MEMORY_MISSING = (
     "needs the voice-memory extra (not installed); from dpc-client/core run: "
     + VOICE_MEMORY_COMMAND
 )
 
-GRAPH_NER_COMMAND = "uv sync --extra graph-ner --inexact"
+GRAPH_NER_COMMAND = optional_extra_fetcher.GRAPH_NER.COMMAND
 
 _GRAPH_NER_MISSING = (
     "needs the graph-ner extra (not installed); from dpc-client/core run: "
@@ -260,26 +277,17 @@ _HF_TOKENIZER_CONFIG_PATTERNS = (
     "merges.txt",
 )
 
-# What the two features import: Whisper (providers/whisper_provider.py) takes
-# torch, transformers, soundfile and librosa; memory search (dpc_agent/memory.py,
-# faiss_index.py) takes sentence_transformers, torch and faiss. accelerate and
-# sentencepiece ride along in the extra but nothing here imports them by name.
-VOICE_MEMORY_IMPORTS = (
-    "torch",
-    "transformers",
-    "sentence_transformers",
-    "faiss",
-    "librosa",
-    "soundfile",
-)
+# What the two features import (optional_extra_fetcher.py says which imports what).
+VOICE_MEMORY_IMPORTS = optional_extra_fetcher.VOICE_MEMORY_IMPORTS
 
 
 def voice_memory_installed() -> bool:
-    """True when every package the voice and memory paths import can be found.
+    """True when every package the voice and memory paths import can be found and no install of an
+    extra was cut off here (`OptionalExtra.is_present`: the `origin` rule and the marker).
 
     `find_spec` looks without importing, so this does not load torch.
     """
-    return all(importlib.util.find_spec(name) is not None for name in VOICE_MEMORY_IMPORTS)
+    return optional_extra_fetcher.VOICE_MEMORY.is_present()
 
 
 class ModelDownloadService:
@@ -357,11 +365,15 @@ class ModelDownloadService:
 
     def _missing_package(self, model_name: str) -> Optional[str]:
         """The import name of the package that loads `model_name` when it is
-        not installed, else None (installed, or a model this does not check)."""
+        not installed, else None (installed, or a model this does not check). Not installed
+        includes a folder without its `__init__.py` and any extra whose install was cut off
+        (`optional_extra_fetcher.package_missing` and its marker)."""
         package = _GRAPH_NER_PACKAGE.get(model_name) or _VOICE_MEMORY_PACKAGE.get(model_name)
         if package is None and self._provider_alias_for(model_name) is not None:
             package = "transformers"
-        if package is not None and importlib.util.find_spec(package) is None:
+        if package is None:
+            return None
+        if optional_extra_fetcher.VOICE_MEMORY.unfinished_install() or optional_extra_fetcher.package_missing(package):
             return package
         return None
 
@@ -689,7 +701,7 @@ class ModelDownloadService:
                 f"where it goes ({_for_alias(other.location, config)})"
             )
             logger.warning("Download of %s refused: %s", model_name, error)
-            await self.emit_failed(model_name, error)
+            await self.emit_failed(model_name, error, command=getattr(other, "COMMAND", None))
             return {"status": "error", "error": error}
         logger.info("Download of %s confirmed by the owner, starting", model_name)
         await self.emit_started(model_name)
@@ -698,7 +710,8 @@ class ModelDownloadService:
             result = await asyncio.to_thread(_for_alias, fetch, config)
         except Exception as e:
             logger.error("Download of %s failed: %s", model_name, e, exc_info=True)
-            await self.emit_failed(model_name, str(e))
+            # An optional extra names the terminal command that adds it, for the notice that offers it again.
+            await self.emit_failed(model_name, str(e), command=getattr(other, "COMMAND", None))
             return {"status": "error", "error": str(e)}
         if model_name == strata_model_fetcher.DOWNLOAD_NAME:
             await self.emit_completed(model_name, run_config=result)
@@ -724,11 +737,13 @@ class ModelDownloadService:
         self, model_name: str, error: str, *, extra: Optional[str] = None, command: Optional[str] = None
     ) -> None:
         # `extra` and `command` say "nothing failed, an optional extra is not installed":
-        # the UI shows a notice with the command instead of the red error.
+        # the UI shows a notice with the command instead of the red error. `command` alone is
+        # an optional extra's own install that failed: the notice offers it again.
         self._set_status(model_name, "failed", error=error)
         payload: Dict[str, Any] = {"model_name": model_name, "error": error}
         if extra is not None:
             payload["extra"] = extra
+        if command is not None:
             payload["command"] = command
         try:
             await self.local_api.broadcast_event("model_download_failed", payload)

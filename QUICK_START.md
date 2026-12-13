@@ -132,7 +132,7 @@ Your private data is stored in `~/.dpc/`. See [What gets created](#whats-in-dpc)
 ### Step 1: Install tools
 
 ```bash
-sudo apt install python3.12 python3.12-venv
+sudo apt install python3.12 python3.12-venv curl
 pip3 install uv
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt install -y nodejs
@@ -161,7 +161,7 @@ git clone https://github.com/mikhashev/dpc-messenger.git
 cd dpc-messenger
 
 cd dpc-client/core
-uv sync          # NVIDIA GPU: installs CUDA torch automatically
+uv sync          # the base install; voice and memory search: uv sync --extra voice-memory --inexact
 
 cd ../ui
 npm install
@@ -488,6 +488,20 @@ on an untested OS. An extra that is not declared is not ignored: uv refuses with
 ```bash
 uv sync --extra pdf --inexact
 ```
+
+> **`voice-memory` and `graph-ner` can also be added from the app.** When a feature
+> finds its extra missing, a notice says what is off and offers **Install…**: the
+> download dialog shows what the extra turns on, its download size for this machine
+> (from `uv.lock`; on Windows with the CUDA torch about 2.9 GB, measured 2026-12-14) and
+> about what it occupies installed (about 4.8 GB there), checks the free space for both,
+> then runs `uv sync --frozen --extra <name> --inexact --no-dev` in `dpc-client/core`
+> with a progress bar. Restart DPC afterwards: the features turn on at the next start,
+> and DPC never restarts by itself. The app refuses, keeping the terminal command on the
+> notice, when `uv` is not found, when DPC does not run from this checkout's own
+> environment, or when the dry run would replace a package that is already installed
+> (on Windows the running backend holds its packages' files open): then stop DPC and
+> run the command yourself. An install that was cut off is not taken for an installed
+> extra: it is offered again, and a failed one leaves the notice with Install and the command.
 
 `--inexact` tells uv to leave alone anything it was not asked about, so the
 extras already installed survive. Measured on the developer machine: the same

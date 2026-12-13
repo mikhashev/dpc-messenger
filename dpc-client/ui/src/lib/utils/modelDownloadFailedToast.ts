@@ -10,7 +10,7 @@ export interface ModelDownloadFailedToast {
     command: string | null;
 }
 
-const OFF_BY_EXTRA: Record<string, string> = {
+export const OFF_BY_EXTRA: Record<string, string> = {
     'voice-memory': 'Agent memory search and local voice transcription are off',
     'graph-ner': 'Graph entity extraction (GLiNER) is off',
 };
