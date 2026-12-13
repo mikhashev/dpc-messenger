@@ -79,6 +79,15 @@ Structured hardware specifications:
       "cuda_version": "12.2",       // NVIDIA only
       "compute_capability": "8.6"   // NVIDIA only
     },
+    "display": {                    // Linux only
+      "cards": [
+        {"card": "card0", "driver": "i915", "vendor": "intel",
+         "pci_vendor_id": "0x8086", "pci_device_id": "0x0162", "drives_display": true},
+        {"card": "card1", "driver": "nvidia", "vendor": "nvidia",
+         "pci_vendor_id": "0x10de", "pci_device_id": "0x2504", "drives_display": false}
+      ],
+      "nvidia_display_active": [false]  // nvidia-smi display_active per GPU; absent without nvidia-smi
+    },
     "storage": {
       "free_gb": 850.5,             // Exact measurement
       "total_gb": 2000.0,
@@ -93,6 +102,8 @@ Structured hardware specifications:
 **Privacy Tiers:**
 - **RAM Tiers:** 8GB, 16GB, 32GB, 64GB, 128GB, 256GB
 - **Storage Tiers:** <100GB, 100GB+, 500GB+, 1TB+, 5TB+
+
+**Display (Linux only):** `hardware.display` lists every DRM card under `/sys/class/drm` with its kernel driver, PCI ids and whether one of its connectors is connected (`drives_display`); it is present only when some card drives a display, and absent on Windows and macOS. The desktop shell reads it before it creates the window and renders the UI on the CPU when the display is on an Intel GPU while an NVIDIA GPU is present, or on an Intel GPU of generation 7.5 or older ([QUICK_START.md](../QUICK_START.md#linux)).
 
 ### Software Section
 

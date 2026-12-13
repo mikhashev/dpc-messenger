@@ -45,7 +45,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **G** — [gateway / IDE door](#gateway--ide-door) · [`generate_from_workflow`](#generate_from_workflow) · [generated block](#generated-block) · [group](#group) · [group `chat_context`](#group-chat_context) · [group knowledge](#group-knowledge) · [guest_conversation_cache](#guest_conversation_cache)
 
-**H** — [`has_older`](#has_older) · [HELLO](#hello) · [HELLO preimage](#hello-preimage) · [history sync](#history-sync) · [honesty](#honesty) · [host_scope](#host_scope) · [Hub](#hub) · [Human Coordinator](#human-coordinator)
+**H** — [`hardware.display`](#hardwaredisplay) · [`has_older`](#has_older) · [HELLO](#hello) · [HELLO preimage](#hello-preimage) · [history sync](#history-sync) · [honesty](#honesty) · [host_scope](#host_scope) · [Hub](#hub) · [Human Coordinator](#human-coordinator)
 
 **I** — [in flight](#in-flight) · [in_local_networks](#in_local_networks) · [`include_group_knowledge`](#include_group_knowledge) · [Inference Sharing](#inference-sharing) · [`install_dir` (`[comfyui]`)](#install_dir-comfyui) · [`instructions.json:<set_key>.primary`](#instructionsjsonset_keyprimary) · [interaction pattern (A–E)](#interaction-pattern-ae) · [is_connected](#is_connected)
 
@@ -1633,6 +1633,12 @@ line under each agent in the sidebar; the open chat shows no line of its own (Mi
 - **Met in:** code, rules, screen
 - **Meaning:** The card's free and physical VRAM in MiB in the answer of `list_processes`, flat beside `free_commit`, integers or null when there is no NVIDIA signal; first GPU only. Both are the card's figures, read by nvidia-smi: `read_vram_mib` in `managers/commit_memory.py`, beside the other system readings of this answer, through the same two helpers (`_free_vram_mib`, `_total_vram_mib` in `managers/llama_server_supervisor.py`) that llama-server admission and Strata's release check use, cached 30 s so the open Agent map's 5-second poll starts no probe of its own each time; the total is read once. They are not `peak_vram_mib` of a process entry, which the registry sampler reads per process through PDH (`\GPU Process Memory`): one figure for the card, one for a process, and the two are not summed or compared. `vram_free_mib` is the word of the Strata status the Providers editor shows; `vram_total_mib` was added beside it with Mike's word, 2026-10-27. MiB, the VRAM family of **resource peaks**.
 - **Defined in:** [decisions/046 — Decision, point 8](decisions/046-the-backend-owns-every-process-it-starts.md#decision)
+
+### `hardware.display`
+
+- **Met in:** code, rules
+- **Meaning:** Which adapter drives the screen, in the device context on Linux only: `cards`, every DRM card under `/sys/class/drm` as `{card, driver, vendor, pci_vendor_id, pci_device_id, drives_display}` (`card` and `driver` are the kernel's own words, `card0`, `i915`; `vendor` is `intel`, `amd`, `nvidia` or `other` for a known PCI vendor id that is none of these; `drives_display` is true when one of the card's connectors is connected), and `nvidia_display_active`, a list with one entry per NVIDIA GPU (`true`, `false` or `null`, from `nvidia-smi --query-gpu=display_active`), not a single flag, absent without nvidia-smi. Beside `hardware.gpu`, not inside it, because `gpu` is absent when no GPU is detected; absent on Windows and macOS and when no card drives a screen. Shared with a peer only under an explicit `hardware.*` allow; a `hardware.gpu.*` rule does not share it. The desktop window reads it before it opens (`webview_rendering`, `src-tauri`) and renders on the CPU when the screen is on an Intel GPU while an NVIDIA GPU is present, or on an Intel GPU of generation 7.5 or older; a `WEBKIT_DISABLE_COMPOSITING_MODE` the person set wins. Mike's call, DPC Project #407, 2026-12-14; names checked by Anti, #415.
+- **Defined in:** [DEVICE_CONTEXT_SPEC.md](DEVICE_CONTEXT_SPEC.md), [`device_context_collector.py`](../dpc-client/core/dpc_client_core/device_context_collector.py), [`webview_rendering.rs`](../dpc-client/ui/src-tauri/src/webview_rendering.rs)
 
 ### memory limit per command
 

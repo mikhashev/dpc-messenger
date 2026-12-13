@@ -34,6 +34,87 @@ from dpc_protocol.pcm_core import (
 )
 
 
+# Linux only: the DRM cards the kernel exposes, read for `hardware.display`.
+# A module global so a test can point it at a fake tree.
+_DRM_ROOT = Path("/sys/class/drm")
+_PCI_VENDORS = {"0x8086": "intel", "0x1002": "amd", "0x10de": "nvidia"}
+
+
+def _read_sysfs_text(path: Path) -> Optional[str]:
+    """The stripped text of a sysfs file; None when it cannot be read."""
+    try:
+        return path.read_text(encoding="ascii", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def _drm_card_driver(device: Path) -> Optional[str]:
+    """The kernel driver bound to a DRM card's device (`i915`, `nvidia`, ...):
+    the name `device/driver` links to, else the `DRIVER=` line of
+    `device/uevent`; None when neither says."""
+    try:
+        name = Path(os.readlink(device / "driver")).name
+        if name:
+            return name
+    except (OSError, ValueError, NotImplementedError):
+        pass
+    uevent = _read_sysfs_text(device / "uevent")
+    for line in (uevent or "").splitlines():
+        if line.startswith("DRIVER="):
+            return line[len("DRIVER="):].strip() or None
+    return None
+
+
+def read_drm_cards(drm_root: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Each DRM card under `drm_root` (`/sys/class/drm`), in card order:
+    its name, kernel driver, vendor, PCI vendor and device ids, and whether
+    one of its connectors is connected (`drives_display`). A key whose value
+    cannot be read is left out; no tree, or no card, is an empty list."""
+    root = drm_root if drm_root is not None else _DRM_ROOT
+    try:
+        entries = [p.name for p in root.iterdir()]
+    except OSError:
+        return []
+    card_names = sorted(
+        (n for n in entries if re.fullmatch(r"card\d+", n)),
+        key=lambda n: int(n[len("card"):]),
+    )
+    cards: List[Dict[str, Any]] = []
+    for name in card_names:
+        connectors = [n for n in entries if n.startswith(name + "-")]
+        drives_display = any(
+            _read_sysfs_text(root / c / "status") == "connected" for c in connectors
+        )
+        device = root / name / "device"
+        card: Dict[str, Any] = {"card": name}
+        driver = _drm_card_driver(device)
+        if driver:
+            card["driver"] = driver
+        vendor_id = (_read_sysfs_text(device / "vendor") or "").lower()
+        if vendor_id:
+            card["vendor"] = _PCI_VENDORS.get(vendor_id, "other")
+            card["pci_vendor_id"] = vendor_id
+        device_id = (_read_sysfs_text(device / "device") or "").lower()
+        if device_id:
+            card["pci_device_id"] = device_id
+        card["drives_display"] = drives_display
+        cards.append(card)
+    return cards
+
+
+def parse_nvidia_display_active(stdout: str) -> List[Optional[bool]]:
+    """`nvidia-smi --query-gpu=display_active --format=csv,noheader`, one
+    entry per GPU line: True for Enabled, False for Disabled, None for
+    anything else ([N/A], an error text)."""
+    values: List[Optional[bool]] = []
+    for line in stdout.splitlines():
+        word = line.strip().lower()
+        if not word:
+            continue
+        values.append(True if word == "enabled" else False if word == "disabled" else None)
+    return values
+
+
 def _device_probe(cmd, **kwargs):
     """`subprocess.run(cmd, capture_output=True, **kwargs)`, registered as a
     `device_probe` (ADR-046 point 5). Imported at the call: the tools package
@@ -260,6 +341,12 @@ class DeviceContextCollector:
         if gpu_info:
             hardware["gpu"] = gpu_info
 
+        # Which adapter drives the screen (Linux only); the desktop shell
+        # reads it before it creates the webview.
+        display_info = self._collect_display_info()
+        if display_info:
+            hardware["display"] = display_info
+
         # Storage
         storage_info = self._collect_storage_info()
         if storage_info:
@@ -422,6 +509,42 @@ class DeviceContextCollector:
         except Exception:
             pass
 
+        return None
+
+    def _collect_display_info(self) -> Optional[Dict[str, Any]]:
+        """`hardware.display` on Linux: the DRM cards and which of them has a
+        connected connector, plus nvidia-smi's `display_active` per GPU when
+        nvidia-smi answers. None on Windows and macOS, and when no card drives
+        a display (no `/sys/class/drm`, nothing connected)."""
+        if platform.system() != "Linux":
+            return None
+        try:
+            cards = read_drm_cards()
+            if not any(card.get("drives_display") for card in cards):
+                return None
+            display: Dict[str, Any] = {"cards": cards}
+            active = self._detect_nvidia_display_active()
+            if active:
+                display["nvidia_display_active"] = active
+            return display
+        except Exception:
+            return None
+
+    def _detect_nvidia_display_active(self) -> Optional[List[Optional[bool]]]:
+        """nvidia-smi's `display_active` per GPU; None without nvidia-smi or
+        when it fails."""
+        if not shutil.which('nvidia-smi'):
+            return None
+        try:
+            result = self._probe(
+                ['nvidia-smi', '--query-gpu=display_active', '--format=csv,noheader'],
+                text=True,
+                timeout=2
+            )
+            if result.returncode == 0:
+                return parse_nvidia_display_active(result.stdout) or None
+        except Exception:
+            pass
         return None
 
     def _detect_cuda_version(self) -> Optional[str]:

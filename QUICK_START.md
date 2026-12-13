@@ -189,6 +189,17 @@ A desktop window will open — that's the app.
 
 Your private data is stored in `~/.dpc/`.
 
+**When the window renders on the CPU.** On some hardware the window's web engine
+(WebKitGTK) aborts while drawing on the GPU ("WebKitWebProcess has stopped unexpectedly").
+Seen with the screen on an integrated Intel GPU while an NVIDIA GPU is kept for models. Before
+the window opens, the app reads which adapter drives the screen from the device context
+(`hardware.display`; on the first run, from `/sys/class/drm` itself). It renders the window on
+the CPU (`WEBKIT_DISABLE_COMPOSITING_MODE=1`, `WEBKIT_DISABLE_DMABUF_RENDERER=1`) in two cases:
+the screen is on an Intel GPU while an NVIDIA GPU is present, or the screen is on an Intel GPU
+of generation 7.5 (Haswell) or older. The terminal shows one line saying what was decided and
+why. A value you set yourself wins: `WEBKIT_DISABLE_COMPOSITING_MODE=0 npm run tauri dev`
+keeps GPU rendering, and `=1` forces the CPU.
+
 ---
 
 ## Backend only: a peer's models for your own tools
