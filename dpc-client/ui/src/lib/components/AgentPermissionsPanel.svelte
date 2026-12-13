@@ -1458,7 +1458,7 @@
     flex-direction: column;
     gap: 0.5rem;
     padding: 0.5rem;
-    background: var(--bg-secondary, #1e1e1e);
+    background: var(--bg-secondary, #f5f5f5);
     border-radius: 4px;
     font-size: 0.85em;
   }
@@ -1471,7 +1471,7 @@
   .perm-path {
     display: block;
     padding: 2px 6px;
-    background: var(--bg-tertiary, #2a2a2a);
+    background: var(--bg-tertiary, #e8e8e8);
     border-radius: 3px;
     font-size: 0.85em;
     word-break: break-all;
@@ -1637,8 +1637,8 @@
 
   .excluded-dirs-input {
     width: 100%;
-    background: var(--bg-secondary, #1e1e1e);
-    border: 1px solid var(--border-color, #333);
+    background: var(--bg-secondary, #fff);
+    border: 1px solid var(--border-color, #ccc);
     border-radius: 4px;
     padding: 0.4rem;
     font-family: monospace;
@@ -1876,10 +1876,10 @@
   .wl-input {
     margin-top: 4px;
     padding: 4px 8px;
-    border: 1px solid var(--border, #333);
+    border: 1px solid var(--border, #ccc);
     border-radius: 4px;
-    background: var(--bg-tertiary, #11111b);
-    color: var(--text-primary, #cdd6f4);
+    background: var(--bg-tertiary, #fff);
+    color: var(--text-primary, #222);
     font-size: 0.85em;
     width: 200px;
   }
