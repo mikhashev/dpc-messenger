@@ -271,26 +271,46 @@ transcription, music and `personal.json` disclosure, so being in a group cannot 
 **Proposed decision.**
 - **One value for the node.** `dpc_agent.memory.own_node_group` (the global `dpc_agent` block that
   already backs `memory.include_group_knowledge` and `history.archive_include_groups`) names the
-  node's own node group. An agent's profile `memory.own_node_group`, when present, wins for that
-  agent; absent, the agent takes the node's value. The key and its validation are those of a2: a
-  name that is not in `node_groups` is refused on save; no reserved name, no new word.
+  node's own node group. An agent's profile `memory.own_node_group`, when present, **replaces** the
+  node's value for that agent, it does not add to it: an agent naming `work-boxes` does not count
+  `home-boxes` as its own. Absent or `null` in the profile both mean "take the node's" (the save
+  check already treats them alike). The key and its validation are those of a2: a name that is not
+  in `node_groups` is refused on save, for the node's value as for a profile's; no reserved name, no
+  new word.
+- **What the mark gives.** A post from any node of that group, its signature verified, is the
+  owner's own request for every agent without a value of its own (ADR-053 point 4): the turn is the
+  owner's, no approval card, the room counts as the owner's own (ComfyUI tools are not closed
+  there), and those nodes count for the node's knowledge (D-m). One mark trusts the group for all
+  such agents at once; an agent stays apart only by a value of its own. The UI says this under the
+  mark.
 - **One place in the UI.** Firewall Rules → Node Groups gets a "These are my own nodes" choice on
   one group (choosing it on another moves it; "none" clears it), which writes the node's value.
-  Agent Permissions → Memory Settings → Own node group shows "Node's group (home-boxes)" as its
-  default and keeps the per-agent choice as an override.
+  Deleting the marked group clears the mark, with a warning, so no save is left naming a missing
+  group. Agent Permissions → Memory Settings → Own node group shows "Node's group (home-boxes)" as
+  its default and keeps the per-agent choice as an override.
 - **One reader.** The four places that read the key today (`agent._own_nodes`,
   `KnowledgeService._own_nodes`, and the group header's `own_nodes_of` and `no_agent_own_nodes` in
   `service.py`) read it through one firewall function, profile then node, so the turn class, the
   approval rule (ADR-053 point 4), the knowledge union (D-m) and the group header cannot disagree.
+  The knowledge union counts the node's group even with no agent profile at all; a group with no
+  agent of this node is judged by the node's group, not by whether every profile agrees.
+- **A broken value fails closed.** A profile naming a group that is not in `node_groups` (a hand
+  edit; the save refuses it) gives that agent no own nodes and says why, as a2's reader does today;
+  it never falls back to the node's group, so a typo cannot widen whom an agent trusts. A node's
+  value naming a missing group gives no own nodes to the agents that take it, with a warning.
+- **The log says where it came from.** The startup line per agent (a2) adds "from the node" or
+  "from its profile"; one line per node names the node's group and how many nodes it holds, or warns
+  that the named group is missing and there are no own nodes.
+- **Opting out.** An agent that should treat even the owner's other nodes as foreign names an empty
+  node group (say `nobody`); no separate "none" value. Like any group, a node added to it later
+  counts from then on.
 - **What does not change.** Being in a node group still grants no file rights; the signature of a
   post is still what proves a node; `blocked_nodes` still wins; an agent with its own value keeps it.
 
-**Open for review.**
-1. Can an agent opt out of the node's group (say an agent that should treat even the owner's other
-   node as foreign)? Proposed: yes, by naming an empty node group; no separate "none" value, since
-   absent already means "take the node's".
-2. Does the startup line per agent say where its group came from ("from the node" / "from its
-   profile")? Proposed: yes.
+**Reviews.** Anti (DPC Project #325) and Zcode (#328) found no blocker. The replacing override,
+the fail-closed rule, the knowledge union and header without profiles, the delete guard, the node
+value's validation, what the mark gives and the two startup lines above are theirs; both answered
+the two open questions as proposed (an empty group to opt out; the source in the log).
 
 **Cost.** One more place where a value is read profile-then-node, and an amendment to ADR-053 D-m.
 Mike's existing per-agent values keep working unchanged.
