@@ -249,6 +249,7 @@
 
   function addPath(type: 'read_only' | 'read_write') {
     if (!editSettings) return;
+    pathNote = { type: '', text: '' };
     ensureSandboxExtensions();
     if (!editSettings.sandbox_extensions[type]) {
       editSettings.sandbox_extensions[type] = [];
@@ -261,6 +262,8 @@
   $: canBrowse = typeof window !== 'undefined'
     && ((window as any).isTauri === true || !!(window as any).__TAURI__);
   let pathNote: { type: string; text: string } = { type: '', text: '' };
+  // The note belongs to one agent's edit: it goes when the agent or the mode changes.
+  $: conversationId, editMode, (pathNote = { type: '', text: '' });
 
   async function pickFolder(type: 'read_only' | 'read_write') {
     if (!editSettings || !canBrowse) return;
@@ -268,6 +271,8 @@
     try {
       const { open: openDialog } = await import('@tauri-apps/plugin-dialog');
       const picked = await openDialog({ multiple: false, directory: true, title: 'Choose a folder for the agent' });
+      // Editing may have been closed while the dialog was open.
+      if (!editSettings || !editMode) return;
       ensureSandboxExtensions();
       const r = appendPickedPath(editSettings.sandbox_extensions[type], picked);
       if (r.added) {
@@ -1869,7 +1874,7 @@
     justify-content: space-between;
     gap: 0.75rem;
     padding: 0.5rem 0.6rem;
-    border: 1px solid var(--border, #333);
+    border: 1px solid var(--border, #ccc);
     border-radius: 4px;
   }
 
@@ -1895,7 +1900,7 @@
   .whitelist-section {
     margin: 8px 0 4px 28px;
     padding: 8px;
-    border-left: 2px solid var(--border, #333);
+    border-left: 2px solid var(--border, #ccc);
   }
 
   .whitelist-entries {

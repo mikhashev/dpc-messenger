@@ -26,6 +26,15 @@ describe('appendPickedPath', () => {
   it('ignores empty rows already in the list', () => {
     expect(appendPickedPath([''], '/a')).toEqual({ list: ['', '/a'], added: true });
   });
+  it('a row of spaces is no folder, so picking the root still adds it', () => {
+    expect(appendPickedPath(['   '], '/')).toEqual({ list: ['   ', '/'], added: true });
+    expect(appendPickedPath(['/'], '/').added).toBe(false);
+  });
+  it('on Windows the slash and the case do not make another folder', () => {
+    expect(appendPickedPath(['C:/Data/Music'], 'c:\\data\\music').added).toBe(false);
+    // POSIX paths keep their case: two folders.
+    expect(appendPickedPath(['/srv/data/Music'], '/srv/data/music').added).toBe(true);
+  });
 });
 
 describe('Extended Paths buttons sit below the lists', () => {
