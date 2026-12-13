@@ -69,14 +69,14 @@ Each node configures which of its **local** agents participate in a group (store
 ### Mention routing
 A human message is parsed for mentions (fenced code blocks are stripped first, so technical text doesn't trigger agents):
 - `@AgentName` — invokes that specific agent.
-- `@all` — fans out to **all** agents in the group. Human-sender only; agents cannot `@all` (anti-cascade).
+- `@all` — fans out to **all** of this node's agents in the group when written on this node. Human-sender only; agents cannot `@all` (anti-cascade). A peer's `@all` wakes no embedded agent here, only this node's registered external agents, and only from a verified human post: one word from another node does not start every agent on this machine (Mike's call, DPC Project #410, 2026-12-14). A peer names an agent to wake it.
 - `@CC` — emits a `cc_group_mention` local event to the Claude Code bridge.
 
 A group bridge (`cc_group_chat_bridge.py`) follows the same rules on the history it reads: a human's `@all` outside code is a `[MENTION]` of its tag, an agent's is not, and `--send`/`--send-file` refuse any text carrying `@all` outside code (inline code and fenced blocks pass), so a bridge can never start a cascade.
 
 An agent's own name is excluded when matching mentions in its own message, preventing self-trigger loops.
 
-An agent's message arriving from another node wakes a named agent here only at `mention_depth` 0, and the reply it starts carries 1, so it wakes nobody on another node (depth 1, [specs/dptp_v1.md §4.3](../specs/dptp_v1.md#43-agent-mentions-across-nodes)). The same code stripping, `@all` and own-name rules apply on receipt.
+An agent's message arriving from another node wakes a named agent here only at `mention_depth` 0, and the reply it starts carries 1, so it wakes nobody on another node (depth 1, [specs/dptp_v1.md §4.3](../specs/dptp_v1.md#43-agent-mentions-across-nodes)). The same code stripping and own-name rules apply on receipt, and a peer's `@AgentName` wakes whichever of this node's listed agents it names (`group_agents_to_wake`, shared with the send path); `@all` from a peer is narrower, as above.
 
 ### Per-group serialization
 Agents in the same group run **sequentially** (one `asyncio.Lock` per `group_id`), so concurrent invocations don't clobber each other's progress or pile LLM load on one group. Different groups still run agents in parallel.
