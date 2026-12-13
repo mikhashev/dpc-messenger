@@ -134,9 +134,14 @@ Your private data is stored in `~/.dpc/`. See [What gets created](#whats-in-dpc)
 ```bash
 sudo apt install python3.12 python3.12-venv
 pip3 install uv
-sudo apt install nodejs npm
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
+
+The UI needs Node 20 or newer (`node --version`). Ubuntu 24.04's own `nodejs` package is
+18, which `npm install` warns about (`EBADENGINE`) and the UI tests do not run on; the
+NodeSource lines above install Node 22 LTS with npm. A backend-only node needs no Node.
 
 Voice recording requires:
 ```bash
