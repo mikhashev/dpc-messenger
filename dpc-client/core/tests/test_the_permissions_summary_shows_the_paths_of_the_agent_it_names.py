@@ -143,3 +143,25 @@ def test_global_agent_disabled_closes_the_node_default(tmp_path):
     s = fw.get_agent_permissions_summary("")
     assert s["enabled"] is False
     assert s["capabilities"]["personal_context_access"] is False
+
+
+@pytest.mark.parametrize("agent_flag", [True, False])
+def test_the_node_switch_off_closes_every_agent_whatever_its_own_flag(tmp_path, dirs, agent_flag):
+    fw = _fw(tmp_path, {
+        "dpc_agent": {"enabled": False, "sandbox_extensions": {"read_only": [str(dirs["g_ro"])]}},
+        "agent_profiles": {"agent_a": {
+            "enabled": agent_flag, "personal_context_access": True,
+            "sandbox_extensions": {"read_only": [str(dirs["a_ro"])], "read_write": [str(dirs["a_rw"])]},
+        }},
+    })
+    s = fw.get_agent_permissions_summary("agent_a")
+    assert s["enabled"] is False and s["reason"] == "dpc_agent_disabled"
+    assert s["tools"]["core_enabled"] == [] and s["archive_access"] is False
+    assert s["sandbox_paths"]["read_only"] == [] and s["sandbox_paths"]["read_write"] == []
+    assert s["capabilities"]["personal_context_access"] is False
+    # What the summary says is what the sandbox does.
+    assert not fw.is_extended_path_allowed(str(dirs["a_ro"]), profile_name="agent_a")
+
+
+def test_with_the_node_switch_on_the_summary_carries_no_reason(fw):
+    assert fw.get_agent_permissions_summary("agent_a")["reason"] is None

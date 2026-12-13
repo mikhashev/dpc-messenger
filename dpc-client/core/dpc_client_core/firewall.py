@@ -1806,8 +1806,13 @@ class ContextFirewall:
         """
         is_default = not agent_id or agent_id == "default"
         profile = None if is_default else agent_id
+        # The node's master switch comes first, as in the agent's own tool check and the
+        # sandbox check: off, no agent gets a tool or a path, whatever its profile says.
+        node_off = not self.dpc_agent_enabled
 
-        if profile is None:
+        if node_off:
+            allowed_tools: Set[str] = set()
+        elif profile is None:
             allowed_tools = self.get_allowed_agent_tools()
         else:
             allowed_tools = self.get_allowed_agent_tools_for_profile(profile)
@@ -1819,12 +1824,14 @@ class ContextFirewall:
         other_enabled = sorted(allowed_tools - CORE_TOOL_NAMES - RESTRICTED_TOOL_NAMES)
 
         # The paths the sandbox check itself uses (is_extended_path_allowed).
-        ext = self.get_extended_paths(profile_name=profile)
+        ext = {"read_only": [], "read_write": []} if node_off else self.get_extended_paths(profile_name=profile)
 
         def _ctx(context_type: str) -> bool:
             # The check enforcement runs; the node default is asked as the global block,
             # without can_agent_access_context's missing-profile warning.
-            if profile is None and self.dpc_agent_enabled:
+            if node_off:
+                return False
+            if profile is None:
                 return {
                     "personal": self.dpc_agent_personal_context_access,
                     "device": self.dpc_agent_device_context_access,
@@ -1836,7 +1843,9 @@ class ContextFirewall:
         return {
             "agent_id": "default" if is_default else agent_id,
             "scope": "node_default" if is_default else "agent",
-            "enabled": self.dpc_agent_enabled if is_default else self.get_agent_enabled(profile),
+            "enabled": (not node_off) and (is_default or self.get_agent_enabled(profile)),
+            # Why nothing is open, in the sandbox check's own word; None when the node is on.
+            "reason": "dpc_agent_disabled" if node_off else None,
             "sandbox_paths": {
                 "agent_root": None if is_default else str(dpc_home() / "agents" / agent_id),
                 "read_only": ext["read_only"],

@@ -626,6 +626,9 @@
             <p class="help-text-small">Loading...</p>
           {:else if permissionsSummary}
             <div class="permissions-summary">
+              {#if permissionsSummary.reason === 'dpc_agent_disabled'}
+                <p class="perm-deny">The node's "Enable DPC Agent" is off: no agent gets a tool or a path until it is on.</p>
+              {/if}
               <div class="perm-group">
                 {#if permissionsSummary.sandbox_paths?.agent_root}
                   <strong>Agent Root:</strong>
