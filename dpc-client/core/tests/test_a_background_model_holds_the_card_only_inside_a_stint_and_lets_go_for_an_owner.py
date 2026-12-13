@@ -560,3 +560,184 @@ async def test_a_model_dropped_mid_stint_computes_on_the_cpu_and_the_use_closes_
     assert seen == ["cuda", "cpu", ["index rebuild"]]
     await until(lambda: not c._lease.granted and c._lease._uses == [])
     assert model.moves == ["cuda"], "nothing left to move back"
+
+
+# -- a stint that joins an open one asks for the card when the open stints together are worth it --
+
+
+def two_stints(c, model, a_items, b_items, close_first="b"):
+    """A opens with `a_items` and computes; B joins with `b_items` and computes; A computes once more;
+    then they close in the order given. Returns the two thread bodies and what they saw."""
+    a_in, b_in, a_computed, a_out, b_out = (threading.Event() for _ in range(5))
+    seen = {}
+
+    def a():
+        with c.stint("pass A", a_items) as device:
+            seen["a_opens_on"] = device
+            with c.compute(1) as d:
+                seen["a_before_join"] = d
+            a_in.set()
+            assert b_in.wait(BOUND)
+            with c.compute(1) as d:
+                seen["a_after_join"] = d
+            a_computed.set()
+            if close_first == "b":
+                assert b_out.wait(BOUND)
+                seen["after_first_close"] = (list(model.moves), c.device)
+        a_out.set()
+
+    def b():
+        assert a_in.wait(BOUND)
+        with c.stint("pass B", b_items) as device:
+            seen["b_opens_on"] = device
+            with c.compute(1) as d:
+                seen["b"] = d
+            seen["uses"] = [u.what for u in c._lease._uses] if c._lease is not None else None
+            b_in.set()
+            assert a_computed.wait(BOUND)
+            if close_first == "a":
+                assert a_out.wait(BOUND)
+                seen["after_first_close"] = (list(model.moves), c.device)
+        b_out.set()
+
+    return a, b, seen
+
+
+def record_asks(monkeypatch):
+    asked = []
+    real = card_lease.CardLease.use_blocking
+
+    def recording(self, what, **kw):
+        asked.append((what, kw))
+        return real(self, what, **kw)
+
+    monkeypatch.setattr(card_lease.CardLease, "use_blocking", recording)
+    return asked
+
+
+def record_releases(monkeypatch, holder="embedder:BAAI/bge-m3"):
+    released = []
+    real = card_lease.CardLease.release
+
+    def recording(self, why, *a, **kw):
+        if self.holder == holder:
+            released.append(why)
+        return real(self, why, *a, **kw)
+
+    monkeypatch.setattr(card_lease.CardLease, "release", recording)
+    return released
+
+
+@pytest.mark.asyncio
+async def test_a_large_stint_that_joins_a_small_one_takes_the_card_and_the_small_one_moves_with_it(monkeypatch):
+    """Live, 2026-12-13: a pass of 8 texts opened first, passes of 566 and 292 joined it, and all
+    of them ran on the CPU for 24 minutes with the card free."""
+    base_mod.bind_owner_loop(asyncio.get_running_loop())
+    model = FakeModel()
+    c = client(model)  # 1 s per item on the CPU: 5 is not worth the card, 40 is
+    asked = record_asks(monkeypatch)
+    a, b, seen = two_stints(c, model, 5, 40)
+    await asyncio.wait_for(asyncio.gather(asyncio.to_thread(a), asyncio.to_thread(b)), BOUND)
+    assert seen["a_opens_on"] == "cpu" and seen["a_before_join"] == "cpu"
+    assert seen["b_opens_on"] == "cuda" and seen["b"] == "cuda" and seen["uses"] == ["pass B"]
+    assert seen["a_after_join"] == "cuda", "the small stint's next compute call runs on the card"
+    assert asked == [("pass B", {"wait_s": 0, "background": True,
+                                 "expected_s": pytest.approx(45 * 0.01 + 2 * 1.0)})]
+    assert model.moves == ["cuda", "cpu"]
+    await until(lambda: not c._lease.granted and c._lease._uses == [])
+    await nothing_left()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("a_items,b_items,takes", [(6, 6, True), (5, 5, True), (4, 5, False)],
+                         ids=["12-together", "10-at-the-bound", "9-under-it"])
+async def test_two_small_stints_take_the_card_only_when_worth_it_together(monkeypatch, a_items, b_items, takes):
+    base_mod.bind_owner_loop(asyncio.get_running_loop())
+    model = FakeModel()
+    c = client(model)
+    asked = record_asks(monkeypatch)
+    a, b, seen = two_stints(c, model, a_items, b_items)
+    await asyncio.wait_for(asyncio.gather(asyncio.to_thread(a), asyncio.to_thread(b)), BOUND)
+    if takes:
+        assert [what for what, _ in asked] == ["pass B"], "the joining stint asks; the first never did"
+        assert seen["b"] == "cuda" and seen["a_after_join"] == "cuda"
+        assert model.moves == ["cuda", "cpu"]
+        await until(lambda: not c._lease.granted and c._lease._uses == [])
+    else:
+        assert asked == [] and c._lease is None and model.moves == []
+        assert seen["b"] == "cpu" and seen["a_after_join"] == "cpu"
+    await nothing_left()
+
+
+@pytest.mark.asyncio
+async def test_a_large_stint_that_joins_while_an_owner_waits_asks_lets_go_and_stays_on_the_cpu(monkeypatch):
+    base_mod.bind_owner_loop(asyncio.get_running_loop())
+    model = FakeModel()
+    c = client(model)
+    asked = record_asks(monkeypatch)
+    monkeypatch.setattr(card_lease, "an_owner_waits_for_the_card", lambda lease=None: True)
+    a, b, seen = two_stints(c, model, 5, 40)
+    await asyncio.wait_for(asyncio.gather(asyncio.to_thread(a), asyncio.to_thread(b)), BOUND)
+    assert [what for what, _ in asked] == ["pass B"], "the join asked; the grant met the owner's request"
+    assert seen["b_opens_on"] == "cpu" and seen["b"] == "cpu" and seen["a_after_join"] == "cpu"
+    assert model.moves == []
+    await until(lambda: not c._lease.granted and c._lease._uses == [])
+    await nothing_left()
+
+
+@pytest.mark.asyncio
+async def test_a_large_stint_that_joins_while_another_holder_has_the_card_never_stands_in_the_line():
+    """A whisper holds the card and a song waits for it: the join's background ask is refused at once,
+    asks nobody to yield, and leaves nothing in the line (ADR-052 2.1, L5a, L6)."""
+    base_mod.bind_owner_loop(asyncio.get_running_loop())
+    w, m = whisper(), music()
+    release = asyncio.Event()
+    holder = asyncio.create_task(hold_open(w.lease, "dictation", release))
+    await until(lambda: holding() == ["whisper:turbo"])
+    queued = asyncio.create_task(hold_open(m.lease, "song", asyncio.Event(), wait_s=BOUND))
+    await until(lambda: waiting() == ["music:yue2"])
+    model = FakeModel()
+    c = client(model)
+    a, b, seen = two_stints(c, model, 5, 40)
+    await asyncio.wait_for(asyncio.gather(asyncio.to_thread(a), asyncio.to_thread(b)), BOUND)
+    assert seen["b"] == "cpu" and seen["a_after_join"] == "cpu" and model.moves == []
+    assert waiting() == ["music:yue2"] and w.yields == [] and m.yields == []
+    queued.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await queued
+    release.set()
+    await asyncio.wait_for(holder, BOUND)
+    await nothing_left()
+
+
+@pytest.mark.asyncio
+async def test_a_stint_that_joins_one_already_on_the_card_asks_for_no_second_use(monkeypatch):
+    base_mod.bind_owner_loop(asyncio.get_running_loop())
+    model = FakeModel()
+    c = client(model)
+    asked = record_asks(monkeypatch)
+    a, b, seen = two_stints(c, model, 40, 40)
+    await asyncio.wait_for(asyncio.gather(asyncio.to_thread(a), asyncio.to_thread(b)), BOUND)
+    assert [what for what, _ in asked] == ["pass A"]
+    assert seen["uses"] == ["pass A"] and seen["b"] == "cuda" and seen["a_after_join"] == "cuda"
+    assert model.moves == ["cuda", "cpu"]
+    await until(lambda: not c._lease.granted and c._lease._uses == [])
+    await nothing_left()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_first", ["b", "a"], ids=["joiner-closes-first", "first-closes-first"])
+async def test_the_card_a_joining_stint_took_is_let_go_once_by_the_last_to_close(monkeypatch, close_first):
+    base_mod.bind_owner_loop(asyncio.get_running_loop())
+    model = FakeModel()
+    c = client(model)
+    released = record_releases(monkeypatch)
+    a, b, seen = two_stints(c, model, 5, 40, close_first=close_first)
+    await asyncio.wait_for(asyncio.gather(asyncio.to_thread(a), asyncio.to_thread(b)), BOUND)
+    assert seen["after_first_close"] == (["cuda"], "cuda"), "the first to close keeps the card"
+    last = "pass A" if close_first == "b" else "pass B"
+    assert released == [f"{last} done"]
+    assert model.moves == ["cuda", "cpu"]
+    await until(lambda: not c._lease.granted and c._lease._uses == [])
+    assert c._open_items == 0 and not c.in_stint
+    await nothing_left()

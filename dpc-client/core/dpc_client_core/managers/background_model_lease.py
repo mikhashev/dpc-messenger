@@ -17,7 +17,7 @@ holds it and nobody waits: it never stands in the line, so it never asks an idle
 Whisper, an idle music engine) to let go (L6) and never stands ahead of a later owner's request (L5a).
 `LeaseSkipped`, any other refusal, a closed line, an error on the way or no owner loop (a script, a
 test) leaves the batch on the CPU. A batch too small to repay the two moves (under `MIN_GPU_WORTH_S`
-of CPU time) never asks.
+of CPU time) never asks, unless the stints open with it are worth it together (below).
 
 **Yield.** A busy holder is never asked to let go (L6), so a stint lets go of its own accord: before
 each compute call it reads whether an owner's request stands in either line
@@ -40,6 +40,11 @@ is held (ADR-052 Risks, "locks inside a client"). Taking the card at a stint's s
 go at a stint's end are serialised by a second lock (`_gate`), so a stint that opens while the last
 one closes asks for a new use only after the old one was closed and released (both are handed to the
 owner loop in that order).
+
+**Joining stints ask too.** A stint that opens while others run asks for the card, under the same
+`_gate` and by the same background ask, when nothing of this model is on the card and the items of
+all open stints together are worth it: a large pass that joins a small one is not left on the CPU.
+The stints already running move to the card at their next compute call, which reads the device.
 
 Pure Python and the same on Windows, Linux and macOS; torch is the client's concern, through its
 `to_gpu` and `to_cpu` callbacks. A node without CUDA never builds one, so its path is unchanged.
@@ -90,6 +95,8 @@ class BackgroundModelLease:
         self._gate = threading.Lock()
         self._on_gpu = False
         self._stints = 0
+        # The items of the open stints together, for the worth and `expected_s` of a joining ask.
+        self._open_items = 0
         # The open lease use (an ExitStack over `use_blocking`), or None.
         self._held: Optional[contextlib.ExitStack] = None
         # The compute call running on the card now: (since, items), for `eta_s`.
@@ -160,22 +167,30 @@ class BackgroundModelLease:
     def stint(self, what: str, items: int) -> Iterator[str]:
         """Bulk work of `items` (from a worker thread, never the owner loop's own): the first stint to
         open asks for one lease use and moves the model to the card when granted; stints that open
-        while one runs join it; the last to close moves the model back and releases. Yields the device
-        the batch starts on. `what` names the use in the card queue ("index rebuild"); it never carries
-        chat content."""
+        while one runs join it, and ask for the card themselves when it is not held and the open
+        stints together are worth it; the last to close moves the model back and releases. Yields the
+        device the batch starts on. `what` names the use in the card queue ("index rebuild"); it never
+        carries chat content."""
         items = max(0, int(items))
         with self._gate:
             with self._state:
                 self._stints += 1
+                self._open_items += items
                 first = self._stints == 1
-            if first and self.worth_the_card(items):
-                self._take_the_card(what, items)
+                together = self._open_items
+            if first:
+                ask = self.worth_the_card(items)
+            else:
+                ask = self._held is None and not self._on_gpu and self.worth_the_card(together)
+            if ask:
+                self._take_the_card(what, together)
         try:
             yield self.device
         finally:
             with self._gate:
                 with self._state:
                     self._stints -= 1
+                    self._open_items = max(0, self._open_items - items)
                     last = self._stints == 0
                 if last:
                     with self.device_lock:
@@ -183,7 +198,8 @@ class BackgroundModelLease:
                             self._let_go_locked(f"{what} done")
 
     def _take_the_card(self, what: str, items: int) -> None:
-        """Called under `_gate` by the first stint: the card when it is free right now, else nothing."""
+        """Called under `_gate` by the first stint, or by a joining one while nothing is on the card;
+        `items` are those of all open stints. The card when it is free right now, else nothing."""
         from .llama_server_supervisor import CardQueueRefusal
         from .card_lease import an_owner_waits_for_the_card
 
