@@ -137,11 +137,17 @@ pip3 install uv
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt install -y nodejs
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+# The system libraries Tauri 2 builds the desktop window against (WebKitGTK and the rest):
+sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
+  libayatana-appindicator3-dev librsvg2-dev
 ```
 
 The UI needs Node 20 or newer (`node --version`). Ubuntu 24.04's own `nodejs` package is
 18, which `npm install` warns about (`EBADENGINE`) and the UI tests do not run on; the
-NodeSource lines above install Node 22 LTS with npm. A backend-only node needs no Node.
+NodeSource lines above install Node 22 LTS with npm. A backend-only node needs none of Node,
+Rust or the Tauri libraries. The first `npm run tauri dev` compiles the Rust shell, which takes
+minutes once; a build that stops at `webkit2gtk-sys`, `javascriptcore` or `openssl-sys` lacks
+the libraries above.
 
 Voice recording requires:
 ```bash
