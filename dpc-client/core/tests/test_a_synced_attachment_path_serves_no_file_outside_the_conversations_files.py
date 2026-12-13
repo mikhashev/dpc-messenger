@@ -17,8 +17,8 @@ Mike's call, 2026-11-20 (option A):
   file whose SHA-256 is not the record's `hash` is `not_held`.
 
 A file this node sent from outside its store (a one-to-one file sent from where
-it lay) is therefore not served again; option B (a registry of the paths this
-node wrote) is later.
+it lay) is therefore not served again, unless this node noted the path when it
+sent the file (`sent_files`, option B, Mike #364, 2026-12-13).
 
 Zcode's medium finding in the same review: a group FILE_OFFER checked only the
 format of the group id, so an unknown group, or a sender outside its roster,

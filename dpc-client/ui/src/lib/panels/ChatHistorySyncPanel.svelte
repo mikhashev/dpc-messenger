@@ -6,7 +6,7 @@
 <script lang="ts">
   import type { Writable } from 'svelte/store';
   import { connectionStatus, sendCommand, loadRejectedRecords } from '$lib/coreService';
-  import { mapBackendMessage, dedupeMessagesById, formatDedupeDrop } from '$lib/utils/messageMapper';
+  import { mapBackendMessage, dedupeMessagesById, formatDedupeDrop, isLocalHumanRecord } from '$lib/utils/messageMapper';
   import { mergeBackfillWithLive, unconfirmedUserBubbles } from '$lib/utils/liveMessageIdentity';
   import { isAIChatId, legacyImportPending } from '$lib/utils/aiChatStore';
   import { HISTORY_PAGE_LIMIT, historyPagers, setPager, pageFacts, unloadedOlderCount, storedMessageCount, oldestRecordId, prependOlderPage, stopPagerUntilReopen, forgetPagerOnReopen, placeholdersOnly } from '$lib/utils/historyPaging';
@@ -93,10 +93,10 @@
       });
       previousTimestamp = mapped.timestamp;
       mapped.id = msg.message_id || `backend-${index}-${Date.now()}`;
-      const isLocalHuman = msg.sender_type === 'human' && (!msg.sender_node_id || msg.sender_node_id === selfNodeId);
-      if (isLocalHuman) {
+      if (isLocalHumanRecord(msg, selfNodeId, reqChatId)) {
         mapped.sender = 'user';
         mapped.senderName = 'You';
+        mapped.isAgent = false;  // a restored copy may carry the peer's `assistant`
       }
       return mapped;
     });

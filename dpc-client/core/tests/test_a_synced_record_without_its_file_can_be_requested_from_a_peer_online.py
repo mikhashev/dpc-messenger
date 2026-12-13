@@ -262,7 +262,8 @@ async def test_a_one_to_one_file_is_found_by_its_hash_and_completes_the_requeste
     """Served from the chat's own `files` folder only (card A-SYNCED-ATTACHMENT-PATH-
     CAN-MAKE-THIS-NODE-SERVE-ANY-FILE-ON-ITS-DISK, option A): a file this node keeps
     outside its store, as a one-to-one file sent from where it lay, is `not_held`
-    until a registry of the paths this node wrote (option B) exists."""
+    unless this node noted it when it sent it (`sent_files`, option B; test_a_file_
+    this_node_sent_from_outside_its_store_is_its_own_again_after_a_restore)."""
     net = _RequestNetwork()
     a_id, c_id = _ids(3)[0], _ids(3)[2]
     a = _make_node(net, root, a_id, [c_id], [a_id, c_id])

@@ -106,6 +106,29 @@ export function resolveSenderIdentity(
     };
 }
 
+/**
+ * Whether a stored record is this node's person's own message, so the chat
+ * draws it as "You" on the right. A group record names the person with
+ * `sender_type: 'human'` (the group render's default) and this node's id, or
+ * no id. A one-to-one record (`dpc-node-` chat) carries no `sender_type`
+ * (that render does not send it): there this node's id and no agent mark is
+ * enough, whatever the role. A record restored from the peer carries the
+ * peer's role, `assistant` for its note of a file this node sent, and was
+ * drawn as an incoming message on its own sender (Mike #357, 2026-12-13).
+ */
+export function isLocalHumanRecord(msg: any, selfNodeId: string, chatId: string): boolean {
+    if (msg.sender_type === 'human' && (!msg.sender_node_id || msg.sender_node_id === selfNodeId)) {
+        return true;
+    }
+    return chatId.startsWith('dpc-node-')
+        && !!selfNodeId
+        && msg.sender_node_id === selfNodeId
+        && (msg.sender_type === undefined || msg.sender_type === null || msg.sender_type === 'human')
+        && !msg.agent_owner
+        && !msg.is_agent
+        && !msg.isAgent;
+}
+
 export interface DedupedMessages<T> {
     kept: T[];
     droppedCount: number;

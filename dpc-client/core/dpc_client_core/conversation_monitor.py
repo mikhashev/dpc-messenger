@@ -3452,9 +3452,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             # naming `~/.dpc/node.key` was kept as this node's file, offered to
             # whoever asked (FILE_REQUEST) and opened by the UI. A file this
             # node wrote outside the store (a one-to-one file sent from where it
-            # lay) is no longer "ours" when it comes back in a sync; a registry
-            # of the paths this node wrote (option B of the card) would let such
-            # a path through here and in `FileRequests._served_attachment`.
+            # lay) is found below in the files this node sent (`sent_files`,
+            # option B of the card), never by the path the record carries.
             if peer_path and conversation_paths.is_file_inside(peer_path, files_dirs):
                 remapped.append(att)  # already ours
                 continue
@@ -3471,9 +3470,18 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                  if n and conversation_paths.is_file_inside(d / n, files_dirs)),
                 None,
             )
+            sent = self._sent_file_path(att, record) if local is None else None
             if local is not None:
                 att["file_path"] = str(local)
                 logger.debug(f"Remapped attachment path: {peer_path or '<none>'} -> {local}")
+            elif sent is not None:
+                # This node's own record of a file it sent from outside the
+                # chat's folder: the path this node noted when it sent the file
+                # in this chat, while the file is there with its size. The
+                # record's own path is not used, whatever it names.
+                att["file_path"] = str(sent)
+                logger.info("Attachment %s of this node's record %s is the file it sent from %s",
+                            names[0] if names else "?", (record or {}).get("id"), sent)
             elif peer_path and _names_a_file_here(peer_path):
                 # A file on this disk outside the conversation's files: never
                 # this record's. It is pointed at where the file would land
@@ -3503,6 +3511,21 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             remapped.append(att)
 
         return remapped
+
+    def _sent_file_path(self, attachment: Dict[str, Any],
+                        record: Optional[Dict[str, Any]]) -> Optional[Path]:
+        """Where this node's own file lies, when `record` is this node's and it sent the file here.
+
+        Asked only for a record whose author is this node (`_local_node_id`),
+        and answered from `sent_files` for this conversation alone: a record by
+        anyone else, or naming a file sent in another chat, finds nothing.
+        """
+        from . import sent_files
+
+        me = self._local_node_id()
+        if not me or not isinstance(record, dict) or record.get("sender_node_id") != me:
+            return None
+        return sent_files.sent_file_path(self.conversation_id, attachment)
 
     def export_history(
         self,
@@ -3769,9 +3792,14 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         import uuid
 
         for msg in accepted:
-            # 1. Add to message_history preserving all sender metadata
+            # 1. Add to message_history preserving all sender metadata. The
+            # role is the reader's, not the record's (outside the signature):
+            # the peer's note of a file this node sent reads `assistant` there,
+            # and kept as it came this node's own record was drawn as a
+            # peer's (Mike #357, 2026-12-13).
+            msg = dict(msg, role=self._imported_role(msg))
             imported_msg = {
-                "role": msg.get("role", "user"),
+                "role": msg["role"],
                 "content": msg.get("content", "")
             }
             for field in ("sender_name", "sender_node_id", "sender_type", "agent_owner",
@@ -3834,6 +3862,25 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         # restart in between lost every restored record (41, 2026-09-06).
         self._history_dirty = True
         self.save_history()
+
+    def _imported_role(self, msg: Dict[str, Any]) -> str:
+        """The role an imported one-to-one record takes on this node.
+
+        A record whose author is this node's person is `user` here, whatever
+        role the exporting node gave it: there it was a peer's message, and a
+        received file's note is written `assistant` (`_finalize_download`).
+        Everything else keeps its role, an agent's post among it, and so does
+        every record of a group, whose roles are derived per reader elsewhere.
+        """
+        role = msg.get("role", "user")
+        if str(self.conversation_id).startswith("group-"):
+            return role
+        if msg.get("sender_type") == "agent" or msg.get("agent_owner") or msg.get("isAgent"):
+            return role
+        me = self._local_node_id()
+        if me and msg.get("sender_node_id") == me:
+            return "user"
+        return role
 
     # Phase 7: Peer context cache management methods
     def cache_peer_context(self, node_id: str, context: Any, device_context: dict = None):

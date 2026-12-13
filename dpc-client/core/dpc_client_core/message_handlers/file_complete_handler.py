@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 from . import MessageHandler
 from ..managers.file_transfer_manager import group_file_ui_key
+from ..sent_files import remember_sent_file
 
 
 class FileCompleteHandler(MessageHandler):
@@ -203,6 +204,21 @@ class FileCompleteHandler(MessageHandler):
                             sender_node_id=self.service.p2p_manager.node_id,
                         )
                     self.logger.debug(f"Added sent {file_type} to conversation history: {transfer.filename}")
+
+            # Where this node's file lay when it was sent, so its own record
+            # finds it again when it comes back from a peer naming the peer's
+            # disk (card A-SYNCED-ATTACHMENT-PATH-CAN-MAKE-THIS-NODE-SERVE-ANY-
+            # FILE-ON-ITS-DISK, option B, Mike #364). A one-to-one file is sent
+            # from where it lies, outside the chat's `files` folder. A
+            # screenshot that is not kept is about to be deleted: nothing to note.
+            # In a worker thread (the note stats every file it remembers), and
+            # after the record and the broadcast, which keep their order.
+            if not (is_image and transfer.save_to_disk is False):
+                import asyncio
+                await asyncio.to_thread(
+                    remember_sent_file, transfer.group_id or sender_node_id, transfer.file_path,
+                    size_bytes=transfer.size_bytes, file_hash=transfer.hash,
+                    transfer_id=transfer_id)
 
             # Auto-transcribe if sender_transcribes enabled (v0.13.2+)
             if is_voice:

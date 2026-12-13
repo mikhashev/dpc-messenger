@@ -79,6 +79,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..action_ledger import RepeatCollapser, record_and_log
 from ..conversation_paths import is_file_inside, store_files_dirs
+from ..sent_files import is_sent_file
 
 logger = logging.getLogger(__name__)
 
@@ -143,9 +144,10 @@ def file_is_here(file_path: Any) -> bool:
     no file. A string the OS cannot even form a path from is no file either.
 
     Whether the file may be shown, not whether it may be served: a holder
-    serves only a file inside the conversation's own `files` folder
-    (`FileRequests._served_attachment`), and a synced record's path is held to
-    that folder when it arrives (`ConversationMonitor._remap_attachment_paths`).
+    serves only a file inside the conversation's own `files` folder, or one it
+    sent itself in that conversation (`sent_files`), from its own record
+    (`FileRequests._served_attachment`); a synced record's path is held to the
+    same when it arrives (`ConversationMonitor._remap_attachment_paths`).
     """
     if not isinstance(file_path, str) or not file_path:
         return False
@@ -850,31 +852,35 @@ class FileRequests:
         records = getattr(monitor, "message_history", None) or []
         folders = self._files_dirs(conversation_id, monitor)
 
-        def here(att):
+        def here(record, att):
             # Inside this conversation's own `files` folder, symlinks followed,
             # not merely on this disk: a synced record's path is whatever its
             # exporter wrote, and it made this node serve `~/.dpc/node.key`
             # (card A-SYNCED-ATTACHMENT-PATH-CAN-MAKE-THIS-NODE-SERVE-ANY-FILE-
-            # ON-ITS-DISK). A file this node sent from outside the store (a
-            # one-to-one file sent from where it lay) is not served again; a
-            # registry of the paths this node wrote (option B of the card)
-            # would be asked here as well.
-            return (isinstance(att, dict) and att.get("type") in ATTACHMENT_KINDS
-                    and attachment_matches(att, filename, size, file_hash)
-                    and is_file_inside(att.get("file_path"), folders))
+            # ON-ITS-DISK). Or, on this node's own record, the file this node
+            # sent from outside the store in this very conversation (a
+            # one-to-one file sent from where it lay; option B of the card,
+            # Mike #364): the path it noted at send time, never another chat's.
+            if not (isinstance(att, dict) and att.get("type") in ATTACHMENT_KINDS
+                    and attachment_matches(att, filename, size, file_hash)):
+                return False
+            if is_file_inside(att.get("file_path"), folders):
+                return True
+            return (bool(self._me) and record.get("sender_node_id") == self._me
+                    and is_sent_file(conversation_id, att))
 
         for record in records:
             if record.get("id") != message_id:
                 continue
             for att in record.get("attachments") or ():
-                if here(att):
+                if here(record, att):
                     return record, att, Path(att["file_path"])
         if file_hash:
             # A one-to-one record has a different id on each side; the content
             # hash (with the name) finds the same file in the same chat.
             for record in records:
                 for att in record.get("attachments") or ():
-                    if here(att) and att.get("hash") == file_hash:
+                    if here(record, att) and att.get("hash") == file_hash:
                         return record, att, Path(att["file_path"])
         return None
 
