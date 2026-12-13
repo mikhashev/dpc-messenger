@@ -36,7 +36,8 @@ class MemoryConfig:
     # decides nothing.
     # Who sees each layer, {"L5"|"L6"|"EXT": "private"|"shared"}; None or a missing key
     # keeps agent.DEFAULT_LAYER_AUDIENCE. And the node_groups entry naming the owner's
-    # own nodes. ADR-048; read live by agent.DpcAgent.turn_audience.
+    # own nodes; None takes the node's (ADR-048 Amendment 2). ADR-048; read live by
+    # agent.DpcAgent.turn_audience and firewall.get_own_node_group.
     layer_audience: Optional[dict] = None
     own_node_group: Optional[str] = None
     # The owner's turns see the group knowledge of the groups that list this agent

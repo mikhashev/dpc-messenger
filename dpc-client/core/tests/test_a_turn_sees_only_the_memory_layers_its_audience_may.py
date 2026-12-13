@@ -237,7 +237,7 @@ def test_startup_names_the_own_group_and_how_each_chat_group_resolves(world, tmp
     lines = [r.getMessage() for r in caplog.records if "layer audience" in r.getMessage()]
     assert len(lines) == 1, lines
     line = lines[0]
-    assert "own node group 'home-boxes' (1 nodes)" in line
+    assert "own node group 'home-boxes' (1 node)" in line
     assert "resolved as own: group-own" in line
     assert "group-mixed" in line.split("not own:")[1]
     assert "Discord bridge" in line

@@ -151,6 +151,7 @@ def _agent_with_own_group(tmp_path):
     agent._firewall_profile = "agent_ark"
     agent._firewall = types.SimpleNamespace(
         node_groups={"my_machines": [OWN_NODE]},
+        rules={"agent_profiles": {"agent_ark": {"memory": {"own_node_group": "my_machines"}}}},
         get_agent_profile_settings=lambda name: {"memory": {"own_node_group": "my_machines"}},
     )
     agent._service = types.SimpleNamespace(group_manager=types.SimpleNamespace(node_id=THIS_NODE))

@@ -32,6 +32,7 @@ from .consensus_manager import (
     ConsensusManager, find_commit_file, group_knowledge_dir, is_group_commit,
 )
 from .conversation_monitor import ConversationMonitor, Message as ConvMessage
+from .firewall import get_own_node_group
 from . import ai_chats, conversation_paths, knowledge_routing
 from dpc_protocol.pcm_core import PCMCore
 
@@ -401,31 +402,27 @@ class KnowledgeService:
             return None
         if conversation_id == me:
             # ADR-053 point 3: a 1:1 proposal counts only from one of the owner's own nodes
-            # (the node groups the agents name as `own_node_group`); any other peer's 1:1
+            # (the node's own node group and the agents' `own_node_group`); any other peer's 1:1
             # chat opens no vote and applies no commit here.
             if sender_node_id in self._own_nodes():
                 return [sender_node_id, me]
             logger.info("A 1:1 knowledge proposal or commit from %s is not counted: that node is "
-                        "not in any agent's own_node_group (ADR-053)", sender_node_id[:20])
+                        "not in the node's or any agent's own_node_group (ADR-053)", sender_node_id[:20])
             return None
         return None
 
     def _own_nodes(self) -> frozenset:
-        """The owner's own nodes, for the node's knowledge: every node of every group an
-        agent profile names as its `memory.own_node_group` (ADR-048 item 2, ADR-053 point 3).
+        """The owner's own nodes, for the node's knowledge: the node's own node group and
+        every agent profile's (ADR-053 D-m, ADR-048 Amendment 2), with no profile at all too.
         Read now, so a save applies to the next proposal. None configured, none."""
         firewall = getattr(self, "firewall", None)
         if firewall is None:
             return frozenset()
         try:
-            groups = getattr(firewall, "node_groups", None) or {}
             profiles = (getattr(firewall, "rules", None) or {}).get("agent_profiles") or {}
-            own = set()
-            for profile in profiles.values():
-                mem = (profile or {}).get("memory") if isinstance(profile, dict) else None
-                name = mem.get("own_node_group") if isinstance(mem, dict) else None
-                if isinstance(name, str) and name in groups:
-                    own.update(groups.get(name) or ())
+            own = set(get_own_node_group(firewall, None).nodes)
+            for profile_name in (profiles if isinstance(profiles, dict) else {}):
+                own.update(get_own_node_group(firewall, profile_name).nodes)
             return frozenset(own)
         except Exception:
             logger.warning("Own nodes for knowledge could not be read; none counted", exc_info=True)

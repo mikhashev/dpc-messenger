@@ -24,6 +24,14 @@
   import { PROVED_CONNECTION_ALLOW_VALUES, provedConnectionEntry, setProvedConnectionRule } from '$lib/fileTransferPermission';
   import { rememberedEntryLine, withCurrentRemembered, type RememberedEntry } from '$lib/extractionConsent';
   import {
+    NODE_OWN_NODE_GROUP_HINT,
+    copyWithoutOwnNodeGroup,
+    nodeOwnNodeGroup,
+    ownNodeGroupClearedNotice,
+    withNodeOwnNodeGroup,
+    withoutRemovedOwnNodeGroup,
+  } from '$lib/utils/ownNodeGroup';
+  import {
     FIREWALL_WINDOW,
     centredRect,
     clampRect,
@@ -184,6 +192,8 @@
   // Node Groups tab
   let addingGroupInline: boolean = false;
   let newGroupNameInput: string = '';
+  // Shown when deleting a group cleared the node's own node group (ADR-048 Amendment 2).
+  let ownNodeGroupNotice: string = '';
   let addingNodeToGroupName: string | null = null;
   let newNodeIdInput: string = '';
   // File Groups tab
@@ -400,6 +410,7 @@
     if (!rules) return;
     editMode = true;
     removedRemembered = [];
+    ownNodeGroupNotice = '';
     // Deep copy the rules for editing
     editedRules = JSON.parse(JSON.stringify(rules));
 
@@ -444,6 +455,7 @@
     editMode = false;
     editedRules = null;
     removedRemembered = [];
+    ownNodeGroupNotice = '';
     saveMessage = '';
     saveMessageType = '';
     saveErrors = [];
@@ -488,6 +500,7 @@
         editMode = false;
         editedRules = null;
         removedRemembered = [];
+        ownNodeGroupNotice = '';
 
         // Clear success message after short delay
         setTimeout(() => {
@@ -519,6 +532,7 @@
     editMode = false;
     editedRules = null;
     rules = null;
+    ownNodeGroupNotice = '';
     dispatch('close');
   }
 
@@ -572,7 +586,20 @@
   function removeNodeGroup(groupName: string) {
     if (!editedRules || !editedRules.node_groups) return;
     delete editedRules.node_groups[groupName];
-    editedRules = editedRules;  // Trigger Svelte reactivity
+    // A save must not name a missing group: own_node_group values naming it are cleared.
+    const after = withoutRemovedOwnNodeGroup(editedRules, groupName);
+    editedRules = after.rules;  // Trigger Svelte reactivity
+    const names = after.agents.map((id) => agents.find((a) => a.agent_id === id)?.name || id);
+    if (after.cleared || names.length) {
+      ownNodeGroupNotice = ownNodeGroupClearedNotice(groupName, after.cleared, names);
+    }
+  }
+
+  // "These are my own nodes": one group, or none ("").
+  function chooseNodeOwnNodeGroup(groupName: string) {
+    if (!editedRules) return;
+    editedRules = withNodeOwnNodeGroup(editedRules, groupName);
+    ownNodeGroupNotice = '';
   }
 
   function addNodeToGroup(groupName: string) {
@@ -868,15 +895,15 @@
       editedRules.agent_profiles = {};
     }
 
-    // Deep copy from dpc_agent
-    editedRules.agent_profiles[selectedAgentId] = JSON.parse(
-      JSON.stringify(editedRules.dpc_agent || {
+    // Deep copy from dpc_agent, without the node's own node group: the agent keeps taking it.
+    editedRules.agent_profiles[selectedAgentId] = copyWithoutOwnNodeGroup(
+      editedRules.dpc_agent || {
         enabled: true,
         personal_context_access: false,
         device_context_access: false,
         human_knowledge_access: false,
         tools: { read_file: true, write_file: false, list_dir: true, update_scratchpad: true, browse_page: true, search_web: true },
-      })
+      }
     );
     editedRules = editedRules;  // Trigger reactivity
   }
@@ -1399,6 +1426,23 @@
               {/if}
             {/if}
 
+            <!-- ADR-048 Amendment 2: the node's own node group, dpc_agent.memory.own_node_group. -->
+            <div class="own-node-group-choice">
+              <label>
+                <input
+                  type="radio"
+                  name="node-own-node-group"
+                  checked={!nodeOwnNodeGroup(displayRules)}
+                  disabled={!editMode}
+                  on:change={() => chooseNodeOwnNodeGroup('')}
+                />
+                <span>None of these are my own nodes</span>
+              </label>
+              {#if ownNodeGroupNotice}
+                <p class="own-node-group-notice">{ownNodeGroupNotice}</p>
+              {/if}
+            </div>
+
             <div class="groups-list">
               {#if displayRules?.node_groups}
                 {#each Object.entries(displayRules.node_groups) as [groupName, nodeList]}
@@ -1409,6 +1453,21 @@
                         <button class="btn-icon" class:hidden={!editMode} on:click={() => removeNodeGroup(groupName)}>
                           🗑️
                         </button>
+                      </div>
+                      <div class="own-node-group-choice">
+                        <label>
+                          <input
+                            type="radio"
+                            name="node-own-node-group"
+                            checked={nodeOwnNodeGroup(displayRules) === groupName}
+                            disabled={!editMode}
+                            on:change={() => chooseNodeOwnNodeGroup(groupName)}
+                          />
+                          <span>These are my own nodes</span>
+                        </label>
+                        {#if nodeOwnNodeGroup(displayRules) === groupName}
+                          <p class="help-text-small">{NODE_OWN_NODE_GROUP_HINT}</p>
+                        {/if}
                       </div>
 
                       <div class="node-list">
@@ -3055,6 +3114,26 @@
   .group-header h4 {
     margin: 0;
     color: #333;
+  }
+
+  .own-node-group-choice {
+    margin-bottom: 0.75rem;
+  }
+
+  .own-node-group-choice label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    cursor: pointer;
+  }
+
+  .own-node-group-notice {
+    margin: 0.4rem 0 0;
+    padding: 0.5rem 0.75rem;
+    border-left: 4px solid #e0a800;
+    background: #fff8e1;
+    color: #6b4f00;
+    font-size: 0.85rem;
   }
 
   .node-list {

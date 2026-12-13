@@ -71,11 +71,11 @@ describe('the own_node_group picker (ADR-053 step 7)', () => {
     expect(ownNodeGroupOptions({ laptops: [], _comment: 'x', desk: [] })).toEqual(['desk', 'laptops']);
     expect(ownNodeGroupOptions(null)).toEqual([]);
   });
-  it('writes memory.own_node_group, and choosing none leaves the field absent', () => {
+  it('writes memory.own_node_group, and choosing the default leaves the field absent', () => {
     expect(withOwnNodeGroup({ enabled: true }, 'laptops')).toEqual({ enabled: true, own_node_group: 'laptops' });
     const cleared = withOwnNodeGroup({ enabled: true, own_node_group: 'laptops' }, '');
     expect('own_node_group' in cleared).toBe(false);
-    expect(ownNodeGroupLabel({})).toBe('none (only this node is the owner)');
+    expect(ownNodeGroupLabel({})).toBe("Node's group (none set: only this node is the owner)");
   });
   it('is in the panel and fed from the firewall editor', () => {
     expect(panel).toContain('id="agent-own-node-group"');

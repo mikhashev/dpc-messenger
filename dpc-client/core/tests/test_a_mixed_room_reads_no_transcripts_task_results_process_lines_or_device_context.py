@@ -80,6 +80,7 @@ def test_the_next_turn_reads_the_saved_own_node_group(tmp_path):
     agent.agent_root = tmp_path
     agent._firewall_profile = "agent_ark"
     agent._firewall = types.SimpleNamespace(node_groups={"my_machines": ["dpc-node-laptop"]},
+                                            rules={"agent_profiles": {"agent_ark": profile}},
                                             get_agent_profile_settings=lambda name: profile)
     agent._service = types.SimpleNamespace(group_manager=types.SimpleNamespace(node_id="dpc-node-this"))
     laptop = Asker(ASKER_HUMAN, "Mike", "dpc-node-laptop", False, True)

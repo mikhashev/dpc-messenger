@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import List, Dict, Mapping, Tuple, Any, Iterable, Iterator, Optional, Set, Union
+from typing import List, Dict, FrozenSet, Mapping, NamedTuple, Tuple, Any, Iterable, Iterator, Optional, Set, Union
 import fnmatch
 from copy import deepcopy
 
@@ -83,6 +83,69 @@ def is_blocked_by(firewall: Any, node_id: Any) -> bool:
         return check(node_id) is True
     except Exception:
         return False
+
+
+class OwnNodeGroup(NamedTuple):
+    """The own node group an agent (or the node) uses: see `get_own_node_group`."""
+    name: Optional[str]
+    nodes: FrozenSet[str]
+    source: str  # 'profile', 'node' or 'none'
+    why: str     # why `nodes` is empty; '' when the group was found
+
+
+def get_own_node_group(firewall: Any, profile_name: Optional[str] = None) -> OwnNodeGroup:
+    """The own node group of an agent profile, or of the node with no profile (ADR-048
+    Amendment 2): the profile's `memory.own_node_group` when present and not null, else
+    `dpc_agent.memory.own_node_group`. A profile value replaces the node's, never merges
+    with it, and a broken one gives no own nodes instead of falling back to the node's.
+
+    Reads `firewall.rules` and `firewall.node_groups` now, so a save applies to the next call.
+    """
+    rules = getattr(firewall, "rules", None)
+    rules = rules if isinstance(rules, dict) else {}
+    groups = getattr(firewall, "node_groups", None)
+    groups = groups if isinstance(groups, dict) else {}
+
+    def memory_of(block: Any) -> Dict[str, Any]:
+        mem = block.get("memory") if isinstance(block, dict) else None
+        return mem if isinstance(mem, dict) else {}
+
+    profiles = rules.get("agent_profiles")
+    profile = profiles.get(profile_name) if profile_name and isinstance(profiles, dict) else None
+    name = memory_of(profile).get("own_node_group")
+    source, where = "profile", "memory.own_node_group"
+    if name is None:
+        name = memory_of(rules.get("dpc_agent")).get("own_node_group")
+        source, where = "node", "dpc_agent.memory.own_node_group"
+    if name is None:
+        return OwnNodeGroup(None, frozenset(), "none", "memory.own_node_group is not set")
+    if not isinstance(name, str) or not name:
+        return OwnNodeGroup(None, frozenset(), source, f"{where} is not a group name")
+    if name.startswith("_") or name not in groups:
+        # Save refuses this; a hand edit can still leave it.
+        return OwnNodeGroup(name, frozenset(), source, f"'{name}' is not in node_groups")
+    members = groups.get(name)
+    nodes = frozenset(n for n in members if isinstance(n, str)) if isinstance(members, (list, tuple, set)) \
+        else frozenset()
+    return OwnNodeGroup(name, nodes, source, "")
+
+
+def _own_node_group_error(memory: Dict[str, Any], where: str,
+                          config_dict: Dict[str, Any]) -> Optional[str]:
+    """The save error for `<where>.own_node_group`, or None: absent and null pass, anything
+    else must name a group in the config's `node_groups`."""
+    name = memory.get('own_node_group')
+    if name is None:
+        return None
+    node_groups = config_dict.get('node_groups')
+    known = {k for k in node_groups if isinstance(k, str) and not k.startswith('_')} \
+        if isinstance(node_groups, dict) else set()
+    if not isinstance(name, str) or not name:
+        return f"'{where}.own_node_group' must be the name of a node group"
+    if name not in known:
+        return (f"'{where}.own_node_group' names '{name}', which is not in "
+                "node_groups (add it under Firewall Rules → Node Groups first)")
+    return None
 
 
 def _is_tool_key(name: str) -> bool:
@@ -920,6 +983,21 @@ class ContextFirewall:
             quotas={a: q for a, q in self.compute_vendor_quotas.items() if a not in gone},
             absent=tuple(absent),
         )
+
+    def log_own_node_group(self) -> OwnNodeGroup:
+        """One line: the node's own node group (ADR-048 Amendment 2), which every agent
+        without a value of its own takes, or a warning when it names a missing group."""
+        own = get_own_node_group(self, None)
+        if own.source == "none":
+            logger.info("Node's own node group: not set (dpc_agent.memory.own_node_group); "
+                        "agents without a value of their own have no own nodes")
+        elif own.why:
+            logger.warning("Node's own node group: %s, so the agents that take it have no own nodes",
+                           own.why)
+        else:
+            logger.info("Node's own node group: '%s' (%d node%s)", own.name, len(own.nodes),
+                        "" if len(own.nodes) == 1 else "s")
+        return own
 
     def log_compute_sharing_state(self, known_aliases: Optional[Iterable[str]] = None):
         """Say the compute-sharing posture once, where the log can hear it.
@@ -1827,7 +1905,11 @@ class ContextFirewall:
         if copy_from_global and 'dpc_agent' in self.rules:
             # Copy from global dpc_agent settings
             import copy
-            self.rules['agent_profiles'][profile_name] = copy.deepcopy(self.rules['dpc_agent'])
+            profile = copy.deepcopy(self.rules['dpc_agent'])
+            # The node's own node group stays the node's: the new agent takes it, not pins it.
+            if isinstance(profile, dict) and isinstance(profile.get('memory'), dict):
+                profile['memory'].pop('own_node_group', None)
+            self.rules['agent_profiles'][profile_name] = profile
         else:
             # Create with safe defaults
             self.rules['agent_profiles'][profile_name] = {
@@ -3079,9 +3161,16 @@ class ContextFirewall:
                             and not isinstance(history['archive_include_groups'], bool)):
                         errors.append("'dpc_agent.history.archive_include_groups' must be a boolean (true or false)")
                     glob_mem = dpc_agent.get('memory')
-                    if (isinstance(glob_mem, dict) and 'include_group_knowledge' in glob_mem
-                            and not isinstance(glob_mem['include_group_knowledge'], bool)):
-                        errors.append("'dpc_agent.memory.include_group_knowledge' must be a boolean (true or false)")
+                    if glob_mem is not None and not isinstance(glob_mem, dict):
+                        errors.append("'dpc_agent.memory' must be a dictionary")
+                    elif isinstance(glob_mem, dict):
+                        if ('include_group_knowledge' in glob_mem
+                                and not isinstance(glob_mem['include_group_knowledge'], bool)):
+                            errors.append("'dpc_agent.memory.include_group_knowledge' must be a boolean (true or false)")
+                        # The node's own node group (ADR-048 Amendment 2): checked as a profile's.
+                        error = _own_node_group_error(glob_mem, 'dpc_agent.memory', config_dict)
+                        if error:
+                            errors.append(error)
 
                     if 'tools' in dpc_agent:
                         tools = dpc_agent['tools']
@@ -3188,17 +3277,9 @@ class ContextFirewall:
                                                         f"'{where}.layer_audience.{layer}' must be "
                                                         "'private' or 'shared'")
                                     # A typo here would mean "no own nodes" with nobody told.
-                                    if 'own_node_group' in mem and mem['own_node_group'] is not None:
-                                        name = mem['own_node_group']
-                                        known = {k for k in (config_dict.get('node_groups') or {})
-                                                 if isinstance(k, str) and not k.startswith('_')} \
-                                            if isinstance(config_dict.get('node_groups'), dict) else set()
-                                        if not isinstance(name, str) or not name:
-                                            errors.append(f"'{where}.own_node_group' must be the name of a node group")
-                                        elif name not in known:
-                                            errors.append(
-                                                f"'{where}.own_node_group' names '{name}', which is not in "
-                                                "node_groups (add it under Firewall Rules → Node Groups first)")
+                                    error = _own_node_group_error(mem, where, config_dict)
+                                    if error:
+                                        errors.append(error)
 
             # Validate image_transfer section
             if 'image_transfer' in config_dict:

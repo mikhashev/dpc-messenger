@@ -153,7 +153,7 @@ class Asker:
     peer post whose signature checked out, or anything written on this node) rather than
     claimed. `is_owner` is set where the asker is computed: by the routing for this node's
     own doors and its own posts, and by `DpcAgent.resolve_asker` for the nodes in the
-    agent's `own_node_group`, read with the agent's own profile. A claimed node id never
+    agent's `own_node_group` (its profile's, else the node's). A claimed node id never
     makes an owner (D-a). `via` names the own agents that relayed the request, oldest
     first (Q2): an agent woken by an own agent's post inherits the asker of the turn that
     wrote the post, and the card reads "Miron via Ark".
@@ -535,18 +535,12 @@ class DpcAgent:
         mem = profile.get("memory")
         return mem if isinstance(mem, dict) else {}
 
-    def _own_nodes(self) -> tuple:
-        """(the own node group's name or None, its node ids, why it gives none)."""
-        name = self._memory_settings().get("own_node_group")
-        if not name:
-            return None, frozenset(), "memory.own_node_group is not set"
-        if not isinstance(name, str):
-            return None, frozenset(), "memory.own_node_group is not a group name"
-        groups = getattr(getattr(self, "_firewall", None), "node_groups", None) or {}
-        if name not in groups:
-            # Save refuses this; a hand edit can still leave it.
-            return name, frozenset(), f"'{name}' is not in node_groups"
-        return name, frozenset(groups.get(name) or ()), ""
+    def _own_nodes(self):
+        """This agent's own node group, read now: its profile's value, else the node's
+        (`firewall.get_own_node_group`)."""
+        from ..firewall import get_own_node_group
+        return get_own_node_group(getattr(self, "_firewall", None),
+                                  getattr(self, "_firewall_profile", None))
 
     def _this_node_id(self) -> Optional[str]:
         gm = getattr(getattr(self, "_service", None), "group_manager", None)
@@ -568,7 +562,7 @@ class DpcAgent:
                 group = None
             from .chat_kind import chat_audience
             audience = chat_audience(conversation_id)
-        _name, own, _why = self._own_nodes()
+        own = self._own_nodes().nodes
         this_node = self._this_node_id()
         cls = turn_class(message_source, group, this_node, own, audience)
         layers = open_layers(cls, layer_audience(self._memory_settings()))
@@ -597,7 +591,7 @@ class DpcAgent:
             group = gm.get_group(conversation_id) if gm is not None else None
         except Exception:
             group = None
-        _name, own, _why = self._own_nodes()
+        own = self._own_nodes().nodes
         firewall = getattr(self, "_firewall", None)
         return room_skill_visibility(cls, group, self._this_node_id(), own,
                                      chat_audience(conversation_id),
@@ -659,7 +653,7 @@ class DpcAgent:
                 this_node = self._this_node_id() or ""
                 asker = asker_for_source(message_source, node_id=this_node)
         this_node = self._this_node_id()
-        _name, own, _why = self._own_nodes()
+        own = self._own_nodes().nodes
         on_own_node = bool(asker.node_id) and (asker.node_id == this_node or asker.node_id in own)
         if is_owner_caller(message_source):
             foreign_node = bool(asker.node_id) and not on_own_node
@@ -679,10 +673,12 @@ class DpcAgent:
         has no owner (GROUP-ROSTER-HAS-NO-OWNER).
         """
         try:
-            name, own, why = self._own_nodes()
+            name, own, source, why = self._own_nodes()
             this_node = self._this_node_id()
-            uses = (f"own node group '{name}' ({len(own)} nodes)" if not why
-                    else f"no own nodes ({why})")
+            origin = {"node": " from the node", "profile": " from its profile"}.get(source, "")
+            plural = "" if len(own) == 1 else "s"
+            uses = (f"own node group '{name}' ({len(own)} node{plural}){origin}" if not why
+                    else f"no own nodes ({why}{';' if origin else ''}{origin})")
             gm = getattr(getattr(self, "_service", None), "group_manager", None)
             groups = list(gm.get_all_groups()) if gm is not None else []
             own_groups, other_groups = [], []

@@ -34,7 +34,10 @@ logger = logging.getLogger(__name__)
 _BACKEND_OWNED_PROFILE_KEYS = frozenset()
 
 from .__version__ import __version__
-from .firewall import KNOWLEDGE_EXTRACTION_KEY, NODE_ID_RE, VENDOR_PROVIDER_TYPES, ContextFirewall, is_blocked_by
+from .firewall import (
+    KNOWLEDGE_EXTRACTION_KEY, NODE_ID_RE, VENDOR_PROVIDER_TYPES, ContextFirewall, get_own_node_group,
+    is_blocked_by,
+)
 from .dpc_agent.pricing import vendor_ceiling_currency
 from . import node_ledger
 from . import rejected_records
@@ -2291,6 +2294,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         self.firewall.log_compute_sharing_state(
             self.llm_manager.providers.keys() if self.llm_manager else None
         )
+        self.firewall.log_own_node_group()
 
         # Start hub connection monitor (only if initially connected)
         if hub_connected:
@@ -9991,16 +9995,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """The group's kind for its header (ADR-049 Decision 8): the narrowest kind among
         this node's agents in the group, each with its own `own_node_group` (Mike #123,
         option B), so the label never says less than some agent's turn there is. A group
-        with no agent of this node is judged with no own nodes. The mark as stored."""
+        with no agent of this node is judged by the node's own node group (ADR-048
+        Amendment 2). The mark as stored."""
         from .dpc_agent.chat_kind import (
             DISCORD_BRIDGE, GROUP_WITH_OTHER_NODES, chat_audience, chat_kind,
         )
         group = self.group_manager.get_group(group_id)
         audience = chat_audience(group_id)
         this_node = getattr(self.group_manager, "node_id", None) or getattr(self.p2p_manager, "node_id", None)
-        rules = getattr(self.firewall, "rules", None) or {}
         node_groups = getattr(self.firewall, "node_groups", None) or {}
-        profiles = rules.get("agent_profiles") or {}
         agent_ids = []
         try:
             agent_ids = [a for a in ((getattr(group, "agents", None) or {}).get(this_node) or [])
@@ -10009,26 +10012,13 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             agent_ids = []
 
         def own_nodes_of(agent_id: str) -> frozenset:
-            profile = profiles.get(agent_id) if isinstance(profiles, dict) else None
-            memory = (profile or {}).get("memory") if isinstance(profile, dict) else None
-            name = memory.get("own_node_group") if isinstance(memory, dict) else None
-            return frozenset(node_groups.get(name) or ()) if isinstance(name, str) else frozenset()
+            return get_own_node_group(self.firewall, agent_id).nodes
 
         rank = {DISCORD_BRIDGE: 0, GROUP_WITH_OTHER_NODES: 1}
 
         def no_agent_own_nodes() -> frozenset:
-            # A group with no embedded agent of this node is judged by the own node group every
-            # local profile names, when they agree; otherwise with no own nodes (Anti #177).
-            if not isinstance(profiles, dict):
-                return frozenset()
-            named = set()
-            for profile in profiles.values():
-                memory = profile.get("memory") if isinstance(profile, dict) else None
-                name = memory.get("own_node_group") if isinstance(memory, dict) else None
-                named.add(name if isinstance(name, str) and name else None)
-            if len(named) != 1 or None in named:
-                return frozenset()
-            return frozenset(node_groups.get(next(iter(named))) or ())
+            # A group with no embedded agent of this node: the node's own node group.
+            return get_own_node_group(self.firewall, None).nodes
 
         def narrowest(mark: Optional[str]) -> str:
             kinds = [chat_kind("group", group, this_node, own_nodes_of(a), mark) for a in agent_ids]                 or [chat_kind("group", group, this_node, no_agent_own_nodes(), mark)]

@@ -326,18 +326,20 @@ async def test_from_bridge_sent_by_another_client_is_dropped(tmp_path):
 LAPTOP = "dpc-node-" + "b" * 32
 
 
-@pytest.mark.parametrize("profiles,kind", [
-    ({"agent_a": {"memory": {"own_node_group": "mine"}}, "agent_b": {"memory": {"own_node_group": "mine"}}},
-     ck.PERSONAL_GROUP),                                   # every profile names the same own group
-    ({"agent_a": {"memory": {"own_node_group": "mine"}}, "agent_b": {"memory": {"own_node_group": "other"}}},
-     ck.GROUP_WITH_OTHER_NODES),                           # profiles disagree: strict
-    ({"agent_a": {"memory": {"own_node_group": "mine"}}, "agent_b": {"memory": {}}},
-     ck.GROUP_WITH_OTHER_NODES),                           # one profile names none: strict
-    ({}, ck.GROUP_WITH_OTHER_NODES),                       # no profile: strict
+@pytest.mark.parametrize("node_value,profiles,kind", [
+    ("mine", {}, ck.PERSONAL_GROUP),                      # the node's group, no profile at all
+    ("mine", {"agent_a": {"memory": {"own_node_group": "other"}}},
+     ck.PERSONAL_GROUP),                                  # a profile's override does not decide it
+    (None, {"agent_a": {"memory": {"own_node_group": "mine"}}, "agent_b": {"memory": {"own_node_group": "mine"}}},
+     ck.GROUP_WITH_OTHER_NODES),                          # profiles agreeing no longer stand in for the node
+    ("other", {}, ck.GROUP_WITH_OTHER_NODES),             # the node's group lacks the laptop
+    ("gone", {}, ck.GROUP_WITH_OTHER_NODES),              # the node's group is missing: none
+    (None, {}, ck.GROUP_WITH_OTHER_NODES),                # nothing set: strict
 ])
-def test_a_group_with_no_embedded_agent_takes_the_own_group_every_profile_names(home, profiles, kind):
+def test_a_group_with_no_embedded_agent_is_judged_by_the_nodes_own_group(home, node_value, profiles, kind):
     group = _group(ME, LAPTOP, agents={ME: ["ext:CC"]})
     service = _service(group)
-    service.firewall = SimpleNamespace(rules={"agent_profiles": profiles},
+    node = {"memory": {"own_node_group": node_value}} if node_value else {}
+    service.firewall = SimpleNamespace(rules={"agent_profiles": profiles, "dpc_agent": node},
                                        node_groups={"mine": [LAPTOP], "other": []})
     assert service._group_chat_kind(GID)["roster_kind"] == kind

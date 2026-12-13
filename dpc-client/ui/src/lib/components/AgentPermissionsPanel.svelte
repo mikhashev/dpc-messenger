@@ -6,7 +6,7 @@
   import { nodeStatus, sendCommand } from '$lib/coreService';
   import { voiceMemoryNote } from '$lib/utils/voiceMemoryExtra';
   import { MUSIC_TOOL_CATEGORY, categoryOwnerOnly, OWNER_ONLY_BADGE, OWNER_ONLY_HINT, type PermissionCategory } from '$lib/utils/musicToolPermissions';
-  import { ownNodeGroupOptions, withOwnNodeGroup, ownNodeGroupLabel } from '$lib/utils/ownNodeGroup';
+  import { ownNodeGroupOptions, withOwnNodeGroup, ownNodeGroupLabel, ownNodeGroupDefaultLabel, ownNodeGroupOf } from '$lib/utils/ownNodeGroup';
   import { includeGroupKnowledge, withIncludeGroupKnowledge } from '$lib/utils/groupKnowledge';
   import { openPath } from '@tauri-apps/plugin-opener';
   import { onMount } from 'svelte';
@@ -734,7 +734,7 @@
             <p class="help-text-small">Inject relevant memory hints into agent context automatically</p>
           </div>
 
-          <!-- ADR-053 step 7: which node group holds this agent's own nodes. -->
+          <!-- ADR-053 step 7, ADR-048 Amendment 2: the node's own node group unless this agent names another. -->
           <div class="setting-item">
             <label for="agent-own-node-group">
               <span>Own node group</span>
@@ -745,18 +745,20 @@
                 value={editSettings.memory.own_node_group || ''}
                 on:change={(e) => chooseOwnNodeGroup(e.currentTarget.value)}
               >
-                <option value="">None (only this node is the owner)</option>
+                <option value="">{ownNodeGroupDefaultLabel(ownNodeGroupOf(globalMemory))}</option>
                 {#each ownNodeGroupOptions(nodeGroups) as groupName}
                   <option value={groupName}>{groupName}</option>
                 {/each}
               </select>
             {:else}
-              <span class="help-text-small">{ownNodeGroupLabel(displaySettings?.memory)}</span>
+              <span class="help-text-small">{ownNodeGroupLabel(displaySettings?.memory === globalMemory ? null : displaySettings?.memory, globalMemory)}</span>
             {/if}
             <p class="help-text-small">
               Requests from the nodes in this group count as yours: their tool calls run without an approval card.
               Anyone else's request asks you first. A group with only these nodes also counts as private for memory.
               The group grants no file rights by itself. Groups are listed under Firewall Rules, Node Groups.
+              The default is the group marked there as your own nodes; another group here applies to this agent only,
+              and an empty group makes this agent treat even your other nodes as foreign.
             </p>
           </div>
         </div>

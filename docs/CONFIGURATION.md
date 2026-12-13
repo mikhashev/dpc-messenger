@@ -1708,20 +1708,25 @@ Multi-device support would require Hub database schema changes to support one-to
 ### The owner's own nodes and what an agent says in a group (`privacy_rules.json`)
 
 Three keys in an agent's profile, `agent_profiles.<id>.memory` in `privacy_rules.json`, not in
-`config.ini` ([ADR-048](decisions/048-memory-layer-audience.md); Mike's call, 2026-11-08;
+`config.ini`; `own_node_group` and `include_group_knowledge` are also read from the global
+`dpc_agent.memory` ([ADR-048](decisions/048-memory-layer-audience.md); Mike's call, 2026-11-08;
 `include_group_knowledge`, [ADR-056](decisions/056-a-groups-approved-knowledge-commit-is-kept-beside-its-history.md), 2026-12-08):
 
 | Key | Default | Meaning |
 |---|---|---|
 | `layer_audience` | `{"L5": "private", "L6": "private", "EXT": "private"}` | Who sees each memory layer. `private`: the owner's turns only; `shared`: also a group with another person's node, when every node group of the other nodes in it lists the layer by `"memory_layers:<layer>": "allow"` (ADR-049; a node in no node group opens nothing). With the defaults such a group opens no layer (L6 was `shared` until 2026-11-09). A stranger's turn (Telegram other than the owner's private chat, Discord, no source) sees none. L5 includes the agent's `memory/` folder, so with L5 private the agent has no scratchpad, identity or morning brief in such a group. Nothing else in the agent's directory opens to such a group either, whatever the marks: its work folders are the owner's (ADR-048 Amendment 1, 2026-12-09); only the chat's own folder `chats/<conversation_id>/` opens there, for reading and writing (ADR-049). An absent key keeps its default; another key or value is refused on save |
-| `own_node_group` | absent | The name of a group in the top-level `node_groups` listing your own other nodes (a Linux box, an old PC). A chat group of this node and those nodes only counts as you, and a request from one of those nodes is yours: its tool calls run without an approval card (ADR-053), when its post's signature verified. Being in the group grants no file rights. Save refuses a name not in `node_groups`; at startup each agent logs the group it uses and which chat groups resolve as own (after a change the line appears on the next start; the next turn already uses the group). The nodes of every agent's group together are also the nodes whose 1:1 knowledge proposals count |
+| `own_node_group` | absent | The name of a group in the top-level `node_groups` listing your own other nodes (a Linux box, an old PC). The node's value, `dpc_agent.memory.own_node_group`, holds for every agent without a value of its own; an agent's value **replaces** it for that agent, it does not add to it, and absent or `null` in the profile both take the node's ([ADR-048 Amendment 2](decisions/048-memory-layer-audience.md), Mike's call, 2026-12-13). A chat group of this node and those nodes only counts as you, and a request from one of those nodes is yours: its tool calls run without an approval card (ADR-053), when its post's signature verified. Being in the group grants no file rights. Save refuses a name not in `node_groups`, for the node's value as for a profile's. A broken value fails closed: a profile naming a missing group (a hand edit) gives that agent no own nodes and never falls back to the node's; a node value naming a missing group gives none to the agents that take it. An agent that should treat even your other nodes as foreign names an empty group (say `nobody`). At startup the node logs one line naming its group and how many nodes it holds (a warning when the group is missing), and each agent logs the group it uses, "from the node" or "from its profile", and which chat groups resolve as own (after a change the lines appear on the next start; the next turn already uses the group). The node's group and every agent's group together are the nodes whose 1:1 knowledge proposals count, with no agent profile too; a chat group with no agent of this node is judged by the node's group |
 | `include_group_knowledge` | `true` | Whether the owner's turns (the UI, the owner's Telegram chat, an external agent) read the group knowledge of every group whose agents map lists this agent under this node: the knowledge commits each group approved, kept in its own folder (`conversations/<group folder>/knowledge/`). A turn in a group reads that group's knowledge whatever this says, and never another group's. A bool; anything else is refused on save. Read from the profile, then from the global `dpc_agent.memory`. Shown as "Include group knowledge" under Agent Permissions → the agent → Session History. It is not `history.archive_include_groups` ("Include group sessions"), which governs the session archives |
 
 To count the Linux node as yours: Firewall Rules → Node Groups → add a group under any name (say `home-boxes`)
-holding its node id, save, then pick `home-boxes` under Agent Permissions → the agent → Memory
-Settings → Own node group (or set `"own_node_group": "home-boxes"` in the agent's memory block) and
-save again. Choosing "None" removes the field. The membership a group reports is not owned by anyone (GROUP-ROSTER-HAS-NO-OWNER):
-a member list a peer changed changes the answer.
+holding its node id, choose "These are my own nodes" on it, and save (or set `"own_node_group": "home-boxes"`
+in the `memory` block of the global `dpc_agent` section). Every agent without a value of its own then
+counts it. Choosing it on another group moves it; "None of these are my own nodes" removes the key; deleting
+a group clears the node's value and every agent's value that names it, with a warning naming those agents. A new
+agent takes the node's group: its profile is created without the key. For one agent only, pick another group under Agent Permissions →
+the agent → Memory Settings → Own node group (or set `"own_node_group"` in that agent's memory block); its
+default, "Node's group (home-boxes)", removes the agent's key. The membership a group reports is not owned by
+anyone (GROUP-ROSTER-HAS-NO-OWNER): a member list a peer changed changes the answer.
 
 ### OAuth Provider Choice
 

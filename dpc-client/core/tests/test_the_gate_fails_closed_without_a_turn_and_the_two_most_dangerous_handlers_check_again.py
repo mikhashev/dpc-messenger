@@ -146,6 +146,7 @@ def _agent(this_node="dpc-node-this", own_group=None):
     groups = {"mine": list(own_group or [])}
     agent._firewall = types.SimpleNamespace(
         node_groups=groups,
+        rules={"agent_profiles": {"agent_ark": {"memory": {"own_node_group": "mine"}}}},
         get_agent_profile_settings=lambda profile: {"memory": {"own_node_group": "mine"}},
     )
     agent._firewall_profile = "agent_ark"
