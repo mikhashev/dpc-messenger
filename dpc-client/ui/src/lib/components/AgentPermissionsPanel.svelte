@@ -10,6 +10,7 @@
   import { includeGroupKnowledge, withIncludeGroupKnowledge } from '$lib/utils/groupKnowledge';
   import { openPath } from '@tauri-apps/plugin-opener';
   import { onMount } from 'svelte';
+  import { appendPickedPath } from '$lib/utils/pathList';
 
   export let displaySettings: any = null;  // Settings for display mode
   export let editSettings: any = null;     // Settings for edit mode (bindable)
@@ -253,6 +254,30 @@
     }
     editSettings.sandbox_extensions[type] = [...editSettings.sandbox_extensions[type], ''];
     editSettings = editSettings;  // Trigger reactivity
+  }
+
+  // Tauri only: the browser dev server has no folder dialog, so no button there.
+  $: canBrowse = typeof window !== 'undefined'
+    && ((window as any).isTauri === true || !!(window as any).__TAURI__);
+  let pathNote: { type: string; text: string } = { type: '', text: '' };
+
+  async function pickFolder(type: 'read_only' | 'read_write') {
+    if (!editSettings || !canBrowse) return;
+    pathNote = { type: '', text: '' };
+    try {
+      const { open: openDialog } = await import('@tauri-apps/plugin-dialog');
+      const picked = await openDialog({ multiple: false, directory: true, title: 'Choose a folder for the agent' });
+      ensureSandboxExtensions();
+      const r = appendPickedPath(editSettings.sandbox_extensions[type], picked);
+      if (r.added) {
+        editSettings.sandbox_extensions[type] = r.list;
+        editSettings = editSettings;
+      } else if (typeof picked === 'string' && picked) {
+        pathNote = { type, text: 'That folder is already in this list.' };
+      }
+    } catch (err) {
+      console.error('[AgentPermissionsPanel] folder dialog failed:', err);
+    }
   }
 
   // Ensure sandbox_extensions has extended access fields when entering edit mode
@@ -1258,11 +1283,6 @@
               <div class="path-group-card">
                 <div class="path-group-header">
                   <span class="path-label">📖 Read-Only Paths</span>
-                  <button
-                    type="button"
-                    class="btn-path-add"
-                    on:click={() => addPath('read_only')}
-                  >+ Add Path</button>
                 </div>
                 <p class="help-text-small">Agent can read but not modify files in these directories</p>
 
@@ -1303,6 +1323,13 @@
                     <p class="empty-small">No paths configured</p>
                   {/each}
                 </div>
+                <div class="path-add-row">
+                  <button type="button" class="btn-path-add" on:click={() => addPath('read_only')}>+ Add Path</button>
+                  {#if canBrowse}
+                    <button type="button" class="btn-path-add" on:click={() => pickFolder('read_only')}>Choose folder…</button>
+                  {/if}
+                </div>
+                {#if pathNote.type === 'read_only'}<p class="help-text-small">{pathNote.text}</p>{/if}
               </div>
 
               <!-- Excluded Directories for Indexing -->
@@ -1330,11 +1357,6 @@
               <div class="path-group-card">
                 <div class="path-group-header">
                   <span class="path-label">✏️ Read-Write Paths</span>
-                  <button
-                    type="button"
-                    class="btn-path-add"
-                    on:click={() => addPath('read_write')}
-                  >+ Add Path</button>
                 </div>
                 <p class="help-text-small">Agent can read and modify files in these directories</p>
 
@@ -1358,6 +1380,13 @@
                     <p class="empty-small">No paths configured</p>
                   {/each}
                 </div>
+                <div class="path-add-row">
+                  <button type="button" class="btn-path-add" on:click={() => addPath('read_write')}>+ Add Path</button>
+                  {#if canBrowse}
+                    <button type="button" class="btn-path-add" on:click={() => pickFolder('read_write')}>Choose folder…</button>
+                  {/if}
+                </div>
+                {#if pathNote.type === 'read_write'}<p class="help-text-small">{pathNote.text}</p>{/if}
               </div>
             </div>
           {:else if displaySettings?.sandbox_extensions}
@@ -1600,6 +1629,12 @@
     justify-content: space-between;
     align-items: center;
     margin-bottom: 0.25rem;
+  }
+
+  .path-add-row {
+    display: flex;
+    gap: 0.5rem;
+    margin-top: 0.5rem;
   }
 
   .path-label {
