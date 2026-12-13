@@ -360,7 +360,7 @@ the desktop, and with no desktop client it is refused at once.
 
 **D-m. Own nodes for the node's knowledge.** `own_node_group` is per agent, knowledge is the
 node's. The 1:1 rule of point 3 uses the union of every agent profile's `own_node_group`
-(`KnowledgeService._own_nodes`); no node-level setting exists. (Proposed 2026-12-13: a node-level
+(`KnowledgeService._own_nodes`); no node-level setting exists. (Since 2026-12-13, Mike #331: a node-level
 value, `dpc_agent.memory.own_node_group`, that an agent's profile overrides; ADR-048 Amendment 2.)
 
 ## Considered Options

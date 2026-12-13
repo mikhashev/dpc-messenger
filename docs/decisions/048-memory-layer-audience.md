@@ -252,7 +252,10 @@ path, ref, file or name that starts with `-` and put a path after `--`.
 folder outside its tool results and, since ADR-049, its chat folder; a report made in a 1:1
 chat reaches that group only through the owner.
 
-## Amendment 2 — one own node group for the node, an agent may name another (proposed, 2026-12-13)
+## Amendment 2 — one own node group for the node, an agent may name another (2026-12-13)
+
+**Accepted, 2026-12-13 (Mike's call, DPC Project #331, option (a): one mark trusts the group for
+every agent without a value of its own), after reviews by Anti (#325) and Zcode (#328).**
 
 **What was seen.** On 2026-12-13 Mike joined his old PC (a second node of his) to DPC Research.
 The backend log at start said, for every agent, "memory.own_node_group is not set", so the room
@@ -268,7 +271,7 @@ that "no node-level setting exists". `node_groups` stays a plain named roster se
 transcription, music and `personal.json` disclosure, so being in a group cannot by itself mean
 "this is me": a group made to share inference with friends must not let them skip the card.
 
-**Proposed decision.**
+**Decision.**
 - **One value for the node.** `dpc_agent.memory.own_node_group` (the global `dpc_agent` block that
   already backs `memory.include_group_knowledge` and `history.archive_include_groups`) names the
   node's own node group. An agent's profile `memory.own_node_group`, when present, **replaces** the
