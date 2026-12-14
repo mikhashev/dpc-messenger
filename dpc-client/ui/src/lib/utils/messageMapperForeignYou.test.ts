@@ -7,7 +7,7 @@
  * only this node's own records may carry it.
  */
 import { describe, it, expect } from 'vitest';
-import { foreignRecordName, resolveSenderIdentity } from './messageMapper';
+import { foreignRecordName, isForeignNodeRecord, resolveSenderIdentity } from './messageMapper';
 
 const SELF = 'dpc-node-' + 'a'.repeat(32);
 const PEER = 'dpc-node-' + 'b'.repeat(32);
@@ -48,5 +48,28 @@ describe('foreignRecordName', () => {
         expect(foreignRecordName('', 'Bob')).toBe('Bob');
         expect(foreignRecordName(undefined, 'Bob')).toBe('Bob');
         expect(foreignRecordName('Bob2', 'Bob')).toBe('Bob2');
+    });
+});
+
+describe('isForeignNodeRecord: which chats rename a foreign "You"', () => {
+    const GROUP = 'group-' + 'c'.repeat(12);
+    const name = (chatId: string, msg: any) =>
+        isForeignNodeRecord(chatId, msg.sender_node_id, SELF)
+            ? foreignRecordName(msg.sender_name, 'Bob') : msg.sender_name;
+
+    it('a group record from another node named "You" is the peer\'s', () => {
+        expect(name(GROUP, { sender_node_id: PEER, sender_name: 'You' })).toBe('Bob');
+        expect(name(PEER, { sender_node_id: PEER, sender_name: 'You' })).toBe('Bob');
+    });
+
+    it('an agent or AI chat user record named "You" stays "You"', () => {
+        expect(name('agent_giga_0001', { sender_node_id: 'user', sender_name: 'You' })).toBe('You');
+        expect(name('local_ai', { sender_node_id: 'user', sender_name: 'You' })).toBe('You');
+        expect(name('ai_chat_1', { sender_node_id: PEER, sender_name: 'You' })).toBe('You');
+    });
+
+    it('this node\'s own group record, and a record with no node id, stay as stored', () => {
+        expect(name(GROUP, { sender_node_id: SELF, sender_name: 'You' })).toBe('You');
+        expect(name(GROUP, { sender_name: 'You' })).toBe('You');
     });
 });

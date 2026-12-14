@@ -67,6 +67,21 @@ interface MapOptions {
 }
 
 /**
+ * True when a record of a person's chat (one-to-one or group) came from another node.
+ */
+export function isForeignNodeRecord(
+    chatId: string,
+    senderNodeId: string | null | undefined,
+    selfNodeId: string | null | undefined,
+): boolean {
+    // Only a person's chat (one-to-one or group) names its records by node id;
+    // an AI or agent chat may carry a non-node id such as 'user' on its own
+    // user record, which must stay "You".
+    const personsChat = chatId.startsWith('dpc-node-') || chatId.startsWith('group-');
+    return personsChat && !!senderNodeId && senderNodeId !== selfNodeId;
+}
+
+/**
  * The name a record from ANOTHER node is drawn under. "You" is a word of the
  * node that stored the record (an outgoing one-to-one record is stored as
  * "You"), so once the record has crossed to a peer in a history restore it

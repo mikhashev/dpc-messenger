@@ -3834,17 +3834,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 self.participants[1]["name"] if len(self.participants) > 1 else "Peer"
             )
 
-            # "You" is the exporting node's word for its own person; on the
-            # extraction buffers it would credit the peer's words to "You".
-            # Only the buffer copy is renamed: the stored record keeps the name
-            # it was signed under (sender_name is inside the preimage).
-            if (str(sender_name).strip().lower() == "you"
-                    and sender_node_id != self._local_node_id()):
-                sender_name = next(
-                    (p.get("name") for p in self.participants
-                     if p.get("node_id") == sender_node_id and p.get("name")),
-                    sender_node_id,
-                )
+            sender_name = self._buffer_sender_name(sender_name, sender_node_id)
 
             # Create Message object (same as add_message() does)
             message_obj = Message(
@@ -4460,6 +4450,26 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             logger.error(f"Failed to load history from {path}: {e}")
             return False
 
+    def _buffer_sender_name(self, sender_name: Any, sender_node_id: Any) -> Any:
+        """The name an extraction buffer carries for a record's sender.
+
+        "You" is the exporting node's word for its own person; on the buffers it
+        would credit another node's words to "You". Only the buffer copy is
+        renamed: the stored record keeps the name it was signed under
+        (sender_name is inside the preimage). Used by the import and by the
+        rebuild after a restart, so both credit the same name. A record with no
+        node id (or the legacy "local") is this node's own and keeps its name.
+        """
+        if (str(sender_name).strip().lower() == "you"
+                and sender_node_id and sender_node_id != "local"
+                and sender_node_id != self._local_node_id()):
+            return next(
+                (p.get("name") for p in self.participants
+                 if p.get("node_id") == sender_node_id and p.get("name")),
+                sender_node_id,
+            )
+        return sender_name
+
     def rebuild_extraction_buffers_from_history(self) -> int:
         """Rebuild full_conversation and message_buffer from message_history.
 
@@ -4487,7 +4497,9 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 message_id=msg_id or str(_uuid.uuid4()),
                 conversation_id=self.conversation_id,
                 sender_node_id=msg.get("sender_node_id", "local"),
-                sender_name=msg.get("sender_name", msg.get("role", "user").capitalize()),
+                sender_name=self._buffer_sender_name(
+                    msg.get("sender_name", msg.get("role", "user").capitalize()),
+                    msg.get("sender_node_id")),
                 text=msg.get("content", ""),
                 timestamp=msg.get("timestamp", datetime.now(timezone.utc).isoformat()),
             )
