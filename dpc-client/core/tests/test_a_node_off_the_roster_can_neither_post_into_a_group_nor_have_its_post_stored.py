@@ -119,6 +119,8 @@ class _CreatorService:
 
         class _Monitor:
             message_ids = ()
+            # A group keeps its history by default, so a refusal keeps its text.
+            persist_history = True
 
             async def on_message(self, message):
                 service.stored.append((message.message_id, message.sender_node_id))
