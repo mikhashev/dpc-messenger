@@ -105,6 +105,16 @@ WINDOWS_PAIRS = [
     (r"main.py --listen", r"more main.py", WIN_DIR),
     (r'start "" main.py', r'start "" notepad main.py', WIN_DIR),
     (r"python ..\main.py", r"python ..\custom_nodes\x\main.py", WIN_DIR + r"\models"),
+    # A PowerShell assignment in front of Start-Process: Forge's form in AI Studio, 2026-12-14
+    # (A-POWERSHELL-ASSIGNMENT-OF-START-PROCESS-STARTS-COMFYUI-PAST-THE-RUN-SHELL-REFUSAL).
+    (rf"""cd /d {WIN_DIR} && powershell -NoProfile -Command "$p=Start-Process -FilePath '{WIN_PY}' -ArgumentList 'main.py','--port','8189' -WorkingDirectory '{WIN_DIR}' -PassThru; Write-Output $p.Id" """,
+     rf"""cd /d {WIN_DIR} && powershell -NoProfile -Command "$p=Get-Content '{WIN_DIR}\main.py'; Write-Output $p" """, ""),
+    (rf"""powershell -Command "$p = Start-Process '{WIN_PY}' '{WIN_DIR}\main.py' -PassThru" """,
+     rf"""powershell -Command "$p = Start-Process notepad '{WIN_DIR}\main.py' -PassThru" """, ""),
+    (rf"""powershell -Command "$null =Start-Process -FilePath python -ArgumentList 'main.py' -WorkingDirectory '{WIN_DIR}'" """,
+     rf"""powershell -Command "$null =Start-Process -FilePath python -ArgumentList 'other.py' -WorkingDirectory '{WIN_DIR}'" """, ""),
+    (rf"""powershell -Command "$script:proc= Start-Process python main.py" """,
+     rf"""powershell -Command "$script:proc= python -m pip list" """, WIN_DIR),
 ]
 
 POSIX_PAIRS = [

@@ -2242,6 +2242,7 @@ _START_PROCESS_VERBS = {"start-process", "saps"}
 _START_PROCESS_BARE = ("-non", "-wa", "-pa", "-use", "-lo", "-wh", "-con")
 _LAUNCH_WRAPPERS = _KILL_WRAPPERS | {"setsid", "nice", "caffeinate"}
 _ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_]\w*=")
+_PS_ASSIGNMENT_RE = re.compile(r"\$[\w:]+(?P<eq>=(?P<rest>.*))?", re.S)
 _SET_LOCATION_RE = re.compile(
     r"^\s*(?:set-location|sl)\s+(?:-(?:literal)?path\s+)?(?P<target>.+?)\s*$", re.I
 )
@@ -2432,9 +2433,21 @@ def _launches_main_py(tokens: list, here: str, install: _ComfyUIInstall, depth: 
     Verb-first so that `type main.py`, `git log main.py` and `grep python main.py` in the
     install's folder are reads, not starts."""
     titles, wrapped, start, after_title = 0, False, False, False
+    tokens = list(tokens)
     i = 0
     while i < len(tokens):
         token = tokens[i]
+        # PowerShell `$p=Start-Process …`, `$p = Start-Process …`: the command is what follows
+        # the `=`, so the assignment is dropped and that command read in its place.
+        assignment = _PS_ASSIGNMENT_RE.fullmatch(token)
+        if assignment:
+            if assignment.group("eq") is None:
+                if i + 1 < len(tokens) and tokens[i + 1].startswith("="):
+                    tokens[i:i + 2] = [tokens[i + 1][1:]] if tokens[i + 1][1:] else []
+                    continue
+            else:
+                tokens[i:i + 1] = [assignment.group("rest")] if assignment.group("rest") else []
+                continue
         verb = _verb_of(token)
         if install.is_python(token, here):
             return _python_runs_main_py(tokens[i + 1:], here, install)
