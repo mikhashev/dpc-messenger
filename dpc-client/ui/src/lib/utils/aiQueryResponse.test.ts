@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { applyAiQueryResponse } from './aiQueryResponse';
+import { applyAiQueryResponse, chatForAiQueryResponse, showsAiQueryAnswer } from './aiQueryResponse';
 import { mergeReloadedPage } from './historyPaging';
 
 describe('applyAiQueryResponse', () => {
@@ -209,5 +209,61 @@ describe('applyAiQueryResponse', () => {
                 timestamp: 999,
             }),
         );
+    });
+});
+
+describe('chatForAiQueryResponse', () => {
+    // A-SECOND-UI-CLIENTS-AGENT-REPLY-LANDS-IN-THE-CHAT-OPEN-IN-THE-FIRST: an answer to another
+    // client's command was put into whatever chat was open here.
+    const known = ['group-research', 'agent_guide_1', 'local_ai'];
+
+    it('places an answer to a command sent here in the chat it was sent from', () => {
+        const sent = new Map([['cmd-1', 'agent_guide_1']]);
+        expect(chatForAiQueryResponse('cmd-1', 'agent_guide_1', sent, known)).toBe('agent_guide_1');
+    });
+
+    it('trusts its own command map over the conversation the answer names', () => {
+        const sent = new Map([['cmd-1', 'local_ai']]);
+        expect(chatForAiQueryResponse('cmd-1', 'agent_guide_1', sent, known)).toBe('local_ai');
+    });
+
+    it("places another client's answer in the chat its conversation names", () => {
+        expect(chatForAiQueryResponse('cmd-x', 'agent_guide_1', new Map(), known)).toBe('agent_guide_1');
+    });
+
+    it("finds an agent chat whose id differs from the agent's", () => {
+        const agentChats = new Map([['chat-guide', 'agent_guide_1']]);
+        expect(chatForAiQueryResponse('cmd-x', 'agent_guide_1', new Map(), ['chat-guide'], agentChats)).toBe('chat-guide');
+    });
+
+    it('does not place an answer in an agent chat deleted since the map learned it', () => {
+        const agentChats = new Map([['chat-gone', 'agent_guide_1']]);
+        expect(chatForAiQueryResponse('cmd-x', 'agent_guide_1', new Map(), ['local_ai'], agentChats)).toBeNull();
+    });
+
+    it('shows nowhere an answer whose conversation is not on this client', () => {
+        expect(chatForAiQueryResponse('cmd-x', 'agent_other_9', new Map(), known)).toBeNull();
+    });
+
+    it('shows nowhere an answer that names no conversation, as an older backend sends it', () => {
+        expect(chatForAiQueryResponse('cmd-x', undefined, new Map(), known)).toBeNull();
+        expect(chatForAiQueryResponse('cmd-x', '', new Map(), known)).toBeNull();
+    });
+});
+
+describe('showsAiQueryAnswer', () => {
+    it('shows every answer to a command sent here, an error included', () => {
+        expect(showsAiQueryAnswer(true, 'OK', 'dpc_agent')).toBe(true);
+        expect(showsAiQueryAnswer(true, 'ERROR', undefined)).toBe(true);
+        expect(showsAiQueryAnswer(true, 'OK', 'cc_pending')).toBe(true);
+    });
+
+    it("shows another client's finished reply", () => {
+        expect(showsAiQueryAnswer(false, 'OK', 'dpc_agent')).toBe(true);
+    });
+
+    it("keeps another client's error and CC hand-off off this client", () => {
+        expect(showsAiQueryAnswer(false, 'ERROR', undefined)).toBe(false);
+        expect(showsAiQueryAnswer(false, 'OK', 'cc_pending')).toBe(false);
     });
 });

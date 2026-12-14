@@ -1537,6 +1537,7 @@
   {persistCommandToChatMap}
   {currentContextHash}
   {aiChats}
+  {agentChatToAgentId}
   onSetChatLoading={setChatLoading}
   onUpdateTokenUsage={(chatId, usage) => {
     tokenUsageMap = new Map(tokenUsageMap);

@@ -22,7 +22,7 @@
     fileRequestStatus,
   } from '$lib/coreService';
   import { patchAttachmentsById } from '$lib/utils/attachmentRequest';
-  import { applyAiQueryResponse } from '$lib/utils/aiQueryResponse';
+  import { applyAiQueryResponse, chatForAiQueryResponse, showsAiQueryAnswer } from '$lib/utils/aiQueryResponse';
   import { get } from 'svelte/store';
   import { showNotificationIfBackground } from '$lib/notificationService';
 
@@ -38,6 +38,7 @@
     persistCommandToChatMap,
     currentContextHash,
     aiChats,
+    agentChatToAgentId,
     onSetChatLoading,
     onUpdateTokenUsage,
     onUpdateContextBreakdown,
@@ -53,6 +54,7 @@
     persistCommandToChatMap?: () => void;
     currentContextHash: string;
     aiChats: Writable<Map<string, any>>;
+    agentChatToAgentId?: Map<string, string>;
     onSetChatLoading: (chatId: string, loading: boolean) => void;
     onUpdateTokenUsage: (chatId: string, usage: { used: number; limit: number; windowUnknown?: boolean; historyTokens?: number; tokensAfterLastResponse?: number; tokensAfterLastResponseAt?: string | null; contextBreakdown?: Array<{name: string, tokens: number}> | null }) => void;
     onUpdateContextBreakdown: (chatId: string, breakdown: Array<{name: string, tokens: number}>) => void;
@@ -336,28 +338,46 @@
           return;
         }
         processedMessageIds.add(messageId);
+        // Cleanup old processed IDs to prevent memory leak
+        if (processedMessageIds.size > 500) {
+          const firstId = processedMessageIds.values().next().value;
+          if (firstId) processedMessageIds.delete(firstId);
+        }
+
+        // Every UI client receives this answer; one sent from another client is placed by the
+        // conversation it names, or not at all, and never into the chat open here. It is only
+        // shown: this client's spinner, live stream and toasts belong to its own commands.
+        const responseCommandId = message.id;
+        const sentHere = commandToChatMap.has(responseCommandId);
+        const chatId = chatForAiQueryResponse(
+          responseCommandId,
+          message.payload?.conversation_id,
+          commandToChatMap,
+          [...get(chatHistories).keys(), ...get(aiChats).keys()],
+          agentChatToAgentId,
+        );
+        if (!chatId || !showsAiQueryAnswer(sentHere, message.status, message.payload?.provider)) {
+          console.warn(`[execute_ai_query] Answer to commandId=${responseCommandId} (conversation=${message.payload?.conversation_id}, status=${message.status}) was not sent here; not shown`);
+          return;
+        }
 
         // Flush pending buffer and capture streaming text (AgentPanel owns buffer + state)
-        const capturedStreamingText = getStreamingText();
+        const capturedStreamingText = sentHere && chatId === activeChatId ? getStreamingText() : '';
         const wasNearBottom = isNearBottom(chatWindow);
 
         // CC pending: @CC mention was broadcast to MCP bridge, response comes later
         // via agent_chat_message — just remove the "Thinking..." placeholder
         if (message.status === 'OK' && message.payload.provider === 'cc_pending') {
-          const responseCommandId = message.id;
-          const chatId = commandToChatMap.get(responseCommandId) || activeChatId;
-          if (chatId) {
-            onSetChatLoading(chatId, false);
-            // Remove the "Thinking..." placeholder entirely
-            chatHistories.update(h => {
-              const newMap = new Map(h);
-              const hist = newMap.get(chatId) || [];
-              newMap.set(chatId, hist.filter((m: any) => m.commandId !== responseCommandId));
-              return newMap;
-            });
-            commandToChatMap.delete(responseCommandId);
-            persistCommandToChatMap?.();
-          }
+          onSetChatLoading(chatId, false);
+          // Remove the "Thinking..." placeholder entirely
+          chatHistories.update(h => {
+            const newMap = new Map(h);
+            const hist = newMap.get(chatId) || [];
+            newMap.set(chatId, hist.filter((m: any) => m.commandId !== responseCommandId));
+            return newMap;
+          });
+          commandToChatMap.delete(responseCommandId);
+          persistCommandToChatMap?.();
           return;
         }
 
@@ -386,19 +406,9 @@
           onAgentToast(`⚠️ AI Query Failed: ${message.payload?.message || 'Unknown error'}`, 'error');
         }
 
-        const responseCommandId = message.id;
-
-        // Find which chat this command belongs to
-        let chatId = commandToChatMap.get(responseCommandId);
-
-        // Debug: Log if chatId not found (helps diagnose race conditions)
-        if (!chatId) {
-          console.warn(`[execute_ai_query] No chatId found for commandId=${responseCommandId}, using activeChatId=${activeChatId} as fallback`);
-          chatId = activeChatId;
-        }
 
         // Clear loading state for the specific chat that received the response
-        if (chatId) {
+        if (sentHere) {
           onSetChatLoading(chatId, false);
           console.log(`[TokenCounter] Loading cleared for chatId=${chatId}`);
         }
@@ -482,7 +492,7 @@
           }
 
           // Notify on agent response if app is in background
-          if (message.status === 'OK' && chatId?.startsWith('agent_') && newSender !== 'cc') {
+          if (sentHere && message.status === 'OK' && chatId?.startsWith('agent_') && newSender !== 'cc') {
             const preview = newText.length > 80 ? newText.slice(0, 80) + '...' : newText;
             const notifName = $aiChats.get(chatId)?.name || 'Agent';
             showNotificationIfBackground({
@@ -494,12 +504,6 @@
           // Clean up the command mapping
           commandToChatMap.delete(responseCommandId);
           persistCommandToChatMap?.();
-        }
-
-        // Cleanup old processed IDs to prevent memory leak
-        if (processedMessageIds.size > 500) {
-          const firstId = processedMessageIds.values().next().value;
-          if (firstId) processedMessageIds.delete(firstId);
         }
 
         if (chatId === activeChatId && wasNearBottom) {

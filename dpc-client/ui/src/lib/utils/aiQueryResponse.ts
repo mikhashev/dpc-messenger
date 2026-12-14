@@ -181,3 +181,39 @@ export function applyAiQueryResponse<T extends Record<string, any>>(
         appended: true,
     };
 }
+
+/**
+ * The chat an `execute_ai_query` answer belongs to on this client, or null when it has none here.
+ *
+ * The backend sends the answer to every connected UI client. One this client sent is found by its
+ * command id; one another client sent is placed by the conversation it names (an agent chat by its
+ * agent id, any other by its own id). It never goes to whatever chat is open, which is how another
+ * client's agent reply once showed inside an unrelated group.
+ */
+export function chatForAiQueryResponse(
+    commandId: string,
+    conversationId: unknown,
+    commandToChat: Map<string, string>,
+    knownChatIds: Iterable<string>,
+    agentChatToAgentId?: Map<string, string>,
+): string | null {
+    const sentHere = commandToChat.get(commandId);
+    if (sentHere) return sentHere;
+    if (typeof conversationId !== 'string' || !conversationId) return null;
+    const known = new Set(knownChatIds);
+    // The agent map only grows; a chat deleted since is not a place to put an answer.
+    for (const [chatId, agentId] of agentChatToAgentId ?? []) {
+        if (agentId === conversationId && known.has(chatId)) return chatId;
+    }
+    return known.has(conversationId) ? conversationId : null;
+}
+
+/**
+ * Whether this client shows an `execute_ai_query` answer it has a chat for. An answer to another
+ * client's command is shown only as a finished reply: its error, and the CC hand-off that only
+ * clears a placeholder, belong to the client that sent it.
+ */
+export function showsAiQueryAnswer(sentHere: boolean, status: unknown, provider: unknown): boolean {
+    if (sentHere) return true;
+    return status === 'OK' && provider !== 'cc_pending';
+}

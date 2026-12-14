@@ -1154,6 +1154,16 @@ def local_wake_sender(sender_name: str, is_agent_sender: bool, asker: Any,
                   f"{getattr(asker, 'kind', '') or 'unknown'}, signature {verdict})")
     return words
 
+async def _send_ai_query_response(
+    local_api, conversation_id: str, *, command_id: str, command: str, status: str, payload: dict,
+) -> None:
+    """Answer an execute_ai_query. The answer reaches every UI client, so it names its
+    conversation: a client that did not send the command places it there or drops it."""
+    await local_api.send_response_to_all(
+        command_id=command_id, command=command, status=status,
+        payload={**payload, "conversation_id": conversation_id},
+    )
+
 
 class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMixin, ProcessCommandsMixin):
     """
@@ -12204,7 +12214,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 )
 
                 # Clear the UI loading state (CC will respond later via agent_chat_message)
-                await self.local_api.send_response_to_all(
+                await _send_ai_query_response(
+                    self.local_api, conversation_id,
                     command_id=command_id,
                     command="execute_ai_query",
                     status="OK",
@@ -12359,7 +12370,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     user_msg_index = monitor.message_history[-2].get("msg_index", 0)
 
             # Send response to UI with actual metadata including token info
-            await self.local_api.send_response_to_all(
+            await _send_ai_query_response(
+                self.local_api, conversation_id,
                 command_id=command_id,
                 command="execute_ai_query",
                 status="OK",
@@ -12403,7 +12415,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 # recorder's temp folder, a copy is removed.
                 await asyncio.to_thread(
                     release_agent_chat_attachment, attachments[0], attachment, _dpc_home() / "temp")
-            await self.local_api.send_response_to_all(
+            await _send_ai_query_response(
+                self.local_api, conversation_id,
                 command_id=command_id,
                 command="execute_ai_query",
                 status="ERROR",
@@ -12844,8 +12857,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         # Only an agent can open one; a plain AI chat or a group never takes it here.
         attachment = kwargs.get("attachment")
         if attachment and (not is_agent_conversation or conversation_id.startswith("group-")):
-            await self.local_api.send_response_to_all(
-                command_id=command_id, command="execute_ai_query", status="ERROR",
+            await _send_ai_query_response(
+                self.local_api, conversation_id,
+                command_id=command_id,
+                command="execute_ai_query", status="ERROR",
                 payload={"message": "A file or a recording can be sent this way only into an agent chat."},
             )
             return
@@ -12885,7 +12900,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 )
                 logger.warning("BLOCKED: %s", error_msg)
                 # Send error response immediately instead of raising exception
-                await self.local_api.send_response_to_all(
+                await _send_ai_query_response(
+                    self.local_api, conversation_id,
                     command_id=command_id,
                     command="execute_ai_query",
                     status="ERROR",
@@ -13067,7 +13083,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if not is_valid:
                 logger.warning("BLOCKED (pre-query validation): %s", error_msg)
                 # Send error response immediately instead of raising exception
-                await self.local_api.send_response_to_all(
+                await _send_ai_query_response(
+                    self.local_api, conversation_id,
                     command_id=command_id,
                     command="execute_ai_query",
                     status="ERROR",
@@ -13206,7 +13223,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         history_monitor.save_history()
 
         # Send response back to UI
-        await self.local_api.send_response_to_all(
+        await _send_ai_query_response(
+            self.local_api, conversation_id,
             command_id=command_id,
             command="execute_ai_query",
             status=status,
