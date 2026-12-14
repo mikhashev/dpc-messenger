@@ -89,6 +89,6 @@ describe('what an agent chat sends for the Text selector', () => {
   });
 
   it('ChatPanel sends it', () => {
-    expect(panel).toContain('agentAliasToSend(chatSpecificProvider, chatMeta?.llm_provider, isAgentChat)');
+    expect(panel).toContain('agentAliasToSend(chatSpecificProvider, chatMeta?.llm_provider, targetIsAgentChat)');
   });
 });

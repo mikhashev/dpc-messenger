@@ -56,6 +56,7 @@
     collectParkedVoicePreviews,
     hasParkedVoicePreview,
     parkImageInChat,
+    restoreVoicePreviewToChat,
     switchChatAttachments,
     switchChatDraft,
     type ParkedComposerAttachments,
@@ -860,23 +861,29 @@
   }
 
   /** Sends the query; the command id, or null when it could not be sent. */
-  async function _sendAIQuery(text: string, bubbleId: string, attachment?: AgentChatAttachment): Promise<string | null> {
-    setChatLoading(activeChatId, true);
+  async function _sendAIQuery(
+    text: string,
+    bubbleId: string,
+    attachment?: AgentChatAttachment,
+    targetChatId: string = activeChatId,
+    targetIsAgentChat: boolean = isAgentChat,
+  ): Promise<string | null> {
+    setChatLoading(targetChatId, true);
     const commandId = crypto.randomUUID();
-    commandToChatMap.set(commandId, activeChatId);
+    commandToChatMap.set(commandId, targetChatId);
     persistCommandToChatMap?.();
     // user_message_confirmed comes back with this command id; it names the bubble
     unconfirmedUserBubbles.set(bubbleId, commandId);
 
     chatHistories.update(h => {
       const m = new Map(h);
-      const hist = m.get(activeChatId) || [];
-      m.set(activeChatId, [...hist, { id: crypto.randomUUID(), sender: 'ai', text: 'Thinking...', timestamp: Date.now(), commandId }]);
+      const hist = m.get(targetChatId) || [];
+      m.set(targetChatId, [...hist, { id: crypto.randomUUID(), sender: 'ai', text: 'Thinking...', timestamp: Date.now(), commandId }]);
       return m;
     });
 
-    const chatMeta = get(aiChats).get(activeChatId);
-    const backendConvId = agentChatToAgentId.get(activeChatId) ?? activeChatId;
+    const chatMeta = get(aiChats).get(targetChatId);
+    const backendConvId = agentChatToAgentId.get(targetChatId) ?? targetChatId;
     const payload: any = {
       prompt: text,
       include_context: includePersonalContext,
@@ -891,16 +898,16 @@
     // carries its own level in its config and the loop reads it there; this one has
     // nowhere to be stored, so it rides the query. Empty means «Config» — the alias
     // decides, which is what the selector's first option says.
-    const chatSpecificEffort = get(chatEfforts).get(activeChatId);
+    const chatSpecificEffort = get(chatEfforts).get(targetChatId);
     if (chatSpecificEffort) payload.reasoning_effort = chatSpecificEffort;
 
     // An agent chat runs on the agent's own configuration (Agent Configuration,
     // 2026-11-25): an alias left in the map by the removed Text selector is not sent.
-    const chatSpecificProvider = isAgentChat ? 'dpc_agent' : get(chatProviders).get(activeChatId);
+    const chatSpecificProvider = targetIsAgentChat ? 'dpc_agent' : get(chatProviders).get(targetChatId);
     if (chatSpecificProvider) {
       payload.provider = chatSpecificProvider;
       if (chatMeta?.compute_host) payload.compute_host = chatMeta.compute_host;
-      const agentAlias = agentAliasToSend(chatSpecificProvider, chatMeta?.llm_provider, isAgentChat);
+      const agentAlias = agentAliasToSend(chatSpecificProvider, chatMeta?.llm_provider, targetIsAgentChat);
       if (agentAlias) payload.agent_llm_provider = agentAlias;
     } else {
       const textProvider = parseProviderSelection(selectedTextProvider);
@@ -914,11 +921,11 @@
 
     const success = sendCommand('execute_ai_query', payload, commandId);
     if (!success) {
-      setChatLoading(activeChatId, false);
+      setChatLoading(targetChatId, false);
       chatHistories.update(h => {
         const m = new Map(h);
-        const hist = m.get(activeChatId) || [];
-        m.set(activeChatId, hist.map(msg => msg.commandId === commandId ? { ...msg, sender: 'system', text: 'Error: Not connected' } : msg));
+        const hist = m.get(targetChatId) || [];
+        m.set(targetChatId, hist.map(msg => msg.commandId === commandId ? { ...msg, sender: 'system', text: 'Error: Not connected' } : msg));
         return m;
       });
       commandToChatMap.delete(commandId);
@@ -934,11 +941,13 @@
   async function _sendAgentAttachment(
     text: string, attachment: AgentChatAttachment, sizeBytes: number,
     held: { file?: PendingFile; recording?: VoicePreview },
+    targetChatId: string = activeChatId,
+    targetIsAgentChat: boolean = isAgentChat,
   ) {
-    const chatId = activeChatId;
-    currentInput = '';
+    const chatId = targetChatId;
+    if (activeChatId === chatId) currentInput = '';
     chatDraftInputs = new Map(chatDraftInputs).set(chatId, '');
-    clearAgentStreaming();
+    if (activeChatId === chatId) clearAgentStreaming();
     const bubbleId = crypto.randomUUID();
     chatHistories.update(h => {
       const m = new Map(h);
@@ -949,7 +958,7 @@
       }]);
       return m;
     });
-    const commandId = await _sendAIQuery(text, bubbleId, attachment);
+    const commandId = await _sendAIQuery(text, bubbleId, attachment, chatId, targetIsAgentChat);
     const send = { chatId, text, bubbleId, ...held };
     if (commandId) {
       heldAgentSends.set(commandId, send);
@@ -959,17 +968,19 @@
   }
 
   // Core refused a send with an attachment (or it never left): the words and the
-  // attachment go back to the composer, and the bubble that showed them as
-  // sending goes, since nothing was recorded. The error reply stays as the record
-  // of why (MessageRouterPanel writes it).
+  // attachment go back to the composer (or the chat's parked slot if switched away),
+  // and the bubble that showed them as sending goes, since nothing was recorded.
+  // The error reply stays as the record of why (MessageRouterPanel writes it).
   function restoreRefusedAgentSend(held: HeldAgentSend<PendingFile, VoicePreview>, reason: string) {
     const next = composerAfterRefusal({
       activeChatId, currentInput, drafts: chatDraftInputs, pendingFile, pendingImage, voicePreview,
+      parked: parkedAttachments,
     }, held);
     currentInput = next.currentInput;
     chatDraftInputs = next.drafts;
     pendingFile = next.pendingFile;
     voicePreview = next.voicePreview;
+    parkedAttachments = next.parked;
     unconfirmedUserBubbles.delete(held.bubbleId);
     chatHistories.update(h => {
       const hist = h.get(held.chatId);
@@ -978,7 +989,7 @@
       m.set(held.chatId, hist.filter((msg: any) => msg.id !== held.bubbleId));
       return m;
     });
-    // A recording that could not go back has nowhere to be sent from: drop its temp file.
+    // A recording that could not go back (a newer recording already sits in that chat's active or parked slot) has nowhere to be sent from: drop its temp file.
     if (!next.attachmentRestored && held.recording?.filePath) {
       const lost = held.recording.filePath;
       void removeVoiceTempFile(lost);
@@ -999,12 +1010,14 @@
     heldAgentSends.delete(commandId);
     const { next, restore } = composerAfterTimeout({
       activeChatId, currentInput, drafts: chatDraftInputs, pendingFile, pendingImage, voicePreview,
+      parked: parkedAttachments,
     }, held);
     unconfirmedAgentSends.set(commandId, restore);
     currentInput = next.currentInput;
     chatDraftInputs = next.drafts;
     pendingFile = next.pendingFile;
     voicePreview = next.voicePreview;
+    parkedAttachments = next.parked;
     unconfirmedUserBubbles.delete(held.bubbleId);
     setChatLoading(held.chatId, false);
     const notice = unconfirmedNoticeFor(AGENT_SEND_CONFIRM_TIMEOUT_MS, next.attachmentRestored, !!(held.file || held.recording));
@@ -1030,19 +1043,13 @@
     const { held } = late;
     const next = composerAfterLateConfirmation({
       activeChatId, currentInput, drafts: chatDraftInputs, pendingFile, pendingImage, voicePreview,
+      parked: parkedAttachments,
     }, late);
     currentInput = next.currentInput;
     chatDraftInputs = next.drafts;
     pendingFile = next.pendingFile;
     voicePreview = next.voicePreview;
-    if (next.draftCleared && held.chatId !== activeChatId) {
-      if (late.file !== null) {
-        parkedAttachments = clearParkedFile(parkedAttachments, held.chatId, late.file);
-      }
-      if (late.recording !== null) {
-        parkedAttachments = clearParkedVoicePreview(parkedAttachments, held.chatId, late.recording);
-      }
-    }
+    parkedAttachments = next.parked;
     unconfirmedUserBubbles.set(held.bubbleId, commandId);
     let thinking = false;
     chatHistories.update(h => {
@@ -1131,8 +1138,9 @@
     if (agentTakesAttachments) {
       // Core copies it into the chat's files/ and the agent reads where it is kept.
       // A refusal puts the chip and the words back (restoreRefusedAgentSend).
+      const sendIsAgentChat = isAgentChat;
       pendingFile = null;
-      await _sendAgentAttachment(text, pickedFileAttachment(file.filePath), file.sizeBytes, { file });
+      await _sendAgentAttachment(text, pickedFileAttachment(file.filePath), file.sizeBytes, { file }, chatId, sendIsAgentChat);
       return;
     }
     isSendingFile = true;
@@ -1290,26 +1298,29 @@
   async function handleSendVoiceMessage(event?: Event) {
     if (!voicePreview) return;
     const sendChatId = activeChatId;
+    const sendIsAgentChat = isAgentChat;
+    const sendAgentTakesAttachments = agentTakesAttachments;
+    const sendText = currentInput.trim();
     logAction('send_voice', activeChatId, event);
     const preview = voicePreview;
     const blob = preview.blob;
     const duration = preview.duration;
 
     try {
-      if (activeChatId.startsWith('telegram-')) {
+      if (sendChatId.startsWith('telegram-')) {
         const base64Audio = await _blobToBase64(blob);
-        await sendToTelegram(activeChatId, '', [], base64Audio, duration, blob.type || 'audio/webm');
+        await sendToTelegram(sendChatId, '', [], base64Audio, duration, blob.type || 'audio/webm');
         chatHistories.update(h => {
           const m = new Map(h);
-          const hist = m.get(activeChatId) || [];
-          m.set(activeChatId, [...hist, {
+          const hist = m.get(sendChatId) || [];
+          m.set(sendChatId, [...hist, {
             id: crypto.randomUUID(), sender: 'user', text: 'Voice message', timestamp: Date.now(),
             attachments: [{ type: 'voice', filename: `voice_${Date.now()}.${(blob.type || 'audio/webm').split('/')[1]}`, file_path: '', size_bytes: blob.size, mime_type: blob.type || 'audio/webm', voice_metadata: { duration_seconds: duration, sample_rate: 48000, channels: 1, codec: 'opus', recorded_at: new Date().toISOString() } }],
           }]);
           return m;
         });
-      } else if (activeChatId.startsWith('group-')) {
-        const route = groupRecordingRoute(get(groupChats).get(activeChatId));
+      } else if (sendChatId.startsWith('group-')) {
+        const route = groupRecordingRoute(get(groupChats).get(sendChatId));
         if (route === 'dictation') {
           // ≤1 node (agents are node-less) and no agent → dictation into input (ADR-032 Part B)
           await handleTranscribeVoiceMessage();
@@ -1322,19 +1333,24 @@
           // wake the agents, which read the file's marker. Core copies it, so the
           // temp file is removed here once core has answered. The chip goes at
           // once (a second press would send it twice) and comes back on a failure.
-          const preview = voicePreview;
           const recorded = voicePreview.filePath;
-          const chatId = activeChatId;
-          const text = currentInput.trim();
+          const chatId = sendChatId;
+          const text = sendText;
           voicePreview = null;
           let result: any;
           try {
             result = await sendGroupFile(chatId, recorded, text);
             if (result?.status === 'error') throw new Error(result.message || 'the group send failed');
           } catch (error) {
-            if (activeChatId === chatId && !voicePreview) voicePreview = preview;
-            // A recording that could not go back has nowhere to be sent from: drop its temp file.
-            else void removeVoiceTempFile(recorded);
+            const back = restoreVoicePreviewToChat(
+              { activeChatId, voicePreview, parked: parkedAttachments },
+              chatId,
+              preview,
+            );
+            voicePreview = back.voicePreview;
+            parkedAttachments = back.parked;
+            // A recording that could not go back (a newer recording already sits in that chat's active or parked slot) has nowhere to be sent from: drop its temp file.
+            if (!back.restored) void removeVoiceTempFile(recorded);
             throw error;
           }
           chatDraftInputs = new Map(chatDraftInputs).set(chatId, '');
@@ -1349,26 +1365,25 @@
           // recorder (no file, only the bytes) in a group of one with agents goes the
           // same way: core keeps it in the group's history, where the agents see it.
           const base64Audio = await _blobToBase64(blob);
-          reportNotOffered(activeChatId, await sendGroupVoiceMessage(activeChatId, base64Audio, duration, blob.type || 'audio/webm'));
+          reportNotOffered(sendChatId, await sendGroupVoiceMessage(sendChatId, base64Audio, duration, blob.type || 'audio/webm'));
         }
-      } else if (agentTakesAttachments) {
+      } else if (sendAgentTakesAttachments) {
         // Send as audio: the recording goes to the agent as a file, with the words
         // typed. Core moves the recorder's temp file into the chat's files/, so it
         // is not deleted here; a refusal leaves it where it was and puts the
         // preview back (restoreRefusedAgentSend).
-        const preview = voicePreview;
         const attachment = preview.filePath
           ? recordingAttachment(blob.type || 'audio/wav', duration, { filePath: preview.filePath })
           : recordingAttachment(blob.type || 'audio/webm', duration, { audioBase64: await _blobToBase64(blob) });
         if (voicePreview === preview) voicePreview = null;
         parkedAttachments = clearParkedVoicePreview(parkedAttachments, sendChatId, preview);
-        await _sendAgentAttachment(currentInput.trim(), attachment, blob.size, { recording: preview });
+        await _sendAgentAttachment(sendText, attachment, blob.size, { recording: preview }, sendChatId, sendIsAgentChat);
         return;
-      } else if (activeChatId === 'local_ai' || activeChatId.startsWith('ai_') || activeChatId.startsWith('agent_')) {
+      } else if (sendChatId === 'local_ai' || sendChatId.startsWith('ai_') || sendChatId.startsWith('agent_')) {
         await handleTranscribeVoiceMessage();
         return;
       } else {
-        await sendVoiceMessage(activeChatId, blob, duration);
+        await sendVoiceMessage(sendChatId, blob, duration);
       }
 
       const wasStillOurs = voicePreview === preview || hasParkedVoicePreview(parkedAttachments, sendChatId, preview);
@@ -1387,7 +1402,7 @@
   async function handleTranscribeVoiceMessage() {
     if (!voicePreview) return;
     // The chat and the recording this press belongs to. Switching chats while Whisper
-    // runs re-points currentInput and clears voicePreview, so neither is trusted after
+    // runs re-points currentInput and parks voicePreview, so neither is trusted after
     // the await: the words go to the draft of the chat they were recorded in.
     const originChatId = activeChatId;
     const preview = voicePreview;

@@ -13,6 +13,7 @@ import {
     collectParkedVoicePreviews,
     hasParkedVoicePreview,
     parkImageInChat,
+    restoreVoicePreviewToChat,
     switchChatAttachments,
     switchChatDraft,
     type ChatComposerAttachmentsState,
@@ -214,5 +215,82 @@ describe('switchChatAttachments', () => {
         expect(switchBlock).not.toContain('pendingImage = null');
         expect(switchBlock).not.toContain('pendingFile = null');
         expect(switchBlock).not.toContain('discardVoicePreview');
+    });
+
+    it('restoreVoicePreviewToChat returns a failed group recording to the active or parked slot only when free', () => {
+        const rec1: VoiceRef = { blob: {}, duration: 3, filePath: '/tmp/v1.wav' };
+        const rec2: VoiceRef = { blob: {}, duration: 4, filePath: '/tmp/v2.wav' };
+        const fileA: FileRef = { filePath: '/tmp/a.pdf', fileName: 'a.pdf', sizeBytes: 10 };
+
+        // Active chat free -> restored into live voicePreview
+        const r1 = restoreVoicePreviewToChat(
+            { activeChatId: A, voicePreview: null, parked: new Map() },
+            A,
+            rec1,
+        );
+        expect(r1.restored).toBe(true);
+        expect(r1.voicePreview).toBe(rec1);
+
+        // Active chat occupied -> untouched, restored: false
+        const r2 = restoreVoicePreviewToChat(
+            { activeChatId: A, voicePreview: rec2, parked: new Map() },
+            A,
+            rec1,
+        );
+        expect(r2.restored).toBe(false);
+        expect(r2.voicePreview).toBe(rec2);
+
+        // Switched to B -> restored into A's parked slot preserving other parked attachments
+        const parkedWithFile = new Map<string, ParkedComposerAttachments<Img, FileRef, VoiceRef>>([
+            [A, { pendingImage: null, describeForAgents: false, pendingFile: fileA, voicePreview: null }],
+        ]);
+        const r3 = restoreVoicePreviewToChat(
+            { activeChatId: B, voicePreview: null, parked: parkedWithFile },
+            A,
+            rec1,
+        );
+        expect(r3.restored).toBe(true);
+        expect(r3.voicePreview).toBeNull();
+        expect(r3.parked.get(A)?.voicePreview).toBe(rec1);
+        expect(r3.parked.get(A)?.pendingFile).toBe(fileA);
+        expect(parkedWithFile.get(A)?.voicePreview).toBeNull();
+
+        // Switched to B with newer recording already parked in A -> kept, restored: false
+        const r4 = restoreVoicePreviewToChat(
+            {
+                activeChatId: B,
+                voicePreview: null,
+                parked: new Map([[A, { pendingImage: null, describeForAgents: false, pendingFile: null, voicePreview: rec2 }]]),
+            },
+            A,
+            rec1,
+        );
+        expect(r4.restored).toBe(false);
+        expect(r4.parked.get(A)?.voicePreview).toBe(rec2);
+    });
+
+    it('ChatPanel wires parked attachments through refusal, timeout, late confirmation, and voice send', () => {
+        const refuseStart = chatPanelSrc.indexOf('function restoreRefusedAgentSend');
+        const refuseEnd = chatPanelSrc.indexOf('async function _sendTelegramMessage');
+        expect(refuseStart).toBeGreaterThan(-1);
+        expect(refuseEnd).toBeGreaterThan(refuseStart);
+        const agentRestoreBlock = chatPanelSrc.slice(refuseStart, refuseEnd);
+        expect(agentRestoreBlock.match(/parked: parkedAttachments/g)?.length).toBe(3);
+        expect(agentRestoreBlock.match(/parkedAttachments = next\.parked;/g)?.length).toBe(3);
+
+        const voiceStart = chatPanelSrc.indexOf('async function handleSendVoiceMessage');
+        const voiceEnd = chatPanelSrc.indexOf('async function handleTranscribeVoiceMessage');
+        expect(voiceStart).toBeGreaterThan(-1);
+        expect(voiceEnd).toBeGreaterThan(voiceStart);
+        const voiceBlock = chatPanelSrc.slice(voiceStart, voiceEnd);
+        expect(voiceBlock).toContain('restoreVoicePreviewToChat');
+        expect(voiceBlock).toContain('if (!back.restored)');
+        expect(voiceBlock).toContain('sendToTelegram(sendChatId');
+        expect(voiceBlock).toContain('sendGroupVoiceMessage(sendChatId');
+        expect(voiceBlock).toContain('sendVoiceMessage(sendChatId');
+
+        const transcribeStart = chatPanelSrc.indexOf('async function handleTranscribeVoiceMessage');
+        const transcribeBlock = chatPanelSrc.slice(transcribeStart, transcribeStart + 400);
+        expect(transcribeBlock).toContain('parks voicePreview');
     });
 });

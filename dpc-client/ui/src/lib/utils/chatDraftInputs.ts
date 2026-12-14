@@ -203,3 +203,40 @@ export function collectParkedVoicePreviews<I, F, V>(
     }
     return previews;
 }
+
+/**
+ * Restore a voice preview to `chatId` (active composer if `chatId === activeChatId`,
+ * otherwise `chatId`'s parked slot) when that chat's voice slot is free.
+ * Returns `restored: false` without mutating state when a newer recording already
+ * sits in that chat's slot.
+ */
+export function restoreVoicePreviewToChat<I, F, V>(
+    state: {
+        activeChatId: string;
+        voicePreview: V | null;
+        parked: Map<string, ParkedComposerAttachments<I, F, V>>;
+    },
+    chatId: string,
+    preview: V,
+): {
+    voicePreview: V | null;
+    parked: Map<string, ParkedComposerAttachments<I, F, V>>;
+    restored: boolean;
+} {
+    if (chatId === state.activeChatId) {
+        if (state.voicePreview !== null) {
+            return { voicePreview: state.voicePreview, parked: state.parked, restored: false };
+        }
+        return { voicePreview: preview, parked: state.parked, restored: true };
+    }
+    const existing = state.parked.get(chatId);
+    if (existing && existing.voicePreview !== null) {
+        return { voicePreview: state.voicePreview, parked: state.parked, restored: false };
+    }
+    const next = new Map(state.parked);
+    next.set(chatId, {
+        ...(existing ?? emptyParkedAttachments<I, F, V>()),
+        voicePreview: preview,
+    });
+    return { voicePreview: state.voicePreview, parked: next, restored: true };
+}
