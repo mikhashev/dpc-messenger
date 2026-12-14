@@ -14028,14 +14028,18 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     "message": service.already_downloading(chosen.DOWNLOAD_NAME)["error"], **answer}
         service.release(chosen.DOWNLOAD_NAME)
         try:
+            installed = {"status": "success", "asked": False, "installed": True, **answer,
+                         "message": f"the {chosen.EXTRA} extra is installed; if its features are still off, "
+                                    "restart DPC to turn them on"}
             if await asyncio.to_thread(chosen.is_present):
-                return {"status": "success", "asked": False, "installed": True, **answer,
-                        "message": f"the {chosen.EXTRA} extra is installed; if its features are still off, "
-                                   "restart DPC to turn them on"}
+                return installed
             unfinished = await asyncio.to_thread(chosen.unfinished_install)
+            # The dry run clears a stale marker when nothing is left to do (a terminal repair).
+            await asyncio.to_thread(chosen.check)
+            if unfinished and await asyncio.to_thread(chosen.is_present):
+                return installed
             if unfinished:
                 answer["message"] = f"a previous install of {unfinished} did not finish; it is offered again"
-            await asyncio.to_thread(chosen.check)
             asked = await service.reset_decline(chosen.DOWNLOAD_NAME)
         except fetcher.InstallRefused as refused:
             logger.info("install_optional_extra %s refused: %s", chosen.EXTRA, refused.message)

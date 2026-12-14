@@ -78,6 +78,27 @@ export function noticeForFailedEvent(payload: ModelDownloadFailedEvent): Optiona
     return noticeForMissingExtra(payload) ?? noticeForFailedExtraInstall(payload);
 }
 
+export function notInstalledText(extra: string): string {
+    return `The ${extra} extra is not installed.`;
+}
+
+// The notice an "ask again" press on an extra starts from: the one already on screen for it (its
+// text and its terminal command), else a bare one, so a failed Install press still has words.
+export function noticeForAskAgain(
+    extra: string,
+    existing: readonly OptionalExtraNotice[],
+): OptionalExtraNotice {
+    return (
+        existing.find((n) => n.extra === extra) ?? {
+            extra,
+            command: '',
+            text: notInstalledText(extra),
+            installable: true,
+            reason: null,
+        }
+    );
+}
+
 // What the notice becomes after the Install press: null when the dialog takes over.
 export function noticeAfterInstallAnswer(
     notice: OptionalExtraNotice,
@@ -89,6 +110,7 @@ export function noticeAfterInstallAnswer(
     }
     return {
         ...notice,
+        text: notice.text || notInstalledText(notice.extra),
         command: answer?.command || notice.command,
         installable: false,
         reason: answer?.message || 'DPC could not start the install; add it from a terminal instead.',

@@ -368,12 +368,17 @@ class ModelDownloadService:
         not installed, else None (installed, or a model this does not check). Not installed
         includes a folder without its `__init__.py` and any extra whose install was cut off
         (`optional_extra_fetcher.package_missing` and its marker)."""
-        package = _GRAPH_NER_PACKAGE.get(model_name) or _VOICE_MEMORY_PACKAGE.get(model_name)
+        package = _GRAPH_NER_PACKAGE.get(model_name)
+        owner = optional_extra_fetcher.GRAPH_NER
+        if package is None:
+            # `transformers` is owned by voice-memory, which graph-ner includes: a cut graph-ner
+            # leaves it whole (a plan only adds), so only voice-memory's marker holds it back here.
+            package, owner = _VOICE_MEMORY_PACKAGE.get(model_name), optional_extra_fetcher.VOICE_MEMORY
         if package is None and self._provider_alias_for(model_name) is not None:
             package = "transformers"
         if package is None:
             return None
-        if optional_extra_fetcher.VOICE_MEMORY.unfinished_install() or optional_extra_fetcher.package_missing(package):
+        if owner.unfinished_install() or optional_extra_fetcher.package_missing(package):
             return package
         return None
 

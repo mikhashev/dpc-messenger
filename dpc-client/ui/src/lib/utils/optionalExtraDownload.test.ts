@@ -5,6 +5,7 @@ import {
     noticeAfterInstallAnswer,
     noticeForFailedEvent,
     noticeForFailedExtraInstall,
+    noticeForAskAgain,
     noticeForMissingExtra,
     optionalExtraLine,
     restartText,
@@ -91,6 +92,34 @@ describe('the notice after the Install press', () => {
         expect(n?.command).toBe(VM);
         expect(n?.reason).toContain('terminal');
     });
+
+    it('no answer keeps the notice text, and a notice with no text gets one', () => {
+        expect(noticeAfterInstallAnswer(notice, null)?.text).toBe(notice.text);
+        const bare = { extra: 'graph-ner', command: '', text: '', installable: true, reason: null };
+        expect(noticeAfterInstallAnswer(bare, null)?.text).toBe('The graph-ner extra is not installed.');
+    });
+});
+
+describe('an ask-again press keeps what the screen already says', () => {
+    const shown = noticeForMissingExtra({ model_name: 'BAAI/bge-m3', error: 'x', extra: 'voice-memory', command: VM })!;
+
+    it('starts from the notice on screen for that extra, text and command', () => {
+        expect(noticeForAskAgain('voice-memory', [shown])).toBe(shown);
+        const n = noticeAfterInstallAnswer(noticeForAskAgain('voice-memory', [shown]), null);
+        expect(n).toMatchObject({ text: shown.text, command: VM });
+    });
+
+    it('a notice for another extra is not borrowed', () => {
+        const n = noticeForAskAgain('graph-ner', [shown]);
+        expect(n.extra).toBe('graph-ner');
+        expect(n.command).toBe('');
+        expect(n.text).toBe('The graph-ner extra is not installed.');
+    });
+
+    it('with no notice at all the text is still there when the press fails', () => {
+        expect(noticeAfterInstallAnswer(noticeForAskAgain('voice-memory', []), null)?.text)
+            .toBe('The voice-memory extra is not installed.');
+    });
 });
 
 describe('a failed install of an extra offers it again', () => {
@@ -157,7 +186,11 @@ describe('the wiring (checked in the source; no mount harness)', () => {
         expect(panel).toContain('const notice = noticeForFailedEvent(payload);');
         expect(panel).toContain('extraNotices = [...extraNotices.filter((n) => n.extra !== notice.extra), notice];');
         expect(panel).toContain('answer = await installOptionalExtra(notice.extra, sendCommand);');
-        expect(panel).toContain('onclick={() => handleInstallExtra(notice)}>Install…</button>');
+        expect(panel).toContain('onclick={() => handleInstallExtra(notice)}>');
+        // one press at a time: the button is disabled and a second call returns at once
+        expect(panel).toContain('disabled={installingExtras.includes(notice.extra)}');
+        expect(panel).toContain('if (installingExtras.includes(notice.extra)) return;');
+        expect(panel).toContain('handleInstallExtra(noticeForAskAgain(modelName, extraNotices));');
         expect(panel).toMatch(/\{#each restartNeeded as extra \(extra\)\}[\s\S]*\{restartText\(extra\)\}/);
         expect(panel).not.toContain('uv sync --extra');
     });

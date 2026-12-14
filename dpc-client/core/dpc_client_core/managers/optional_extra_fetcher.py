@@ -41,9 +41,14 @@ extra is being installed).
 are zip files and the lock states only their compressed size); the free-space check counts
 both, as for the engines' downloads.
 
-**A cut install is not an install.** A marker file in the environment (`INSTALL_MARKER`) is
-written before uv runs and removed after a good end; while it is there every extra counts as
-not installed and is offered again. A package counts as found only when its spec has an
+**A cut install is not an install.** A marker file in the environment (`INSTALL_MARKER`) holds
+the name of the extra being installed; it is written before uv runs and removed after a good
+end. It counts against the extra it names and against an extra that includes that one
+(`graph-ner` carries the whole `voice-memory` stack), not against the others: a plan only adds
+packages, so a cut `graph-ner` leaves `voice-memory`'s intact. A marker nobody can read counts
+against every extra. A dry run that says "Would make no changes" while every import is found
+removes the marker that counts against its extra: the packages are whole, and a terminal
+repair (which never touches the marker) is recognised the next time Install is pressed. A package counts as found only when its spec has an
 `origin`: a folder uv left without its `__init__.py` is a namespace package, found but empty.
 
 **Progress** is uv's own lines. Without a terminal, uv prints `Downloading <name> (<size>)`
@@ -401,13 +406,18 @@ class OptionalExtra:
     """One optional extra as a download module (`DOWNLOAD_NAME`, `PURPOSE`,
     `CONSEQUENCE_IF_DECLINED`, `is_present`, `size_bytes`, `location`, `download`)."""
 
-    def __init__(self, *, name: str, purpose: str, consequence: str, imports: Sequence[str]):
+    def __init__(self, *, name: str, purpose: str, consequence: str, imports: Sequence[str],
+                 includes: Sequence[str] = ()):
         self.EXTRA = name
+        # The extras whose packages this one installs too: a cut install of any of them is a cut
+        # install of this one.
+        self.INCLUDES: Tuple[str, ...] = tuple(includes)
         self.DOWNLOAD_NAME = name
         self.PURPOSE = purpose
         self.CONSEQUENCE_IF_DECLINED = consequence
         self.IMPORTS: Tuple[str, ...] = tuple(imports)
-        # What a person types to add it by hand, from dpc-client/core.
+        # What a person types to add it by hand, from dpc-client/core. The app's own command
+        # (`uv_args`) adds `--frozen --no-dev`: the lock's pins and no dev group.
         self.COMMAND = f"uv sync --extra {name} --inexact"
         self._plan: Optional[Tuple[float, Plan, Optional[int]]] = None
         self._clock = time.monotonic
@@ -427,13 +437,30 @@ class OptionalExtra:
         return Path(self.location()) / INSTALL_MARKER
 
     def unfinished_install(self) -> Optional[str]:
-        """The extra whose install was started here and did not end well, or None."""
+        """The extra whose install was started here and did not end well, when that counts against
+        this one (it is this extra, or one this extra includes, or the marker names none); else None."""
         try:
-            return self.marker_path().read_text(encoding="utf-8").strip() or "an optional extra"
+            named = self.marker_path().read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             return None
         except OSError:
             return "an optional extra"
+        if not named:
+            return "an optional extra"
+        if named == self.EXTRA or named in self.INCLUDES or named not in EXTRAS:
+            return named
+        return None
+
+    def _clear_stale_marker(self) -> None:
+        """Remove the marker that counts against this extra, once the dry run found nothing to do and
+        every import is found: the install is whole (it ended, or a terminal command finished it)."""
+        if self.unfinished_install() is None or self.missing_imports():
+            return
+        try:
+            self.marker_path().unlink(missing_ok=True)
+            logger.info("The %s extra is whole; its stale install marker is removed", self.EXTRA)
+        except OSError as exc:
+            logger.warning("Could not remove the stale install marker %s: %s", self.marker_path(), exc)
 
     def is_present(self) -> bool:
         return self.unfinished_install() is None and not self.missing_imports()
@@ -443,7 +470,8 @@ class OptionalExtra:
         return sys.prefix
 
     def uv_args(self, uv: str, *, dry_run: bool) -> List[str]:
-        """The uv command: the lock's pins (`--frozen`), nothing removed (`--inexact`), not the dev group."""
+        """The uv command the app runs: the lock's pins (`--frozen`), nothing removed (`--inexact`),
+        not the dev group."""
         args = [uv, "sync", "--frozen", "--extra", self.EXTRA, "--inexact", "--no-dev", "--color", "never"]
         return args + ["--dry-run"] if dry_run else args
 
@@ -473,6 +501,8 @@ class OptionalExtra:
                 "uv_failed",
                 f"uv's plan for {self.EXTRA} was not in a form DPC reads ({_failure_reason(said, '')}); "
                 f"from dpc-client/core run: {self.COMMAND}")
+        if NOTHING_TO_DO in said and not found.adds and not found.replaces:
+            self._clear_stale_marker()
         if found.replaces:
             names = ", ".join(found.replaces[:8]) + (" and more" if len(found.replaces) > 8 else "")
             raise InstallRefused(
@@ -537,16 +567,16 @@ class OptionalExtra:
                          on_stdout=tracker.feed, on_stderr=tracker.feed)
             if run.timed_out:
                 raise RuntimeError(
-                    f"uv ran past {INSTALL_TIMEOUT_S // 3600} hours and was stopped ({run.killed}); install again, "
-                    "or from dpc-client/core run: " + self.COMMAND)
+                    f"uv ran past {INSTALL_TIMEOUT_S // 3600} hours and was stopped ({run.killed}); "
+                    "install again from here")
             if run.returncode != 0:
                 raise RuntimeError(
                     f"uv did not install {self.EXTRA} (exit {run.returncode}): {_failure_reason(run.stdout, run.stderr)}; "
-                    f"install again, or from dpc-client/core run: {self.COMMAND}")
+                    "install again from here")
             missing = self.missing_imports()
             if missing:
                 raise RuntimeError(f"uv ended well but {', '.join(missing)} still cannot be found in "
-                                   f"{place.environment}; from dpc-client/core run: {self.COMMAND}")
+                                   f"{place.environment}; install again from here")
             self.marker_path().unlink(missing_ok=True)
             tracker.finished()
             logger.info("The %s extra is installed; DPC turns its features on at the next start", self.EXTRA)
@@ -575,6 +605,7 @@ GRAPH_NER = OptionalExtra(
              "voice-memory stack it runs on, installed into DPC's own Python environment with uv"),
     consequence="Automatic entity extraction during Sleep stays skipped; DPC keeps working without it.",
     imports=("gliner",) + VOICE_MEMORY_IMPORTS,
+    includes=("voice-memory",),
 )
 
 # The allow-list: no other name ever reaches uv.

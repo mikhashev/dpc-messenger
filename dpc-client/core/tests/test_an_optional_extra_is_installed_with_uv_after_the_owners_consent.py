@@ -199,6 +199,14 @@ class TestTheUvCommand:
             "uv", "sync", "--frozen", "--extra", name, "--inexact", "--no-dev", "--color", "never"]
 
     @pytest.mark.parametrize("name", EXTRAS)
+    def test_the_terminal_command_has_no_frozen_and_the_app_command_has_it(self, name):
+        extra = fetcher.for_name(name)
+        assert extra.COMMAND == f"uv sync --extra {name} --inexact"
+        app = extra.uv_args("uv", dry_run=False)
+        assert "--frozen" in app and "--no-dev" in app
+        assert "--frozen" not in extra.COMMAND.split() and "--no-dev" not in extra.COMMAND.split()
+
+    @pytest.mark.parametrize("name", EXTRAS)
     def test_the_plan_is_the_same_command_as_a_dry_run(self, name):
         extra = fetcher.for_name(name)
         assert extra.uv_args("uv", dry_run=True) == extra.uv_args("uv", dry_run=False) + ["--dry-run"]
@@ -556,7 +564,8 @@ class TestTheCommandAndTheDialog:
         assert failed["model_name"] == "graph-ner" and "network unreachable" in failed["error"]
         assert "extra" not in failed, "a real failure is red, not the missing-extra notice"
         assert failed["command"] == GRAPH_NER_COMMAND, "the notice offers the install again with the command"
-        assert GRAPH_NER_COMMAND in failed["error"]
+        assert GRAPH_NER_COMMAND not in failed["error"], "uv started: the way out is to install again, not the terminal"
+        assert "install again" in failed["error"]
 
     @pytest.mark.asyncio
     async def test_too_little_space_for_what_it_occupies_is_refused_with_the_command(
@@ -626,13 +635,32 @@ class TestACutInstallIsNotAnInstall:
         assert extra.missing_imports() == []
 
     @pytest.mark.parametrize("name", EXTRAS)
-    def test_while_the_marker_is_there_the_extra_is_not_installed(self, name, environment, monkeypatch):
+    def test_while_its_own_marker_is_there_the_extra_is_not_installed(self, name, environment, monkeypatch):
         extra = fetcher.for_name(name)
         monkeypatch.setattr(extra, "missing_imports", lambda: [])
         assert extra.is_present() and extra.unfinished_install() is None
-        (environment / fetcher.INSTALL_MARKER).write_text("graph-ner", encoding="utf-8")
+        (environment / fetcher.INSTALL_MARKER).write_text(name, encoding="utf-8")
         assert not extra.is_present()
-        assert extra.unfinished_install() == "graph-ner"
+        assert extra.unfinished_install() == name
+
+    def test_a_cut_graph_ner_leaves_voice_memory_installed(self, environment, monkeypatch):
+        monkeypatch.setattr(fetcher.VOICE_MEMORY, "missing_imports", lambda: [])
+        (environment / fetcher.INSTALL_MARKER).write_text("graph-ner", encoding="utf-8")
+        assert fetcher.VOICE_MEMORY.is_present() and fetcher.VOICE_MEMORY.unfinished_install() is None
+
+    def test_a_cut_voice_memory_holds_graph_ner_back_which_carries_its_stack(self, environment, monkeypatch):
+        monkeypatch.setattr(fetcher.GRAPH_NER, "missing_imports", lambda: [])
+        (environment / fetcher.INSTALL_MARKER).write_text("voice-memory", encoding="utf-8")
+        assert not fetcher.GRAPH_NER.is_present()
+        assert fetcher.GRAPH_NER.unfinished_install() == "voice-memory"
+
+    @pytest.mark.parametrize("name", EXTRAS)
+    @pytest.mark.parametrize("content", ["", "   \n", "something-else"])
+    def test_a_marker_naming_no_known_extra_counts_against_every_extra(self, name, content, environment, monkeypatch):
+        extra = fetcher.for_name(name)
+        monkeypatch.setattr(extra, "missing_imports", lambda: [])
+        (environment / fetcher.INSTALL_MARKER).write_text(content, encoding="utf-8")
+        assert not extra.is_present()
 
     def test_the_marker_is_written_before_uv_and_removed_after_a_good_end(self, placed, environment, monkeypatch):
         marker = environment / fetcher.INSTALL_MARKER
@@ -653,7 +681,35 @@ class TestACutInstallIsNotAnInstall:
         with pytest.raises(RuntimeError) as failed:
             fetcher.VOICE_MEMORY.download(runner=FakeRunner(install_rc=1, lines=[], install_stderr="error: cut\n"))
         assert (environment / fetcher.INSTALL_MARKER).read_text(encoding="utf-8") == "voice-memory"
-        assert VOICE_MEMORY_COMMAND in str(failed.value)
+        assert "install again" in str(failed.value)
+        assert VOICE_MEMORY_COMMAND not in str(failed.value), "uv started: no terminal advice"
+
+    @pytest.mark.parametrize("what", ["uv_exit", "still_missing", "timeout"])
+    def test_every_failure_after_uv_started_says_install_again_and_not_the_terminal(self, what, placed, monkeypatch):
+        if what == "still_missing":
+            monkeypatch.setattr(fetcher.VOICE_MEMORY, "missing_imports", lambda: ["torch"])
+            runner = FakeRunner()
+        elif what == "timeout":
+            runner = FakeRunner()
+            base = runner.__call__
+
+            def timed_out(cmd, **kw):
+                run = base(cmd, **kw)
+                if "--dry-run" not in cmd:
+                    run.timed_out, run.killed = True, "tree"
+                return run
+            runner = timed_out
+        else:
+            runner = FakeRunner(install_rc=2, lines=[], install_stderr="error: x\n")
+        with pytest.raises(RuntimeError) as failed:
+            fetcher.VOICE_MEMORY.download(runner=runner)
+        assert "install again" in str(failed.value)
+        assert "uv sync" not in str(failed.value)
+
+    def test_a_refusal_before_uv_still_offers_the_terminal(self, placed):
+        with pytest.raises(fetcher.InstallRefused) as refused:
+            fetcher.VOICE_MEMORY.download(runner=FakeRunner(plan=PLAN_REPLACES))
+        assert VOICE_MEMORY_COMMAND in refused.value.message
 
     def test_packages_still_missing_after_uv_leave_the_marker(self, placed, environment, monkeypatch):
         monkeypatch.setattr(fetcher.GRAPH_NER, "missing_imports", lambda: ["gliner"])
@@ -682,11 +738,17 @@ class TestEveryReaderUsesTheSameCheck:
 
         assert voice_memory_installed() is True
 
-    def test_the_status_is_not_installed_while_the_marker_is_there(self, all_found, environment):
+    def test_the_status_is_not_installed_while_its_own_marker_is_there(self, all_found, environment):
+        from dpc_client_core.model_download_service import voice_memory_installed
+
+        (environment / fetcher.INSTALL_MARKER).write_text("voice-memory", encoding="utf-8")
+        assert voice_memory_installed() is False
+
+    def test_the_status_ignores_a_marker_of_a_cut_graph_ner(self, all_found, environment):
         from dpc_client_core.model_download_service import voice_memory_installed
 
         (environment / fetcher.INSTALL_MARKER).write_text("graph-ner", encoding="utf-8")
-        assert voice_memory_installed() is False
+        assert voice_memory_installed() is True
 
     def test_the_status_is_not_installed_with_a_folder_without_init(self, tmp_path, monkeypatch):
         from dpc_client_core.model_download_service import voice_memory_installed
@@ -709,6 +771,26 @@ class TestEveryReaderUsesTheSameCheck:
         assert service._missing_package("urchade/gliner_multi-v2.1") == "gliner"
         assert service._missing_package("not/a-checked-model") is None
 
+    def test_a_cut_graph_ner_holds_back_its_own_model_but_not_the_voice_memory_ones(
+            self, all_found, environment, tmp_path, monkeypatch):
+        from dpc_client_core import model_download_service as mds
+
+        (environment / fetcher.INSTALL_MARKER).write_text("graph-ner", encoding="utf-8")
+        service = self._service(tmp_path)
+        monkeypatch.setattr(service, "_provider_alias_for", lambda name: "some-alias")
+        assert service._missing_package("urchade/gliner_multi-v2.1") == "gliner"
+        assert service._missing_package("BAAI/bge-m3") is None
+        assert service._missing_package("openai/whisper-large-v3-turbo") is None
+        assert service._missing_package("some/provider-model") is None, "a provider model needs transformers"
+        assert "transformers" not in mds._GRAPH_NER_PACKAGE.values()
+
+    def test_a_cut_voice_memory_holds_back_a_provider_model_through_transformers(
+            self, all_found, environment, tmp_path, monkeypatch):
+        (environment / fetcher.INSTALL_MARKER).write_text("voice-memory", encoding="utf-8")
+        service = self._service(tmp_path)
+        monkeypatch.setattr(service, "_provider_alias_for", lambda name: "some-alias")
+        assert service._missing_package("some/provider-model") == "transformers"
+
     def test_the_notice_reader_names_a_folder_without_init(self, tmp_path, monkeypatch):
         from dpc_client_core import model_download_service as mds
 
@@ -728,3 +810,88 @@ class TestEveryReaderUsesTheSameCheck:
         monkeypatch.syspath_prepend(str(tmp_path))
         assert fetcher.package_missing("loud_pkg_n1") is False
         assert "loud_pkg_n1" not in sys.modules
+
+
+class TestAStaleMarkerIsClearedWhenThePackagesAreWhole:
+    """A cut install repaired from a terminal leaves the marker; the next dry run that finds nothing
+    to do, with every import found, removes it."""
+
+    NOTHING = "Would use project environment at: .venv\nWould make no changes\n"
+
+    def _marker(self, environment, name):
+        marker = environment / fetcher.INSTALL_MARKER
+        marker.write_text(name, encoding="utf-8")
+        return marker
+
+    def test_nothing_to_do_and_every_import_found_removes_its_own_marker(self, placed, environment, monkeypatch):
+        monkeypatch.setattr(fetcher.VOICE_MEMORY, "missing_imports", lambda: [])
+        marker = self._marker(environment, "voice-memory")
+        fetcher.VOICE_MEMORY.check(runner=FakeRunner(plan=self.NOTHING))
+        assert not marker.exists() and fetcher.VOICE_MEMORY.is_present()
+
+    def test_a_missing_import_keeps_the_marker(self, placed, environment, monkeypatch):
+        monkeypatch.setattr(fetcher.VOICE_MEMORY, "missing_imports", lambda: ["torch"])
+        marker = self._marker(environment, "voice-memory")
+        fetcher.VOICE_MEMORY.check(runner=FakeRunner(plan=self.NOTHING))
+        assert marker.exists()
+
+    def test_a_plan_with_additions_keeps_the_marker(self, placed, environment, monkeypatch):
+        monkeypatch.setattr(fetcher.VOICE_MEMORY, "missing_imports", lambda: [])
+        marker = self._marker(environment, "voice-memory")
+        fetcher.VOICE_MEMORY.check(runner=FakeRunner(plan=PLAN_ADDS))
+        assert marker.exists()
+
+    def test_the_marker_of_another_extra_is_not_removed(self, placed, environment, monkeypatch):
+        monkeypatch.setattr(fetcher.VOICE_MEMORY, "missing_imports", lambda: [])
+        marker = self._marker(environment, "graph-ner")
+        fetcher.VOICE_MEMORY.check(runner=FakeRunner(plan=self.NOTHING))
+        assert marker.exists(), "a graph-ner dry run decides about a graph-ner marker"
+
+    def test_graph_ner_clears_the_marker_of_the_voice_memory_stack_it_carries(self, placed, environment, monkeypatch):
+        monkeypatch.setattr(fetcher.GRAPH_NER, "missing_imports", lambda: [])
+        marker = self._marker(environment, "voice-memory")
+        fetcher.GRAPH_NER.check(runner=FakeRunner(plan=self.NOTHING))
+        assert not marker.exists()
+
+    def test_no_marker_is_no_error(self, placed, environment, monkeypatch):
+        monkeypatch.setattr(fetcher.VOICE_MEMORY, "missing_imports", lambda: [])
+        fetcher.VOICE_MEMORY.check(runner=FakeRunner(plan=self.NOTHING))
+        assert not (environment / fetcher.INSTALL_MARKER).exists()
+
+    @pytest.mark.asyncio
+    async def test_a_stale_marker_with_whole_packages_answers_installed_without_the_dialog(
+            self, host, placed, environment, monkeypatch):
+        monkeypatch.setattr(fetcher, "_run_supervised", FakeRunner(plan=self.NOTHING))
+        monkeypatch.setattr(fetcher.VOICE_MEMORY, "missing_imports", lambda: [])
+        marker = self._marker(environment, "voice-memory")
+        answer = await CoreService.install_optional_extra(host, "voice-memory")
+        assert answer["installed"] is True and answer["asked"] is False
+        assert not marker.exists() and not host.api.named("model_download_required")
+
+    @pytest.mark.asyncio
+    async def test_a_marker_with_missing_imports_still_asks(self, host, placed, environment, monkeypatch):
+        monkeypatch.setattr(fetcher, "_run_supervised", FakeRunner(plan=self.NOTHING))
+        monkeypatch.setattr(fetcher, "_tag_ranks", lambda: None)
+        monkeypatch.setattr(fetcher.VOICE_MEMORY, "missing_imports", lambda: ["torch"])
+        marker = self._marker(environment, "voice-memory")
+        answer = await CoreService.install_optional_extra(host, "voice-memory")
+        assert answer["asked"] is True and answer["installed"] is False
+        assert "did not finish" in answer["message"] and marker.exists()
+        assert host.api.named("model_download_required")
+
+    @pytest.mark.asyncio
+    async def test_a_marker_with_a_plan_that_adds_still_asks(self, host, placed, environment, monkeypatch):
+        monkeypatch.setattr(fetcher, "_run_supervised", FakeRunner(plan=PLAN_ADDS))
+        monkeypatch.setattr(fetcher, "_tag_ranks", lambda: None)
+        monkeypatch.setattr(fetcher.VOICE_MEMORY, "missing_imports", lambda: [])
+        self._marker(environment, "voice-memory")
+        answer = await CoreService.install_optional_extra(host, "voice-memory")
+        assert answer["asked"] is True and "did not finish" in answer["message"]
+
+    @pytest.mark.asyncio
+    async def test_the_install_press_reaches_it(self, host, placed, environment, monkeypatch):
+        monkeypatch.setattr(fetcher, "_run_supervised", FakeRunner(plan=self.NOTHING))
+        monkeypatch.setattr(fetcher.VOICE_MEMORY, "missing_imports", lambda: [])
+        marker = self._marker(environment, "voice-memory")
+        await CoreService.install_optional_extra(host, "voice-memory")
+        assert not marker.exists()

@@ -36,6 +36,7 @@
     isOptionalExtraDownload,
     noticeForFailedEvent,
     noticeAfterInstallAnswer,
+    noticeForAskAgain,
     restartText,
     type OptionalExtraNotice,
   } from '$lib/utils/optionalExtraDownload';
@@ -73,6 +74,8 @@
 
   // A missing optional extra (voice-memory, graph-ner), by extra: what is off, Install, the command.
   let extraNotices = $state<OptionalExtraNotice[]>([]);
+  // Extras whose Install press is waiting for DPC's answer (the buttons stay disabled meanwhile).
+  let installingExtras = $state<string[]>([]);
   // Extras installed in this run: their features turn on after a restart of DPC.
   let restartNeeded = $state<string[]>([]);
 
@@ -283,7 +286,8 @@
   function handleAskAgain(modelName: string, state: string) {
     if (isOptionalExtraDownload(modelName)) {
       // Through the Install command, so DPC checks again that it can run uv here.
-      handleInstallExtra({ extra: modelName, command: '', text: '', installable: true, reason: null });
+      // A notice already on screen for it keeps its text and command if the press fails.
+      handleInstallExtra(noticeForAskAgain(modelName, extraNotices));
       return;
     }
     if (state === 'declined') {
@@ -300,12 +304,18 @@
   // Install on a missing-extra notice: the consent dialog follows, or the notice keeps the
   // reason DPC gave and the terminal command.
   async function handleInstallExtra(notice: OptionalExtraNotice) {
+    // The command runs a dry run and a size read, which take a while: a second press meanwhile
+    // would send a second dry run.
+    if (installingExtras.includes(notice.extra)) return;
+    installingExtras = [...installingExtras, notice.extra];
     seenModels.delete(notice.extra);
     let answer = null;
     try {
       answer = await installOptionalExtra(notice.extra, sendCommand);
     } catch (e) {
       console.error('[ModelDownload] install_optional_extra failed:', e);
+    } finally {
+      installingExtras = installingExtras.filter((x) => x !== notice.extra);
     }
     const next = noticeAfterInstallAnswer(notice, answer);
     const rest = extraNotices.filter((n) => n.extra !== notice.extra);
@@ -388,7 +398,7 @@
         </span>
         <span class="notice-buttons">
           {#if notice.installable}
-            <button class="notice-action" onclick={() => handleInstallExtra(notice)}>Install…</button>
+            <button class="notice-action" disabled={installingExtras.includes(notice.extra)} onclick={() => handleInstallExtra(notice)}>{installingExtras.includes(notice.extra) ? 'Checking…' : 'Install…'}</button>
           {/if}
           {#if notice.command}
             <button class="notice-action" title={notice.command} onclick={() => copyCommand(notice.command)}>Copy command</button>
@@ -415,7 +425,7 @@
         <span class="notice-text">
           {rememberedInfo[name]?.purpose || 'A feature'} is off: <strong>{name}</strong> not downloaded
         </span>
-        <button class="notice-action" onclick={() => handleAskAgain(name, entry.state)}>
+        <button class="notice-action" disabled={installingExtras.includes(name)} onclick={() => handleAskAgain(name, entry.state)}>
           Download…
         </button>
       </div>
