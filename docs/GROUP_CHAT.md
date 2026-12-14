@@ -69,7 +69,7 @@ Each node configures which of its **local** agents participate in a group (store
 ### Mention routing
 A human message is parsed for mentions (fenced code blocks are stripped first, so technical text doesn't trigger agents):
 - `@AgentName` — invokes that specific agent.
-- `@all` — fans out to **all** of this node's agents in the group when written on this node. Human-sender only; agents cannot `@all` (anti-cascade). A peer's `@all` wakes no embedded agent here, only this node's registered external agents, and only from a verified human post: one word from another node does not start every agent on this machine (Mike's call, DPC Project #410, 2026-12-14). A peer names an agent to wake it.
+- `@all` — fans out to **all** of this node's agents in the group when written on this node. Human-sender only; agents cannot `@all` (anti-cascade). A peer's `@all` wakes no embedded agent here, only this node's registered external agents (or, while none is registered for this node in that group and the room is not known to hold another person's node, the bridge carrying this node's display name, with a warning in the log), and only from a verified human post: one word from another node does not start every agent on this machine (Mike's call, DPC Project #410, 2026-12-14). A peer names an agent to wake it.
 - `@CC` — emits a `cc_group_mention` local event to the Claude Code bridge.
 
 A group bridge (`cc_group_chat_bridge.py`) follows the same rules on the history it reads: a human's `@all` outside code is a `[MENTION]` of its tag, an agent's is not, and `--send`/`--send-file` refuse any text carrying `@all` outside code (inline code and fenced blocks pass), so a bridge can never start a cascade.
