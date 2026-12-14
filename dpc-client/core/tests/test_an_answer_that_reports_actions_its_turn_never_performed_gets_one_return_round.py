@@ -998,18 +998,22 @@ async def test_a_wake_run_in_a_group_hands_the_mark_to_the_post(trace):
 
 @pytest.mark.asyncio
 async def test_the_peer_woken_run_hands_the_mark_to_the_post_too():
-    from dpc_client_core.message_handlers.group_handler import GroupTextHandler
+    from dpc_client_core.service import CoreService
     manager = SimpleNamespace(
         process_message=AsyncMock(return_value=LIVE_AGAIN),
         take_stop_notes=lambda cid: [],
         _last_used_agent=SimpleNamespace(_last_trace={"unbacked_claim": dict(MARK)}),
     )
     service = SimpleNamespace(
-        llm_manager=SimpleNamespace(providers={"dpc_agent": SimpleNamespace(get_manager=lambda a: manager)}),
+        llm_manager=SimpleNamespace(providers={"dpc_agent": SimpleNamespace(
+            _ensure_manager=AsyncMock(return_value=manager))}),
         _get_default_agent_id=lambda: "agent_001", _get_agent_display_name=lambda a: "Forge",
+        _group_chat_context=lambda gid: None,
         send_group_agent_message=AsyncMock(),
     )
-    await GroupTextHandler(service=service)._invoke_agent("group-1", "go", "Mike")
+    # A peer's mention runs through the same door as an own one (group_handler queues it).
+    await CoreService._invoke_agent_in_group(service, "group-1", "go", "Mike", "agent_001",
+                                             sender_node_id="dpc-node-peer")
     assert service.send_group_agent_message.await_args.kwargs["unbacked_claim"] == MARK
 
 

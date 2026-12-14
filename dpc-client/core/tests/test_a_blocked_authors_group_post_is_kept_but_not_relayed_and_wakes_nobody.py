@@ -25,6 +25,7 @@ from tests.test_a_mention_that_arrives_by_history_sync_wakes_once import (
     GROUP,
     _Service,
     _key,
+    settle,
 )
 
 THIRD = "dpc-node-" + "d" * 32
@@ -102,6 +103,7 @@ async def test_a_blocked_authors_post_is_stored_and_shown(keys):
     post = _post(keys.blocked, "hello all")
 
     await GroupTextHandler(service).handle(keys.blocked[0], post)
+    await settle()
 
     stored = service.monitor.message_history[-1]
     assert stored["id"] == post["message_id"]
@@ -116,6 +118,7 @@ async def test_a_blocked_authors_post_is_not_relayed_and_says_so(keys, caplog):
     service = _node(keys, keys.blocked[0])
 
     await GroupTextHandler(service).handle(keys.blocked[0], _post(keys.blocked, "hello all"))
+    await settle()
 
     assert _relayed_to_third(service) == []
     assert any("blocked node" in r.getMessage() and keys.blocked[0] in r.getMessage()
@@ -127,6 +130,7 @@ async def test_an_unblocked_authors_post_is_relayed(keys):
     service = _node(keys, keys.blocked[0])
 
     await GroupTextHandler(service).handle(keys.friend[0], _post(keys.friend, "hello all"))
+    await settle()
 
     assert len(_relayed_to_third(service)) == 1
 
@@ -136,6 +140,7 @@ async def test_a_blocked_authors_mention_wakes_no_agent_and_no_external_agent(ke
     service = _node(keys, keys.blocked[0])
 
     await GroupTextHandler(service).handle(keys.blocked[0], _post(keys.blocked, "@Ark @CC look"))
+    await settle()
 
     assert service.run.await_count == 0
     assert service.cc_wakes() == []
@@ -146,6 +151,7 @@ async def test_an_unblocked_authors_mention_wakes_both(keys):
     service = _node(keys, keys.blocked[0])
 
     await GroupTextHandler(service).handle(keys.friend[0], _post(keys.friend, "@Ark @CC look"))
+    await settle()
 
     assert service.run.await_count == 1
     assert service.cc_wakes() == ["cc"]
@@ -158,6 +164,7 @@ async def test_a_post_relayed_by_a_third_member_is_held_by_its_author(keys):
     service.p2p_manager.peers = {THIRD: object(), keys.friend[0]: object()}
 
     await GroupTextHandler(service).handle(THIRD, _post(keys.blocked, "@Ark relayed"))
+    await settle()
 
     assert service.monitor.message_history[-1]["sender_node_id"] == keys.blocked[0]
     assert service.run.await_count == 0
@@ -173,6 +180,7 @@ async def test_an_agent_post_whose_owner_is_blocked_is_held_the_same_way(keys):
                  agent_owner=keys.blocked[0], name="Ark_m")
 
     await GroupTextHandler(service).handle(keys.friend[0], post)
+    await settle()
 
     assert service.monitor.message_history[-1]["id"] == post["message_id"]
     assert _relayed_to_third(service) == []

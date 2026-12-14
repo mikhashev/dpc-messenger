@@ -11,6 +11,7 @@ sides of the merge; records are signed with a real key whose certificate is
 cached where verification looks. Only the agent run itself is a double.
 """
 
+import asyncio
 import datetime
 import logging
 import uuid
@@ -28,6 +29,7 @@ from dpc_protocol.commit_integrity import CommitSigner
 from dpc_protocol.crypto import generate_node_id
 from dpc_protocol.message_signing import PREIMAGE_VERSION, message_content_hash
 from dpc_client_core.conversation_monitor import ConversationMonitor
+from dpc_client_core.service import CoreService
 from dpc_client_core.message_handlers.chat_history_handlers import HistoryRequestRegistry
 from dpc_client_core.message_handlers.group_handler import (
     GroupHistoryResponseHandler,
@@ -112,8 +114,13 @@ class _Service:
         self._max_processed_ids = 1000
         self.run = AsyncMock(return_value=None)
         manager = SimpleNamespace(process_message=self.run)
+
+        async def _ensure_manager(aid):
+            return manager
+
+        self._group_agent_locks = {}
         self.llm_manager = SimpleNamespace(
-            providers={"dpc_agent": SimpleNamespace(get_manager=lambda aid: manager)})
+            providers={"dpc_agent": SimpleNamespace(_ensure_manager=_ensure_manager)})
         self.monitor = ConversationMonitor(
             conversation_id=GROUP,
             participants=[{"node_id": ME, "name": "self", "context": "local"}],
@@ -123,6 +130,10 @@ class _Service:
 
     def _get_or_create_conversation_monitor(self, _):
         return self.monitor
+
+    # A peer's mention is queued at the room's gate (group_handler), as an own one is.
+    _invoke_agent_in_group_serialized = CoreService._invoke_agent_in_group_serialized
+    _invoke_agent_in_group = CoreService._invoke_agent_in_group
 
     def _get_default_agent_id(self):
         return "agent_001"
@@ -141,12 +152,20 @@ class _Service:
                 if c.args[0] == "cc_group_mention"]
 
 
+async def settle():
+    """The wakes are queued at the room's gate, not awaited: let them run."""
+    queued = [t for t in asyncio.all_tasks()
+              if t.get_coro().__qualname__.endswith("_invoke_agent_in_group_serialized")]
+    await asyncio.gather(*queued)
+
+
 async def _sync(service, peer, records):
     """One answered request: the peer's GROUP_HISTORY_RESPONSE with these records."""
     request_id = uuid.uuid4().hex[:8]
     service.history_requests.note(peer, GROUP, request_id)
     await GroupHistoryResponseHandler(service).handle(
         peer, {"group_id": GROUP, "history": records, "request_id": request_id})
+    await settle()
 
 
 @pytest.mark.asyncio
@@ -312,10 +331,12 @@ async def test_the_live_copy_and_the_synced_copy_wake_once_between_them(keys):
 
         if live_first:
             await GroupTextHandler(service).handle(peer, live)
+            await settle()
             await _sync(service, peer, [record])
         else:
             await _sync(service, peer, [record])
             await GroupTextHandler(service).handle(peer, live)
+            await settle()
 
         assert service.run.await_count == 1, f"live first: {live_first}"
 
@@ -348,5 +369,6 @@ async def test_a_sync_landing_while_the_live_copy_is_relayed_wakes_once(keys):
     service.p2p_manager.send_message_to_peer.side_effect = relay_then_sync
 
     await GroupTextHandler(service).handle(peer, live)
+    await settle()
 
     assert service.run.await_count == 1

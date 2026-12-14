@@ -746,7 +746,6 @@ def test_the_texts_name_who_and_default_to_the_user():
 
 @pytest.mark.asyncio
 async def test_the_peer_woken_run_hands_the_presser_and_the_lines_to_the_post_too():
-    from dpc_client_core.message_handlers.group_handler import GroupTextHandler as H
     notes = [{"kind": "pressed", "who": "Anna", "ts": "t", "text": "x"}]
     manager = SimpleNamespace(
         process_message=AsyncMock(return_value=SUMMARY),
@@ -754,11 +753,14 @@ async def test_the_peer_woken_run_hands_the_presser_and_the_lines_to_the_post_to
         _last_used_agent=SimpleNamespace(_last_trace={"turn_end": "stopped"}),
     )
     service = SimpleNamespace(
-        llm_manager=SimpleNamespace(providers={"dpc_agent": SimpleNamespace(get_manager=lambda a: manager)}),
+        llm_manager=SimpleNamespace(providers={"dpc_agent": SimpleNamespace(
+            _ensure_manager=AsyncMock(return_value=manager))}),
         _get_default_agent_id=lambda: "agent_001", _get_agent_display_name=lambda a: "Ark",
+        _group_chat_context=lambda gid: None,
         send_group_agent_message=AsyncMock(),
     )
-    handler = H(service=service)
-    await handler._invoke_agent("group-1", "go", "Mike")
+    # A peer's mention runs through the same door as an own one (group_handler queues it).
+    await CoreService._invoke_agent_in_group(service, "group-1", "go", "Mike", "agent_001",
+                                             sender_node_id="dpc-node-peer")
     kw = service.send_group_agent_message.await_args.kwargs
     assert kw["turn_end"] == "stopped" and kw["stopped_by"] == "Anna" and kw["stop_notes"] == notes

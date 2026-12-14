@@ -9136,13 +9136,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         trigger_message_id: Optional[str] = None,
         mention_depth: int = 0,
         asker: Optional[Any] = None,
+        sender_node_id: Optional[str] = None,
     ) -> None:
         """Run an agent in a group under the per-group lock — serializes agents so two
         @mentions in the same group queue (one at a time) instead of running in parallel.
         Prevents one agent's completion progress-clear wiping another's still-running
         progress, and avoids concurrent same-group LLM load. The lock is a room
         `RunGate`: the agent registers before it waits, which is `room_busy`, and
-        a Stop pressed in the group while it waits takes it out of line."""
+        a Stop pressed in the group while it waits takes it out of line.
+        A peer's mention comes through this same door (group_handler), so it waits
+        in the same line; `sender_node_id` is that peer's node, None for an own post."""
         from .dpc_agent.run_gate import RunGate, StoppedWhileWaiting, hold, turn_title
 
         if group_id not in self._group_agent_locks:
@@ -9162,7 +9165,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 await self._invoke_agent_in_group(group_id, text, sender_name, agent_id,
                                                   trigger_message_id,
                                                   mention_depth=mention_depth,
-                                                  asker=asker)
+                                                  asker=asker,
+                                                  sender_node_id=sender_node_id)
         except StoppedWhileWaiting:
             logger.info("Agent %s was stopped while waiting for the room in %s", agent_id, group_id)
 
@@ -9171,6 +9175,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         trigger_message_id: Optional[str] = None,
         mention_depth: int = 0,
         asker: Optional[Any] = None,
+        sender_node_id: Optional[str] = None,
     ) -> None:
         """Invoke a specific agent and post its response to the group.
 
@@ -9195,6 +9200,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 _skip_history=True,
                 trigger_message_id=trigger_message_id,
                 message_source="group",
+                sender_node_id=sender_node_id,
                 asker=asker,
             )
             if response:

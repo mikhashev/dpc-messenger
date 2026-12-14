@@ -19,7 +19,6 @@ import pytest
 
 from dpc_client_core.dpc_agent.agent import DpcAgent
 from dpc_client_core.dpc_agent.context import FAILED_TURN_NOTICE
-from dpc_client_core.message_handlers.group_handler import GroupTextHandler
 from dpc_client_core.service import CoreService
 
 
@@ -120,7 +119,7 @@ class _Service:
 
     async def _invoke_agent_in_group_serialized(self, group_id, text, sender_name, agent_id,
                                                 trigger_message_id=None, mention_depth=0,
-                                                asker=None):
+                                                asker=None, sender_node_id=None):
         self.woken.append(agent_id)
 
     def _get_or_create_conversation_monitor(self, _):
@@ -265,9 +264,10 @@ async def test_a_mention_on_this_node_that_was_stopped_wakes_nobody():
 @pytest.mark.asyncio
 async def test_a_mention_from_a_peer_passes_the_turns_end_to_the_door():
     service = _Service(_Manager(RAW_ERROR, {"turn_end": "failed"}))
-    handler = GroupTextHandler(service)
 
-    await handler._invoke_agent(GROUP, "@Ark look", "Peer")
+    # A peer's mention comes through the same door (group_handler), with its node id.
+    await service._invoke_agent_in_group(GROUP, "@Ark look", "Peer", "agent_001",
+                                         sender_node_id="dpc-node-peer")
 
     _check_failed_post(service)
 
@@ -275,9 +275,10 @@ async def test_a_mention_from_a_peer_passes_the_turns_end_to_the_door():
 @pytest.mark.asyncio
 async def test_a_mention_from_a_peer_that_was_stopped_wakes_nobody():
     service = _Service(_Manager(STOP_SUMMARY, {"turn_end": "stopped"}))
-    handler = GroupTextHandler(service)
 
-    await handler._invoke_agent(GROUP, "@Ark look", "Peer")
+    # A peer's mention comes through the same door (group_handler), with its node id.
+    await service._invoke_agent_in_group(GROUP, "@Ark look", "Peer", "agent_001",
+                                         sender_node_id="dpc-node-peer")
     await _settled()
 
     assert _posted(service)["text"] == STOP_SUMMARY

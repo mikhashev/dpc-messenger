@@ -1552,9 +1552,8 @@ class DpcAgentManager:
         import uuid
 
         # A manager can be created without ever being start()-ed — e.g. a
-        # remote group @mention routes through get_manager() + process_message()
-        # directly (group_handler._invoke_agent), skipping the local startup
-        # path. Without this, the first remote-origin invoke leaves _agent None,
+        # caller that takes it from get_manager() and goes straight to
+        # process_message(), skipping the local startup path. Without this, the first remote-origin invoke leaves _agent None,
         # so both the memory init below and self.agent later raise "Agent not
         # initialized". ensure_started() is idempotent — a no-op once started.
         await self.ensure_started()

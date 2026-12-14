@@ -250,11 +250,12 @@ def _peer_handler(service, invoked):
     import logging
     handler.logger = logging.getLogger("test")
 
-    async def invoke(group_id, text, sender_name, trigger=None, mention_depth=0,
-                     sender_node_id=None, asker=None, agent_id=None):
+    async def invoke(group_id, text, sender_name, agent_id, trigger=None, mention_depth=0,
+                     asker=None, sender_node_id=None):
         invoked.append(asker)
 
-    handler._invoke_agent = invoke
+    # A peer's mention is queued at the room's gate door (and so runs on the next tick).
+    service._invoke_agent_in_group_serialized = invoke
     return handler
 
 
@@ -265,6 +266,7 @@ async def test_a_peers_mention_reaches_the_agent_with_its_asker_and_the_verdict_
     caplog.set_level("INFO")
     await handler._handle_agent_mentions("group-friends", {"message_id": "m1", "sender_type": "human"},
                                          "@Ark save this", "Miron", FRIEND_NODE, verification="verified")
+    await asyncio.sleep(0)
     assert invoked[0].name == "Miron" and invoked[0].verified and not invoked[0].is_owner
     assert "signature verified" in caplog.text
 

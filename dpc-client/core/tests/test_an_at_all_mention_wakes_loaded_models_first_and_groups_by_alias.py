@@ -131,7 +131,8 @@ def test_handle_group_mentions_all_and_explicit_execute_in_expected_rungate_orde
     svc = _make_group_service(agent_cfgs, live_provider_aliases={"model_warm"})
     executed = []
 
-    async def _fake_invoke(group_id, text, sender_name, aid, trigger_message_id=None, mention_depth=0, asker=None):
+    async def _fake_invoke(group_id, text, sender_name, aid, trigger_message_id=None, mention_depth=0, asker=None,
+                           sender_node_id=None):
         executed.append(aid)
         await asyncio.sleep(0.01)
 
@@ -184,7 +185,8 @@ def test_card_holders_detection_and_remote_compute_host_is_not_local_loaded(monk
     svc.llm_manager.providers["model_warm"] = SimpleNamespace()
     executed = []
 
-    async def _fake_invoke(group_id, text, sender_name, aid, trigger_message_id=None, mention_depth=0, asker=None):
+    async def _fake_invoke(group_id, text, sender_name, aid, trigger_message_id=None, mention_depth=0, asker=None,
+                           sender_node_id=None):
         executed.append(aid)
 
     svc._invoke_agent_in_group = _fake_invoke

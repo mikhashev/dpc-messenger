@@ -827,10 +827,13 @@ class GroupTextHandler(MessageHandler):
                                             mention_all=False, sender_name=sender_name)
         for aid, _aname, matched in woken_agents:
             self.logger.info(wake_line, matched, sender_name, f"invoking agent {aid}", group_id)
-            await self._invoke_agent(group_id, text, sender_name,
-                                     message_id, mention_depth=reply_depth,
-                                     sender_node_id=sender_node_id, asker=asker,
-                                     agent_id=aid)
+            # The same door as an own mention: the room's RunGate, so the turns queue one
+            # at a time, Stop in the room finds the waiting ones, and the cc_group_mention
+            # below does not wait for any turn.
+            asyncio.ensure_future(self.service._invoke_agent_in_group_serialized(
+                group_id, text, sender_name, aid, message_id,
+                mention_depth=reply_depth, asker=asker,
+                sender_node_id=sender_node_id))
         # A name no listed agent answers to, so the next silence explains itself.
         answered = {m for _aid, _aname, m in woken_agents} | {
             a[len(EXTERNAL_AGENT_PREFIX):].lower() for a in allowed_agents
@@ -906,54 +909,6 @@ class GroupTextHandler(MessageHandler):
         """The service's group block (service._group_chat_context); None when it has none."""
         builder = getattr(self.service, "_group_chat_context", None)
         return builder(group_id) if callable(builder) else None
-
-    async def _invoke_agent(self, group_id: str, text: str, sender_name: str,
-                            trigger_message_id: Optional[str] = None,
-                            mention_depth: int = 0,
-                            sender_node_id: Optional[str] = None,
-                            asker: Optional[Any] = None,
-                            agent_id: Optional[str] = None) -> None:
-        """Invoke `agent_id` (the node's default agent when None) and post its response
-        to the group. `get_manager` creates the manager when none is loaded yet.
-
-        `asker` (ADR-053) goes to the agent and with its post: an own agent the post
-        wakes on this node inherits it (Q2)."""
-        try:
-            dpc_provider = self.service.llm_manager.providers.get("dpc_agent")
-            if not dpc_provider:
-                self.logger.warning("_invoke_agent: dpc_agent provider not found")
-                return
-            agent_id = agent_id or self.service._get_default_agent_id()
-            manager = dpc_provider.get_manager(agent_id)
-            prompt = f"[Group chat — {sender_name} says]: {text}"
-            response = await manager.process_message(
-                message=prompt,
-                conversation_id=group_id,
-                sender_name=sender_name,
-                chat_context=self._group_chat_context(group_id),
-                _skip_history=True,
-                trigger_message_id=trigger_message_id,
-                message_source="group",
-                sender_node_id=sender_node_id,
-                asker=asker,
-            )
-            if response:
-                agent_display = self.service._get_agent_display_name(agent_id)
-                agent = getattr(manager, "_last_used_agent", None)
-                trace = getattr(agent, "_last_trace", None) or {}
-                # The Stop lines of a stopped turn, and who pressed Stop (service._invoke_agent_in_group).
-                take = getattr(manager, "take_stop_notes", None)
-                stop_notes = take(group_id) if callable(take) else []
-                await self.service.send_group_agent_message(group_id, agent_display, response,
-                                                            mention_depth=mention_depth,
-                                                            asker=asker,
-                                                            turn_end=trace.get("turn_end"),
-                                                            stop_notes=stop_notes or None,
-                                                            unbacked_claim=trace.get("unbacked_claim"),
-                                                            stopped_by=next((n.get("who") for n in stop_notes
-                                                                             if n.get("who")), None))
-        except Exception as e:
-            self.logger.error("Agent group response failed: %s", e, exc_info=True)
 
 
 class GroupLeaveHandler(MessageHandler):

@@ -30,12 +30,11 @@ from dpc_client_core.dpc_agent.task_queue import Task
 from dpc_client_core.dpc_agent.tools.core import memory_search, read_file, schedule_task
 from dpc_client_core.dpc_agent.tools.registry import ToolContext
 from dpc_client_core.firewall import ContextFirewall
-from dpc_client_core.message_handlers.group_handler import GroupTextHandler
 
 from tests.test_every_agent_woken_in_a_group_gets_the_group_block import GID, PEER
 from tests.test_every_agent_woken_in_a_group_gets_the_group_block import _service as _group_service
 from tests.test_a_peer_agents_mention_wakes_one_agent_and_the_reply_wakes_nobody_across_nodes import (  # noqa: F401
-    _agent_post, _receiver, author,
+    _agent_post, _handle, _receiver, author,
 )
 
 PROFILE = "agent_x"
@@ -340,7 +339,8 @@ async def test_a_local_group_mention_is_a_group_turn():
 @pytest.mark.asyncio
 async def test_a_peer_s_group_mention_is_a_group_turn_with_the_peer_s_node_id():
     svc, manager = _group_service()
-    await GroupTextHandler(svc)._invoke_agent(GID, "@Ark hi", "Win10 box", sender_node_id=PEER)
+    await svc._invoke_agent_in_group(GID, "@Ark hi", "Win10 box", "agent_001",
+                                     sender_node_id=PEER)
     kwargs = manager.process_message.await_args.kwargs
     assert kwargs.get("message_source") == "group"
     assert kwargs.get("sender_node_id") == PEER
@@ -350,7 +350,7 @@ async def test_a_peer_s_group_mention_is_a_group_turn_with_the_peer_s_node_id():
 async def test_the_peer_path_hands_the_author_s_node_id_to_the_wake(author):  # noqa: F811
     _, _, payload = await _agent_post(author, "@Ark can you check the build?")
     _, handler = _receiver(author)
-    await handler.handle(author[0], payload)
+    await _handle(handler, payload)
     assert handler._invoke_agent.await_args.kwargs.get("sender_node_id") == author[0]
 
 
@@ -410,7 +410,6 @@ EXPECTED = {
     # only the owner's records are there): test_a_turn_from_telegram_keeps_its_source_and_its_chat.py
     ("service.py", "_invoke_agent_in_agent_chat"): "<expr>",
     ("service.py", "_invoke_agent_in_group"): "group",
-    ("message_handlers/group_handler.py", "_invoke_agent"): "group",
     # The owner's own messages in his private chat with the bot are his turn
     # (telegram_owner_user_id, Mike's call, 2026-11-08); every other one is "telegram".
     ("managers/agent_telegram_bridge.py", "_run_burst_batch"):

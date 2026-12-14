@@ -14,6 +14,7 @@ The sender is the real `send_group_agent_message` writing into a real
 `GroupTextHandler`. Collaborators are stubs, the code under test is not.
 """
 
+import asyncio
 import datetime
 import logging
 from types import SimpleNamespace
@@ -171,8 +172,16 @@ async def _agent_post(author, text, mention_depth=0):
 def _receiver(author):
     receiver = _Receiver(author[0])
     handler = GroupTextHandler(service=receiver)
-    handler._invoke_agent = AsyncMock()
+    # A peer's mention comes in at the room's gate door; the tests read the wakes there.
+    handler._invoke_agent = receiver._invoke_agent_in_group_serialized = AsyncMock()
     return receiver, handler
+
+
+async def _handle(handler, payload):
+    """Deliver a post; the wakes are queued at the gate, not awaited, so let them run."""
+    await handler.handle(payload["sender_node_id"], payload)
+    for _ in range(3):
+        await asyncio.sleep(0)
 
 
 def _bridge_wakes(receiver):
@@ -215,7 +224,7 @@ async def test_a_peer_agents_post_at_depth_zero_wakes_the_named_agent_one_level_
     assert "mention_depth" not in payload, "depth 0 is carried as absence"
     receiver, handler = _receiver(author)
 
-    await handler.handle(author[0], payload)
+    await _handle(handler, payload)
 
     assert handler._invoke_agent.await_count == 1, "the named agent was not woken"
     assert handler._invoke_agent.await_args.kwargs["mention_depth"] == 1, (
@@ -231,7 +240,7 @@ async def test_the_woken_agents_reply_carries_depth_one_signed_and_wakes_nobody_
         "a local agent woken by this post would reset the count")
     receiver, handler = _receiver(author)
 
-    await handler.handle(author[0], payload)
+    await _handle(handler, payload)
 
     assert handler._invoke_agent.await_count == 0, "the reply woke an agent across nodes"
     assert _bridge_wakes(receiver) == [], "the reply woke a bridge across nodes"
@@ -245,16 +254,23 @@ async def test_the_woken_agents_reply_carries_depth_one_signed_and_wakes_nobody_
 
 @pytest.mark.asyncio
 async def test_the_peer_path_hands_the_depth_to_the_reply_it_posts():
-    manager = SimpleNamespace(process_message=AsyncMock(return_value="done"))
+    manager = SimpleNamespace(process_message=AsyncMock(return_value="done"),
+                              _last_used_agent=None)
+
+    async def _ensure_manager(aid):
+        return manager
+
     service = SimpleNamespace(
         llm_manager=SimpleNamespace(providers={"dpc_agent": SimpleNamespace(
-            get_manager=lambda aid: manager)}),
+            _ensure_manager=_ensure_manager)}),
         _get_default_agent_id=lambda: "agent_001",
         _get_agent_display_name=lambda aid: "Ark",
+        _group_chat_context=lambda gid: None,
         send_group_agent_message=AsyncMock(),
     )
 
-    await GroupTextHandler(service)._invoke_agent(GROUP, "@Ark hi", "Johnny", "m1", mention_depth=1)
+    await CoreService._invoke_agent_in_group(service, GROUP, "@Ark hi", "Johnny", "agent_001",
+                                             "m1", mention_depth=1)
 
     assert service.send_group_agent_message.await_args.kwargs.get("mention_depth") == 1
 
@@ -291,7 +307,7 @@ async def test_at_all_from_a_peer_agent_wakes_nobody(author):
     _, _, payload = await _agent_post(author, "@all status?")
     receiver, handler = _receiver(author)
 
-    await handler.handle(author[0], payload)
+    await _handle(handler, payload)
 
     assert handler._invoke_agent.await_count == 0
     assert _bridge_wakes(receiver) == []
@@ -302,7 +318,7 @@ async def test_a_peer_agent_does_not_wake_the_agent_that_bears_its_own_name(auth
     payload = _signed(author, "@Ark noted", sender_name="Ark")
     receiver, handler = _receiver(author)
 
-    await handler.handle(author[0], payload)
+    await _handle(handler, payload)
 
     assert handler._invoke_agent.await_count == 0, "an agent was woken by its own name"
 
@@ -314,7 +330,7 @@ async def test_a_mention_inside_code_from_a_peer_wakes_nobody(author):
     payload = _signed(author, text, sender_type="human", sender_name="Mike")
     receiver, handler = _receiver(author)
 
-    await handler.handle(author[0], payload)
+    await _handle(handler, payload)
 
     assert handler._invoke_agent.await_count == 0
     assert _bridge_wakes(receiver) == []
@@ -341,12 +357,12 @@ async def test_a_flipped_is_agent_on_a_signed_v3_post_changes_nothing(author):
     """Not in the preimage, so not read: the signed sender_type decides."""
     _, _, agent_post = await _agent_post(author, "@Ark again", mention_depth=1)
     receiver, handler = _receiver(author)
-    await handler.handle(author[0], dict(agent_post, is_agent=False))
+    await _handle(handler, dict(agent_post, is_agent=False))
     assert handler._invoke_agent.await_count == 0, "is_agent=False lifted the bound"
 
     human_post = _signed(author, "@Ark please look", sender_type="human", sender_name="Mike")
     receiver, handler = _receiver(author)
-    await handler.handle(author[0], dict(human_post, is_agent=True))
+    await _handle(handler, dict(human_post, is_agent=True))
     assert handler._invoke_agent.await_count == 1, "is_agent=True silenced a human"
 
 
@@ -359,7 +375,7 @@ async def test_an_agent_post_from_an_older_peer_wakes_nobody(author, is_agent):
     assert GroupTextHandler(service=None)._authenticate_author(RECEIVER, payload)[1] == "verified"
     receiver, handler = _receiver(author)
 
-    await handler.handle(author[0], payload)
+    await _handle(handler, payload)
 
     assert handler._invoke_agent.await_count == 0
     assert _bridge_wakes(receiver) == []
@@ -372,7 +388,7 @@ async def test_an_unverified_agent_post_wakes_nobody(author, monkeypatch, tmp_pa
     monkeypatch.setattr(commit_integrity, "DPC_HOME_DIR", tmp_path / "no-certificates")
     receiver, handler = _receiver(author)
 
-    await handler.handle(author[0], payload)
+    await _handle(handler, payload)
 
     assert handler._invoke_agent.await_count == 0
 
@@ -386,8 +402,8 @@ async def test_a_cross_node_wake_is_one_info_line_and_a_stop_is_a_debug_line(aut
     _, _, stopped = await _agent_post(author, "@Ark back to you", mention_depth=1)
     receiver, handler = _receiver(author)
 
-    await handler.handle(author[0], woke)
-    await handler.handle(author[0], stopped)
+    await _handle(handler, woke)
+    await _handle(handler, stopped)
 
     info = [r.getMessage() for r in caplog.records
             if r.levelno == logging.INFO and "mention_depth" in r.getMessage()]

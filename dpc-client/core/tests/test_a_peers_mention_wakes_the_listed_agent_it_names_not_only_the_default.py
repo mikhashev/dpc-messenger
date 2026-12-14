@@ -8,10 +8,12 @@ any had run), so an @mention of any other agent arriving from a peer woke nobody
 no line saying why. The send path asked every listed agent; both paths now share
 `service.group_agents_to_wake`.
 
-The handler and its `_invoke_agent` are the real ones, and so is
-`CoreService._get_default_agent_id`; the provider, the group and the post are stubs.
+The handler, the room's gate door (`_invoke_agent_in_group_serialized`) and
+`CoreService._get_default_agent_id` are the real ones; the provider, the group and the post
+are stubs.
 """
 
+import asyncio
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -44,8 +46,9 @@ class _Service:
         self.turns = []
         self.posts = []
         managers = {aid: self._manager(aid) for aid in loaded}
+        self._group_agent_locks = {}
         self.llm_manager = SimpleNamespace(providers={"dpc_agent": SimpleNamespace(
-            _managers=managers, get_manager=self._get_manager)})
+            _managers=managers, _ensure_manager=self._get_manager)})
 
     async def _broadcast(self, name, payload):
         self.events.append((name, payload))
@@ -56,11 +59,13 @@ class _Service:
             return f"answer of {aid}"
         return SimpleNamespace(process_message=process_message, _last_used_agent=None)
 
-    def _get_manager(self, aid):
+    async def _get_manager(self, aid):
         self.asked_for.append(aid)
         return self._manager(aid)
 
     _get_default_agent_id = CoreService._get_default_agent_id
+    _invoke_agent_in_group_serialized = CoreService._invoke_agent_in_group_serialized
+    _invoke_agent_in_group = CoreService._invoke_agent_in_group
 
     def _get_agent_display_name(self, aid):
         return NAMES.get(aid, aid)
@@ -80,7 +85,15 @@ async def _receive(service, text, sender_name="Mike Windows 11", verification="v
     await handler._handle_agent_mentions(
         GROUP, {"message_id": "m-1", "sender_type": "human"}, text, sender_name, PEER,
         verification=verification)
+    await settle()
     return handler
+
+
+async def settle():
+    """The wakes are queued at the room's gate, not awaited: let them finish."""
+    queued = [t for t in asyncio.all_tasks()
+              if t.get_coro().__qualname__.endswith("_invoke_agent_in_group_serialized")]
+    await asyncio.gather(*queued)
 
 
 # --- the case seen live, with and without a manager loaded --------------------
@@ -201,7 +214,6 @@ async def test_the_send_path_wakes_the_same_agents_for_the_same_post():
     service.get_cc_display_name = lambda: "CC"
     service._invoke_agent_in_group_serialized = _invoke
     await CoreService._handle_group_agent_mentions(service, GROUP, "@Giga first, then @Ark", "Mike")
-    import asyncio
     await asyncio.sleep(0)
 
     peer = _Service(listed=[ARK, GIGA], loaded=(ARK,))

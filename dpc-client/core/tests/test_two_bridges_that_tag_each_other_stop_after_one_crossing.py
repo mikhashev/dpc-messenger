@@ -153,7 +153,8 @@ class _Node:
 
 def _handler(node):
     handler = GroupTextHandler(service=node)
-    handler._invoke_agent = AsyncMock()
+    # A peer's mention is queued at the room's gate door; no embedded agent is woken here.
+    handler._invoke_agent = node._invoke_agent_in_group_serialized = AsyncMock()
     return handler
 
 

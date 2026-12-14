@@ -1,7 +1,7 @@
 """Every agent woken in a group gets the same group block, whichever path woke it.
 
 Only the local wake path (service._invoke_agent_in_group) built a chat_context;
-a mention arriving from a peer (group_handler._invoke_agent) passed none, so that
+a mention arriving from a peer (group_handler, once its own `_invoke_agent`) passed none, so that
 turn had no group name, topic or roster, and external agents got only the text
 of the mention (A-GROUP-TURN-WOKEN-BY-A-PEER-MESSAGE-CARRIES-NONE-OF-THE-GROUP-METADATA).
 One builder, CoreService._group_chat_context, now feeds both embedded paths and
@@ -128,7 +128,9 @@ async def test_the_local_and_the_peer_wake_pass_the_same_block():
     await svc._invoke_agent_in_group(GID, "@Ark hi", "Mike", "agent_001")
     local = manager.process_message.await_args.kwargs["chat_context"]
 
-    await GroupTextHandler(svc)._invoke_agent(GID, "@Ark hi", "Win10 box")
+    # The peer wake runs through the same door (group_handler queues it at the room's gate).
+    await svc._invoke_agent_in_group(GID, "@Ark hi", "Win10 box", "agent_001",
+                                     sender_node_id=PEER)
     peer = manager.process_message.await_args.kwargs["chat_context"]
 
     assert local == expected

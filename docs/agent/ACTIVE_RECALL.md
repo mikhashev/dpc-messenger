@@ -347,7 +347,7 @@ failure to open or expand the graph at WARNING with the traceback, as it does fo
 recall, while still continuing the turn without the graph channel.
 
 * **Q1** — the current message text exactly as the agent receives it. DPC's dispatchers prefix
-  it with the sender, e.g. `[Mike]: <text>` or `[Group chat — Mike says]: <text>`.
+  it with the sender, e.g. `[Mike]: <text>`, the form both group mention paths use.
 * **Q2** — the last 10 entries of the conversation history (the current message excluded),
   keeping only `user` and `assistant` entries with non-empty content (others in those 10 slots
   are dropped, not replaced), their raw content joined with single spaces.
