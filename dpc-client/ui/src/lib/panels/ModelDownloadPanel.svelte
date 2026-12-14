@@ -527,8 +527,13 @@
     border-left-color: #28a745;
   }
 
-  .notice-action:hover {
+  .notice-action:not(:disabled):hover {
     background: #4a9eff;
     color: white;
+  }
+
+  .notice-action:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
 </style>
