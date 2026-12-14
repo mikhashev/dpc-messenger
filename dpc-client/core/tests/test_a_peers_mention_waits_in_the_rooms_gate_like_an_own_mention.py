@@ -10,16 +10,21 @@ now queues each named agent at the same door, and the two paths share the prompt
 the post (`tool_calls`, `speed_summary`).
 
 The handler, the door, the gate and `stop_waiting` are the real ones; the manager, the
-group and the post are stubs.
+group and the post are stubs. The exception is an agent that is turned off: it goes through the
+real `DpcAgentProvider._ensure_manager`, the real `DpcAgentManager.start()` (which returns
+without an agent) and the real `process_message`; only the firewall it reads is a stand-in
+that carries the two switches.
 """
 
 import asyncio
+import pathlib
 from types import SimpleNamespace
 
 import pytest
 
 from dpc_client_core.dpc_agent import run_gate as rg
 from dpc_client_core.message_handlers.group_handler import GroupTextHandler
+from dpc_client_core.providers.dpc_agent_provider import DpcAgentProvider
 from dpc_client_core.service import CoreService
 
 GROUP = "group-abd874a671e3"
@@ -45,7 +50,7 @@ def _clean_gates():
 class _Service:
     """The receiving node. Each agent's turn blocks until its event in `release` is set."""
 
-    def __init__(self, listed=(GIGA, ARK), external=()):
+    def __init__(self, listed=(GIGA, ARK), external=(), off=None, home=None):
         agents = list(listed) + [f"ext:{t}" for t in external]
         group = SimpleNamespace(agents={THIS: agents}, members=[THIS, PEER], name="Room")
         self.group_manager = SimpleNamespace(get_group=lambda gid: group)
@@ -66,6 +71,13 @@ class _Service:
         self.llm_manager = SimpleNamespace(providers={"dpc_agent": SimpleNamespace(
             _managers={}, _ensure_manager=self._ensure_manager)})
         self._trace = trace
+        # agent -> "profile" (its own `enabled` flag is false) or "node" (the node switch is)
+        self.off = dict(off or {})
+        self._real_provider = None
+        self.firewall = SimpleNamespace(
+            dpc_agent_enabled="node" not in self.off.values(),
+            get_agent_profile_settings=lambda aid: (
+                {"enabled": False} if self.off.get(aid) == "profile" else None))
 
     async def _broadcast(self, name, payload):
         self.events.append((name, payload))
@@ -74,6 +86,14 @@ class _Service:
         return self.release.setdefault((aid, group), asyncio.Event())
 
     async def _ensure_manager(self, aid):
+        if aid in self.off:
+            # The real way to a manager: built, then start()ed, which returns for an agent
+            # that is off. The service the manager reads is this one (firewall, no llm_manager use).
+            if self._real_provider is None:
+                self._real_provider = DpcAgentProvider("dpc_agent", {})
+                self._real_provider.set_service(self)
+            return await self._real_provider._ensure_manager(aid)
+
         async def process_message(**kwargs):
             group = kwargs["conversation_id"]
             self.started.append((aid, group))
@@ -284,3 +304,88 @@ async def test_another_group_is_not_blocked_by_a_turn_in_this_one():
         "a turn in one room held up another room"
     assert service.active == 2
     await _finish_all(service)
+
+
+# --- an agent that is turned off, named by a peer ----------------------------------
+
+OFF_MODES = ["profile", "node"]
+
+
+@pytest.fixture
+def _home(tmp_path, monkeypatch):
+    """Nothing reaches the real ~/.dpc: the off agent's manager makes its folders here."""
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: tmp_path))
+    return tmp_path
+
+
+async def _off_turn_is_over(service, caplog):
+    """The off agent's turn has failed, at the door, and left the gate."""
+    return await _until(lambda: "Agent not initialized" in caplog.text
+                        and not _gate(service).locked())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", OFF_MODES)
+async def test_a_peer_naming_an_agent_that_is_off_gets_no_turn_no_post_and_a_free_gate(
+        mode, _home, caplog):
+    service = _Service(off={GIGA: mode})
+
+    await _peer_post(service, "@Giga hello")
+
+    assert await _off_turn_is_over(service, caplog), "the off agent's turn did not fail at the door"
+    manager = service._real_provider._managers[GIGA]
+    assert manager._agent is None, "an agent that is off was started"
+    assert service.started == [] and service.posts == []
+    assert _gate(service).waiters == [] and not _gate(service).locked()
+
+    # The gate is free: the next post's agent runs and answers.
+    await _peer_post(service, "@Ark are you there")
+    assert await _until(lambda: service.started == [(ARK, GROUP)])
+    assert service.gate_seen_by_turn[(ARK, GROUP)] == ARK
+    await _finish_all(service)
+    assert await _until(lambda: [p[1] for p in service.posts] == ["Ark"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", OFF_MODES)
+async def test_an_agent_that_is_on_still_answers_after_the_off_one_named_before_it_fails(
+        mode, _home, caplog):
+    service = _Service(off={GIGA: mode})
+
+    await _peer_post(service, "@Giga first, then @Ark")
+
+    assert await _until(lambda: service.started == [(ARK, GROUP)]), \
+        "the agent behind the failed one never ran: the gate stayed held"
+    assert "Agent not initialized" in caplog.text
+    assert GIGA not in [a for a, _g in service.started]
+    await _finish_all(service)
+    assert await _until(lambda: [p[1] for p in service.posts] == ["Ark"])
+    assert not _gate(service).locked()
+
+
+@pytest.mark.asyncio
+async def test_the_same_agent_on_answers_so_the_off_cases_are_not_vacuous(_home, caplog):
+    service = _Service(off={})
+
+    await _peer_post(service, "@Giga hello")
+    assert await _until(lambda: service.started == [(GIGA, GROUP)])
+    await _finish_all(service)
+
+    assert await _until(lambda: [p[1] for p in service.posts] == ["Giga"])
+    assert "Agent not initialized" not in caplog.text
+    assert service._real_provider is None
+
+
+@pytest.mark.asyncio
+async def test_the_order_does_not_matter_an_off_agent_named_after_an_on_one_fails_alone(
+        _home, caplog):
+    service = _Service(off={GIGA: "profile"})
+
+    await _peer_post(service, "@Ark first, then @Giga")
+
+    assert await _until(lambda: service.started == [(ARK, GROUP)])
+    service.event(ARK).set()
+    assert await _until(lambda: "Agent not initialized" in caplog.text
+                        and not _gate(service).locked())
+    assert [p[1] for p in service.posts] == ["Ark"]
+    assert service.started == [(ARK, GROUP)]
