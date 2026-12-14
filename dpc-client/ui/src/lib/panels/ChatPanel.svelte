@@ -61,7 +61,7 @@
     switchChatDraft,
     type ParkedComposerAttachments,
   } from '$lib/utils/chatDraftInputs';
-  import { chatInstructionSet } from '$lib/utils/aiChatStore';
+  import { chatInstructionSet, DEFAULT_AI_CHAT_NAME } from '$lib/utils/aiChatStore';
   import { agentAliasToSend } from '$lib/utils/rememberedProvider';
   import { applyUserMessageConfirmed, unconfirmedUserBubbles } from '$lib/utils/liveMessageIdentity';
   import type { Message, Mention, MessageAttachment } from '$lib/types.js';
@@ -971,6 +971,12 @@
   // attachment go back to the composer (or the chat's parked slot if switched away),
   // and the bubble that showed them as sending goes, since nothing was recorded.
   // The error reply stays as the record of why (MessageRouterPanel writes it).
+  // The name a give-back toast uses for the chat it went to, when that is not the open one.
+  function otherChatName(chatId: string): string | undefined {
+    if (chatId === activeChatId) return undefined;
+    return get(aiChats).get(chatId)?.name || (chatId === 'local_ai' ? DEFAULT_AI_CHAT_NAME : chatId);
+  }
+
   function restoreRefusedAgentSend(held: HeldAgentSend<PendingFile, VoicePreview>, reason: string) {
     const next = composerAfterRefusal({
       activeChatId, currentInput, drafts: chatDraftInputs, pendingFile, pendingImage, voicePreview,
@@ -994,7 +1000,8 @@
       const lost = held.recording.filePath;
       void removeVoiceTempFile(lost);
     }
-    fileOfferToastMessage = refusalNoticeFor(reason, next.attachmentRestored, !!(held.file || held.recording));
+    fileOfferToastMessage = refusalNoticeFor(reason, next.attachmentRestored, !!(held.file || held.recording),
+                                             otherChatName(held.chatId));
     showFileOfferToast = true;
     setTimeout(() => (showFileOfferToast = false), 7000);
   }
@@ -1020,7 +1027,8 @@
     parkedAttachments = next.parked;
     unconfirmedUserBubbles.delete(held.bubbleId);
     setChatLoading(held.chatId, false);
-    const notice = unconfirmedNoticeFor(AGENT_SEND_CONFIRM_TIMEOUT_MS, next.attachmentRestored, !!(held.file || held.recording));
+    const notice = unconfirmedNoticeFor(AGENT_SEND_CONFIRM_TIMEOUT_MS, next.attachmentRestored, !!(held.file || held.recording),
+                                        otherChatName(held.chatId));
     chatHistories.update(h => {
       const hist = h.get(held.chatId);
       if (!hist) return h;

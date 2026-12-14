@@ -206,12 +206,20 @@ export function composerAfterRefusal<F, R, I = unknown>(
   return { ...c, currentInput, drafts, parked, pendingFile, voicePreview, attachmentRestored };
 }
 
-/** The toast after a refusal: why, and where the message went. */
-export function refusalNoticeFor(reason: string, attachmentRestored: boolean, hadAttachment: boolean): string {
+/**
+ * The toast after a refusal: why, and where the message went. `otherChat` is the
+ * name of the chat it went back to when the person is looking at another one
+ * (Zcode's review of 6f0ec22f): "the composer" would point at the open chat.
+ */
+export function refusalNoticeFor(
+  reason: string, attachmentRestored: boolean, hadAttachment: boolean, otherChat?: string,
+): string {
   const why = reason || 'core refused it';
-  if (attachmentRestored) return `Not sent: ${why}. Your words and the attachment are back in the composer.`;
-  if (hadAttachment) return `Not sent: ${why}. Your words are back in the draft; attach the file again.`;
-  return `Not sent: ${why}. Your words are back in the draft.`;
+  const composer = otherChat ? `the composer of "${otherChat}"` : 'the composer';
+  const draft = otherChat ? `the draft of "${otherChat}"` : 'the draft';
+  if (attachmentRestored) return `Not sent: ${why}. Your words and the attachment are back in ${composer}.`;
+  if (hadAttachment) return `Not sent: ${why}. Your words are back in ${draft}; attach the file again.`;
+  return `Not sent: ${why}. Your words are back in ${draft}.`;
 }
 
 // Zcode's review of 3f2c6600: core may accept `execute_ai_query` and then die,
@@ -339,8 +347,11 @@ export function composerAfterLateConfirmation<F, R, I = unknown>(
 }
 
 /** The toast when core did not confirm a held send in time. */
-export function unconfirmedNoticeFor(timeoutMs: number, attachmentRestored: boolean, hadAttachment: boolean): string {
-  const lead = `Core did not confirm the message within ${Math.round(timeoutMs / 1000)} s; your draft is back`;
+export function unconfirmedNoticeFor(
+  timeoutMs: number, attachmentRestored: boolean, hadAttachment: boolean, otherChat?: string,
+): string {
+  const where = otherChat ? ` in "${otherChat}"` : '';
+  const lead = `Core did not confirm the message within ${Math.round(timeoutMs / 1000)} s; your draft is back${where}`;
   if (attachmentRestored) return `${lead}, with the attachment.`;
   if (hadAttachment) return `${lead}; attach the file again.`;
   return `${lead}.`;

@@ -250,6 +250,17 @@ describe('composerAfterRefusal: a refused send gives back what the person typed 
     expect(refusalNoticeFor('File too large', false, true)).toContain('attach the file again');
     expect(refusalNoticeFor('', false, false)).toBe('Not sent: core refused it. Your words are back in the draft.');
   });
+
+  it('the notice names the chat it went back to when another chat is open', () => {
+    expect(refusalNoticeFor('File too large', true, true, 'Research'))
+      .toBe('Not sent: File too large. Your words and the attachment are back in the composer of "Research".');
+    expect(refusalNoticeFor('File too large', false, true, 'Research'))
+      .toBe('Not sent: File too large. Your words are back in the draft of "Research"; attach the file again.');
+    expect(refusalNoticeFor('', false, false, 'Research'))
+      .toBe('Not sent: core refused it. Your words are back in the draft of "Research".');
+    // An empty name is no name: the open chat's wording.
+    expect(refusalNoticeFor('', false, false, '')).toBe('Not sent: core refused it. Your words are back in the draft.');
+  });
 });
 
 // Zcode's review of 3f2c6600: core accepted the send and died, so neither the
@@ -470,6 +481,10 @@ describe('a timed-out send, and a confirmation that comes after it', () => {
       .toBe('Core did not confirm the message within 180 s; your draft is back, with the attachment.');
     expect(unconfirmedNoticeFor(180_000, false, true)).toContain('attach the file again');
     expect(unconfirmedNoticeFor(30_000, false, false)).toBe('Core did not confirm the message within 30 s; your draft is back.');
+    expect(unconfirmedNoticeFor(180_000, true, true, 'Research'))
+      .toBe('Core did not confirm the message within 180 s; your draft is back in "Research", with the attachment.');
+    expect(unconfirmedNoticeFor(30_000, false, false, 'Research'))
+      .toBe('Core did not confirm the message within 30 s; your draft is back in "Research".');
     expect(lateConfirmationNoticeFor(true)).toContain('cleared');
     expect(lateConfirmationNoticeFor(false)).toContain('your edited draft stays');
   });
