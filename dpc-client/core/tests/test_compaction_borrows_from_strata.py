@@ -323,7 +323,18 @@ async def test_stop_while_waiting_in_card_queue_for_compaction_ends_stopped_with
             30,
         )
     )
-    await _until(lambda: _in_line() == [B])
+    try:
+        await _until(lambda: _in_line() == [B])
+    except TimeoutError:
+        # Passes alone on Windows and Ubuntu, fails in a full Ubuntu CI run: say where the
+        # turn was, so the next failure names its state instead of a bare timeout.
+        pool = loop_mod._SHARED_EXECUTOR
+        raise AssertionError(
+            f"compaction's swap never queued: turn round={turn_engine.round}, "
+            f"in line={_in_line()}, holds={ {k: len(v) for k, v in base_mod._CARD_HOLDS.items()} }, "
+            f"tool calls waiting for a pool worker={pool._queue.qsize() if pool else 'no pool'}, "
+            f"turn done={turn.done()}"
+        ) from None
 
     stop.set()
     leave_card_queue("chat")
