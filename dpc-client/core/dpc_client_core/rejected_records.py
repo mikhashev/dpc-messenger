@@ -24,6 +24,25 @@ the two loses a duplicate at worst. The archive is never read, trimmed or
 deleted at runtime. A row that went to the archive and arrives again later
 starts a fresh live row; the archive keeps its earlier history.
 
+A reset of the conversation moves rows too. When an approved New Session (or
+any other reset) clears a chat's history, `archive_conversation` moves every
+live row of that chat to the same archive, by the same order — appended
+first, the live file rewritten after — and raises the chat's `archived` count
+by the number moved, so the chat shows only the "N more refused records are in
+the archive" line and no stale red rows. Nothing is deleted; a chat with no
+live rows writes nothing.
+
+Text is kept only where history is kept. A refusal is a security fact (who,
+when, why, the hashes, the signer), not correspondence, and a one-to-one chat
+whose `persist_history` is off keeps no messages on disk — so the keeper passes
+`keep_text=False` for it and the row is stored without its text, marked
+`text_kept: false` so the screen can say why the text is absent. A row of a
+chat that keeps history carries `text_kept: true` (a row written before the
+field existed has none, and reads as kept). Rows of a chat whose history is
+off lose their text in the archive copy too, when a reset moves them
+(`drop_text`). The identity of a refusal (`_identity_of`) never reads the
+text, so a repeat with or without text is the same row.
+
 The live file is a window, not a log, so its own header carries `archived`:
 per conversation, how many of that chat's rows the caps have moved to the
 archive. Without the count a forger who changed the content every time made
@@ -391,7 +410,7 @@ class RejectedRecordStore:
         "claimed_content_hash", "computed_content_hash", "record_timestamp",
         "claimed_sender_node_id", "claimed_sender_name", "claimed_sender_type",
         "claimed_agent_owner", "signer_node_id", "signature", "preimage_version",
-        "text", "now",
+        "text", "keep_text", "now",
     })
 
     def record(
@@ -413,6 +432,7 @@ class RejectedRecordStore:
         signature: Optional[str] = None,
         preimage_version: Optional[str] = None,
         text: Optional[str] = None,
+        keep_text: bool = True,
         now: Optional[Any] = None,
     ) -> Tuple[Dict[str, Any], bool]:
         """Keep one refusal, or count it on the row it already made.
@@ -428,6 +448,9 @@ class RejectedRecordStore:
         did not name why. `now` is an injectable clock returning an aware UTC
         datetime. A `reason` outside `REASONS` or an `arrived` outside the
         three words raises `ValueError` before anything is written.
+        `keep_text=False` stores the row without its text (the chat keeps no
+        history, so the refused text is not kept either); the row says so with
+        `text_kept: false`.
         """
         return self.record_many([dict(
             conversation_id=conversation_id,
@@ -446,6 +469,7 @@ class RejectedRecordStore:
             signature=signature,
             preimage_version=preimage_version,
             text=text,
+            keep_text=keep_text,
             now=now,
         )])[0]
 
@@ -509,6 +533,7 @@ class RejectedRecordStore:
                         "repair_count": 1 if p["arrived"] == "repair" else 0,
                         "text": p["kept_text"],
                         "text_truncated": len(p["raw_text"]) > len(p["kept_text"]),
+                        "text_kept": p["text_kept"],
                     }
                     records.append(entry)
                     is_new = True
@@ -544,6 +569,45 @@ class RejectedRecordStore:
             _note_recovery()
             return results
 
+    def archive_conversation(self, conversation_id: str, *, drop_text: bool) -> int:
+        """Move every live row of one conversation to the archive; how many.
+
+        What a reset of the chat calls: the old red rows leave the window and
+        the chat's `archived` count grows by the number moved. The order is the
+        caps' own — the archive lines are appended first, then the live file is
+        rewritten — so a crash between the two leaves a duplicate at worst. The
+        in-memory rows change only after the rewrite succeeded, so a failed
+        write leaves the live rows where they were. `drop_text` stores the
+        archived copies without their text (the chat keeps no history). Rows of
+        other conversations are untouched; with nothing to move nothing is
+        written and nothing is created.
+        """
+        with self._lock:
+            records = self._load()
+            moving = [row for row in records if row.get("conversation_id") == conversation_id]
+            if not moving:
+                return 0
+            stay = [row for row in records if row.get("conversation_id") != conversation_id]
+            moved_at = datetime.now(timezone.utc).isoformat()
+            copies = []
+            for row in moving:
+                copy = dict(row)
+                if drop_text:
+                    copy["text"] = ""
+                    copy["text_truncated"] = False
+                    copy["text_kept"] = False
+                copy["archived_at"] = moved_at
+                copy["archived_by"] = "reset"
+                copies.append(copy)
+            self._append_archive(copies)
+            archived = dict(self._archived)
+            archived[conversation_id] = int(archived.get(conversation_id, 0) or 0) + len(moving)
+            _write_live_file(self.file_path, stay, archived)
+            self._records = stay
+            self._archived = archived
+            _note_recovery()
+            return len(moving)
+
     def _prepared(self, row: Dict[str, Any]) -> Dict[str, Any]:
         """One validated row's derived values: its moment, its cut fields, its
         key, its kept text. Nothing here touches the file, so it runs before
@@ -551,7 +615,9 @@ class RejectedRecordStore:
         moment = row["now"]() if row.get("now") is not None else datetime.now(timezone.utc)
         seen = moment.astimezone(timezone.utc).isoformat()
         text = row.get("text")
-        raw_text = "" if text is None else _clean(text if isinstance(text, str) else str(text))
+        text_kept = row.get("keep_text", True) is not False
+        raw_text = ("" if text is None or not text_kept
+                    else _clean(text if isinstance(text, str) else str(text)))
         return {
             "seen": seen,
             "reason": row["reason"],
@@ -578,6 +644,7 @@ class RejectedRecordStore:
                 _cut(row.get("computed_content_hash"), FIELD_LIMIT),
             )),
             "raw_text": raw_text,
+            "text_kept": text_kept,
             "kept_text": raw_text[:self.text_limit],
         }
 

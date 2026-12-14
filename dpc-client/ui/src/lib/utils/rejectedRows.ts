@@ -99,3 +99,11 @@ export function rejectedRowSlots(
   }
   return slots;
 }
+
+/** The one line a row shows in place of its text when the text was not kept:
+ *  the chat keeps no history, so a refusal keeps no correspondence either. Null
+ *  for a row that carries its text, and for a row written before the field
+ *  existed (no `text_kept`), which reads as kept. */
+export function rejectedTextNote(record: RejectedRecord): string | null {
+  return record.text_kept === false ? 'text not kept: this chat keeps no history' : null;
+}

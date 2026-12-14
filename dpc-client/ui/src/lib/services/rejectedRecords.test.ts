@@ -286,3 +286,34 @@ describe('the meta map follows the load\'s answer', () => {
     expect(get(rejectedRecordsMeta).get('group-a')).toEqual({ archived: 0, error: REJECTED_RECORDS_BROKEN });
   });
 });
+
+describe('a reload after a reset shows the archive line and not the old rows', () => {
+  it('drops the rows the backend moved and takes the new archive count', async () => {
+    sendCommandMock.mockResolvedValueOnce({
+      status: 'success', conversation_id: 'group-a',
+      records: [row('k1'), row('k2')], archived: 1, store_error: null,
+    });
+    await loadRejectedRecords('group-a');
+    expect(get(rejectedRecords).get('group-a')).toHaveLength(2);
+    // The reset moved both rows to the archive.
+    sendCommandMock.mockResolvedValueOnce({
+      status: 'success', conversation_id: 'group-a', records: [], archived: 3, store_error: null,
+    });
+    await loadRejectedRecords('group-a');
+    expect(get(rejectedRecords).get('group-a')).toEqual([]);
+    expect(get(rejectedRecordsMeta).get('group-a')).toEqual({ archived: 3, error: null });
+  });
+
+  it('leaves another chat\'s rows alone', async () => {
+    sendCommandMock.mockResolvedValueOnce({
+      status: 'success', conversation_id: 'group-b', records: [row('kb', 'x', 'group-b')],
+      archived: 0, store_error: null,
+    });
+    await loadRejectedRecords('group-b');
+    sendCommandMock.mockResolvedValueOnce({
+      status: 'success', conversation_id: 'group-a', records: [], archived: 2, store_error: null,
+    });
+    await loadRejectedRecords('group-a');
+    expect(get(rejectedRecords).get('group-b')).toHaveLength(1);
+  });
+});

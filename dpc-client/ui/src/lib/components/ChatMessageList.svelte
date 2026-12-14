@@ -15,7 +15,7 @@
   import { foldBlockedRuns, isBlockedAuthor, blockedRunLabel } from '$lib/utils/blockedRuns';
   import { dedupeMessagesById, formatDedupeDrop } from '$lib/utils/messageMapper';
   import { verdictNote } from '$lib/utils/messageVerdict';
-  import { rejectedReasonText, rejectedRecordTime, rejectedRowSlots } from '$lib/utils/rejectedRows';
+  import { rejectedReasonText, rejectedRecordTime, rejectedRowSlots, rejectedTextNote } from '$lib/utils/rejectedRows';
   import type { Message, Mention, RejectedRecord } from '$lib/types.js';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { revealInFolder } from '$lib/utils/revealInFolder';
@@ -472,6 +472,8 @@
         <pre class="rejected-text">{row.text}</pre>
         {#if row.text_truncated}<span class="rejected-truncated">truncated</span>{/if}
       {/if}
+    {:else if rejectedTextNote(row)}
+      <span class="rejected-truncated rejected-no-text">{rejectedTextNote(row)}</span>
     {/if}
   </div>
 {/snippet}

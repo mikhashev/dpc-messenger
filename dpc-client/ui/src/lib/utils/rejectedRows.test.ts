@@ -9,7 +9,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { REJECTED_REASON_TEXT, rejectedReasonText, rejectedRecordTime, rejectedRowSlots } from './rejectedRows';
+import { REJECTED_REASON_TEXT, rejectedReasonText, rejectedRecordTime, rejectedRowSlots, rejectedTextNote } from './rejectedRows';
 import type { RejectedRecord } from '$lib/types';
 
 function record(overrides: Partial<RejectedRecord> = {}): RejectedRecord {
@@ -159,5 +159,19 @@ describe('rejectedRowSlots', () => {
     rejectedRowSlots(msgs, rows);
     expect(rows).toEqual(rowsBefore);
     expect(msgs).toEqual([{ timestamp: 1_000 }, { timestamp: 2_000 }]);
+  });
+});
+
+describe('rejectedTextNote', () => {
+  it('says why the text is absent when the row was stored without it', () => {
+    expect(rejectedTextNote(record({ text: '', text_kept: false })))
+      .toBe('text not kept: this chat keeps no history');
+  });
+
+  it('says nothing for a row that kept its text, and for a row from before the field', () => {
+    expect(rejectedTextNote(record({ text_kept: true }))).toBeNull();
+    expect(rejectedTextNote(record())).toBeNull();
+    // Neighbour: an empty text is not the same as a text that was not kept.
+    expect(rejectedTextNote(record({ text: '' }))).toBeNull();
   });
 });

@@ -146,6 +146,9 @@ export type RejectedRecord = {
   repair_count: number;                   // ...and how many the split-folder repair found
   text: string;
   text_truncated: boolean;
+  /** false when the chat keeps no history, so the text was not stored with the
+   *  refusal; absent on a row written before the field existed (read as kept). */
+  text_kept?: boolean;
 };
 
 /** What the red rows cannot say by themselves (DPC #111): how many of this

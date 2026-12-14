@@ -15,6 +15,7 @@ import { describe, it, expect } from 'vitest';
 import chat from './ChatMessageList.svelte?raw';
 import core from '../coreService.ts?raw';
 import historyPanel from '../panels/ChatHistorySyncPanel.svelte?raw';
+import sessionEvents from '../panels/SessionEventsPanel.svelte?raw';
 
 /** The source of the row's snippet, from its declaration to its end. */
 function rejectedRowSource(): string {
@@ -212,5 +213,22 @@ describe('the history panel loads the rejected rows with the newest page', () =>
     const catchError = historyPanel.indexOf('Error loading history:');
     expect(call).toBeGreaterThan(noMessagesBranch);
     expect(call).toBeLessThan(catchError);
+  });
+});
+
+describe('a reset reloads the rejected rows', () => {
+  it('asks again on an approved new session and on a conversation reset, before any skip', () => {
+    expect([...sessionEvents.matchAll(/loadRejectedRecords\(conversationId\);/g)]).toHaveLength(2);
+    const reset = sessionEvents.indexOf('if ($conversationReset) {');
+    const skip = sessionEvents.indexOf('Skipping');
+    const call = sessionEvents.indexOf('loadRejectedRecords(conversationId)', reset);
+    expect(call).toBeGreaterThan(reset);
+    expect(call).toBeLessThan(skip);
+  });
+
+  it('shows the no-text line instead of the toggle when the text was not kept', () => {
+    const row = rejectedRowSource();
+    expect(row).toContain('{:else if rejectedTextNote(row)}');
+    expect(row).toContain('{rejectedTextNote(row)}');
   });
 });

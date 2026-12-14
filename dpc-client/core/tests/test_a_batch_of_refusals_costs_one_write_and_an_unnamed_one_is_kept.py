@@ -33,7 +33,7 @@ ENTRY_KEYS = [
     "claimed_agent_owner", "signer_node_id", "claimed_content_hash",
     "computed_content_hash", "signature", "preimage_version", "record_timestamp",
     "first_seen", "last_seen", "repeat_count", "live_count", "sync_count",
-    "repair_count", "text", "text_truncated",
+    "repair_count", "text", "text_truncated", "text_kept",
 ]
 
 

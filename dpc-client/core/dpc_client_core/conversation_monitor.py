@@ -563,6 +563,31 @@ def _identity(message: Dict[str, Any]):
     )
 
 
+def persisted_by_default(conversation_id: str) -> bool:
+    """Whether a conversation of this id keeps its history unless the person
+    turns it off (`PERSISTED_BY_DEFAULT_PREFIXES`; an `ai_` id only when the UI
+    could have minted it)."""
+    if conversation_id.startswith("ai_"):
+        # Only an id the UI could have minted: one with a hyphen would share
+        # a folder with the chat whose id is its prefix.
+        from .ai_chats import is_ai_chat_id
+        return is_ai_chat_id(conversation_id)
+    return conversation_id.startswith(PERSISTED_BY_DEFAULT_PREFIXES)
+
+
+def _history_is_kept_in(store_dir: Path, conversation_id: str) -> bool:
+    """`persist_history` of the conversation whose folder is `store_dir`, read
+    off its `settings.json` the way `ConversationMonitor.persist_history` reads
+    it, for the keepers that hold no monitor (the repair). A missing or
+    unreadable file answers the default of the id."""
+    default = persisted_by_default(conversation_id)
+    try:
+        data = json.loads((Path(store_dir) / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+    return bool(data.get("persist_history", default)) if isinstance(data, dict) else default
+
+
 def copies_differ(held: Dict[str, Any], arriving: Dict[str, Any]) -> bool:
     """Whether two records of one id say different things.
 
@@ -637,6 +662,7 @@ def consolidate_conversation_stores(
                 if held is not None and copies_differ(held, m):
                     conflicts += 1
                     try:
+                        keep_text = _history_is_kept_in(canonical, conversation_id)
                         rejected_records.get_store().record(
                             conversation_id=conversation_id,
                             reason="conflict",
@@ -654,6 +680,7 @@ def consolidate_conversation_stores(
                             signature=m.get("signature"),
                             preimage_version=m.get("preimage_version"),
                             text=m.get("content"),
+                            keep_text=keep_text,
                         )
                     except Exception as exc:
                         rejected_records.note_failure(exc)
@@ -3394,6 +3421,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             except Exception as e:
                 logger.error(f"Failed to delete history file {path}: {e}")
 
+        self._archive_rejected_rows("reset")
         return archive_count
 
     def _remap_attachment_paths(self, attachments: List[Dict[str, Any]],
@@ -4028,13 +4056,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         Returns:
             True for groups, agents, Discord per-user conversations and AI chats
         """
-        cid = self.conversation_id
-        if cid.startswith("ai_"):
-            # Only an id the UI could have minted: one with a hyphen would share
-            # a folder with the chat whose id is its prefix.
-            from .ai_chats import is_ai_chat_id
-            return is_ai_chat_id(cid)
-        return cid.startswith(PERSISTED_BY_DEFAULT_PREFIXES)
+        return persisted_by_default(self.conversation_id)
 
     def _load_conversation_settings(self) -> Dict[str, Any]:
         """Load per-conversation settings from disk.
@@ -5073,7 +5095,29 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             signature=message.get("signature"),
             preimage_version=message.get("preimage_version"),
             text=message.get("content"),
+            # Text only where the chat keeps history (see `rejected_records`).
+            keep_text=self.persist_history,
         )
+
+    def _archive_rejected_rows(self, why: str) -> None:
+        """Move this chat's live refused records to the archive, after a clear.
+
+        The red rows leave with the history they stood beside; the chat shows
+        only the "N more are in the archive" line. A text is not kept in the
+        archived copy when the chat keeps no history. A store that fails is
+        noted (`note_failure`) and logged, never raised: a reset must not fail
+        because of the store.
+        """
+        try:
+            moved = rejected_records.get_store().archive_conversation(
+                self.conversation_id, drop_text=not self.persist_history)
+            if moved:
+                logger.info("Moved %d refused record(s) of %s to the archive (%s)",
+                            moved, self.conversation_id, why)
+        except Exception as exc:
+            rejected_records.note_failure(exc)
+            logger.warning("The refused records of %s could not be moved to the archive (%s)",
+                           self.conversation_id, why, exc_info=True)
 
     def _keep_rejected_many(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Keep a batch of refused records in the store, ONE write for all.
@@ -5157,6 +5201,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             except Exception as e:
                 logger.error(f"Failed to delete history file {path}: {e}")
 
+        self._archive_rejected_rows("history cleared")
         return archive_count
 
     def delete_conversation_folder(self) -> bool:

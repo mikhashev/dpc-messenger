@@ -470,6 +470,9 @@ class GroupTextHandler(MessageHandler):
                 signature=payload.get("signature"),
                 preimage_version=payload.get("preimage_version"),
                 text=text,
+                # Text only where the group keeps history (a group whose
+                # history was turned off keeps no text of a refusal either).
+                keep_text=monitor.persist_history,
             )
         except Exception as exc:
             rejected_records.note_failure(exc)
