@@ -238,8 +238,70 @@ async def test_a_stop_after_a_finished_start_still_stops_and_a_new_start_works(p
     manager = await prov._ensure_manager(AID)
     await manager.stop()
     assert manager._agent is None
+    assert probe.bridge_started == 1
     await manager.start()
     assert manager._agent is not None and probe.entered == 2
+    assert probe.bridge_started == 2, "the start after a stop built no Telegram bridge"
+    assert not manager._stop_event.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("door", ["ensure_manager", "ensure_started", "start"])
+async def test_a_start_arriving_after_a_stop_does_not_ride_the_start_the_stop_overtook(probe, door):
+    prov = _provider()
+    manager = prov.get_manager(AID)
+    probe.hold.clear()
+    old = asyncio.ensure_future(prov._ensure_manager(AID))
+    await probe.processor_up.wait()
+    await manager.stop()                       # the old start is still blocked
+    doors = {"ensure_manager": lambda: prov._ensure_manager(AID),
+             "ensure_started": manager.ensure_started,
+             "start": manager.start}
+    new = asyncio.ensure_future(doors[door]())
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not new.done(), "the new caller returned on the start a stop overtook"
+    probe.hold.set()
+    await old
+    await new
+    assert manager._agent is not None, "the new caller got a stopped manager"
+    assert probe.entered == 2 and probe.active == 0
+    assert probe.bridge_started == 1, "the new start built no bridge (or the old one built one)"
+    assert not manager.is_starting()
+
+
+@pytest.mark.asyncio
+async def test_two_callers_after_a_stop_share_one_fresh_start(probe):
+    prov = _provider()
+    manager = prov.get_manager(AID)
+    probe.hold.clear()
+    old = asyncio.ensure_future(prov._ensure_manager(AID))
+    await probe.processor_up.wait()
+    await manager.stop()
+    a = asyncio.ensure_future(manager.start())
+    b = asyncio.ensure_future(prov._ensure_manager(AID))
+    for _ in range(10):
+        await asyncio.sleep(0)
+    probe.hold.set()
+    await asyncio.gather(old, a, b)
+    assert manager._agent is not None
+    assert probe.entered == 2 and probe.peak == 1 and probe.bridge_started == 1
+
+
+@pytest.mark.asyncio
+async def test_a_stop_during_the_fresh_start_after_a_stop_still_leaves_it_stopped(probe):
+    prov = _provider()
+    manager = await prov._ensure_manager(AID)
+    await manager.stop()
+    probe.hold.clear()
+    probe.processor_up.clear()
+    fresh = asyncio.ensure_future(manager.start())
+    await probe.processor_up.wait()
+    await manager.stop()
+    probe.hold.set()
+    await fresh
+    assert manager._agent is None and manager._stop_event.is_set()
+    assert probe.bridge_started == 1          # only the first start's bridge
 
 
 @pytest.mark.asyncio

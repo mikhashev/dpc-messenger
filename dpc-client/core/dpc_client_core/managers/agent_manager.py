@@ -193,6 +193,7 @@ class DpcAgentManager:
         # see that a stop() landed while it was awaiting.
         self._start_task: Optional["asyncio.Task[None]"] = None
         self._stop_count = 0
+        self._start_task_stops = 0  # `_stop_count` when `_start_task` was launched
 
         # Eagerly load display name from config.json
         self._agent_display_name = self._load_display_name()
@@ -386,18 +387,31 @@ class DpcAgentManager:
         Callers are shielded, so one of them being cancelled does not cancel the start
         the others wait for.
         """
-        task = self._start_task
-        if task is None or task.done():
+        while True:
+            task = self._start_task
+            if task is not None and not task.done():
+                if self._start_task_stops == self._stop_count:
+                    await asyncio.shield(task)
+                    return
+                # Started before a stop(): it is going to leave the manager stopped.
+                # Wait it out (its outcome is not ours), then start afresh below.
+                await asyncio.wait({task})
+                continue
             if self._agent is not None:
                 log.warning("Agent already initialized")
                 return
+            # No older start is running now, so the stop flag of an earlier stop()
+            # can be lowered: this start builds the bridge and runs the loops.
+            self._stop_event.clear()
+            self._start_task_stops = self._stop_count
             task = asyncio.ensure_future(self._start_once())
             self._start_task = task
-        await asyncio.shield(task)
+            await asyncio.shield(task)
+            return
 
     async def _start_once(self) -> None:
         """The start itself; only `start()` calls it, never two at once."""
-        stops_before = self._stop_count
+        stops_before = self._start_task_stops
         try:
             await self._start_body(stops_before)
         except BaseException:
