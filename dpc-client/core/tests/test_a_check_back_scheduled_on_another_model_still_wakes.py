@@ -408,10 +408,14 @@ def _history(home, conv):
     return json.loads(path.read_text(encoding="utf-8"))["messages"]
 
 
-def _hhmm(minutes_ago):
-    """The time as the notice writes it: the date only when it is not today's."""
+def _hhmm(task):
+    """The task's own time as the notice writes it: the date only when it is not today's.
+
+    Read from the task, not from a second clock reading: one taken seconds later can fall in
+    the next minute, and the expected line then names a minute the task was not scheduled in.
+    """
+    at = datetime.fromisoformat(task["scheduled_at"])
     now = datetime.now(timezone.utc)
-    at = now - timedelta(minutes=minutes_ago)
     return at.strftime("%H:%M" if at.date() == now.date() else "%Y-%m-%d %H:%M")
 
 
@@ -421,7 +425,8 @@ def test_ten_minutes_is_the_named_limit():
 
 @pytest.mark.asyncio
 async def test_a_check_back_37_minutes_late_is_skipped_with_a_line_in_its_chat(managers, home):
-    path = _write_queue_file(home, _due(37, "task-late0001", _reply_telegram_chat_id="4242"))
+    task = _due(37, "task-late0001", _reply_telegram_chat_id="4242")
+    path = _write_queue_file(home, task)
     manager = managers()
     await manager.start()
     await _until(lambda: (home / ".dpc" / "conversations" / CONV / "history.json").exists(),
@@ -429,7 +434,7 @@ async def test_a_check_back_37_minutes_late_is_skipped_with_a_line_in_its_chat(m
     await asyncio.sleep(1.2)
     assert RAN == [], "an overdue task ran"
 
-    line = f"A check_back scheduled for {_hhmm(37)} UTC was skipped: it was 37 min overdue."
+    line = f"A check_back scheduled for {_hhmm(task)} UTC was skipped: it was 37 min overdue."
     records = _history(home, CONV)
     assert [r["role"] for r in records] == ["user", "assistant"], records
     assert records[0]["content"] == "see if the render is done"
@@ -448,7 +453,8 @@ async def test_a_check_back_37_minutes_late_is_skipped_with_a_line_in_its_chat(m
 
 @pytest.mark.asyncio
 async def test_an_overdue_group_task_posts_its_line_into_the_group(managers, home):
-    _write_queue_file(home, _due(25, "task-late0002", task_type="reminder", conv=GROUP))
+    task = _due(25, "task-late0002", task_type="reminder", conv=GROUP)
+    _write_queue_file(home, task)
     manager = managers()
     await manager.start()
     send = manager.service.send_group_agent_message
@@ -456,7 +462,7 @@ async def test_an_overdue_group_task_posts_its_line_into_the_group(managers, hom
     assert RAN == []
     kwargs = send.await_args.kwargs
     assert kwargs["group_id"] == GROUP and kwargs["agent_name"] == "Forge"
-    assert kwargs["text"] == (f"A reminder scheduled for {_hhmm(25)} UTC was skipped: it was 25 min "
+    assert kwargs["text"] == (f"A reminder scheduled for {_hhmm(task)} UTC was skipped: it was 25 min "
                               f"overdue. It said: «see if the render is done»")
     assert not (home / ".dpc" / "conversations" / GROUP).exists()
 
