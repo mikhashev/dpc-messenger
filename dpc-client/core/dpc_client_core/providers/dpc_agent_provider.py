@@ -188,7 +188,7 @@ class DpcAgentProvider(AIProvider):
         if agent_id:
             manager = self.get_manager(agent_id)
             # Ensure the manager is started (lazy initialization)
-            if manager._agent is None:
+            if manager._agent is None or manager.is_starting():
                 skip_flag = getattr(self._service, "skip_knowledge_index", False) if self._service else False
                 if skip_flag:
                     logger.info(
@@ -201,6 +201,9 @@ class DpcAgentProvider(AIProvider):
 
         # FALLBACK: Use legacy single manager for backwards compatibility
         if self._manager is not None:
+            # A second caller during the first start waits for it (start() is single-flight).
+            if self._manager._agent is None or self._manager.is_starting():
+                await self._manager.start()
             return self._manager
 
         if self._service is None:

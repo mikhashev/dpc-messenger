@@ -186,6 +186,14 @@ class DpcAgentManager:
 
         self._memory_indexes_initialized = False
 
+        # The start in flight, shared by every caller: `start()` assigns `_agent` before
+        # its first await, so `_agent` set does not mean the task processor, the memory
+        # indexes and the Telegram bridge are up. Whoever arrives during a start awaits
+        # this task instead of reading a half-started manager. `_stop_count` lets a start
+        # see that a stop() landed while it was awaiting.
+        self._start_task: Optional["asyncio.Task[None]"] = None
+        self._stop_count = 0
+
         # Eagerly load display name from config.json
         self._agent_display_name = self._load_display_name()
 
@@ -364,11 +372,51 @@ class DpcAgentManager:
         if telegram_chat_id:
             await self._deliver_telegram_result(telegram_chat_id, text)
 
+    def is_starting(self) -> bool:
+        """True while a start is in flight (the agent object may already exist)."""
+        task = self._start_task
+        return task is not None and not task.done()
+
     async def start(self) -> None:
-        """Initialize the agent and Telegram bridge."""
-        if self._agent is not None:
-            log.warning("Agent already initialized")
-            return
+        """Initialize the agent and Telegram bridge; one start at a time.
+
+        A caller arriving while a start runs waits for that start and returns when it
+        has finished (or raises what it raised). A start that failed is not kept: the
+        next caller starts again. An agent that is switched off returns without one.
+        Callers are shielded, so one of them being cancelled does not cancel the start
+        the others wait for.
+        """
+        task = self._start_task
+        if task is None or task.done():
+            if self._agent is not None:
+                log.warning("Agent already initialized")
+                return
+            task = asyncio.ensure_future(self._start_once())
+            self._start_task = task
+        await asyncio.shield(task)
+
+    async def _start_once(self) -> None:
+        """The start itself; only `start()` calls it, never two at once."""
+        stops_before = self._stop_count
+        try:
+            await self._start_body(stops_before)
+        except BaseException:
+            # A half-built agent must not pass for a started one on the next call.
+            if self._stop_count == stops_before and self._agent is not None:
+                try:
+                    self._agent.stop_task_processor()
+                except Exception:
+                    pass
+                self._agent = None
+            raise
+        if self._stop_count != stops_before:
+            # stop() landed while this start was awaiting: leave the manager stopped.
+            if self._agent is not None:
+                self._agent.stop_task_processor()
+                self._agent = None
+            await self._stop_telegram_bridge()
+
+    async def _start_body(self, stops_before: int) -> None:
 
         # Check if agent is enabled: per-agent profile overrides global dpc_agent setting
         _per_agent_enabled = (
@@ -407,7 +455,7 @@ class DpcAgentManager:
             raise RuntimeError("CoreService does not have llm_manager")
 
         # Create agent with firewall for tool control
-        self._agent = DpcAgent(
+        agent = self._agent = DpcAgent(
             llm_manager=llm_manager,
             config=agent_config,
             agent_root=self.agent_root,
@@ -421,15 +469,15 @@ class DpcAgentManager:
         # The one processor runs every task of this agent root, each on the agent
         # object it was scheduled through; a per-alias agent built before this
         # start takes this queue now.
-        self._agent._task_agent_for = self._agent_for_task
-        self._agent._task_notice_fn = self._post_task_notice
-        self._agent._unbacked_claim_notes = self._previous_answer_notes()
+        agent._task_agent_for = self._agent_for_task
+        agent._task_notice_fn = self._post_task_notice
+        agent._unbacked_claim_notes = self._previous_answer_notes()
         for alias, cached in self._agents.items():
             self._wire_alias_agent(cached, alias)
 
         # Start task processor if enabled
         if agent_config.enable_task_queue:
-            await self._agent.start_task_processor()
+            await agent.start_task_processor()
             log.info("Task processor started")
 
         if getattr(self.service, "skip_knowledge_index", False):
@@ -443,12 +491,14 @@ class DpcAgentManager:
 
         # Initialize Telegram bridge for agent notifications
         await self._start_telegram_bridge()
+        if self._stop_count != stops_before:
+            return  # stopped meanwhile; _start_once leaves the manager stopped
 
         # Wire Telegram send-back so scheduled tasks can deliver their results
-        self._agent._telegram_send_fn = self._deliver_telegram_result
+        agent._telegram_send_fn = self._deliver_telegram_result
 
         # Wire the same live activity a chat turn shows into scheduled task runs
-        self._agent._task_progress_scope = self._task_progress_scope
+        agent._task_progress_scope = self._task_progress_scope
 
         # Check for unconsumed morning brief from sleep pipeline (ADR-014)
         try:
@@ -1055,7 +1105,7 @@ class DpcAgentManager:
         Returns:
             self (for method chaining)
         """
-        if self._agent is None:
+        if self._agent is None or self.is_starting():
             await self.start()
         return self
 
@@ -1281,6 +1331,7 @@ class DpcAgentManager:
     async def stop(self) -> None:
         """Shutdown the agent and Telegram bridge."""
         self._stop_event.set()
+        self._stop_count += 1
         # Stop Telegram bridge first; set above, the event keeps a start in progress
         # from building one after this.
         await self._stop_telegram_bridge()
