@@ -8,7 +8,7 @@
   import { get } from 'svelte/store';
   import { untrack } from 'svelte';
   import { consumeEvent } from '$lib/utils/consumeEvent';
-  import { mapBackendMessage, dedupeMessagesById, formatDedupeDrop } from '$lib/utils/messageMapper';
+  import { mapBackendMessage, foreignRecordName, dedupeMessagesById, formatDedupeDrop } from '$lib/utils/messageMapper';
   import { HISTORY_PAGE_LIMIT, readerIsAtBottom, recordPageReload, storedMessageCount } from '$lib/utils/historyPaging';
   import {
     historyRestored,
@@ -83,7 +83,7 @@
             fallbackSender: isLocalHuman ? 'user' : (msg.sender_node_id || conversationId),
             fallbackSenderName: isLocalHuman
               ? (msg.sender_name || 'You')
-              : (msg.sender_name || getPeerDisplayName(msg.sender_node_id || conversationId)),
+              : foreignRecordName(msg.sender_name, getPeerDisplayName(msg.sender_node_id || conversationId)),
             index,
             totalCount: incoming.length,
             previousTimestamp,
@@ -166,7 +166,7 @@
                 const isLocalHuman = !isAgent && (!msg.sender_node_id || msg.sender_node_id === selfNodeId);
                 const mapped = mapBackendMessage(msg, {
                   fallbackSender: isLocalHuman ? 'user' : (msg.sender_node_id || msg.node_id || syncedGroupId),
-                  fallbackSenderName: isLocalHuman ? 'You' : (msg.sender_name || getPeerDisplayName(msg.sender_node_id || syncedGroupId)),
+                  fallbackSenderName: isLocalHuman ? 'You' : foreignRecordName(msg.sender_name, getPeerDisplayName(msg.sender_node_id || syncedGroupId)),
                   index,
                   totalCount: response.messages.length,
                   previousTimestamp,

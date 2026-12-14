@@ -6,7 +6,7 @@
 <script lang="ts">
   import type { Writable } from 'svelte/store';
   import { connectionStatus, sendCommand, loadRejectedRecords } from '$lib/coreService';
-  import { mapBackendMessage, dedupeMessagesById, formatDedupeDrop, isLocalHumanRecord } from '$lib/utils/messageMapper';
+  import { mapBackendMessage, foreignRecordName, dedupeMessagesById, formatDedupeDrop, isLocalHumanRecord } from '$lib/utils/messageMapper';
   import { mergeBackfillWithLive, unconfirmedUserBubbles } from '$lib/utils/liveMessageIdentity';
   import { isAIChatId, legacyImportPending } from '$lib/utils/aiChatStore';
   import { HISTORY_PAGE_LIMIT, historyPagers, setPager, pageFacts, unloadedOlderCount, storedMessageCount, oldestRecordId, prependOlderPage, stopPagerUntilReopen, forgetPagerOnReopen, placeholdersOnly } from '$lib/utils/historyPaging';
@@ -83,7 +83,12 @@
       // answer gets, named by the record's "AI (model)" when it has one.
       const aiAnswer = isAIChatId(reqChatId) && msg.role === 'assistant';
       const fallbackSender = aiAnswer ? 'ai' : (msg.sender_node_id || (msg.role === 'user' ? 'user' : reqChatId));
-      const fallbackName = aiAnswer ? (msg.sender_name || '') : (msg.sender_name || (msg.role === 'user' ? 'You' : getPeerDisplayName(reqChatId)));
+      // A peer's record stored under "You" (its own node's word for its
+      // outgoing messages) is not this node's person: name the peer.
+      const peerRecord = reqChatId.startsWith('dpc-node-') && !!msg.sender_node_id && msg.sender_node_id !== selfNodeId;
+      const fallbackName = aiAnswer ? (msg.sender_name || '')
+        : peerRecord ? foreignRecordName(msg.sender_name, getPeerDisplayName(msg.sender_node_id))
+        : (msg.sender_name || (msg.role === 'user' ? 'You' : getPeerDisplayName(reqChatId)));
       const mapped = mapBackendMessage(msg, {
         fallbackSender,
         fallbackSenderName: fallbackName,

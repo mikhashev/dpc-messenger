@@ -39,6 +39,8 @@ export interface SenderIdentityOptions {
     agentSelfId: string;
     agentSelfName?: string;
     selfNodeId?: string;
+    /** The peer's display name, for a record of theirs stored under "You" */
+    peerName?: string;
 }
 
 interface LocalCachedFields {
@@ -62,6 +64,19 @@ interface MapOptions {
      * the closest thing to a true time an undated record has.
      */
     previousTimestamp?: number;
+}
+
+/**
+ * The name a record from ANOTHER node is drawn under. "You" is a word of the
+ * node that stored the record (an outgoing one-to-one record is stored as
+ * "You"), so once the record has crossed to a peer in a history restore it
+ * would label the peer's own words "You". For a foreign record a stored "You"
+ * (any case, padded or not) is no name: `fallback` stands in, as it does for an
+ * empty one.
+ */
+export function foreignRecordName(storedName: string | null | undefined, fallback: string): string {
+    const name = (storedName || '').trim();
+    return !name || name.toLowerCase() === 'you' ? fallback : (storedName as string);
 }
 
 /**
@@ -101,7 +116,7 @@ export function resolveSenderIdentity(
     }
     return {
         sender: msg.sender_node_id,
-        senderName: msg.sender_name || msg.sender_node_id,
+        senderName: foreignRecordName(msg.sender_name, opts.peerName || msg.sender_node_id),
         isAgent: msg.sender_type === 'agent' || !!msg.is_agent,
     };
 }

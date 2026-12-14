@@ -3834,6 +3834,18 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 self.participants[1]["name"] if len(self.participants) > 1 else "Peer"
             )
 
+            # "You" is the exporting node's word for its own person; on the
+            # extraction buffers it would credit the peer's words to "You".
+            # Only the buffer copy is renamed: the stored record keeps the name
+            # it was signed under (sender_name is inside the preimage).
+            if (str(sender_name).strip().lower() == "you"
+                    and sender_node_id != self._local_node_id()):
+                sender_name = next(
+                    (p.get("name") for p in self.participants
+                     if p.get("node_id") == sender_node_id and p.get("name")),
+                    sender_node_id,
+                )
+
             # Create Message object (same as add_message() does)
             message_obj = Message(
                 message_id=str(uuid.uuid4()),
