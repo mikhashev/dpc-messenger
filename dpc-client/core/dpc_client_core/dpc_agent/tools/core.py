@@ -422,18 +422,26 @@ def glued_chat_file(ctx: ToolContext, path: str) -> Optional[str]:
     The marker says to pass that path as written; a model still glues its own folder in
     front of it, and the file was "not found" (Forge, 2026-12-11 and 12-12). Such a path is
     read as its tail, through sandbox_or_chat_file and its gate. None when the path is
-    relative, lies outside the agent's folder, has no such tail, or exists as given."""
+    relative, lies outside the agent's folder, has no such tail, or exists as given.
+
+    Either separator: on Linux and macOS a backslash is an ordinary file-name character, so
+    `<agent folder>\\conversations\\...` is one long name beside the folder, not a path in it;
+    the tail is looked for again with the backslashes read as separators (the tail still
+    goes through the chat-file gate, so nothing outside the agent's chats opens this way)."""
     import os
     from .registry import names_chat_files
     if not os.path.isabs(path):
         return None
     given = Path(path).expanduser()
-    try:
-        tail = given.relative_to(Path(ctx.agent_root)).as_posix()
-    except ValueError:
+    if given.exists():
         return None
-    if names_chat_files(tail) and not given.exists():
-        return tail
+    root = Path(ctx.agent_root)
+    for spelling in dict.fromkeys((path, path.replace("\\", "/"))):
+        try:
+            tail = Path(spelling).expanduser().relative_to(root).as_posix()
+        except ValueError:
+            continue
+        return tail if names_chat_files(tail) else None
     return None
 
 

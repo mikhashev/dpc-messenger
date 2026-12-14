@@ -317,6 +317,14 @@ def test_a_glued_file_path_opens_with_either_separator_and_extended_reads_off(wo
     assert read_file(_ctx(world), glued) == f"NOTE OF {GROUP_DIR}"
 
 
+@pytest.mark.parametrize("sep", ["\\", "/"], ids=["backslashes", "slashes"])
+def test_a_glued_path_in_either_spelling_still_meets_the_chat_gate(world, sep):
+    """Reading backslashes as separators (for Linux and macOS) opens no chat the agent is not in."""
+    glued = str(world.root) + sep + sep.join(["conversations", STRANGER_DIR, "files", "note.txt"])
+    answer = read_file(_ctx(world), glued)
+    assert "NOTE OF" not in answer and "Access denied" in answer
+
+
 def test_a_glued_path_to_a_chat_the_agent_is_not_in_is_refused_as_written(world):
     ctx = _ctx(world)
     answer = read_file(ctx, str(world.root / "conversations" / STRANGER_DIR / "files" / "note.txt"))
