@@ -61,8 +61,13 @@ def test_the_message_hook_refuses_a_denylisted_name_and_passes_without_it(tmp_pa
     msg = tmp_path / "msg"
     msg.write_text("fix: a thing\n\nHeard on The Example Band.\n", encoding="utf-8")
     assert message_hook.main(["x", str(msg)]) == 1
-    msg.write_text("fix: a thing\n\nHeard on a sung track.\n# The Example Band\n", encoding="utf-8")
+    # Git's own template block (three or more trailing `#` lines) is not stored, so a name
+    # there passes; a lone `#` line is stored with -m or -F, so it is checked like the rest.
+    msg.write_text("fix: a thing\n\nHeard on a sung track.\n\n# The Example Band\n#\n"
+                   "# On branch dev\n", encoding="utf-8")
     assert message_hook.main(["x", str(msg)]) == 0
+    msg.write_text("fix: a thing\n\nHeard on a sung track.\n# The Example Band\n", encoding="utf-8")
+    assert message_hook.main(["x", str(msg)]) == 1
 
 
 def test_a_long_body_is_counted_without_its_trailer():
