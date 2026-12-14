@@ -825,13 +825,17 @@ async def test_two_peers_asking_together_get_one_call_and_one_busy(tmp_path, mon
     await asyncio.gather(coord.handle_music_call_request(PEER, _request(request_id="call-p")),
                          coord.handle_music_call_request(OTHER, _request(request_id="call-o")))
     statuses = [c[0][1]["payload"] for c in svc.p2p_manager.send_message_to_peer.call_args_list]
-    assert served == [PEER]
-    assert statuses == [{"request_id": "call-o", "status": "busy", "error": MUSIC_BUSY_TEXT}]
+    # Which of the two wins is whichever rebuild thread comes back first: nothing promises
+    # the order (on Linux CI the second one often wins). One call, one busy, either way.
+    assert len(served) == 1 and served[0] in (PEER, OTHER)
+    winner = served[0]
+    loser, loser_request = (OTHER, "call-o") if winner == PEER else (PEER, "call-p")
+    assert statuses == [{"request_id": loser_request, "status": "busy", "error": MUSIC_BUSY_TEXT}]
     assert coord._music_calls_in == {}
 
-    # In turn, after the first has ended: the second is served.
-    await coord.handle_music_call_request(OTHER, _request(request_id="call-o2"))
-    assert served == [PEER, OTHER]
+    # In turn, after the first has ended: the one that was told busy is served.
+    await coord.handle_music_call_request(loser, _request(request_id="call-again"))
+    assert served == [winner, loser]
 
 
 class _EngineStoppedUnderTheCall:
