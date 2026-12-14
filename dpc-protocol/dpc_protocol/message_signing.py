@@ -30,16 +30,24 @@ keeps the audit trail bound to its author while the calls stay on the node that
 ran them. v1 records keep verifying under the old rule for good — the version
 tag opens the preimage precisely so both can be read.
 
+**v3 appends `mention_depth`.** A peer's agent post may wake an agent on the
+receiving node only while its `mention_depth` is below the bound
+(specs/dptp_v1.md §4.3), so a relay that could lower the number would lift the
+bound. v1 and v2 records keep verifying under their own field sets.
+
 See specs/dptp_v1.md §4.1.
 """
 
+import base64
 import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-PREIMAGE_VERSION = "dptp-msg-v2"
-LEGACY_PREIMAGE_VERSIONS = ("dptp-msg-v1",)
+PREIMAGE_VERSION = "dptp-msg-v3"
+# Oldest first: a record that carries no version tag is read as v1, and the
+# callers take that default from index 0.
+LEGACY_PREIMAGE_VERSIONS = ("dptp-msg-v1", "dptp-msg-v2")
 
 __all__ = [
     "PREIMAGE_VERSION",
@@ -50,7 +58,26 @@ __all__ = [
     "VOTE_PREIMAGE_VERSION",
     "vote_preimage",
     "vote_content_hash",
+    "GOSSIP_PREIMAGE_VERSION",
+    "gossip_preimage",
+    "gossip_content_hash",
+    "HELLO_PREIMAGE_VERSION",
+    "hello_preimage",
+    "hello_content_hash",
+    "FILE_PREIMAGE_VERSION",
+    "file_preimage",
+    "file_content_hash",
 ]
+
+
+def _length_prefixed(fields) -> bytes:
+    """``len(bytes) + ":" + bytes`` for each field, in order — see the module doc."""
+    out = bytearray()
+    for field in fields:
+        encoded = field.encode("utf-8")
+        out += f"{len(encoded)}:".encode("utf-8")
+        out += encoded
+    return bytes(out)
 
 
 def _canonical_timestamp(timestamp: Optional[str]) -> str:
@@ -99,6 +126,25 @@ def digest_of_tool_calls(tool_calls: Any) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _canonical_depth(value: Any) -> str:
+    """`mention_depth`, spelled one way: empty for 0 or absent, decimal otherwise.
+
+    Absent and 0 mean the same thing — no cross-node agent mention behind the
+    post — so they hash the same, as an empty tool-call list does. A value
+    that is not a whole number is covered verbatim rather than dropped, as the
+    timestamp is.
+    """
+    if value is None or value == "":
+        return ""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return "" if value == 0 else str(value)
+    text = str(value).strip()
+    if text.lstrip("-").isdigit():
+        number = int(text)
+        return "" if number == 0 else str(number)
+    return str(value)
+
+
 def message_preimage(
     *,
     conversation_id: Optional[str],
@@ -111,6 +157,7 @@ def message_preimage(
     content: str = "",
     tool_calls: Any = None,
     tool_calls_digest: Optional[str] = None,
+    mention_depth: Any = None,
     version: str = PREIMAGE_VERSION,
 ) -> bytes:
     """Build the exact bytes a message signature covers.
@@ -145,13 +192,12 @@ def message_preimage(
         content or "",
         last,
     ]
+    if version not in LEGACY_PREIMAGE_VERSIONS:
+        # v3: the anti-loop count is inside the signature, so a relay cannot
+        # lower it to wake an agent the author's post may not wake.
+        fields.append(_canonical_depth(mention_depth))
 
-    out = bytearray()
-    for field in fields:
-        encoded = field.encode("utf-8")
-        out += f"{len(encoded)}:".encode("utf-8")
-        out += encoded
-    return bytes(out)
+    return _length_prefixed(fields)
 
 
 def message_content_hash(**fields: Any) -> str:
@@ -214,14 +260,153 @@ def vote_preimage(
         _canonical_timestamp(timestamp),
     ]
 
-    out = bytearray()
-    for field in fields:
-        encoded = field.encode("utf-8")
-        out += f"{len(encoded)}:".encode("utf-8")
-        out += encoded
-    return bytes(out)
+    return _length_prefixed(fields)
 
 
 def vote_content_hash(**fields: Any) -> str:
     """SHA256 of the canonical vote preimage, hex — the value that gets signed."""
     return hashlib.sha256(vote_preimage(**fields)).hexdigest()
+
+
+GOSSIP_PREIMAGE_VERSION = "dptp-gossip-v1"
+
+
+def gossip_preimage(
+    *,
+    message_id: Optional[str],
+    source: Optional[str],
+    destination: Optional[str],
+    payload: Any,
+    max_hops: Any,
+    created_at: Any,
+    ttl: Any,
+    priority: Optional[str],
+    vector_clock: Any,
+) -> bytes:
+    """The exact bytes a GOSSIP_MESSAGE origin signature covers.
+
+    Every field the author fixes when it creates the message. `hops` and
+    `already_forwarded` are left out because each relay rewrites them; a relay
+    can therefore reset them, which is bounded by the signed `created_at` + `ttl`
+    and by the receiver's deduplication on `message_id`.
+
+    Numbers go through the canonical JSON so an int stays an int and a float
+    keeps its JSON spelling on both ends. Own version tag, like the vote.
+    """
+    fields = [
+        GOSSIP_PREIMAGE_VERSION,
+        message_id or "",
+        source or "",
+        destination or "",
+        _canonical_json(payload),
+        _canonical_json(max_hops),
+        _canonical_json(created_at),
+        _canonical_json(ttl),
+        priority or "",
+        _canonical_json(vector_clock),
+    ]
+    return _length_prefixed(fields)
+
+
+def gossip_content_hash(**fields: Any) -> str:
+    """SHA256 of the canonical gossip preimage, hex — the value that gets signed."""
+    return hashlib.sha256(gossip_preimage(**fields)).hexdigest()
+
+
+HELLO_PREIMAGE_VERSION = "dptp-hello-v1"
+
+
+def hello_preimage(
+    *,
+    nonce: bytes,
+    listener_node_id: Optional[str],
+    dialer_node_id: Optional[str],
+) -> bytes:
+    """The exact bytes a direct-TLS HELLO signature covers.
+
+    Both node ids are inside, so a signature made for one listener does not
+    verify at another, and the own tag keeps a HELLO hash from ever equalling a
+    message, vote or gossip hash signed with the same key. The nonce is in the
+    base64 spelling the wire carries.
+    """
+    fields = [
+        HELLO_PREIMAGE_VERSION,
+        base64.b64encode(nonce).decode("ascii"),
+        listener_node_id or "",
+        dialer_node_id or "",
+    ]
+    return _length_prefixed(fields)
+
+
+def hello_content_hash(**fields: Any) -> str:
+    """SHA256 of the canonical HELLO preimage, hex — the value that gets signed."""
+    return hashlib.sha256(hello_preimage(**fields)).hexdigest()
+
+
+FILE_PREIMAGE_VERSION = "dptp-file-v1"
+
+
+def _canonical_count(value: Any) -> str:
+    """A size in decimal; anything that is not a whole number is covered as written."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return "" if value is None else str(value)
+
+
+def file_preimage(
+    *,
+    conversation_id: Optional[str],
+    message_id: Optional[str],
+    sender_node_id: Optional[str],
+    size_bytes: Any,
+    chunk_size: Any,
+    hash: Optional[str],
+    chunks_hash: Optional[str],
+    filename: Optional[str],
+    mime_type: Optional[str],
+) -> bytes:
+    """The exact bytes a file description signature covers (ADR-047 §2, phase 1).
+
+    The author binds what a file is to its key: the bytes (`hash`, the
+    whole-file SHA-256, lowercase hex with no `sha256:` prefix), its chunks
+    (`chunks_hash`, the SHA-256 of the 32-byte SHA-256 digests of every
+    `chunk_size` slice, in order), and the name and MIME type the receiver
+    shows and opens it by. A second source or a relay that changes any of them
+    breaks the signature.
+
+    `conversation_id` (the group id, or for a one-to-one file the recipient's
+    node id) and `message_id` (the author's record id) are inside so a
+    description cannot be replayed into another chat. The conversation never
+    travels with the description: each verifier recomputes it from its own
+    state, as §4.2 rule 5 asks of a message.
+
+    `created_at` is left out on purpose: the record's own signed timestamp
+    dates the file, and the content never changes, so there is no freshness to
+    check (decision M1 of the phase 1 design, pending Mike).
+
+    `filename` is the author's string as carried on the offer, never re-read
+    from a disk: macOS NFD names, a trailing dot Windows drops and case-folding
+    volumes would otherwise change the bytes between platforms.
+
+    Own version tag, first: `node.key` also signs messages, votes, gossip,
+    commits and HELLOs, and the tag keeps a file signature from standing for
+    any of them.
+    """
+    fields = [
+        FILE_PREIMAGE_VERSION,
+        conversation_id or "",
+        message_id or "",
+        sender_node_id or "",
+        _canonical_count(size_bytes),
+        _canonical_count(chunk_size),
+        hash or "",
+        chunks_hash or "",
+        filename or "",
+        mime_type or "",
+    ]
+    return _length_prefixed(fields)
+
+
+def file_content_hash(**fields: Any) -> str:
+    """SHA256 of the canonical file preimage, hex — the value that gets signed."""
+    return hashlib.sha256(file_preimage(**fields)).hexdigest()

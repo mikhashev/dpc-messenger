@@ -29,7 +29,7 @@ def test_default_base_url_and_registration_shape():
     p = _make()
     assert DEEPSEEK_DEFAULT_BASE_URL == "https://api.deepseek.com"
     assert p.supports_thinking() is True
-    assert p.supports_vision() is False  # DeepSeek V4 text models are not multimodal
+    assert p.supports_vision() is True  # Flash reads images; Pro does not (see the vision test file)
     assert str(p.client.base_url).rstrip("/") == DEEPSEEK_DEFAULT_BASE_URL
 
 
@@ -229,6 +229,8 @@ async def test_generate_with_tools_maps_response_to_contract():
         # Thinking is on and no rung was named, by the call or by the alias:
         # the vendor's own default ran, and no word describes it.
         "served_effort": None,
+        # The double's choice names no stop word; the ceiling is the request's.
+        "max_tokens": 8192,
     }
     assert len(result["tool_calls_raw"]) == 1
     tc = result["tool_calls_raw"][0]
@@ -680,7 +682,7 @@ async def test_a_retried_stream_delivers_each_token_exactly_once(monkeypatch):
 @pytest.mark.asyncio
 async def test_the_plain_path_sends_the_callers_effort_and_not_the_alias_ceiling():
     """`_build_extra_body()` was called with no argument here while the tools path
-    passed one, so sleep, knowledge extraction and Local AI Chat could only ever
+    passed one, so sleep, knowledge extraction and the default AI Chat could only ever
     run at the alias default — max on both live aliases when it was measured, over
     118 plain calls. The label was read from the same body and was therefore
     honest, which is why nothing looked wrong."""
@@ -809,9 +811,9 @@ def test_a_text_only_conversation_converts_exactly_as_it_did_before_images_were_
 
 @pytest.mark.asyncio
 async def test_deepseek_refuses_an_image_by_name_rather_than_answering_as_if_none_were_sent():
-    """V4 is text-only. The copy this replaced dropped the block and sent the
-    question on, and the answer came back about a picture nobody showed it."""
-    p = _make()
+    """Pro is text-only until tested. The copy this replaced dropped the block and
+    sent the question on, and the answer came back about a picture nobody showed it."""
+    p = _make({"model": "deepseek-v4-pro"})
     p.client.chat.completions.create = AsyncMock()
 
     with pytest.raises(ValueError) as refused:

@@ -7,6 +7,8 @@
     "personal.json:profile.description": "allow"
   },
 
+  "blocked_nodes": [],
+
   "node_groups": {
     "_comment": "Define which nodes belong to which groups for easier permission management",
     "colleagues": ["dpc-node-alice-123", "dpc-node-bob-456"],
@@ -28,8 +30,6 @@
       "_comment": "Work mode - Access work files + hardware specs for dev assistance",
       "@work:*": "allow",
       "@personal:*": "deny",
-      "personal.json:knowledge.work_projects.*": "allow",
-      "personal.json:knowledge.professional_skills.*": "allow",
       "device_context.json:hardware.gpu.*": "allow",
       "device_context.json:hardware.cpu.*": "allow",
       "device_context.json:software.dev_tools.*": "allow",
@@ -52,7 +52,6 @@
     },
     "research": {
       "_comment": "Research mode - Full hardware access for performance optimization queries",
-      "personal.json:knowledge.technical_interests.*": "allow",
       "device_context.json:*": "allow"
     }
   },
@@ -124,8 +123,23 @@
     "allowed_models": ["openai/whisper-large-v3", "openai/whisper-medium", "openai/whisper-small"]
   },
 
+  "music": {
+    "_comment": "Music Sharing (ADR-054) - Which music steps peers may run on your engines. Off by default; the allow-lists are the consent and blocked_nodes wins over them. steps and adapters: empty = none; voice adapters are for local listening only.",
+    "enabled": false,
+    "allow_nodes": ["dpc-node-alice-123"],
+    "allow_groups": ["friends"],
+    "steps": ["yue2.synth", "acestep.generate"],
+    "adapters": [],
+    "peer_wait_s": 1800
+  },
+
   "file_transfer": {
-    "_comment": "File Transfer Permissions - Controls who can send/receive files with you",
+    "_comment": "File Transfer Permissions - Controls who can send/receive files with you. Order: node entry, then the sender's first group with an entry, then proved_connection (a peer on a direct TLS connection: it proved the key of its node id, which does not mean you know it; allow, ask or deny, ask by default), else you are asked on the first offer",
+    "proved_connection": {
+      "file_transfer.allow": "ask",
+      "file_transfer.max_size_mb": 1000,
+      "file_transfer.allowed_mime_types": ["*"]
+    },
     "groups": {
       "friends": {
         "file_transfer.allow": "allow",
@@ -157,7 +171,7 @@
     "auto_accept_threshold_mb": 25,
     "allowed_sources": ["clipboard", "file", "camera"],
     "max_size_mb": 100,
-    "save_screenshots_to_disk": false
+    "save_screenshots_to_disk": true
   },
 
   "notifications": {
@@ -181,7 +195,7 @@
     "enabled": true,
     "personal_context_access": true,
     "device_context_access": true,
-    "human_knowledge_access": true,
+    "human_knowledge_access": false,
     "tools": {
       "_comment": "Enable/disable individual tools. True=allowed, False=blocked",
       "read_file": true,

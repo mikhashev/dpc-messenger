@@ -38,6 +38,8 @@ from datetime import datetime, timezone
 if TYPE_CHECKING:
     from ..service import CoreService
 
+from ..action_ledger import record_and_log
+
 logger = logging.getLogger(__name__)
 
 
@@ -359,7 +361,13 @@ class TelegramBotManager:
                         _lg.addFilter(self._network_filter)
 
                     self._running = True
-                    await self.application.updater.start_polling(drop_pending_updates=drop_updates)
+                    from ._telegram_conflict import make_polling_error_callback
+                    await self.application.updater.start_polling(
+                        drop_pending_updates=drop_updates,
+                        error_callback=make_polling_error_callback(
+                            lambda: self.application.bot.username, "owner bot"
+                        ),
+                    )
                     logger.info(f"Telegram bot started (polling mode, drop_updates={drop_updates})")
 
                 # Start outgoing message sender task
@@ -380,9 +388,10 @@ class TelegramBotManager:
                 await self._broadcast_error_event("Library Missing", error_msg)
                 raise
 
-            except InvalidToken as e:
+            except InvalidToken:
                 self._running = False
-                logger.error(f"Invalid Telegram bot token: {e}", exc_info=True)
+                # Not the exception: python-telegram-bot quotes the token in its text.
+                logger.error("Invalid Telegram bot token: Telegram rejected it")
                 error_msg = (
                     "Your Telegram bot token is invalid or expired. "
                     "Please regenerate it in BotFather and update config.ini."
@@ -484,7 +493,16 @@ class TelegramBotManager:
             return False
 
         if not skip_whitelist_check and not self.is_allowed(chat_id):
-            logger.warning(f"Cannot send to chat_id {chat_id}: not in whitelist")
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_message",
+                target=f"chat:{chat_id}",
+                outcome="denied",
+                reason="chat_not_allowed",
+            )
             return False
 
         try:
@@ -498,6 +516,16 @@ class TelegramBotManager:
             })
             return True
         except Exception as e:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_message",
+                target=f"chat:{chat_id}",
+                outcome="error",
+                reason=type(e).__name__,
+            )
             logger.error(f"Failed to queue message: {e}", exc_info=True)
             return False
 
@@ -525,7 +553,16 @@ class TelegramBotManager:
             return False
 
         if not self.is_allowed(chat_id):
-            logger.warning(f"Cannot send to chat_id {chat_id}: not in whitelist")
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_voice",
+                target=f"chat:{chat_id}",
+                outcome="denied",
+                reason="chat_not_allowed",
+            )
             return False
 
         if not file_path.exists():
@@ -543,6 +580,16 @@ class TelegramBotManager:
             })
             return True
         except Exception as e:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_voice",
+                target=f"chat:{chat_id}",
+                outcome="error",
+                reason=type(e).__name__,
+            )
             logger.error(f"Failed to queue voice: {e}", exc_info=True)
             return False
 
@@ -568,7 +615,16 @@ class TelegramBotManager:
             return False
 
         if not self.is_allowed(chat_id):
-            logger.warning(f"Cannot send to chat_id {chat_id}: not in whitelist")
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_photo",
+                target=f"chat:{chat_id}",
+                outcome="denied",
+                reason="chat_not_allowed",
+            )
             return False
 
         if not file_path.exists():
@@ -584,6 +640,16 @@ class TelegramBotManager:
             })
             return True
         except Exception as e:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_photo",
+                target=f"chat:{chat_id}",
+                outcome="error",
+                reason=type(e).__name__,
+            )
             logger.error(f"Failed to queue photo: {e}", exc_info=True)
             return False
 
@@ -609,7 +675,16 @@ class TelegramBotManager:
             return False
 
         if not self.is_allowed(chat_id):
-            logger.warning(f"Cannot send to chat_id {chat_id}: not in whitelist")
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_document",
+                target=f"chat:{chat_id}",
+                outcome="denied",
+                reason="chat_not_allowed",
+            )
             return False
 
         if not file_path.exists():
@@ -625,6 +700,16 @@ class TelegramBotManager:
             })
             return True
         except Exception as e:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who="system",
+                surface="telegram",
+                action="send_document",
+                target=f"chat:{chat_id}",
+                outcome="error",
+                reason=type(e).__name__,
+            )
             logger.error(f"Failed to queue document: {e}", exc_info=True)
             return False
 
@@ -755,47 +840,59 @@ class TelegramBotManager:
     async def _send_text_message(self, msg: Dict[str, Any]):
         """Send a text message via Telegram Bot API.
 
-        Handles long messages by splitting them into multiple parts.
-        Telegram has a 4096 character limit per message.
+        Handles long messages by splitting them into multiple parts (4096 is
+        Telegram's limit); HTML is split with its tags closed and reopened at
+        each cut. A part Telegram refuses to parse is sent again as plain
+        text, so a markup mistake costs the formatting, not the message.
         """
         try:
             from telegram import Bot
+            from telegram.error import BadRequest
+            from ..telegram_format import html_to_plain, split_telegram_html
 
             bot: Bot = self.application.bot
             text = msg["text"]
+            parse_mode = msg.get("parse_mode")
 
-            # Check if message needs splitting
-            if len(text) > TELEGRAM_MESSAGE_MAX_LENGTH:
+            if parse_mode and str(parse_mode).upper() == "HTML":
+                chunks = split_telegram_html(text, TELEGRAM_MESSAGE_MAX_LENGTH - 20)
+            elif len(text) > TELEGRAM_MESSAGE_MAX_LENGTH:
                 chunks = self._split_long_message(text, TELEGRAM_MESSAGE_MAX_LENGTH)
+            else:
+                chunks = [text]
+            if len(chunks) > 1:
                 logger.info(
                     f"Splitting message into {len(chunks)} parts "
                     f"(original: {len(text)} chars)"
                 )
 
-                # Send each chunk with part indicator
-                for i, chunk in enumerate(chunks, 1):
-                    part_indicator = f"\n\n({i}/{len(chunks)})"
+            for i, chunk in enumerate(chunks, 1):
+                part_indicator = f"\n\n({i}/{len(chunks)})" if len(chunks) > 1 else ""
+                try:
                     await bot.send_message(
                         chat_id=msg["chat_id"],
                         text=chunk + part_indicator,
-                        parse_mode=msg.get("parse_mode"),
+                        parse_mode=parse_mode,
                         disable_web_page_preview=msg.get("disable_web_page_preview", False)
                     )
-                    logger.debug(
-                        f"Sent text message part {i}/{len(chunks)} "
-                        f"to chat {msg['chat_id']} ({len(chunk)} chars)"
+                except BadRequest as e:
+                    if not parse_mode:
+                        raise
+                    logger.warning(f"Telegram refused the {parse_mode} text ({e}); sending it as plain text")
+                    plain = html_to_plain(chunk) if str(parse_mode).upper() == "HTML" else chunk
+                    await bot.send_message(
+                        chat_id=msg["chat_id"],
+                        text=plain + part_indicator,
+                        parse_mode=None,
+                        disable_web_page_preview=msg.get("disable_web_page_preview", False)
                     )
+                logger.debug(
+                    f"Sent text message part {i}/{len(chunks)} "
+                    f"to chat {msg['chat_id']} ({len(chunk)} chars)"
+                )
+                if i < len(chunks):
                     # Small delay between parts to respect rate limits
                     await asyncio.sleep(0.05)
-            else:
-                # Send single message
-                await bot.send_message(
-                    chat_id=msg["chat_id"],
-                    text=text,
-                    parse_mode=msg.get("parse_mode"),
-                    disable_web_page_preview=msg.get("disable_web_page_preview", False)
-                )
-                logger.debug(f"Sent text message to chat {msg['chat_id']}")
 
         except Exception as e:
             logger.error(f"Failed to send text message: {e}", exc_info=True)

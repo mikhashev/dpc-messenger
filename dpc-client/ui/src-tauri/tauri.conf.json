@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "dpc-messenger",
-  "version": "0.30.0",
+  "version": "0.31.0",
   "identifier": "com.mike.dpc-messenger",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -24,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' 'unsafe-inline' 'unsafe-eval' http://localhost:* ws://localhost:* https://fonts.googleapis.com https://fonts.gstatic.com; media-src 'self' mediastream: blob: https://asset.localhost asset:;",
+      "csp": "default-src 'self' 'unsafe-inline' 'unsafe-eval' ws://localhost:* ws://127.0.0.1:9999 https://fonts.googleapis.com https://fonts.gstatic.com; img-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; media-src 'self' mediastream: blob: asset: http://asset.localhost https://asset.localhost http://127.0.0.1:9996 http://localhost:9998; connect-src 'self' data: ws://localhost:* ws://127.0.0.1:9999; frame-src 'self'; object-src 'none';",
       "assetProtocol": {
         "enable": true,
         "scope": [

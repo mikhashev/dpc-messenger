@@ -46,17 +46,30 @@ Cross-platform notes, because each of these breaks a naive fix differently:
 """
 
 import logging
+import os
 import re
 import shutil
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
 SLUG_MAX_LEN = 20
 
-# A folder retired by `retire_orphan` keeps its content and stops being a store.
-RETIRED_MARKER = ".merged-"
+# Two kinds of folder keep their content and stop being a store, each named by its
+# own word so that renaming one never changes the other's skip list:
+# `retire_orphan` folds a split store into the canonical one and marks the rest
+# `.merged-<date>`; `retire_group_knowledge` keeps a left or deleted group's
+# knowledge in `.retired-<date>` (ADR-056 Decision 8; the word, Mike's call 2026-12-09).
+MERGED_MARKER = ".merged-"
+RETIRED_MARKER = ".retired-"
+_SET_ASIDE_MARKERS = (MERGED_MARKER, RETIRED_MARKER)
+
+
+def is_merged_or_retired(name: str) -> bool:
+    """Is this folder name a merged or a retired one, which no store lookup takes?"""
+    lowered = name.lower()
+    return any(marker in lowered for marker in _SET_ASIDE_MARKERS)
 
 # Legacy layout: `{conversation_id}_history` directories from the pre-v0.21.0
 # format. `GroupManager.load_from_disk` already skips them and so do we.
@@ -125,7 +138,7 @@ def is_store_dir_name(name: str, conversation_id: str) -> bool:
     """Whether `name` is a folder holding this conversation's store."""
     lowered = name.lower()
     cid = conversation_id.lower()
-    if lowered.endswith(_LEGACY_SUFFIX) or RETIRED_MARKER in lowered:
+    if lowered.endswith(_LEGACY_SUFFIX) or is_merged_or_retired(lowered):
         return False
     if lowered == cid:
         return True
@@ -201,6 +214,64 @@ def resolve_store_dir(
     return chosen
 
 
+def group_knowledge_dir(base: Path, group_id: str) -> Path:
+    """The folder a group's approved knowledge commits are written to (ADR-056).
+
+    `<store>/knowledge`, beside the group's history. Never creates anything;
+    raises `ValueError` for an unsafe id, as `resolve_store_dir` does, and the
+    caller writes nothing then rather than fall back to `~/.dpc/knowledge`.
+    """
+    return resolve_store_dir(base, group_id) / "knowledge"
+
+
+def store_files_dirs(base: Path, conversation_id: str) -> List[Path]:
+    """The `files` folder of every store this conversation has under `base`.
+
+    Every store, not only the canonical one: a one-to-one file lands in the bare
+    `{node_id}/files` (`FileTransferManager._get_peer_storage_path`) whatever
+    folder the monitor's history is in. Only folders that exist: nothing can be
+    inside one that does not. An unsafe id has none.
+    """
+    if not is_safe_conversation_id(conversation_id):
+        return []
+    return [d / "files" for d in existing_store_dirs(base, conversation_id)]
+
+
+def is_file_inside(path: Any, folders: Iterable[Path]) -> bool:
+    """Whether `path` is a regular file somewhere under one of `folders`.
+
+    Both sides are resolved first, every symlink and `..` followed, so a link
+    inside `files/` that points out of it is outside, and a folder reached
+    through a link is compared as the place it is. Compared as resolved paths
+    and their `parents`, never as string prefixes (`files-old` is not inside
+    `files`); `normcase` makes the comparison case-insensitive on Windows only.
+    On macOS a path spelled with another case than the folder fails the check,
+    which refuses rather than allows. A path the OS cannot form, or one that
+    does not exist, is not inside anything.
+
+    Card A-SYNCED-ATTACHMENT-PATH-CAN-MAKE-THIS-NODE-SERVE-ANY-FILE-ON-ITS-DISK:
+    a synced record's `file_path` was taken as this node's whenever it existed,
+    and this node then served `~/.dpc/node.key` to whoever asked for it.
+    """
+    if not isinstance(path, (str, os.PathLike)) or not str(path):
+        return False
+    try:
+        target = Path(path).resolve(strict=True)
+        if not target.is_file():
+            return False
+    except (OSError, ValueError, RuntimeError):
+        return False
+    parents = {os.path.normcase(str(p)) for p in target.parents}
+    for folder in folders:
+        try:
+            resolved = Path(folder).resolve(strict=True)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if os.path.normcase(str(resolved)) in parents:
+            return True
+    return False
+
+
 def split_stores(
     base: Path, conversation_id: str, display_name: Optional[str] = None
 ) -> Tuple[Optional[Path], List[Path]]:
@@ -240,7 +311,7 @@ def adopt_payload(orphan: Path, canonical: Path, skip: Tuple[str, ...] = ()) -> 
     return moved
 
 
-def retire_orphan(orphan: Path, stamp: str) -> Optional[Path]:
+def retire_orphan(orphan: Path, stamp: str, marker: str = MERGED_MARKER) -> Optional[Path]:
     """Rename a folded-in folder so it stops being a store, keeping its content.
 
     Deliberately not a delete: the folder held the only copy of a history for
@@ -251,7 +322,7 @@ def retire_orphan(orphan: Path, stamp: str) -> Optional[Path]:
     if not orphan.exists():
         return None
     for attempt in range(100):
-        suffix = f"{RETIRED_MARKER}{stamp}" + (f"-{attempt}" if attempt else "")
+        suffix = f"{marker}{stamp}" + (f"-{attempt}" if attempt else "")
         target = orphan.with_name(orphan.name + suffix)
         if target.exists():
             continue
@@ -263,4 +334,46 @@ def retire_orphan(orphan: Path, stamp: str) -> Optional[Path]:
             logger.warning("Could not retire %s: %s", orphan, exc)
             return None
     logger.warning("Could not find a free retirement name for %s", orphan)
+    return None
+
+
+def retire_group_knowledge(store_dir: Path, stamp: str) -> Optional[Path]:
+    """Move a group store's `knowledge/` out before the store is deleted (ADR-056 D8).
+
+    The node keeps what its group approved when it leaves or the group is deleted:
+    the folder goes to `<store name>.retired-<stamp>/knowledge` beside the store, a
+    name every store lookup, group loader and the integrity check already skip, so
+    no agent reads it again. Returns the moved folder; None when there is nothing to
+    keep (no folder, no `.md` in it) or the move failed (logged).
+    """
+    knowledge = store_dir / "knowledge"
+    try:
+        if not knowledge.is_dir() or not any(knowledge.rglob("*.md")):
+            return None
+    except OSError as exc:
+        logger.warning("Could not read %s: %s", knowledge, exc)
+        return None
+    for attempt in range(100):
+        suffix = f"{RETIRED_MARKER}{stamp}" + (f"-{attempt}" if attempt else "")
+        target = store_dir.with_name(store_dir.name + suffix)
+        try:
+            target.mkdir()  # exclusive: never into an existing folder
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            logger.warning("Could not retire %s: %s", knowledge, exc)
+            return None
+        try:
+            moved = Path(shutil.move(str(knowledge), str(target / "knowledge")))
+        except OSError as exc:
+            logger.warning("Could not retire %s: %s", knowledge, exc)
+            try:
+                target.rmdir()
+            except OSError:
+                pass
+            return None
+        logger.info("Retired group knowledge %s/knowledge -> %s/knowledge",
+                    store_dir.name, target.name)
+        return moved
+    logger.warning("Could not find a free retirement name for %s", knowledge)
     return None

@@ -24,9 +24,12 @@ def _ctx(tmp_path):
     # agent_root is a real path: read_file reaches past `.name` into it, and a
     # stand-in that only carries a name passes the tools that read the name and
     # fails the one this file exists to check against.
+    # read_file resolves a relative read through sandbox_or_chat_file since 1928ba45; for a
+    # sandbox path it is repo_path, which this stand-in mirrors.
     return SimpleNamespace(
         agent_root=tmp_path / "agent_test",
         repo_path=lambda rel: tmp_path / rel,
+        sandbox_or_chat_file=lambda rel: tmp_path / rel,
         firewall=None,
     )
 

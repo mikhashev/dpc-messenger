@@ -41,24 +41,25 @@ class FakeService:
         self.status = status
         self.approved = []
         self.rejected = []
+        self.surfaces = []
 
-    async def shell_approve_command(self, request_id, add_to_whitelist=False):
-        self.approved.append(request_id)
-        return {"status": self.status, "request_id": request_id}
-
-    async def shell_reject_command(self, request_id):
-        self.rejected.append(request_id)
+    async def resolve_shell_approval(self, request_id, approved, resolved_via, add_to_whitelist=False):
+        (self.approved if approved else self.rejected).append(request_id)
+        self.surfaces.append(resolved_via)
         return {"status": self.status, "request_id": request_id}
 
 
 class FakeQuery:
     def __init__(self, data, chat_id):
         self.data = data
-        self.message = types.SimpleNamespace(chat=types.SimpleNamespace(id=chat_id))
+        # A private chat with the presser: the chat id is the user's id.
+        self.message = types.SimpleNamespace(
+            chat=types.SimpleNamespace(id=chat_id, type="private"))
+        self.from_user = types.SimpleNamespace(id=chat_id)
         self.answered = False
         self.texts = []
 
-    async def answer(self):
+    async def answer(self, *args, **kwargs):
         self.answered = True
 
     async def edit_message_text(self, text, **kwargs):
@@ -124,6 +125,7 @@ async def test_yes_approves_through_the_service():
 
     assert service.approved == ["abc123"]
     assert service.rejected == []
+    assert service.surfaces == ["telegram"]
     assert query.texts and "Approved" in query.texts[-1]
     assert "abc123" not in bridge._pending_shell
 
@@ -389,10 +391,10 @@ async def test_the_tool_announces_through_the_service_not_the_socket(tmp_path):
     entry = shell_tool._pending_approvals[request_id]
     assert entry["agent_id"] == "agent_007"
     entry["decision"] = "rejected"
-    entry["result"] = "❌ Command rejected by user."
+    entry["result"] = "Command manually rejected by Mike"
     entry["event"].set()
 
-    assert await task == "❌ Command rejected by user."
+    assert await task == "Command manually rejected by Mike"
 
 
 # --- where the button may appear (2026-08-16) ---

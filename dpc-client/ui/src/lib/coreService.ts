@@ -123,29 +123,76 @@ export type {
 
 import { connectionStatus, nodeStatus, coreMessages } from './services/connection';
 import { p2pMessages, unreadMessageCounts } from './services/messaging';
-import { availableProviders, defaultProviders, providersList, peerProviders, aiResponseWithImage, firewallRulesUpdated, providerBalance, providerRetries } from './services/providers';
+import { availableProviders, defaultProviders, providersList, peerProviders, aiResponseWithImage, firewallRulesUpdated, providerBalance, providerBalances, providerAccounts, providerRetries, noticeToast, comfyuiJobFailedQueue, enqueueComfyUIJobFailed, dismissComfyUIJobFailed, type ComfyUIJobFailedEvent, type ComfyUIJobFailedToastItem } from './services/providers';
+import { accountRowsFromBalances, accountLevel, balanceErrorText, providerTypeLabel, type AccountRow } from './components/inferenceSharing';
+import { blockedNodeIds, loadBlockedNodes } from './services/blockedPeers';
+import { blockedIdsFromRules } from './utils/blockedPeers';
+import { isBlockedAuthor } from './utils/blockedRuns';
+import { mergeGroupEvent } from './utils/groupEvents';
+import { kindFieldsOf } from './utils/chatKind';
 import { showNotificationIfBackground } from './notificationService';
-import { fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled, activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted } from './services/fileTransfer';
-import { voiceOfferReceived, voiceTranscriptionReceived, voiceTranscriptionComplete, voiceTranscriptionConfig, whisperModelLoadingStarted, whisperModelLoaded, whisperModelLoadingFailed, whisperModelUnloaded, whisperModelDownloadRequired, whisperModelDownloadStarted, whisperModelDownloadCompleted, whisperModelDownloadFailed } from './services/voice';
+import { fileSendTimeoutFor, getLocalFileSize } from './fileSendTimeout';
+import { fileSendFields } from './utils/pendingAttachment';
+import {
+    TURN_COMMAND_CHECK_MS, chatHasTurnOrWaits, isTurnCommand, noteTurnCommandLook, turnCommandTimedOut,
+    type TurnCommandWatch,
+} from './utils/turnCommandWait';
+import { fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled, activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted, attachmentRequests, fileRequestStatus } from './services/fileTransfer';
+import { applyRequestStatus } from './utils/attachmentRequest';
+import { voiceOfferReceived, voiceTranscriptionReceived, voiceTranscriptionComplete, voiceTranscriptionConfig, whisperModelLoadingStarted, whisperModelLoaded, whisperModelLoadingFailed, whisperModelUnloaded } from './services/voice';
+import { modelDownloadRequired, modelDownloadStarted, modelDownloadCompleted, modelDownloadFailed, modelDownloadProgress } from './services/modelDownload';
 import { groupChats, groupTextReceived, groupFileReceived, groupInviteReceived, groupUpdated, groupMemberLeft, groupDeleted, groupHistorySynced, groupAccessDenied, groupMessageDeleted, tokenUsageUpdated } from './services/groups';
-import { agentsList, agentCreated, agentUpdated, agentDeleted, agentProfiles, agentProgress, agentProgressClear, agentLiveTools, agentTextChunk, agentChatMessage, userMessageConfirmed, sleepStateChanged, sleepProgress, sleepAgentStates } from './services/agents';
+import { rejectedRecords, rejectedRecordsMeta, upsertRejectedRecord, replaceRejectedRecords, loadRejectedRecords } from './services/rejectedRecords';
+import { agentsList, agentCreated, agentUpdated, agentDeleted, agentProfiles, agentProgress, agentProgressClear, agentLiveTools, agentLiveAgentIds, agentStopNotes, agentTextChunk, agentChatMessage, userMessageConfirmed, sleepStateChanged, sleepProgress, sleepAgentStates, sleepStateKey, agentTurns, onAgentTurnUpdated, onAgentActivity, forgetAgentTurns } from './services/agents';
+import { onCardLeaseUpdated } from './services/cardLease';
+import { addStopNote, clearStopNotes, isStopNote } from './utils/stopNotes';
 import { telegramEnabled, telegramConnected, telegramStatus, telegramError, telegramLinkedChats, telegramMessages, telegramMessageReceived, telegramVoiceReceived, telegramImageReceived, telegramFileReceived, agentTelegramLinked, agentTelegramUnlinked, agentHistoryUpdated } from './services/telegram';
-import { personalContext, contextUpdated, peerContextUpdated, knowledgeCommitProposal, knowledgeCommitResult, knowledgeVoteStatus, extractionFailure, extractionFallback, tokenWarning, integrityWarnings, votingConversationId } from './services/knowledge';
+import { personalContext, contextUpdated, peerContextUpdated, knowledgeCommitProposal, knowledgeCommitResult, knowledgeVoteStatus, extractionFailure, extractionCancelled, extractionFallback, tokenWarning, integrityWarnings, votingConversationId, groupKnowledgeChanged } from './services/knowledge';
 import { historyRestored, newSessionProposal, newSessionResult, conversationReset, conversationSettings, conversationSettingsChanged, conversationDeleted } from './services/session';
+import type { MusicComment } from './utils/musicComments';
+import type { PrepReport } from './utils/musicLyricsPrep';
+import type { RawTranscriptAnswer } from './utils/musicLyricsFilter';
+import { isMusicModelDownload } from './utils/musicModelDownload';
+import { alignLyricsPayload, callMusic, type LibraryEntry, type LyricsAnswer, type MusicAnswer, type MusicFolder, type Playlist } from './utils/musicPlayer';
+import type { DiscardReason, MusicCapabilities, MusicEngine, MusicJob, MusicRequest, MusicTake, TakeLoudness } from './utils/musicCreate';
+import type { JobQc, TakeQc } from './utils/musicQc';
+import type { DeleteExportAnswer, MusicExportInfo, PlaylistExportAnswer, TrackExportAnswer } from './utils/musicExport';
+
+// ADR-052 L4: a dictation may wait in line for the GPU up to the dictation bound
+// (`[local_transcription] queue_wait_s`, 600 s by default) and then transcribe; the margin is
+// the transcription's own allowance (the former 240 s timeout). A shorter timeout would cut a
+// wait the backend still runs. A `queue_wait_s` raised above 600 in config.ini is not seen here.
+// The carrier of 600 is the backend's seed table (settings.py `queue_wait_s`); this literal is a
+// third copy of it, beside the agent tool's `_DEFAULT_QUEUE_WAIT_S`, pinned equal by
+// transcribeTimeout.test.ts and test_a_queued_transcription_outlives_no_caller.py.
+const TRANSCRIBE_QUEUE_WAIT_MS = 600_000;
+const TRANSCRIBE_WORK_MARGIN_MS = 240_000;
 
 // Re-export all service stores for backward compatibility.
 // NOTE: When adding new UI-reactive fields from privacy_rules.json, add the store in
-// services/providers.ts and re-export it here. See CLAUDE.md "UI Integration Pattern".
+// services/providers.ts and re-export it here. See docs/CONFIGURATION.md "UI integration pattern".
 export { connectionStatus, nodeStatus, coreMessages };
 export { p2pMessages, unreadMessageCounts };
-export { availableProviders, defaultProviders, providersList, peerProviders, aiResponseWithImage, firewallRulesUpdated, providerBalance, providerRetries };
-export { fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled, activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted };
-export { voiceOfferReceived, voiceTranscriptionReceived, voiceTranscriptionComplete, voiceTranscriptionConfig, whisperModelLoadingStarted, whisperModelLoaded, whisperModelLoadingFailed, whisperModelUnloaded, whisperModelDownloadRequired, whisperModelDownloadStarted, whisperModelDownloadCompleted, whisperModelDownloadFailed };
+export { blockedNodeIds };
+export { availableProviders, defaultProviders, providersList, peerProviders, aiResponseWithImage, firewallRulesUpdated, providerBalance, providerBalances, providerAccounts, providerRetries, noticeToast, comfyuiJobFailedQueue, enqueueComfyUIJobFailed, dismissComfyUIJobFailed };
+export type { ComfyUIJobFailedEvent, ComfyUIJobFailedToastItem };
+export { fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled, activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted, attachmentRequests, fileRequestStatus };
+export { voiceOfferReceived, voiceTranscriptionReceived, voiceTranscriptionComplete, voiceTranscriptionConfig, whisperModelLoadingStarted, whisperModelLoaded, whisperModelLoadingFailed, whisperModelUnloaded };
+export { modelDownloadRequired, modelDownloadStarted, modelDownloadCompleted, modelDownloadFailed, modelDownloadProgress };
 export { groupChats, groupTextReceived, groupFileReceived, groupInviteReceived, groupUpdated, groupMemberLeft, groupDeleted, groupHistorySynced, groupAccessDenied, groupMessageDeleted, tokenUsageUpdated };
-export { agentsList, agentCreated, agentUpdated, agentDeleted, agentProfiles, agentProgress, agentProgressClear, agentLiveTools, agentTextChunk, agentChatMessage, userMessageConfirmed, sleepStateChanged, sleepProgress, sleepAgentStates };
+export { rejectedRecords, rejectedRecordsMeta, upsertRejectedRecord, replaceRejectedRecords, loadRejectedRecords };
+export { agentsList, agentCreated, agentUpdated, agentDeleted, agentProfiles, agentProgress, agentProgressClear, agentLiveTools, agentLiveAgentIds, agentStopNotes, agentTextChunk, agentChatMessage, userMessageConfirmed, sleepStateChanged, sleepProgress, sleepAgentStates, agentTurns };
 export { telegramEnabled, telegramConnected, telegramStatus, telegramError, telegramLinkedChats, telegramMessages, telegramMessageReceived, telegramVoiceReceived, telegramImageReceived, telegramFileReceived, agentTelegramLinked, agentTelegramUnlinked, agentHistoryUpdated };
-export { personalContext, contextUpdated, peerContextUpdated, knowledgeCommitProposal, knowledgeCommitResult, knowledgeVoteStatus, extractionFailure, extractionFallback, tokenWarning, integrityWarnings, votingConversationId };
+export { personalContext, contextUpdated, peerContextUpdated, knowledgeCommitProposal, knowledgeCommitResult, knowledgeVoteStatus, extractionFailure, extractionCancelled, extractionFallback, tokenWarning, integrityWarnings, votingConversationId, groupKnowledgeChanged };
 export { historyRestored, newSessionProposal, newSessionResult, conversationReset, conversationSettings, conversationSettingsChanged, conversationDeleted };
+
+// A group event whose author node (or the node owning the agent that wrote it) is blocked.
+function isFromBlockedNode(payload: { sender_node_id?: string; agent_owner?: string | null }): boolean {
+    return isBlockedAuthor(new Set(get(blockedNodeIds)), {
+        sender: payload?.sender_node_id,
+        agentOwner: payload?.agent_owner,
+    });
+}
 
 // Track currently active chat to prevent unread badges on open chats
 let activeChat: string | null = null;
@@ -164,7 +211,22 @@ const MAX_AUTH_RETRIES = 3;
 const API_URL = "ws://127.0.0.1:9999";
 
 // Map to track pending command responses
-const pendingCommands = new Map<string, { resolve: (value: any) => void; reject: (reason: any) => void; resetTimeout?: () => void }>();
+// `turnConversationId` marks a turn command (utils/turnCommandWait.ts): its answer
+// may also come as `ai_response_with_image`, which settles it when the reply cannot.
+const pendingCommands = new Map<string, { resolve: (value: any) => void; reject: (reason: any) => void; resetTimeout?: () => void; turnConversationId?: string }>();
+
+/** Resolve the oldest turn command waiting on this chat; true if there was one. */
+function settleTurnCommand(conversationId: string | undefined): boolean {
+    if (!conversationId) return false;
+    for (const [id, cmd] of pendingCommands) {
+        if (cmd.turnConversationId === conversationId) {
+            pendingCommands.delete(id);
+            cmd.resolve({ status: 'analyzed', conversation_id: conversationId });
+            return true;
+        }
+    }
+    return false;
+}
 
 function startPolling() {
     if (pollingInterval) {
@@ -270,11 +332,13 @@ export async function connectToCoreService() {
         // Set up event listeners (belt and suspenders)
         socket.addEventListener('open', () => {
             console.log("✅ WebSocket opened via event");
+            // Turn events sent while we were away are lost; list_agents seeds again.
+            forgetAgentTurns();
 
             // Send auth as the FIRST message — synchronously, no awaits.
             // Without this the backend closes us with code 1008 after a 5s timeout.
             // See local_api.py:_authenticate.
-            socket!.send(JSON.stringify({ command: 'auth', token: authToken, id: 'auth-init' }));
+            socket!.send(JSON.stringify({ command: 'auth', token: authToken, id: 'auth-init', client: 'ui' }));
 
             // Nothing else goes out until the backend answers that auth. An open
             // socket used to count as connected and the whole startup batch left
@@ -312,6 +376,15 @@ export async function connectToCoreService() {
                         sendCommand("get_telegram_status");    // Fetch Telegram status including conversation links
                         loadGroups();                             // Fetch group chats (v0.19.0)
                         startBalancePolling();                    // DeepSeek balance poll + low-balance alerts (Phase 2b)
+
+                        // The turns were forgotten when the socket opened and nothing else
+                        // seeds them again after the first connect; a turn command that
+                        // outlived the old socket judges its chat by them.
+                        if ([...pendingCommands.values()].some((c) => c.turnConversationId)) {
+                            Promise.resolve(listAgents()).then((r: any) => {
+                                if (r?.status === 'success' && r.agents) agentsList.set(r.agents);
+                            }).catch(() => { /* the next turn event seeds it */ });
+                        }
 
                         // Stop polling
                         if (pollingInterval) {
@@ -381,15 +454,21 @@ export async function connectToCoreService() {
                 }
                 // Knowledge Architecture event handlers
                 else if (message.event === "knowledge_commit_proposed") {
-                    console.log("Knowledge commit proposal received:", message.payload);
+                    console.log("Knowledge commit proposal received:", message.payload?.proposal_id, message.payload?.conversation_id);
                     knowledgeCommitProposal.set(message.payload);
                     votingConversationId.set(message.payload?.conversation_id ?? null);
                 } else if (message.event === "knowledge_commit_approved") {
-                    console.log("Knowledge commit approved:", message.payload);
-                    // Refresh personal context after approval
-                    sendCommand("get_personal_context");
+                    console.log("Knowledge commit approved:", message.payload?.proposal_id, message.payload?.conversation_id);
+                    // A group commit lives in the group's folder, not in personal.json (ADR-056):
+                    // its list reloads; any other commit refreshes the personal context
+                    const approvedIn = message.payload?.conversation_id;
+                    if (typeof approvedIn !== "string" || !approvedIn.startsWith("group-")) {
+                        sendCommand("get_personal_context");
+                    } else {
+                        groupKnowledgeChanged.set({ conversation_id: approvedIn, proposal_id: message.payload?.proposal_id });
+                    }
                 } else if (message.event === "knowledge_vote_deferred") {
-                    console.log("Knowledge vote deferred:", message.payload);
+                    console.log("Knowledge vote deferred:", message.payload?.proposal_id, message.payload?.conversation_id);
                     knowledgeVoteStatus.set({
                         proposal_id: message.payload?.proposal_id,
                         conversation_id: message.payload?.conversation_id ?? null,
@@ -397,7 +476,7 @@ export async function connectToCoreService() {
                         message: message.payload?.message ?? "",
                     });
                 } else if (message.event === "knowledge_vote_resolved") {
-                    console.log("Knowledge vote resolved:", message.payload);
+                    console.log("Knowledge vote resolved:", message.payload?.proposal_id, message.payload?.status);
                     knowledgeVoteStatus.set({
                         proposal_id: message.payload?.proposal_id,
                         conversation_id: message.payload?.conversation_id ?? null,
@@ -406,7 +485,7 @@ export async function connectToCoreService() {
                         message: message.payload?.message ?? "",
                     });
                 } else if (message.event === "knowledge_commit_result") {
-                    console.log("Knowledge commit result received:", message.payload);
+                    console.log("Knowledge commit result received:", message.payload?.proposal_id, message.payload?.status);
                     knowledgeCommitResult.set(message.payload);
                     votingConversationId.set(null);
                     knowledgeVoteStatus.set(null);
@@ -475,6 +554,11 @@ export async function connectToCoreService() {
                     console.error("Knowledge extraction failed:", message.payload);
                     extractionFailure.set(message.payload);
                 }
+                // The owner pressed Cancel while the model was working (knowledge_service.py
+                // cancel_knowledge_extraction); nothing was proposed.
+                else if (message.event === "knowledge_extraction_cancelled") {
+                    extractionCancelled.set(message.payload);
+                }
                 // A peer refused a knowledge-extraction inference request and
                 // extraction retried on the cold local alias instead — the
                 // retry succeeded, but the refusal must not go silent
@@ -485,7 +569,7 @@ export async function connectToCoreService() {
                 }
                 // Phase 7: Handle personal context update (for status indicators)
                 else if (message.event === "personal_context_updated") {
-                    console.log("Personal context updated:", message.payload);
+                    console.log("Personal context updated");
                     contextUpdated.set(message.payload);
                 }
                 // Phase 7: Handle peer context update (for status indicators)
@@ -499,7 +583,7 @@ export async function connectToCoreService() {
                 }
                 // Handle get_personal_context response
                 else if (message.command === "get_personal_context" && message.status === "OK") {
-                    console.log("Personal context loaded:", message.payload);
+                    console.log("Personal context loaded:", message.payload?.status);
                     if (message.payload.status === "success") {
                         personalContext.set(message.payload.context);
                     }
@@ -539,6 +623,10 @@ export async function connectToCoreService() {
                     console.log("Providers configuration updated, reloading provider list");
                     sendCommand("get_providers_list");     // Reload full provider list
                     sendCommand("get_default_providers");  // Reload defaults
+                    // Each agent row says which of its models this node no longer holds.
+                    listAgents().then((r: any) => {
+                        if (r?.status === 'success') agentsList.set(r.agents || []);
+                    }).catch(() => { /* the next agents event refreshes it */ });
                 }
                 // Handle default_providers_updated event (v0.13.0+: voice/text/vision default changed)
                 else if (message.event === "default_providers_updated") {
@@ -554,13 +642,26 @@ export async function connectToCoreService() {
                 else if (message.event === "firewall_rules_updated") {
                     console.log("Firewall rules updated, triggering AI scope and provider list reload");
                     firewallRulesUpdated.set(message.payload);
+                    // Node groups decide a room's kind: re-read every held group's.
+                    if (get(groupChats).size > 0) void loadGroups();
+                    // A broadcast without `blocked_nodes` of its own does not say the list is empty.
+                    if (blockedIdsFromRules(message.payload) === null) {
+                        void loadBlockedNodes(sendCommand, true);
+                    }
                     // Also reload provider list since allowed models may have changed
                     sendCommand("get_providers_list");
                     sendCommand("get_default_providers");
                 }
                 // Handle AI vision response (Phase 2)
                 else if (message.event === "ai_response_with_image") {
-                    console.log("AI vision response received:", message.payload);
+                    console.log(
+                        "AI vision response received:",
+                        message.payload?.conversation_id,
+                        `${message.payload?.response?.length ?? 0} chars`
+                    );
+                    // The answer of a turn command: it settles the command even when the
+                    // socket that carried it closed and its reply can no longer come.
+                    settleTurnCommand(message.payload?.conversation_id);
                     aiResponseWithImage.set(message.payload);
                 }
                 // File transfer event handlers (Week 1)
@@ -619,6 +720,11 @@ export async function connectToCoreService() {
                         });
                     }, 3000);
                 }
+                else if (message.event === "file_request_status") {
+                    // A "Request file" request: requesting, receiving, received, not_held, ...
+                    attachmentRequests.update(map => applyRequestStatus(map, message.payload));
+                    fileRequestStatus.set(message.payload);
+                }
                 else if (message.event === "file_transfer_cancelled") {
                     console.log("File transfer cancelled:", message.payload);
                     fileTransferCancelled.set(message.payload);
@@ -667,11 +773,21 @@ export async function connectToCoreService() {
                 }
                 // Voice transcription events (v0.13.2+ auto-transcription)
                 else if (message.event === "voice_transcription_received") {
-                    console.log("Voice transcription received:", message.payload);
+                    console.log(
+                        "Voice transcription received:",
+                        message.payload?.conversation_id,
+                        message.payload?.transfer_id,
+                        `${message.payload?.text?.length ?? 0} chars`
+                    );
                     voiceTranscriptionReceived.set(message.payload);
                 }
                 else if (message.event === "voice_transcription_complete") {
-                    console.log("Voice transcription complete:", message.payload);
+                    console.log(
+                        "Voice transcription complete:",
+                        message.payload?.conversation_id,
+                        message.payload?.transfer_id,
+                        `${message.payload?.text?.length ?? 0} chars`
+                    );
                     voiceTranscriptionComplete.set(message.payload);
                 }
                 else if (message.event === "voice_transcription_config_updated") {
@@ -712,7 +828,12 @@ export async function connectToCoreService() {
                     }
                 }
                 else if (message.event === "telegram_message_received") {
-                    console.log("Telegram message received:", message.payload);
+                    console.log(
+                        "Telegram message received:",
+                        message.payload?.conversation_id,
+                        message.payload?.telegram_chat_id,
+                        `${message.payload?.text?.length ?? 0} chars`
+                    );
                     const { conversation_id, telegram_chat_id, sender_name, text, timestamp } = message.payload;
 
                     // Track unread messages (v0.15.0) - only if this chat is not active
@@ -750,7 +871,11 @@ export async function connectToCoreService() {
                     telegramMessageReceived.set(message.payload);
                 }
                 else if (message.event === "telegram_voice_received") {
-                    console.log("Telegram voice received:", message.payload);
+                    console.log(
+                        "Telegram voice received:",
+                        message.payload?.conversation_id,
+                        message.payload?.filename
+                    );
 
                     // Track unread messages (v0.15.0)
                     const conversationId = message.payload.conversation_id;
@@ -766,7 +891,12 @@ export async function connectToCoreService() {
                     telegramVoiceReceived.set(message.payload);
                 }
                 else if (message.event === "telegram_image_received") {
-                    console.log("Telegram image received:", message.payload);
+                    console.log(
+                        "Telegram image received:",
+                        message.payload?.conversation_id,
+                        message.payload?.filename,
+                        `caption_len=${message.payload?.caption?.length ?? 0}`
+                    );
                     const { conversation_id, telegram_chat_id, sender_name, filename, caption } = message.payload;
 
                     // Track unread messages (v0.15.0)
@@ -801,7 +931,12 @@ export async function connectToCoreService() {
                     telegramImageReceived.set(message.payload);
                 }
                 else if (message.event === "telegram_file_received") {
-                    console.log("Telegram file received:", message.payload);
+                    console.log(
+                        "Telegram file received:",
+                        message.payload?.conversation_id,
+                        message.payload?.filename,
+                        `caption_len=${message.payload?.caption?.length ?? 0}`
+                    );
                     const { conversation_id, telegram_chat_id, sender_name, filename, caption } = message.payload;
 
                     // Track unread messages (v0.15.0)
@@ -837,6 +972,13 @@ export async function connectToCoreService() {
                     // Set telegramFileReceived store for +page.svelte to update chatHistories
                     telegramFileReceived.set(message.payload);
                 }
+                // A notice, not an error: the page shows it as a toast, nothing blocks.
+                else if (message.event === "notice_toast") {
+                    noticeToast.set(message.payload);
+                }
+                else if (message.event === "comfyui_job_failed") {
+                    enqueueComfyUIJobFailed(message.payload);
+                }
                 // Error toast notifications (v0.14.1+ - VRAM OOM warnings, etc.)
                 else if (message.event === "error_toast") {
                     console.log("Error toast:", message.payload);
@@ -851,8 +993,32 @@ export async function connectToCoreService() {
                     console.error(`[ERROR TOAST] ${title}: ${toastMessage}`);
                 }
 
+                // Music jobs and the acestep.cpp engine (music/commands.py): the Create
+                // panel's live state; it polls get_music_job when these go quiet.
+                else if (message.event === "music_job_updated" || message.event === "music_engine_status") {
+                    const { noteMusicEvent } = await import("$lib/services/musicJobs");
+                    noteMusicEvent(message.event, message.payload);
+                }
+                // An MP3 export finished (music/export.py): the "mp3" chips are read again.
+                else if (message.event === "music_export_done") {
+                    const { noteMusicExportDone } = await import("$lib/services/musicExports");
+                    noteMusicExportDone(message.payload);
+                }
+                // What the library lists changed (scan, hide, delete, take kept, export, ...):
+                // the open window re-reads once; nothing polls (music/library.py notify_changed).
+                else if (message.event === "music_library_changed") {
+                    const { noteMusicLibraryChanged } = await import("$lib/services/music");
+                    noteMusicLibraryChanged(message.payload);
+                    const { noteMusicExportsChanged } = await import("$lib/services/musicExports");
+                    noteMusicExportsChanged(message.payload);
+                }
+                // Another window changed a track's comments (music/comments.py).
+                else if (message.event === "music_comments_updated") {
+                    const { noteCommentsUpdated } = await import("$lib/services/musicComments");
+                    noteCommentsUpdated(message.payload);
+                }
                 else if (message.event === "schedule_approval_request") {
-                    console.log("Schedule approval request:", message.payload);
+                    console.log("Schedule approval request:", message.payload?.request_id, message.payload?.agent_id, message.payload?.task_type);
                     const { noteScheduleApproval } = await import("$lib/services/scheduleApproval");
                     noteScheduleApproval(message.payload);
                 }
@@ -867,12 +1033,12 @@ export async function connectToCoreService() {
                 }
                 // Shell approval events (ADR-030 v2)
                 else if (message.event === "shell_approval_request") {
-                    console.log("Shell approval request:", message.payload);
+                    console.log("Shell approval request:", message.payload?.request_id, message.payload?.agent_id);
                     const { pendingShellApprovals } = await import("$lib/services/shellApproval");
                     pendingShellApprovals.update((list: any[]) => [...list, message.payload]);
                 }
                 else if (message.event === "shell_execution_result") {
-                    console.log("Shell execution result:", message.payload);
+                    console.log("Shell execution result:", message.payload?.request_id, message.payload?.exit_code);
                     const { pendingShellApprovals, shellExecutionResults } = await import("$lib/services/shellApproval");
                     pendingShellApprovals.update((list: any[]) =>
                         list.filter((r: any) => r.request_id !== message.payload.request_id)
@@ -885,8 +1051,8 @@ export async function connectToCoreService() {
                 // of 35 events on 2026-08-25, always in the direction that
                 // makes the approval gate look like a wall. Log from here.
                 else if (message.event === "shell_approval_resolved") {
-                    const { resolution, outcome, request_id } = message.payload ?? {};
-                    console.log(`Shell approval ${resolution}: ${request_id} — ${outcome ?? ""}`);
+                    const { resolution, outcome, request_id, resolved_via } = message.payload ?? {};
+                    console.log(`Shell approval ${resolution}: ${request_id} — ${outcome ?? ""}${resolved_via ? ` [${resolved_via}]` : ""}`);
                     const { pendingShellApprovals } = await import("$lib/services/shellApproval");
                     pendingShellApprovals.update((list: any[]) =>
                         list.filter((r: any) => r.request_id !== message.payload.request_id)
@@ -919,25 +1085,36 @@ export async function connectToCoreService() {
                 }
                 else if (message.event === "whisper_model_unloaded") {
                     console.log("Whisper model unloaded:", message.payload);
+                    whisperModelLoaded.set(null);
                     whisperModelUnloaded.set(message.payload);
                     // Optional: Show toast notification about VRAM freed
                     // console.log(`💾 Voice transcription model unloaded (~${message.payload.vram_freed_gb}GB VRAM freed)`);
                 }
-                else if (message.event === "whisper_model_download_required") {
-                    console.log("Whisper model download required:", message.payload);
-                    whisperModelDownloadRequired.set(message.payload);
+                // Generic model download consent flow (2026-09-24) — replaces the
+                // old whisper_model_download_* events; covers Whisper, bge-m3, etc.
+                else if (message.event === "model_download_required") {
+                    console.log("Model download required:", message.payload);
+                    modelDownloadRequired.set(message.payload);
                 }
-                else if (message.event === "whisper_model_download_started") {
-                    console.log("Whisper model download started:", message.payload);
-                    whisperModelDownloadStarted.set(message.payload);
+                else if (message.event === "model_download_started") {
+                    console.log("Model download started:", message.payload);
+                    modelDownloadStarted.set(message.payload);
                 }
-                else if (message.event === "whisper_model_download_completed") {
-                    console.log("Whisper model download completed:", message.payload);
-                    whisperModelDownloadCompleted.set(message.payload);
+                else if (message.event === "model_download_completed") {
+                    console.log("Model download completed:", message.payload);
+                    modelDownloadCompleted.set(message.payload);
+                    // A music engine's model files: the Create panel reads its engines again.
+                    if (isMusicModelDownload(message.payload?.model_name)) {
+                        const { noteMusicModelFilesInstalled } = await import("$lib/services/musicJobs");
+                        noteMusicModelFilesInstalled();
+                    }
                 }
-                else if (message.event === "whisper_model_download_failed") {
-                    console.error("Whisper model download failed:", message.payload);
-                    whisperModelDownloadFailed.set(message.payload);
+                else if (message.event === "model_download_progress") {
+                    modelDownloadProgress.set(message.payload);
+                }
+                else if (message.event === "model_download_failed") {
+                    console.error("Model download failed:", message.payload);
+                    modelDownloadFailed.set(message.payload);
                 }
                 // Agent Telegram linking events (v0.15.0+)
                 else if (message.event === "agent_telegram_linked") {
@@ -953,6 +1130,13 @@ export async function connectToCoreService() {
                     agentHistoryUpdated.set(message.payload);
                 }
                 // DPC Agent progress events (v0.15.0+ - real-time agent progress in chat)
+                else if (message.event === "agent_progress" && isStopNote(message.payload)) {
+                    // A status line about a Stop (payload.stop_note): drawn as a line of its
+                    // own. It must not reach agentProgress, whose last event names the tool
+                    // that is still running.
+                    agentStopNotes.update((m) => addStopNote(m, message.payload));
+                    onAgentActivity(message.payload?.agent_id || undefined, message.payload?.conversation_id || undefined);
+                }
                 else if (message.event === "agent_progress") {
                     // Progress update from agent during tool execution
                     // payload: {conversation_id, message, round, tool_name, ts}
@@ -966,6 +1150,19 @@ export async function connectToCoreService() {
                     if (_cid && Array.isArray(_snap)) {
                         agentLiveTools.update((m) => ({ ...m, [_cid]: _snap }));
                     }
+                    const _aid = message.payload?.agent_id;
+                    if (_cid && _aid) {
+                        agentLiveAgentIds.update((m) => (m[_cid] === _aid ? m : { ...m, [_cid]: _aid }));
+                    }
+                    onAgentActivity(_aid || undefined, _cid || undefined);
+                }
+                else if (message.event === "agent_turn_updated") {
+                    // Full snapshot {agent_id, turn, waiting, ts}; turn null = idle.
+                    onAgentTurnUpdated(message.payload);
+                }
+                else if (message.event === "card_lease_updated") {
+                    // The GPU card's queue: who holds it, who waits, the last grants (card_lease.queue_snapshot).
+                    onCardLeaseUpdated(message.payload);
                 }
                 else if (message.event === "agent_progress_clear") {
                     // Signal to clear progress display (task completed/failed)
@@ -973,7 +1170,9 @@ export async function connectToCoreService() {
                     agentProgressClear.set(message.payload);
                     const _cid = message.payload?.conversation_id;
                     if (_cid) {
+                        agentStopNotes.update((m) => clearStopNotes(m, _cid));
                         agentLiveTools.update((m) => { const n = { ...m }; delete n[_cid]; return n; });
+                        agentLiveAgentIds.update((m) => { const n = { ...m }; delete n[_cid]; return n; });
                         if (_cid !== activeChat && !_cid.startsWith('group-')) {
                             unreadMessageCounts.update((m) => { const n = new Map(m); n.set(_cid, (m.get(_cid) ?? 0) + 1); return n; });
                         }
@@ -983,6 +1182,7 @@ export async function connectToCoreService() {
                     // Streaming text chunk from agent LLM response
                     // payload: {conversation_id, chunk, ts}
                     agentTextChunk.set(message.payload);
+                    if (message.payload?.conversation_id) onAgentActivity(undefined, message.payload.conversation_id);
                 }
                 else if (message.event === "agent_chat_message") {
                     // CC response injected into agent chat
@@ -1001,9 +1201,10 @@ export async function connectToCoreService() {
                 else if (message.event === "group_text_received") {
                     groupTextReceived.set(message.payload);
 
-                    // Track unread messages for group
+                    // Track unread messages for group (a blocked node's messages do not count)
                     const groupId = message.payload.group_id;
-                    if (groupId && typeof window !== 'undefined' && groupId !== activeChat) {
+                    if (groupId && typeof window !== 'undefined' && groupId !== activeChat
+                        && !isFromBlockedNode(message.payload)) {
                         const currentCounts = get(unreadMessageCounts);
                         const currentCount = currentCounts.get(groupId) || 0;
                         currentCounts.set(groupId, currentCount + 1);
@@ -1013,9 +1214,10 @@ export async function connectToCoreService() {
                 else if (message.event === "group_file_received") {
                     groupFileReceived.set(message.payload);
 
-                    // Track unread messages for group
+                    // Track unread messages for group (a blocked node's messages do not count)
                     const groupId = message.payload.group_id;
-                    if (groupId && typeof window !== 'undefined' && groupId !== activeChat) {
+                    if (groupId && typeof window !== 'undefined' && groupId !== activeChat
+                        && !isFromBlockedNode(message.payload)) {
                         const currentCounts = get(unreadMessageCounts);
                         const currentCount = currentCounts.get(groupId) || 0;
                         currentCounts.set(groupId, currentCount + 1);
@@ -1023,46 +1225,40 @@ export async function connectToCoreService() {
                     }
                 }
                 else if (message.event === "group_invite_received") {
-                    console.log("Group invite received:", message.payload);
+                    console.log("Group invite received:", message.payload?.group_id);
                     groupInviteReceived.set(message.payload);
 
                     // Auto-add to groupChats store (can be refined with accept/decline later)
-                    groupChats.update(map => {
-                        const newMap = new Map(map);
-                        newMap.set(message.payload.group_id, message.payload);
-                        return newMap;
-                    });
+                    groupChats.update(map => mergeGroupEvent(map, message.payload));
+                    // A new room has a new kind (ADR-049); the invite may not carry it.
+                    if (message.payload?.group_id && !('kind' in message.payload)) {
+                        void refreshGroupKind(message.payload.group_id);
+                    }
                 }
                 else if (message.event === "group_updated") {
-                    console.log("Group updated:", message.payload);
+                    console.log("Group updated:", message.payload?.group_id);
                     groupUpdated.set(message.payload);
 
-                    // Update groupChats store
-                    groupChats.update(map => {
-                        const newMap = new Map(map);
-                        newMap.set(message.payload.group_id, {
-                            ...newMap.get(message.payload.group_id),
-                            ...message.payload
-                        });
-                        return newMap;
-                    });
+                    // Update groupChats store; a partial event about a group not held
+                    // adds nothing, so the whole group is asked for instead.
+                    groupChats.update(map => mergeGroupEvent(map, message.payload));
+                    if (!get(groupChats).has(message.payload.group_id)) void loadGroups();
+                    // A roster change can change the chat's kind (ADR-049 Decision 8): an
+                    // event that does not carry it asks for it.
+                    else if (!('kind' in (message.payload || {}))) void refreshGroupKind(message.payload.group_id);
                 }
                 else if (message.event === "group_member_left") {
                     console.log("Group member left:", message.payload);
                     groupMemberLeft.set(message.payload);
 
                     // Update members in groupChats store
-                    groupChats.update(map => {
-                        const newMap = new Map(map);
-                        const group = newMap.get(message.payload.group_id);
-                        if (group) {
-                            newMap.set(message.payload.group_id, {
-                                ...group,
-                                members: message.payload.remaining_members
-                            });
-                        }
-                        return newMap;
-                    });
+                    groupChats.update(map => mergeGroupEvent(map, {
+                        group_id: message.payload.group_id,
+                        members: message.payload.remaining_members,
+                        version: message.payload.version,
+                    }));
+                    // A node leaving can change the kind (ADR-049 Decision 8).
+                    if (message.payload?.group_id) void refreshGroupKind(message.payload.group_id);
                 }
                 else if (message.event === "group_deleted") {
                     console.log("Group deleted:", message.payload);
@@ -1076,7 +1272,7 @@ export async function connectToCoreService() {
                     });
                 }
                 else if (message.event === "group_history_synced") {
-                    console.log("Group history synced:", message.payload);
+                    console.log("Group history synced:", message.payload?.group_id, `${message.payload?.messages?.length ?? 0} msgs`);
                     groupHistorySynced.set(message.payload);
                 }
                 else if (message.event === "group_access_denied") {
@@ -1087,6 +1283,15 @@ export async function connectToCoreService() {
                     // Backend removed a message from group history (e.g. stale morning
                     // brief replaced on Sleep). +page.svelte removes from chatHistories.
                     groupMessageDeleted.set(message.payload);
+                }
+                else if (message.event === "group_record_rejected") {
+                    // A record this node refused for a wrong signature (DPC #111): kept
+                    // by the backend in its own store, never in the history. It is not a
+                    // message — no unread count, nothing sent back — only a row in the
+                    // rejectedRecords store, upserted by its stable key.
+                    if (message.payload?.conversation_id && message.payload?.key) {
+                        upsertRejectedRecord(message.payload);
+                    }
                 }
                 else if (message.event === "file_preparation_progress") {
                     // Reset timeout on progress (keepalive mechanism for large file hash computation)
@@ -1152,12 +1357,13 @@ export async function connectToCoreService() {
                     if (aid) {
                         let aName = aid;
                         agentsList.subscribe(list => { const a = list?.find((x: any) => x.agent_id === aid); if (a?.name) aName = a.name; })();
+                        const key = sleepStateKey(aid, originChatId);
                         sleepAgentStates.update(m => {
                             const nm = new Map(m);
                             if (message.payload?.status === "awake") {
-                                nm.delete(aid);
+                                nm.delete(key);
                             } else {
-                                nm.set(aid, { agent_id: aid, agent_name: aName, origin_chat_id: originChatId, status: message.payload?.status, current: 0, total: 0, phase: '' });
+                                nm.set(key, { agent_id: aid, agent_name: aName, origin_chat_id: originChatId, status: message.payload?.status, current: 0, total: 0, phase: '' });
                             }
                             return nm;
                         });
@@ -1171,10 +1377,11 @@ export async function connectToCoreService() {
                     const aid = message.payload?.agent_id;
                     const originChatId = message.payload?.group_id || aid;
                     if (aid) {
+                        const key = sleepStateKey(aid, originChatId);
                         sleepAgentStates.update(m => {
                             const nm = new Map(m);
-                            const existing = nm.get(aid);
-                            nm.set(aid, { ...existing, agent_id: aid, agent_name: existing?.agent_name || aid, origin_chat_id: existing?.origin_chat_id || originChatId, status: 'sleeping', current: message.payload?.current ?? 0, total: message.payload?.total ?? 0, phase: message.payload?.phase ?? '' });
+                            const existing = nm.get(key);
+                            nm.set(key, { ...existing, agent_id: aid, agent_name: existing?.agent_name || aid, origin_chat_id: originChatId, status: 'sleeping', current: message.payload?.current ?? 0, total: message.payload?.total ?? 0, phase: message.payload?.phase ?? '' });
                             return nm;
                         });
                     }
@@ -1341,10 +1548,39 @@ export function sendCommand(command: string, payload: any = {}, commandId?: stri
             // Command 'execute_ai_query' timed out` in DevTools.
             'execute_ai_query',
             // Runs in the backend thread pool; progress/completion arrive via
-            // whisper_model_download_started/completed/failed events, not the await.
+            // model_download_started/completed/failed events, not the await.
+            // download_whisper_model is the old alias, kept for an older UI
+            // build (see service.py); harmless to keep listed alongside it.
             'download_whisper_model',
+            'download_model',
         ]);
         const expectsResponse = !fireAndForgetCommands.has(command);
+
+        if (expectsResponse && isTurnCommand(command, payload)) {
+            // An agent turn has no fixed length: no timeout from the send, only from the
+            // last look that saw a turn in the chat. No resetTimeout either, so another
+            // command's keepalive (file_preparation_progress) never touches this one.
+            return new Promise((resolve, reject) => {
+                const conversationId: string = payload.conversation_id;
+                let watch: TurnCommandWatch = { sentAt: Date.now(), lastTurnSeenAt: null };
+                const timer = setInterval(() => {
+                    const now = Date.now();
+                    watch = noteTurnCommandLook(watch, chatHasTurnOrWaits(get(agentTurns), conversationId), now);
+                    const why = turnCommandTimedOut(watch, now);
+                    if (why && pendingCommands.has(id)) {
+                        pendingCommands.delete(id);
+                        clearInterval(timer);
+                        reject(new Error(`Command '${command}' got no answer: ${why}`));
+                    }
+                }, TURN_COMMAND_CHECK_MS);
+                pendingCommands.set(id, {
+                    resolve: (value) => { clearInterval(timer); resolve(value); },
+                    reject: (reason) => { clearInterval(timer); reject(reason); },
+                    turnConversationId: conversationId,
+                });
+                socket!.send(JSON.stringify(message));
+            });
+        }
 
         if (expectsResponse) {
             return new Promise((resolve, reject) => {
@@ -1358,31 +1594,43 @@ export function sendCommand(command: string, payload: any = {}, commandId?: stri
                     // AI instruction creation timeout: 60s (remote LLM processing can take time)
                     timeout = 60000;
                 } else if (command === 'end_conversation_session') {
-                    // 180s: knowledge extraction + consensus exceeds the 60s default on groups
-                    timeout = 180000;
+                    // 300s: knowledge extraction + consensus exceeds the 60s default on groups
+                    // (Mike's call, 2026-11-15; was 180s)
+                    timeout = 300000;
                 } else if (command === 'transcribe_audio') {
-                    // Voice transcription timeout: 240s (v0.13.1+)
-                    // First use: model download (~3GB, 1-2min) + load (~20s) + compile (~30s) + transcribe (~5s)
-                    // Subsequent uses: ~5-10s
-                    timeout = 240000;
+                    timeout = TRANSCRIBE_QUEUE_WAIT_MS + TRANSCRIBE_WORK_MARGIN_MS;
+                } else if (command === 'align_music_lyrics' || command === 'transcribe_music_lyrics') {
+                    // Same allowance as transcribe_audio: both load Whisper and read the whole
+                    // track, and a long one takes minutes on the CPU (246 s on 2026-11-29) while
+                    // the 60 s default gave up with the backend still running.
+                    timeout = TRANSCRIBE_QUEUE_WAIT_MS + TRANSCRIBE_WORK_MARGIN_MS;
+                } else if (command === 'start_music_engine' || command === 'stop_music_engine'
+                    || command === 'measure_music_take_loudness' || command === 'measure_music_track_loudness'
+                    || command === 'stop_local_engine') {
+                    // 180s: an engine start waits up to 60 s for /health (yue2.cpp may first split
+                    // its adapters and stop the other engine), a stop drains a running generation,
+                    // and ebur128 reads a whole take (up to 10 minutes of audio).
+                    timeout = 180000;
+                } else if (command === 'judge_music_take' || command === 'backfill_music_qa'
+                    || command === 'describe_music_track') {
+                    // 600s: the judge and the describer wait for the card a running engine holds and start the
+                    // audio model; a backfill runs ffmpeg over each take in turn.
+                    timeout = 600000;
+                } else if (command === 'export_music_track') {
+                    // 600s: an MP3 or Opus encode of a long track, its ebur128 check and, when it overshoots
+                    // -1 dBTP, up to three more encodes (music/export.py MAX_ENCODES).
+                    timeout = 600000;
+                } else if (command === 'export_music_playlist') {
+                    // 1800s: every track of the playlist that has no file in this preset yet is encoded in turn.
+                    timeout = 1800000;
                 } else if (command === 'send_image') {
-                    // Image vision analysis timeout: 240s (v0.20.0+)
-                    // Local vision models can be slow, especially on first load or with large images
+                    // Image vision analysis timeout: 240s (v0.20.0+), for the plain AI chat;
+                    // in an agent chat it is a turn command and waits for the turn instead.
                     timeout = 240000;
-                } else if (command === 'send_file') {
-                    // Dynamic timeout based on file size (v0.11.2+)
-                    const fileSizeBytes = payload.file_size_bytes || 0;
-                    const fileSizeGB = fileSizeBytes / (1024 * 1024 * 1024);
-
-                    // Formula: base (60s) + per_gb (40s/GB) + safety margin (20s)
-                    // Examples: 1GB=120s, 5GB=280s, 10GB=480s
-                    const baseTimeout = 60000;      // 60 seconds
-                    const perGBTimeout = 40000;     // 40 seconds per GB
-                    const safetyMargin = 20000;     // 20 seconds extra
-
-                    timeout = baseTimeout + (fileSizeGB * perGBTimeout) + safetyMargin;
-
-                    console.log(`File send timeout: ${Math.round(timeout/1000)}s for ${fileSizeGB.toFixed(2)}GB file`);
+                } else if (fileSendTimeoutFor(command, payload) !== null) {
+                    // send_file / send_group_file / send_group_image: scaled by file size (v0.11.2+)
+                    timeout = fileSendTimeoutFor(command, payload) as number;
+                    console.log(`File send timeout: ${Math.round(timeout/1000)}s for ${command}`);
                 }
 
                 const timeoutSeconds = timeout / 1000;
@@ -1450,43 +1698,84 @@ export async function getProviderBalance(alias?: string): Promise<any> {
     }
 }
 
-// --- DeepSeek balance polling + threshold alerts (Phase 2b cut 2) ---
-// 5 min: no documented /user/balance rate limit; balance only moves on spend.
+/**
+ * Fetch every balance-capable provider's balance (backend `get_provider_balances`)
+ * and publish the per-alias map to `providerBalances`. Used by the Inference
+ * Sharing tab, which needs each vendor alias's own quota rather than only the
+ * default/agent provider `getProviderBalance()` reports. `/v1/limits`-style
+ * reads spend no quota, but this still fetches every alias's endpoint, so the
+ * caller decides its own refresh cadence rather than this function polling.
+ */
+export async function getProviderBalances(): Promise<Record<string, any>> {
+    const pending = sendCommand('get_provider_balances', {});
+    if (pending === false) {
+        providerBalances.set({});
+        providerAccounts.set([]);
+        return {};
+    }
+    try {
+        const result = await pending;  // { status, balances: {...}, accounts?: [...] } | { status, message }
+        const ok = result && result.status === 'success';
+        const balances = ok && result.balances ? result.balances : {};
+        providerBalances.set(balances);
+        const types = new Map<string, string>(
+            (get(providersList) || []).map((p: any) => [p.alias, p.type] as [string, string]));
+        providerAccounts.set(ok ? accountRowsFromBalances(result, (alias) => types.get(alias)) : []);
+        return balances;
+    } catch (e) {
+        providerBalances.set({});
+        providerAccounts.set([]);
+        return {};
+    }
+}
+
+// --- Provider account balance polling + low-balance alerts ---
+// Originally DeepSeek-only (Phase 2b cut 2); widened 2026-09-28 to every
+// balance-capable account (DeepSeek, NeuralDeep, ...) so the Sidebar's one
+// pill-per-account and its background alerts stay in sync — same interval,
+// no faster: no documented rate limit on these reads, but polling harder buys
+// nothing since a wallet only moves on spend.
 const BALANCE_POLL_MS = 5 * 60 * 1000;
 let balancePollTimer: ReturnType<typeof setInterval> | null = null;
-let lastBalanceLevel: 'ok' | 'low' | 'critical' | null = null;
-
-function balanceLevelOf(result: any): 'ok' | 'low' | 'critical' | null {
-    if (!result || result.status !== 'success' || !result.balance) return null;
-    const infos = result.balance.balance_infos;
-    const info = Array.isArray(infos) && infos.length ? infos[0] : null;
-    const total = info ? parseFloat(info.total_balance) : NaN;
-    const available = result.balance.is_available !== false;
-    if (!available || (!isNaN(total) && total < 1)) return 'critical';
-    if (!isNaN(total) && total < 3) return 'low';
-    return 'ok';
-}
+// One remembered level per account id, so a crossing is only announced once —
+// the same "notify on crossing, not on every poll" rule the old single-account
+// version used, kept per account instead of in one shared slot.
+const lastAccountLevel = new Map<string, 'ok' | 'low' | 'critical' | 'neutral'>();
 
 async function pollBalanceOnce() {
     if (get(connectionStatus) !== 'connected') return;
     const list: any[] = get(providersList) || [];
-    if (!list.some((p) => p && p.type === 'deepseek')) return;  // only poll when a pay-per-use provider exists
-    const result = await getProviderBalance();
-    const level = balanceLevelOf(result);
-    // Notify once per crossing into low/critical; the colored global indicator
-    // covers the foreground case, this covers backgrounded windows.
-    if ((level === 'low' || level === 'critical') && level !== lastBalanceLevel) {
-        const info = result?.balance?.balance_infos?.[0];
-        const amount = info ? `${info.currency || 'USD'} ${info.total_balance}` : '';
-        showNotificationIfBackground({
-            title: level === 'critical' ? 'DeepSeek balance critical' : 'DeepSeek balance low',
-            body: `Balance ${amount} — ${level === 'critical' ? 'below $1 / insufficient' : 'below $3'}. Top up to keep agents running.`,
-        });
+    // Only poll when a balance-capable provider exists (pay-per-use or
+    // subscription vendor types); local-only setups have nothing to check.
+    if (!list.some((p) => p && (p.type === 'deepseek' || p.type === 'neuraldeep'))) return;
+    await getProviderBalances();
+    const accounts: AccountRow[] = get(providerAccounts);
+    for (const row of accounts) {
+        const level = accountLevel(row.result?.balance);
+        const errorText = balanceErrorText(row.result);
+        const prev = lastAccountLevel.get(row.account);
+        // Notify once per crossing into low/critical, or into a hard error;
+        // the colored row covers the foreground case, this covers backgrounded
+        // windows. A subscription account's "neutral" wallet never alerts —
+        // only its quota-driven level does, and that already flows through
+        // accountLevel.
+        if (((level === 'low' || level === 'critical') || errorText) && level !== prev) {
+            const label = row.label || providerTypeLabel(row.provider_type);
+            const info = row.result?.balance?.balance_infos?.[0];
+            const amount = info ? `${info.currency || ''} ${info.total_balance}`.trim() : '';
+            const body = errorText
+                ? errorText
+                : `Balance ${amount} — ${level === 'critical' ? 'critical' : 'low'}. Top up to keep agents running.`;
+            showNotificationIfBackground({
+                title: `${label} balance ${level === 'critical' ? 'critical' : 'low'}`,
+                body,
+            });
+        }
+        lastAccountLevel.set(row.account, level);
     }
-    if (level) lastBalanceLevel = level;
 }
 
-/** Start periodic DeepSeek balance polling. Idempotent — safe to call on each (re)connect. */
+/** Start periodic provider-account balance polling. Idempotent — safe to call on each (re)connect. */
 export function startBalancePolling() {
     if (balancePollTimer) return;
     pollBalanceOnce();  // initial check shortly after connect
@@ -1499,28 +1788,22 @@ export function setActiveChat(chatId: string | null) {
 }
 
 // File transfer helper functions (Week 1)
-export async function sendFile(nodeId: string, filePath: string): Promise<any> {
-    // Get file size for timeout calculation (v0.11.2+)
-    let fileSizeBytes = 0;
-    try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        const metadata = await invoke('get_file_metadata', { path: filePath });
-        fileSizeBytes = (metadata as any).size;
-    } catch (e) {
-        console.warn('Could not get file size for timeout calculation:', e);
-        // Continue anyway - backend will use default timeout
-    }
+/** `text`: what the person wrote with the file; file and words are one message. */
+export async function sendFile(nodeId: string, filePath: string, text: string = ''): Promise<any> {
+    // Get file size for timeout calculation (v0.11.2+); 0 makes the backend wait the default
+    const fileSizeBytes = await getLocalFileSize(filePath);
 
     return sendCommand('send_file', {
         node_id: nodeId,
-        file_path: filePath,
-        file_size_bytes: fileSizeBytes
+        ...fileSendFields(filePath, fileSizeBytes, text),
     });
 }
 
-export async function acceptFileTransfer(transferId: string): Promise<any> {
+/** `remember` (an offer that was put to the user): also allow this sender's files from now on. */
+export async function acceptFileTransfer(transferId: string, remember: boolean = false): Promise<any> {
     return sendCommand('accept_file_transfer', {
-        transfer_id: transferId
+        transfer_id: transferId,
+        ...(remember ? { remember: true } : {})
     });
 }
 
@@ -1584,6 +1867,102 @@ export async function getVoiceTranscriptionConfig(): Promise<any> {
 
 export async function saveVoiceTranscriptionConfig(config: any): Promise<any> {
     return sendCommand('save_voice_transcription_config', { config });
+}
+
+// Local transcription and voice message config commands (the live config.ini keys,
+// editable from the voice settings form)
+export async function getLocalTranscriptionConfig(): Promise<any> {
+    return sendCommand('get_local_transcription_config', {});
+}
+
+export async function saveLocalTranscriptionConfig(config: any): Promise<any> {
+    return sendCommand('save_local_transcription_config', { config });
+}
+
+export async function getVoiceMessagesConfig(): Promise<any> {
+    return sendCommand('get_voice_messages_config', {});
+}
+
+export async function saveVoiceMessagesConfig(config: any): Promise<any> {
+    return sendCommand('save_voice_messages_config', { config });
+}
+
+// Background model config commands (the node-level device and backend keys,
+// editable from the background models form)
+export async function getBackgroundModelConfig(): Promise<any> {
+    return sendCommand('get_background_model_config', {});
+}
+
+export async function saveBackgroundModelConfig(config: any): Promise<any> {
+    return sendCommand('save_background_model_config', { config });
+}
+
+// Privacy/logging config commands (the [system] collection switches and the
+// [logging] level keys, editable from the privacy and logging form)
+export async function getPrivacyLoggingConfig(): Promise<any> {
+    return sendCommand('get_privacy_logging_config', {});
+}
+
+export async function savePrivacyLoggingConfig(config: any): Promise<any> {
+    return sendCommand('save_privacy_logging_config', { config });
+}
+
+// Telegram/Discord config commands (the [telegram]/[discord] enable switches
+// and bot tokens, and the live Discord guardrail and conversation limits,
+// editable from the Telegram and Discord form; a stored token is answered
+// only as token_set, never as text)
+export async function getTelegramDiscordConfig(): Promise<any> {
+    return sendCommand('get_telegram_discord_config', {});
+}
+
+export async function saveTelegramDiscordConfig(config: any): Promise<any> {
+    return sendCommand('save_telegram_discord_config', { config });
+}
+
+// Network config commands (the network, hub and gateway keys, editable from
+// the Network and Gateway form; a stored TURN credential is answered only as
+// credential_set, never as text)
+export async function getNetworkConfig(): Promise<any> {
+    return sendCommand('get_network_config', {});
+}
+
+export async function saveNetworkConfig(config: any): Promise<any> {
+    return sendCommand('save_network_config', { config });
+}
+
+// The config-parity feature keys that belong to their feature views, not to a
+// settings form (card order 7): the composer's image cap, the Extract Knowledge
+// keys, the history gate (live or synced), and the HuggingFace offline mode (auto/on/off)
+export async function getVisionConfig(): Promise<any> {
+    return sendCommand('get_vision_config', {});
+}
+
+export async function saveVisionConfig(config: any): Promise<any> {
+    return sendCommand('save_vision_config', { config });
+}
+
+export async function getKnowledgeExtractionConfig(): Promise<any> {
+    return sendCommand('get_knowledge_extraction_config', {});
+}
+
+export async function saveKnowledgeExtractionConfig(config: any): Promise<any> {
+    return sendCommand('save_knowledge_extraction_config', { config });
+}
+
+export async function getHistorySyncConfig(): Promise<any> {
+    return sendCommand('get_history_sync_config', {});
+}
+
+export async function saveHistorySyncConfig(config: any): Promise<any> {
+    return sendCommand('save_history_sync_config', { config });
+}
+
+export async function getHfConfig(): Promise<any> {
+    return sendCommand('get_hf_config', {});
+}
+
+export async function saveHfConfig(config: any): Promise<any> {
+    return sendCommand('save_hf_config', { config });
 }
 
 // Per-conversation transcription control (v0.13.2+ checkbox)
@@ -1683,10 +2062,11 @@ export async function sendGroupVoiceMessage(groupId: string, audioBase64: string
     });
 }
 
-export async function sendGroupFile(groupId: string, filePath: string): Promise<any> {
+/** `text`: what the person wrote with the file; file and words are one message. */
+export async function sendGroupFile(groupId: string, filePath: string, text: string = ''): Promise<any> {
     return sendCommand('send_group_file', {
         group_id: groupId,
-        file_path: filePath
+        ...fileSendFields(filePath, await getLocalFileSize(filePath), text),
     });
 }
 
@@ -1716,7 +2096,27 @@ export async function deleteGroup(groupId: string): Promise<any> {
     });
 }
 
-export async function loadGroups(): Promise<void> {
+// A burst of group events about groups not held asks once more, not once per event:
+// a call while a load is in flight joins it and marks one more round after it.
+let groupsLoad: Promise<void> | null = null;
+let groupsLoadAgain = false;
+
+export function loadGroups(): Promise<void> {
+    if (groupsLoad) {
+        groupsLoadAgain = true;
+        return groupsLoad;
+    }
+    groupsLoad = (async () => {
+        do {
+            groupsLoadAgain = false;
+            await loadGroupsOnce();
+        } while (groupsLoadAgain);
+        groupsLoad = null;
+    })();
+    return groupsLoad;
+}
+
+async function loadGroupsOnce(): Promise<void> {
     try {
         const result = await sendCommand('get_groups', {});
         if (result && result.status === "success" && result.groups) {
@@ -1732,6 +2132,15 @@ export async function loadGroups(): Promise<void> {
 }
 
 // Conversation settings (v0.21.0 - per-conversation persistence)
+// Group knowledge (ADR-056): a member's read of its group's approved commits
+export async function listGroupKnowledge(groupId: string): Promise<any> {
+    return sendCommand('list_group_knowledge', { group_id: groupId });
+}
+
+export async function getGroupKnowledgeCommit(groupId: string, commitId: string): Promise<any> {
+    return sendCommand('get_group_knowledge_commit', { group_id: groupId, commit_id: commitId });
+}
+
 export async function getConversationSettings(conversationId: string): Promise<any> {
     return sendCommand('get_conversation_settings', {
         conversation_id: conversationId
@@ -1753,6 +2162,49 @@ export async function setGroupReasoningEffort(groupId: string, effort: string): 
     return sendCommand('set_group_reasoning_effort', { group_id: groupId, reasoning_effort: effort });
 }
 
+// One counter per group: every kind request and every audience set takes the next number,
+// and an answer that is not the latest of its group is dropped, so a slow read cannot
+// overwrite the result of a set made after it.
+const groupKindSeq = new Map<string, number>();
+const nextKindSeq = (groupId: string): number => {
+    const n = (groupKindSeq.get(groupId) ?? 0) + 1;
+    groupKindSeq.set(groupId, n);
+    return n;
+};
+
+/** Ask the backend for a group's kind and merge it into groupChats (ADR-049). */
+export async function refreshGroupKind(groupId: string): Promise<void> {
+    const seq = nextKindSeq(groupId);
+    try {
+        const r = await sendCommand('get_group_audience', { group_id: groupId });
+        if (groupKindSeq.get(groupId) !== seq) return;
+        if (r && r.status === 'success') {
+            groupChats.update(map => mergeGroupEvent(map, { group_id: groupId, ...kindFieldsOf(r) } as any));
+        }
+    } catch (e) {
+        console.warn('Could not read the kind of group', groupId, e);
+    }
+}
+
+/** The group's kind and its local audience mark (ADR-049): {kind, audience, roster_kind, node_groups, own_nodes}. */
+export async function getGroupAudience(groupId: string): Promise<any> {
+    return sendCommand('get_group_audience', { group_id: groupId });
+}
+
+/** Set the group's audience mark on this node only: 'private', 'shared', or '' for the roster.
+ *  A success is merged into groupChats here; an older read still in flight is dropped. */
+export async function setGroupAudience(groupId: string, audience: string): Promise<any> {
+    const seq = nextKindSeq(groupId);
+    const r = await sendCommand('set_group_audience', { group_id: groupId, audience });
+    if (groupKindSeq.get(groupId) === seq) {
+        nextKindSeq(groupId);  // reads that began while the set was in flight are older than its answer
+        if (r && r.status === 'success') {
+            groupChats.update(map => mergeGroupEvent(map, { group_id: groupId, ...kindFieldsOf(r) } as any));
+        }
+    }
+    return r;
+}
+
 export async function deleteConversation(conversationId: string): Promise<any> {
     return sendCommand('delete_conversation', {
         conversation_id: conversationId
@@ -1765,7 +2217,8 @@ export async function deleteConversation(conversationId: string): Promise<any> {
 // services/agents.ts and re-exported above.
 
 /**
- * Create a new DPC Agent with isolated storage.
+ * Create a new DPC Agent with isolated storage. The backend reads an agent's window from
+ * its alias or its host's provider list; the payload carries no window of its own.
  */
 export async function createAgent(
     name: string,
@@ -1775,7 +2228,6 @@ export async function createAgent(
     budgetUsd: number = 50.0,
     maxRounds: number = 200,
     computeHost?: string,
-    contextWindow?: number,
     retrievalVector?: string,
     retrievalText?: string,
 ): Promise<any> {
@@ -1787,7 +2239,6 @@ export async function createAgent(
         budget_usd: budgetUsd,
         max_rounds: maxRounds,
         ...(computeHost ? { compute_host: computeHost } : {}),
-        ...(contextWindow ? { context_window: contextWindow } : {}),
         ...(retrievalVector ? { retrieval_vector: retrievalVector } : {}),
         ...(retrievalText ? { retrieval_text: retrievalText } : {}),
     });
@@ -1833,4 +2284,388 @@ export async function deleteAgent(agentId: string): Promise<any> {
  */
 export async function listAgentProfiles(): Promise<any> {
     return sendCommand('list_agent_profiles', {});
+}
+
+// --- Music library (ADR-051 D11; dpc_client_core/music/commands.py) ---
+// Each answers a MusicAnswer and never throws: `{ok: true, data}` for the core's
+// `{status: "ok", ...}`, or `{ok: false, unavailable, code, message}`. `unavailable`
+// is true while the backend does not have the music commands yet (not wired into
+// local_api), so the Music Player can say so instead of failing.
+
+// Timecoded listening notes (`mp.comment/1`); times are `t_start` / `t_end` in the answers,
+// `start_s` / `end_s` in the requests. `end_s: null` makes a point.
+export function listMusicComments(trackId: string): Promise<MusicAnswer<{ track_id: string; comments: MusicComment[] }>> {
+    return callMusic(sendCommand, 'list_music_comments', { track_id: trackId });
+}
+
+export function addMusicComment(
+    trackId: string,
+    c: { start_s: number; end_s: number | null; text: string; action?: string },
+): Promise<MusicAnswer<{ comment: MusicComment }>> {
+    return callMusic(sendCommand, 'add_music_comment', { track_id: trackId, ...c });
+}
+
+export function updateMusicComment(
+    trackId: string,
+    commentId: string,
+    c: { start_s?: number; end_s?: number | null; text?: string; action?: string },
+): Promise<MusicAnswer<{ comment: MusicComment }>> {
+    return callMusic(sendCommand, 'update_music_comment', { track_id: trackId, comment_id: commentId, ...c });
+}
+
+export function deleteMusicComment(trackId: string, commentId: string): Promise<MusicAnswer<{ deleted: string }>> {
+    return callMusic(sendCommand, 'delete_music_comment', { track_id: trackId, comment_id: commentId });
+}
+
+export function listMusicFolders(): Promise<MusicAnswer<{ folders: MusicFolder[] }>> {
+    return callMusic(sendCommand, 'list_music_folders', {});
+}
+
+/** Add a watched folder; its first scan runs in the background on the core. */
+export function addMusicFolder(path: string, watch = true): Promise<MusicAnswer<{ folder: MusicFolder }>> {
+    return callMusic(sendCommand, 'add_music_folder', { path, watch });
+}
+
+/** Remove a watched folder and its entries; the files are never touched. */
+export function removeMusicFolder(folderId: string): Promise<MusicAnswer<{ removed_tracks: number }>> {
+    return callMusic(sendCommand, 'remove_music_folder', { folder_id: folderId });
+}
+
+/** Rescan one folder, or every folder without an id. */
+export function rescanMusicFolder(folderId?: string): Promise<MusicAnswer<{ folder?: MusicFolder; folders?: MusicFolder[] }>> {
+    return callMusic(sendCommand, 'rescan_music_folder', folderId ? { folder_id: folderId } : {});
+}
+
+export function listMusicLibrary(folderId?: string, includeMissing = true): Promise<MusicAnswer<{ entries: LibraryEntry[] }>> {
+    return callMusic(sendCommand, 'list_music_library', folderId ? { folder_id: folderId, include_missing: includeMissing } : { include_missing: includeMissing });
+}
+
+/** The library entry and its `mp.track/1` (null while the duration is unknown). */
+export function getMusicTrack(trackId: string): Promise<MusicAnswer<{ entry: LibraryEntry; track: Record<string, any> | null }>> {
+    return callMusic(sendCommand, 'get_music_track', { track_id: trackId });
+}
+
+/** Waveform peaks of a library track: one [min, max] per bucket, each in -1..1. The core decodes with ffmpeg on the first request and caches by content hash. */
+export function getMusicTrackPeaks(trackId: string, n?: number): Promise<MusicAnswer<{ peaks: [number, number][]; duration_s: number; n: number; cached: boolean }>> {
+    return callMusic(sendCommand, 'get_music_track_peaks', n ? { track_id: trackId, n } : { track_id: trackId });
+}
+
+/** The peaks of `startS..endS` at up to 5 ms a bucket, for a zoomed waveform; `start_s`/`end_s` in the answer are the buckets' own bounds. */
+export function getMusicTrackPeakWindow(trackId: string, startS: number, endS: number, n: number): Promise<MusicAnswer<{ peaks: [number, number][]; duration_s: number; n: number; start_s: number; end_s: number; cached: boolean }>> {
+    return callMusic(sendCommand, 'get_music_track_peaks', { track_id: trackId, start_s: startS, end_s: endS, n });
+}
+
+/** The spectrogram of `startS..endS` (core music/spectrogram.py) in at most `cols` columns; `grid` and `clip` are base64. */
+export function getMusicTrackSpectrogram(trackId: string, startS: number, endS: number, cols: number): Promise<MusicAnswer<{
+    grid: string; clip: string; cols: number; rows: number; start_s: number; end_s: number; duration_s: number;
+    max_hz: number; db_floor: number; clipped_samples: number; truncated: boolean; cached: boolean;
+}>> {
+    return callMusic(sendCommand, 'get_music_track_spectrogram', { track_id: trackId, start_s: startS, end_s: endS, cols });
+}
+
+/** Lyrics preparation (core music/lyrics_prep.py): syllables, meter, the audit of the stress marks, the stress of each Russian word and the marked text. Read-only: nothing is stored. `choices` maps a word key to the option the person picked for an ambiguous word. */
+export function prepareMusicLyrics(
+    text: string, language = 'auto', choices: Record<string, string> = {}, engine?: string,
+): Promise<MusicAnswer<{ report: PrepReport }>> {
+    return callMusic(sendCommand, 'prepare_music_lyrics', {
+        text, language, choices, ...(engine ? { engine } : {}),
+    });
+}
+
+/** The smart lists (All tracks, Generated), then the person's playlists. */
+export function listMusicPlaylists(): Promise<MusicAnswer<{ playlists: Playlist[] }>> {
+    return callMusic(sendCommand, 'list_music_playlists', {});
+}
+
+export function createMusicPlaylist(name: string, trackIds: string[] = []): Promise<MusicAnswer<{ playlist: Playlist }>> {
+    return callMusic(sendCommand, 'create_music_playlist', { name, track_ids: trackIds });
+}
+
+/** Rename and/or set the whole ordered `track_ids` (a reorder is one call). */
+export function updateMusicPlaylist(
+    playlistId: string, changes: { name?: string; track_ids?: string[] },
+): Promise<MusicAnswer<{ playlist: Playlist }>> {
+    return callMusic(sendCommand, 'update_music_playlist', { playlist_id: playlistId, ...changes });
+}
+
+export function deleteMusicPlaylist(playlistId: string): Promise<MusicAnswer<{ deleted: string }>> {
+    return callMusic(sendCommand, 'delete_music_playlist', { playlist_id: playlistId });
+}
+
+/** Hide a track (reversible; the file is untouched). */
+export function hideMusicTrack(trackId: string): Promise<MusicAnswer<{ entry: LibraryEntry }>> {
+    return callMusic(sendCommand, 'hide_music_track', { track_id: trackId });
+}
+
+export function unhideMusicTrack(trackId: string): Promise<MusicAnswer<{ entry: LibraryEntry }>> {
+    return callMusic(sendCommand, 'unhide_music_track', { track_id: trackId });
+}
+
+/** Drop one missing entry, or every missing one without an id, from the library and the playlists. */
+export function removeMissingMusic(trackId?: string): Promise<MusicAnswer<{ removed: string[] }>> {
+    return callMusic(sendCommand, 'remove_missing_music_tracks', trackId ? { track_id: trackId } : {});
+}
+
+/** Delete a track: its file and sidecars go to the operating system's trash and the entry is
+ *  dropped; refused when there is no trash for the file. `entry_kept` is true when the same audio
+ *  also lies at `other_copy`, so the track stays on that copy. */
+export function deleteMusicTrack(trackId: string): Promise<MusicAnswer<{
+    id: string; title: string; trashed: string[]; kept: string[]; entry_kept: boolean; other_copy: string | null;
+}>> {
+    return callMusic(sendCommand, 'delete_music_track', { track_id: trackId });
+}
+
+/** The heart: put a track into the Favourites playlist (made by the first heart) or take it out. */
+export function setMusicFavourite(
+    trackId: string, favourite: boolean,
+): Promise<MusicAnswer<{ track_id: string; favourite: boolean; playlist: Playlist | null }>> {
+    return callMusic(sendCommand, 'set_music_favourite', { track_id: trackId, favourite });
+}
+
+// --- MP3 and Opus export (Mike #210, #171; dpc_client_core/music/export.py) ---
+// The core resolves the file from the library by id and decides the name, the folder and
+// whether the export already exists; the UI sends only ids, a preset and, only when the person
+// switched the true-peak limit off, `limit_true_peak: false` (the core's default is on).
+
+/** Export one track as MP3 or Opus; the same track, preset and limit again answers the existing file. */
+export function exportMusicTrack(trackId: string, preset?: string, limitTruePeak = true): Promise<MusicAnswer<TrackExportAnswer>> {
+    return callMusic(sendCommand, 'export_music_track', {
+        track_id: trackId,
+        ...(preset ? { preset } : {}),
+        ...(limitTruePeak ? {} : { limit_true_peak: false }),
+    });
+}
+
+/** Export a playlist into one folder of numbered files; tracks already exported are linked, not encoded again. */
+export function exportMusicPlaylist(playlistId: string, preset?: string, limitTruePeak = true): Promise<MusicAnswer<PlaylistExportAnswer>> {
+    return callMusic(sendCommand, 'export_music_playlist', {
+        playlist_id: playlistId,
+        ...(preset ? { preset } : {}),
+        ...(limitTruePeak ? {} : { limit_true_peak: false }),
+    });
+}
+
+/** Delete one single export's file and its index entry; the core refuses anything outside the export folder. */
+export function deleteMusicExport(exportId: string): Promise<MusicAnswer<DeleteExportAnswer>> {
+    return callMusic(sendCommand, 'delete_music_export', { export_id: exportId });
+}
+
+/** Where exports go, the presets, and the exports that exist (for one track, or every track). */
+export function getMusicExportInfo(trackId?: string): Promise<MusicAnswer<MusicExportInfo>> {
+    return callMusic(sendCommand, 'get_music_export_info', trackId ? { track_id: trackId } : {});
+}
+
+// --- Lyrics (ADR-051 D6; dpc_client_core/music/lyrics.py) ---
+
+/** The track's lyrics: stored ones, or (none stored, or `refresh`) the chain's result:
+ *  .lrc sidecar, embedded tags, then LRCLIB when online lookup is on. */
+export function getMusicLyrics(trackId: string, refresh = false): Promise<MusicAnswer<LyricsAnswer>> {
+    return callMusic(sendCommand, 'get_music_lyrics', { track_id: trackId, refresh });
+}
+
+/** Read only: the last Transcribe's kept raw transcript and the filter report over it, with the
+ *  dropped lines (`present: false` when none was kept). */
+export function getMusicLyricsTranscriptRaw(trackId: string): Promise<MusicAnswer<RawTranscriptAnswer>> {
+    return callMusic(sendCommand, 'get_music_lyrics_transcript_raw', { track_id: trackId });
+}
+
+/** Save the person's LRC as `source: manual` (refused while a line has no stamp). */
+export function saveMusicLyrics(trackId: string, lrcText: string): Promise<MusicAnswer<LyricsAnswer>> {
+    return callMusic(sendCommand, 'save_music_lyrics', { track_id: trackId, lrc_text: lrcText });
+}
+
+/** Force-align known/unsynced lyrics of `trackId` against audio using Whisper word timestamps. */
+export function alignMusicLyrics(
+    trackId: string,
+    opts: { overwriteManual?: boolean } = {},
+): Promise<MusicAnswer<LyricsAnswer>> {
+    return callMusic<LyricsAnswer>(sendCommand, 'align_music_lyrics', alignLyricsPayload(trackId, opts));
+}
+
+// --- Music jobs, takes and the engine (ADR-051 D30-D33; music/commands.py) ---
+// No agent tool calls these: Keep / Discard / None of these are the person's (ADR-051 Q1).
+
+export function getMusicCapabilities(): Promise<MusicAnswer<{ capabilities: MusicCapabilities }>> {
+    return callMusic(sendCommand, 'get_music_capabilities', {});
+}
+
+/** ADR-054 S1: ask the connected peers (or one) which music steps they share; the answer is the
+ *  capability report with their `compute_sources` merged in. */
+export function queryRemoteMusicCapabilities(nodeId?: string): Promise<MusicAnswer<{ capabilities: MusicCapabilities }>> {
+    return callMusic(sendCommand, 'query_remote_music_capabilities', nodeId ? { node_id: nodeId } : {});
+}
+
+/** Set `[music] default_engine` ('yue2' or 'acestep') and return the refreshed capability report. */
+export function setMusicDefaultEngine(engine: string): Promise<MusicAnswer<{
+    configured_default_engine: string;
+    default_engine: string;
+    default_engine_fallback_reason?: string | null;
+    capabilities: MusicCapabilities;
+}>> {
+    return callMusic(sendCommand, 'set_music_default_engine', { engine });
+}
+
+/** The `[music]` settings the Create panel's engine form and the player's settings form show
+ *  (config-parity card, order 7): every key as its reader resolves it now. */
+export function getMusicSettings(): Promise<MusicAnswer<Record<string, any>>> {
+    return callMusic(sendCommand, 'get_music_settings', {});
+}
+
+/** Save the `[music]` settings: `config` names the keys `getMusicSettings` answers; a key left
+ *  out keeps its stored value, and a value its reader would replace is refused with its reason. */
+export function saveMusicSettings(config: Record<string, unknown>): Promise<MusicAnswer<Record<string, any>>> {
+    return callMusic(sendCommand, 'save_music_settings', { config });
+}
+
+/** Queue a job (`queued`), or get it back `unsupported` with the reason. */
+export function proposeMusicJob(type: string, params: Record<string, any>, idempotencyKey?: string, request?: MusicRequest,
+                                compute?: { kind: 'remote_node'; node_id: string }):
+        Promise<MusicAnswer<{ job: MusicJob }>> {
+    const args: Record<string, unknown> = { type, params };
+    if (idempotencyKey) args.idempotency_key = idempotencyKey;
+    if (request) args.request = request;
+    // ADR-054 S2: the job's engine step runs on that node.
+    if (compute) args.compute = compute;
+    return callMusic(sendCommand, 'propose_music_job', args);
+}
+
+/** Propose a region edit of a library track (`type: "edit"`, ADR-051 row B4). Without `comment_id` the
+ *  core makes the region comment from `region`, `action` and `prompt`. */
+export function proposeMusicEdit(args: {
+    track_id: string; action: string; region: { t_start: number; t_end: number }; prompt: string;
+    params: Record<string, unknown>; comment_id?: string; idempotency_key?: string; request?: MusicRequest;
+}): Promise<MusicAnswer<{ job: MusicJob }>> {
+    return callMusic(sendCommand, 'propose_music_job', { type: 'edit', ...args });
+}
+
+/** The describer's answer for a library track (core music/describe.py, the Same style form's "Describe source"):
+ *  the description (kept by the audio's hash; `refresh` asks again) and the style line and Keep values to fill. */
+export interface TrackDescription {
+    answer: { genre: string; tags: string[]; instruments: string[]; vocals: string; bpm: number; key: string;
+              time_signature: string; mood: string; style: string } | null;
+    alias?: string; model?: string; cached?: boolean; whole?: boolean; windows?: { start_s: number; end_s: number }[];
+    free_answer_blank?: boolean;
+    caveat?: string;
+}
+export function describeMusicTrack(trackId: string, refresh = false): Promise<MusicAnswer<{
+        track_id: string; description: TrackDescription; suggestion: { caption: string; keep: Record<string, string | number> } }>> {
+    return callMusic(sendCommand, 'describe_music_track', refresh ? { track_id: trackId, refresh: true } : { track_id: trackId });
+}
+
+/** Propose a song from a library track (`generate_similar`, `cover`, `generate_from_lyrics`; ADR-051 row B5, music/similar.py):
+ *  the core fills the source's facts and, where they are reused, the stored lyrics. */
+export function proposeMusicSong(type: string, trackId: string, params: Record<string, unknown>, idempotencyKey?: string,
+                                 request?: MusicRequest):
+        Promise<MusicAnswer<{ job: MusicJob }>> {
+    const args: Record<string, unknown> = { type, track_id: trackId, params };
+    if (idempotencyKey) args.idempotency_key = idempotencyKey;
+    if (request) args.request = request;
+    return callMusic(sendCommand, 'propose_music_job', args);
+}
+
+export function getMusicJob(jobId: string): Promise<MusicAnswer<{ job: MusicJob }>> {
+    return callMusic(sendCommand, 'get_music_job', { job_id: jobId });
+}
+
+export function listMusicJobs(jobType?: string): Promise<MusicAnswer<{ jobs: MusicJob[] }>> {
+    return callMusic(sendCommand, 'list_music_jobs', jobType ? { job_type: jobType } : {});
+}
+
+export function cancelMusicJob(jobId: string): Promise<MusicAnswer<{ job: MusicJob }>> {
+    return callMusic(sendCommand, 'cancel_music_job', { job_id: jobId });
+}
+
+export function listMusicTakes(jobId: string): Promise<MusicAnswer<{ takes: MusicTake[] }>> {
+    return callMusic(sendCommand, 'list_music_takes', { job_id: jobId });
+}
+
+export function keepMusicTake(takeId: string): Promise<MusicAnswer<{ take: MusicTake; job: MusicJob }>> {
+    return callMusic(sendCommand, 'keep_music_take', { take_id: takeId });
+}
+
+/** Discard: a reason is required (text, class or both); the core hides the library entry. */
+export function discardMusicTake(takeId: string, reason: { reason_text?: string; reason_class?: string }):
+    Promise<MusicAnswer<{ take: MusicTake; job: MusicJob; library_hidden: boolean; library_reason?: string }>> {
+    return callMusic(sendCommand, 'discard_music_take', { take_id: takeId, ...reason });
+}
+
+/** None of these: every pending take rejected with one reason. */
+export function rejectAllMusicTakes(jobId: string, reason: { reason_text?: string; reason_class?: string }):
+    Promise<MusicAnswer<{ job: MusicJob; takes: (MusicTake & { library_hidden?: boolean })[] }>> {
+    return callMusic(sendCommand, 'reject_all_music_takes', { job_id: jobId, ...reason });
+}
+
+/** The Discard-reason dictionary (grown from typed reasons), most used first. */
+export function listMusicDiscardReasons(prefix?: string, limit = 8): Promise<MusicAnswer<{ reasons: DiscardReason[] }>> {
+    return callMusic(sendCommand, 'list_music_discard_reasons', prefix ? { prefix, limit } : { limit });
+}
+
+/** Measure a library track's loudness with ffmpeg ebur128, for the A/B review's Original (the core
+ *  caches it by content hash and answers the cached one unless `force`). */
+export function measureMusicTrackLoudness(trackId: string, force = false): Promise<MusicAnswer<{ track_id: string; loudness: TakeLoudness; measured: boolean }>> {
+    return callMusic(sendCommand, 'measure_music_track_loudness', force ? { track_id: trackId, force: true } : { track_id: trackId });
+}
+
+/** Measure a take's loudness with ffmpeg ebur128 (answered as stored unless `force`). */
+export function measureMusicTakeLoudness(takeId: string, force = false): Promise<MusicAnswer<{ take: MusicTake; measured: boolean }>> {
+    return callMusic(sendCommand, 'measure_music_take_loudness', force ? { take_id: takeId, force: true } : { take_id: takeId });
+}
+
+/** The on-demand audio judge for one take (core music/qc_commands.py); the answer holds its new `qc` and the ranking state. */
+export function judgeMusicTake(takeId: string): Promise<MusicAnswer<{ take_id: string; qc: TakeQc; ranking: JobQc['ranking'] }>> {
+    return callMusic(sendCommand, 'judge_music_take', { take_id: takeId });
+}
+
+/** Each take's QC record, the ranking state, the configured judge alias and the display order. */
+export function getMusicJobQc(jobId: string): Promise<MusicAnswer<JobQc & { job_id: string; takes: { take_id: string; variant: number; qc: TakeQc | null }[] }>> {
+    return callMusic(sendCommand, 'get_music_job_qc', { job_id: jobId });
+}
+
+/** Measure stage-1 QA for takes that have none (one take, one job, or all of them; `force` measures again). */
+export function backfillMusicQa(args: { take_id?: string; job_id?: string; force?: boolean }): Promise<MusicAnswer<{
+    counts: Record<string, number>;
+    takes: { take_id: string; job_id: string; variant?: number; outcome: string; verdict?: string; error?: string }[] }>> {
+    return callMusic(sendCommand, 'backfill_music_qa', args);
+}
+
+/** An engine's status (`engine`: 'yue2' or 'acestep'; the default engine, yue2, when
+ *  omitted) and every engine's under `engines`. */
+export function getMusicEngineStatus(engine?: string): Promise<MusicAnswer<{
+    engine: MusicEngine; engines?: Record<string, MusicEngine>; default_engine?: string;
+    runner?: { running: boolean; current_job_id: string | null; current_engine?: string | null } }>> {
+    return callMusic(sendCommand, 'get_music_engine_status', engine ? { engine } : {});
+}
+
+/** Start an engine by hand; the other music engine is stopped when idle (one on the card). */
+export function startMusicEngine(engine?: string, backbone?: string): Promise<MusicAnswer<{ engine: MusicEngine }>> {
+    const payload: Record<string, string> = {};
+    if (engine) payload.engine = engine;
+    if (backbone) payload.backbone = backbone;
+    return callMusic(sendCommand, 'start_music_engine', payload);
+}
+
+/** "Install model files": the core raises the model download consent dialog for the engine's
+ *  model files (`yue2-models`, `acestep-models`); nothing downloads before the owner agrees.
+ *  `asked: false` when they are already present. */
+export function installMusicModelFiles(engine: string): Promise<MusicAnswer<{
+    download_name: string; asked: boolean; message?: string }>> {
+    return callMusic(sendCommand, 'install_music_model_files', { engine });
+}
+
+export function stopMusicEngine(engine?: string): Promise<MusicAnswer<{ engine: MusicEngine; stopped: boolean }>> {
+    return callMusic(sendCommand, 'stop_music_engine', engine ? { engine } : {});
+}
+
+/** "Stop X" for the engine holding the GPU card (the existing stop_local_engine, which
+ *  answers `success` rather than `ok`). The person's press; nothing calls it by itself. */
+export async function stopLocalEngine(alias: string): Promise<MusicAnswer<{ alias: string }>> {
+    const pending = sendCommand('stop_local_engine', { alias });
+    if (pending === false || pending === true) return { ok: false, unavailable: false, code: 'not_connected', message: 'Not connected to the backend.' };
+    try {
+        const r: any = await pending;
+        if (r?.status === 'success') return { ok: true, data: { alias: r.alias ?? alias } };
+        return { ok: false, unavailable: false, code: 'error', message: r?.message || 'stop_local_engine failed' };
+    } catch (e) {
+        return { ok: false, unavailable: false, code: 'failed', message: e instanceof Error ? e.message : String(e) };
+    }
 }

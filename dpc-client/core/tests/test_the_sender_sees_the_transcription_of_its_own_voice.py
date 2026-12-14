@@ -47,6 +47,9 @@ def _handler(monitor):
         _voice_transcriptions={},
         local_api=SimpleNamespace(broadcast_event=_broadcast),
         p2p_manager=SimpleNamespace(node_id="dpc-node-" + "a" * 32),
+        # The transcriber is a member: a group transcription is a member's.
+        group_manager=SimpleNamespace(get_group=lambda gid: SimpleNamespace(
+            group_id=GROUP, members=["dpc-node-" + "a" * 32, PEER]) if gid == GROUP else None),
         # The relay to the rest of the group is a different concern; this file
         # is about the join between a transcription and the message it belongs to.
         _processed_message_ids={"vt:transfer-for-the-other-node"},
@@ -148,6 +151,9 @@ async def test_the_history_the_ui_reloads_carries_the_senders_own_text(monkeypat
         "transfer-for-a-recipient": {
             "text": "проверка связи", "filename": VOICE,
             "provider": "whisper", "transcriber_node_id": "us", "success": True,
+            # A transcription is bound to its conversation (follow-up 11a): a name
+            # alone joins nothing across conversations.
+            "conversation_id": GROUP,
         }
     }
 
@@ -185,7 +191,7 @@ async def test_the_sender_records_the_file_name_with_its_own_transcription(tmp_p
     svc._transcription_locks = {}
     svc.p2p_manager = SimpleNamespace(node_id="dpc-node-" + "a" * 32)
     svc._check_transcription_capability = lambda check_model_loaded=False: _done(True)
-    svc.transcribe_audio = lambda audio_base64, mime_type, alias: _done(
+    svc.transcribe_audio = lambda audio_base64, mime_type, alias, **kw: _done(
         {"text": "проверка связи", "provider": alias, "confidence": 0.9, "language": "ru"}
     )
     svc._get_or_create_conversation_monitor = lambda cid: None

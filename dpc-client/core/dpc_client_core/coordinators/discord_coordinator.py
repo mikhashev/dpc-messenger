@@ -18,15 +18,24 @@ from collections import defaultdict
 from fnmatch import fnmatch
 from urllib.parse import urlparse
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 if TYPE_CHECKING:
     from ..managers.discord_manager import DiscordBotManager
     from ..service import CoreService
 
+from dpc_protocol.paths import dpc_home, resolve_module_home
+from ..action_ledger import RepeatCollapser, record_and_log
+
 logger = logging.getLogger(__name__)
 
-DPC_HOME = Path.home() / ".dpc"
+
+_INITIAL_DPC_HOME = dpc_home()
+DPC_HOME = _INITIAL_DPC_HOME
+
+
+def _dpc_home() -> Path:
+    return resolve_module_home(DPC_HOME, _INITIAL_DPC_HOME)
 
 
 class DiscordCoordinator:
@@ -39,10 +48,22 @@ class DiscordCoordinator:
         self._user_timestamps: Dict[str, List[float]] = defaultdict(list)
         self._global_timestamps: List[float] = []
         self._user_last_message: Dict[str, float] = {}
+        self._denial_collapser = RepeatCollapser()
         self._load_links()
 
+    def _get_denial_collapser(self) -> RepeatCollapser:
+        collapser = self.__dict__.get("_denial_collapser")
+        if collapser is None:
+            collapser = RepeatCollapser()
+            self._denial_collapser = collapser
+        return collapser
+
+    def flush_denial_collapser(self) -> List[Dict[str, Any]]:
+        """Flush buffered repeated denial/rate-limit summary rows on shutdown."""
+        return self._get_denial_collapser().flush_all()
+
     def _links_path(self) -> Path:
-        return DPC_HOME / "discord_conversation_links.json"
+        return _dpc_home() / "discord_conversation_links.json"
 
     def _load_links(self):
         path = self._links_path()
@@ -93,7 +114,7 @@ class DiscordCoordinator:
             agent_id = settings.get("discord", "agent_id", fallback=None)
             if agent_id:
                 return agent_id
-        agents_dir = DPC_HOME / "agents"
+        agents_dir = _dpc_home() / "agents"
         if agents_dir.exists():
             dirs = sorted(agents_dir.iterdir())
             if dirs:
@@ -222,6 +243,16 @@ class DiscordCoordinator:
 
         rate_error = self._check_rate_limit(discord_user_id)
         if rate_error:
+            self._get_denial_collapser().record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="mention_rate_limit",
+                target=f"channel:{channel_id}",
+                outcome="rate_limited",
+                reason="rate_limit_exceeded",
+            )
             await self.discord_manager.send_message(channel_id, rate_error)
             return
 
@@ -229,15 +260,56 @@ class DiscordCoordinator:
 
         text, blocked_domains = self._filter_urls(text)
         if blocked_domains:
-            logger.info("URL whitelist blocked domains from %s: %s", sender, blocked_domains)
+            url_row = self._get_denial_collapser().record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="url_whitelist",
+                target=f"channel:{channel_id}",
+                outcome="denied",
+                reason="url_not_whitelisted",
+                meta={"blocked_count": len(blocked_domains)},
+            )
+            if url_row is not None:
+                logger.warning(
+                    "URL whitelist blocked %d domain(s) from discord:%s in channel %s: %s",
+                    len(blocked_domains),
+                    discord_user_id,
+                    channel_id,
+                    blocked_domains,
+                )
 
         agent_id = self._get_agent_id()
         if not agent_id:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="mention_reply",
+                target=f"channel:{channel_id}",
+                outcome="error",
+                reason="no_agent_configured",
+                meta={"username": sender},
+            )
             await self.discord_manager.send_message(channel_id, "No agents configured.")
             return
 
         provider = self._get_agent_provider()
         if not provider:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="mention_reply",
+                target=f"channel:{channel_id}",
+                agent_id=agent_id,
+                outcome="error",
+                reason="agent_provider_unavailable",
+                meta={"username": sender},
+            )
             await self.discord_manager.send_message(channel_id, "Agent provider not available.")
             return
 
@@ -245,6 +317,18 @@ class DiscordCoordinator:
             await provider._ensure_manager(agent_id=agent_id)
         manager = provider._managers.get(agent_id)
         if not manager:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="mention_reply",
+                target=f"channel:{channel_id}",
+                agent_id=agent_id,
+                outcome="error",
+                reason="agent_not_ready",
+                meta={"username": sender},
+            )
             await self.discord_manager.send_message(channel_id, "Agent not ready.")
             return
 
@@ -261,6 +345,7 @@ class DiscordCoordinator:
                 sender_name=f"{sender} (Discord)",
                 message_source="discord",
             )
+            sanitized = ""
             if response:
                 delay = self._get_rate_config()["delay"]
                 if delay > 0:
@@ -270,9 +355,38 @@ class DiscordCoordinator:
                 # The manager caches the config name as `_agent_display_name`;
                 # `display_name` never existed on it, so this always sent the id.
                 agent_name = getattr(manager, '_agent_display_name', None) or agent_id
-                await self._echo_response_to_mirror(response, agent_name)
+                last_agent = getattr(manager, "_last_used_agent", None)
+                trace = getattr(last_agent, "_last_trace", None) or {}
+                turn_end = trace.get("turn_end") if isinstance(trace, dict) else None
+                await self._echo_response_to_mirror(response, agent_name, turn_end=turn_end)
                 self._trim_conversation(discord_user_id)
+            record_and_log(
+                logger,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="mention_reply",
+                target=f"channel:{channel_id}",
+                agent_id=agent_id,
+                outcome="ok",
+                meta={
+                    "conversation_id": user_conv_id,
+                    "username": sender,
+                    "response_chars": len(sanitized) if response else 0,
+                },
+            )
         except Exception as e:
+            record_and_log(
+                logger,
+                level=logging.WARNING,
+                who=f"discord:{discord_user_id}",
+                surface="discord",
+                action="mention_reply",
+                target=f"channel:{channel_id}",
+                agent_id=agent_id,
+                outcome="error",
+                reason=type(e).__name__,
+                meta={"conversation_id": user_conv_id, "username": sender},
+            )
             logger.exception("Discord agent routing error")
             err_lower = str(e).lower()
             if any(k in err_lower for k in ("timeout", "connect", "502", "503", "rate")):
@@ -326,14 +440,27 @@ class DiscordCoordinator:
         except Exception as e:
             logger.warning("Failed to mirror Discord message: %s", e)
 
-    async def _echo_response_to_mirror(self, text: str, agent_name: str) -> None:
+    async def _echo_response_to_mirror(
+        self,
+        text: str,
+        agent_name: str,
+        *,
+        turn_end: Optional[str] = None,
+        stopped_by: Optional[str] = None,
+    ) -> None:
         """Echo agent response to the DPC mirror group so the team sees both sides."""
         settings = getattr(self.service, 'settings', None)
         mirror_group_id = settings.get("discord", "mirror_group_id", fallback=None) if settings else None
         if not mirror_group_id:
             return
         try:
-            await self.service.send_group_agent_message(mirror_group_id, agent_name, text)
+            await self.service.send_group_agent_message(
+                mirror_group_id,
+                agent_name,
+                text,
+                turn_end=turn_end,
+                stopped_by=stopped_by,
+            )
         except Exception as e:
             logger.debug("Failed to echo agent response to mirror: %s", e)
 

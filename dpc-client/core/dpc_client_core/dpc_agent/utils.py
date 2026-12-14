@@ -7,7 +7,8 @@ Key changes:
 - Removed Google Drive / Colab references
 - No OpenRouter pricing functions (DPC handles pricing separately)
 
-This module has zero dependencies on other dpc_agent modules.
+This module imports no other dpc_agent module at load time; the git helpers
+reach `tools/process.py` when they run.
 """
 
 from __future__ import annotations
@@ -19,11 +20,26 @@ import logging
 import os
 import pathlib
 import re
-import subprocess
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence
+
+from ..secret_redaction import (
+    ENV_VAR_NAME_RE,
+    REDACTED,
+    SECRET_FIELD_WORDS,
+    is_secret_field_name,
+    redact_secrets_in_text,
+)
 
 log = logging.getLogger(__name__)
+
+
+def _git_helper(cmd: List[str], **kwargs: Any):
+    """`subprocess.run(cmd, capture_output=True, **kwargs)`, registered as a
+    `git_helper` (ADR-046 point 5). Imported at the call: `tools` imports this module."""
+    from .tools.process import run_probe
+
+    return run_probe(cmd, launcher="git_helper", **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -59,14 +75,16 @@ def get_agent_root(agent_id: str) -> pathlib.Path:
             "~/.dpc/agents, so it takes letters, digits, underscore and hyphen — "
             "an external agent's tag or a display name does not belong here."
         )
-    agent_root = pathlib.Path.home() / ".dpc" / "agents" / agent_id
+    from dpc_protocol.paths import dpc_home
+    agent_root = dpc_home() / "agents" / agent_id
     agent_root.mkdir(parents=True, exist_ok=True)
     return agent_root
 
 
 def get_agents_base_dir() -> pathlib.Path:
     """Get the base directory for all agents (~/.dpc/agents/)."""
-    base_dir = pathlib.Path.home() / ".dpc" / "agents"
+    from dpc_protocol.paths import dpc_home
+    base_dir = dpc_home() / "agents"
     base_dir.mkdir(parents=True, exist_ok=True)
     return base_dir
 
@@ -127,7 +145,7 @@ def init_agent_git_repo(agent_id: str) -> None:
     no_hooks_dir.mkdir(exist_ok=True)
 
     try:
-        subprocess.run(["git", "init"], cwd=str(root), capture_output=True, timeout=30, check=False)
+        _git_helper(["git", "init"], cwd=str(root), timeout=30, check=False)
 
         # Disable hooks, set a stable local identity
         for cmd in [
@@ -135,7 +153,7 @@ def init_agent_git_repo(agent_id: str) -> None:
             ["git", "config", "user.name", agent_id],
             ["git", "config", "user.email", f"{agent_id}@dpc-local"],
         ]:
-            subprocess.run(cmd, cwd=str(root), capture_output=True, timeout=10, check=False)
+            _git_helper(cmd, cwd=str(root), timeout=10, check=False)
 
         # Write .gitignore
         gitignore_path = root / ".gitignore"
@@ -143,10 +161,10 @@ def init_agent_git_repo(agent_id: str) -> None:
             gitignore_path.write_text(_AGENT_GITIGNORE, encoding="utf-8")
 
         # Initial commit capturing all bootstrapped files
-        subprocess.run(["git", "add", "-A"], cwd=str(root), capture_output=True, timeout=30, check=False)
-        subprocess.run(
+        _git_helper(["git", "add", "-A"], cwd=str(root), timeout=30, check=False)
+        _git_helper(
             ["git", "commit", "-m", "chore: initial agent state"],
-            cwd=str(root), capture_output=True, timeout=30, check=False,
+            cwd=str(root), timeout=30, check=False,
         )
 
         log.info(f"Initialized git repo for agent {agent_id}")
@@ -155,9 +173,17 @@ def init_agent_git_repo(agent_id: str) -> None:
         log.warning(f"Failed to initialize git repo for agent {agent_id}: {e}")
 
 
-def auto_commit_agent_change(agent_root: pathlib.Path, message: str) -> None:
+# One git call of the auto-commit may take this long; the helper makes two (add, commit).
+AUTO_COMMIT_GIT_TIMEOUT_SEC = 30
+
+
+def auto_commit_agent_change(
+    agent_root: pathlib.Path,
+    message: str,
+    paths: Optional[Sequence[str]] = None,
+) -> None:
     """
-    Best-effort auto-commit all changes in the agent sandbox.
+    Best-effort auto-commit of changes in the agent sandbox.
 
     Only runs if a .git repo exists. Logs a warning on failure but never
     raises — callers must not depend on this succeeding.
@@ -165,21 +191,27 @@ def auto_commit_agent_change(agent_root: pathlib.Path, message: str) -> None:
     Args:
         agent_root: Agent sandbox root (e.g. ~/.dpc/agents/agent_001/)
         message: Commit message (use prefix convention: knowledge:, identity:, etc.)
+        paths: Files (relative to agent_root) this change is about. When given, only
+            they are staged and committed — a sandbox holds thousands of files and a
+            bare `git add -A` sweeps every unrelated edit into this commit and takes
+            seconds to do it. None keeps the whole-sandbox behaviour.
     """
     if not (agent_root / ".git").exists():
         return
 
     try:
-        subprocess.run(
-            ["git", "add", "-A"],
-            cwd=str(agent_root), capture_output=True, timeout=30, check=False,
+        only = ["--", *paths] if paths else []
+        _git_helper(
+            ["git", "add", *(only or ["-A"])],
+            cwd=str(agent_root), timeout=AUTO_COMMIT_GIT_TIMEOUT_SEC, check=False,
         )
-        result = subprocess.run(
-            ["git", "commit", "-m", message],
-            cwd=str(agent_root), capture_output=True, text=True, timeout=30, check=False,
+        result = _git_helper(
+            ["git", "commit", "-m", message, *only],
+            cwd=str(agent_root), text=True, timeout=AUTO_COMMIT_GIT_TIMEOUT_SEC, check=False,
         )
-        combined = (result.stdout or "") + (result.stderr or "")
-        if result.returncode != 0 and "nothing to commit" not in combined.lower():
+        combined = ((result.stdout or "") + (result.stderr or "")).lower()
+        nothing_new = "nothing to commit" in combined or "no changes added to commit" in combined
+        if result.returncode != 0 and not nothing_new:
             log.warning(f"Auto-commit failed for {agent_root.name}: {result.stderr.strip()}")
     except Exception as e:
         log.warning(f"Auto-commit failed for {agent_root.name}: {e}")
@@ -188,6 +220,33 @@ def auto_commit_agent_change(agent_root: pathlib.Path, message: str) -> None:
 # ---------------------------------------------------------------------------
 # Agent Registry
 # ---------------------------------------------------------------------------
+
+# The longest pause a person may set for gathering messages sent in a row; the
+# bridge owns the default (`agent_telegram_bridge.BURST_QUIET_SECONDS`).
+TELEGRAM_BURST_QUIET_MAX_SECONDS = 300.0
+
+
+def telegram_owner_user_id_from(value: Any) -> Optional[str]:
+    """`telegram_owner_user_id` as it is stored: the owner's own Telegram user id,
+    ASCII digits only, or None for an empty field (no owner turns at all).
+
+    Surrounding spaces are dropped. Raises ValueError on anything else, a number
+    included: the field is text, as the chat ids are.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("telegram owner user id must be text made of digits")
+    value = value.strip()
+    if not value:
+        return None
+    if not re.fullmatch(r"[0-9]+", value):
+        raise ValueError(
+            f"telegram owner user id must be digits only (your numeric Telegram "
+            f"user id, from @userinfobot), not '{value}'"
+        )
+    return value
+
 
 class AgentRegistry:
     """
@@ -332,6 +391,8 @@ class AgentRegistry:
         cooldown_seconds: float = 3.0,
         transcription_enabled: bool = True,
         unified_conversation: bool = False,
+        burst_quiet_seconds: Optional[float] = None,
+        owner_user_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Link an agent to Telegram with full configuration.
@@ -346,12 +407,21 @@ class AgentRegistry:
             transcription_enabled: Enable voice message transcription
             unified_conversation: When True, Telegram messages share conversation history
                                   with the DPC chat UI (use agent_id as conversation_id)
+            burst_quiet_seconds: Seconds a chat must stay quiet before the messages
+                                 gathered from it reach the agent as one run; 0 is no
+                                 pause, None leaves the bridge's default (20)
+            owner_user_id: The owner's own Telegram user id, digits, stored as
+                           `telegram_owner_user_id`: his messages in a private chat
+                           with the bot are his turns. None or empty stores None,
+                           and no Telegram turn is the owner's
 
         Returns:
             Updated agent metadata or None if not found
 
         Raises:
-            ValueError: If bot_token or chat_ids format is invalid
+            ValueError: If bot_token or chat_ids format is invalid,
+                        burst_quiet_seconds is not a number from 0 to 300, or
+                        owner_user_id is not digits
         """
         # Validate bot_token format
         if not isinstance(bot_token, str):
@@ -377,13 +447,26 @@ class AgentRegistry:
                 if not isinstance(event_type, str):
                     raise ValueError("event_filter must contain only strings")
 
+        if burst_quiet_seconds is not None:
+            if (isinstance(burst_quiet_seconds, bool)
+                    or not isinstance(burst_quiet_seconds, (int, float))
+                    or not 0 <= burst_quiet_seconds <= TELEGRAM_BURST_QUIET_MAX_SECONDS):
+                raise ValueError(
+                    "burst_quiet_seconds must be a number from 0 to "
+                    f"{TELEGRAM_BURST_QUIET_MAX_SECONDS:g}"
+                )
+
+        owner_user_id = telegram_owner_user_id_from(owner_user_id)
+
         # Build Telegram config
         telegram_config = {
             "telegram_enabled": True,
             "telegram_bot_token": bot_token,
             "telegram_allowed_chat_ids": chat_ids,
+            "telegram_owner_user_id": owner_user_id,
             "telegram_max_events_per_minute": max_events_per_minute,
             "telegram_cooldown_seconds": cooldown_seconds,
+            "telegram_burst_quiet_seconds": burst_quiet_seconds,
             "telegram_transcription_enabled": transcription_enabled,
             "telegram_unified_conversation": unified_conversation,
             "telegram_linked_at": utc_now_iso()
@@ -457,9 +540,11 @@ class AgentRegistry:
             "telegram_enabled": False,
             "telegram_bot_token": None,
             "telegram_allowed_chat_ids": None,
+            "telegram_owner_user_id": None,
             "telegram_event_filter": None,
             "telegram_max_events_per_minute": None,
             "telegram_cooldown_seconds": None,
+            "telegram_burst_quiet_seconds": None,
             "telegram_transcription_enabled": None,
             "telegram_chat_id": None,  # Legacy field
             "telegram_linked_at": None,
@@ -563,10 +648,10 @@ def migrate_global_telegram_to_agents() -> Dict[str, Any]:
     """
     try:
         # Import Settings here to avoid circular import
+        from dpc_protocol.paths import dpc_home
         from ..settings import Settings
-        from pathlib import Path
 
-        settings = Settings(Path.home() / ".dpc")
+        settings = Settings(dpc_home())
         global_config = settings.get_dpc_agent_telegram_config()
 
         # Check if global config is enabled
@@ -981,7 +1066,11 @@ def is_path_in_sandbox(path: pathlib.Path, sandbox_root: pathlib.Path) -> bool:
     try:
         resolved_path = path.resolve()
         resolved_root = sandbox_root.resolve()
-        return str(resolved_path).startswith(str(resolved_root))
+        # By path components, not by string prefix: `<root>2` and `<root>-backup` are siblings,
+        # not inside (follow-up 12, Zcode #68 P2). The pathlib flavour of the platform decides
+        # the comparison (case-insensitive on Windows, case-sensitive on POSIX).
+        resolved_path.relative_to(resolved_root)
+        return True
     except Exception:
         return False
 
@@ -1040,10 +1129,9 @@ def run_cmd(cmd: List[str], cwd: Optional[pathlib.Path] = None, timeout: int = 3
 
     Raises RuntimeError if command fails.
     """
-    res = subprocess.run(
+    res = _git_helper(
         cmd,
         cwd=str(cwd) if cwd else None,
-        capture_output=True,
         text=True,
         timeout=timeout
     )
@@ -1067,10 +1155,9 @@ def get_git_info(repo_dir: pathlib.Path) -> tuple[str, str]:
     branch = ""
     sha = ""
     try:
-        r = subprocess.run(
+        r = _git_helper(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
             cwd=str(repo_dir),
-            capture_output=True,
             text=True,
             timeout=2,
         )
@@ -1080,10 +1167,9 @@ def get_git_info(repo_dir: pathlib.Path) -> tuple[str, str]:
         log.debug("Failed to get git branch", exc_info=True)
 
     try:
-        r = subprocess.run(
+        r = _git_helper(
             ["git", "rev-parse", "HEAD"],
             cwd=str(repo_dir),
-            capture_output=True,
             text=True,
             timeout=2,
         )
@@ -1101,9 +1187,11 @@ def get_git_info(repo_dir: pathlib.Path) -> tuple[str, str]:
 
 _SECRET_KEYS = frozenset([
     "token", "api_key", "apikey", "authorization", "secret", "password", "passwd", "passphrase",
+    *SECRET_FIELD_WORDS,
 ])
 
-# Patterns that indicate leaked secrets in tool output
+# Legacy regex retained for backward compatibility with callers importing _SECRET_PATTERNS;
+# actual sanitization delegates to `redact_secrets_in_text` in `secret_redaction.py`.
 _SECRET_PATTERNS = re.compile(
     r'ghp_[A-Za-z0-9]{30,}'       # GitHub personal access token
     r'|sk-ant-[A-Za-z0-9\-]{30,}' # Anthropic API key
@@ -1163,52 +1251,80 @@ def sanitize_task_for_event(
         return task
 
 
-def sanitize_tool_result_for_log(result: str) -> str:
+def sanitize_tool_result_for_log(
+    result: str,
+    extra_secrets: Optional[Iterable[str]] = None,
+) -> str:
     """Redact potential secrets from tool result before logging."""
-    if not isinstance(result, str) or len(result) < 20:
+    if not isinstance(result, str) or not result:
         return result
-    return _SECRET_PATTERNS.sub("***REDACTED***", result)
+    return redact_secrets_in_text(result, extra_secrets=extra_secrets)
 
 
 def sanitize_tool_args_for_log(
-    fn_name: str, args: Dict[str, Any], threshold: int = 3000,
+    fn_name: str,
+    args: Dict[str, Any],
+    threshold: int = 3000,
+    *,
+    secret_arg_keys: Optional[Iterable[str]] = None,
+    extra_secrets: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
-    """Sanitize tool arguments for logging: redact secrets, truncate large fields."""
+    """Sanitize tool arguments for logging: redact secrets recursively, truncate large fields.
+
+    For `browser_fill`, replaces `text` with `text_length` (matching `web_audit`) so
+    typed input values are never logged even for opaque CSS selectors or stale refs.
+    """
+    if fn_name == "browser_fill" and isinstance(args, dict) and "text" in args:
+        raw_text = args.get("text")
+        args = {k: v for k, v in args.items() if k != "text"}
+        args["text_length"] = (
+            len(raw_text) if isinstance(raw_text, str)
+            else (len(str(raw_text)) if raw_text is not None else 0)
+        )
+    secret_key_set = frozenset(str(k).lower() for k in (secret_arg_keys or ()))
 
     def _sanitize_value(key: str, value: Any, depth: int) -> Any:
-        if depth > 3:
+        if depth > 8:
             return {"_depth_limit": True}
-        if key.lower() in _SECRET_KEYS:
-            return "*** REDACTED ***"
-        if isinstance(value, str) and len(value) > threshold:
-            return {
-                key: truncate_for_log(value, threshold),
-                f"{key}_len": len(value),
-                f"{key}_sha256": sha256_text(value),
-                f"{key}_truncated": True,
-            }
-        if isinstance(value, str):
-            return value
+        key_str = str(key)
+        low = key_str.lower()
         if isinstance(value, dict):
             return {k: _sanitize_value(k, v, depth + 1) for k, v in value.items()}
         if isinstance(value, list):
-            sanitized = [_sanitize_value(key, item, depth + 1) for item in value[:50]]
+            sanitized = [_sanitize_value(key_str, item, depth + 1) for item in value[:50]]
             if len(value) > 50:
                 sanitized.append({"_truncated": f"... {len(value) - 50} more items"})
             return sanitized
+        if low in secret_key_set:
+            return REDACTED
+        if low == "api_key_env" and isinstance(value, str):
+            return value if ENV_VAR_NAME_RE.fullmatch(value.strip()) else REDACTED
+        if is_secret_field_name(low):
+            return REDACTED
+        if isinstance(value, str):
+            safe_str = redact_secrets_in_text(value, extra_secrets=extra_secrets)
+            if len(safe_str) > threshold:
+                return {
+                    key_str: truncate_for_log(safe_str, threshold),
+                    f"{key_str}_len": len(safe_str),
+                    f"{key_str}_sha256": sha256_text(safe_str),
+                    f"{key_str}_truncated": True,
+                }
+            return safe_str
         try:
             json.dumps(value, ensure_ascii=False)
             return value
         except (TypeError, ValueError):
             log.debug("Failed to JSON serialize value in sanitize_tool_args", exc_info=True)
-            return {"_repr": repr(value)}
+            return {"_repr": redact_secrets_in_text(repr(value), extra_secrets=extra_secrets)}
 
     try:
         return {k: _sanitize_value(k, v, 0) for k, v in args.items()}
     except Exception:
         log.debug("Failed to sanitize tool arguments for logging", exc_info=True)
         try:
-            return json.loads(json.dumps(args, ensure_ascii=False, default=str))
+            dumped = json.dumps(args, ensure_ascii=False, default=str)
+            return {"_raw": redact_secrets_in_text(dumped, extra_secrets=extra_secrets)}
         except Exception:
             log.debug("Tool argument sanitization failed completely", exc_info=True)
             return {"_error": "sanitization_failed"}

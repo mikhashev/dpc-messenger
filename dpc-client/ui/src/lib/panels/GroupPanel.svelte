@@ -6,8 +6,11 @@
 
 <script lang="ts">
   import type { Writable } from 'svelte/store';
+  import type { GroupInviteReceivedEvent } from '$lib/types';
   import GroupInviteDialog from '$lib/components/GroupInviteDialog.svelte';
   import MentionAutocomplete from '$lib/components/MentionAutocomplete.svelte';
+  import { confirmAsync } from '$lib/utils/dialog';
+  import { mentionableMembers, type MentionableMember } from '$lib/utils/mentionableMembers';
   import {
     groupChats,
     groupInviteReceived,
@@ -42,7 +45,7 @@
   // ---------------------------------------------------------------------------
   // State
   // ---------------------------------------------------------------------------
-  let pendingGroupInvite = $state<any>(null);
+  let pendingGroupInvite = $state<GroupInviteReceivedEvent | null>(null);
   let showGroupInviteDialog = $state(false);
 
   // Mention autocomplete (moved from ChatPanel, Step 8)
@@ -130,7 +133,20 @@
 
   async function handleGroupInviteDecline(event: CustomEvent<{ group_id: string }>) {
     const groupId = event.detail.group_id;
-    await leaveGroup(groupId);
+    const name = pendingGroupInvite?.name || $groupChats.get(groupId)?.name || 'this group';
+    const shouldDecline = await confirmAsync(
+      `Decline the invitation to '${name}'? Your local copy of this group, including any history already merged and received files, will be deleted from this device. Other members keep theirs. If the creator adds you again, the group comes back.`,
+      { title: 'Decline invitation', kind: 'warning' }
+    );
+    if (!shouldDecline) return;
+    const result = await leaveGroup(groupId);
+    // The invite put the group in the store, and leaving sends this node no event;
+    // a refused leave keeps the group this node still holds.
+    if (result?.status === 'success') groupChats.update(map => {
+      const next = new Map(map);
+      next.delete(groupId);
+      return next;
+    });
     pendingGroupInvite = null;
     showGroupInviteDialog = false;
   }
@@ -139,32 +155,14 @@
   // Mention autocomplete (moved from ChatPanel)
   // ---------------------------------------------------------------------------
 
-  function getMentionableMembers(): Array<{ node_id: string; name: string; mention_name: string }> {
+  function getMentionableMembers(): MentionableMember[] {
     if (!activeChatId.startsWith('group-')) return [];
-    const group = $groupChats.get(activeChatId);
-    if (!group) return [];
-    const selfId = $nodeStatus?.node_id || '';
-    const result: Array<{ node_id: string; name: string; mention_name: string }> = [];
-    if (group.members) {
-      for (const nodeId of group.members) {
-        if (nodeId !== selfId) {
-          const peerName = peerDisplayNames.get(nodeId)?.split(' | ')[0] || nodeId;
-          result.push({ node_id: nodeId, name: peerName, mention_name: peerName });
-        }
-      }
-    }
-    const seenAgents = new Set<string>();
-    for (const [nodeId, agentIds] of Object.entries(group.agents || {})) {
-      const ownerName = nodeId === selfId ? 'You' : (peerDisplayNames.get(nodeId)?.split(' | ')[0] || nodeId.substring(0, 12));
-      for (const agentId of (agentIds as string[])) {
-        if (seenAgents.has(agentId)) continue;
-        seenAgents.add(agentId);
-        const localAgent = $agentsList.find((a: any) => a.agent_id === agentId);
-        const agentName = localAgent?.name || (group.agent_names as any)?.[nodeId]?.[agentId] || agentId;
-        result.push({ node_id: agentId, name: `${agentName} (${ownerName})`, mention_name: agentName });
-      }
-    }
-    return result;
+    return mentionableMembers(
+      $groupChats.get(activeChatId),
+      $nodeStatus?.node_id || '',
+      peerDisplayNames,
+      (agentId) => $agentsList.find((a: any) => a.agent_id === agentId)?.name,
+    );
   }
 
   export function handleMentionInput(event: Event) {

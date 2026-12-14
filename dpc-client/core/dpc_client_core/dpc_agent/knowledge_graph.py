@@ -9,19 +9,23 @@ Graph traversal feeds the L7 channel in hybrid_search.py RRF fusion.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import sqlite3
+import sys
 import threading
 from datetime import datetime, timezone
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
-from .index_keys import l5_key, l6_key
+from .. import cpu_work as _cpu_work
+from ..resource_snapshot import log_operation_resources, module_tensor_mb as _module_tensor_mb
+from .index_keys import GROUP_LAYER, group_key, l5_key, l6_key
 
 
 #: The `properties.source` markers every writer stamps its edges with. Counting by
@@ -67,6 +71,18 @@ def _snapshot_dict(store_path, backend: str, nodes_by_type: dict, edges_by_type:
         "edges_by_source": dict(sorted((edges_by_source or {}).items())),
     }
 
+
+
+def _document_key(md_file: Path, knowledge_dir: Path, source_layer: str,
+                  group_id: Optional[str] = None) -> str:
+    """The index key of a knowledge file in this layer: L5, L6, or a group's (ADR-056)."""
+    if source_layer == "L5":
+        return l5_key(md_file, knowledge_dir)
+    if source_layer == GROUP_LAYER:
+        if not group_id:
+            raise ValueError("a group knowledge file is keyed by its group id")
+        return group_key(group_id, md_file.name)
+    return l6_key(md_file, knowledge_dir)
 
 def node_id_for(index_key: str) -> str:
     """A knowledge file's node id: its index key, which is already its identity.
@@ -122,20 +138,249 @@ GLINER_MAX_TEXT_LEN = 5000
 # a pure attribute read (safe under the GIL).
 _GLINER_MODEL: Any = None
 _GLINER_LOAD_LOCK = threading.Lock()
-#: What the loaded singleton was put on, so a later caller asking for something
-#: else is answered honestly rather than silently ignored.
+#: Where the loaded singleton is now (a lease-gated one: `cpu` outside a stint).
 _GLINER_DEVICE: Optional[str] = None
+#: Loaded lease-gated (`cuda`, or auto with CUDA): on the card only inside a
+#: stint of its card lease client `_GLINER_CARD` (ADR-052 3.4, S7).
+_GLINER_GATED = False
+_GLINER_CARD: Any = None
+
+#: Card lease figures per text: conservative starts (a whole sleep pass took
+#: 10.9 s on the CPU, 2.7 s on CUDA); the card figure follows what it measures.
+_GLINER_GPU_S_PER_TEXT = 0.1
+_GLINER_CPU_S_PER_TEXT = 0.5
+_GLINER_MOVE_S = 3.0
+
+#: ADR-055 S3: with `[background_models] model_child` on, GLiNER runs in this module's model
+#: children instead of the singleton above.
+_GLINER_CHILD_MODULE = "dpc_client_core.dpc_agent.gliner_model_child"
+
+# -- GLiNER idle unload (ADR-055 S0.2) --
+
+DEFAULT_GLINER_IDLE_UNLOAD_S: float = 300.0
+_gliner_idle_unload_fn: Optional[Callable[[], float]] = None
+_GLINER_IDLE_LOCK = threading.Lock()
+_GLINER_IDLE_TIMER: Optional[threading.Timer] = None
+_GLINER_IDLE_EPOCH: int = 0
+_GLINER_ACTIVE_CALLS: int = 0
+_GLINER_UNLOAD_WHEN_IDLE: bool = False
 
 
-def _get_gliner_model(device: Optional[str] = None):
+def set_gliner_idle_unload_source(source: Optional[Callable[[], float]]) -> None:
+    """Register where GLiNER reads `[knowledge_graph] gliner_idle_unload_s` (seconds, 0 = never)."""
+    global _gliner_idle_unload_fn
+    _gliner_idle_unload_fn = source
+
+
+def _gliner_idle_unload_s() -> float:
+    """Seconds of idleness before unloading GLiNER; 0 = never."""
+    if _gliner_idle_unload_fn is None:
+        # Standalone tests/scripts without service wiring never auto-unload unexpectedly.
+        return 0.0
+    try:
+        raw = float(_gliner_idle_unload_fn())
+        if not (raw == raw and abs(raw) != float("inf")):
+            raise ValueError(raw)
+    except Exception:
+        log.warning("GLiNER: [knowledge_graph] gliner_idle_unload_s is unreadable; using %g s",
+                    DEFAULT_GLINER_IDLE_UNLOAD_S)
+        return DEFAULT_GLINER_IDLE_UNLOAD_S
+    return float(raw) if raw > 0 else 0.0
+
+
+def _cancel_gliner_idle_timer() -> None:
+    global _GLINER_IDLE_EPOCH, _GLINER_IDLE_TIMER
+    with _GLINER_IDLE_LOCK:
+        _GLINER_IDLE_EPOCH += 1
+        timer = _GLINER_IDLE_TIMER
+        _GLINER_IDLE_TIMER = None
+    if timer is not None:
+        timer.cancel()
+
+
+@contextlib.contextmanager
+def _gliner_using():
+    """Hold off GLiNER idle unload for the duration of an extraction, then arm timer when idle."""
+    global _GLINER_ACTIVE_CALLS, _GLINER_IDLE_EPOCH, _GLINER_IDLE_TIMER
+    with _GLINER_IDLE_LOCK:
+        _GLINER_ACTIVE_CALLS += 1
+        _GLINER_IDLE_EPOCH += 1
+        timer = _GLINER_IDLE_TIMER
+        _GLINER_IDLE_TIMER = None
+    if timer is not None:
+        timer.cancel()
+    try:
+        yield
+    finally:
+        with _GLINER_IDLE_LOCK:
+            _GLINER_ACTIVE_CALLS = max(0, _GLINER_ACTIVE_CALLS - 1)
+            idle_now = _GLINER_ACTIVE_CALLS == 0
+            deferred = idle_now and _GLINER_UNLOAD_WHEN_IDLE
+        if deferred:
+            unload_gliner_model()
+        elif idle_now:
+            schedule_gliner_idle_unload()
+
+
+def schedule_gliner_idle_unload() -> None:
+    """(Re)arm the idle timer for the loaded GLiNER model when no calls are active."""
+    global _GLINER_IDLE_EPOCH, _GLINER_IDLE_TIMER
+    with _GLINER_IDLE_LOCK:
+        timer = _GLINER_IDLE_TIMER
+        _GLINER_IDLE_TIMER = None
+        if timer is not None:
+            timer.cancel()
+        _GLINER_IDLE_EPOCH += 1
+        epoch = _GLINER_IDLE_EPOCH
+        if _GLINER_MODEL is None or _GLINER_ACTIVE_CALLS > 0:
+            return
+        delay = _gliner_idle_unload_s()
+        if delay <= 0:
+            return
+        t = threading.Timer(delay, _on_gliner_idle_timer, args=(epoch,))
+        t.daemon = True
+        _GLINER_IDLE_TIMER = t
+        t.start()
+
+
+def _on_gliner_idle_timer(epoch: int) -> None:
+    unload_gliner_if_idle(epoch=epoch)
+
+
+def unload_gliner_if_idle(epoch: Optional[int] = None) -> bool:
+    """Unload GLiNER if still idle at `epoch`. Lock order: device_lock -> _GLINER_LOAD_LOCK -> _GLINER_IDLE_LOCK."""
+    global _GLINER_IDLE_TIMER, _GLINER_MODEL, _GLINER_DEVICE, _GLINER_GATED, _GLINER_UNLOAD_WHEN_IDLE
+    with _GLINER_IDLE_LOCK:
+        if (epoch is not None and epoch != _GLINER_IDLE_EPOCH) or _GLINER_ACTIVE_CALLS > 0 or _GLINER_MODEL is None:
+            return False
+    card = _GLINER_CARD
+    device_lock = card.device_lock if card is not None else contextlib.nullcontext()
+    dropped = None
+    with device_lock, _GLINER_LOAD_LOCK:
+        with _GLINER_IDLE_LOCK:
+            if (epoch is not None and epoch != _GLINER_IDLE_EPOCH) or _GLINER_ACTIVE_CALLS > 0 or _GLINER_MODEL is None:
+                return False
+            if card is not None and getattr(card, "in_stint", False):
+                return False
+            _GLINER_IDLE_TIMER = None
+            dropped = _GLINER_MODEL
+            _GLINER_MODEL = None
+            _GLINER_DEVICE = None
+            _GLINER_GATED = False
+            _GLINER_UNLOAD_WHEN_IDLE = False
+        if card is not None:
+            card.model_dropped()
+    if dropped is not None:
+        import gc
+        from .memory import _release_device_memory
+        del dropped
+        gc.collect()
+        _release_device_memory()
+    log.info("Unloaded idle GLiNER model %s", GLINER_MODEL_NAME)
+    return True
+
+
+def unload_gliner_model() -> bool:
+    """Cancel idle timer and unload GLiNER, deferring if an active call or stint is running."""
+    global _GLINER_MODEL, _GLINER_DEVICE, _GLINER_GATED, _GLINER_UNLOAD_WHEN_IDLE
+    _cancel_gliner_idle_timer()
+    card = _GLINER_CARD
+    device_lock = card.device_lock if card is not None else contextlib.nullcontext()
+    dropped = None
+    with device_lock, _GLINER_LOAD_LOCK:
+        with _GLINER_IDLE_LOCK:
+            if _GLINER_MODEL is None:
+                _GLINER_UNLOAD_WHEN_IDLE = False
+                return False
+            if _GLINER_ACTIVE_CALLS > 0 or (card is not None and getattr(card, "in_stint", False)):
+                _GLINER_UNLOAD_WHEN_IDLE = True
+                return False
+            dropped = _GLINER_MODEL
+            _GLINER_MODEL = None
+            _GLINER_DEVICE = None
+            _GLINER_GATED = False
+            _GLINER_UNLOAD_WHEN_IDLE = False
+        if card is not None:
+            card.model_dropped()
+    if dropped is not None:
+        import gc
+        from .memory import _release_device_memory
+        del dropped
+        gc.collect()
+        _release_device_memory()
+        log.info("Unloaded GLiNER model %s", GLINER_MODEL_NAME)
+        return True
+    return False
+
+
+def shutdown_unload_gliner_model() -> None:
+    """Cancel idle timers and unload GLiNER on service shutdown; stop its model children (ADR-055)."""
+    try:
+        unload_gliner_model()
+    except Exception as e:
+        log.warning("Error unloading GLiNER model during shutdown: %s", e)
+    child_mod = sys.modules.get(_GLINER_CHILD_MODULE)
+    if child_mod is not None:
+        child_mod.shutdown_children()
+
+
+def _gliner_to_gpu() -> None:
+    """The stint client's `to_gpu`, under its device lock, inside a granted lease use. A move of
+    device only, never of dtype: the round trip leaves the CPU weights exactly as they were."""
+    global _GLINER_DEVICE
+    model = _GLINER_MODEL
+    if model is None:
+        raise RuntimeError("GLiNER model was unloaded before GPU move")
+    model.to("cuda")
+    _GLINER_DEVICE = "cuda"
+    log.info("GLiNER moved to the card under the card lease")
+
+
+def _gliner_to_cpu() -> None:
+    """The stint client's `to_cpu`, under its device lock, before its use closes."""
+    global _GLINER_DEVICE
+    if _GLINER_MODEL is not None:
+        _GLINER_MODEL.to("cpu")
+    _GLINER_DEVICE = "cpu"
+    from .memory import _release_device_memory
+    _release_device_memory()
+
+
+def _gliner_card_client():
+    """The card lease client of a lease-gated GLiNER (built at its load), else None."""
+    return _GLINER_CARD if _GLINER_GATED else None
+
+
+def _is_gliner_cache_miss(exc: OSError) -> bool:
+    """True when `exc` indicates GLiNER files are absent under `local_files_only=True`."""
+    try:
+        from huggingface_hub.errors import LocalEntryNotFoundError
+        if isinstance(exc, LocalEntryNotFoundError):
+            return True
+    except Exception:
+        pass
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "local_files_only",
+            "offline mode",
+            "cannot find an appropriate cached snapshot",
+            "cannot find the requested files",
+            "no config file found",
+            "no model file found",
+            "neither 'model.",
+        )
+    )
+
+
+def _get_gliner_model(device: Optional[str] = None, local_files_only: bool = True):
     """Return the process-wide GLiNER model, loading lazily on first call.
 
-    Returns None if `gliner` is not installed — callers should treat the
-    absence as "skip NER", mirroring the ImportError path in
-    extract_entities_gliner. Safe to call from any thread (including
-    asyncio worker threads via to_thread()).
+    Returns None when `gliner` is absent. When `local_files_only` is True, raises
+    `ModelNotCachedError` instead of fetching over the network.
     """
-    global _GLINER_MODEL, _GLINER_DEVICE
+    global _GLINER_MODEL, _GLINER_DEVICE, _GLINER_GATED, _GLINER_CARD
     if _GLINER_MODEL is not None:
         _warn_if_device_differs(device)
         return _GLINER_MODEL
@@ -147,7 +392,7 @@ def _get_gliner_model(device: Optional[str] = None):
             from gliner import GLiNER
             import torch
         except ImportError:
-            log.debug("GLiNER not installed — skip entity extraction (install with: uv sync --extra graph-ner)")
+            log.debug("GLiNER not installed — skip entity extraction (install with: uv sync --extra graph-ner --inexact)")
             return None
         if device in (None, "auto"):
             resolved = "cuda" if torch.cuda.is_available() else "cpu"
@@ -155,13 +400,39 @@ def _get_gliner_model(device: Optional[str] = None):
         else:
             resolved = device
             reason = "configured"
+        gated = resolved == "cuda"
+        load_on = "cpu" if gated else resolved
         log.info(
-            "Loading GLiNER model %s on %s (%s; first use, process-wide singleton)...",
-            GLINER_MODEL_NAME, resolved, reason,
+            "Loading GLiNER model %s on %s (%s; first use, process-wide singleton)%s...",
+            GLINER_MODEL_NAME, load_on, reason,
+            "; on the card only under the card lease, for bulk work" if gated else "",
         )
-        _GLINER_MODEL = GLiNER.from_pretrained(GLINER_MODEL_NAME).to(resolved)
-        _GLINER_DEVICE = resolved
-        log.info("GLiNER model loaded on %s", resolved)
+        if local_files_only:
+            try:
+                model = GLiNER.from_pretrained(GLINER_MODEL_NAME, local_files_only=True).to(load_on)
+            except OSError as e:
+                if not _is_gliner_cache_miss(e):
+                    raise
+                from ..providers.base import ModelNotCachedError
+                from ..providers.model_sizes import hf_cache_path
+                raise ModelNotCachedError(
+                    model_name=GLINER_MODEL_NAME, cache_path=hf_cache_path(),
+                ) from e
+        else:
+            model = GLiNER.from_pretrained(GLINER_MODEL_NAME).to(load_on)
+        if gated and _GLINER_CARD is None:
+            from ..managers.background_model_lease import BackgroundModelLease
+            _GLINER_CARD = BackgroundModelLease(
+                "ner:gliner", kind="ner", engine="gliner",
+                display=f"GLiNER ({GLINER_MODEL_NAME.rsplit('/', 1)[-1]})", vram_mib=None,
+                to_gpu=_gliner_to_gpu, to_cpu=_gliner_to_cpu,
+                gpu_s_per_item=_GLINER_GPU_S_PER_TEXT, cpu_s_per_item=_GLINER_CPU_S_PER_TEXT,
+                move_s=_GLINER_MOVE_S,
+            )
+        _GLINER_GATED = gated
+        _GLINER_DEVICE = load_on
+        _GLINER_MODEL = model
+        log.info("GLiNER model loaded on %s", load_on)
         return _GLINER_MODEL
 
 
@@ -173,13 +444,50 @@ def _warn_if_device_differs(device: Optional[str]) -> None:
     for a model expects to trigger. Silence here would read as if the second
     agent's setting had been obeyed.
     """
-    if device in (None, "auto") or _GLINER_DEVICE is None or device == _GLINER_DEVICE:
+    # A lease-gated singleton answers for `cuda`, wherever it sits this moment.
+    loaded = "cuda" if _GLINER_GATED else _GLINER_DEVICE
+    if device in (None, "auto") or loaded is None or device == loaded:
         return
     log.warning(
         "GLiNER already loaded on %s; request for %s ignored "
         "(one model per process, first caller decides)",
-        _GLINER_DEVICE, device,
+        loaded, device,
     )
+
+
+def loaded_gliner_models() -> List[Dict[str, Any]]:
+    """Read-only snapshot of the loaded GLiNER model, in-process or in its model children
+    (never loads or queries CUDA)."""
+    child_mod = sys.modules.get(_GLINER_CHILD_MODULE)
+    children = child_mod.loaded_models() if child_mod is not None else []
+    model = _GLINER_MODEL
+    if model is None:
+        return children
+    if _GLINER_GATED:
+        card = _GLINER_CARD
+        device = "cuda" if (card is not None and getattr(card, "on_gpu", False)) else "cpu"
+    else:
+        device = _GLINER_DEVICE or "cpu"
+    if str(device).startswith("cuda"):
+        location = "vram"
+    elif device == "mps":
+        location = "unified"
+    else:
+        location = "ram"
+    tensor_mb = _module_tensor_mb(model)
+    return [
+        {
+            "kind": "gliner",
+            "name": GLINER_MODEL_NAME,
+            "model": GLINER_MODEL_NAME,
+            "location": location,
+            "device": device,
+            "in_process": True,
+            "ram_mb": tensor_mb if location != "vram" else None,
+            "vram_mib": tensor_mb if location == "vram" else None,
+            "pid": os.getpid(),
+        }
+    ] + children
 
 
 @dataclass
@@ -674,10 +982,8 @@ class GrafeoGraphBackend(GraphBackend):
             import grafeo
         except ImportError as e:
             raise ImportError(
-                "GrafeoGraphBackend requires the `grafeo` package, which no "
-                "extra installs any more: graph-grafeo was removed from "
-                "pyproject.toml on 2026-09-18. Install grafeo by hand, or use "
-                "the default SQLite backend."
+                "GrafeoGraphBackend requires the `grafeo` package. "
+                "Install with: uv sync --extra graph-grafeo --inexact"
             ) from e
         # `:memory:` always gets a fresh handle — there is no on-disk WAL
         # to clash with, and parity tests rely on isolation between cases.
@@ -1141,10 +1447,10 @@ def _agent_kg_backend_override(agent_root: Path) -> Optional[str]:
 def _agent_gliner_device_override(agent_root: Path) -> Optional[str]:
     """This agent's own choice of GLiNER device, or None for the global one.
 
-    Read exactly like the backend override next door, and for the same reason:
-    the setting is fleet-global, and one agent moving first is the only
-    migration a fleet-global switch cannot express. An unrecognised value is
-    ignored with a warning — a typo must not decide what holds VRAM.
+    Read exactly like the backend override next door. It decides only while the
+    node's `[knowledge_graph] gliner_device` is "auto" (`_resolve_gliner_device`).
+    An unrecognised value is ignored with a warning — a typo must not decide
+    what holds VRAM.
     """
     config_path = agent_root / "config.json"
     if not config_path.is_file():
@@ -1165,6 +1471,42 @@ def _agent_gliner_device_override(agent_root: Path) -> Optional[str]:
     return value.strip().lower()
 
 
+#: (agent, value) pairs already told which source decided their GLiNER device,
+#: because a KnowledgeGraph is opened many times per agent and once is the point.
+_gliner_device_source_reported: set = set()
+
+
+def _resolve_gliner_device(node: str, agent: Optional[str], agent_name: str) -> str:
+    """The GLiNER device for one agent: the node's when config.ini names one.
+
+    `node` is `[knowledge_graph] gliner_device` ("auto", "cpu" or "cuda"); `agent`
+    is that agent's own config.json value or None. A named node value wins and an
+    agent asking for something else is warned once; under "auto" the agent's value
+    decides, as it did before the node setting came first, and that is logged once.
+    """
+    if agent == "auto":
+        agent = None
+    if node != "auto":
+        if agent is not None and agent != node and (agent_name, agent) not in _gliner_device_source_reported:
+            _gliner_device_source_reported.add((agent_name, agent))
+            log.warning(
+                "GLiNER: %s's config.json asks for gliner_device=%s — ignored, the "
+                "node setting in config.ini decides ([knowledge_graph] gliner_device = %s)",
+                agent_name, agent, node,
+            )
+        return node
+    if agent is None:
+        return "auto"
+    if (agent_name, agent) not in _gliner_device_source_reported:
+        _gliner_device_source_reported.add((agent_name, agent))
+        log.info(
+            "GLiNER: %s's config.json decides gliner_device=%s "
+            "([knowledge_graph] gliner_device = auto in config.ini)",
+            agent_name, agent,
+        )
+    return agent
+
+
 def _dpc_home_for(agent_root: Path) -> Path:
     """The DPC home an agent root sits in — or the real one, when it does not.
 
@@ -1177,7 +1519,39 @@ def _dpc_home_for(agent_root: Path) -> Path:
     root = Path(agent_root).resolve()
     if root.parent.name == "agents":
         return root.parent.parent
-    return Path(os.environ.get("DPC_HOME", Path.home() / ".dpc"))
+    from dpc_protocol.paths import dpc_home
+    return dpc_home()
+
+
+def _predict_entities(model, card, usable: List[dict], entity_types: List[str], asked: int) -> List[dict]:
+    """GLiNER over `usable` texts, one compute call each: on the card while a stint of `card` holds it,
+    else on the CPU (counted as CPU work, ADR-052 L12 point 3)."""
+    all_entities = []
+    for item in usable:
+        source_id = item.get("source_id", "")
+        text = item.get("text", "")
+        try:
+            where = card.compute(1) if card is not None else contextlib.nullcontext(_GLINER_DEVICE)
+            with where as device, _cpu_work.computing_on_the_cpu("GLiNER on the CPU", on_cpu=device == "cpu"):
+                entities = model.predict_entities(text[:GLINER_MAX_TEXT_LEN], entity_types,
+                                                  threshold=GLINER_THRESHOLD)
+        except Exception as e:
+            log.debug("GLiNER extraction failed for %s: %s", source_id, e)
+            continue
+        for ent in entities:
+            label = ent.get("text", "").strip()
+            ent_type = ent.get("label", "concept")
+            if not label or len(label) < 2:
+                continue
+            all_entities.append({
+                "entity": label,
+                "type": ent_type,
+                "source_id": source_id,
+                "score": float(ent.get("score", 0.0)),
+            })
+
+    log.info("GLiNER extracted %d entities from %d texts", len(all_entities), asked)
+    return all_entities
 
 
 class KnowledgeGraph:
@@ -1201,14 +1575,18 @@ class KnowledgeGraph:
             backend = Settings(_dpc_home_for(agent_root)).get_kg_backend()
         backend = backend.strip().lower()
 
-        # Where GLiNER runs, resolved the same three levels down as the backend
-        # above: this agent's config.json, then the fleet setting, then auto.
-        # Held here rather than read per call — extract_entities_gliner runs in a
-        # worker thread and a config read per batch would be a file read per batch.
-        self._gliner_device = _agent_gliner_device_override(agent_root)
-        if self._gliner_device is None:
-            from dpc_client_core.settings import Settings
-            self._gliner_device = Settings(_dpc_home_for(agent_root)).get_gliner_device()
+        # Where GLiNER runs. Unlike the backend, the node setting comes first: the
+        # model is one per process, so a named [knowledge_graph] gliner_device
+        # decides for every agent, and this agent's config.json decides only under
+        # "auto" (_resolve_gliner_device). Held here rather than read per call —
+        # extract_entities_gliner runs in a worker thread and a config read per
+        # batch would be a file read per batch.
+        from dpc_client_core.settings import Settings
+        self._gliner_device = _resolve_gliner_device(
+            Settings(_dpc_home_for(agent_root)).get_gliner_device(),
+            _agent_gliner_device_override(agent_root),
+            Path(agent_root).name,
+        )
 
         if backend == "grafeo":
             db_path = agent_root / "knowledge_graph.grafeo"
@@ -1412,7 +1790,8 @@ class KnowledgeGraph:
                  nodes, edges, path, skipped)
         return {"nodes": nodes, "edges": edges, "skipped": skipped}
 
-    def bulk_import_knowledge_files(self, knowledge_dir: Path, source_layer: str = "L5") -> int:
+    def bulk_import_knowledge_files(self, knowledge_dir: Path, source_layer: str = "L5",
+                                    group_id: Optional[str] = None) -> int:
         """Create KnowledgeFile nodes from existing .md files.
 
         `path` holds the index key, not the bare filename, because the key is what the
@@ -1423,6 +1802,8 @@ class KnowledgeGraph:
         The layer is a parameter because this is called once per layer and the two
         cannot be told apart from the directory alone — the shared layer used to be
         imported as L5, and a node that lies about its layer cannot say where it lives.
+        A group's knowledge folder is imported with source_layer "group" and its
+        group_id, keyed as the index keys it (ADR-056).
         """
         count = 0
         if not knowledge_dir.exists():
@@ -1430,8 +1811,7 @@ class KnowledgeGraph:
         for md_file in sorted(knowledge_dir.glob("*.md")):
             if md_file.name.startswith("_"):
                 continue
-            key = (l5_key(md_file, knowledge_dir) if source_layer == "L5"
-                   else l6_key(md_file, knowledge_dir))
+            key = _document_key(md_file, knowledge_dir, source_layer, group_id)
             # No collision guard: two layers holding one stem now produce two ids,
             # because the key carries the layer. The guard this replaces was written
             # for a danger the scheme removes — and, reading the layer label to detect
@@ -1636,38 +2016,37 @@ class KnowledgeGraph:
         if not texts:
             return []
 
-        model = _get_gliner_model(getattr(self, "_gliner_device", None))
-        if model is None:
-            return []
+        # ADR-055 S3: the switch is wired by importing the child module (service start), so a
+        # backend that never imported it has neither the switch on nor a child to stop.
+        child_mod = sys.modules.get(_GLINER_CHILD_MODULE)
+        if child_mod is not None:
+            if child_mod.use_model_child():
+                if _GLINER_MODEL is not None:
+                    # One model: the in-process copy goes when the switch moves GLiNER into a child.
+                    unload_gliner_model()
+                with log_operation_resources("gliner_pass", f"{len(texts)} texts"):
+                    return child_mod.extract_entities(
+                        texts, entity_types if entity_types is not None else DEFAULT_ENTITY_TYPES,
+                        getattr(self, "_gliner_device", None),
+                    )
+            child_mod.stop_children_when_idle("[background_models] model_child is off")
 
-        if entity_types is None:
-            entity_types = DEFAULT_ENTITY_TYPES
+        with _gliner_using(), log_operation_resources("gliner_pass", f"{len(texts)} texts"):
+            model = _get_gliner_model(getattr(self, "_gliner_device", None))
+            if model is None:
+                return []
 
-        all_entities = []
-        for item in texts:
-            source_id = item.get("source_id", "")
-            text = item.get("text", "")
-            if not text or len(text) < 20:
-                continue
-            try:
-                entities = model.predict_entities(text[:GLINER_MAX_TEXT_LEN], entity_types, threshold=GLINER_THRESHOLD)
-            except Exception as e:
-                log.debug("GLiNER extraction failed for %s: %s", source_id, e)
-                continue
-            for ent in entities:
-                label = ent.get("text", "").strip()
-                ent_type = ent.get("label", "concept")
-                if not label or len(label) < 2:
-                    continue
-                all_entities.append({
-                    "entity": label,
-                    "type": ent_type,
-                    "source_id": source_id,
-                    "score": float(ent.get("score", 0.0)),
-                })
+            if entity_types is None:
+                entity_types = DEFAULT_ENTITY_TYPES
 
-        log.info("GLiNER extracted %d entities from %d texts", len(all_entities), len(texts))
-        return all_entities
+            usable = [item for item in texts if len(item.get("text", "") or "") >= 20]
+            card = _gliner_card_client()
+            # More than one text is bulk work: a lease-gated model takes one card lease use for it
+            # (ADR-052 3.4, S7); a single text never asks and computes where the model is.
+            stint = (card.stint("entity extraction", len(usable)) if card is not None and len(usable) > 1
+                     else contextlib.nullcontext())
+            with stint:
+                return _predict_entities(model, card, usable, entity_types, len(texts))
 
     def persist_extracted_entities(self, entities: List[dict]) -> int:
         """Write Entity nodes + MENTIONS edges for entities produced by
@@ -1704,7 +2083,8 @@ class KnowledgeGraph:
             log.info("Invalidated %d edges for node %s", count, node_id)
         return count
 
-    def backfill_edge_timestamps(self, knowledge_dir: Path, source_layer: str = "L5") -> int:
+    def backfill_edge_timestamps(self, knowledge_dir: Path, source_layer: str = "L5",
+                                 group_id: Optional[str] = None) -> int:
         """Backfill t_created on edges from source file mtime.
 
         Atomicity note: each file's UPDATE is its own backend transaction (one
@@ -1719,8 +2099,7 @@ class KnowledgeGraph:
         for md_file in sorted(knowledge_dir.glob("*.md")):
             if md_file.name.startswith("_"):
                 continue
-            key = (l5_key(md_file, knowledge_dir) if source_layer == "L5"
-                   else l6_key(md_file, knowledge_dir))
+            key = _document_key(md_file, knowledge_dir, source_layer, group_id)
             mtime = datetime.fromtimestamp(md_file.stat().st_mtime, tz=timezone.utc).isoformat()
             count += self._backend.update_edge_timestamp_for_node(node_id_for(key), "t_created", mtime)
         if count:

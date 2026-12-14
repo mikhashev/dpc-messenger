@@ -2,29 +2,51 @@
 # P2PManager with WebRTC support
 
 import asyncio
+import inspect
 import ssl
 import json
 import logging
 import platform
 import socket as _socket_module
 import time
+from pathlib import Path
 from typing import Dict, Any, Callable, Tuple, Union, Optional
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 import websockets
 
-from dpc_protocol.crypto import DPC_HOME_DIR, generate_node_id, load_identity, generate_identity
-from dpc_protocol.protocol import read_message, write_message, create_hello_message
+from dpc_protocol.crypto import generate_node_id, is_valid_node_id, load_identity, generate_identity
+from dpc_protocol.paths import dpc_home, resolve_module_home
+
+_INITIAL_DPC_HOME = dpc_home()
+DPC_HOME_DIR = _INITIAL_DPC_HOME
+
+
+def _dpc_home() -> Path:
+    return resolve_module_home(DPC_HOME_DIR, _INITIAL_DPC_HOME)
+from dpc_protocol.protocol import (
+    MAX_HELLO_FRAME_BYTES, encode_message, read_message, write_message, create_hello_message,
+)
+from dpc_protocol.commit_integrity import CommitSigner
+from dpc_protocol.message_signing import HELLO_PREIMAGE_VERSION, hello_content_hash
 from dpc_protocol.pcm_core import PCMCore, PersonalContext
 from dpc_protocol.utils import parse_dpc_uri
 
-from .firewall import ContextFirewall
+from .firewall import ContextFirewall, is_blocked_by
 from .hub_client import HubClient
 from .webrtc_peer import WebRTCPeerConnection
 from .dht import DHTManager, DHTConfig
-from .peer_cache import PeerCache
-from .own_addresses import OwnAddresses
+from .peer_cache import (
+    PeerCache, addresses_to_try, dial_in_order,
+    checked_local_addresses, local_addresses_to_advertise,
+)
+from .own_addresses import OwnAddresses, lan_addresses
+from .send_lanes import (
+    LOOP_TURNS_PER_WAIT, READING_WAIT_MAX_S, DataWindowResult, LoopLagProbe, TransportReader,
+    TransportReading, lanes_of,
+)
+from .managers.chunk_window import LOOP_LIMITED_SHARE
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -33,6 +55,17 @@ logger = logging.getLogger(__name__)
 # The connection types on which the peer's key has been proved (ADR-041 D2):
 # `_verify_hello_identity` inbound, `_validate_peer_certificate` outbound.
 PROVED_CONNECTION_TYPES = ("direct_tls",)
+
+# The HELLO_CHALLENGE nonce, exactly: the dialler signs no other length.
+HELLO_NONCE_BYTES = 32
+
+
+class SelfDialError(ConnectionError):
+    """A dial reached this node itself: the certificate it met is our own.
+
+    A ConnectionError, so every caller that already fails a dial on one still
+    does; its text is the whole reason, short enough to stand in a log line.
+    """
 
 
 def peer_proof(peers: Any, peer_id: str) -> tuple[Optional[bool], Optional[str]]:
@@ -53,21 +86,171 @@ def peer_proof(peers: Any, peer_id: str) -> tuple[Optional[bool], Optional[str]]
     return connection_type in PROVED_CONNECTION_TYPES, connection_type
 
 
+# The most one read of a frame asks the stream for. `last_received` is stamped
+# after each read, so a frame of many megabytes on a slow link keeps the link
+# alive while it arrives instead of only once it is whole.
+_FRAME_SLICE_BYTES = 64 * 1024
+
+
+def set_tcp_nodelay(writer: Any) -> bool:
+    """Turn Nagle off on a direct connection's socket; True when it is off.
+
+    asyncio does it only for a socket whose `proto` is IPPROTO_TCP, and on
+    Windows an accepted socket reports proto 0, so every inbound direct TLS
+    link kept Nagle on: a small frame (a chat line, a FILE_ACCEPT) behind a
+    large one could wait for the peer's delayed ACK. Checked on Windows 11,
+    Python 3.12, 2026-11-19: dialled socket proto 6 with TCP_NODELAY 1,
+    accepted socket proto 0 with TCP_NODELAY 0. TCP_NODELAY is the same
+    option on Windows, Linux and macOS; a socket that refuses it keeps Nagle.
+    """
+    try:
+        sock = writer.get_extra_info("socket")
+        if sock is None or sock.family not in (_socket_module.AF_INET, _socket_module.AF_INET6):
+            return False
+        sock.setsockopt(_socket_module.IPPROTO_TCP, _socket_module.TCP_NODELAY, 1)
+        return bool(sock.getsockopt(_socket_module.IPPROTO_TCP, _socket_module.TCP_NODELAY))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+async def _within(awaitable, deadline: Optional[float]) -> bool:
+    """Await `awaitable` until `deadline` (perf_counter); False when it ran out, the await cancelled."""
+    if deadline is None:
+        await awaitable
+        return True
+    try:
+        await asyncio.wait_for(awaitable, max(0.0, deadline - time.perf_counter()))
+        return True
+    except asyncio.TimeoutError:
+        return False
+
+
+# The write marks of a direct connection's transport (send_lanes.py): above
+# HIGH its `drain` waits until the buffer is down to LOW. asyncio's TCP
+# transport has these by default; its TLS layer keeps 512 KiB before it pushes
+# back, which on a 0.3 MB/s link put ~1.7 s of file data in front of chat.
+WRITE_HIGH_WATER_BYTES = 64 * 1024
+WRITE_LOW_WATER_BYTES = 16 * 1024
+
+
+def set_write_marks(writer: Any) -> bool:
+    """Give a direct connection's transport the data lane's write marks; True when set.
+
+    On a TLS stream this sets the TLS layer's marks (the socket transport
+    beneath keeps asyncio's 64 KiB / 16 KiB); on plain TCP it restates the
+    default. The same API on every event loop and OS.
+    """
+    try:
+        writer.transport.set_write_buffer_limits(high=WRITE_HIGH_WATER_BYTES, low=WRITE_LOW_WATER_BYTES)
+        return True
+    except (AttributeError, NotImplementedError, TypeError, ValueError):
+        return False
+
+
 class PeerConnection:
     """A unified wrapper for a direct TLS P2P connection."""
-    def __init__(self, node_id: str, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    def __init__(self, node_id: str, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                 direction: Optional[str] = None):
         self.node_id = node_id
         self.reader = reader
         self.writer = writer
         self.connection_type = "direct_tls"
+        # "in" if the peer dialled this node, "out" if this node dialled it —
+        # the direction the peer cache records for the same connection.
+        self.direction = direction
+        # time.monotonic() of the last bytes read from the peer: the clock
+        # `_watch_peer_silence` holds against link_silence_timeout.
+        self.last_received = time.monotonic()
+        # The last LINK_PING round trip, seconds; None until one came back.
+        # Kept apart from any throughput figure (managers/chunk_window.py).
+        self.link_rtt_s: Optional[float] = None
+        set_tcp_nodelay(writer)
+        set_write_marks(writer)
 
     async def send(self, message: Dict[str, Any]):
         """Sends a message over the TLS stream."""
         await write_message(self.writer, message)
 
+    def write_nowait(self, message: Dict[str, Any]) -> int:
+        """Hand one frame to the transport without draining; its length in bytes.
+
+        The data lane writes a window of frames this way and drains once
+        (`P2PManager.send_data_window`).
+        """
+        if self.writer.is_closing():
+            raise ConnectionError(f"Connection to {self.node_id} is closing")
+        frame = encode_message(message)
+        self.writer.write(frame)
+        return len(frame)
+
+    def set_write_allowance(self, nbytes: int) -> None:
+        """Let the transport hold up to `nbytes` before `drain` waits; never less than its 64 KiB mark.
+
+        The data lane sets it per window (`P2PManager.send_data_window`): the
+        default mark, more only after a window the event loop rather than the
+        link held back (chunk_window.ChunkWindow.allowance_bytes).
+        """
+        high = max(WRITE_HIGH_WATER_BYTES, int(nbytes))
+        low = WRITE_LOW_WATER_BYTES if high == WRITE_HIGH_WATER_BYTES else high // 4
+        try:
+            self.writer.transport.set_write_buffer_limits(high=high, low=low)
+        except (AttributeError, NotImplementedError, TypeError, ValueError):
+            pass
+
+    def get_write_buffer_size(self) -> int:
+        """Bytes handed to the connection and not yet to the operating system (send_lanes.TransportReading).
+
+        asyncio's transport; on TLS the TLS layer's backlog plus the socket
+        transport beneath it, which holds the frame the TLS layer already
+        encrypted (the TLS transport counts only its own). On Windows'
+        Proactor the socket transport counts a send still in flight. What the
+        kernel's send buffer already took is not seen, on any OS. No
+        TCP_NOTSENT_LOWAT caps it: on a selector loop (Linux, macOS) a busy
+        loop refills the socket once per turn, so a cap would read as the
+        link's pace and be remembered as its rate (review of 08493d5f,
+        2026-11-20); it returns only with a Linux measurement on a
+        throttled link.
+        """
+        transport = self.writer.transport
+        size = transport.get_write_buffer_size()
+        # asyncio.sslproto keeps the socket transport on its protocol; the
+        # same pure-Python module on every OS. Absent (plain TCP): nothing more.
+        beneath = getattr(getattr(transport, "_ssl_protocol", None), "_transport", None)
+        if beneath is not None and beneath is not transport:
+            try:
+                size += beneath.get_write_buffer_size()
+            except (AttributeError, RuntimeError):
+                pass
+        return int(size)
+
+    async def drain(self) -> None:
+        """Wait while the transport is above its write mark (`set_write_marks`); at once when below.
+
+        The data lane calls it before every frame, so a frame is handed over
+        only when the one before it has (nearly) left for the socket.
+        Cancelling it (a timeout) leaves the stream intact: every frame was
+        handed over whole.
+        """
+        await self.writer.drain()
+
     async def read(self) -> Dict[str, Any] | None:
-        """Reads a message from the TLS stream."""
-        return await read_message(self.reader)
+        """Reads a message from the TLS stream, stamping `last_received` per slice of it."""
+        # read_message calls only readexactly() on what it is given, so this
+        # object stands in for the StreamReader and the framing stays in one place.
+        return await read_message(self)
+
+    async def readexactly(self, n: int) -> bytes:
+        """StreamReader.readexactly, read in slices that each stamp `last_received`."""
+        data = bytearray()
+        while True:
+            try:
+                data += await self.reader.readexactly(min(_FRAME_SLICE_BYTES, n - len(data)))
+            except asyncio.IncompleteReadError as e:
+                # The whole frame's partial, as one readexactly(n) would report it.
+                raise asyncio.IncompleteReadError(bytes(data) + e.partial, n) from None
+            self.last_received = time.monotonic()
+            if len(data) >= n:
+                return bytes(data)
 
     async def close(self):
         """Closes the TLS connection with timeout protection."""
@@ -80,6 +263,41 @@ class PeerConnection:
             except Exception as e:
                 # Gracefully handle SSL errors during shutdown (race conditions)
                 logger.debug("Error during SSL shutdown for peer %s: %s", self.node_id, e)
+
+
+def load_persisted_peer_certificate(
+    peer_node_id: str,
+    peers_dir: Optional[Path] = None,
+) -> Optional[x509.Certificate]:
+    """The certificate `P2PManager._persist_peer_certificate` stored for a peer.
+
+    Same directory and file name as the writer (`<peers_dir>/<node_id>.crt`,
+    default `DPC_HOME_DIR / "peers"`). The writer re-derives the node id from the
+    key before it stores anything, and this re-checks it on the way out, because a
+    file in that directory can be put there by hand: a certificate whose key does
+    not hash to `peer_node_id` is refused. None when there is no file, it does not
+    parse, or it is not this peer's.
+    """
+    if not is_valid_node_id(peer_node_id):
+        return None  # the id names the file: nothing else is read under it
+    if peers_dir is None:
+        peers_dir = _dpc_home() / "peers"
+    cert_path = peers_dir / f"{peer_node_id}.crt"
+    try:
+        if not cert_path.is_file():
+            return None
+        cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+        derived_id = generate_node_id(cert.public_key())
+    except Exception as e:  # noqa: BLE001 - unreadable file: same answer as no file
+        logger.warning("Could not read cached certificate for %s: %s", peer_node_id, e)
+        return None
+    if derived_id != peer_node_id:
+        logger.warning(
+            "Refusing cached certificate for %s: its public key hashes to %s",
+            peer_node_id, derived_id,
+        )
+        return None
+    return cert
 
 
 def _enable_tcp_keepalive(writer: asyncio.StreamWriter) -> None:
@@ -111,6 +329,12 @@ def _enable_tcp_keepalive(writer: asyncio.StreamWriter) -> None:
         logger.debug("Could not set TCP keepalive: %s", e)
 
 
+def _advertises_link_ping(fields: Any) -> bool:
+    """A HELLO payload or HELLO_ACK says its sender answers LINK_PING (DPTP 1.13)."""
+    value = fields.get("link_ping") if isinstance(fields, dict) else None
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
 class P2PManager:
     """Manages all P2P connections (both direct TLS and WebRTC)."""
 
@@ -130,9 +354,13 @@ class P2PManager:
 
         # Background task tracking for graceful shutdown
         self._peer_listener_tasks: Dict[str, asyncio.Task] = {}  # Track _listen_to_peer tasks
+        self._peer_watchdog_tasks: Dict[str, asyncio.Task] = {}  # Track _watch_peer_silence tasks
 
         # Addresses that are this machine — see own_addresses.py
         self.own_addresses = OwnAddresses()
+        # The latest STUN-seen external address (service.py keeps the same word);
+        # own_addresses never forgets an earlier one.
+        self._external_ip: Optional[str] = None
 
         # DHT (Distributed Hash Table) for decentralized peer discovery
         self.dht_manager: DHTManager | None = None  # Initialized in start_server()
@@ -148,9 +376,14 @@ class P2PManager:
         self._pending_hello_counts: Dict[str, int] = {}  # ip -> connections before HELLO_ACK
         self._hello_timeout = settings.get_hello_timeout() if settings else 10.0
         self._max_pending_hellos_per_ip = settings.get_max_pending_hellos_per_ip() if settings else 8
+        # Past HELLO_ACK the pending count is released, and a node id costs one
+        # key pair: inbound proved connections are bounded per address as well.
+        self._max_proved_connections_per_ip = settings.get_max_proved_connections_per_ip() if settings else 8
+        # A link to a peer that advertised link_ping ends after this much silence.
+        self._link_silence_timeout = settings.get_link_silence_timeout() if settings else 90.0
 
         # Peer cache for faster reconnection (stores last known IP/port)
-        cache_file = Path.home() / ".dpc" / "peer_cache.json"
+        cache_file = _dpc_home() / "peer_cache.json"
         self.peer_cache = PeerCache(cache_file)
         logger.info("Peer cache initialized with %d cached peers", len(self.peer_cache.get_all_peers()))
 
@@ -167,8 +400,19 @@ class P2PManager:
         self.on_peer_list_change: Callable | None = None
         self.on_message_received: Callable | None = None
         self.on_peer_disconnected: Callable | None = None  # Callback for peer disconnection
+        # GroupManager.get_groups_for_peer, set by the service: who gets local_addresses.
+        self.groups_for_peer: Callable | None = None
         self._server_task = None
         logger.info("P2PManager initialized with WebRTC support")
+
+    def refuse_if_blocked(self, node_id: Any, path: str) -> bool:
+        """True, with one INFO line naming the node and the path, when the
+        node is in `blocked_nodes`. Every door that admits a peer or delivers
+        a message as coming from it asks this."""
+        if not is_blocked_by(getattr(self, "firewall", None), node_id):
+            return False
+        logger.info("Refused blocked node %s on %s", node_id, path)
+        return True
 
     def set_on_peer_list_change(self, callback: Callable):
         self.on_peer_list_change = callback
@@ -179,6 +423,10 @@ class P2PManager:
     def set_on_peer_disconnected(self, callback: Callable):
         """Set callback for peer disconnection events (for cleanup like file transfers)."""
         self.on_peer_disconnected = callback
+
+    def set_groups_for_peer(self, callback: Callable):
+        """Set the groups-shared-with-a-peer lookup that local_addresses is gated on."""
+        self.groups_for_peer = callback
 
     def set_core_service_ref(self, core_service):
         """Set reference to CoreService for storing peer metadata."""
@@ -262,6 +510,17 @@ class P2PManager:
         """
         ssl_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         ssl_context.load_cert_chain(certfile=self.cert_file, keyfile=self.key_file)
+        self._listen_port = port  # the port our local_addresses name
+
+        async def _listen(bind_host: str):
+            # One clock for "connected and not yet proved": the TLS handshake
+            # gets the hello_timeout the HELLO read gets, not asyncio's 60 s.
+            # A socket stuck here never reaches the handler, so it is bounded
+            # and still counted by neither D8 guard.
+            return await asyncio.start_server(
+                self._handle_direct_connection, bind_host, port,
+                ssl=ssl_context, ssl_handshake_timeout=self._hello_timeout,
+            )
 
         if host == "dual":
             # Windows requires separate IPv4 and IPv6 listeners
@@ -274,12 +533,8 @@ class P2PManager:
                 logger.info("Windows detected - creating separate IPv4 and IPv6 listeners")
 
                 try:
-                    server_v4 = await asyncio.start_server(
-                        self._handle_direct_connection, "0.0.0.0", port, ssl=ssl_context
-                    )
-                    server_v6 = await asyncio.start_server(
-                        self._handle_direct_connection, "::", port, ssl=ssl_context
-                    )
+                    server_v4 = await _listen("0.0.0.0")
+                    server_v6 = await _listen("::")
 
                     self._server_task = asyncio.gather(
                         server_v4.serve_forever(),
@@ -297,12 +552,8 @@ class P2PManager:
                 logger.info("Linux/macOS detected - creating separate IPv4 and IPv6 listeners")
 
                 try:
-                    server_v4 = await asyncio.start_server(
-                        self._handle_direct_connection, "0.0.0.0", port, ssl=ssl_context
-                    )
-                    server_v6 = await asyncio.start_server(
-                        self._handle_direct_connection, "::", port, ssl=ssl_context
-                    )
+                    server_v4 = await _listen("0.0.0.0")
+                    server_v6 = await _listen("::")
 
                     self._server_task = asyncio.gather(
                         server_v4.serve_forever(),
@@ -315,9 +566,7 @@ class P2PManager:
                     raise
         else:
             # Single-stack mode (IPv4 or IPv6 only)
-            server = await asyncio.start_server(
-                self._handle_direct_connection, host, port, ssl=ssl_context
-            )
+            server = await _listen(host)
             self._server_task = asyncio.create_task(server.serve_forever())
 
             # Format IPv6 addresses with brackets for clarity
@@ -360,7 +609,9 @@ class P2PManager:
                     node_id=self.node_id,
                     ip=dht_announce_ip,
                     port=p2p_port,  # P2P TLS port for connections
-                    config=dht_config
+                    config=dht_config,
+                    # Asked per packet, so a hot-reload or an Unblock needs no restart.
+                    is_blocked=lambda nid: is_blocked_by(getattr(self, "firewall", None), nid),
                 )
 
                 # Start DHT UDP server
@@ -467,32 +718,32 @@ class P2PManager:
 
         # Try 0: Peer cache (fastest - no DHT lookup needed)
         cached_peer = self.peer_cache.get_peer(target_node_id)
-        if cached_peer and cached_peer.last_direct_ip and cached_peer.is_recently_seen(hours=168):  # 7 days
+        candidates = (
+            addresses_to_try(cached_peer, getattr(self, "own_addresses", None))
+            if cached_peer and cached_peer.is_recently_seen(hours=168)  # 7 days
+            else []
+        )
+        if candidates:
             logger.info(
-                "Attempting cached connection to %s at %s:%d (last seen %s)",
-                target_node_id[:20], cached_peer.last_direct_ip,
-                cached_peer.last_direct_port, cached_peer.last_seen
+                "Attempting cached connection to %s over %d address(es) (last seen %s)",
+                target_node_id[:20], len(candidates), cached_peer.last_seen
             )
-            try:
-                await self.connect_directly(
-                    cached_peer.last_direct_ip,
-                    cached_peer.last_direct_port,
-                    target_node_id,
-                    timeout=5.0  # Quick timeout for cache attempt
-                )
+
+            async def _dial(ip, port, budget):
+                return await self.connect_directly(ip, port, target_node_id, timeout=budget)
+
+            # Quick, before the DHT is asked: the advertised local_addresses at
+            # their own short budget, then 5 s an answered address, at most three.
+            advertised = sum(e.get("dial_timeout_s") or 0 for e in candidates)
+            answered = sum(1 for e in candidates if not e.get("dial_timeout_s"))
+            connection, entry, error = await dial_in_order(
+                _dial, candidates,
+                total_timeout=advertised + 5.0 * min(answered, 3), per_address_timeout=5.0,
+            )
+            if connection is not None:
                 logger.info("Connected to %s via peer cache (no DHT lookup needed)", target_node_id[:20])
-                # Update cache with successful connection
-                self.peer_cache.add_or_update_peer(
-                    node_id=target_node_id,
-                    direct_ip=cached_peer.last_direct_ip,
-                    direct_port=cached_peer.last_direct_port,
-                    supports_direct=True,
-                    direction="out",
-                )
                 return True
-            except Exception as e:
-                logger.debug("Cached connection failed, falling back to DHT: %s", e)
-                # Don't return False yet, try DHT next
+            logger.debug("Cached connection failed, falling back to DHT: %s", error)
 
         # Try 1: DHT lookup
         dht_result = await self.find_peer_via_dht(target_node_id)
@@ -548,9 +799,26 @@ class P2PManager:
         else:
             self._pending_hello_counts.pop(ip, None)
 
+    def _proved_connections_from(self, ip: str) -> int:
+        """Inbound direct connections in `self.peers` that arrived from `ip`.
+
+        Derived from the entries rather than kept as a count, so a closed
+        connection frees its place with nothing to release.
+        """
+        count = 0
+        for connection in list(self.peers.values()):
+            if getattr(connection, "direction", None) != "in":
+                continue
+            writer = getattr(connection, "writer", None)
+            peername = writer.get_extra_info("peername") if writer is not None else None
+            if peername and peername[0] == ip:
+                count += 1
+        return count
+
     async def _handle_direct_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         """Handles an incoming raw TLS connection (Server-side)."""
         peer_node_id = None
+        peer = None  # set once this connection holds an entry in self.peers
         peer_addr = writer.get_extra_info('peername')
         peer_addr_str = f"{peer_addr[0]}:{peer_addr[1]}" if peer_addr else "unknown"
         peer_ip = peer_addr[0] if peer_addr else "unknown"
@@ -571,21 +839,29 @@ class P2PManager:
             logger.info("Received a direct TLS connection attempt from %s", peer_addr_str)
             await asyncio.sleep(0.01)
 
-            # Issue a challenge nonce so the client can prove private-key ownership.
-            # The client signs this nonce and returns it alongside their certificate
-            # in the HELLO payload, preventing HELLO spoofing attacks.
+            # The dialler proves its key by signing the HELLO preimage over this
+            # nonce and both node ids (`hello_preimage`), never the nonce itself.
             import os as _os, base64 as _b64
-            nonce = _os.urandom(32)
+            nonce = _os.urandom(HELLO_NONCE_BYTES)
             challenge = {
                 "command": "HELLO_CHALLENGE",
-                "payload": {"nonce": _b64.b64encode(nonce).decode()}
+                "payload": {
+                    "nonce": _b64.b64encode(nonce).decode(),
+                    "hello_preimage_version": HELLO_PREIMAGE_VERSION,
+                }
             }
             await write_message(writer, challenge)
 
             # Bounded, and the expiry lands in the except below as one more
             # failed HELLO; the dial side's _handshake_read has the same shape.
+            # The frame cap is the stranger's one until the identity check
+            # below passes: a header over it is refused before its body is read,
+            # and the None it returns is one more failed HELLO too.
             try:
-                hello_msg = await asyncio.wait_for(read_message(reader), timeout=self._hello_timeout)
+                hello_msg = await asyncio.wait_for(
+                    read_message(reader, max_frame_bytes=MAX_HELLO_FRAME_BYTES),
+                    timeout=self._hello_timeout,
+                )
             except asyncio.TimeoutError:
                 raise ConnectionError(
                     f"No HELLO within {self._hello_timeout}s of the challenge"
@@ -597,22 +873,45 @@ class P2PManager:
             peer_node_id = payload.get("node_id")
             peer_name = payload.get("name")
             cert_pem = payload.get("cert_pem")
-            nonce_signature_b64 = payload.get("nonce_signature")
+            hello_signature_b64 = payload.get("hello_signature")
 
             if not peer_node_id:
                 raise ValueError("Peer did not provide a node_id.")
 
             # Verify the peer owns the private key for their claimed node_id.
-            if not cert_pem or not nonce_signature_b64:
+            # No fallback to a raw-nonce signature: that is the relay this replaced.
+            if (
+                not cert_pem
+                or not hello_signature_b64
+                or payload.get("hello_preimage_version") != HELLO_PREIMAGE_VERSION
+            ):
                 raise ConnectionError(
-                    f"Peer {peer_node_id} sent HELLO without cert_pem or nonce_signature "
+                    f"Peer {peer_node_id} sent HELLO without cert_pem, hello_signature or "
+                    f"hello_preimage_version {HELLO_PREIMAGE_VERSION!r} "
                     f"— rejecting (peer may be running an outdated version)"
                 )
-            if not self._verify_hello_identity(peer_node_id, cert_pem, nonce, nonce_signature_b64):
+            if not self._verify_hello_identity(peer_node_id, cert_pem, nonce, hello_signature_b64):
                 raise ConnectionError(
                     f"HELLO identity verification failed for claimed node_id={peer_node_id} "
                     f"— connection rejected"
                 )
+
+            # A blocked node proved its key too, so not a failed HELLO either,
+            # and it is told nothing, as at the ceiling below. Before the
+            # ceiling's own exception: a blocked node holding an entry is refused.
+            if self.refuse_if_blocked(peer_node_id, "direct TLS accept, before HELLO_ACK"):
+                writer.close()
+                return
+
+            # The peer proved its key, so this is not a failed HELLO; silent to
+            # it like the pre-HELLO ceiling. A node that holds an entry already
+            # replaces its own connection and is never refused.
+            ceiling = getattr(self, "_max_proved_connections_per_ip", 8)
+            if peer_node_id not in self.peers and self._proved_connections_from(peer_ip) >= ceiling:
+                logger.info("%s already holds %d proved connections, closing %s before HELLO_ACK",
+                            peer_ip, ceiling, peer_node_id)
+                writer.close()
+                return
 
             # Keep what the three checks above just proved — otherwise every
             # signature this peer ever makes verifies as None ("cannot verify").
@@ -628,11 +927,15 @@ class P2PManager:
                 "command": "HELLO_ACK",
                 "status": "OK",
                 "name": self.display_name,
-                "node_id": self.node_id  # Include actual node_id for validation
+                "node_id": self.node_id,  # Include actual node_id for validation
+                "link_ping": 1,  # this node answers LINK_PING (DPTP 1.13)
             }
+            local_addresses = self._own_local_addresses_for(peer_node_id)
+            if local_addresses is not None:
+                ack["local_addresses"] = local_addresses
             await write_message(writer, ack)
 
-            peer = PeerConnection(node_id=peer_node_id, reader=reader, writer=writer)
+            peer = PeerConnection(node_id=peer_node_id, reader=reader, writer=writer, direction="in")
 
             # Enable TCP keepalive on accepted connections to detect zombie connections.
             _enable_tcp_keepalive(writer)
@@ -647,30 +950,55 @@ class P2PManager:
             else:
                 peer.strategy_used = "ipv4_direct"  # Default fallback
 
+            # A reconnect of a node we still hold a session with: the new,
+            # identity-verified connection replaces the old one, which is closed
+            # here rather than left open with no entry pointing at it.
+            replaced = self.peers.get(peer_node_id)
             self.peers[peer_node_id] = peer
+            if replaced is not None and replaced is not peer:
+                logger.info("Connection with %s replaced by a new one", peer_node_id)
+                await replaced.close()
             await self._notify_peer_change()
             logger.info("Direct TLS connection established with %s", peer_node_id)
 
             # Update peer cache with incoming connection info
             peer_addr = writer.get_extra_info('peername')
             if peer_addr:
-                peer_ip, peer_port = peer_addr[0], peer_addr[1]
+                peer_ip = peer_addr[0]
+                # No port: the source port of an inbound connection is not the
+                # peer's listener. The cache keeps the port this address's entry
+                # already has, or starts a new entry at DEFAULT_DIRECT_PORT.
                 self.peer_cache.add_or_update_peer(
                     node_id=peer_node_id,
                     display_name=peer_name,
                     direct_ip=peer_ip,
-                    direct_port=8888,  # Default port (peer connects FROM random port but listens ON 8888)
+                    direct_port=None,
                     supports_direct=True,
                     direction="in",
                 )
-                logger.debug("Cached peer %s at %s:8888", peer_node_id[:20], peer_ip)
+                logger.debug("Cached inbound address of peer %s", peer_node_id[:20])
+            self.peer_cache.set_local_addresses(
+                peer_node_id,
+                checked_local_addresses(payload.get("local_addresses"), getattr(self, "own_addresses", None)),
+            )
 
             # Announce to DHT after successful connection
             asyncio.create_task(self.announce_to_dht())
 
             # Start listener task and track it for graceful shutdown
-            task = asyncio.create_task(self._listen_to_peer(peer))
+            task = asyncio.create_task(self._listen_to_peer(
+                peer, link_ping=_advertises_link_ping(payload), direction="in",
+            ))
             self._peer_listener_tasks[peer_node_id] = task
+
+            # Ask the peer for its AI providers, as the outgoing paths do: the
+            # listener is running, so the PROVIDERS_RESPONSE can be read.
+            from dpc_protocol.protocol import create_get_providers_message
+            try:
+                await self.send_message_to_peer(peer_node_id, create_get_providers_message())
+                logger.debug("Requested AI providers from %s", peer_node_id)
+            except Exception as e:
+                logger.warning("Failed to request providers from %s: %s", peer_node_id, e)
 
         except Exception as e:
             self._record_failed_hello(peer_ip)
@@ -678,7 +1006,10 @@ class P2PManager:
                 logger.error("Error handling direct connection from %s: %s", peer_addr_str, e, exc_info=True)
             else:
                 logger.warning("Rejected non-DPTP connection from %s: %s", peer_addr_str, e)
-            if peer_node_id and peer_node_id in self.peers:
+            # `peer_node_id` is the HELLO's unsigned claim until the identity
+            # check passes: only an entry this very connection registered is
+            # ours to close, never the live session of whoever the frame named.
+            if peer is not None and self.peers.get(peer_node_id) is peer:
                 await self.shutdown_peer_connection(peer_node_id)
             else:
                 try:
@@ -747,6 +1078,9 @@ class P2PManager:
             ConnectionRefusedError: If peer actively refuses connection (firewall/not running)
             ConnectionError: If peer handshake fails
         """
+        if self.refuse_if_blocked(target_node_id, "direct TLS dial"):
+            raise ConnectionError(f"{target_node_id} is blocked. Unblock it first to connect.")
+
         # Use configured timeout if not explicitly provided
         if timeout is None:
             timeout = self.settings.get_p2p_connection_timeout() if self.settings else 60.0
@@ -800,12 +1134,16 @@ class P2PManager:
             )
 
             async def _handshake_read(expected: str) -> Optional[dict]:
-                """A read that cannot outlive the budget the caller paid for."""
+                """A read that cannot outlive the budget the caller paid for,
+                nor take a frame larger than a handshake needs."""
                 left = _budget_left()
                 try:
                     if left <= 0:
                         raise asyncio.TimeoutError
-                    return await asyncio.wait_for(read_message(reader), timeout=left)
+                    return await asyncio.wait_for(
+                        read_message(reader, max_frame_bytes=MAX_HELLO_FRAME_BYTES),
+                        timeout=left,
+                    )
                 except asyncio.TimeoutError:
                     writer.close()
                     await writer.wait_closed()
@@ -836,6 +1174,21 @@ class P2PManager:
                 writer.close()
                 await writer.wait_closed()
                 raise ConnectionError(error_msg)
+
+            if self._certificate_is_this_nodes_own(peer_cert) and target_node_id != self.node_id:
+                # Not an attack and not a wrong identity: the address now leads
+                # back here (a shared exit, a port forward onto this machine, a
+                # peer that moved away). Nothing to dial at it ever again.
+                writer.close()
+                await writer.wait_closed()
+                dropped = self.peer_cache.remove_address(target_node_id, host, port)
+                logger.info(
+                    "Address %s:%d of %s leads back to this node%s",
+                    host, port, target_node_id[:20],
+                    " and is dropped from that peer's cache entry" if dropped
+                    else " (it was not in that peer's cache entry)",
+                )
+                raise SelfDialError(f"{host}:{port} leads back to this node")
 
             if not self._validate_peer_certificate(peer_cert, target_node_id):
                 error_msg = (
@@ -874,8 +1227,36 @@ class P2PManager:
                 await writer.wait_closed()
                 raise ConnectionError(error_msg)
 
-            nonce = _b64.b64decode(challenge_msg["payload"]["nonce"])
-            nonce_signature = self._sign_challenge_nonce(nonce)
+            # The nonce is the listener's choice, so it is checked before it goes
+            # anywhere near the key — and even then only into hello_preimage.
+            challenge_payload = challenge_msg.get("payload")
+            if not isinstance(challenge_payload, dict):
+                challenge_payload = {}
+            refusal = None
+            nonce = None
+            if challenge_payload.get("hello_preimage_version") != HELLO_PREIMAGE_VERSION:
+                refusal = (
+                    f"HELLO_CHALLENGE from {target_node_id} without hello_preimage_version "
+                    f"{HELLO_PREIMAGE_VERSION!r} — rejecting (peer may be running an outdated version)"
+                )
+            else:
+                try:
+                    nonce = _b64.b64decode(challenge_payload.get("nonce") or "", validate=True)
+                except (ValueError, TypeError):
+                    nonce = None
+                if nonce is None or len(nonce) != HELLO_NONCE_BYTES:
+                    refusal = (
+                        f"HELLO_CHALLENGE from {target_node_id} carries a nonce that is not "
+                        f"{HELLO_NONCE_BYTES} bytes of base64 — rejecting"
+                    )
+            if refusal:
+                logger.error(refusal)
+                writer.close()
+                await writer.wait_closed()
+                raise ConnectionError(refusal)
+
+            # target_node_id is the listener id the TLS certificate check above proved.
+            hello_signature = self._sign_hello(nonce=nonce, listener_node_id=target_node_id)
 
             # Read own certificate PEM to include in HELLO
             with open(self.cert_file, 'r') as _cf:
@@ -887,10 +1268,17 @@ class P2PManager:
                     "node_id": self.node_id,
                     "name": self.display_name,
                     "cert_pem": own_cert_pem,
-                    "nonce_signature": _b64.b64encode(nonce_signature).decode()
+                    "hello_preimage_version": HELLO_PREIMAGE_VERSION,
+                    "hello_signature": hello_signature,
+                    "link_ping": 1,  # this node answers LINK_PING (DPTP 1.13)
                 }
             }
-            await write_message(writer, hello)
+            local_addresses = self._own_local_addresses_for(target_node_id)
+            if local_addresses is not None:
+                hello["payload"]["local_addresses"] = local_addresses
+            # Loud here rather than a silent hang-up at a listener that reads
+            # HELLO under the same cap.
+            await write_message(writer, hello, max_frame_bytes=MAX_HELLO_FRAME_BYTES)
 
             response = await _handshake_read("HELLO_ACK")
             if not response or response.get("status") != "OK":
@@ -925,7 +1313,7 @@ class P2PManager:
                     self._core_service_ref.set_peer_metadata(target_node_id, name=peer_name)
 
             # actual_node_id is guaranteed to equal target_node_id after validation above
-            peer = PeerConnection(node_id=target_node_id, reader=reader, writer=writer)
+            peer = PeerConnection(node_id=target_node_id, reader=reader, writer=writer, direction="out")
 
             # Set strategy_used for outgoing direct connections (for UI display)
             sock = writer.get_extra_info('socket')
@@ -938,6 +1326,10 @@ class P2PManager:
             else:
                 peer.strategy_used = "ipv4_direct"  # Default fallback
 
+            # A dial to a node we still hold a session with: the new, identity-verified
+            # connection replaces the old one, which is closed below rather than left
+            # open with no entry pointing at it.
+            replaced = self.peers.get(target_node_id)
             self.peers[target_node_id] = peer
             logger.info("Direct connection established with %s", target_node_id)
 
@@ -945,16 +1337,29 @@ class P2PManager:
             # callbacks (e.g. _notify_peer_change runs get_status/ip-addr which can be slow).
             # If the strategy timeout fires during _notify_peer_change, the peer is already
             # in self.peers and the listener is running, so request-response patterns work.
-            task = asyncio.create_task(self._listen_to_peer(peer))
+            task = asyncio.create_task(self._listen_to_peer(
+                peer, link_ping=_advertises_link_ping(response), direction="out",
+            ))
             self._peer_listener_tasks[target_node_id] = task
 
-            # Persist successful endpoint to peer cache
+            # Closed only now, with the new session registered and listening: the old
+            # listener ends on its own and, finding another entry, takes nothing down.
+            if replaced is not None and replaced is not peer:
+                logger.info("Connection with %s replaced by a new one", target_node_id)
+                await replaced.close()
+
+            # Persist successful endpoint to peer cache. An advertised
+            # local_addresses candidate becomes a known address here and only here.
             self.peer_cache.add_or_update_peer(
                 node_id=target_node_id,
                 direct_ip=host,
                 direct_port=port,
                 supports_direct=True,
                 direction="out",
+            )
+            self.peer_cache.set_local_addresses(
+                target_node_id,
+                checked_local_addresses(response.get("local_addresses"), getattr(self, "own_addresses", None)),
             )
 
             # Announce to DHT after successful connection
@@ -997,6 +1402,8 @@ class P2PManager:
             )
             logger.error(error_msg)
             raise ConnectionError(error_msg)
+        except SelfDialError:
+            raise  # already logged at INFO, with the cache entry dealt with
         except Exception as e:
             # Use target_node_id in error since actual_node_id may not be set yet
             logger.error("Failed to establish direct connection with %s: %s", target_node_id, e, exc_info=True)
@@ -1029,6 +1436,20 @@ class P2PManager:
         except Exception as e:
             logger.error("Failed to extract peer certificate: %s", e)
             return None
+
+    def _certificate_is_this_nodes_own(self, cert: Any) -> bool:
+        """True when the certificate carries this node's id as its CN and its key
+        hashes to that id: the far end answered with our own identity. A CN alone
+        is a claim anyone can write, so a stranger copying it falls through to
+        the ordinary check and its wording."""
+        own_id = getattr(self, "node_id", None)
+        if not own_id:
+            return False
+        try:
+            cn = next((a.value for a in cert.subject if a.oid == x509.oid.NameOID.COMMON_NAME), None)
+            return cn == own_id and generate_node_id(cert.public_key()) == own_id
+        except Exception:  # noqa: BLE001 — an unreadable certificate is the ordinary check's to refuse
+            return False
 
     def _validate_peer_certificate(
         self,
@@ -1102,41 +1523,25 @@ class P2PManager:
             logger.error("Certificate validation error: %s", e)
             return False
 
-    def _sign_challenge_nonce(self, nonce: bytes) -> bytes:
+    def _sign_hello(self, *, nonce: bytes, listener_node_id: str) -> str:
+        """This node's base64 HELLO signature: CommitSigner over hello_content_hash.
+
+        The one signing path every other signature here takes, separated from
+        them by the preimage's own tag. Never the handed-in nonce itself.
         """
-        Sign a server-issued nonce with this node's RSA private key.
-
-        Used during HELLO handshake so the server can verify the connecting
-        client actually controls the private key for their claimed node_id.
-
-        Args:
-            nonce: 32 random bytes issued by the server as a challenge
-
-        Returns:
-            RSA-PSS signature over the nonce (SHA-256)
-        """
-        from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
-        from cryptography.hazmat.primitives import hashes as crypto_hashes
-        from cryptography.hazmat.primitives import serialization as crypto_ser
-
         with open(self.key_file, 'rb') as f:
-            private_key = crypto_ser.load_pem_private_key(f.read(), password=None)
-
-        return private_key.sign(
-            nonce,
-            asym_padding.PSS(
-                mgf=asym_padding.MGF1(crypto_hashes.SHA256()),
-                salt_length=asym_padding.PSS.MAX_LENGTH
-            ),
-            crypto_hashes.SHA256()
+            private_key = serialization.load_pem_private_key(f.read(), password=None)
+        hello_hash = hello_content_hash(
+            nonce=nonce, listener_node_id=listener_node_id, dialer_node_id=self.node_id
         )
+        return CommitSigner(self.node_id, private_key).sign_commit(hello_hash)
 
     def _verify_hello_identity(
         self,
         peer_node_id: str,
         cert_pem: str,
         nonce: bytes,
-        nonce_signature_b64: str
+        hello_signature_b64: str
     ) -> bool:
         """
         Verify that the connecting peer owns the private key for their claimed node_id.
@@ -1144,25 +1549,18 @@ class P2PManager:
         Three checks must all pass:
         1. cert CN == claimed node_id (cert is for this identity)
         2. generate_node_id(cert.public_key()) == node_id (public key binds to node_id)
-        3. RSA-PSS.verify(nonce, signature, cert.public_key()) (key ownership proof)
+        3. hello_signature verifies under cert.public_key() over
+           hello_content_hash(nonce, this node's id, the claimed node_id)
 
         Check 2 prevents an attacker from forging a cert with CN == victim node_id.
-        Check 3 prevents an attacker who holds only the victim's public cert from
-        impersonating them (they must also control the matching private key).
-
-        Args:
-            peer_node_id: node_id claimed in HELLO payload
-            cert_pem: PEM-encoded X.509 certificate included in HELLO payload
-            nonce: 32-byte random nonce sent in HELLO_CHALLENGE
-            nonce_signature_b64: Base64-encoded RSA-PSS signature over nonce
+        Check 3 prevents impersonation with the victim's public cert alone, and,
+        the listener id being this node's own, a relay of a signature the victim
+        made for another listener.
 
         Returns:
             True if all checks pass, False otherwise
         """
-        import base64
         from cryptography import x509 as _x509
-        from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
-        from cryptography.hazmat.primitives import hashes as crypto_hashes
 
         try:
             # Parse the certificate
@@ -1191,18 +1589,18 @@ class P2PManager:
                 )
                 return False
 
-            # Check 3: verify signature over nonce (proof of private key ownership)
-            sig = base64.b64decode(nonce_signature_b64)
-            cert.public_key().verify(
-                sig,
-                nonce,
-                asym_padding.PSS(
-                    mgf=asym_padding.MGF1(crypto_hashes.SHA256()),
-                    salt_length=asym_padding.PSS.MAX_LENGTH
-                ),
-                crypto_hashes.SHA256()
+            # Check 3: the HELLO preimage, rebuilt with this node as the listener
+            expected = hello_content_hash(
+                nonce=nonce, listener_node_id=self.node_id, dialer_node_id=peer_node_id
             )
-            # verify() raises on failure; reaching here means success
+            if not CommitSigner.verify_with_public_key(
+                cert.public_key(), expected, hello_signature_b64
+            ):
+                logger.warning(
+                    "HELLO identity check 3 failed for %s: hello_signature does not verify "
+                    "over the HELLO preimage naming this listener", peer_node_id
+                )
+                return False
             logger.debug("HELLO identity verified for %s (all 3 checks passed)", peer_node_id)
             return True
 
@@ -1231,6 +1629,12 @@ class P2PManager:
         Returns:
             True if the certificate is now stored, False if it was refused.
         """
+        if not is_valid_node_id(peer_node_id):
+            # Also refused below (no key hashes to it); refused first, so no
+            # file name is ever built from it.
+            logger.warning("Refusing to cache a certificate under a malformed node id %r",
+                           str(peer_node_id)[:80])
+            return False
         if peers_dir is None:
             peers_dir = DPC_HOME_DIR / "peers"
 
@@ -1256,13 +1660,44 @@ class P2PManager:
             logger.warning("Could not cache certificate for %s: %s", peer_node_id, e)
             return False
 
-    async def _listen_to_peer(self, peer: PeerConnection):
-        """Background task to listen for messages from a TLS peer."""
+    async def _listen_to_peer(self, peer: PeerConnection, link_ping: bool = False, direction: str = ""):
+        """Background task to listen for messages from a TLS peer.
+
+        `link_ping`: the peer advertised it in HELLO or HELLO_ACK, so its silence
+        is watched (`_watch_peer_silence`); a peer that did not is never pinged
+        and never cut. `direction` is the peer cache's "in" or "out", for the log.
+        """
+        watchdog = None
+        if link_ping:
+            watchdog = asyncio.create_task(self._watch_peer_silence(peer, direction))
+            # getattr: tests build managers with __new__, without these attributes.
+            if getattr(self, "_peer_watchdog_tasks", None) is None:
+                self._peer_watchdog_tasks = {}
+            self._peer_watchdog_tasks[peer.node_id] = watchdog
         try:
             while True:
                 message = await peer.read()
                 if message is None:
                     break
+
+                # Answered here, before the router: a LINK_PING never reaches it,
+                # and a busy service loop cannot make a live link look dead.
+                command = message.get("command") if isinstance(message, dict) else None
+                if command == "LINK_PING":
+                    payload = message.get("payload")
+                    asyncio.create_task(self._send_link_frame(
+                        peer, {"command": "LINK_PONG", "payload": payload if isinstance(payload, dict) else {}},
+                    ))
+                    continue
+                if command == "LINK_PONG":
+                    payload = message.get("payload")
+                    sent_at = payload.get("sent_at") if isinstance(payload, dict) else None
+                    if isinstance(sent_at, (int, float)):
+                        rtt = time.monotonic() - sent_at
+                        if 0 <= rtt < 3600:
+                            peer.link_rtt_s = rtt
+                        logger.debug("LINK_PONG from %s after %.3fs", peer.node_id, rtt)
+                    continue
 
                 if self.on_message_received:
                     asyncio.create_task(self.on_message_received(peer.node_id, message))
@@ -1273,14 +1708,132 @@ class P2PManager:
             raise  # Re-raise to properly exit the task
         except (asyncio.IncompleteReadError, ConnectionResetError, TimeoutError):
             pass
+        except OSError as e:
+            # Any other socket error ends the link the same way (WinError 121
+            # on a dead route); left to escape, it died as "Task exception was
+            # never retrieved" with no errno beside the peer.
+            logger.warning(
+                "Read from peer %s failed: errno %s, winerror %s: %s",
+                peer.node_id, e.errno, getattr(e, "winerror", None), e.strerror,
+            )
         finally:
-            # Clean up task tracking
-            self._peer_listener_tasks.pop(peer.node_id, None)
+            # Clean up task tracking — only our own entry: after a reconnect the
+            # slot holds the newer connection's listener
+            if self._peer_listener_tasks.get(peer.node_id) is asyncio.current_task():
+                self._peer_listener_tasks.pop(peer.node_id, None)
+            if watchdog is not None:
+                watchdog.cancel()
+                if self._peer_watchdog_tasks.get(peer.node_id) is watchdog:
+                    self._peer_watchdog_tasks.pop(peer.node_id, None)
 
-            # Only trigger shutdown if not already shutting down
-            if peer.node_id in self.peers:
+            # Only trigger shutdown if this connection is still the one registered
+            if self.peers.get(peer.node_id) is peer:
                 logger.info("Connection with peer %s was lost", peer.node_id)
                 await self.shutdown_peer_connection(peer.node_id)
+
+    async def _watch_peer_silence(self, peer: PeerConnection, direction: str = ""):
+        """End a direct TLS link to a link_ping peer that has gone silent.
+
+        Any frame counts, a LINK_PONG no more than the rest: `last_received` is
+        stamped per slice of every frame. After a third of link_silence_timeout with
+        nothing, a LINK_PING asks for a frame, and again after each further
+        third. At the threshold the transport is aborted — not closed: a TLS
+        close on a dead path waits for a shutdown that never comes — so the
+        pending read in `_listen_to_peer` ends and its cleanup, the only one,
+        runs. That listener cancels this task when it ends.
+        """
+        threshold = getattr(self, "_link_silence_timeout", 90.0)
+        interval = threshold / 3
+        last_ping = 0.0
+        while True:
+            now = time.monotonic()
+            silence = now - peer.last_received
+            if silence >= threshold:
+                logger.warning(
+                    "No frame from peer %s for %.0fs (threshold %gs) — ending the connection",
+                    peer.node_id, silence, threshold,
+                )
+                try:
+                    self._log_dead_link_path(peer, silence, direction)
+                except Exception as e:  # noqa: BLE001 - the verdict stands without its details
+                    logger.debug("Could not describe the path to %s: %s", peer.node_id, e)
+                peer.writer.transport.abort()
+                return
+            if now - max(peer.last_received, last_ping) >= interval:
+                last_ping = now
+                await self._send_link_frame(peer, {"command": "LINK_PING", "payload": {"sent_at": now}})
+                continue
+            wake = min(peer.last_received + threshold, max(peer.last_received, last_ping) + interval)
+            await asyncio.sleep(max(wake - time.monotonic(), 0.01))
+
+    async def _send_link_frame(self, peer: PeerConnection, message: Dict[str, Any]):
+        """Write a LINK_PING or LINK_PONG within a third of the threshold.
+
+        Bounded because write_message awaits drain(), which on a dead link with
+        a full buffer never returns. A failure is only logged: the silence
+        clock, not a write error, decides whether the link is dead.
+        """
+        timeout = getattr(self, "_link_silence_timeout", 90.0) / 3
+        try:
+            await asyncio.wait_for(peer.send(message), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.debug("%s to %s not drained within %gs", message["command"], peer.node_id, timeout)
+        except Exception as e:  # noqa: BLE001 - a dead link is the watchdog's verdict
+            logger.debug("Could not send %s to %s: %s", message["command"], peer.node_id, e)
+
+    def _log_dead_link_path(self, peer: PeerConnection, silence: float, direction: str):
+        """One INFO line beside the dead-link WARNING: the path the link ran on.
+
+        To tell a peer whose process died from a path that died under a live
+        peer — a VPN that dropped, or changed its exit — the line names both
+        ends as the socket saw them, who dialled, when the last frame came,
+        whether the peer's address is one of this node's own (interfaces,
+        default route, the STUN-seen external address: `own_addresses`) and,
+        when it is, which sources say so, a STUN one marked current or earlier
+        (the set keeps an exit seen an hour ago: "we dialled our own interface"
+        and "the peer sits behind our own VPN exit" read differently), and
+        whether the local address is still on an interface of this host.
+        """
+        def _plain(ip):
+            # A dual-stack socket names an IPv4 peer as ::ffff:a.b.c.d.
+            return ip[7:] if isinstance(ip, str) and ip.startswith("::ffff:") else ip
+
+        def _endpoint(info):
+            if not info:
+                return "unknown"
+            host = _plain(info[0])
+            return f"[{host}]:{info[1]}" if ":" in host else f"{host}:{info[1]}"
+
+        peername = peer.writer.get_extra_info("peername")
+        sockname = peer.writer.get_extra_info("sockname")
+        peer_ip = _plain(peername[0]) if peername else None
+        local_ip = _plain(sockname[0]) if sockname else None
+        own = getattr(self, "own_addresses", None)
+        if own is None or not peer_ip:
+            peer_is_own = "unknown"
+        else:
+            peer_is_own = "yes" if own.contains(peer_ip) else "no"
+            if peer_is_own == "yes":
+                named = []
+                for source in own.sources_of(peer_ip):
+                    if source == "stun":
+                        source += ": the current external address" if peer_ip == getattr(
+                            self, "_external_ip", None) else ": an earlier external address"
+                    named.append(source)
+                if named:
+                    peer_is_own += f" ({', '.join(named)})"
+        if own is None or not local_ip:
+            local_still_up = "unknown"
+        else:
+            local_still_up = "yes" if local_ip in own.learn_local_interfaces() else "no"
+        dialler = {"out": "this node", "in": "the peer"}.get(direction, "unknown")
+        last_frame_at = time.strftime("%H:%M:%S", time.localtime(time.time() - silence))
+        logger.info(
+            "Silent link to %s: peer %s, local %s, dialled by %s, last frame at %s; "
+            "peer address is this node's own: %s; local address still on an interface: %s",
+            peer.node_id, _endpoint(peername), _endpoint(sockname), dialler, last_frame_at,
+            peer_is_own, local_still_up,
+        )
 
     # --- WebRTC Connection Methods (NEW) ---
 
@@ -1334,6 +1887,9 @@ class P2PManager:
         Initiates a WebRTC connection to a peer via Hub signaling.
         This is the INITIATOR side (Alice).
         """
+        if self.refuse_if_blocked(target_node_id, "Hub WebRTC dial"):
+            raise ConnectionError(f"{target_node_id} is blocked. Unblock it first to connect.")
+
         logger.info("Initiating WebRTC connection to %s via Hub", target_node_id)
 
         if target_node_id in self.peers:
@@ -1424,6 +1980,13 @@ class P2PManager:
                 logger.warning("Received invalid Hub signal (missing sender_node_id or payload.type): %s", signal)
                 return
 
+            # The only peer id no key proves (ADR-041 D2): the Hub states it, and
+            # it becomes the connection's id, which names folders such as
+            # conversations/<node_id>/. A key hash or nothing.
+            if not is_valid_node_id(from_node):
+                logger.warning("Ignoring Hub signal from %r: not a node id", from_node)
+                return
+
             logger.debug("Received WebRTC signal '%s' from %s", webrtc_signal_type, from_node)
 
             try:
@@ -1448,6 +2011,10 @@ class P2PManager:
 
     async def _handle_webrtc_offer(self, from_node: str, payload: Dict[str, Any], hub_client: HubClient):
         """Handle incoming WebRTC offer (ANSWERER side - Bob)."""
+        # No answer: the offerer learns nothing, as on the direct path.
+        if self.refuse_if_blocked(from_node, "Hub WebRTC offer"):
+            return
+
         logger.info("Handling WebRTC offer from %s", from_node)
 
         if from_node in self.peers:
@@ -1527,7 +2094,10 @@ class P2PManager:
     async def _handle_ice_candidate(self, from_node: str, payload: Dict[str, Any]):
         """Handle incoming ICE candidate."""
         candidate = payload.get("candidate")
-        
+        # Not buffered for a node whose offer is refused: it would never drain.
+        if is_blocked_by(getattr(self, "firewall", None), from_node):
+            return
+
         webrtc_peer = self._pending_webrtc.get(from_node) or self.peers.get(from_node)
         
         if webrtc_peer and isinstance(webrtc_peer, WebRTCPeerConnection):
@@ -1552,6 +2122,11 @@ class P2PManager:
 
             # Move from pending to active peers
             self._pending_webrtc.pop(node_id, None)
+
+            # Blocked while ICE ran: closed instead of entered.
+            if self.refuse_if_blocked(node_id, "Hub WebRTC connection"):
+                await webrtc_peer.close()
+                return
 
             # Set strategy_used for WebRTC connections (for UI display)
             webrtc_peer.strategy_used = "hub_webrtc"
@@ -1606,23 +2181,232 @@ class P2PManager:
     # --- Unified Connection Management ---
 
     async def send_message_to_peer(self, node_id: str, message: Dict[str, Any]):
-        """Sends a message to a specific connected peer (works for both TLS and WebRTC)."""
+        """Sends a message to a specific connected peer (works for both TLS and WebRTC).
+
+        The priority lane (send_lanes.py): written at once, and a window of
+        file data waits for it to be on its way before it starts.
+        """
         if node_id not in self.peers:
             raise ConnectionError(f"Not connected to peer {node_id}.")
-        
+
         peer = self.peers[node_id]
-        await peer.send(message)
+        with lanes_of(peer).priority_frame():
+            await peer.send(message)
+
+    async def send_data_window(self, node_id: str, messages, still_sending=None,
+                               drain_timeout_s: Optional[float] = None,
+                               allowance_bytes: int = 0) -> DataWindowResult:
+        """Send a window of file frames on the data lane (send_lanes.py).
+
+        A connection with `write_nowait` and `drain` (direct TLS, WebRTC) is
+        handed one frame at a time: before each frame — the first included,
+        since the last window may still be in the transport — it waits while
+        the transport is above its write mark and while a priority frame is on
+        its way, so a chat frame waits behind at most the frame already handed
+        over. The mark is the transport's own (64 KiB), raised to
+        `allowance_bytes` when the caller's window says the event loop, not
+        the link, is what holds the transfer back (`set_write_allowance`;
+        managers/chunk_window.py); it is set once the lane is this window's,
+        never while another upload's window or a re-sent chunk holds it.
+        Every wait shares one deadline, `drain_timeout_s` from the start of
+        the window: past it the window stops, the lane is released, and the
+        result says `timed_out` (the caller halves its window and decides
+        whether the transfer goes on). After the last frame the window reads
+        the transport's buffer (on a connection with `get_write_buffer_size`),
+        gives the loop one turn, waits for the mark once more, and — when the
+        loop's lag says the loop held the window up — waits for a second
+        reading a turn or two after the last frame (`TransportReader`,
+        `TransportReading`). A connection without `write_nowait`
+        and `drain` is sent frame by frame through `send`, yielding to the
+        priority lane between frames, with no deadline: such a send cannot be
+        cut without cutting a frame. Either way no frame is handed over once
+        `still_sending()` says the transfer is over, and the window ends with
+        at least one turn of the event loop. The result is what `ChunkWindow`
+        needs: frames handed over, wall time, the loop's share of it summed
+        over every wait that suspended (`LOOP_TURNS_PER_WAIT` turns each, as
+        its `LoopLagProbe` measured them), whether the wait timed out, and the
+        transport's reading.
+        """
+        peer = self.peers.get(node_id)
+        if peer is None:
+            raise ConnectionError(f"Not connected to peer {node_id}.")
+        lanes = lanes_of(peer)
+        write_nowait = getattr(peer, "write_nowait", None)
+        drain = getattr(peer, "drain", None)
+        windowed = callable(write_nowait) and inspect.iscoroutinefunction(drain)
+        allow = getattr(peer, "set_write_allowance", None)
+        size_of = getattr(peer, "get_write_buffer_size", None)
+
+        def buffered() -> Optional[int]:
+            """The transport's write buffer now, or None when the connection cannot say."""
+            try:
+                size = size_of()
+            except Exception:  # noqa: BLE001 - a closing transport: no reading, the window goes on
+                return None
+            return size if isinstance(size, int) else None
+
+        if not callable(size_of):
+            buffered = None
+        async with lanes.data_lane():
+            if windowed and callable(allow):
+                allow(allowance_bytes)  # inside the lane: this window's mark, no one else's
+            started = time.perf_counter()
+            deadline = started + drain_timeout_s if drain_timeout_s else None
+            sent = 0
+            timed_out = False
+            lag = 0.0
+            suspended = turned = False
+
+            async def wait(awaitable, bounded: bool = True) -> bool:
+                """Await one wait of the window (within its deadline when `bounded`), charging the loop's turns if it suspended."""
+                nonlocal lag, suspended, turned
+                probe = LoopLagProbe()
+                done = await _within(awaitable, deadline if bounded else None)
+                if probe.ran:
+                    lag += LOOP_TURNS_PER_WAIT * probe.lag_s()
+                    suspended = turned = True
+                return done
+
+            async def closing_turn() -> float:
+                """One turn of the loop: chat, re-asks and LINK_PONG get in, and the probe measures the loop."""
+                nonlocal lag, turned
+                probe = LoopLagProbe()
+                await asyncio.sleep(0)
+                lag += probe.lag_s()
+                turned = True
+                return probe.lag_s()
+
+            reading = None
+            if windowed:
+                written = burst = 0
+                for message in messages:
+                    # Chat first; then the transport below its mark; and chat
+                    # again if a frame of it started while that waited.
+                    suspended = False
+                    if lanes.priority_on_way and not await wait(lanes.wait_priority_idle()):
+                        timed_out = True
+                        break
+                    if not await wait(drain()):
+                        timed_out = True
+                        break
+                    if lanes.priority_on_way and not await wait(lanes.wait_priority_idle()):
+                        timed_out = True
+                        break
+                    if still_sending is not None and not still_sending():
+                        break  # over while this frame waited: not even the first one goes
+                    if suspended:
+                        burst = 0
+                    nbytes = write_nowait(message)
+                    nbytes = nbytes if isinstance(nbytes, int) else 0
+                    written += nbytes
+                    burst += nbytes
+                    sent += 1
+                if not timed_out:
+                    at_end = buffered() if buffered and sent else None
+                    at_end_time = time.perf_counter()
+                    reader = TransportReader(buffered) if at_end is not None else None
+                    try:
+                        loop_turn_s = await closing_turn()
+                        if not await wait(drain()):
+                            timed_out = True
+                        elif reader is not None and lag >= LOOP_LIMITED_SHARE * (time.perf_counter() - started):
+                            # The loop held this window up: what the link did
+                            # meanwhile is the second signal (ChunkWindow.on_window).
+                            waited_from = time.perf_counter()
+                            await _within(reader.taken.wait(), waited_from + READING_WAIT_MAX_S)
+                            lag += time.perf_counter() - waited_from  # the sender's own wait, not the link's
+                            # A reading that did not come in time (a loop slower than
+                            # READING_WAIT_MAX_S a turn) is still a reading: its
+                            # after_turn_bytes None earns no allowance, where None for
+                            # the whole reading would mean a connection that cannot
+                            # report its buffer (DPTP §3.11; review of 08493d5f).
+                            taken_at = reader.taken_at if reader.taken_at is not None else time.perf_counter()
+                            reading = TransportReading(
+                                at_end_bytes=at_end, after_turn_bytes=reader.after_bytes,
+                                turn_s=taken_at - at_end_time,
+                                burst_bytes=burst, written_bytes=written, loop_turn_s=loop_turn_s)
+                    finally:
+                        if reader is not None:
+                            reader.cancel()
+            else:
+                for message in messages:
+                    if sent:
+                        await closing_turn()  # a send that never suspends still lets chat in between frames
+                        if still_sending is not None and not still_sending():
+                            break
+                    await wait(lanes.wait_priority_idle(), bounded=False)
+                    await wait(peer.send(message), bounded=False)
+                    sent += 1
+            if not turned:
+                # Nothing above suspended (a socket that keeps taking data
+                # never does on a selector loop): let the loop turn now.
+                await closing_turn()
+            return DataWindowResult(sent, time.perf_counter() - started, lag, timed_out, reading)
 
     async def _get_primary_local_ip(self) -> str:
         """
-        Get the primary local IP address for DHT announcements.
+        Get the local IP address for DHT announcements.
 
-        Returns the first non-Docker, non-loopback IPv4 address,
-        or falls back to 0.0.0.0 if none found.
+        Prefers this node's first LAN address (`lan_addresses`: a physical
+        interface, 192.168/16 first), because behind a full-tunnel VPN the OS's
+        route toward the internet is the tunnel address, which a peer on the
+        same LAN cannot reach. With no LAN address it falls back to the source
+        address of the default route, or 0.0.0.0 when that fails too.
 
-        Note: For local network testing, this returns LAN IP (192.168.x.x).
+        Every address seen here, the tunnel's included, is learned as our own,
+        so self-dial detection stays as wide as before.
+
         For internet-wide DHT, external IP should be used instead (call update_dht_ip()).
         """
+        route_ip = self._default_route_source_ip()
+        # The route guess breaks a tie inside a range, and names a full tunnel.
+        lan = lan_addresses(route_ip)
+        self.own_addresses.learn_all(lan, "lan interface")
+        self.own_addresses.learn(route_ip, "default route")
+        if lan:
+            logger.debug("Detected LAN IP for DHT: %s (default route: %s)", lan[0], route_ip)
+            return lan[0]
+        return route_ip
+
+    def _own_local_addresses(self) -> list:
+        """This node's `local_addresses` for HELLO and HELLO_ACK; [] when not listening or unknown."""
+        port = getattr(self, "_listen_port", None)
+        if not port:
+            return []
+        try:
+            return local_addresses_to_advertise(lan_addresses(self._default_route_source_ip()), port)
+        except Exception as e:  # noqa: BLE001 - a hint must never stop a handshake
+            logger.debug("Could not list local_addresses: %s", e)
+            return []
+
+    def _own_local_addresses_for(self, node_id: str) -> Optional[list]:
+        """`local_addresses` for this peer's HELLO or HELLO_ACK; None leaves the key out.
+
+        Only a peer in a group with this node, or one this node has dialled
+        successfully (a peer-cache address with direction "out"), gets them, so a
+        stranger that reaches the port does not learn the LAN (Mike's call,
+        2026-10-30). Every inbound handshake writes the cache, so a cache entry
+        alone does not count: a stranger that dials in twice would have one. Both
+        handshake sides ask after the peer's node id is proven and before this
+        handshake writes the cache.
+
+        Coverage: no live peer of this node holds an "out" address today, so in
+        practice the addresses go only through a shared group.
+        """
+        try:
+            cached = self.peer_cache.get_peer(node_id)
+            known = cached is not None and any(
+                entry.get("direction") == "out" for entry in (cached.addresses or [])
+            )
+            if not known and getattr(self, "groups_for_peer", None):
+                known = bool(self.groups_for_peer(node_id))
+        except Exception as e:  # noqa: BLE001 - a hint must never stop a handshake
+            logger.debug("Could not tell whether %s is known: %s", node_id[:20], e)
+            known = False
+        return self._own_local_addresses() if known else None
+
+    def _default_route_source_ip(self) -> str:
+        """The source address the OS would use toward 8.8.8.8, or 0.0.0.0."""
         import socket
         try:
             # Use UDP socket trick to get local IP (doesn't actually send packet)
@@ -1649,6 +2433,7 @@ class P2PManager:
         # Learned before the guard: the peer-cache check needs this address
         # even on a node whose DHT is switched off.
         self.own_addresses.learn(external_ip, "stun")
+        self._external_ip = external_ip
 
         if not self.dht_manager:
             return
@@ -1787,6 +2572,8 @@ class P2PManager:
         if self._peer_listener_tasks:
             await asyncio.gather(*self._peer_listener_tasks.values(), return_exceptions=True)
         self._peer_listener_tasks.clear()
+        # Each listener cancels its own watchdog on the way out; none outlives it.
+        getattr(self, "_peer_watchdog_tasks", {}).clear()
 
         # Step 3: Now safely close peer connections
         for peer_id in list(self.peers.keys()):

@@ -4,6 +4,8 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
   import type { KnowledgeCommitProposal, KnowledgeEntry } from '$lib/types.js';
+  import { getKnowledgeExtractionConfig, saveKnowledgeExtractionConfig } from '$lib/coreService';
+  import { logAction } from '$lib/utils/actionLog';
 
   // Props
   export let proposal: KnowledgeCommitProposal | null = null;
@@ -12,6 +14,15 @@
   // A refused vote — the session closed before this click reached it — used to
   // vanish: the dialog closed on click and the backend's refusal went nowhere.
   export let voteError: string = '';
+  // This node's id: a proposal with any other participant cannot be edited here,
+  // because an edit changes this node's copy only and the commit hash would differ.
+  export let selfNodeId: string = '';
+
+  // selfNodeId is empty while the socket is down or restarting; a lone participant
+  // is still a solo proposal then, so Edit stays. The backend decides in the end.
+  $: canEdit = !!proposal && (selfNodeId
+    ? proposal.participants.every((p) => p === selfNodeId)
+    : proposal.participants.length === 1);
 
   const dispatch = createEventDispatcher();
 
@@ -23,6 +34,15 @@
   let editedEntries: KnowledgeEntry[] = [];
   let editedSummary = '';
   let currentUserId = ''; // Will be set from nodeStatus
+  // Set only when Save changed something: an untouched proposal goes back to
+  // the backend as nothing, never as a copy of itself.
+  let edited = false;
+  let editedFor = '';
+  $: if ((proposal?.proposal_id ?? '') !== editedFor) {
+    editedFor = proposal?.proposal_id ?? '';
+    edited = false;
+    editMode = false;
+  }
 
   // Initialize edited entries when entering edit mode
   function startEditing() {
@@ -41,15 +61,21 @@
 
   function saveEdits() {
     if (proposal) {
-      // Update entries with edit attribution
-      const now = new Date().toISOString();
-      editedEntries = editedEntries.map(entry => ({
-        ...entry,
-        edited_by: currentUserId || 'user',
-        edited_at: now
-      }));
-      proposal.entries = editedEntries;
-      proposal.summary = editedSummary;
+      const changed =
+        editedSummary !== proposal.summary ||
+        JSON.stringify(editedEntries) !== JSON.stringify(proposal.entries);
+      if (changed) {
+        // Update entries with edit attribution
+        const now = new Date().toISOString();
+        editedEntries = editedEntries.map(entry => ({
+          ...entry,
+          edited_by: currentUserId || 'user',
+          edited_at: now
+        }));
+        proposal.entries = editedEntries;
+        proposal.summary = editedSummary;
+        edited = true;
+      }
     }
     editMode = false;
   }
@@ -76,13 +102,16 @@
     } as KnowledgeEntry];
   }
 
-  function handleVote(vote: 'approve' | 'reject' | 'request_changes') {
+  function handleVote(vote: 'approve' | 'reject' | 'request_changes', event?: Event) {
+    logAction('vote', `${proposal?.proposal_id ?? 'proposal'}:${vote}`, event);
     dispatch('vote', {
       proposal_id: proposal?.proposal_id,
       vote,
       comment: voteComment,
-      entries: proposal?.entries,
-      summary: proposal?.summary
+      // The backend is authoritative: it refuses an edit on a shared proposal.
+      // Gating here on selfNodeId dropped an edit the dialog still showed.
+      entries: edited ? proposal?.entries : undefined,
+      summary: edited ? proposal?.summary : undefined
     });
     voteComment = '';
   }
@@ -94,6 +123,57 @@
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === 'Escape') {
       close();
+    }
+  }
+
+  // The [knowledge] keys of the Extract Knowledge action (config-parity card, order 7).
+  // They are read at every extraction, so a save here applies to the next one — this
+  // dialog opens when an extraction is done, which is when the person sees what the
+  // next one would use. Loaded once per proposal.
+  let exLoadedFor = '';
+  let culturalDraft = false;
+  let coldDraft = '';
+  let exBusy = false;
+  let exError = '';
+  let exSaved = false;
+
+  $: if (open && proposal && (proposal.proposal_id ?? '') !== exLoadedFor) {
+    exLoadedFor = proposal.proposal_id ?? '';
+    void loadExtractionSettings();
+  }
+
+  async function loadExtractionSettings() {
+    exSaved = false;
+    exError = '';
+    try {
+      const r = await getKnowledgeExtractionConfig();
+      if (r?.status === 'success') {
+        culturalDraft = r.cultural_perspectives_enabled === true;
+        coldDraft = typeof r.cold_fallback_provider === 'string' ? r.cold_fallback_provider : '';
+      }
+    } catch { /* the defaults stand; saving still works */ }
+  }
+
+  async function saveExtractionSettings() {
+    exBusy = true;
+    exError = '';
+    exSaved = false;
+    try {
+      const r = await saveKnowledgeExtractionConfig({
+        config: {
+          cultural_perspectives_enabled: culturalDraft,
+          cold_fallback_provider: coldDraft,
+        },
+      });
+      if (r?.status === 'success') {
+        exSaved = true;
+      } else {
+        exError = r?.message || 'Could not save the extraction settings';
+      }
+    } catch (error) {
+      exError = `Error: ${error}`;
+    } finally {
+      exBusy = false;
     }
   }
 </script>
@@ -114,7 +194,9 @@
         </div>
         <div class="header-actions">
           {#if !editMode}
-            <button class="btn-edit" on:click={startEditing}>Edit</button>
+            {#if canEdit}
+              <button class="btn-edit" on:click={startEditing}>Edit</button>
+            {/if}
           {:else}
             <button class="btn-save" on:click={saveEdits}>Save</button>
             <button class="btn-cancel" on:click={cancelEditing}>Cancel</button>
@@ -260,6 +342,33 @@
           <strong>Participants:</strong> {proposal.participants.join(', ')}
         </div>
 
+        <!-- Extraction settings ([knowledge] keys, config-parity card order 7) -->
+        <details class="section extraction-settings">
+          <summary>Extraction settings</summary>
+          <label class="ex-check">
+            <input type="checkbox" bind:checked={culturalDraft} />
+            <span>Cultural perspectives — ask the extractor to flag cultural context and assumptions</span>
+          </label>
+          <label class="ex-alias" for="ex-cold-fallback">
+            <span>Cold fallback provider</span>
+            <input id="ex-cold-fallback" type="text" placeholder="(auto — the first local provider)" bind:value={coldDraft} />
+          </label>
+          <p class="ex-note">
+            Both are read at every extraction, so a save applies to the next one. The fallback
+            names who extracts a conversation nobody has answered in yet: an alias of a loaded
+            provider, or empty for auto. Mind what it names — that provider receives the whole
+            conversation.
+          </p>
+          {#if exError}
+            <p class="ex-error" role="alert">{exError}</p>
+          {:else if exSaved}
+            <p class="ex-saved" role="status">Saved.</p>
+          {/if}
+          <button class="btn-ex-save" on:click={saveExtractionSettings} disabled={exBusy}>
+            {exBusy ? 'Saving…' : 'Save extraction settings'}
+          </button>
+        </details>
+
         <!-- Comment -->
         <div class="section">
           <label for="comment">Your Comment (optional):</label>
@@ -277,13 +386,17 @@
       {/if}
 
       <div class="modal-footer">
-        <button class="btn btn-approve" on:click={() => handleVote('approve')}>
+        <button class="btn btn-approve" on:click={(e) => handleVote('approve', e)}>
           Approve
         </button>
-        <button class="btn btn-changes" on:click={() => handleVote('request_changes')}>
-          Request Changes
-        </button>
-        <button class="btn btn-reject" on:click={() => handleVote('reject')}>
+        <!-- A solo proposal is fixed with Edit; Request Changes there ended in
+             revision_needed with nobody to revise. Mike's call, 2026-11-16. -->
+        {#if !canEdit}
+          <button class="btn btn-changes" on:click={(e) => handleVote('request_changes', e)}>
+            Request Changes
+          </button>
+        {/if}
+        <button class="btn btn-reject" on:click={(e) => handleVote('reject', e)}>
           Reject
         </button>
       </div>
@@ -677,6 +790,81 @@
   .participants {
     font-size: 0.9rem;
     color: #666;
+  }
+
+  /* Extraction settings ([knowledge] keys, config-parity card order 7): a folded
+     section, so the vote stays the dialog's main act. */
+  .extraction-settings summary {
+    cursor: pointer;
+    color: #1976d2;
+    font-weight: 500;
+  }
+
+  .extraction-settings .ex-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.5rem;
+    margin: 0.75rem 0 0;
+    font-size: 0.9rem;
+    color: #333;
+  }
+
+  .extraction-settings .ex-alias {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    margin: 0.75rem 0 0;
+    font-size: 0.9rem;
+    color: #333;
+  }
+
+  .extraction-settings .ex-alias input {
+    padding: 0.45rem;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    font-size: 0.95rem;
+  }
+
+  .extraction-settings .ex-note {
+    margin: 0.75rem 0 0;
+    font-size: 0.8rem;
+    color: #888;
+  }
+
+  .extraction-settings .ex-error {
+    margin: 0.75rem 0 0;
+    padding: 0.5rem 0.8rem;
+    border-radius: 6px;
+    background: rgba(220, 53, 69, 0.12);
+    border: 1px solid rgba(220, 53, 69, 0.45);
+    color: #dc3545;
+    font-size: 0.85rem;
+  }
+
+  .extraction-settings .ex-saved {
+    margin: 0.75rem 0 0;
+    padding: 0.5rem 0.8rem;
+    border-radius: 6px;
+    background: #d4edda;
+    border: 1px solid #c3e6cb;
+    color: #155724;
+    font-size: 0.85rem;
+  }
+
+  .extraction-settings .btn-ex-save {
+    margin-top: 0.75rem;
+    padding: 0.5rem 1rem;
+    background: #1976d2;
+    color: white;
+    border: none;
+    border-radius: 4px;
+    font-size: 0.9rem;
+    cursor: pointer;
+  }
+
+  .extraction-settings .btn-ex-save:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
   }
 
   textarea {

@@ -6,20 +6,23 @@ import asyncio
 import inspect
 import logging
 from pathlib import Path
-from typing import Dict, Any, Optional, List, Callable, Tuple
+from typing import Dict, Any, Optional, List, Callable, NamedTuple, Tuple
 
 from .providers import (
     AIProvider, ModelNotCachedError, parse_thinking_tags,
     OPENAI_THINKING_MODELS, ANTHROPIC_THINKING_MODELS,
     OllamaProvider, OLLAMA_VISION_MODELS, OLLAMA_THINKING_MODELS,
     OpenAICompatibleProvider, AnthropicProvider, ZaiProvider,
-    DeepSeekProvider,
-    LlamaServerProvider,
+    DeepSeekProvider, NeuralDeepProvider,
+    LlamaServerProvider, StrataProvider,
     LocalWhisperProvider, RemotePeerProvider, DpcAgentProvider,
     GeminiProvider, GitHubModelsProvider, GigaChatProvider,
 )
-from .node_ledger import OUTPUT_INCLUDES_THINKING, THINKING_SOURCES
-from .providers.base import image_blocks_in_turns, normalize_reasoning_effort
+from .node_ledger import ENGINE_FIELDS, OUTPUT_INCLUDES_THINKING, THINKING_SOURCES, prompt_cache_split
+from .dpc_agent.pricing import COST_FIELDS
+from .providers.base import image_blocks_in_turns, image_pixel_limit_of, normalize_reasoning_effort
+from .managers.llama_server_supervisor import runs_on_a_local_engine
+from .utils.image_utils import normalise_flat_images, normalise_turn_images
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +56,9 @@ PROVIDER_MAP = {
     # which is the behaviour we want: the alias has to be repointed, not inherited.
     "zai": ZaiProvider,
     "deepseek": DeepSeekProvider,  # DeepSeek pay-per-token (OpenAI-compatible, V4 thinking)
+    "neuraldeep": NeuralDeepProvider,  # NeuralDeep gateway (OpenAI-compatible, RUB-priced)
     "llamacpp_server": LlamaServerProvider,  # DPC-owned llama-server child (ADR-040 route b2)
+    "strata": StrataProvider,  # DPC-owned Strata launcher child (ADR-044)
     "local_whisper": LocalWhisperProvider,  # v0.13.1+: Local Whisper transcription
     "dpc_agent": DpcAgentProvider,  # Embedded autonomous AI agent
     "remote_peer": RemotePeerProvider,  # v0.18.0+: Remote peer inference
@@ -130,9 +135,6 @@ MODEL_CONTEXT_WINDOWS = {
     "glm-5.1": 204800,
     "glm-5.2": 200000,
     "glm-5-turbo": 200000,
-
-    # Default fallback
-    "default": 4096
 }
 
 def flatten_messages(messages: List[Dict[str, Any]], system: Any = "") -> str:
@@ -175,6 +177,67 @@ def entry_point_for(provider: Any, *, tools: bool, streaming: bool, images: bool
     return "generate_response", None if images else getattr(provider, "generate_response", None)
 
 
+def _log_image_notes(alias: str, notes: List[str]) -> None:
+    """What was done to a picture is told to the caller where the caller has a
+    field for it (`image_notes` in the metadata); the gateway's Completion has
+    none, so there it stays in this log line."""
+    for note in notes:
+        logger.info("Image for provider '%s': %s", alias, note)
+
+
+class ImageEntryPoint(NamedTuple):
+    """One function through which an image meets a model provider, or asks to.
+
+    `kind` is how the function touches the picture: `provider_call` calls
+    `generate_with_vision` / `generate_with_tools` itself; `chat_entry` calls
+    the entry point `entry_point_for` chose; `wire` puts `images` into the DPTP
+    request a peer will serve; `gate` only asks `entry_point_for` and hands
+    nothing over. `file` is relative to this package, `function` is
+    `Class.method` or the bare function name.
+    """
+    id: str
+    kind: str
+    file: str
+    function: str
+    path: str
+
+
+# Every place an image reaches a provider, listed so that a normaliser
+# (AN-IMAGE-REACHES-THE-VISION-MODEL-THROUGH-FOUR-DOORS-..., step 3) is hung on
+# all of them and a new one cannot appear unseen: the test beside this list
+# (tests/test_every_path_that_hands_an_image_to_a_provider_is_on_the_list.py)
+# finds them in the source and fails on a difference either way. The doors above
+# (describe_image, read_document, the two pre-analysers) all reach
+# `LLMManager.query`, so they stand under IMG-QUERY and are not listed again.
+IMAGE_ENTRY_POINTS: Tuple[ImageEntryPoint, ...] = (
+    ImageEntryPoint("IMG-QUERY", "provider_call", "llm_manager.py", "LLMManager.query",
+                    "flat `images` to the provider's generate_with_vision"),
+    ImageEntryPoint("IMG-CHAT", "chat_entry", "llm_manager.py", "LLMManager.query_messages",
+                    "image blocks in the turns to the entry point entry_point_for chose"),
+    ImageEntryPoint("IMG-AGENT-TOOLS", "provider_call", "dpc_agent/llm_adapter.py",
+                    "DpcLlmAdapter._chat_native_tools",
+                    "the agent's turns, image blocks and all, straight to generate_with_tools"),
+    ImageEntryPoint("IMG-GATE-AGENT", "gate", "dpc_agent/llm_adapter.py",
+                    "DpcLlmAdapter._agent_provider_serves_images_with_tools",
+                    "the agent's choice between the image in its tools turn and a description"),
+    ImageEntryPoint("IMG-PEER-SEND", "wire", "p2p_coordinator.py",
+                    "P2PCoordinator.request_inference_from_peer",
+                    "the sender's one place that writes `images` into a REMOTE_INFERENCE_REQUEST; "
+                    "not normalised here, the serving peer owns its limit and applies it in its own LLMManager.query"),
+    ImageEntryPoint("IMG-GATE-GATEWAY-IMAGES", "gate", "gateway.py",
+                    "Gateway._refuse_images_the_alias_cannot_take",
+                    "the gateway's refusal of images beside tools"),
+    ImageEntryPoint("IMG-GATE-GATEWAY-EFFORT", "gate", "gateway.py",
+                    "Gateway._refuse_effort_the_path_cannot_take",
+                    "the gateway's effort check against the path images take"),
+    ImageEntryPoint("IMG-GATE-PEER-HOST", "gate", "p2p_coordinator.py",
+                    "P2PCoordinator.handle_inference_request",
+                    "the host's refusal before serving a peer's images through its serving alias"),
+    ImageEntryPoint("IMG-GATE-MENU", "gate", "service.py", "CoreService.build_p2p_provider_info",
+                    "the menu row's serves_images_with_tools"),
+)
+
+
 def accepts_reasoning_effort(entry_point: Any) -> bool:
     """Whether one provider entry point takes the shared effort word.
 
@@ -194,6 +257,18 @@ def accepts_reasoning_effort(entry_point: Any) -> bool:
     if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
         return True
     return "reasoning_effort" in parameters
+
+
+def takes_on_reasoning(entry_point: Any) -> bool:
+    """Whether one provider entry point names `on_reasoning`. By name alone: a
+    `**kwargs` of a provider that forwards what it is given would carry the
+    callback towards a vendor's request."""
+    if entry_point is None:
+        return False
+    try:
+        return "on_reasoning" in inspect.signature(entry_point).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def reported_served_effort(provider: Any) -> Optional[str]:
@@ -239,19 +314,52 @@ def reported_counts(provider: Any) -> Optional[Tuple[int, int, str]]:
     return prompt, completion, convention if convention in OUTPUT_INCLUDES_THINKING else "unknown"
 
 
+def reported_cost(provider: Any) -> Dict[str, Any]:
+    """The price the provider put on its last call, or {} where it put none.
+
+    Copied only when its usage dict carries the key `cost_amount`, even as
+    None: that is a provider pricing its own calls (NeuralDeep, in roubles),
+    and a None there is its word that it could not, which no writer may
+    replace with a price of its own (`pricing.price_call`)."""
+    usage = provider.get_last_usage() or {}
+    if "cost_amount" not in usage:
+        return {}
+    return {name: usage.get(name) for name in COST_FIELDS}
+
+
+def reported_engine(provider: Any) -> Dict[str, Any]:
+    """The engine's word on the provider's last call (`node_ledger.ENGINE_FIELDS`),
+    with a vendor's prompt cache split in the two prompt columns, read from
+    the provider's own usage dict so the split is never mixed with a recount
+    made here. None where the provider reported nothing."""
+    usage = provider.get_last_usage() or {}
+    return {**{name: usage.get(name) for name in ENGINE_FIELDS}, **prompt_cache_split(usage)}
+
+
 def _tool_use_block(call: Any) -> Dict[str, Any]:
     """One returned tool call as an Anthropic `tool_use` block. Providers hand
     these back as `SimpleNamespace(id, name, input)`; a mapping is read too."""
-    read = (lambda key: call.get(key)) if isinstance(call, dict) else (lambda key: getattr(call, key, None))
-    return {"type": "tool_use", "id": read("id"), "name": read("name"), "input": read("input") or {}}
+    return {"type": "tool_use", "id": _read_of(call, "id"), "name": _read_of(call, "name"),
+            "input": _read_of(call, "input") or {}}
+
+
+def _read_of(call: Any, key: str) -> Any:
+    return call.get(key) if isinstance(call, dict) else getattr(call, key, None)
+
+
+from dpc_protocol.paths import dpc_home, resolve_module_home
+
+_INITIAL_PROVIDERS_CONFIG = dpc_home() / "providers.json"
 
 
 class LLMManager:
     """
     Manages all configured AI providers.
     """
-    def __init__(self, config_path: Path = Path.home() / ".dpc" / "providers.json"):
-        self.config_path = config_path
+    def __init__(self, config_path: Path = _INITIAL_PROVIDERS_CONFIG):
+        self.config_path = resolve_module_home(
+            config_path, _INITIAL_PROVIDERS_CONFIG, child="providers.json"
+        )
         self.providers: Dict[str, AIProvider] = {}
         self.default_provider: str | None = None
         self.vision_provider: str | None = None  # Vision-specific provider for auto-selection
@@ -468,7 +576,9 @@ class LLMManager:
                 provider_type = provider_config.get("type")
 
                 if not alias or not provider_type:
-                    logger.warning("Skipping invalid provider config: %s", provider_config)
+                    # Field names only: the entry may hold a plaintext api_key.
+                    logger.warning("Skipping provider config without alias or type; fields: %s",
+                                   sorted(provider_config))
                     continue
 
                 if provider_type in PROVIDER_MAP:
@@ -497,79 +607,89 @@ class LLMManager:
             logger.error("Error parsing provider config file: %s", e, exc_info=True)
 
     def save_config(self, config_dict: Dict[str, Any]):
-        """
-        Save provider configuration to JSON file and reload providers.
-
-        Preserves the loaded Whisper model state across reloads (v0.14.1+).
-
-        Args:
-            config_dict: Dictionary containing providers configuration
-        """
+        """Save provider configuration to the JSON file and reload providers."""
         try:
-            # Preserve Whisper model state before clearing providers
-            whisper_state = {}
-            for alias, provider in list(self.providers.items()):
-                if provider.config.get('type') == 'local_whisper':
-                    if hasattr(provider, 'is_model_loaded') and provider.is_model_loaded():
-                        # Save the loaded state
-                        whisper_state[alias] = {
-                            'model_loaded': True,
-                            'pipeline': provider.pipeline,
-                            'device': getattr(provider, '_detected_device', provider.device),
-                            'load_lock': getattr(provider, '_load_lock', None)
-                        }
-                        logger.debug(f"Preserving loaded Whisper model state for '{alias}'")
-
             with open(self.config_path, 'w') as f:
                 json.dump(config_dict, f, indent=2)
             logger.info("Provider configuration saved to %s", self.config_path)
-
-            preserved_managers = {
-                alias: provider._managers
-                for alias, provider in list(self.providers.items())
-                if getattr(provider, "_managers", None)
-            }
-
-            # Reload providers
-            self.providers.clear()
-            self._load_providers_from_config()
-
-            # A dropped alias takes its provider object with it; the child it started
-            # is only reachable through the supervisor registry after that.
-            from .providers.llamacpp_server_provider import retire_absent
-            retire_absent(self.providers.keys())
-
-            for alias, managers in preserved_managers.items():
-                new_provider = self.providers.get(alias)
-                if new_provider is not None and hasattr(new_provider, "_managers"):
-                    new_provider._managers.update(managers)
-                    logger.info("Preserved %d agent manager(s) for '%s' across providers reload", len(managers), alias)
-
-            # Restore Whisper model state for providers that were loaded
-            for alias, state in whisper_state.items():
-                if alias in self.providers:
-                    provider = self.providers[alias]
-                    if hasattr(provider, 'pipeline') and hasattr(provider, 'model_loaded'):
-                        # Restore the loaded state
-                        provider.pipeline = state['pipeline']
-                        provider.model_loaded = state['model_loaded']
-                        if hasattr(provider, '_detected_device'):
-                            provider._detected_device = state['device']
-                        if state.get('load_lock'):
-                            provider._load_lock = state['load_lock']
-                        logger.info(f"Restored loaded Whisper model state for '{alias}' (model stays in memory)")
-
-            # Call callback to re-inject CoreService into dpc_agent/remote_peer providers
-            if self._on_providers_reload_callback:
-                try:
-                    self._on_providers_reload_callback()
-                    logger.debug("Providers reload callback executed")
-                except Exception as cb_err:
-                    logger.warning("Error in providers reload callback: %s", cb_err)
-
+            self.reload_providers()
         except Exception as e:
             logger.error("Error saving provider config: %s", e, exc_info=True)
             raise
+
+    def reload_providers(self):
+        """Rebuild `self.providers` from the config file, keeping agent managers and each
+        local Whisper alias's model state, load lock, running transcriptions and pending
+        unload. The one reload path (config save, voice-provider switch). It awaits
+        nothing; an unload's thread is flagged `_unloading` first, so its model is carried
+        as not loaded, and the shared load lock makes the new object's load wait for it."""
+        old_whisper = {alias: provider for alias, provider in self.providers.items()
+                       if provider.config.get('type') == 'local_whisper'}
+        whisper_state = {}
+        for alias, provider in old_whisper.items():
+            if getattr(provider, '_child', None) is not None:
+                continue
+            if (hasattr(provider, 'is_model_loaded') and provider.is_model_loaded()
+                    and not getattr(provider, '_unloading', False)):
+                whisper_state[alias] = {
+                    'pipeline': provider.pipeline,
+                    'device': getattr(provider, '_detected_device', provider.device),
+                }
+                logger.debug(f"Preserving loaded Whisper model state for '{alias}'")
+
+        preserved_managers = {
+            alias: provider._managers
+            for alias, provider in list(self.providers.items())
+            if getattr(provider, "_managers", None)
+        }
+
+        self.providers.clear()
+        self._load_providers_from_config()
+
+        from .providers.llamacpp_server_provider import retire_absent
+        retire_absent(self.providers.keys())
+
+        for alias, managers in preserved_managers.items():
+            new_provider = self.providers.get(alias)
+            if new_provider is not None and hasattr(new_provider, "_managers"):
+                new_provider._managers.update(managers)
+                logger.info("Preserved %d agent manager(s) for '%s' across providers reload", len(managers), alias)
+
+        for alias, old in old_whisper.items():
+            new = self.providers.get(alias)
+            if (new is None or not hasattr(new, 'hand_over_to') or not hasattr(old, 'hand_over_to')
+                    or not hasattr(new, 'model_loaded')):
+                if hasattr(old, 'retire'):
+                    old.retire()
+                continue
+            if getattr(old, '_load_lock', None) is not None:
+                new._load_lock = old._load_lock
+            state = whisper_state.get(alias)
+            if state:
+                new.pipeline = state['pipeline']
+                new.model_loaded = True
+                if hasattr(new, '_detected_device'):
+                    new._detected_device = state['device']
+                logger.info(f"Restored loaded Whisper model state for '{alias}' (model stays in memory)")
+            old.hand_over_to(new)
+            if hasattr(new, 'schedule_idle_unload'):
+                new.schedule_idle_unload()
+
+        if self._on_providers_reload_callback:
+            try:
+                self._on_providers_reload_callback()
+                logger.debug("Providers reload callback executed")
+            except Exception as cb_err:
+                logger.warning("Error in providers reload callback: %s", cb_err)
+
+        for managers in preserved_managers.values():
+            for manager in managers.values():
+                refresh = getattr(manager, "refresh_context_window", None)
+                if callable(refresh):
+                    try:
+                        refresh()
+                    except Exception as refresh_err:
+                        logger.warning("Window refresh failed after a providers reload: %s", refresh_err)
 
     def get_active_model_name(self) -> str:
         """
@@ -640,29 +760,51 @@ class LLMManager:
         """
         return self.token_count_manager.count_tokens(text, model)
 
-    def lookup_context_window(self, model: str) -> Optional[int]:
+    def alias_context_window(self, alias: str) -> Optional[int]:
         """
-        Strict context window lookup: returns None when the model is unknown
-        (no provider config override and no MODEL_CONTEXT_WINDOWS match),
-        so callers can distinguish "unknown" from a real window size.
+        What one conversation may occupy on this alias, or None when nobody knows.
+
+        A caller that holds an alias asks here: two aliases may serve one model
+        name, and `lookup_context_window` goes by the name.
 
         Priority:
-        1. Check provider config (providers.toml) for context_window field
-        2. Check hardcoded MODEL_CONTEXT_WINDOWS dict (exact, then partial match)
+        1. The alias's own context_window
+        2. The engine behind it (`server_window`): a running child's report, else
+           the start it would make
+        3. MODEL_CONTEXT_WINDOWS, for an alias with no engine of its own. A local
+           engine's window is what its child was started with, which no table of
+           model names knows, so such an alias stops at None
         """
-        # Phase 6: Check provider config first (providers.toml can override)
-        for alias, provider in self.providers.items():
-            if provider.model == model:
-                # Check if provider config has context_window field
-                context_window_config = provider.config.get('context_window')
-                if context_window_config:
-                    try:
-                        return int(context_window_config)
-                    except (ValueError, TypeError):
-                        logger.warning("Invalid context_window value in provider '%s' config: %s",
-                                     alias, context_window_config)
+        provider = self.providers.get(alias)
+        if provider is None:
+            return None
+        window = self._configured_window(alias, provider) or self._server_window_of(provider)
+        if window or runs_on_a_local_engine(provider):
+            return window or None
+        return self._table_window(provider.model)
 
-        # Check direct match in hardcoded defaults
+    @staticmethod
+    def _configured_window(alias: str, provider: AIProvider) -> Optional[int]:
+        """The alias's own `context_window`; a value that is not a number is reported and skipped."""
+        configured = provider.config.get('context_window')
+        if not configured:
+            return None
+        try:
+            return int(configured)
+        except (ValueError, TypeError):
+            logger.warning("Invalid context_window value in provider '%s' config: %s", alias, configured)
+            return None
+
+    @staticmethod
+    def _server_window_of(provider: AIProvider) -> Optional[int]:
+        read = getattr(provider, "server_window", None)
+        return read() if callable(read) else None
+
+    @staticmethod
+    def _table_window(model: str) -> Optional[int]:
+        """MODEL_CONTEXT_WINDOWS: exact, then partial match."""
+        if not model:
+            return None
         if model in MODEL_CONTEXT_WINDOWS:
             return MODEL_CONTEXT_WINDOWS[model]
 
@@ -673,52 +815,38 @@ class LLMManager:
 
         return None
 
-    def get_context_window(self, model: str) -> int:
+    def _aliases_of_model(self, model: str) -> List[Tuple[str, AIProvider]]:
+        return [(alias, provider) for alias, provider in self.providers.items() if provider.model == model]
+
+    def lookup_context_window(self, model: str) -> Optional[int]:
         """
-        Get the context window size for a given model.
+        Strict context window lookup by model name: returns None when the model
+        is unknown, so callers can distinguish "unknown" from a real window size.
+        With two aliases of one model the first that knows answers, whichever
+        alias the caller meant: a caller holding an alias uses `alias_context_window`.
 
         Priority:
         1. Check provider config (providers.toml) for context_window field
-        2. Check hardcoded MODEL_CONTEXT_WINDOWS dict
-        3. Return default if not found
-
-        Args:
-            model: The model name (e.g., "gpt-4", "llama3.1:8b")
-
-        Returns:
-            Context window size in tokens
+        2. The engine behind an alias of this model (`server_window`)
+        3. Check hardcoded MODEL_CONTEXT_WINDOWS dict (exact, then partial match),
+           unless a local engine serves the name: see `alias_context_window`
         """
-        window = self.lookup_context_window(model)
-        if window is not None:
-            return window
+        aliases = self._aliases_of_model(model)
+        for alias, provider in aliases:
+            window = self._configured_window(alias, provider)
+            if window:
+                return window
+        for _alias, provider in aliases:
+            window = self._server_window_of(provider)
+            if window:
+                return window
+        if any(runs_on_a_local_engine(provider) for _alias, provider in aliases):
+            return None
+        return self._table_window(model)
 
-        logger.warning("Context window size unknown for model '%s' - using default: %d",
-                      model, MODEL_CONTEXT_WINDOWS['default'])
-        return MODEL_CONTEXT_WINDOWS["default"]
-
-    async def query(self, prompt: str, provider_alias: str | None = None, return_metadata: bool = False,
-                    images: Optional[List[Dict[str, Any]]] = None, **kwargs):
-        """
-        Routes a query to the specified provider, or auto-selects based on query type.
-
-        Auto-selection logic (when provider_alias is None):
-        - If images present and vision_provider configured → use vision_provider
-        - If images present and no vision_provider → find first vision-capable provider
-        - If no images → use default_provider
-
-        Args:
-            prompt: The prompt to send to the LLM
-            provider_alias: Optional provider alias to use (overrides auto-selection)
-            return_metadata: If True, returns dict with 'response', 'provider', 'model', 'tokens_used', 'model_max_tokens'. If False, returns just the response string.
-            images: Optional list of image dicts for vision API (multimodal queries). Each dict should contain:
-                - path: str (absolute path to image file)
-                - mime_type: str (e.g., "image/png")
-                - base64: str (optional, if already encoded)
-            **kwargs: Additional parameters passed to vision API (temperature, max_tokens, etc.)
-
-        Returns:
-            str if return_metadata=False, dict if return_metadata=True
-        """
+    def _alias_for_query(self, provider_alias: str | None, images: bool) -> str:
+        """The alias `query` will use: the one named, else the vision provider or the
+        first vision-capable one for images, else the default. Raises as `query` does."""
         # Auto-select provider based on query type
         if provider_alias is None:
             if images:
@@ -749,8 +877,42 @@ class LLMManager:
 
         if alias_to_use not in self.providers:
             raise ValueError(f"Provider '{alias_to_use}' is not configured or failed to load.")
+        return alias_to_use
 
+    def image_pixel_limit_for(self, provider_alias: str | None) -> Optional[int]:
+        """The pixel limit of the model an image `query` to `provider_alias` reaches,
+        or None when it is unknown or no provider can take the image."""
+        try:
+            return image_pixel_limit_of(self.providers[self._alias_for_query(provider_alias, True)])
+        except (ValueError, KeyError):
+            return None
+
+    async def query(self, prompt: str, provider_alias: str | None = None, return_metadata: bool = False,
+                    images: Optional[List[Dict[str, Any]]] = None, **kwargs):
+        """
+        Routes a query to the specified provider, or auto-selects based on query type.
+
+        Auto-selection logic (when provider_alias is None):
+        - If images present and vision_provider configured → use vision_provider
+        - If images present and no vision_provider → find first vision-capable provider
+        - If no images → use default_provider
+
+        Args:
+            prompt: The prompt to send to the LLM
+            provider_alias: Optional provider alias to use (overrides auto-selection)
+            return_metadata: If True, returns dict with 'response', 'provider', 'model', 'tokens_used', 'model_max_tokens'. If False, returns just the response string.
+            images: Optional list of image dicts for vision API (multimodal queries). Each dict should contain:
+                - path: str (absolute path to image file)
+                - mime_type: str (e.g., "image/png")
+                - base64: str (optional, if already encoded)
+            **kwargs: Additional parameters passed to vision API (temperature, max_tokens, etc.)
+
+        Returns:
+            str if return_metadata=False, dict if return_metadata=True
+        """
+        alias_to_use = self._alias_for_query(provider_alias, bool(images))
         provider = self.providers[alias_to_use]
+        image_notes: List[str] = []
 
         # Check if vision is requested but provider doesn't support it
         if images:
@@ -759,6 +921,8 @@ class LLMManager:
                                f"Use a vision-capable model like gpt-4o, gpt-4-turbo, or claude-3+.")
             logger.info("Routing vision query to provider '%s' with model '%s' (%d images)",
                        alias_to_use, provider.model, len(images))
+            images, image_notes = await normalise_flat_images(images, image_pixel_limit_of(provider))
+            _log_image_notes(alias_to_use, image_notes)
             response = await provider.generate_with_vision(prompt, images, **kwargs)
         else:
             logger.info("Routing query to provider '%s' with model '%s'", alias_to_use, provider.model)
@@ -820,8 +984,8 @@ class LLMManager:
                 counts_source = "engine"
             total_tokens = prompt_tokens + response_tokens
 
-            # Get model's context window
-            context_window = self.get_context_window(provider.model)
+            # 0 when nobody knows it: the limit nothing measures against
+            context_window = self.alias_context_window(alias_to_use) or 0
 
             return {
                 "response": response,
@@ -832,6 +996,7 @@ class LLMManager:
                 "response_tokens": response_tokens,
                 "model_max_tokens": context_window,
                 "vision_used": bool(images),  # Indicate if vision API was used
+                "image_notes": image_notes,  # what was done to the pictures before the model saw them
                 "thinking": thinking_content,  # Thinking/reasoning content (if any)
                 "thinking_tokens": thinking_tokens,  # Tokens used for thinking
                 # ... and who made that number: the engine where it reported the
@@ -851,6 +1016,11 @@ class LLMManager:
                 # ... and the rung the provider says it ran on, which is the
                 # word a usage row wants and the only one that cannot be wrong.
                 "provider_served_effort": reported_served_effort(provider),
+                # The engine's word on the call, for the usage row; on this path
+                # `finish_reason` is the provider's last usage, or None.
+                **reported_engine(provider),
+                # The provider's own price, where it prices its calls.
+                **reported_cost(provider),
             }
         return response
 
@@ -865,9 +1035,10 @@ class LLMManager:
         provider_alias: str | None = None,
         return_metadata: bool = False,
         reasoning_effort: Optional[str] = None,
+        on_reasoning: Optional[Callable] = None,
     ):
         """A conversation, optional tools and an optional chunk callback in;
-        `query(return_metadata=True)`'s dict plus five keys out.
+        `query(return_metadata=True)`'s dict plus four keys out.
 
         Beside `query`, not instead of it: `query` takes a flat prompt, so a
         caller above it must flatten `messages`, and a provider that streams
@@ -884,6 +1055,12 @@ class LLMManager:
         thought less than it was asked to must not come back looking like one
         that did. `None` asks for nothing and reaches no provider, which is
         what every caller written before this parameter existed keeps doing.
+
+        `on_reasoning(text, conversation_id)` is `on_chunk` for the reasoning,
+        before the content it precedes; the two doors pass it, and a
+        caller that does not pass it gets what it always got, the text on
+        `on_chunk` and the reasoning in `thinking`. A provider with none sends
+        none. Nothing here cleans it (ADR-041 D4, amendment 2026-11-04).
         """
         if not isinstance(messages, list) or not messages:
             raise ValueError("query_messages needs a non-empty list of messages.")
@@ -901,6 +1078,7 @@ class LLMManager:
         prompt_text = flatten_messages(messages, system)
 
         tool_calls: List[Dict[str, Any]] = []
+        unreadable: Dict[int, str] = {}
         path_usage: Dict[str, Any] = {}
         # Image blocks in the turns, including those a tool returned inside its
         # result: the same count the host's gate in front of this call reads.
@@ -932,26 +1110,47 @@ class LLMManager:
                     "on this path."
                 )
             effort_kwargs["reasoning_effort"] = reasoning_effort
+        reasoning_kwargs: Dict[str, Any] = (
+            {"on_reasoning": on_reasoning}
+            if on_reasoning is not None and takes_on_reasoning(entry_point) else {}
+        )
+        image_notes: List[str] = []
+        if image_count:
+            messages, image_notes = await normalise_turn_images(messages, image_pixel_limit_of(provider))
+            _log_image_notes(alias_to_use, image_notes)
         if path == "generate_with_tools":
             logger.info("Routing tool query to provider '%s' with model '%s' (%d tools)",
                         alias_to_use, provider.model, len(tools))
             raw = await entry_point(
                 messages, tools, system=system, on_chunk=on_chunk, conversation_id=conversation_id,
-                **effort_kwargs,
+                **effort_kwargs, **reasoning_kwargs,
             ) or {}
             response = raw.get("content") or ""
-            tool_calls = [_tool_use_block(call) for call in raw.get("tool_calls_raw") or []]
+            returned = raw.get("tool_calls_raw") or []
+            tool_calls = [_tool_use_block(call) for call in returned]
+            # Beside the blocks, not in them: the blocks go to a peer on the wire as they are.
+            unreadable = {
+                position: written for position, call in enumerate(returned)
+                if isinstance(written := _read_of(call, "unreadable_arguments"), str)
+            }
             path_usage = raw.get("usage") or {}
             streamed, flattened, tools_used = False, False, True
         elif path == "generate_response_stream":
             logger.info("Routing streaming query to provider '%s' with model '%s'",
                         alias_to_use, provider.model)
-            response = await entry_point(prompt_text, on_chunk, conversation_id, **effort_kwargs)
+            response = await entry_point(prompt_text, on_chunk, conversation_id, **effort_kwargs, **reasoning_kwargs)
             streamed, flattened, tools_used = True, True, False
         else:
             logger.info("Routing query to provider '%s' with model '%s'", alias_to_use, provider.model)
             response = await entry_point(prompt_text, **effort_kwargs)
             streamed, flattened, tools_used = False, True, False
+            # A prompt door has it on the instance by now, and nothing has been written.
+            if on_reasoning is not None and provider.supports_thinking() and hasattr(provider, 'get_last_thinking'):
+                stored = provider.get_last_thinking()
+                # Equal to the answer: a provider gave it as the answer, as Ollama
+                # does when the model answered nothing, and it is said once.
+                if stored and stored != response:
+                    await on_reasoning(stored, conversation_id)
             if on_chunk is not None:
                 logger.info("Provider '%s' has no generate_response_stream: the answer is "
                             "delivered whole and 'streamed' says so", alias_to_use)
@@ -1002,8 +1201,9 @@ class LLMManager:
                 "tokens_used": prompt_tokens + response_tokens,
                 "prompt_tokens": prompt_tokens,
                 "response_tokens": response_tokens,
-                "model_max_tokens": self.get_context_window(provider.model),
+                "model_max_tokens": self.alias_context_window(alias_to_use) or 0,
                 "vision_used": image_count > 0,  # a refusal above leaves no other way here
+                "image_notes": image_notes,
                 "thinking": thinking_content,
                 "thinking_tokens": thinking_tokens,
                 "thinking_source": thinking_source,  # `query`'s rule, same two copies
@@ -1020,9 +1220,46 @@ class LLMManager:
                 "flattened": flattened,
                 "tools_used": tools_used,
                 "tool_calls": tool_calls,
+                # Only a call cut at the output limit has one: position -> what its arguments
+                # held. Not on the peer wire; the gateway door reads it (ADR-041, 2026-11-05).
+                **({"unreadable_arguments": unreadable} if unreadable else {}),
+                # The engine's word on the call, for the usage row; the
+                # `finish_reason` below, with its path fallback, wins over it.
+                **reported_engine(provider),
                 "finish_reason": finish_reason,
+                # The provider's own price, where it prices its calls.
+                **reported_cost(provider),
             }
         return response
+
+    async def estimated_usage(self, alias: str, prompt: str, text: str = "", reasoning: str = "") -> Dict[str, Any]:
+        """`query_messages`' dict for a call that ended before its usage arrived: this
+        node's own count over the prompt and over what came back, reasoning included.
+
+        An engine reports usage on its last frame, so a call cut short has only this.
+        `counts_source` says so, and it is low: what was made and never came back is in
+        nobody's count. A provider that prices its own calls prices these numbers.
+        """
+        provider = self.providers[alias]
+        # A llama-server alias may name a gguf and no model; the counter wants a name.
+        counted_as = provider.model or alias
+        thinking_tokens = self.count_tokens(reasoning, counted_as) if reasoning else None
+        response_tokens = (self.count_tokens(text, counted_as) if text else 0) + (thinking_tokens or 0)
+        usage: Dict[str, Any] = {
+            "response": text,
+            "provider": alias,
+            "model": provider.model,
+            "prompt_tokens": self.count_tokens(prompt, counted_as) if prompt else 0,
+            "response_tokens": response_tokens,
+            "thinking_tokens": thinking_tokens,
+            "thinking_source": "estimated" if thinking_tokens else None,
+            "counts_source": "ours",
+            "output_includes_thinking": "includes",
+        }
+        price = getattr(provider, "price_estimated_usage", None)
+        if price is not None:
+            usage.update(await price(usage["prompt_tokens"], response_tokens))
+        return usage
 
     async def shutdown(self) -> None:
         """
@@ -1032,6 +1269,10 @@ class LLMManager:
         during application shutdown.
         """
         logger.info("Shutting down LLMManager...")
+        # Every stop below is the backend's own stop whoever signals (ADR-046
+        # point 4, precedence). Idempotent: the service has normally said so already.
+        from .process_registry import get_registry
+        get_registry().begin_shutdown()
         for alias, provider in self.providers.items():
             if hasattr(provider, 'close'):
                 try:
@@ -1073,7 +1314,7 @@ async def main_test():
         ]
     }
 
-    dpc_dir = Path.home() / ".dpc"
+    dpc_dir = dpc_home()
     dpc_dir.mkdir(exist_ok=True)
     test_config_path = dpc_dir / "providers.json"
     with open(test_config_path, 'w') as f:

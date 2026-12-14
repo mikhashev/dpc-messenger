@@ -290,6 +290,18 @@ Qwen3.8-27B as a GGUF chosen per node, not a format.
   passes `reasoning_echo=False`, and the agent adapter keeps `thinking` as a top-level key the
   converter never reads), and on this model's template `undefined` and `true` take the same branch
   (`Observed`).
+  *(**Amendment, 2026-10-06 — (iii) now holds only while the alias leaves `preserve_reasoning`
+  off.** Commit `2407f64f` gives the loop a way to send what (iii) says it never sends: a
+  tool-call turn keeps the round's reasoning under `thinking`, the adapter forwards it on
+  tool-call turns, and `anthropic_to_openai_messages` writes it as `reasoning_content` when the
+  alias sets `preserve_reasoning: true` in `providers.json` (default `false`,
+  `llamacpp_server_provider.py:223`; `reasoning_echo` stays `False`). With the flag off the check
+  above still describes the code. With it on, the server-side default `e750b887` set is no longer
+  inert — it is what decides whether the replayed reasoning renders as a prior-turn `<think>`
+  block; that is read from the template and the PR, not yet seen on a live request
+  (`Not verified` until the A/B run on card
+  `THE-MODEL-STARTS-EVERY-ROUND-WITHOUT-THE-REASONING-THAT-CHOSE-THE-TOOL`). Mike's call,
+  2026-10-06.)*
 
   **One sentence of the amendment above no longer describes the pin.** PR 27342 merged upstream on
   **2026-08-27**, and `src/llama-arch.h` at `b10809` declares **7** `LLM_TENSOR_DFLASH_*` entries
@@ -1196,3 +1208,61 @@ these agents live in and which no fit test can see.
   `williamliao/Qwen3.8-27B-NVFP4-GGUF`, `esatapedico/Qwen3.8-27B-NVFP4-MTP-GGUF`,
   `ggml-org/Qwen3.8-27B-GGUF`, `turboderp/Qwen3.8-27B-exl3`; ExLlamaV3 v1.4.2 release; vLLM GPU
   installation docs.
+
+## Amendment, 2026-10-25 — the child joins the backend's registry and job (ADR-046)
+
+*(Mike's call, 2026-10-25: the `llama-server` child and the Strata launcher are in the
+registry and in the job. [ADR-046](046-the-backend-owns-every-process-it-starts.md) is the
+record; this note says what it changes here and what it leaves.)*
+
+- **Ownership.** The child is registered in the backend's process registry when
+  `LlamaServerSupervisor._spawn` starts it (launcher `llamacpp_server`, pid and start
+  time, the log file's modification time as its last output), and the registry is told
+  when it ends. The `--version` probes the supervisor runs go through the registry's probe
+  helper, so they are entries too. `_spawn` stays an `asyncio.create_subprocess_exec` and
+  is on the structural test's allow-list; it does not move into `run_supervised`.
+- **The supervisor's own stop stays first.** CTRL_BREAK on Windows (SIGINT elsewhere) so
+  llama.cpp flushes, with the grace period and the kill that follow it, is unchanged and
+  is not replaced by anything in ADR-046. At the backend's orderly stop the engines are
+  stopped by their supervisors, softly, after the command children are killed hard and
+  before the job closes. The job is the backstop for a crash, a closed window and an
+  end-task, when no supervisor runs.
+- **Creation flags are not touched.** The child keeps `CREATE_NEW_PROCESS_GROUP`, which
+  CTRL_BREAK needs and which keeps it on the service console. Being in the backend's job
+  needs no flag.
+- **Exit reasons.** The child's end is recorded with ADR-046's closed vocabulary: a stop
+  the supervisor asked for is `backend_stop` at the backend's stop (a stop while the
+  backend runs, such as an idle unload, has no word yet, ADR-046 Q8); an exit the engine
+  chose is `exited`; a death by signal or by an NTSTATUS-class code nobody sent is
+  `crashed`. The existing engine-death rule of ADR-044 point 3 (fail closed, show the
+  reason) is unchanged and reads the same facts.
+- **Not changed:** residency, the admission arithmetic, the card-holder check, pinned
+  builds. This note adds no figure.
+
+## Amendment, 2026-11-01 — a version check, the retained pin and the rollback (B2, step 3)
+
+Mike's answers to the step-3 questions, agreed in the DPC Project chat, 2026-11-01; the
+shared rules are written out in ADR-044's amendment of the same date.
+
+- **A version check.** After /props, the running pin's build number must be a whole token
+  of `/props` `build_info` (`b11669` or `build 11669`; `b116690` is not). A configured
+  `binary_path` is never checked, nor is a pin whose tag carries no build number (a
+  warning says so). Reaching /health and /props is the start smoke; no
+  completion is sent. The raw `build_info` is logged at INFO on every start, because its
+  exact text on b11669 has not been read yet (the binary's `--version` prints
+  `version: 0.7.0-dev (build 11669, commit 620d2225c)`).
+- **The retained pin and the rollback** follow ADR-044's amendment: a passed start writes
+  `start_passed_at` into the pin's marker; a pin not downloaded yet runs the retained one
+  while the owner is asked with `degrade` (a peer's call runs it without asking); a first
+  start that fails for the build's fault — the child died or never answered /health or
+  /props, or the version check refused — falls back once to the retained pin. llama.cpp's
+  exclusions add an out-of-memory start (`_looks_like_oom`), which a retained pin would meet
+  too. There is no Reset for llama-server: a rollback lasts until the backend restarts.
+- **Retention** after the current pin's first pass this process keeps it and the retained
+  pin under `~/.dpc/bin/llama.cpp/` and removes the other marker-carrying pins; `b10684`
+  (no marker) and `prism-…` are never touched. The KV-fit memo's key carries the running
+  pin's tag, so a rung that fit one build is no word about another.
+
+## Amendment, 2026-11-13 — the child's live conversation is kept as a KV snapshot (ADR-044)
+
+ADR-044's amendment of the same day (accepted by Mike, DPC Project chat, 2026-11-13) is the record; this is what it changes here. Built: nothing yet. `slot_save_path` (`--slot-save-path`) gets the validation and the folder creation Strata's field has, and an empty value stays off. At a stop through `drain` (a swap, Stop engine, a retire, a rebuild) DPC saves the one slot that holds a conversation, the owner's, and restores it into a freshly started child on that conversation's first request; `--cache-ram` holds the other conversations in host RAM, which the slot API cannot save, and a stop loses them. The (ii) session-version break of the b10566 round now reaches us at every pin move that changes llama.cpp's session format: the pre-launch sweep deletes files of another pin (DPC compares its own build tag), and a refusal at a restore deletes the file. `DROPS_PARKED_ON_STOP` stays false and no longer claims that a stop loses nothing. The cold read here is not one rate: it falls with depth (1,840 tok/s at 32K, 579 at 249K, 2026-11-13), so the size threshold reads it at the conversation's length. The slot-wipe card (`A-REQUEST-IN-ONE-LLAMA-SLOT-WIPES-THE-OTHER-SLOTS-CACHED-PREFIX-THOUGH-THE-POOL-HAS-ROOM`) is a known risk for a restore with `-np 2`.

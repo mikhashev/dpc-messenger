@@ -81,10 +81,8 @@ def _open_grafeo(db_path: pathlib.Path):
         import grafeo
     except ImportError as e:
         raise ImportError(
-            "Grafeo retrieval requires the `grafeo` package, which no extra "
-            "installs any more: graph-grafeo was removed from pyproject.toml "
-            "on 2026-09-18. Install grafeo by hand, or drop retrieval_vector / "
-            "retrieval_text from the agent's config.json to use native FAISS."
+            "Grafeo retrieval requires the `grafeo` package. "
+            "Install with: uv sync --extra graph-grafeo --inexact"
         ) from e
     if str(db_path) == ":memory:":
         return grafeo.GrafeoDB()
@@ -149,6 +147,32 @@ def _node_count(db, label: str) -> int:
     return int(val) if val is not None else 0
 
 
+def _source_rows(db, label: str) -> Optional[dict]:
+    """Stored metas grouped by key, for the startup sync's duplicate and ghost checks.
+
+    Duplicates are collapsed by the ABC default (drop the key, re-embed it): a Grafeo
+    node cannot be told apart from its twin without its id, and the case is rare.
+    """
+    try:
+        rows = list(db.execute_cypher(
+            f"MATCH (n:{label}) RETURN n.source_file AS sf, n.source_path AS sp, "
+            f"n.heading AS h, n.char_count AS cc, n.{RAW_TEXT_PROPERTY} AS t"
+        ))
+    except Exception as e:
+        log.debug("source listing failed for label %s: %s", label, e)
+        return None
+    out: dict = {}
+    for r in rows:
+        out.setdefault(r.get("sf") or "", []).append({
+            "source_file": r.get("sf") or "",
+            "source_path": r.get("sp") or "",
+            "heading": r.get("h") or "",
+            "char_count": int(r.get("cc") or 0),
+            "text": r.get("t") or "",
+        })
+    return out
+
+
 class GrafeoVectorIndex(VectorIndex):
     """Vector index backed by Grafeo native HNSW (label ChunkVector)."""
 
@@ -173,11 +197,78 @@ class GrafeoVectorIndex(VectorIndex):
             self._db = _open_grafeo(self._db_path)
         return self._db
 
+    def set_dimensions(self, dimensions: int) -> None:
+        """Set vector width before first write when it was deferred at init."""
+        if dimensions <= 0:
+            return
+        if self._db is not None and _node_count(self._db, VECTOR_LABEL) > 0:
+            return
+        dim = int(dimensions)
+        if dim != self._dimensions:
+            self._schema_initialized = False
+        self._dimensions = dim
+        if self._db is not None:
+            try:
+                rows = list(self._db.execute_cypher(
+                    f"MATCH (s:{SCHEMA_LABEL}) RETURN s.singleton AS ok LIMIT 1"
+                ))
+                if rows:
+                    self._db.execute_cypher(
+                        f"MATCH (s:{SCHEMA_LABEL}) SET s.dimensions = $d",
+                        {"d": dim},
+                    )
+            except Exception as e:
+                log.debug("schema dimensions update failed: %s", e)
+
+    def _get_stored_dimensions(self, db) -> int:
+        try:
+            rows = list(db.execute_cypher(
+                f"MATCH (s:{SCHEMA_LABEL}) RETURN s.dimensions AS d LIMIT 1"
+            ))
+            if rows and rows[0].get("d") is not None:
+                d = int(rows[0]["d"])
+                if d > 0:
+                    return d
+        except Exception:
+            pass
+        return 0
+
+    def _probe_stored_dimensions(self, db) -> int:
+        d = self._get_stored_dimensions(db)
+        if d > 0:
+            return d
+        try:
+            rows = list(db.execute_cypher(
+                f"MATCH (n:{VECTOR_LABEL}) RETURN n.{VECTOR_PROPERTY} AS e LIMIT 1"
+            ))
+            if rows and rows[0].get("e") is not None:
+                return len(rows[0]["e"])
+        except Exception as e:
+            log.debug("dimension probe failed: %s", e)
+        return 0
+
+    def _set_stored_dimensions(self, dimensions: int) -> None:
+        if dimensions <= 0:
+            return
+        try:
+            self._get_db().execute_cypher(
+                f"MERGE (s:{SCHEMA_LABEL} {{singleton: 1}}) SET s.dimensions = $d",
+                {"d": int(dimensions)},
+            )
+        except Exception as e:
+            log.debug("schema dimensions write failed: %s", e)
+
     def _ensure_schema(self) -> None:
         """Idempotent — create_vector_index raises if already defined; we swallow."""
         if self._schema_initialized:
             return
         db = self._get_db()
+        if _node_count(db, VECTOR_LABEL) > 0:
+            probed = self._probe_stored_dimensions(db)
+            if probed > 0:
+                self._dimensions = probed
+        if self._dimensions <= 0:
+            return
         try:
             db.create_vector_index(
                 label=VECTOR_LABEL,
@@ -194,12 +285,19 @@ class GrafeoVectorIndex(VectorIndex):
     def add(self, items: List[VectorAddItem]) -> None:
         if not items:
             return
+        if self._dimensions <= 0:
+            first = items[0].vector
+            if first.ndim > 1:
+                first = first.reshape(-1)
+            self._dimensions = int(len(first))
         db = self._get_db()
         self._ensure_schema()
         # Record the embedding model behind these vectors on first content
         # write — anchors the needs_rebuild() check on subsequent opens.
         if self._model_name:
             self._set_stored_model(self._model_name)
+        elif self._dimensions > 0:
+            self._set_stored_dimensions(self._dimensions)
         for item in items:
             vec = item.vector
             if vec.ndim > 1:
@@ -222,12 +320,18 @@ class GrafeoVectorIndex(VectorIndex):
         db.rebuild_vector_index(label=VECTOR_LABEL, property=VECTOR_PROPERTY)
 
     def _set_stored_model(self, model_name: str) -> None:
-        """Write/refresh the singleton _RetrievalSchema node with model_name."""
+        """Write/refresh the singleton _RetrievalSchema node with model_name and dimensions."""
         try:
-            self._get_db().execute_cypher(
-                f"MERGE (s:{SCHEMA_LABEL} {{singleton: 1}}) SET s.model_name = $m",
-                {"m": model_name},
-            )
+            if self._dimensions > 0:
+                self._get_db().execute_cypher(
+                    f"MERGE (s:{SCHEMA_LABEL} {{singleton: 1}}) SET s.model_name = $m, s.dimensions = $d",
+                    {"m": model_name, "d": int(self._dimensions)},
+                )
+            else:
+                self._get_db().execute_cypher(
+                    f"MERGE (s:{SCHEMA_LABEL} {{singleton: 1}}) SET s.model_name = $m",
+                    {"m": model_name},
+                )
         except Exception as e:
             log.debug("schema write failed: %s", e)
 
@@ -345,7 +449,12 @@ class GrafeoVectorIndex(VectorIndex):
         db = self._get_db()
         if _node_count(db, VECTOR_LABEL) == 0:
             return False
+        probed = self._probe_stored_dimensions(db)
+        if probed > 0:
+            self._dimensions = probed
         self._ensure_schema()
+        if self._dimensions > 0 and self._get_stored_dimensions(db) <= 0:
+            self._set_stored_dimensions(self._dimensions)
         # v0.5.42 caveat: indices in-memory only — rebuild on open.
         try:
             db.rebuild_vector_index(label=VECTOR_LABEL, property=VECTOR_PROPERTY)
@@ -357,18 +466,29 @@ class GrafeoVectorIndex(VectorIndex):
         db = self._get_db()
         try:
             db.execute_cypher(f"MATCH (n:{VECTOR_LABEL}) DETACH DELETE n")
+            db.execute_cypher(f"MATCH (s:{SCHEMA_LABEL}) SET s.dimensions = 0")
         except Exception as e:
             log.warning("Grafeo clear failed: %s", e)
+        self._schema_initialized = False
 
     @property
     def total_items(self) -> int:
         return _node_count(self._get_db(), VECTOR_LABEL)
 
-    def needs_rebuild(self, model_name: str) -> bool:
-        # Compare requested model_name against the identifier stored on the
-        # singleton _RetrievalSchema node (written on first add()). Empty
-        # `model_name` arg or empty stored value (no Schema yet → first run)
-        # both return False — no detectable swap means no rebuild needed.
+    def source_rows(self):
+        return _source_rows(self._get_db(), VECTOR_LABEL)
+
+    def needs_rebuild(self, model_name: str, max_tokens: Optional[int] = None,
+                      dimensions: Optional[int] = None) -> bool:
+        if dimensions is not None and dimensions > 0:
+            db = self._get_db()
+            stored_dim = (
+                self._probe_stored_dimensions(db)
+                if _node_count(db, VECTOR_LABEL) > 0
+                else self._get_stored_dimensions(db)
+            )
+            if stored_dim > 0 and int(stored_dim) != int(dimensions):
+                return True
         if not model_name:
             return False
         stored = self._get_stored_model()
@@ -528,6 +648,9 @@ class GrafeoTextIndex(TextIndex):
     @property
     def total_items(self) -> int:
         return _node_count(self._get_db(), TEXT_LABEL)
+
+    def source_rows(self):
+        return _source_rows(self._get_db(), TEXT_LABEL)
 
 
 class GrafeoHybridFuser(NativeHybridFuser):

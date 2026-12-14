@@ -18,8 +18,11 @@ This is one of the **dual killer features** of D-PC Messenger, enabling users to
 - They're both working on a game design document
 
 **With Remote Inference:**
-1. Bob connects to Anna via P2P (Direct TLS or WebRTC)
-2. Bob enables inference sharing for Anna in his firewall config
+1. Anna enables inference sharing for Bob in her own firewall config (`compute.enabled`,
+   Bob's node id in `allow_nodes`, her model's alias in `serving_local`) — the host decides
+   what it shares, the requester sets nothing
+2. Bob and Anna connect over direct TLS (either may dial; at least one must be reachable
+   on 8888/TCP) — peer inference is served over no other connection (ADR-041 D2)
 3. Bob asks a complex question about game mechanics
 4. Bob selects "Anna" as the compute host in the UI
 5. The query runs on Anna's powerful model
@@ -45,9 +48,10 @@ This is one of the **dual killer features** of D-PC Messenger, enabling users to
     "request_id": "uuid-here",
     "prompt": "What are some creative quest ideas for...",
     "model": "llama3-70b",  // optional
-    "provider": "ollama_text"  // optional, and advisory only since 2026-08-18:
-                               // the host serves from its own compute.serving_alias
-                               // and refuses any other name (ADR-040 D4-0)
+    "provider": "ollama_text"  // optional: the host serves it only if it stands in
+                               // the host's own compute.serving_local, and refuses any
+                               // other name (ADR-040 D4-0, ADR-041 amendment 2026-09-18);
+                               // naming none is served from the first entry
   }
 }
 ```
@@ -73,15 +77,16 @@ This is one of the **dual killer features** of D-PC Messenger, enabling users to
     "allow_groups": ["friends"],
     "allow_nodes": ["dpc-node-alice-123"],
     "allowed_models": ["llama3.1:8b", "llama3-70b"],
-    "serving_alias": "ollama_local"
+    "serving_local": ["ollama_local", "bonsai"]
   }
 }
 ```
 
 **Permission Checks:**
 - `can_request_inference(node_id, model, provider)` - Check if peer can request inference.
-  An empty `allowed_models` means *all* models, as the UI says; `serving_alias` is the opposite —
-  unset means nothing is served, and a `provider` naming anything but that alias is refused.
+  An empty `allowed_models` means *all* models, as the UI says; `serving_local` is the opposite —
+  empty means nothing is served, and a `provider` naming an alias off that list is refused.
+  Every alias on the list is served over P2P (Mike's call, 2026-09-18).
 - `get_available_models_for_peer(node_id)` - List models peer can use
 
 ### Service Layer
@@ -104,6 +109,7 @@ This is one of the **dual killer features** of D-PC Messenger, enabling users to
 - Only visible in `local_ai` chat mode
 - Automatically populates from `peer_info` in node status
 - Persists selection across messages
+- An agent chat's header shows that chat's own `compute_host` (this node or a peer) read-only; the dropdown does not change it
 
 ---
 
@@ -122,8 +128,8 @@ Edit `~/.dpc/privacy_rules.json` to enable inference sharing:
     "allow_groups": ["friends", "colleagues"],
     "allow_nodes": ["dpc-node-alice-abc123"],
     "allowed_models": ["llama3.1:8b", "llama3-70b"],
-    "_serving_alias": "Which provider alias peers are served from. Unset = share nothing.",
-    "serving_alias": "ollama_local"
+    "_serving_local": "Which provider aliases peers are served from; every one of them is served. Empty = share nothing.",
+    "serving_local": ["ollama_local"]
   },
   "node_groups": {
     "friends": ["dpc-node-alice-abc123", "dpc-node-bob-def456"],
@@ -153,7 +159,9 @@ Edit `~/.dpc/privacy_rules.json` to enable inference sharing:
   host's own 900 s budget — so work that outlived the requester was abandoned while the
   host kept generating and paying for it (ADR-040 D4-0)
 - Failed requests return clear error messages
-- No automatic retries (user must retry manually)
+- No automatic retries (user must retry manually), with one exception: a guest agent whose
+  host answers `provider_loading` waits and re-asks every 10 s, up to 120 s in all
+  (`PEER_LOADING_RETRY_EVERY_S`, `PEER_LOADING_WAIT_CAP_S` in `dpc_agent/llm_adapter.py`)
 
 ---
 
@@ -163,11 +171,14 @@ Edit `~/.dpc/privacy_rules.json` to enable inference sharing:
 
 1. **Enable Inference Sharing** (Host Side):
    - Edit `~/.dpc/privacy_rules.json`
-   - Add `"compute"` section with permissions
+   - Set the `"compute"` section: `enabled`, then `allow_nodes` (or `allow_groups`) with
+     the requester's node id, then `serving_local` with the aliases to share
    - Restart the client
 
 2. **Connect to Peer**:
-   - Use Direct TLS (`dpc://...`) or WebRTC (node_id)
+   - Use Direct TLS (`dpc://host:8888?node_id=...`), dialled from either side. A peer
+     reached over WebRTC, a relay, hole punching or gossip is connected but **not served**:
+     the host refuses it with `identity_unproved` (ADR-041 D2)
    - Ensure peer appears in "Connected Peers" list
 
 3. **Select Compute Host**:
@@ -248,13 +259,20 @@ result = await core_service.send_ai_query(
    - Error: "Model 'llama3-70b' not found"
    - Solution: Peer must have the specified model installed
 
+5. **Connection Not Proved**
+   - Error: "This node serves peer inference only over a connection whose key is
+     proved..." (refusal code `identity_unproved`)
+   - Solution: Reconnect over Direct TLS (`dpc://host:8888?node_id=...`); WebRTC, relay and
+     gossip are never served (ADR-041 D2)
+
 ---
 
 ## Performance
 
 **Latency:**
 - Direct TLS (LAN): ~50-200ms overhead
-- WebRTC (Internet): ~100-500ms overhead
+- Direct TLS (Internet, through a port forward, a public IPv6 address or an overlay
+  network such as Tailscale): depends on the route
 - Inference time: Depends on model and prompt complexity
 
 **Bandwidth:**
@@ -328,7 +346,7 @@ cd dpc-client/core
 uv run python run_service.py
 
 # UI:
-# 1. Connect both clients to each other (Direct TLS or WebRTC)
+# 1. Connect both clients to each other over Direct TLS (dpc://host:8888?node_id=...)
 # 2. In requestor's UI, select host from compute dropdown
 # 3. Send a query - should run on host's hardware
 ```
@@ -387,7 +405,9 @@ ollama serve  # Ensure service is running
 
 **Check P2P connection:**
 - Verify peer appears in "Connected Peers" sidebar
-- Check connection type (Direct TLS or WebRTC)
+- Check connection type: it must be Direct TLS. A peer connected over WebRTC, relay or
+  gossip is refused by the host with `identity_unproved` (ADR-041 D2); reconnect it
+  directly with its `dpc://` URI
 - Try reconnecting if connection was dropped
 
 ---

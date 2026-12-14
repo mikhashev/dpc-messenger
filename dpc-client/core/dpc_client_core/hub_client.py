@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
 import threading
@@ -17,6 +16,7 @@ import httpx
 import websockets
 import certifi
 
+from .job_object import open_url_outside_the_job
 from .token_cache import TokenCache
 from typing import Optional
 
@@ -51,6 +51,11 @@ class HubClient:
 
         # Token persistence
         self.token_cache = token_cache
+
+        # Held for a whole login: the token is set only once the OAuth flow ends,
+        # so a second press would otherwise start a second flow and a second
+        # callback server on the same port.
+        self._login_lock = asyncio.Lock()
 
         # Try to load cached tokens on initialization
         if self.token_cache:
@@ -140,11 +145,11 @@ class HubClient:
                 logger.info("Access token refreshed successfully")
                 return True
             else:
-                logger.warning("Failed to refresh token: %d", response.status_code)
+                logger.warning("Token refresh failed, status %d", response.status_code)
                 return False
 
         except Exception as e:
-            logger.error("Error refreshing token: %s", e, exc_info=True)
+            logger.error("Token refresh failed with error: %s", e, exc_info=True)
             return False
 
     # --- Authentication Flow ---
@@ -152,6 +157,9 @@ class HubClient:
     async def login(self, provider: str = "google"):
         """
         Initiates OAuth login flow and registers cryptographic identity.
+
+        One login at a time: a second call waits for the first, then finds the
+        token set and returns through the "Already authenticated" branch.
 
         Args:
             provider: OAuth provider to use ('google' or 'github')
@@ -163,6 +171,11 @@ class HubClient:
 
         Updated to include automatic node registration after OAuth.
         """
+        async with self._login_lock:
+            await self._login_flow(provider)
+
+    async def _login_flow(self, provider: str):
+        """The body of login(); the caller holds self._login_lock."""
         # Validate provider
         supported_providers = ["google", "github"]
         if provider not in supported_providers:
@@ -254,7 +267,7 @@ class HubClient:
                    self.oauth_callback_host, self.oauth_callback_port)
         login_url = f"{self.api_base_url}/login/{provider}"
         logger.info("Opening browser for %s authentication: %s", provider.upper(), login_url)
-        webbrowser.open(login_url)
+        open_url_outside_the_job(login_url)
 
         try:
             tokens = await asyncio.wait_for(token_future, timeout=180)  # 3 minute timeout

@@ -10,7 +10,7 @@ Each skill lives in its own directory:
 Skills encode *how to act* for a class of problems (procedural knowledge),
 complementing the knowledge/ system which stores *what to know* (declarative knowledge).
 
-Skills are bootstrapped with 5 starter strategies on first agent creation,
+Skills are bootstrapped with 4 starter strategies on first agent creation,
 mirroring how memory.py bootstraps identity.md and scratchpad.md.
 """
 from __future__ import annotations
@@ -21,6 +21,7 @@ import pathlib
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..firewall import LEGACY_TOOL_ALIASES
 from .skill_schema import SkillManifest
 from .utils import utc_now_iso, read_text, write_text
 
@@ -32,6 +33,10 @@ try:
 except ImportError:
     _YAML_OK = False
     log.debug("PyYAML not available; skill frontmatter will use fallback parser")
+
+# A retired name anywhere in a skill is a call the registry will refuse.
+_RETIRED_TOOL_RE = re.compile(
+    r"\b(" + "|".join(sorted(LEGACY_TOOL_ALIASES)) + r")\b")
 
 
 # ---------------------------------------------------------------------------
@@ -114,20 +119,23 @@ class SkillStore:
             if d.is_dir() and (d / "SKILL.md").exists()
         )
 
-    def list_skills(self) -> List[Dict[str, str]]:
+    def list_skills(self) -> List[Dict[str, Any]]:
         """
-        Return [{name, description}] for all skills.
+        Return [{name, description, required_tools, retired_tools}] for all skills.
 
         Used by the skill router to build the available-skills list for the LLM.
         The description is the routing key — make it specific and "pushy".
+        retired_tools: names from LEGACY_TOOL_ALIASES found anywhere in SKILL.md.
         """
         result = []
         for name in self.list_skill_names():
-            manifest = self.load_manifest(name)
+            manifest, content = self._load(name)
             if manifest and manifest.description:
                 result.append({
                     "name": manifest.name or name,
                     "description": manifest.description,
+                    "required_tools": [str(t) for t in manifest.metadata.required_tools],
+                    "retired_tools": sorted(set(_RETIRED_TOOL_RE.findall(content or ""))),
                 })
         return result
 
@@ -158,16 +166,20 @@ class SkillStore:
 
     def load_manifest(self, name: str) -> Optional[SkillManifest]:
         """Parse SKILL.md frontmatter for a skill. Returns None if not found."""
+        return self._load(name)[0]
+
+    def _load(self, name: str) -> Tuple[Optional[SkillManifest], Optional[str]]:
+        """(manifest, full SKILL.md text) from one read; (None, None) if unreadable."""
         path = self.skill_path(name)
         if not path.exists():
-            return None
+            return None, None
         try:
             content = read_text(path)
             fm, _ = _parse_frontmatter(content)
-            return SkillManifest.from_dict(fm)
+            return SkillManifest.from_dict(fm), content
         except Exception as e:
             log.warning(f"Failed to load skill manifest '{name}': {e}")
-            return None
+            return None, None
 
     def load_skill_content(self, name: str) -> Optional[str]:
         """Load full SKILL.md content (frontmatter + body)."""
@@ -274,7 +286,7 @@ class SkillStore:
 
     def ensure_starter_skills(self) -> None:
         """
-        Bootstrap the 5 starter skills if skills/ directory has no skills yet.
+        Bootstrap the 4 starter skills if skills/ directory has no skills yet.
 
         Called on agent creation via create_agent_storage() in utils.py,
         mirroring memory.ensure_files() which bootstraps identity.md + scratchpad.md.
@@ -288,7 +300,6 @@ class SkillStore:
             ("skill-creator", self._default_skill_creator),
             ("code-analysis", self._default_code_analysis),
             ("knowledge-extraction", self._default_knowledge_extraction),
-            ("p2p-research", self._default_p2p_research),
             ("web-research", self._default_web_research),
         ]
         for name, content_fn in starters:
@@ -573,92 +584,6 @@ User: "We decided to use SQLite for the knowledge base because..."
 - **No context**: "We use X" without "because Y" loses the rationale
 - **Overwriting**: Always check read_file("knowledge/topic.md") first, then merge
 - **Wrong topic name**: Too generic ("notes") or too specific ("meeting-2026-03-24")
-
-## Update History
-
-- v1 ({now[:10]}): Initial bootstrap
-"""
-
-    def _default_p2p_research(self, now: str) -> str:
-        return f"""---
-name: p2p-research
-version: 1
-description: >
-  Research using connected DPC peers — their knowledge base, AI capabilities, or GPU
-  resources. Use when the task benefits from multiple perspectives, when asking about
-  shared projects or knowledge, or when local inference is insufficient. Also use when
-  asked to consult peers, get a second opinion, or leverage a peer's specialized model.
-  Do NOT use for internet research — use web-research for that.
-provenance:
-  source: bootstrapped
-  created_at: {now}
-  author_node_id: null
-  author_name: system
-  parent_skill: null
-  origin_peer: null
-sharing:
-  shareable: false
-  shared_with_nodes: []
-  shared_with_groups: []
-  dht_announced: false
-metadata:
-  execution_mode: knowledge
-  required_tools:
-    - send_user_message
-    - request_inference
-  required_permissions:
-    - compute.enabled
-  agent_profiles:
-    - default
-  tags:
-    - p2p
-    - research
-    - peers
-    - inference
----
-
-## Strategy
-
-1. **Identify the right peer**: Who has the relevant knowledge or capability?
-   - For specialized models: check who has compute sharing enabled
-   - For shared knowledge: ask peers working on the same project
-2. **Frame the request clearly**: Be specific about what you need (knowledge query vs. inference)
-3. **For inference requests**: Use `request_inference(peer_node_id, query, context)` to send to a peer's LLM
-4. **For knowledge sharing**: Use `send_user_message` to reach the human who can consult their peer network
-5. **Synthesize responses**: Multiple perspectives may conflict — identify consensus and dissent
-6. **Attribute sources**: Note which peer provided which information
-
-## When to Use
-
-- Task requires a specialized model the local agent doesn't have
-- Multiple perspectives would improve quality (architecture decisions, code review)
-- User explicitly asks to "ask Alice" or "check with the team"
-- Local knowledge is insufficient and a connected peer may have the answer
-- Heavy compute task better suited to a peer with a stronger GPU
-
-## When NOT to Use
-
-- Information available locally or via web search
-- Tasks where peer latency would be prohibitive
-- Private or sensitive queries that shouldn't leave local context
-- When no peers are connected
-
-## Examples
-
-Getting a second opinion on architecture:
-```
-1. Identify peers with relevant knowledge (from connected peers list)
-2. Frame specific questions: "Does this handle concurrent writes correctly?"
-3. request_inference(peer_node_id, question, context={{"code": relevant_code}})
-4. Compare response with local analysis
-```
-
-## Common Failures
-
-- **Asking vague questions**: Peers need specific questions to give useful answers
-- **Not checking peer availability**: Peers may be offline — have a local fallback
-- **Privacy leak**: Don't send sensitive code or personal data to peers without user consent
-- **Over-relying on peers**: Local analysis first, peer consultation for validation
 
 ## Update History
 

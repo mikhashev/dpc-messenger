@@ -8,6 +8,7 @@
     newSessionProposal,
     newSessionResult,
     conversationReset,
+    loadRejectedRecords,
   } from '$lib/coreService';
   import { showNotificationIfBackground } from '$lib/notificationService';
 
@@ -78,6 +79,10 @@
       });
 
       onClearStateForConversation(conversationId);
+      // The backend moved the chat's red rows to the archive when it cleared
+      // the history: ask again, so the chat shows the archive line and not the
+      // old rows.
+      loadRejectedRecords(conversationId);
       recentNewSessionConvId = conversationId;
       newSessionResult.set(null);
     }
@@ -89,6 +94,9 @@
       const conversationId = $conversationReset.conversation_id;
       console.log('[ConversationReset] Received for:', conversationId);
       conversationReset.set(null);
+      // A reset moves the chat's red rows to the archive on the backend, whether
+      // or not the window is cleared below (a confirm dialog may decide that).
+      loadRejectedRecords(conversationId);
 
       // Skip if already handled by New Session approval (avoid double dialog)
       if (recentNewSessionConvId === conversationId) {

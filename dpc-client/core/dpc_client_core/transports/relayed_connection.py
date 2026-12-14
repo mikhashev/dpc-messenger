@@ -134,10 +134,19 @@ class RelayedPeerConnection:
 
     async def _get_peer_certificate(self, node_id: str):
         """
-        Get peer's X.509 certificate for E2E encryption via DHT lookup.
+        Get peer's X.509 certificate for E2E encryption.
 
-        Uses cert:<node_id> key — same mechanism as the gossip tier.
+        First the peers store (``~/.dpc/peers/<node_id>.crt``, where P2PManager
+        keeps every certificate it has proved), then a DHT lookup of the
+        cert:<node_id> key — same mechanism as the gossip tier. Raises
+        ConnectionError when neither has it.
         """
+        from ..p2p_manager import load_persisted_peer_certificate
+
+        stored = load_persisted_peer_certificate(node_id)
+        if stored is not None:
+            return stored
+
         if not self.dht_manager:
             raise ConnectionError(
                 f"No DHT manager — cannot look up certificate for {node_id[:20]}"
@@ -179,7 +188,9 @@ class RelayedPeerConnection:
         """Load own RSA private key for decryption (cached after first load)."""
         if self._own_private_key is not None:
             return self._own_private_key
-        dpc_dir = Path(os.getenv("DPC_DIR", Path.home() / ".dpc"))
+        from dpc_protocol.paths import dpc_home
+        _dpc_dir_env = os.getenv("DPC_DIR")
+        dpc_dir = Path(_dpc_dir_env) if _dpc_dir_env else dpc_home()
         with open(dpc_dir / "node.key", "rb") as f:
             self._own_private_key = serialization.load_pem_private_key(
                 f.read(), password=None

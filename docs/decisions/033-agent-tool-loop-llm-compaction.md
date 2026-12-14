@@ -8,7 +8,7 @@ deciders: [Mike]
 consulted: [CC, Ark, Warren]
 informed: []
 depends_on: []
-related: [ADR-010, ADR-014]
+related: [ADR-010, ADR-014, ADR-045]
 supersedes: []
 session: S40
 ---
@@ -93,7 +93,7 @@ Scope is the agent loop only; the human chat (hard-block at 100%) is not touched
   regardless of input, but 1.7–4.1s with thinking off. Compaction is a mechanical task; reasoning
   only adds a latency floor that blows any workable timeout.
 - Per-agent auxiliary-model configuration already exists for snapshot summarization and sleep
-  consolidation and is already exposed in the **Agent Models Configuration** UI dialog; compaction
+  consolidation and is already exposed in the agent's models UI dialog (titled "Agent <name> Configuration" since 2026-10-31); compaction
   becomes a third field of the same kind rather than a new subsystem.
 
 ## Considered Options
@@ -128,6 +128,7 @@ Scope is the agent loop only; the human chat (hard-block at 100%) is not touched
   bypasses the budget entirely, so the circuit breaker is the only bound there. Compaction is
   auxiliary spend, not the agent's primary work, so it should be **logged as a distinct metric**
   for visibility (see Scope).
+  *(Corrected 2026-11-10: see the amendment below.)*
 
 ## Validation
 
@@ -172,11 +173,12 @@ Bench scripts: `docs/decisions/adr-033-benches/`.
 - `agent_service.py` — `set_agent_models` / `get_agent_models`: add `compaction_enabled`,
   `compaction_provider`, and `compaction_threshold` keys, mirroring the existing
   `snapshot_summarize_*` keys.
-- `dpc-client/ui/src/lib/components/Sidebar.svelte` — Agent Models Configuration dialog: add a
+- `dpc-client/ui/src/lib/components/Sidebar.svelte` — the agent configuration dialog ("Agent <name> Configuration"): add a
   "Compaction" enable toggle, a "Compaction LLM" dropdown, and a "Compaction threshold" input,
   mirroring the Snapshot fields.
 - Session stats / `budget.py` — log compaction token spend as a distinct `compaction_tokens_spent`
   metric so auxiliary compaction cost is visible separately from the agent's primary work.
+  *(Not implemented as of 2026-11-10: see the amendment below.)*
 
 **Summary template (single, shared across agents):** `Goal / Progress / Decisions / Next / Files /
 Findings / Errors`. Tool-result handling is heterogeneous: `read_file` results summarize to the
@@ -193,7 +195,7 @@ losing data — before finally falling back to lossy prefix truncation.
 ## Open Questions — resolved
 
 - **Q1 (resolved, @CC):** the trigger denominator is the **agent's model context window**. In the
-  compaction loop it is resolved in `loop.py` from the agent's provider (`get_context_window(model)`)
+  compaction loop it is resolved in `loop.py` from the agent's provider (`alias_context_window(alias)`)
   when `config.json` leaves `context_window` null — local models do (fallback 204800); this mirrors
   `agent_manager._resolve_context_window()`. The numerator is the round's real prompt size
   (`last_prompt_tokens`), which the provider reports over the **full** prompt — system prompt,
@@ -226,3 +228,18 @@ losing data — before finally falling back to lossy prefix truncation.
 - `docs/decisions/adr-033-benches/` — the five validation bench scripts
 - Compaction survey of 14 open-source coding agents (2026-07-16), verified against source for Goose, Qwen Code, Hermes, Gemini CLI, Crush, Roo Code, Cline
 - Original compaction research (the two source documents this ADR's survey verifies against) by [vakovalskii](https://github.com/vakovalskii)
+
+## Amendment, 2026-11-10 — budget flow corrected, the window named
+
+The original text above stands. Parts of it, said or left unsaid, do not match the code, and ADR-045 now amends how a cut is made.
+
+- **The summariser's spend is not counted against the session budget.** The *Budget flow* paragraph says compaction on a remote provider "already flows through the existing `BudgetLimitGuard` and counts against the session budget". It does not. `apply_compaction` returns only the message list, and `loop.py` assigns it to `messages` alone (`loop.py:2482`), so no usage reaches `accumulated_usage`. `compact_tool_history_llm` (`context.py:1621`) returns only messages, and it calls `llm_manager.query(...)` without `return_metadata`, which gives back the reply text and nothing else. Usage is recorded in one place only: the provider's own `_log_usage` writes an INFO line and keeps `_last_usage`, which the next call overwrites (`providers/anthropic_provider.py:95`, and the same method in the Gemini, Ollama and Z.AI providers). `llm_manager.py` has no `_log_usage`. So the number exists in the provider log and in `_last_usage`, and never in `ctx.accumulated_cost_usd`, which is what `BudgetLimitGuard` reads. That guard is also off whenever `budget_remaining_usd` is `None` or not positive (`guards.py:394`), and not every task carries a budget.
+- **What bounds summariser spend, on any provider.** The local path is not a corner case: agents run on local aliases today (ADR-040, ADR-044), and there the budget guard bounds nothing, as the original paragraph already said. Two things bound it: the per-call timeout, 180 s (`timeout_s`, `context.py:1626`), and the circuit breaker, which stops calling the model after 3 consecutive failures (`CompactionState.max_fails`, `context.py:1717`; the broken branch, `context.py:1930-1931`). Neither bounds the number of *successful* calls. That is bounded by how often a cut fires (the hysteresis deadband and `CUT_MIN_BATCH`) and by the size guard `CUT_MIN_FREED_TOKENS` (`context.py:1728-1738`), and one cut issues one call per large result.
+- **`compaction_tokens_spent` is not implemented.** The Scope promise of a distinct metric has no code behind it: the name appears nowhere in `dpc-client/core`. The only trace of a compaction run is `log.debug("ADR-033 compaction: ...")` (`context.py:1887-1899`). Tracked as the board card ADR-033-BUDGET-METRIC.
+- **Compaction off is not "no cut".** With `compaction_enabled` false there is no summariser, yet `apply_compaction` still runs every round and cuts deterministically (`compact_tool_history`), at `UNDER_PRESSURE` 0.85 of the window with no deadband (`context.py:1696`, `1847-1849`, `1883`), and also once `OFF_ROUND_BOUND` (24) uncut rounds have piled up (`context.py:1730`, `1817`), subject to the same size guard. Four limits act on one window and have four sources: `compaction_threshold`, default 0.8 (`agent_service.py:916`; the summariser's setting, release 0.2 below it); `UNDER_PRESSURE` 0.85; `CONTEXT_LIMIT_RATIO` 0.95, where `ContextLimitGuard` refuses the next round (`guards.py:426`); and the pre-turn check in `agent.py:741-759`, which estimates the prompt as chars/4 and refuses when less than a reserve is left (the larger of 5 % of the window and `CONTEXT_ROUND_RESERVE_TOKENS`, capped at 20 %).
+- **Which window the ratio divides by.** `CompactionState.window` is the agent's `context_window` from `config.json`; when that is null, `loop.py` fills it from `alias_context_window` of the alias the loop runs on (`loop.py:2215-2223`, the providers-config value); when that too is unknown it falls back to 204800 (`context.py:1715`; the pre-turn check in `agent.py:716` has the same fallback). Sleep synthesis on a local engine reads the engine's own reported window instead (ADR-044, amendment of 2026-11-09). For one alias the two can differ, so a cut and a synthesis may judge "full" against different sizes.
+- **The order "compaction first, `ContextLimitGuard` last" was never decided here.** ADR-033 is dated 2026-07-16 and the guard arrived on 2026-08-23 (`guards.py:432`). That order is decision 6 of [ADR-045](045-agent-context-is-a-projection-of-a-kept-transcript.md), accepted 2026-11-10, which also amends how a cut is made when compaction is off.
+
+- **On a local engine the window and the per-round count come from the engine, as sleep does since 2026-11-09, and the guard leaves the answer reserve.** When the provider counts on its engine (`counts_on_its_engine()`: `llamacpp_server`, `strata`), the loop reads `engine_context_window()` once, after the engine has answered a request of the turn, so that asking starts nothing; until then, and on every other provider, the alias numbers above stand. That window is the one the cut, `ContextLimitGuard` and the occupancy strip divide by; the agent's own `context_window` in `config.json` caps it when lower (an alias number does not). What a round appended to the prompt is counted by the engine (`engine_token_count`, one call per round) instead of chars/4, which is about 38% under on Cyrillic; a failed window read or count is logged once, not asked again for the rest of the turn, and the loop falls back to the alias window and the estimate. The pre-turn check in `agent.py` counts the built prompt on the engine too (under the same hold on the card, and a Stop ends the wait), so round one is measured. On a local engine the guard's limit is the window less the answer reserve, the pre-turn check's own rule (both call `context_reserve_of`: the larger of 5% of the window and `CONTEXT_ROUND_RESERVE_TOKENS`, itself capped at 20% of the window), not 95%; the stop text says whether this round's cut changed the prompt or had nothing left to cut.
+
+Mike's call, 2026-11-10; local-engine numbers 2026-11-11, Mike's call.

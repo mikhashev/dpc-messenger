@@ -1,9 +1,9 @@
 """The 1:1 agent-chat bridge scans for and prints the configured display name, not CC.
 
 cc_agent_bridge.py is a standalone CLI, loaded by file path and pointed at a fake
-DPC_HOME. A 1:1 chat has no Group Settings registration, so the only identity is
-[agent_chat] cc_display_name (fallback "CC"); the backend still stamps the sender
-(AN-EXTERNAL-AGENT-HAS-NO-IDENTITY-IN-A-ONE-TO-ONE-CHAT), which is not tested here.
+DPC_HOME. A 1:1 chat has no Group Settings registration, so without --as the
+identity is [agent_chat] cc_display_name (fallback "CC"); --as is tested in
+test_an_external_agent_answers_a_one_to_one_chat_under_its_own_name.py.
 """
 
 import importlib.util
@@ -72,3 +72,12 @@ def test_help_names_no_cc_outside_the_historical_identifiers(bridge):
     scrubbed = re.sub(r"cc_agent_bridge\.py", "", text)
     assert re.search(r"\bcc\b", scrubbed, re.IGNORECASE) is None, scrubbed
     assert "Claude Code" not in text
+
+
+def test_a_display_name_holding_a_percent_sign_reads_as_typed(bridge):
+    """config.ini is read through config_file (no interpolation): the backend writes
+    the display name without doubling, so a name with a percent sign must read back
+    as typed. The old parser raised on the first read of such a name."""
+    _configure(bridge, "Fa%ble")
+    assert bridge._configured_display_name() == "Fa%ble"
+    assert bridge._get_cc_display_name() == "Fa%ble"

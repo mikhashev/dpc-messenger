@@ -2,7 +2,10 @@
 <!-- Displays token counter, new session button, end session button, and markdown toggle -->
 
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import { nonDialogTokens, hasComponentBreakdown, nonDialogLabel } from '$lib/utils/nonDialogTokens';
+  import { loadedCountText } from '$lib/utils/historyPaging';
+  import { logAction } from '$lib/utils/actionLog';
 
   // Props (Svelte 5 runes mode)
   let {
@@ -10,8 +13,11 @@
     isAIChat,
     isPeerConnected,
     isTelegramChat = false,
+    isP2PChat = false,
+    leadingActions,
     tokenUsed = 0,
     tokenLimit = 0,
+    windowUnknown = false,
     estimatedTokens = 0,
     showEstimation = false,
     historyTokens = 0,
@@ -21,6 +27,7 @@
     contextAgents = null,
     contextBreakdown = null,
     messageCount = 0,
+    liveMessageCount = null,
     enableMarkdown = $bindable(true),
     isExtracting = false,
     isSleeping = false,
@@ -30,6 +37,7 @@
     sleepAgents = new Map(),
     onNewSession,
     onEndSession,
+    onCancelExtraction,
     onToggleSleep,
     onGroupSleep
   }: {
@@ -37,8 +45,14 @@
     isAIChat: boolean;
     isPeerConnected: boolean;
     isTelegramChat?: boolean;
+    /** A chat with another person's node (the chat id is that node's id). */
+    isP2PChat?: boolean;
+    /** Controls the page owns (Block, Auto Transcribe) drawn first in the same
+     *  row as the buttons, so a person-to-person header is one row, not two. */
+    leadingActions?: Snippet;
     tokenUsed?: number;
     tokenLimit?: number;
+    windowUnknown?: boolean;
     estimatedTokens?: number;
     showEstimation?: boolean;
     historyTokens?: number;
@@ -48,6 +62,7 @@
     contextAgents?: Array<{name: string, tokens: number, limit: number, percent: number}> | null;
     contextBreakdown?: Array<{name: string, tokens: number}> | null;
     messageCount?: number;
+    liveMessageCount?: number | null;
     enableMarkdown?: boolean;
     isExtracting?: boolean;
     isSleeping?: boolean;
@@ -57,6 +72,8 @@
     sleepAgents?: Map<string, { agent_id: string; agent_name?: string; status: string; current: number; total: number; phase: string }>;
     onNewSession: (chatId: string) => void;
     onEndSession: (chatId: string) => void;
+    /** Pressed while extracting: cancel_knowledge_extraction, before the vote starts. */
+    onCancelExtraction?: (chatId: string) => void;
     onToggleSleep?: () => void;
     onGroupSleep?: () => void;
   } = $props();
@@ -65,6 +82,8 @@
   // Use default limit of 16,384 tokens if not yet set (before first message)
   const DEFAULT_TOKEN_LIMIT = 16384;
   let effectiveLimit = $derived(tokenLimit > 0 ? tokenLimit : DEFAULT_TOKEN_LIMIT);
+  // Said in words: the default above is for a new chat, not for an alias nobody can measure.
+  let limitText = $derived(windowUnknown ? 'window not known' : effectiveLimit.toLocaleString());
 
   let totalTokens = $derived(
     tokenUsed + (showEstimation ? estimatedTokens : 0)
@@ -98,7 +117,7 @@
   let totalContextPercentWithInput = $derived(effectiveLimit > 0 ? totalWithInput / effectiveLimit : 0);
 
   let showWarning = $derived(
-    showThreeMetrics ? totalContextPercentWithInput >= 0.8 : tokenUsagePercent >= 0.8
+    !windowUnknown && (showThreeMetrics ? totalContextPercentWithInput >= 0.8 : tokenUsagePercent >= 0.8)
   );
 
   // End session is disabled only for P2P chats when peer is offline
@@ -113,6 +132,10 @@
       : "Extract reusable knowledge from current conversation"
   );
 
+  // While extracting, the same button cancels; an offline peer blocks starting
+  // an extraction (it needs a vote), not stopping one.
+  let endSessionButtonDisabled = $derived(endSessionDisabled && !isExtracting);
+
   let staticTitle = $derived(
     hasComponentBreakdown(contextBreakdown)
       ? contextBreakdown.map((c: {name: string, tokens: number}) => `${c.name}: ~${c.tokens.toLocaleString()}`).join('\n')
@@ -120,6 +143,13 @@
       // three things — system prompt, contexts, tool schemas — that a chat
       // without an agent does not have. What the number actually is, instead:
       : "Everything in the prompt that is not the dialogue.\nNot a measurement: the API's count of the whole prompt minus a 4-chars-per-token estimate of the dialogue, floored at zero — so in a small chat it is mostly the estimate's error, and 0 means the estimate came out larger than the measurement."
+  );
+
+  // The flag is one global choice (the page keeps it in localStorage) and the
+  // message list renders by it in every chat; a person-to-person chat needs the
+  // switch as much as an AI or group chat does.
+  let showMarkdownToggle = $derived(
+    isAIChat || showForChatId?.startsWith('group-') || isP2PChat
   );
 
   let agentsTooltip = $derived(
@@ -134,22 +164,26 @@
     {#if showThreeMetrics}
       <div class="token-row">
         <span class="token-label">Dialog</span>
-        <span class="token-value">{historyTokens.toLocaleString()}{#if showEstimation && estimatedTokens > 0} + ~{estimatedTokens.toLocaleString()}{/if} / {dialogAvailable.toLocaleString()}</span>
-        <span class="token-percentage" class:warning={dialogPercentWithInput >= 0.8}>({Math.round(dialogPercentWithInput * 100)}%)</span>
+        <span class="token-value">{historyTokens.toLocaleString()}{#if showEstimation && estimatedTokens > 0} + ~{estimatedTokens.toLocaleString()}{/if}{#if !windowUnknown} / {dialogAvailable.toLocaleString()}{/if}</span>
+        <span class="token-percentage" class:warning={!windowUnknown && dialogPercentWithInput >= 0.8}>{#if !windowUnknown}({Math.round(dialogPercentWithInput * 100)}%){/if}</span>
       </div>
       <div class="token-row" title={agentsTooltip}>
         <span class="token-label">Total</span>
-        <span class="token-value">{tokensAfterLastResponse.toLocaleString()}{#if showEstimation && estimatedTokens > 0} + ~{estimatedTokens.toLocaleString()}{/if} / {effectiveLimit.toLocaleString()}{#if contextAgent} — {contextAgent}{/if}</span>
-        <span class="token-percentage" class:warning={totalContextPercentWithInput >= 0.8}>({Math.round(totalContextPercentWithInput * 100)}%)</span>
+        <span class="token-value">{tokensAfterLastResponse.toLocaleString()}{#if showEstimation && estimatedTokens > 0} + ~{estimatedTokens.toLocaleString()}{/if} / {limitText}{#if contextAgent} — {contextAgent}{/if}</span>
+        <span class="token-percentage" class:warning={!windowUnknown && totalContextPercentWithInput >= 0.8}>{#if !windowUnknown}({Math.round(totalContextPercentWithInput * 100)}%){/if}</span>
       </div>
       <div class="token-row token-row--muted" title={staticTitle}>
         <span class="token-label">{nonDialogLabel(contextAgent, contextBreakdown)}</span>
         <span class="token-value">≈{staticMemory.toLocaleString()}</span>
         <span class="token-percentage"></span>
       </div>
-      <div class="token-row token-row--muted" title="Number of messages in current conversation">
-        <span class="token-label">Messages</span>
-        <span class="token-value">{messageCount}</span>
+      <!-- Loaded messages on screen vs. total live history since last reset (archive excluded; older pages load on scroll-up via historyPaging.ts). -->
+      <div
+        class="token-row token-row--muted"
+        title="Messages loaded on screen out of the chat's live history since the last reset (excluding archived sessions). Scroll up to load older pages."
+      >
+        <span class="token-label">Loaded</span>
+        <span class="token-value">{loadedCountText(messageCount, liveMessageCount)}</span>
         <span class="token-percentage"></span>
       </div>
     {:else}
@@ -159,15 +193,19 @@
           ? "Estimate includes current input (4 chars ≈ 1 token, excludes contexts)"
           : ""}
       >
-        {#if showEstimation && estimatedTokens > 0}
+        {#if windowUnknown}
+          {tokenUsed.toLocaleString()} tokens · window not known
+        {:else if showEstimation && estimatedTokens > 0}
           {tokenUsed.toLocaleString()} + ~{estimatedTokens.toLocaleString()} / {effectiveLimit.toLocaleString()} tokens
         {:else}
           {tokenUsed.toLocaleString()} / {effectiveLimit.toLocaleString()} tokens
         {/if}
       </span>
-      <span class="token-percentage" class:warning={showWarning}>
-        ({Math.round(tokenUsagePercent * 100)}%)
-      </span>
+      {#if !windowUnknown}
+        <span class="token-percentage" class:warning={showWarning}>
+          ({Math.round(tokenUsagePercent * 100)}%)
+        </span>
+      {/if}
     {/if}
     {#if showWarning}
       <span class="warning-label">
@@ -178,27 +216,31 @@
 {/if}
 
 <div class="chat-actions">
-  <button class="btn-new-chat" onclick={() => onNewSession(showForChatId)} title="Start fresh conversation (current history archived)">
+  {@render leadingActions?.()}
+  <button class="btn-new-chat" onclick={(e) => { logAction('start_session', showForChatId, e); onNewSession(showForChatId); }} title="Start fresh conversation (current history archived)">
     New Session
   </button>
   <button
     class="btn-end-session"
     class:extracting={isExtracting}
-    onclick={() => onEndSession(showForChatId)}
-    disabled={endSessionDisabled || isExtracting}
-    title={isExtracting ? "Extracting knowledge..." : endSessionTitle}
+    onclick={(e) => {
+      logAction(isExtracting ? 'cancel_extraction' : 'end_session', showForChatId, e);
+      isExtracting ? onCancelExtraction?.(showForChatId) : onEndSession(showForChatId);
+    }}
+    disabled={endSessionButtonDisabled}
+    title={isExtracting ? "Stop the extraction before the vote starts" : endSessionTitle}
   >
     {#if isExtracting}
-      Extracting...
+      Cancel
     {:else}
       Extract Knowledge
     {/if}
   </button>
-  {#if isAIChat || showForChatId?.startsWith('group-')}
+  {#if showMarkdownToggle}
     <button
       class="btn-markdown-toggle"
       class:active={enableMarkdown}
-      onclick={() => enableMarkdown = !enableMarkdown}
+      onclick={(e) => { enableMarkdown = !enableMarkdown; logAction('toggle_markdown', enableMarkdown ? 'enabled' : 'disabled', e); }}
       title={enableMarkdown ? 'Disable markdown rendering in chat messages' : 'Enable markdown rendering in chat messages'}
     >
       {enableMarkdown ? 'Markdown' : 'Text'}
@@ -224,7 +266,7 @@
     {#if sleepAgents.size > 0}
       <span class="btn-sleep-toggle active" title="Agents are consolidating session data">
         {#each [...sleepAgents.values()] as sa}
-          <span class="sleep-agent-entry">☀️ {sa.agent_name || sa.agent_id}: {sa.total > 0 ? `${sa.current}/${sa.total}` : ''} {sa.phase === 'synthesizing' ? 'Synthesis' : 'Wakeup'}</span>
+          <span class="sleep-agent-entry">☀️ {sa.agent_name || sa.agent_id}: {sa.total > 0 ? `${sa.current}/${sa.total}` : ''} {sa.phase === 'synthesizing' ? 'Synthesis' : sa.phase === 'queued' ? 'Queued' : 'Wakeup'}</span>
         {/each}
       </span>
     {:else}

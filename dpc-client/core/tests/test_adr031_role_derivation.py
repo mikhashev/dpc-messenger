@@ -112,6 +112,14 @@ class TestSelectPriorHistory:
         result = select_prior_history(history, "m3")
         assert [m["id"] for m in result] == ["m1", "m2", "m4"]
 
+    def test_numbered_later_arrival_is_left_for_the_next_turn(self):
+        # A-GROUP-TRIGGER-RENDERED-AFTER-LATER-REPLIES-...: rendered before the
+        # trigger now, after it next turn, it would break the prompt prefix.
+        history = [dict(m, msg_index=i) for i, m in enumerate(
+            self.HISTORY + [{"id": "m4", "content": "d"}], start=1)]
+        result = select_prior_history(history, "m3")
+        assert [m["id"] for m in result] == ["m1", "m2"]
+
     def test_single_message_history(self):
         assert select_prior_history([{"id": "m1", "content": "a"}], None) is None
         assert select_prior_history([{"id": "m1", "content": "a"}], "m1") == []
@@ -176,6 +184,20 @@ class TestBuildLlmMessagesDerivation:
     @pytest.fixture()
     def agent_root(self, tmp_path):
         return tmp_path / "agent_001"
+
+    @pytest.fixture(autouse=True)
+    def _no_embedding_download(self, monkeypatch):
+        # make_backend_for_agent() reads get_embedding_provider().dimensions
+        # before the empty-index check, and on a cache miss that downloads
+        # bge-m3 (~4.3 GB) for a test about message roles.
+        class _FakeProvider:
+            model_name = "fake-embedding-model"
+            dimensions = 384
+
+        monkeypatch.setattr(
+            "dpc_client_core.dpc_agent.memory.get_embedding_provider",
+            lambda *a, **k: _FakeProvider(),
+        )
 
     def _build(self, agent_root, conversation_id, history, reader=READER):
         from dpc_client_core.dpc_agent.memory import Memory

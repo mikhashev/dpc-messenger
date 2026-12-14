@@ -10,7 +10,6 @@ import platform
 import sys
 import os
 import shutil
-import subprocess
 import re
 import json
 from typing import Dict, List, Optional, Any
@@ -23,7 +22,10 @@ try:
 except ImportError:
     PSUTIL_AVAILABLE = False
 
-from dpc_protocol.crypto import DPC_HOME_DIR
+from dpc_protocol.paths import dpc_home, resolve_module_home
+
+_INITIAL_DPC_HOME = dpc_home()
+DPC_HOME_DIR = _INITIAL_DPC_HOME
 from dpc_protocol.pcm_core import (
     PersonalContext,
     Topic,
@@ -32,27 +34,159 @@ from dpc_protocol.pcm_core import (
 )
 
 
+# Linux only: the DRM cards the kernel exposes, read for `hardware.display`.
+# A module global so a test can point it at a fake tree.
+_DRM_ROOT = Path("/sys/class/drm")
+_PCI_VENDORS = {"0x8086": "intel", "0x1002": "amd", "0x10de": "nvidia"}
+
+
+def _read_sysfs_text(path: Path) -> Optional[str]:
+    """The stripped text of a sysfs file; None when it cannot be read."""
+    try:
+        return path.read_text(encoding="ascii", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def _drm_card_driver(device: Path) -> Optional[str]:
+    """The kernel driver bound to a DRM card's device (`i915`, `nvidia`, ...):
+    the name `device/driver` links to, else the `DRIVER=` line of
+    `device/uevent`; None when neither says."""
+    try:
+        name = Path(os.readlink(device / "driver")).name
+        if name:
+            return name
+    except (OSError, ValueError, NotImplementedError):
+        pass
+    uevent = _read_sysfs_text(device / "uevent")
+    for line in (uevent or "").splitlines():
+        if line.startswith("DRIVER="):
+            return line[len("DRIVER="):].strip() or None
+    return None
+
+
+def read_drm_cards(drm_root: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Each DRM card under `drm_root` (`/sys/class/drm`), in card order:
+    its name, kernel driver, vendor, PCI vendor and device ids, and whether
+    one of its connectors is connected (`drives_display`). A key whose value
+    cannot be read is left out; no tree, or no card, is an empty list."""
+    root = drm_root if drm_root is not None else _DRM_ROOT
+    try:
+        entries = [p.name for p in root.iterdir()]
+    except OSError:
+        return []
+    card_names = sorted(
+        (n for n in entries if re.fullmatch(r"card\d+", n)),
+        key=lambda n: int(n[len("card"):]),
+    )
+    cards: List[Dict[str, Any]] = []
+    for name in card_names:
+        connectors = [n for n in entries if n.startswith(name + "-")]
+        drives_display = any(
+            _read_sysfs_text(root / c / "status") == "connected" for c in connectors
+        )
+        device = root / name / "device"
+        card: Dict[str, Any] = {"card": name}
+        driver = _drm_card_driver(device)
+        if driver:
+            card["driver"] = driver
+        vendor_id = (_read_sysfs_text(device / "vendor") or "").lower()
+        if vendor_id:
+            card["vendor"] = _PCI_VENDORS.get(vendor_id, "other")
+            card["pci_vendor_id"] = vendor_id
+        device_id = (_read_sysfs_text(device / "device") or "").lower()
+        if device_id:
+            card["pci_device_id"] = device_id
+        card["drives_display"] = drives_display
+        cards.append(card)
+    return cards
+
+
+def parse_nvidia_display_active(stdout: str) -> List[Optional[bool]]:
+    """`nvidia-smi --query-gpu=display_active --format=csv,noheader`, one
+    entry per GPU line: True for Enabled, False for Disabled, None for
+    anything else ([N/A], an error text)."""
+    values: List[Optional[bool]] = []
+    for line in stdout.splitlines():
+        word = line.strip().lower()
+        if not word:
+            continue
+        values.append(True if word == "enabled" else False if word == "disabled" else None)
+    return values
+
+
+def _device_probe(cmd, **kwargs):
+    """`subprocess.run(cmd, capture_output=True, **kwargs)`, registered as a
+    `device_probe` (ADR-046 point 5). Imported at the call: the tools package
+    loads the whole agent package with it."""
+    from .dpc_agent.tools.process import run_probe
+
+    return run_probe(cmd, launcher="device_probe", **kwargs)
+
+
 class DeviceContextCollector:
     """Collects device/system information and generates device_context.json."""
 
     SCHEMA_VERSION = "1.1"
     COLLECTOR_VERSION = "1.0"
 
-    def __init__(self, settings=None):
+    def __init__(self, settings=None, stop_event=None):
         self.settings = settings
-        self.device_file = DPC_HOME_DIR / "device_context.json"
+        self.device_file = resolve_module_home(DPC_HOME_DIR, _INITIAL_DPC_HOME) / "device_context.json"
+        # The backend's stop, when the collection runs beside a live backend:
+        # once set, the probes left are skipped and nothing is written.
+        self._stop_event = stop_event
+        self._stopped = False
+
+    def _probe(self, cmd, **kwargs):
+        """`_device_probe`, refused once the backend's stop began. Every probe
+        site swallows its exceptions, so the refusal is also remembered here:
+        a collection that lost its probes to the stop must not be saved."""
+        from .process_registry import ProcessRegistryClosed
+
+        if self._stop_event is not None and self._stop_event.is_set():
+            self._stopped = True
+            raise ProcessRegistryClosed("the backend is stopping; it starts no new process")
+        try:
+            return _device_probe(cmd, **kwargs)
+        except ProcessRegistryClosed:
+            self._stopped = True
+            raise
+
+    def read_saved(self) -> Optional[Dict[str, Any]]:
+        """device_context.json as the last collection left it; None when there
+        is none yet. Raises when the file is there but is not a JSON object."""
+        try:
+            with open(self.device_file, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return None
+        if not isinstance(data, dict):
+            raise ValueError(f"{self.device_file.name} holds a {type(data).__name__}, not an object")
+        return data
 
     def collect_and_save(self) -> Path:
         """Collect device info and save to device_context.json.
 
+        The file is replaced in one step (a temp file and `os.replace`), so a
+        reader sees the previous collection or this one, never half of it.
+        Raises `ProcessRegistryClosed`, and writes nothing, when the backend's
+        stop began while the probes ran.
+
         Returns:
             Path to device_context.json file
         """
+        from .conversation_monitor import atomic_write_text
+        from .process_registry import ProcessRegistryClosed
+
         device_context = self._generate_device_context()
 
-        # Write to file
-        with open(self.device_file, 'w', encoding='utf-8') as f:
-            json.dump(device_context, f, indent=2, ensure_ascii=False)
+        if self._stopped or (self._stop_event is not None and self._stop_event.is_set()):
+            raise ProcessRegistryClosed(
+                "the backend is stopping; device_context.json keeps the previous collection"
+            )
+
+        atomic_write_text(self.device_file, json.dumps(device_context, indent=2, ensure_ascii=False))
 
         return self.device_file
 
@@ -207,6 +341,12 @@ class DeviceContextCollector:
         if gpu_info:
             hardware["gpu"] = gpu_info
 
+        # Which adapter drives the screen (Linux only); the desktop shell
+        # reads it before it creates the webview.
+        display_info = self._collect_display_info()
+        if display_info:
+            hardware["display"] = display_info
+
         # Storage
         storage_info = self._collect_storage_info()
         if storage_info:
@@ -332,10 +472,9 @@ class DeviceContextCollector:
 
         try:
             # Query GPU info: name, memory.total, driver_version
-            result = subprocess.run(
+            result = self._probe(
                 ['nvidia-smi', '--query-gpu=name,memory.total,driver_version',
                  '--format=csv,noheader,nounits'],
-                capture_output=True,
                 text=True,
                 timeout=5
             )
@@ -372,15 +511,50 @@ class DeviceContextCollector:
 
         return None
 
+    def _collect_display_info(self) -> Optional[Dict[str, Any]]:
+        """`hardware.display` on Linux: the DRM cards and which of them has a
+        connected connector, plus nvidia-smi's `display_active` per GPU when
+        nvidia-smi answers. None on Windows and macOS, and when no card drives
+        a display (no `/sys/class/drm`, nothing connected)."""
+        if platform.system() != "Linux":
+            return None
+        try:
+            cards = read_drm_cards()
+            if not any(card.get("drives_display") for card in cards):
+                return None
+            display: Dict[str, Any] = {"cards": cards}
+            active = self._detect_nvidia_display_active()
+            if active:
+                display["nvidia_display_active"] = active
+            return display
+        except Exception:
+            return None
+
+    def _detect_nvidia_display_active(self) -> Optional[List[Optional[bool]]]:
+        """nvidia-smi's `display_active` per GPU; None without nvidia-smi or
+        when it fails."""
+        if not shutil.which('nvidia-smi'):
+            return None
+        try:
+            result = self._probe(
+                ['nvidia-smi', '--query-gpu=display_active', '--format=csv,noheader'],
+                text=True,
+                timeout=2
+            )
+            if result.returncode == 0:
+                return parse_nvidia_display_active(result.stdout) or None
+        except Exception:
+            pass
+        return None
+
     def _detect_cuda_version(self) -> Optional[str]:
         """Detect CUDA version if nvcc is available."""
         if not shutil.which('nvcc'):
             return None
 
         try:
-            result = subprocess.run(
+            result = self._probe(
                 ['nvcc', '--version'],
-                capture_output=True,
                 text=True,
                 timeout=2
             )
@@ -399,9 +573,8 @@ class DeviceContextCollector:
             return None
 
         try:
-            result = subprocess.run(
+            result = self._probe(
                 ['nvidia-smi', '--query-gpu=compute_cap', '--format=csv,noheader'],
-                capture_output=True,
                 text=True,
                 timeout=2
             )
@@ -418,9 +591,8 @@ class DeviceContextCollector:
             return None
 
         try:
-            result = subprocess.run(
+            result = self._probe(
                 ['rocm-smi', '--showproductname'],
-                capture_output=True,
                 text=True,
                 timeout=5
             )
@@ -463,9 +635,8 @@ class DeviceContextCollector:
             return None
 
         try:
-            result = subprocess.run(
+            result = self._probe(
                 ['lspci'],
-                capture_output=True,
                 text=True,
                 timeout=5
             )
@@ -538,9 +709,8 @@ class DeviceContextCollector:
             # Check /sys/block for rotational flag
             try:
                 # This is a simplified check - would need to map mount point to device
-                result = subprocess.run(
+                result = self._probe(
                     ['lsblk', '-d', '-o', 'name,rota'],
-                    capture_output=True,
                     text=True,
                     timeout=2
                 )
@@ -555,9 +725,8 @@ class DeviceContextCollector:
         elif system == "Darwin":
             # macOS - check if APFS (usually SSD)
             try:
-                result = subprocess.run(
+                result = self._probe(
                     ['diskutil', 'info', '/'],
-                    capture_output=True,
                     text=True,
                     timeout=2
                 )
@@ -607,9 +776,8 @@ class DeviceContextCollector:
         for tool_name, version_cmd in check_list:
             if shutil.which(tool_name):
                 try:
-                    result = subprocess.run(
+                    result = self._probe(
                         version_cmd,
-                        capture_output=True,
                         text=True,
                         timeout=2
                     )
@@ -681,9 +849,8 @@ class DeviceContextCollector:
             return []
 
         try:
-            result = subprocess.run(
+            result = self._probe(
                 ['ollama', 'list'],
-                capture_output=True,
                 text=True,
                 timeout=5
             )

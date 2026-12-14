@@ -7,7 +7,9 @@ from urllib.parse import urlparse
 
 from openai import AsyncOpenAI
 
-from .base import AIProvider, OPENAI_THINKING_MODELS, image_base64, network_client_bounds
+from .base import (AIProvider, OPENAI_THINKING_MODELS, first_finish_reason, image_base64,
+                   network_client_bounds, with_stop, with_tool_call_blocks)
+from .loop_clients import LoopClients, client_property
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +34,9 @@ class OpenAICompatibleProvider(AIProvider):
     any other host it stays `unknown` until that vendor's own page says otherwise.
     """
 
+    # One client per event loop; `provider.client = x` pins one for all (loop_clients.py).
+    client = client_property()
+
     def __init__(self, alias: str, config: Dict[str, Any]):
         super().__init__(alias, config)
         api_key = config.get("api_key")
@@ -43,8 +48,11 @@ class OpenAICompatibleProvider(AIProvider):
         if not api_key:
             raise ValueError(f"API key not found for OpenAI compatible provider '{self.alias}'")
 
-        self.client = AsyncOpenAI(base_url=config.get("base_url"), api_key=api_key,
-                                  **network_client_bounds(config))
+        base_url = config.get("base_url")
+        bounds = network_client_bounds(config)
+        self._clients = LoopClients(
+            lambda: AsyncOpenAI(base_url=base_url, api_key=api_key, **bounds))
+        self._clients.get()
         self.DECLARED_OUTPUT_INCLUDES_THINKING = (
             "includes" if self._is_openais_own_endpoint() else "unknown"
         )
@@ -68,6 +76,7 @@ class OpenAICompatibleProvider(AIProvider):
         return any(tm in self.model.lower() for tm in OPENAI_THINKING_MODELS)
 
     async def generate_response(self, prompt: str, **kwargs) -> str:
+        self._last_usage = None
         try:
             # Use kwargs override or config default for temperature
             temperature = kwargs.get("temperature", self.temperature)
@@ -76,7 +85,13 @@ class OpenAICompatibleProvider(AIProvider):
                 messages=[{"role": "user", "content": prompt}],
                 temperature=temperature,
             )
-            return response.choices[0].message.content
+            # The reply's token counts are not read here (the caller recounts), so the usage holds
+            # only why it stopped. The request sends no ceiling, so none is named.
+            usage = with_stop({}, first_finish_reason(response))
+            self._last_usage = usage or None
+            # A llama-server behind this alias parses a call with no tools sent.
+            msg = response.choices[0].message
+            return with_tool_call_blocks(msg.content or "", getattr(msg, "tool_calls", None))
         except Exception as e:
             raise RuntimeError(f"OpenAI compatible provider '{self.alias}' failed: {e}") from e
 
@@ -85,6 +100,7 @@ class OpenAICompatibleProvider(AIProvider):
         OpenAI vision API using multimodal content arrays.
         Docs: https://platform.openai.com/docs/guides/vision
         """
+        self._last_usage = None
         # Built before the try: a refusal here is about the request, not about
         # the API, and must not be reported as the API having failed.
         content = [{"type": "text", "text": prompt}]

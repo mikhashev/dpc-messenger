@@ -24,16 +24,28 @@ NOT in scope (stays in service.py or other handlers):
 import asyncio
 import json
 import logging
-import re
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .consensus_manager import ConsensusManager
+from .consensus_manager import (
+    ConsensusManager, find_commit_file, group_knowledge_dir, is_group_commit,
+)
 from .conversation_monitor import ConversationMonitor, Message as ConvMessage
+from .firewall import get_own_node_group
+from . import ai_chats, conversation_paths, knowledge_routing
 from dpc_protocol.pcm_core import PCMCore
 
 logger = logging.getLogger(__name__)
+
+# A vote carrying an edit to a proposal other participants vote on (GLOSSARY).
+EDIT_REFUSED_REASON = "shared_proposal_not_editable"
+EDIT_REFUSED_MESSAGE = (
+    "Other participants vote on this text, so it cannot be edited here: "
+    "approve it, reject it, or ask for changes with a comment."
+)
+
+CONSENT_TARGET_FIELDS = knowledge_routing.CONSENT_TARGET_FIELDS
 
 NODE_KEY = "node.key"
 
@@ -72,6 +84,7 @@ class KnowledgeService:
         instruction_set,
         *,
         firewall=None,
+        save_firewall_rules: Optional[Callable] = None,
         send_ai_query: Callable,
         broadcast_to_peers: Callable,
         broadcast_to_group: Callable,
@@ -101,6 +114,9 @@ class KnowledgeService:
         # agents. Nothing set it before, so the gate below read None and never fired:
         # `L6 reindex skipped` has zero occurrences in any log against 175 reindexes.
         self.firewall = firewall
+        # CoreService.save_firewall_rules: the editor's own save, the one the file
+        # transfer "always allow" writes through (validation, hot reload, event).
+        self._save_firewall_rules = save_firewall_rules
         self._send_ai_query = send_ai_query
         self._broadcast_to_peers_func = broadcast_to_peers
         self._broadcast_to_group_func = broadcast_to_group
@@ -125,6 +141,9 @@ class KnowledgeService:
         # Live L6 reindex tasks — see _start_reindex.
         self._reindex_tasks: set = set()
 
+        # conversation_id -> the extraction a press is running — see _running_extractions.
+        self._extractions_running: Dict[str, Dict[str, Any]] = {}
+
         # Register all consensus callbacks on the manager we own
         self.consensus_manager.on_commit_applied = self._on_commit_applied
         self.consensus_manager.on_commit_signed = self._on_commit_signed
@@ -137,6 +156,7 @@ class KnowledgeService:
         self.consensus_manager.on_vote_received = self._on_vote_received
         self.consensus_manager.on_commit_approved = self._on_commit_approved
         self.consensus_manager.on_commit_rejected = self._on_commit_rejected
+        self.consensus_manager.peer_proposal_roster = self._local_roster_for_peer_proposal
 
     # ─────────────────────────────────────────────────────────────
     # Runtime introspection
@@ -358,6 +378,56 @@ class KnowledgeService:
             },
         ]
 
+    def _local_roster_for_peer_proposal(
+        self, conversation_id: str, sender_node_id: str
+    ) -> Optional[List[str]]:
+        """The voters of a chat a peer's proposal names, from this node's own records.
+
+        None unless this node and the sender share that chat: a group whose
+        roster here lists both, or the 1:1 chat with exactly that sender (the
+        proposer names it by our node id, as we name it by theirs) when that
+        sender is one of the owner's own nodes (ADR-053 point 3). AI, agent,
+        Telegram and unknown chats are this node's own and a peer has no say
+        in them.
+        """
+        me = getattr(self.p2p_manager, "node_id", None)
+        if not me or not sender_node_id or sender_node_id == me:
+            return None
+        conversation_id = conversation_id or ""
+        if conversation_id.startswith("group-"):
+            group = self.group_manager.get_group(conversation_id) if self.group_manager else None
+            members = list(getattr(group, "members", None) or ())
+            if me in members and sender_node_id in members:
+                return members
+            return None
+        if conversation_id == me:
+            # ADR-053 point 3: a 1:1 proposal counts only from one of the owner's own nodes
+            # (the node's own node group and the agents' `own_node_group`); any other peer's 1:1
+            # chat opens no vote and applies no commit here.
+            if sender_node_id in self._own_nodes():
+                return [sender_node_id, me]
+            logger.info("A 1:1 knowledge proposal or commit from %s is not counted: that node is "
+                        "not in the node's or any agent's own_node_group (ADR-053)", sender_node_id[:20])
+            return None
+        return None
+
+    def _own_nodes(self) -> frozenset:
+        """The owner's own nodes, for the node's knowledge: the node's own node group and
+        every agent profile's (ADR-053 D-m, ADR-048 Amendment 2), with no profile at all too.
+        Read now, so a save applies to the next proposal. None configured, none."""
+        firewall = getattr(self, "firewall", None)
+        if firewall is None:
+            return frozenset()
+        try:
+            profiles = (getattr(firewall, "rules", None) or {}).get("agent_profiles") or {}
+            own = set(get_own_node_group(firewall, None).nodes)
+            for profile_name in (profiles if isinstance(profiles, dict) else {}):
+                own.update(get_own_node_group(firewall, profile_name).nodes)
+            return frozenset(own)
+        except Exception:
+            logger.warning("Own nodes for knowledge could not be read; none counted", exc_info=True)
+            return frozenset()
+
     def _announce_history_after_repair(self, group_id: str) -> None:
         """Tell connected members that this node's copy of a group just changed.
 
@@ -382,12 +452,8 @@ class KnowledgeService:
             )
             return
 
-        payload = {
-            "group_id": group_id,
-            "history_hash": monitor.compute_history_hash(),
-            "message_count": len(monitor.message_history),
-            "history_digest": monitor.history_digest(),
-        }
+        from .conversation_monitor import history_status_for
+        payload = history_status_for(group_id, monitor)
 
         async def _send():
             for peer_id in peers:
@@ -466,7 +532,7 @@ class KnowledgeService:
             p2p_manager=self.p2p_manager,
         )
 
-        # Load persisted history from disk — only for group chats
+        # Load persisted history from disk — group chats and AI chats
         if conversation_id.startswith("group-"):
             if self.conversation_monitors[conversation_id].load_history():
                 self.conversation_monitors[conversation_id].rebuild_extraction_buffers_from_history()
@@ -495,17 +561,20 @@ class KnowledgeService:
                         if not ctx:
                             pa = cfg.get("provider_alias")
                             if pa and pa in self.llm_manager.providers:
-                                model = self.llm_manager.providers[pa].model
-                                ctx = self.llm_manager.get_context_window(model) or 0
+                                ctx = self.llm_manager.alias_context_window(pa) or 0
                         max_ctx = max(max_ctx, ctx)
                     except Exception:
                         pass
                 if not max_ctx:
-                    model = self.llm_manager.get_active_model_name()
-                    max_ctx = self.llm_manager.get_context_window(model) or 0
-                if max_ctx > 0:
-                    self.conversation_monitors[conversation_id].set_token_limit(max_ctx)
-                    logger.info("Group %s token_limit set to %d (max agent context)", conversation_id, max_ctx)
+                    max_ctx = self.llm_manager.alias_context_window(self.llm_manager.default_provider) or 0
+                # Unknown is 0: the number the history file remembers does not stay in its place.
+                self.conversation_monitors[conversation_id].set_token_limit(max_ctx)
+                logger.info("Group %s token_limit set to %d (max agent context)", conversation_id, max_ctx)
+        elif self.conversation_monitors[conversation_id].persist_history and conversation_id.startswith("ai_"):
+            # An AI chat keeps its history in its folder (2026-10-19). A monitor
+            # born empty would overwrite that file with the first new message.
+            self.conversation_monitors[conversation_id].load_history()
+            self._measure_ai_chat_on_its_alias(conversation_id)
 
         logger.info(
             "Created conversation monitor for %s with %d participant(s) "
@@ -516,6 +585,17 @@ class KnowledgeService:
         )
 
         return self.conversation_monitors[conversation_id]
+
+    def _measure_ai_chat_on_its_alias(self, conversation_id: str) -> None:
+        """The limit of an AI chat read back from disk: the window of the local alias its
+        record names, not the one its history file remembers. A chat its record sends to a
+        peer, or to an alias this node does not have, keeps the file's until a reply says."""
+        providers = getattr(self.llm_manager, "providers", None) or {}
+        record = ai_chats.read_record(conversation_id) or {}
+        alias = record.get("provider")
+        if alias in providers and not record.get("compute_host"):
+            self.conversation_monitors[conversation_id].set_token_limit(
+                self.llm_manager.alias_context_window(alias) or 0)
 
     # ─────────────────────────────────────────────────────────────
     # Knowledge commit voting flow
@@ -591,60 +671,34 @@ class KnowledgeService:
         UI Integration: Called when user clicks approve/reject/request_changes
         in KnowledgeCommitDialog component.
 
-        If entries/summary are provided (from UI edit mode), the proposal is
-        updated before the vote is cast so the commit reflects user edits.
+        If entries/summary differ from the proposal (UI edit mode), the proposal
+        is updated before the vote is cast so the commit reflects the edit; a
+        proposal with other participants refuses an edit.
         """
         try:
-            is_ai_chat = False
-            ai_agent_node_id = None
+            is_solo = False
             if proposal_id in self.consensus_manager.sessions:
-                session = self.consensus_manager.sessions[proposal_id]
-                conversation_id = session.proposal.conversation_id
-                if conversation_id == "local_ai" or conversation_id.startswith("ai_"):
-                    is_ai_chat = True
-                    ai_agent_node_id = conversation_id
-                elif conversation_id.startswith("agent_"):
-                    is_ai_chat = True
-                    ai_agent_node_id = conversation_id
-                    dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
-                    if dpc_agent_provider and hasattr(dpc_agent_provider, '_managers'):
-                        agent_mgr = dpc_agent_provider._managers.get(conversation_id)
-                        if agent_mgr and agent_mgr.agent_id:
-                            ai_agent_node_id = agent_mgr.agent_id
+                conversation_id = self.consensus_manager.sessions[proposal_id].proposal.conversation_id
+                # Only the owner votes in an AI, agent or Telegram chat (ADR-009), so
+                # the vote has nobody to reach. `agent-` is an agent linked to Telegram.
+                is_solo = conversation_id == "local_ai" or conversation_id.startswith(
+                    ("ai_", "agent_", "agent-", "telegram-")
+                )
 
             broadcast_func = self._broadcast_to_peers
-            if is_ai_chat:
+            if is_solo:
                 async def _no_op_broadcast(message: Dict[str, Any]) -> None:
                     pass
                 broadcast_func = _no_op_broadcast
 
-            # Apply user edits from UI edit mode before casting the vote.
-            # This ensures the commit contains user-modified entries/summary.
+            # An edit changes the text of this node's copy only, so a second
+            # participant would sign a commit with another hash: refused outright.
             if proposal_id in self.consensus_manager.sessions:
-                session = self.consensus_manager.sessions[proposal_id]
-                if entries is not None:
-                    from dpc_protocol.pcm_core import KnowledgeEntry as KE, KnowledgeSource as KS
-                    rebuilt = []
-                    for e in entries:
-                        if isinstance(e, dict):
-                            src = e.get("source", {})
-                            if isinstance(src, dict):
-                                src = KS(**{k: v for k, v in src.items() if k in KS.__dataclass_fields__})
-                            rebuilt.append(KE(
-                                content=e.get("content", ""),
-                                tags=e.get("tags", []),
-                                source=src,
-                                confidence=e.get("confidence", 1.0),
-                                alternative_viewpoints=e.get("alternative_viewpoints", []),
-                                edited_by=e.get("edited_by"),
-                                edited_at=e.get("edited_at"),
-                            ))
-                        else:
-                            rebuilt.append(e)
-                    session.proposal.entries = rebuilt
-                if summary is not None:
-                    session.proposal.summary = summary
-
+                refused = self._apply_vote_edits(
+                    self.consensus_manager.sessions[proposal_id], entries, summary
+                )
+                if refused:
+                    return refused
 
             # Only a vote that asserts something about the text needs the text.
             # A refusal is «I do not sign this»; an abstention is «I cannot
@@ -657,6 +711,10 @@ class KnowledgeService:
                     )
                 return drift
 
+            # Read before the vote: the vote that decides closes the session.
+            voted_session = self.consensus_manager.sessions.get(proposal_id)
+            voted_chat = (getattr(voted_session.proposal, "conversation_id", None)
+                          if voted_session is not None else None)
             success = await self.consensus_manager.cast_vote(
                 proposal_id=proposal_id,
                 vote=vote,
@@ -664,21 +722,14 @@ class KnowledgeService:
                 broadcast_func=broadcast_func,
             )
 
-            if success and is_ai_chat and not conversation_id.startswith("agent_"):
-                # ADR-009: agent chat = solo voting (Mike only).
-                # Agent is not a voter — same as "AI provider is not a voter" in local_ai.
-                logger.info(
-                    "User voted on AI chat proposal %s, triggering AI evaluation",
-                    proposal_id,
-                )
-                asyncio.create_task(
-                    self._ai_agent_vote_on_proposal(proposal_id, ai_agent_node_id)
-                )
-
             if success:
                 # Whether this node judged the text decides whether it signs the
                 # commit later: a signature is a judgement, not a receipt.
                 self._judged_proposals[proposal_id] = vote != "abstain"
+                # And in which chat: a commit relabelled to another chat is not the one
+                # judged here (Anti's review, ADR-056 D8).
+                if voted_chat is not None:
+                    self._judged_chats()[proposal_id] = voted_chat
                 return {"status": "success", "message": f"Vote cast: {vote}"}
 
             # "Not found or expired" was the answer to three different
@@ -703,6 +754,59 @@ class KnowledgeService:
         except Exception as e:
             logger.error("Error voting on knowledge commit: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
+
+    def _apply_vote_edits(
+        self, session, entries: Optional[list], summary: Optional[str]
+    ) -> Optional[Dict[str, Any]]:
+        """Apply the text a vote carries, or refuse it; None means go on voting.
+
+        Text equal to the proposal's own is no edit and touches nothing, so a
+        vote that sends the proposal back leaves the commit hash alone. A real
+        edit is allowed only when this node is the sole participant.
+        """
+        from dataclasses import asdict
+        from dpc_protocol.knowledge_commit import _rebuild
+        from dpc_protocol.pcm_core import KnowledgeEntry, KnowledgeSource
+
+        # A closed vote is answered "already decided" by the caller; an edit
+        # check here would hide that or change a proposal nobody can vote on.
+        if session.status != "voting":
+            return None
+
+        proposal = session.proposal
+        rebuilt = None
+        if entries is not None:
+            rebuilt = []
+            for e in entries:
+                if not isinstance(e, dict):
+                    rebuilt.append(e)
+                    continue
+                entry = _rebuild(KnowledgeEntry, e)
+                src = e.get("source")
+                entry.source = _rebuild(KnowledgeSource, src) if isinstance(src, dict) else src
+                rebuilt.append(entry)
+            if [asdict(x) for x in rebuilt] == [asdict(x) for x in proposal.entries]:
+                rebuilt = None
+        new_summary = summary if summary is not None and summary != proposal.summary else None
+        if rebuilt is None and new_summary is None:
+            return None
+
+        me = getattr(self.p2p_manager, "node_id", None)
+        if any(p != me for p in (proposal.participants or ())):
+            logger.warning(
+                "Vote on %s refused: it carries an edit and the proposal has other participants",
+                proposal.proposal_id,
+            )
+            return {
+                "status": "error",
+                "reason": EDIT_REFUSED_REASON,
+                "message": EDIT_REFUSED_MESSAGE,
+            }
+        if rebuilt is not None:
+            proposal.entries = rebuilt
+        if new_summary is not None:
+            proposal.summary = new_summary
+        return None
 
     # -------------------------------------------------------------
     # A vote held back until the records it judges arrive
@@ -788,6 +892,12 @@ class KnowledgeService:
         cached = cache.get_peer(node_id) if cache is not None else None
         return getattr(cached, "display_name", None) or node_id[:20]
 
+    def _describe_target(self, target: Dict[str, Any]) -> str:
+        """`knowledge_routing.describe_target` with the peer's name, as the UI says it."""
+        host = target.get("compute_host")
+        return knowledge_routing.describe_target(
+            target, self._offline_name(host) if host else None)
+
     async def _refuse_extraction(
         self, conversation_id: str, reason: str, message: str
     ) -> Dict[str, Any]:
@@ -809,13 +919,27 @@ class KnowledgeService:
             )
         return {"status": "error", "reason": reason, "message": message}
 
-    def judged_proposal(self, proposal_id: str) -> bool:
+    def judged_proposal(self, proposal_id: str, conversation_id: Optional[str] = None) -> bool:
         """Did this node judge that proposal's text, rather than abstain?
 
         A proposal it never voted on counts as unjudged: silence is not a
-        reading either.
+        reading either. With `conversation_id`, also in that chat: the commit's
+        chat is outside its hash, so a peer could relabel it.
         """
-        return bool(getattr(self, "_judged_proposals", {}).get(proposal_id, False))
+        if not bool(getattr(self, "_judged_proposals", {}).get(proposal_id, False)):
+            return False
+        if conversation_id is None:
+            return True
+        # A vote succeeds only on a live session, whose chat is recorded with it.
+        return self._judged_chats().get(proposal_id) == conversation_id
+
+    def _judged_chats(self) -> Dict[str, Optional[str]]:
+        """proposal_id -> the chat its proposal named when this node voted."""
+        store = getattr(self, "_judged_in_chat", None)
+        if store is None:
+            store = {}
+            self._judged_in_chat = store
+        return store
 
     def _pending_vote_store(self) -> Dict[str, Dict[str, Any]]:
         """The deferred votes, tolerating a service built without __init__."""
@@ -824,6 +948,72 @@ class KnowledgeService:
             store = {}
             self._pending_votes = store
         return store
+
+    def _running_extractions(self) -> Dict[str, Dict[str, Any]]:
+        """conversation_id -> the extraction a press is running there (its model call
+        as `task`; `settled`, set once the press has released the pin;
+        `cancel_requested`, set by the cancel command), tolerating a service built
+        without __init__. An entry lives from the model call's start
+        until it returns; the proposal is announced only after, so an entry here
+        means nothing has reached a vote yet."""
+        store = getattr(self, "_extractions_running", None)
+        if store is None:
+            store = {}
+            self._extractions_running = store
+        return store
+
+    def _voting_session_for(self, conversation_id: str):
+        """The consensus session still voting on a proposal of this conversation, if any."""
+        return next(
+            (
+                s for s in self.consensus_manager.sessions.values()
+                if s.proposal.conversation_id == conversation_id
+                and s.status == "voting"
+            ),
+            None,
+        )
+
+    async def cancel_knowledge_extraction(self, conversation_id: str) -> Dict[str, Any]:
+        """Stop the extraction a press is running, while the model is still working.
+
+        GLOSSARY cancel_knowledge_extraction. Only before the vote: once the
+        proposal is announced there is no withdraw, and this refuses with
+        `vote_in_progress` (a session is voting) or `extraction_not_running`
+        (nothing runs). The pressed `end_conversation_session` answers
+        `cancelled` and broadcasts `knowledge_extraction_cancelled`; this waits
+        until that press has released the pin, so a press sent after this
+        answer starts a new extraction. A refusal is not broadcast: nothing
+        changed, and `knowledge_extraction_failed` would close an open vote.
+        """
+        running = self._running_extractions().get(conversation_id)
+        if running is not None and not running["task"].done():
+            running["cancel_requested"] = True
+            running["task"].cancel()
+            logger.info("Cancelling knowledge extraction for %s", conversation_id)
+            try:
+                await asyncio.wait_for(running["settled"].wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                logger.warning("Extraction for %s has not settled 5 s after its cancel",
+                               conversation_id)
+            return {
+                "status": "success",
+                "conversation_id": conversation_id,
+                "message": "Knowledge extraction cancelled.",
+            }
+        session = self._voting_session_for(conversation_id)
+        if session is not None:
+            return {
+                "status": "error",
+                "reason": "vote_in_progress",
+                "proposal_id": session.proposal.proposal_id,
+                "message": "The vote on this knowledge commit has already started; "
+                           "it cannot be cancelled, only voted on.",
+            }
+        return {
+            "status": "error",
+            "reason": "extraction_not_running",
+            "message": "No knowledge extraction is running for this conversation.",
+        }
 
     def _peers_to_ask(self, session) -> List[str]:
         """Connected participants of this proposal, ourselves excluded.
@@ -1102,211 +1292,88 @@ class KnowledgeService:
             extra={"missing_messages": len(pending.get("missing") or [])},
         )
 
-    async def _ai_agent_vote_on_proposal(
-        self, proposal_id: str, ai_agent_node_id: str
-    ) -> None:
-        """Have the AI agent evaluate and cast a vote on a knowledge proposal."""
-        try:
-            if proposal_id not in self.consensus_manager.sessions:
-                logger.warning("AI vote: Proposal %s not found", proposal_id)
-                return
-
-            session = self.consensus_manager.sessions[proposal_id]
-            proposal = session.proposal
-
-            if ai_agent_node_id in session.votes:
-                logger.info(
-                    "AI agent %s already voted on proposal %s",
-                    ai_agent_node_id, proposal_id,
-                )
-                return
-
-            agent_provider_alias = None
-            conversation_history = None
-            conv_id = proposal.conversation_id
-            if conv_id and conv_id.startswith("agent_"):
-                dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
-                if dpc_agent_provider and hasattr(dpc_agent_provider, '_managers'):
-                    _mgr = dpc_agent_provider._managers.get(conv_id)
-                    if _mgr:
-                        # Resolve underlying LLM provider — NOT "dpc_agent" itself,
-                        # which would route through agent.process_message() and pollute
-                        # history.json with the voting prompt (#20/#10/#16).
-                        _raw_alias = _mgr.config.get("provider_alias")
-                        if _raw_alias == "dpc_agent" or not _raw_alias:
-                            # Use the agent's actual LLM provider (agent_provider → default)
-                            agent_provider_alias = (
-                                getattr(self.llm_manager, "agent_provider", None)
-                                or self.llm_manager.default_provider
-                            )
-                        else:
-                            agent_provider_alias = _raw_alias
-                        _monitor = _mgr._agent_monitors.get(conv_id)
-                        if _monitor:
-                            conversation_history = _monitor.full_conversation
-
-            ai_decision = await self._evaluate_knowledge_proposal_for_ai_vote(
-                proposal,
-                provider_alias=agent_provider_alias,
-                conversation_history=conversation_history,
-            )
-
-            if ai_decision is None:
-                logger.warning(
-                    "AI agent %s could not evaluate proposal %s — abstaining (no vote cast)",
-                    ai_agent_node_id, proposal_id,
-                )
-                return
-
-            logger.info(
-                "AI agent %s voting on proposal %s: %s - %s",
-                ai_agent_node_id,
-                proposal_id,
-                ai_decision["vote"],
-                ai_decision.get("comment", ""),
-            )
-
-            async def _no_op(msg):
-                pass
-
-            original_node_id = self.consensus_manager.node_id
-            self.consensus_manager.node_id = ai_agent_node_id
-            try:
-                await self.consensus_manager.cast_vote(
-                    proposal_id=proposal_id,
-                    vote=ai_decision["vote"],
-                    comment=ai_decision.get("comment"),
-                    broadcast_func=_no_op,
-                )
-            finally:
-                self.consensus_manager.node_id = original_node_id
-
-        except Exception as e:
-            logger.error("Error in AI agent voting: %s", e, exc_info=True)
-
-    async def _evaluate_knowledge_proposal_for_ai_vote(
-        self,
-        proposal,
-        provider_alias: Optional[str] = None,
-        conversation_history: Optional[list] = None,
-    ) -> Optional[Dict[str, Any]]:
-        """Evaluate a knowledge proposal and return an AI vote decision."""
-        try:
-            entries_text = ""
-            for i, entry in enumerate(proposal.entries, 1):
-                entries_text += f"\n{i}. {entry.content} (confidence: {entry.confidence:.2f})"
-                if hasattr(entry, 'tags') and entry.tags:
-                    entries_text += f" [tags: {', '.join(entry.tags)}]"
-
-            conversation_text = ""
-            if conversation_history:
-                lines = []
-                for msg in conversation_history:
-                    if hasattr(msg, 'sender_name'):
-                        role = msg.sender_name.upper()
-                        content = msg.text
-                    else:
-                        role = msg.get("role", "unknown").upper()
-                        content = msg.get("content", "")
-                    lines.append(f"{role}: {content}")
-                conversation_text = (
-                    "\n\n**Full Conversation (source of the extracted knowledge):**\n"
-                    + "\n\n".join(lines)
-                )
-
-            prompt = f"""You extracted the following knowledge entries from the conversation below. Now review them and vote on whether they should be saved to the user's personal knowledge base.
-
-**Proposal Topic:** {proposal.topic}
-**Summary:** {proposal.summary}
-**Average Confidence:** {proposal.avg_confidence:.2f}
-
-**Knowledge Entries:**{entries_text}
-{conversation_text}
-
-**Your Task:**
-Evaluate each entry against the actual conversation above:
-1. **Accuracy**: Does this correctly reflect what was said or concluded in the conversation?
-2. **Relevance**: Is this genuinely useful knowledge worth preserving long-term?
-3. **Redundancy**: Does this duplicate or contradict existing common knowledge?
-4. **Quality**: Is the entry clear, specific, and well-formulated?
-
-**Voting Options:**
-- `approve`: Entries accurately reflect the conversation and are worth saving
-- `reject`: Entries are factually wrong, misrepresent the conversation, or are harmful
-- `request_changes`: Entries have potential but need revision (explain what specifically)
-
-**IMPORTANT:**
-- Ground your evaluation in the conversation above — not just general world knowledge
-- Personal preferences, technical conclusions, and learned insights are all valid
-- If most entries are good but a few misrepresent the conversation, vote request_changes
-- Only reject if entries are genuinely wrong or harmful
-
-Respond in JSON format:
-{{
-    "vote": "approve" | "reject" | "request_changes",
-    "comment": "Brief explanation of your decision (1-2 sentences)",
-    "entry_feedback": [
-        {{"index": 1, "assessment": "good" | "needs_work" | "problematic", "note": "optional note"}}
-    ]
-}}
-"""
-
-            logger.debug(
-                "Evaluating knowledge proposal %s with provider=%s",
-                proposal.proposal_id, provider_alias or "default",
-            )
-            response = await self.llm_manager.query(
-                prompt=prompt,
-                provider_alias=provider_alias,
-                max_tokens=500,
-                conversation_id=proposal.conversation_id,
-            )
-
-            response_text = response
-            json_match = re.search(r'\{[\s\S]*\}', response_text)
-            if json_match:
-                decision = json.loads(json_match.group())
-            else:
-                decision = json.loads(response_text)
-
-            vote = decision.get("vote", "approve")
-            comment = decision.get("comment", "")
-
-            entry_feedback = decision.get("entry_feedback", [])
-            if entry_feedback and vote == "request_changes":
-                feedback_notes = []
-                for ef in entry_feedback:
-                    if ef.get("assessment") != "good" and ef.get("note"):
-                        feedback_notes.append(f"Entry {ef.get('index')}: {ef.get('note')}")
-                if feedback_notes:
-                    comment += " | " + "; ".join(feedback_notes[:3])
-
-            return {"vote": vote, "comment": comment[:500]}
-
-        except json.JSONDecodeError as e:
-            logger.warning(
-                "AI vote evaluation returned invalid JSON, agent will abstain: %s", e
-            )
-            return None
-        except Exception as e:
-            logger.error(
-                "Error in AI vote evaluation, agent will abstain: %s", e, exc_info=True
-            )
-            return None
-
     # ─────────────────────────────────────────────────────────────
     # End conversation session + knowledge proposal flow
     # ─────────────────────────────────────────────────────────────
+
+    def _resolve_extraction_target(self, monitor) -> Optional[Dict[str, Any]]:
+        """The extraction target, resolved once by the monitor's own chain.
+
+        None when the chain names nothing: that extraction fails as it did
+        before, and there is no destination to ask about.
+        """
+        try:
+            compute_host, model, alias = monitor._infer_inference_settings()
+        except knowledge_routing.NoKnowledgeProvider:
+            return None
+        return knowledge_routing.extraction_target(
+            getattr(self.llm_manager, "providers", None) or {}, compute_host, alias,
+            model=model,
+            own_addresses=getattr(getattr(self, "p2p_manager", None), "own_addresses", None),
+            peer_metadata=getattr(self, "peer_metadata", None),
+        )
+
+    def _remembered_targets(self) -> List[Dict[str, Any]]:
+        """The owner's "don't ask again" entries, as the firewall holds them now."""
+        firewall = getattr(self, "firewall", None)
+        return firewall.remembered_extraction_targets() if firewall is not None else []
+
+    async def _remember_extraction_target(self, target: Dict[str, Any]) -> None:
+        """Write `target`'s entry through the editor's own save (the one the file
+        transfer "always allow" uses): validated, hot-reloaded, `firewall_rules_updated`.
+        A save that fails is logged and the extraction still runs: the owner said yes
+        to this one, and the question comes back next time."""
+        save = getattr(self, "_save_firewall_rules", None)
+        firewall = getattr(self, "firewall", None)
+        if save is None or firewall is None:
+            logger.warning("Cannot remember %s: no firewall save path", self._describe_target(target))
+            return
+        rules = firewall.get_rules_as_dict()
+        if not knowledge_routing.add_remembered(rules, target):
+            return  # already remembered: no second entry
+        saved = await save(rules)
+        if saved.get("status") != "success":
+            logger.warning("Could not remember %s: %s", self._describe_target(target), saved.get("message"))
+            return
+        logger.info("Extraction to %s is sent without asking from now on (entry written)",
+                    self._describe_target(target))
+
+    @staticmethod
+    def _has_something_to_send(monitor) -> bool:
+        """Read without touching the buffers: the history, as the rebuild reads it."""
+        history = getattr(monitor, "message_history", None) or []
+        return any(not m.get("turn_end") for m in history if isinstance(m, dict)) or bool(
+            getattr(monitor, "message_buffer", None))
 
     async def end_conversation_session(
         self,
         conversation_id: str,
         initiated_by: str = "user_request",
+        extract_consent: Any = False,
+        remember: bool = False,
     ) -> Dict[str, Any]:
         """Manually end a conversation session and extract knowledge.
 
         UI Integration: Called when user clicks "End Session & Save Knowledge" button.
-        Also called by agent_telegram_bridge for /endsession command.
+        Also called by agent_telegram_bridge for /extract_knowledge command.
+
+        `extract_consent` (GLOSSARY consent_required) is the target the owner
+        was asked about, echoed back: the extraction runs when it names the
+        target resolved now, compared as a remembered yes is (a local alias on
+        all of `CONSENT_TARGET_FIELDS`, the URL included; a peer on alias and
+        peer). A target that is not proven to run on this machine and is
+        not named that way gets `consent_required` and nothing starts.
+        `True` consents to any target and leaves the fallbacks as they were:
+        the Telegram /extract_knowledge command sends it (its /help says so),
+        and so can any local API client, which spreads its payload into this
+        handler. `False` or absent asks.
+
+        A target the owner chose "don't ask again" for (privacy_rules.json
+        `knowledge_extraction.send_without_asking`: a local alias bound to all
+        its facts, a peer to alias and peer) is sent to without the question. `remember` is that box on the question's
+        resend: the entry is written only when it is true, the echo names the
+        target resolved now, and that target asks at all; `extract_consent`
+        `True` never writes one.
         """
         try:
             monitor = None
@@ -1326,14 +1393,7 @@ Respond in JSON format:
             # started in that window produces two proposals over overlapping
             # history, each anchored to a different position — not a stale
             # proposal but two commits arguing over the same conversation.
-            open_session = next(
-                (
-                    s for s in self.consensus_manager.sessions.values()
-                    if s.proposal.conversation_id == conversation_id
-                    and s.status == "voting"
-                ),
-                None,
-            )
+            open_session = self._voting_session_for(conversation_id)
             if open_session is not None:
                 logger.info(
                     "Refusing extraction for %s — proposal %s is still being voted on",
@@ -1366,6 +1426,34 @@ Respond in JSON format:
                 refused["offline"] = list(offline)
                 return refused
 
+            # Resolved once, before anything is touched or sent: the question
+            # names this target, and the extraction is pinned to it.
+            # While one runs, the chain answers from the running extraction's pin
+            # and a second press has nothing to ask: the monitor turns it away.
+            running_map = self._running_extractions()
+            target = (self._resolve_extraction_target(monitor)
+                      if self._has_something_to_send(monitor)
+                      and not getattr(monitor, "_extracting", False)
+                      and conversation_id not in running_map else None)
+            remembered = self._remembered_targets()
+            if (target is not None and extract_consent is not True
+                    and not knowledge_routing.may_send_unasked(target, remembered)
+                    and not knowledge_routing.same_target(extract_consent, target)):
+                logger.info(
+                    "Extraction for %s waits for consent: %s",
+                    conversation_id, self._describe_target(target),
+                )
+                return {
+                    "status": "consent_required",
+                    "conversation_id": conversation_id,
+                    **{k: target[k] for k in CONSENT_TARGET_FIELDS},
+                }
+
+            if (remember is True and target is not None
+                    and knowledge_routing.same_target(extract_consent, target)
+                    and not knowledge_routing.proven_on_this_machine(target)):
+                await self._remember_extraction_target(target)
+
             logger.info("End Session - attempting manual extraction for %s", conversation_id)
             logger.info(
                 "Full conversation: %d messages (incremental buffer: %d), Score: %.2f",
@@ -1389,11 +1477,96 @@ Respond in JSON format:
                 conversation_id,
             )
 
-            proposal = await monitor.generate_commit_proposal(
-                force=True,
-                proposed_by=self.p2p_manager.node_id,
-                initiated_by=initiated_by,
-            )
+            # A second press while one runs is turned away by the monitor; it
+            # must not touch the running extraction's pin. The running entry
+            # covers the moment between the first press's task being created
+            # and the monitor raising `_extracting` in it.
+            owns_pin = (not getattr(monitor, "_extracting", False)
+                        and conversation_id not in running_map)
+            if owns_pin:
+                monitor.extraction_target = target
+                monitor.fallbacks_need_consent = extract_consent is not True
+                monitor.remembered_targets = remembered
+            # The model call runs as its own task, held per conversation, so
+            # cancel_knowledge_extraction can stop it while this press answers.
+            running = None
+            cancelled = False
+            try:
+                if owns_pin:
+                    running = {
+                        "task": asyncio.create_task(monitor.generate_commit_proposal(
+                            force=True,
+                            proposed_by=self.p2p_manager.node_id,
+                            initiated_by=initiated_by,
+                        )),
+                        "settled": asyncio.Event(),
+                    }
+                    running_map[conversation_id] = running
+                    try:
+                        proposal = await running["task"]
+                    except asyncio.CancelledError:
+                        # Only the cancel command's cancel becomes an answer; a
+                        # cancel of this press itself (shutdown) goes on up.
+                        current = asyncio.current_task()
+                        if not running.get("cancel_requested") or (current and current.cancelling()):
+                            # The model call goes down with the press, not on alone.
+                            running["task"].cancel()
+                            raise
+                    except Exception:
+                        # A layer below that turned the cancel into an error.
+                        if not running.get("cancel_requested"):
+                            raise
+                    # Whatever the model call did with the cancel, a cancelled
+                    # press proposes nothing.
+                    cancelled = bool(running.get("cancel_requested"))
+                    if cancelled:
+                        proposal = None
+                elif conversation_id in running_map:
+                    proposal = "EXTRACTION_IN_PROGRESS"
+                else:
+                    proposal = await monitor.generate_commit_proposal(
+                        force=True,
+                        proposed_by=self.p2p_manager.node_id,
+                        initiated_by=initiated_by,
+                    )
+            except knowledge_routing.FallbackNeedsConsent as e:
+                logger.info("Extraction for %s not retried: %s", conversation_id, e)
+                return await self._refuse_extraction(
+                    conversation_id, "fallback_needs_consent",
+                    f"Knowledge extraction on {self._describe_target(target or {})} "
+                    f"failed ({e.cause}). The retry would send this conversation to "
+                    f"{self._describe_target(e.target)}, which you were not "
+                    f"asked about, so nothing was sent there.",
+                )
+            finally:
+                if owns_pin:
+                    monitor.extraction_target = None
+                    monitor.fallbacks_need_consent = False
+                    monitor.remembered_targets = []
+                if running is not None:
+                    if running_map.get(conversation_id) is running:
+                        del running_map[conversation_id]
+                    running["settled"].set()
+
+            if cancelled:
+                logger.info("Knowledge extraction for %s cancelled before the vote", conversation_id)
+                message = ("Knowledge extraction was cancelled before the vote; "
+                           "nothing was proposed.")
+                await self.local_api.broadcast_event(
+                    "knowledge_extraction_cancelled",
+                    {"conversation_id": conversation_id, "message": message},
+                )
+                return {"status": "cancelled", "conversation_id": conversation_id,
+                        "message": message}
+
+            # The monitor turns a second press away with a sentinel string, not a
+            # proposal; it must not reach `proposal.topic` below.
+            if proposal == "EXTRACTION_IN_PROGRESS":
+                return await self._refuse_extraction(
+                    conversation_id, "extraction_in_progress",
+                    "Knowledge is already being extracted from this conversation. "
+                    "Wait for it to finish.",
+                )
 
             # THE-COLD-FALLBACK-HIDES-A-D2-REFUSAL-BEHIND-A-SUCCESSFUL-EXTRACTION:
             # the monitor's retry is the right call — extraction still ran — but
@@ -1434,13 +1607,15 @@ Respond in JSON format:
                     )
                     return
 
-                # ADR-009: agent chat = solo voting (Mike only, agent is not a voter).
-                # Remove agent from participants so consensus finalizes on Mike's vote alone.
-                if conversation_id.startswith("agent_"):
-                    user_node_id = self.p2p_manager.node_id
-                    proposal.participants = [
-                        p for p in proposal.participants if p == user_node_id
-                    ]
+                # ADR-009: AI, agent and Telegram chats = solo voting (the owner only).
+                # Set the roster rather than filter it: a Telegram chat names only its
+                # bot, and a filter would leave nobody to vote. It sits above the
+                # announcement because participants go into the commit hash.
+                if (
+                    conversation_id == "local_ai"
+                    or conversation_id.startswith(("ai_", "agent_", "agent-", "telegram-"))
+                ):
+                    proposal.participants = [self.p2p_manager.node_id]
 
                 # Extraction takes a minute or more and a member can drop
                 # inside it, so the roster is read again here. This has to
@@ -1472,9 +1647,7 @@ Respond in JSON format:
 
                 if (
                     conversation_id == "local_ai"
-                    or conversation_id.startswith("ai_")
-                    or conversation_id.startswith("telegram-")
-                    or conversation_id.startswith("agent_")
+                    or conversation_id.startswith(("ai_", "agent_", "agent-", "telegram-"))
                 ):
                     logger.info(
                         "%s - private conversation, knowledge will not be shared with peers",
@@ -1595,21 +1768,13 @@ Respond in JSON format:
                 continue
             from .dpc_agent.index_keys import l6_key
             from .dpc_agent.index_writer import write_index_async
-            from .dpc_agent.indexing_pipeline import index_single_file
-            from .dpc_agent.retrieval import make_backend_for_agent
-            # Same key shape as the full rebuild, from the same helper, so this
-            # incremental add replaces the rebuilt entry instead of sitting beside it.
+            from .dpc_agent.indexing_pipeline import replace_file_in_index
+            # Same key shape as the startup sync, from the same helper, so the replace
+            # finds the rows that sync wrote.
             _l6_key = l6_key(commit_path, self.dpc_home_dir / "knowledge")
 
             def _add_commit(agent_root=agent_mgr.agent_root, provider=agent._embedding_provider):
-                backend = make_backend_for_agent(agent_root)
-                if not backend.vector.load():
-                    return False
-                backend.text.load()
-                index_single_file(commit_path, provider, backend,
-                                  source_layer="L6", source_file_key=_l6_key)
-                backend.save()
-                return True
+                return replace_file_in_index(agent_root, commit_path, provider, "L6", _l6_key)
 
             if await write_index_async(index_dir, _add_commit):
                 logger.info("MEM-3.7: reindexed L6 commit %s for agent %s",
@@ -1618,14 +1783,97 @@ Respond in JSON format:
                 logger.warning("MEM-3.7: L6 commit %s not indexed for %s — the index would not load",
                                commit_path.name, agent_mgr.agent_id)
 
+    async def _reindex_group_commit_into_agents(self, group_id: str, commit_path: Path) -> None:
+        """Add a group's approved commit to the index of each agent the group lists under
+        this node, and no other agent's (ADR-056 Decision 6).
+
+        No human_knowledge_access is asked: who reads a group row is Decision 4, asked at
+        read time. Keyed `group/<group_id>/<file>` and labelled `group`, as the startup
+        sync collects it, so the replace finds the rows that sync wrote.
+        """
+        if not commit_path.exists():
+            return
+        dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
+        if not (dpc_agent_provider and hasattr(dpc_agent_provider, "_managers")):
+            return
+        from .dpc_agent.group_knowledge import group_metadata, lists_agent
+        meta = group_metadata(commit_path.parent.parent)
+        this_node = getattr(self.p2p_manager, "node_id", None) if self.p2p_manager else None
+        if meta is None or meta.get("group_id") != group_id:
+            logger.warning("Group commit %s not indexed: %s has no metadata.json naming %s",
+                           commit_path.name, commit_path.parent.parent.name, group_id)
+            return
+        from .dpc_agent.index_keys import GROUP_LAYER, group_key
+        from .dpc_agent.index_writer import write_index_async
+        from .dpc_agent.indexing_pipeline import replace_file_in_index
+        key = group_key(group_id, commit_path.name)
+        for agent_mgr in dpc_agent_provider._managers.values():
+            agent_root = getattr(agent_mgr, "agent_root", None)
+            if agent_root is None or not lists_agent(meta, this_node, agent_root.name):
+                continue
+            agent = agent_mgr._agent
+            if not (agent and getattr(agent, "_embedding_provider", None)):
+                continue
+            index_dir = agent_root / "state" / "memory_index"
+            if not index_dir.exists():
+                continue
+
+            def _add_commit(agent_root=agent_root, provider=agent._embedding_provider):
+                return replace_file_in_index(agent_root, commit_path, provider, GROUP_LAYER, key)
+
+            if await write_index_async(index_dir, _add_commit):
+                logger.info("Indexed group commit %s of %s for agent %s",
+                            commit_path.name, group_id, agent_mgr.agent_id)
+            else:
+                logger.warning("Group commit %s not indexed for %s — the index would not load",
+                               commit_path.name, agent_mgr.agent_id)
+
+    def start_group_reindex(self, commit) -> None:
+        """Index an applied group commit into its agents, in the background (the approval
+        path and APPLY_KNOWLEDGE_COMMIT both call this)."""
+        from dpc_protocol.markdown_manager import MarkdownKnowledgeManager
+        try:
+            folder = group_knowledge_dir(commit.conversation_id)
+        except ValueError as e:
+            logger.warning("Group commit %s not indexed: %s", commit.commit_id, e)
+            return
+        # The file as written, found by its id: the name depends on how the writer
+        # spelled an empty topic.
+        safe_topic = MarkdownKnowledgeManager.sanitize_filename(commit.topic or "knowledge")
+        commit_path = (find_commit_file(folder, commit.commit_id)
+                       or folder / f"{safe_topic}_{commit.commit_id}.md")
+        group_id = commit.conversation_id
+        commit_id = commit.commit_id
+
+        async def _run() -> None:
+            try:
+                await self._reindex_group_commit_into_agents(group_id, commit_path)
+            except Exception as e:
+                logger.warning("Group commit %s reindex failed: %s", commit_id, e)
+
+        try:
+            task = asyncio.get_running_loop().create_task(_run())
+        except RuntimeError:
+            logger.debug("Group commit reindex not scheduled for %s: no running loop", commit_id)
+            return
+        self._reindex_tasks.add(task)
+        task.add_done_callback(self._reindex_tasks.discard)
+
     async def _on_commit_approved(self, commit) -> None:
         """Notify the UI that consensus was reached and the commit was approved."""
+        is_group = is_group_commit(commit.conversation_id)
+        markdown_file = None
         try:
             # Store result for agent store-and-poll (get_proposal_result tool)
             from dpc_protocol.markdown_manager import MarkdownKnowledgeManager
-            _mkm = MarkdownKnowledgeManager()
-            safe_topic = _mkm.sanitize_filename(commit.topic or "knowledge")
+            safe_topic = MarkdownKnowledgeManager.sanitize_filename(commit.topic or "knowledge")
             markdown_file = f"knowledge/{safe_topic}_{commit.commit_id}.md"
+            if is_group:
+                # ADR-056: the file is in the group's folder, relative to the home.
+                folder = group_knowledge_dir(commit.conversation_id)
+                found = find_commit_file(folder, commit.commit_id)
+                name = found.name if found is not None else f"{safe_topic}_{commit.commit_id}.md"
+                markdown_file = f"conversations/{folder.parent.name}/knowledge/{name}"
             self.pending_results[commit.proposal_id] = {
                 "status": "approved",
                 "commit_id": commit.commit_id,
@@ -1639,6 +1887,8 @@ Respond in JSON format:
                 "summary": commit.summary,
                 "approved_by": commit.approved_by,
                 "vote_comments": commit.vote_comments,
+                # So a group's knowledge list refreshes (ADR-056 Decision 2).
+                "conversation_id": commit.conversation_id,
             })
             bridge = self._get_agent_telegram_bridge(commit.conversation_id)
             if bridge:
@@ -1657,6 +1907,11 @@ Respond in JSON format:
         # live button — which is where the second click came from. Nothing in
         # the reply depends on the index: the commit is already written and
         # applied, and this path only ever logged its failures.
+        # A group commit is not an L6 row: it goes into the agents its group lists,
+        # under its own key (ADR-056 Decision 6).
+        if is_group:
+            self.start_group_reindex(commit)
+            return
         self._start_reindex(markdown_file, commit.commit_id)
 
     def _start_reindex(self, markdown_file: str, commit_id: str) -> None:
@@ -1737,6 +1992,11 @@ Respond in JSON format:
                     monitor.message_buffer = []
                     monitor.knowledge_score = 0.0
 
+            # ADR-056 Decision 2: a group commit left personal.json as it was, so
+            # there is no new context to reload or announce.
+            if is_group_commit(commit.conversation_id):
+                return
+
             # Reload context from disk
             context = self.pcm_core.load_context()
 
@@ -1783,7 +2043,11 @@ Respond in JSON format:
                 proposal.proposal_id, len(change_requests),
             )
             for cr in change_requests:
-                logger.info("  %s: %s", cr["node_id"][:20], cr["comment"][:120])
+                logger.info(
+                    "  %s: revision comment (%d chars)",
+                    cr["node_id"][:20],
+                    len(cr.get("comment") or ""),
+                )
 
             await self.local_api.broadcast_event("knowledge_commit_revision_needed", {
                 "proposal_id": proposal.proposal_id,
@@ -1803,7 +2067,10 @@ Respond in JSON format:
                 )
 
             conv_id = proposal.conversation_id
-            if conv_id and conv_id.startswith("agent_"):
+            if (
+                conv_id and conv_id.startswith("agent_")
+                and self.consensus_manager.is_own_proposal(proposal.proposal_id)
+            ):
                 dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
                 if dpc_agent_provider and hasattr(dpc_agent_provider, '_managers'):
                     agent_mgr = dpc_agent_provider._managers.get(conv_id)
@@ -1820,6 +2087,14 @@ Respond in JSON format:
         """Ask the originating agent to revise its knowledge proposal based on change requests."""
         try:
             if not change_requests:
+                return
+            # The comments below go into an owner turn verbatim, so only a
+            # proposal this node made may be revised here.
+            if not self.consensus_manager.is_own_proposal(proposal.proposal_id):
+                logger.warning(
+                    "Not revising proposal %s for %s: this node did not propose it",
+                    proposal.proposal_id, proposal.conversation_id,
+                )
                 return
 
             feedback_lines = "\n".join(
@@ -1843,11 +2118,26 @@ Respond in JSON format:
             # introspection (ARCH-9 / S23). Same rationale as the voting bypass
             # at line 397-399 (#20/#10/#16) — synthetic prompts must not appear
             # as user turns in conversation history.
+            # The comments are pasted into the turn verbatim, so whoever wrote them asked for
+            # it too (ADR-053, Zcode's review): with a comment from a node that is not one of
+            # the owner's own, that node is the turn's asker, and a flagged tool the revision
+            # reaches for asks the owner first.
+            me = getattr(self.p2p_manager, "node_id", None)
+            own = set(self._own_nodes()) | ({me} if me else set())
+            foreign = [cr.get("node_id") for cr in change_requests
+                       if cr.get("node_id") and cr.get("node_id") not in own]
+            revise_asker = None
+            if foreign:
+                from .dpc_agent.agent import ASKER_UNKNOWN, Asker
+                revise_asker = Asker(ASKER_UNKNOWN, str(foreign[0])[:16], str(foreign[0]),
+                                     is_owner=False, verified=False)
             response = await agent_mgr.process_message(
                 message=revision_prompt,
                 conversation_id=proposal.conversation_id,
                 include_context=False,
                 _skip_history=True,
+                message_source="ui",  # the owner's proposal, revised on this node
+                **({"asker": revise_asker} if revise_asker is not None else {}),
             )
 
             if not response:
@@ -1938,6 +2228,10 @@ Respond in JSON format:
                 "node_id": self.p2p_manager.node_id,
                 "signature": signature_b64,
             }
+            # ADR-056 Decision 8: lets the receiver find a group commit in the group's
+            # folder after a restart; an older node ignores the key.
+            if commit.conversation_id:
+                payload["conversation_id"] = commit.conversation_id
 
             participants = commit.participants or []
             for peer_id in participants:
@@ -2026,7 +2320,7 @@ Respond in JSON format:
     ) -> None:
         """Broadcast KNOWLEDGE_COMMIT_RESULT to remote participants and emit UI event.
 
-        Solo-vote conversations (agent_*, local_ai, ai_*, telegram-*) reduce
+        Solo-vote conversations (local_ai, ai_*, agent_*, agent-*, telegram-*) set
         participants to [local_node_id] for voting. The local node is never in
         p2p_manager.peers, so iterating it produced a misleading "Broadcasted"
         log with zero recipients. Filter self out before iterating.
@@ -2103,18 +2397,36 @@ Respond in JSON format:
         """Delete an entire conversation including history, settings, and files."""
         try:
             if conversation_id.startswith("group-"):
+                group = self.group_manager.get_group(conversation_id)
+                if group is None:
+                    return {"status": "error", "message": f"Group {conversation_id} not found"}
+                # Deleting a group's conversation is leaving it, and the creator
+                # cannot leave (Mike's call, 2026-10-23): say so, rather than
+                # "not found" for a group this node holds.
+                if group.created_by and group.created_by == self.group_manager.node_id:
+                    return {"status": "error",
+                            "message": "This node created the group, and the creator cannot "
+                                       "leave it; delete the group instead"}
                 success = self.group_manager.leave_group(conversation_id)
                 if not success:
                     return {"status": "error", "message": "Group not found or could not be deleted"}
             else:
+                # The id comes from the UI: refused here unless it names a folder
+                # under ~/.dpc/conversations (no '..', separator or drive).
+                if not conversation_paths.is_safe_conversation_id(conversation_id):
+                    return {"status": "error", "message": f"Not a conversation id: {conversation_id!r}"}
                 if conversation_id in self.conversation_monitors:
                     monitor = self.conversation_monitors[conversation_id]
-                    monitor.delete_conversation_folder()
+                    if not monitor.delete_conversation_folder():
+                        return {"status": "error",
+                                "message": f"Could not delete the folder of {conversation_id}"}
                     del self.conversation_monitors[conversation_id]
                 else:
                     import shutil
-                    conv_dir = Path.home() / ".dpc" / "conversations" / conversation_id
-                    if conv_dir.exists():
+                    from dpc_protocol.paths import dpc_home
+                    base = dpc_home() / "conversations"
+                    # Every folder that holds this conversation, a slugged one included.
+                    for conv_dir in conversation_paths.existing_store_dirs(base, conversation_id):
                         shutil.rmtree(conv_dir)
 
             logger.info("Deleted conversation: %s", conversation_id)

@@ -6,15 +6,36 @@ import math
 import os
 import re
 from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import List, Dict, Mapping, Tuple, Any, Iterable, Optional, Set, Union
+from typing import List, Dict, FrozenSet, Mapping, NamedTuple, Tuple, Any, Iterable, Iterator, Optional, Set, Union
 import fnmatch
 from copy import deepcopy
 
 from dpc_protocol.pcm_core import PersonalContext  # For wildcard matching
 
 logger = logging.getLogger(__name__)
+
+_SUPPRESS_EXTENDED_PATH_DENIAL_LOG: ContextVar[bool] = ContextVar(
+    "_SUPPRESS_EXTENDED_PATH_DENIAL_LOG", default=False
+)
+
+
+@contextmanager
+def suppress_extended_path_denial_log() -> Iterator[None]:
+    """Silence extended-path denial audit logging during read-only Tier 1 probes."""
+    token = _SUPPRESS_EXTENDED_PATH_DENIAL_LOG.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_EXTENDED_PATH_DENIAL_LOG.reset(token)
+
+
+def is_extended_path_denial_log_suppressed() -> bool:
+    """Whether extended-path denial logging is currently suppressed in this context."""
+    return bool(_SUPPRESS_EXTENDED_PATH_DENIAL_LOG.get())
 
 # Suffixes of keys that live inside a `tools` block but are NOT tools: they are
 # per-tool settings named `<tool>_<setting>`. `_group_allowed` is a convention
@@ -32,11 +53,112 @@ TOOL_SETTING_SUFFIXES = ('_group_allowed', '_tier1_whitelist')
 # tool_settings: {"run_shell": {"group_allowed": bool, "tier1_whitelist": [...]}}
 TOOL_SETTINGS_KEY = 'tool_settings'
 
+# The model-backed music steps a peer may run on this node's engines (ADR-054 D1:
+# the call kinds of its table). `music.steps` names the shared ones; empty = none.
+MUSIC_STEPS = (
+    "acestep.generate", "acestep.cover", "acestep.repaint",
+    "yue2.synth", "yue2.transcribe", "yue2.tokenize",
+    "describe", "judge",
+)
+# `music.peer_wait_s`: the longest one admitted peer call may run here (ADR-054 Q1, the owner's default).
+MUSIC_PEER_WAIT_S_DEFAULT = 1800
+
+# A node id as dpc_protocol.crypto.generate_node_id writes it: the first 32 hex
+# of the SHA-256 of the public key. A reinstall makes a new key and a new id,
+# so a block by id does not outlive the peer's reinstall. One pattern, the
+# protocol's (`is_valid_node_id` guards every certificate path with it).
+from dpc_protocol.crypto import NODE_ID_RE  # noqa: E402
+
+
+def is_blocked_by(firewall: Any, node_id: Any) -> bool:
+    """Whether `firewall` blocks `node_id` (`blocked_nodes`); False without one.
+
+    For callers that may hold no firewall or a test double: only a real
+    `True` from `ContextFirewall.is_blocked` counts.
+    """
+    check = getattr(firewall, "is_blocked", None)
+    if not callable(check):
+        return False
+    try:
+        return check(node_id) is True
+    except Exception:
+        return False
+
+
+class OwnNodeGroup(NamedTuple):
+    """The own node group an agent (or the node) uses: see `get_own_node_group`."""
+    name: Optional[str]
+    nodes: FrozenSet[str]
+    source: str  # 'profile', 'node' or 'none'
+    why: str     # why `nodes` is empty; '' when the group was found
+
+
+def get_own_node_group(firewall: Any, profile_name: Optional[str] = None) -> OwnNodeGroup:
+    """The own node group of an agent profile, or of the node with no profile (ADR-048
+    Amendment 2): the profile's `memory.own_node_group` when present and not null, else
+    `dpc_agent.memory.own_node_group`. A profile value replaces the node's, never merges
+    with it, and a broken one gives no own nodes instead of falling back to the node's.
+
+    Reads `firewall.rules` and `firewall.node_groups` now, so a save applies to the next call.
+    """
+    rules = getattr(firewall, "rules", None)
+    rules = rules if isinstance(rules, dict) else {}
+    groups = getattr(firewall, "node_groups", None)
+    groups = groups if isinstance(groups, dict) else {}
+
+    def memory_of(block: Any) -> Dict[str, Any]:
+        mem = block.get("memory") if isinstance(block, dict) else None
+        return mem if isinstance(mem, dict) else {}
+
+    profiles = rules.get("agent_profiles")
+    profile = profiles.get(profile_name) if profile_name and isinstance(profiles, dict) else None
+    name = memory_of(profile).get("own_node_group")
+    source, where = "profile", "memory.own_node_group"
+    if name is None:
+        name = memory_of(rules.get("dpc_agent")).get("own_node_group")
+        source, where = "node", "dpc_agent.memory.own_node_group"
+    if name is None:
+        return OwnNodeGroup(None, frozenset(), "none", "memory.own_node_group is not set")
+    if not isinstance(name, str) or not name:
+        return OwnNodeGroup(None, frozenset(), source, f"{where} is not a group name")
+    if name.startswith("_") or name not in groups:
+        # Save refuses this; a hand edit can still leave it.
+        return OwnNodeGroup(name, frozenset(), source, f"'{name}' is not in node_groups")
+    members = groups.get(name)
+    nodes = frozenset(n for n in members if isinstance(n, str)) if isinstance(members, (list, tuple, set)) \
+        else frozenset()
+    return OwnNodeGroup(name, nodes, source, "")
+
+
+def _own_node_group_error(memory: Dict[str, Any], where: str,
+                          config_dict: Dict[str, Any]) -> Optional[str]:
+    """The save error for `<where>.own_node_group`, or None: absent and null pass, anything
+    else must name a group in the config's `node_groups`."""
+    name = memory.get('own_node_group')
+    if name is None:
+        return None
+    node_groups = config_dict.get('node_groups')
+    known = {k for k in node_groups if isinstance(k, str) and not k.startswith('_')} \
+        if isinstance(node_groups, dict) else set()
+    if not isinstance(name, str) or not name:
+        return f"'{where}.own_node_group' must be the name of a node group"
+    if name not in known:
+        return (f"'{where}.own_node_group' names '{name}', which is not in "
+                "node_groups (add it under Firewall Rules → Node Groups first)")
+    return None
+
 
 def _is_tool_key(name: str) -> bool:
     """True for keys in a `tools` block that name an actual tool."""
     return not name.startswith('_') and not name.endswith(TOOL_SETTING_SUFFIXES)
 
+
+# A removed tool -> the tool that took it in. At start its value in each `tools` block is
+# carried to that tool when the block does not name it yet, before the prune drops the old key,
+# so an agent keeps what the person allowed (ADR-057 D4).
+REPLACED_TOOLS = {
+    'comfyui_queue_status': 'comfyui_capabilities',  # ADR-057 S2a
+}
 
 # Tool names that are no longer registered but are still accepted in config:
 # older keys that the loader maps onto the tools that replaced them.
@@ -44,7 +166,7 @@ LEGACY_TOOL_ALIASES = frozenset({
     'repo_read', 'repo_write_commit', 'drive_read', 'drive_write',
     'extended_path_read', 'extended_path_write',
     'repo_list', 'drive_list', 'extended_path_list',
-})
+}) | frozenset(REPLACED_TOOLS)
 
 _known_tool_names_cache: Optional[Set[str]] = None
 
@@ -79,30 +201,89 @@ def _known_tool_names() -> Optional[Set[str]]:
 
 
 # What this node serves, in two lists (ADR-041 D5). Each key is one constant
-# so a rename is one line. `serving_alias` is the deprecated single form,
-# folded into `serving_local` at load.
+# so a rename is one line. `serving_alias` was the single form; alone it is
+# still folded into `serving_local` at load, and beside the list it names which
+# local entry a request naming no alias is served from (ADR-044 point 9).
 SERVING_LOCAL_KEY = 'serving_local'
 SERVING_VENDOR_KEY = 'serving_vendor'
 VENDOR_QUOTAS_KEY = 'vendor_quotas'
+# ADR-041 D5, amendment 2026-09-29: the guest ceiling on a subscription-billed
+# vendor alias, counted in the vendor's own request/token units rather than
+# money (see guest_vendor_quota.py). Keyed by alias, like VENDOR_QUOTAS_KEY.
+VENDOR_REQUEST_QUOTAS_KEY = 'vendor_request_quotas'
+VENDOR_TOKEN_QUOTAS_KEY = 'vendor_token_quotas'
+VENDOR_OWNER_RESERVE_KEY = 'vendor_owner_reserve'
 SERVING_ALIAS_KEY = 'serving_alias'
 
 # Which provider types may stand in which list, by the resource they spend:
 # a local type's is the card, a vendor type's is money and needs a ceiling.
+# The UI's LOCAL_SERVING_TYPES (inferenceSharing.ts) means what the door offers peers, not this.
 # The last two are somebody else's model and belong in neither (D7 part 1).
-LOCAL_PROVIDER_TYPES = frozenset({'ollama', 'llamacpp_server', 'local_whisper'})
+LOCAL_PROVIDER_TYPES = frozenset({'ollama', 'llamacpp_server', 'strata', 'local_whisper'})
+# A local type that transcribes and does not chat: it may stand in serving_local
+# for a peer's transcription, but it answers no chat completion (gateway.serves_chat)
+# and extracts no knowledge (knowledge_routing).
+TRANSCRIPTION_ONLY_PROVIDER_TYPES = frozenset({'local_whisper'})
 VENDOR_PROVIDER_TYPES = frozenset({
-    'openai_compatible', 'anthropic', 'zai', 'deepseek', 'gemini', 'github_models', 'gigachat',
+    'openai_compatible', 'anthropic', 'zai', 'deepseek', 'neuraldeep', 'gemini', 'github_models',
+    'gigachat',
 })
 UNSERVABLE_PROVIDER_TYPES = frozenset({'dpc_agent', 'remote_peer'})
 
-# The owner's tariff (ADR-041 D3, amendment): rates per 1M tokens in the
-# node's currency, dated per alias, and the subset of the allowed peers who
+# The owner's tariff (ADR-041 D3, amendment): rates per 1M tokens in each
+# alias's currency, dated per alias, and the subset of the allowed peers who
 # get them at zero. Beside the serving lists because they answer the next
 # question about the same aliases — what a call on them costs the caller.
 COMPUTE_CURRENCY_KEY = 'currency'
 SERVING_TARIFF_KEY = 'serving_tariff'
+# alias -> ISO 4217 code, over the provider's unit and the node default. Named
+# after the row column it ends up in, because it is that value, declared.
+TARIFF_CURRENCY_KEY = 'tariff_currency'
+TARIFF_CURRENCY_EXPLICIT = 'explicit'
+TARIFF_CURRENCY_PROVIDER = 'provider'
+TARIFF_CURRENCY_NODE = 'node'
 FREE_NODES_KEY = 'free_nodes'
 FREE_GROUPS_KEY = 'free_groups'
+
+# `file_transfer.proved_connection`: the entry that decides for a sender no node
+# or group entry names while this node holds a proved connection with it
+# (`p2p_manager.PROVED_CONNECTION_TYPES`, direct TLS). Shaped like a node entry,
+# plus one value a node entry does not take: `file_transfer.allow` = "ask".
+#
+# "Proved" means the peer proved it holds the key of its own node id during the
+# TLS handshake. It does not mean the two people know each other: an inbound
+# direct connection is accepted from any DPC node that can reach the port, and
+# where a DHT is configured it hands a node's address to anyone who asks for its
+# node id. So the default is "ask":
+# the first file from a sender no entry names is put to the user, a proved
+# connection included, and "Always allow" there writes a node entry. "allow"
+# here means every directly connected peer may send within the limits below
+# without a question; the owner opts in. The limits are not applied while the
+# value is "ask" (the user sees the file) — they are what "Always allow" copies
+# into the node entry it writes. Mike's call, 2026-10-25.
+# The default stands in when the key is absent, so an older rules file asks too.
+FILE_TRANSFER_PROVED_CONNECTION_KEY = 'proved_connection'
+FILE_TRANSFER_PROVED_CONNECTION_DEFAULT = {
+    "file_transfer.allow": "ask",
+    "file_transfer.max_size_mb": 1000,
+    "file_transfer.allowed_mime_types": ["*"],
+}
+# The values `file_transfer.proved_connection.file_transfer.allow` takes.
+FILE_TRANSFER_PROVED_CONNECTION_ALLOW_VALUES = ('allow', 'ask', 'deny')
+
+# `knowledge_extraction.send_without_asking`: the targets the owner chose "don't
+# ask again" for in the Extract Knowledge question (consent_required). Each entry
+# is the target's facts. For a local alias a yes holds only while all of them
+# still match, so the same alias at another URL, host scope, type or kind asks
+# again; for a peer it is bound to the alias and the peer alone. The fields are
+# `knowledge_routing.CONSENT_TARGET_FIELDS` (a test keeps the two in step). Written
+# through the editor's own save by `KnowledgeService`; the editor shows the
+# entries with a Remove button. Mike's call, 2026-11-14; the names are proposed.
+KNOWLEDGE_EXTRACTION_KEY = 'knowledge_extraction'
+SEND_WITHOUT_ASKING_KEY = 'send_without_asking'
+KNOWLEDGE_EXTRACTION_ENTRY_FIELDS = (
+    'provider_alias', 'provider_type', 'provider_kind', 'host_scope', 'compute_host', 'url',
+)
 
 # ISO 4217 List One (current currencies and funds) as published by SIX, the
 # standard's maintenance agency: list-one.xml, Pblshd="2026-01-01", 178 codes.
@@ -185,7 +366,11 @@ class ServingLists:
     """The two lists after classification: what the doors may serve."""
     local: Tuple[str, ...]
     vendor: Tuple[str, ...]
-    quotas: Dict[str, float]  # alias -> USD per day, per caller
+    quotas: Dict[str, float]  # alias -> amount per day, per caller, in the alias's billing currency
+    # Aliases the lists name that the loaded registry does not carry, as
+    # (list key, alias): left out of `local`/`vendor`, so `owner_of` answers
+    # None for them, the not-served answer of each door (ADR-041 D5, 2026-11-11).
+    absent: Tuple[Tuple[str, str], ...] = ()
 
     def owner_of(self, alias: str) -> Optional[str]:
         """`"local"`, `"vendor"`, or None for an alias in neither list."""
@@ -202,6 +387,22 @@ def _split_tool_setting(name: str) -> Optional[Tuple[str, str]]:
         if name.endswith(suffix) and len(name) > len(suffix):
             return name[: -len(suffix)], suffix.lstrip('_')
     return None
+
+
+# ADR-049 Decision 3 and 6: the entries a node group's (or a node's) rules use for an agent.
+AGENT_LAYER_ENTRY = "memory_layers"
+AGENT_LAYERS = ("L5", "L6", "EXT")
+SHAREABLE_SKILLS_ENTRY = "skills:shareable"
+
+
+def _agent_entry_error(resource_path: str) -> str:
+    """Why an entry for an agent is malformed, or "" (other entries are not judged here)."""
+    head, _, part = str(resource_path).partition(":")
+    if head == AGENT_LAYER_ENTRY and part not in AGENT_LAYERS:
+        return f"'{resource_path}' names no memory layer (one of {', '.join(AGENT_LAYERS)})"
+    if head == "skills" and resource_path != SHAREABLE_SKILLS_ENTRY:
+        return f"'{resource_path}' is not '{SHAREABLE_SKILLS_ENTRY}'"
+    return ""
 
 
 class ContextFirewall:
@@ -235,11 +436,21 @@ class ContextFirewall:
             if not k.startswith('_') and isinstance(v, list)
         }
 
+        # Nodes this node refuses outright: no session, no dial, their group
+        # posts relayed nowhere and waking nobody. Wins over every allow.
+        blocked = self.rules.get('blocked_nodes', [])
+        self.blocked_nodes: Set[str] = (
+            {n for n in blocked if isinstance(n, str)} if isinstance(blocked, list) else set()
+        )
+
         # Parse compute sharing settings
         self._parse_compute_settings()
 
         # Parse transcription sharing settings
         self._parse_transcription_settings()
+
+        # Parse music sharing settings (ADR-054 D2)
+        self._parse_music_settings()
 
         # Parse notification settings
         self._parse_notification_settings()
@@ -274,10 +485,32 @@ class ContextFirewall:
                 SERVING_ALIAS_KEY, SERVING_LOCAL_KEY, legacy,
             )
         self.compute_serving_local: List[str] = local
+        # The explicit default (ADR-044 point 9): with two local engines "the
+        # first entry" is no choice, so the owner names it. The checks above
+        # refused a `serving_alias` that is not in the list.
+        self.compute_serving_default: Optional[str] = legacy if legacy in local else None
         self.compute_serving_vendor: List[str] = list(compute.get(SERVING_VENDOR_KEY) or [])
         self.compute_vendor_quotas: Dict[str, float] = {
             alias: float(quota)
             for alias, quota in (compute.get(VENDOR_QUOTAS_KEY) or {}).items()
+            if not alias.startswith('_')
+        }
+        # ADR-041 D5, amendment 2026-09-29 — the guest ceiling in the vendor's
+        # own units. Shape validated in `_compute_list_errors`; read as-is
+        # here, ints already checked non-negative.
+        self.compute_vendor_request_quotas: Dict[str, Dict[str, int]] = {
+            alias: dict(entry)
+            for alias, entry in (compute.get(VENDOR_REQUEST_QUOTAS_KEY) or {}).items()
+            if not alias.startswith('_') and isinstance(entry, dict)
+        }
+        self.compute_vendor_token_quotas: Dict[str, Dict[str, int]] = {
+            alias: dict(entry)
+            for alias, entry in (compute.get(VENDOR_TOKEN_QUOTAS_KEY) or {}).items()
+            if not alias.startswith('_') and isinstance(entry, dict)
+        }
+        self.compute_vendor_owner_reserve: Dict[str, float] = {
+            alias: float(fraction)
+            for alias, fraction in (compute.get(VENDOR_OWNER_RESERVE_KEY) or {}).items()
             if not alias.startswith('_')
         }
         # The tariff (ADR-041 D3, amendment). The shape was checked above; here
@@ -293,15 +526,27 @@ class ContextFirewall:
             for alias, entries in (compute.get(SERVING_TARIFF_KEY) or {}).items()
             if not alias.startswith('_')
         }
+        self.compute_tariff_currency: Dict[str, str] = {
+            alias: code
+            for alias, code in (compute.get(TARIFF_CURRENCY_KEY) or {}).items()
+            if not alias.startswith('_')
+        }
         self.compute_free_nodes: List[str] = list(compute.get(FREE_NODES_KEY) or [])
         self.compute_free_groups: List[str] = list(compute.get(FREE_GROUPS_KEY) or [])
-        if self.compute_serving_tariff and self.compute_currency is None:
+        # A vendor alias may take its provider's unit, unknown until the
+        # providers load, so only the others can be called unitless here.
+        unitless = [
+            alias for alias in self.compute_serving_tariff
+            if alias not in self.compute_tariff_currency and alias not in self.compute_serving_vendor
+        ]
+        if unitless and self.compute_currency is None:
             logger.warning(
-                "compute.%s names %d alias(es) but compute.%s is not set, so no tariff is "
-                "declared and every call is a gift (tariff null). Set the ISO 4217 code of the "
-                "unit the rates are in, in privacy_rules.json under compute.%s.",
-                SERVING_TARIFF_KEY, len(self.compute_serving_tariff), COMPUTE_CURRENCY_KEY,
-                COMPUTE_CURRENCY_KEY,
+                "compute.%s names %d alias(es) with no currency - neither compute.%s nor "
+                "compute.%s is set for them - so no tariff is declared and every call on them is "
+                "a gift (tariff null). Set the ISO 4217 code of the unit the rates are in, in "
+                "privacy_rules.json under compute.%s, or per alias under compute.%s.",
+                SERVING_TARIFF_KEY, len(unitless), COMPUTE_CURRENCY_KEY, TARIFF_CURRENCY_KEY,
+                COMPUTE_CURRENCY_KEY, TARIFF_CURRENCY_KEY,
             )
         served = set(self.compute_serving_local) | set(self.compute_serving_vendor)
         for alias in self.compute_serving_tariff:
@@ -315,7 +560,7 @@ class ContextFirewall:
                      self.compute_enabled, len(self.compute_allowed_nodes),
                      len(self.compute_allowed_groups), len(self.compute_allowed_models),
                      self.compute_serving_local, self.compute_serving_vendor)
-        if self.compute_enabled and not self.compute_serving_alias:
+        if self.compute_enabled and not self.compute_serving_alias and not self.compute_serving_vendor:
             logger.warning(
                 "Compute sharing is enabled but compute.serving_local is empty (and the older "
                 "serving_alias unset) — peer inference requests will be refused. Name the alias "
@@ -324,12 +569,22 @@ class ContextFirewall:
 
     @property
     def compute_serving_alias(self) -> Optional[str]:
-        """The one alias the P2P door serves peers from: the first local entry.
+        """The default alias the P2P door serves when a peer names none.
 
-        The two doors read one list. A one-entry `serving_local` — which is
-        what a folded `serving_alias` produces — leaves the peer path exactly
-        as it was.
+        The two doors read one list. Since 2026-09-18 (Mike's call, ADR-041
+        amendment) every entry in `serving_local` is served over P2P, not only
+        this one; this stays the default for a request that carries no
+        provider, and the state line reads it. Since 2026-09-28 the vendor
+        list is served over P2P as well, and is never this default: a guest
+        that names no alias is not sent to a vendor on the owner's key.
+
+        Since 2026-10-18 (Mike's call, ADR-044 point 9) the owner names it:
+        `compute.serving_alias`, which must be one of `serving_local`. Absent,
+        the first entry is taken as before, and the P2P door says once that
+        the choice was list order.
         """
+        if self.compute_serving_default:
+            return self.compute_serving_default
         return self.compute_serving_local[0] if self.compute_serving_local else None
 
     @staticmethod
@@ -361,14 +616,14 @@ class ContextFirewall:
         known_quotas: Dict[str, float] = {}
         if quotas is not None:
             if not isinstance(quotas, dict):
-                errors.append(f"'compute.{VENDOR_QUOTAS_KEY}' must be an object of alias -> USD per day per caller")
+                errors.append(f"'compute.{VENDOR_QUOTAS_KEY}' must be an object of alias -> amount per day per caller, in the currency the alias bills in")
             else:
                 for alias, quota in quotas.items():
                     if alias.startswith('_'):
                         continue
                     if isinstance(quota, bool) or not isinstance(quota, (int, float)) or quota < 0:
                         errors.append(
-                            f"'compute.{VENDOR_QUOTAS_KEY}.{alias}' must be a non-negative number of USD per day, got {quota!r}"
+                            f"'compute.{VENDOR_QUOTAS_KEY}.{alias}' must be a non-negative amount per day in the currency the alias bills in, got {quota!r}"
                         )
                     else:
                         known_quotas[alias] = float(quota)
@@ -387,15 +642,105 @@ class ContextFirewall:
                 )
 
         legacy = compute.get(SERVING_ALIAS_KEY)
-        if legacy and compute.get(SERVING_LOCAL_KEY) is not None and isinstance(legacy, str):
-            if not local or local[0] != legacy:
+        if legacy is not None and not isinstance(legacy, str):
+            errors.append(f"'compute.{SERVING_ALIAS_KEY}' must be a provider alias (a string) or null")
+        elif legacy and compute.get(SERVING_LOCAL_KEY) is not None:
+            if legacy not in local:
                 errors.append(
                     f"compute.{SERVING_ALIAS_KEY} = {legacy!r} disagrees with compute.{SERVING_LOCAL_KEY} = {local!r}; "
-                    f"the P2P door serves the first local entry, so put the alias first in the list and drop "
-                    f"{SERVING_ALIAS_KEY}"
+                    f"it names the local alias a request naming none is served from, so it must be one of "
+                    f"the list: add it to {SERVING_LOCAL_KEY}, or choose another"
                 )
 
         errors.extend(ContextFirewall._tariff_errors(compute))
+        errors.extend(ContextFirewall._vendor_guest_quota_errors(compute))
+        return errors
+
+    @staticmethod
+    def _vendor_guest_quota_errors(compute: Dict[str, Any]) -> List[str]:
+        """Shape checks for the guest ceiling on a subscription vendor key
+        (ADR-041 D5, amendment 2026-09-29). Whether an alias actually *has*
+        one of these entries is not checked here — a subscription alias with
+        none is refused at request time, not at load, because the load path
+        cannot tell a subscription key from a wallet one without a live read
+        of the provider (`guest_vendor_quota.py`)."""
+        errors: List[str] = []
+
+        def _non_negative_int(value: Any) -> bool:
+            return not isinstance(value, bool) and isinstance(value, int) and value >= 0
+
+        request_quotas = compute.get(VENDOR_REQUEST_QUOTAS_KEY)
+        if request_quotas is not None:
+            if not isinstance(request_quotas, dict):
+                errors.append(
+                    f"'compute.{VENDOR_REQUEST_QUOTAS_KEY}' must be an object of alias -> "
+                    "{per_session, per_week}, request counts per guest"
+                )
+            else:
+                for alias, entry in request_quotas.items():
+                    if alias.startswith('_'):
+                        continue
+                    if not isinstance(entry, dict) or not entry:
+                        errors.append(
+                            f"'compute.{VENDOR_REQUEST_QUOTAS_KEY}.{alias}' must be an object "
+                            "with at least one of per_session, per_week"
+                        )
+                        continue
+                    for field in ("per_session", "per_week"):
+                        if field in entry and not _non_negative_int(entry[field]):
+                            errors.append(
+                                f"'compute.{VENDOR_REQUEST_QUOTAS_KEY}.{alias}.{field}' must be "
+                                f"a non-negative integer request count, got {entry[field]!r}"
+                            )
+                    unknown = set(entry) - {"per_session", "per_week"}
+                    if unknown:
+                        errors.append(
+                            f"'compute.{VENDOR_REQUEST_QUOTAS_KEY}.{alias}' has unknown field(s) "
+                            f"{sorted(unknown)!r}: only per_session, per_week"
+                        )
+
+        token_quotas = compute.get(VENDOR_TOKEN_QUOTAS_KEY)
+        if token_quotas is not None:
+            if not isinstance(token_quotas, dict):
+                errors.append(
+                    f"'compute.{VENDOR_TOKEN_QUOTAS_KEY}' must be an object of alias -> "
+                    "{per_day}, a token count per guest per UTC day"
+                )
+            else:
+                for alias, entry in token_quotas.items():
+                    if alias.startswith('_'):
+                        continue
+                    if not isinstance(entry, dict) or "per_day" not in entry:
+                        errors.append(
+                            f"'compute.{VENDOR_TOKEN_QUOTAS_KEY}.{alias}' must be an object with "
+                            "a per_day field"
+                        )
+                    elif not _non_negative_int(entry["per_day"]):
+                        errors.append(
+                            f"'compute.{VENDOR_TOKEN_QUOTAS_KEY}.{alias}.per_day' must be a "
+                            f"non-negative integer token count, got {entry['per_day']!r}"
+                        )
+
+        reserve = compute.get(VENDOR_OWNER_RESERVE_KEY)
+        if reserve is not None:
+            if not isinstance(reserve, dict):
+                errors.append(
+                    f"'compute.{VENDOR_OWNER_RESERVE_KEY}' must be an object of alias -> a "
+                    "fraction in [0, 1) of each vendor window kept for the owner"
+                )
+            else:
+                for alias, fraction in reserve.items():
+                    if alias.startswith('_'):
+                        continue
+                    if (
+                        isinstance(fraction, bool)
+                        or not isinstance(fraction, (int, float))
+                        or not (0 <= fraction < 1)
+                    ):
+                        errors.append(
+                            f"'compute.{VENDOR_OWNER_RESERVE_KEY}.{alias}' must be a fraction in "
+                            f"[0, 1), got {fraction!r}"
+                        )
         return errors
 
     @staticmethod
@@ -416,6 +761,23 @@ class ContextFirewall:
                 f"'compute.{COMPUTE_CURRENCY_KEY}' must be an ISO 4217 code — three upper-case letters "
                 f"from the standard's list, such as 'USD' or 'RUB' — got {currency!r}"
             )
+
+        per_alias = compute.get(TARIFF_CURRENCY_KEY)
+        if per_alias is not None and not isinstance(per_alias, dict):
+            errors.append(
+                f"'compute.{TARIFF_CURRENCY_KEY}' must be an object of alias -> ISO 4217 code, "
+                f"got {per_alias!r}"
+            )
+        elif per_alias:
+            for alias, code in per_alias.items():
+                if alias.startswith('_'):
+                    continue
+                if not isinstance(code, str) or code not in ISO_4217_CODES:
+                    errors.append(
+                        f"'compute.{TARIFF_CURRENCY_KEY}.{alias}' must be an ISO 4217 code — three "
+                        f"upper-case letters from the standard's list, such as 'USD' or 'RUB' — "
+                        f"got {code!r}"
+                    )
 
         tariff = compute.get(SERVING_TARIFF_KEY)
         if tariff is not None and not isinstance(tariff, dict):
@@ -491,9 +853,35 @@ class ContextFirewall:
             return True
         return any(group in self.compute_free_groups for group in self._get_groups_for_node(peer_id))
 
-    def tariff_for(self, alias: str, *, peer_id: str, at: Union[datetime, date]) -> Optional[AppliedTariff]:
+    def tariff_currency_for(self, alias: str, provider: Any = None) -> Tuple[Optional[str], Optional[str]]:
+        """The unit `alias`'s tariff is in, and its source: `explicit`, `provider` or `node`.
+
+        ADR-041 D3, amendment of 2026-09-28: `compute.tariff_currency.<alias>`,
+        else for a `serving_vendor` alias what its provider bills in (the
+        ceiling's own `vendor_ceiling_currency`), else `compute.currency`,
+        else `(None, None)` — no tariff. With no `provider` the provider step
+        is skipped: that function would otherwise match the alias name against
+        the USD tables. Nothing converts; the rates are numbers in this unit.
+        """
+        explicit = self.compute_tariff_currency.get(alias)
+        if explicit is not None:
+            return explicit, TARIFF_CURRENCY_EXPLICIT
+        if provider is not None and alias in self.compute_serving_vendor:
+            from .dpc_agent.pricing import vendor_ceiling_currency  # pricing imports this module
+            billed = vendor_ceiling_currency(alias, provider)
+            if billed is not None:
+                return billed, TARIFF_CURRENCY_PROVIDER
+        if self.compute_currency is not None:
+            return self.compute_currency, TARIFF_CURRENCY_NODE
+        return None, None
+
+    def tariff_for(
+        self, alias: str, *, peer_id: str, at: Union[datetime, date], provider: Any = None,
+    ) -> Optional[AppliedTariff]:
         """The tariff a call on `alias` by `peer_id` on the day of `at` is charged at.
 
+        Its unit is `tariff_currency_for(alias, provider)`: pass the provider
+        that serves the alias, or a vendor alias is read in the node default.
         None is «not declared» — no currency, or no entry for the alias whose
         `from` is on or before the day — and the call is a gift. The newest
         such entry applies; a free peer gets the same entry at zero, and only
@@ -508,15 +896,16 @@ class ContextFirewall:
             day = at.astimezone(timezone.utc).date()
         else:
             day = at
-        if self.compute_currency is None:
+        currency, _ = self.tariff_currency_for(alias, provider)
+        if currency is None:
             return None
         applicable = [entry for entry in self.compute_serving_tariff.get(alias, ()) if entry.from_date <= day]
         if not applicable:
             return None
         entry = max(applicable, key=lambda e: e.from_date)
         if self._is_free_for(peer_id):
-            return AppliedTariff(0.0, 0.0, self.compute_currency, entry.from_date)
-        return AppliedTariff(entry.in_per_1m, entry.out_per_1m, self.compute_currency, entry.from_date)
+            return AppliedTariff(0.0, 0.0, currency, entry.from_date)
+        return AppliedTariff(entry.in_per_1m, entry.out_per_1m, currency, entry.from_date)
 
     def classify_serving_lists(self, provider_types: Mapping[str, Optional[str]]) -> ServingLists:
         """The two lists checked against what each alias's provider is.
@@ -527,10 +916,15 @@ class ContextFirewall:
         that is somebody else's model — `remote_peer`, `dpc_agent` — in either
         list (ADR-041 D7 part 1: what is shared is not shared onward), a
         paying type under `serving_local`, a card type under `serving_vendor`,
-        a type the tables do not know, and an alias whose type this mapping
-        does not carry at all.
+        a type the tables do not know, and an alias whose type is None.
 
-        That last refusal is the one an earlier reading of this docstring got
+        Amended 2026-11-11 (Mike's call): an alias absent from a mapping that
+        carries other aliases is dropped with a WARNING and reported in
+        `ServingLists.absent`; the rest are served and a call naming it gets
+        each door's not-served answer. An EMPTY mapping still refuses, for the
+        reason below.
+
+        The refusal is the one an earlier reading of this docstring got
         wrong: an unloaded alias used to keep its place silently, and the
         place is what `owner_of` answers from. So an empty registry — the
         state at early start, before the providers are read — made every
@@ -541,19 +935,32 @@ class ContextFirewall:
         unknown class is a refusal of that alias and not a pass; both callers
         already turn the refusal into a shut door.
         """
+        absent: List[Tuple[str, str]] = []
         for key, aliases, allowed, other_key in (
             (SERVING_LOCAL_KEY, self.compute_serving_local, LOCAL_PROVIDER_TYPES, SERVING_VENDOR_KEY),
             (SERVING_VENDOR_KEY, self.compute_serving_vendor, VENDOR_PROVIDER_TYPES, SERVING_LOCAL_KEY),
         ):
             for alias in aliases:
+                if alias not in provider_types and provider_types:
+                    # A registry that carries other aliases and not this one:
+                    # the alias was removed, so it is dropped and named, and
+                    # the rest keep serving (ADR-041 D5, 2026-11-11).
+                    logger.warning(
+                        "compute.%s names '%s', whose provider is not in providers.json (it is "
+                        "absent from the loaded registry): it is dropped from the serving lists "
+                        "and a call naming it is not served; remove it from privacy_rules.json",
+                        key, alias,
+                    )
+                    absent.append((key, alias))
+                    continue
                 provider_type = provider_types.get(alias)
                 if provider_type is None:
                     raise ValueError(
                         f"compute.{key} names '{alias}', whose provider is not loaded, so what "
-                        "bounds it — the card or a daily ceiling in dollars — cannot be "
+                        "bounds it — the card or a daily ceiling in money — cannot be "
                         "established; it is refused rather than served on a guess (ADR-041 D5). "
-                        "Either the alias is absent from providers.json, or the registry is not "
-                        "up yet at this moment"
+                        "The registry carries no provider at all at this moment (not up yet), "
+                        "or the alias has no type"
                     )
                 refusal = onward_sharing_refusal(key, alias, provider_type)
                 if refusal:
@@ -569,11 +976,28 @@ class ContextFirewall:
                     f"compute.{key} names '{alias}', whose provider type {provider_type!r} is classified as "
                     "neither local nor vendor; it is refused rather than guessed at"
                 )
+        gone = {alias for _, alias in absent}
         return ServingLists(
-            local=tuple(self.compute_serving_local),
-            vendor=tuple(self.compute_serving_vendor),
-            quotas=dict(self.compute_vendor_quotas),
+            local=tuple(a for a in self.compute_serving_local if a not in gone),
+            vendor=tuple(a for a in self.compute_serving_vendor if a not in gone),
+            quotas={a: q for a, q in self.compute_vendor_quotas.items() if a not in gone},
+            absent=tuple(absent),
         )
+
+    def log_own_node_group(self) -> OwnNodeGroup:
+        """One line: the node's own node group (ADR-048 Amendment 2), which every agent
+        without a value of its own takes, or a warning when it names a missing group."""
+        own = get_own_node_group(self, None)
+        if own.source == "none":
+            logger.info("Node's own node group: not set (dpc_agent.memory.own_node_group); "
+                        "agents without a value of their own have no own nodes")
+        elif own.why:
+            logger.warning("Node's own node group: %s, so the agents that take it have no own nodes",
+                           own.why)
+        else:
+            logger.info("Node's own node group: '%s' (%d node%s)", own.name, len(own.nodes),
+                        "" if len(own.nodes) == 1 else "s")
+        return own
 
     def log_compute_sharing_state(self, known_aliases: Optional[Iterable[str]] = None):
         """Say the compute-sharing posture once, where the log can hear it.
@@ -590,30 +1014,47 @@ class ContextFirewall:
         """
         if not self.compute_enabled:
             logger.info("Compute sharing: disabled")
-        elif not self.compute_serving_alias:
+        elif not self.compute_serving_alias and not self.compute_serving_vendor:
             logger.warning(
                 "Compute sharing is enabled but compute.serving_local is empty (and the older "
                 "serving_alias unset) — peer inference requests will be refused. Name the alias "
                 "this node should serve peers from in privacy_rules.json under compute.serving_local."
             )
-        elif known_aliases is not None and self.compute_serving_alias not in set(known_aliases):
+        elif known_aliases is not None and (
+                unknown := [a for a in self.compute_serving_local + self.compute_serving_vendor
+                            if a not in set(known_aliases)]):
             # A name that resolves to nothing used to read like a name that
             # works: the line below would announce it, the peer-facing provider
             # list would filter to it and come out empty, and the failure would
             # arrive only when a peer asked. Observed 2026-08-21 with
             # `serving_alias` still naming an Ollama alias deleted hours before.
             logger.warning(
-                "Compute sharing is enabled and compute.serving_local names '%s' first, which is "
-                "not a configured provider — peers are told this node offers nothing, and a "
-                "request that does arrive is refused on the missing alias. Point it at a "
-                "live alias in privacy_rules.json, or turn compute.enabled off.",
-                self.compute_serving_alias,
+                "Compute sharing is enabled and compute.serving_local names %s, which is not a "
+                "configured provider — peers are not offered it, and a request that does arrive "
+                "is refused on the missing alias. Point it at a live alias in "
+                "privacy_rules.json, or turn compute.enabled off.",
+                ", ".join(repr(a) for a in unknown),
             )
         else:
+            # Every listed alias is served since 2026-09-18, so the line names
+            # them all; the first local one is only what a request naming none
+            # gets. Vendor aliases reach peers too since 2026-09-28.
+            vendor = (
+                " and vendor alias(es) %s, whose prompts go to the vendor"
+                % ", ".join(repr(a) for a in self.compute_serving_vendor)
+                if self.compute_serving_vendor else ""
+            )
+            default = (
+                "; a request naming none gets %r (%s)" % (
+                    self.compute_serving_alias,
+                    "compute.serving_alias" if self.compute_serving_default else "first in the list",
+                )
+                if self.compute_serving_alias else ""
+            )
             logger.info(
-                "Compute sharing: enabled, serving peers from '%s' (%d node(s), %d group(s) allowed)",
-                self.compute_serving_alias,
-                len(self.compute_allowed_nodes), len(self.compute_allowed_groups),
+                "Compute sharing: enabled, serving peers from %s%s%s (%d node(s), %d group(s) allowed)",
+                ", ".join(repr(a) for a in self.compute_serving_local) or "no local alias",
+                vendor, default, len(self.compute_allowed_nodes), len(self.compute_allowed_groups),
             )
 
     def _parse_transcription_settings(self):
@@ -631,6 +1072,30 @@ class ContextFirewall:
         logger.debug("Transcription sharing settings updated: enabled=%s, allowed_nodes=%d, allowed_groups=%d, allowed_models=%d",
                      self.transcription_enabled, len(self.transcription_allowed_nodes),
                      len(self.transcription_allowed_groups), len(self.transcription_allowed_models))
+
+    def _parse_music_settings(self):
+        """Parse music sharing settings (ADR-054 D2): off by default, node and group
+        allow-lists, the shared steps and the shared adapters (empty = none)."""
+        music = self.rules.get('music', {})
+        if not isinstance(music, dict):
+            music = {}
+
+        def strings(key: str) -> List[str]:
+            value = music.get(key)
+            return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+        self.music_enabled: bool = music.get('enabled', False) is True
+        self.music_allowed_nodes: List[str] = strings('allow_nodes')
+        self.music_allowed_groups: List[str] = strings('allow_groups')
+        self.music_steps: List[str] = [s for s in strings('steps') if s in MUSIC_STEPS]
+        self.music_adapters: List[str] = strings('adapters')
+        # How long one admitted call may run on this node's engines (ADR-054 Q1), seconds.
+        wait = music.get('peer_wait_s', MUSIC_PEER_WAIT_S_DEFAULT)
+        self.music_peer_wait_s: int = (wait if isinstance(wait, int) and not isinstance(wait, bool) and wait > 0
+                                       else MUSIC_PEER_WAIT_S_DEFAULT)
+        logger.debug("Music sharing settings updated: enabled=%s, allowed_nodes=%d, allowed_groups=%d, steps=%d",
+                     self.music_enabled, len(self.music_allowed_nodes),
+                     len(self.music_allowed_groups), len(self.music_steps))
 
     def _parse_notification_settings(self):
         """Parse notification settings from the config."""
@@ -760,6 +1225,30 @@ class ContextFirewall:
         value = read(self.rules.get('dpc_agent'))
         return default if value is None else value
 
+    def _carry_replaced_tool_values(self, registry_defaults: Dict[str, bool]) -> bool:
+        """Give each tool in `REPLACED_TOOLS` the value its removed name has in every `tools`
+        block (global and per profile) that does not name it yet; a value already there wins.
+        Runs before the seed, which would give it the registry default, and before the prune,
+        which drops the old key. Returns True iff self.rules was modified."""
+        modified = False
+
+        def carry(tools: Dict[str, Any], where: str) -> None:
+            nonlocal modified
+            for old, new in REPLACED_TOOLS.items():
+                if old in tools and new not in tools and new in registry_defaults:
+                    tools[new] = tools[old]
+                    modified = True
+                    logger.info("Carried %s.%s=%s to %s", where, old, tools[old], new)
+
+        dpc_agent = self.rules.get('dpc_agent')
+        if isinstance(dpc_agent, dict) and isinstance(dpc_agent.get('tools'), dict):
+            carry(dpc_agent['tools'], 'dpc_agent.tools')
+        profiles = self.rules.get('agent_profiles')
+        for profile_name, profile in (profiles.items() if isinstance(profiles, dict) else ()):
+            if isinstance(profile, dict) and isinstance(profile.get('tools'), dict):
+                carry(profile['tools'], f'agent_profiles.{profile_name}.tools')
+        return modified
+
     def _prune_dead_tool_keys(self, registry_defaults: Dict[str, bool],
                               load_failures: int) -> bool:
         """Drop keys from every `tools` block that name no registered tool.
@@ -873,6 +1362,7 @@ class ContextFirewall:
         # including whether any module failed to import.
         registry_defaults, load_failures = self._get_registered_tool_defaults()
         changed = self._migrate_tool_settings_out_of_tools()
+        changed = self._carry_replaced_tool_values(registry_defaults) or changed
         changed = self._seed_missing_tools_into_rules(registry_defaults) or changed
         changed = self._prune_dead_tool_keys(registry_defaults, load_failures) or changed
         if changed:
@@ -886,7 +1376,8 @@ class ContextFirewall:
         self.dpc_agent_enabled = dpc_agent.get('enabled', True)
         self.dpc_agent_personal_context_access = dpc_agent.get('personal_context_access', False)
         self.dpc_agent_device_context_access = dpc_agent.get('device_context_access', False)
-        self.dpc_agent_human_knowledge_access = dpc_agent.get('human_knowledge_access', True)
+        # 2026-10-30: default-deny like the two above; an explicit value in the file is kept.
+        self.dpc_agent_human_knowledge_access = dpc_agent.get('human_knowledge_access', False)
 
         # Parse tool permissions from config — defaults come from the
         # registry (ToolEntry.default_enabled) and were seeded above.
@@ -994,6 +1485,30 @@ class ContextFirewall:
             default=self.history_max_archived_sessions)
         return bool(preserve), max(0, int(max_sessions))
 
+    def get_archive_include_groups(self, profile_name: Optional[str] = None) -> bool:
+        """history.archive_include_groups for an agent profile, read like preserve_on_reset
+        (profile, then global dpc_agent.history), default False.
+
+        On the owner's turns the session archive tools then also read the archives of
+        group conversations whose agents map holds this agent (ARCHIVE-GROUP-ACCESS;
+        Mike's call, 2026-11-09). Only a real true opens them.
+        """
+        val = self._get_profile_or_global(
+            profile_name, 'history', 'archive_include_groups', default=False)
+        return val is True
+
+    def get_include_group_knowledge(self, profile_name: Optional[str] = None) -> bool:
+        """memory.include_group_knowledge for an agent profile, read like
+        archive_include_groups (profile, then global dpc_agent.memory), default True.
+
+        On the owner's turns the agent then also sees the group knowledge of every group
+        whose agents map lists it under this node (ADR-056 Decision 4; default Mike's
+        call, #32). Only a real false closes it.
+        """
+        val = self._get_profile_or_global(
+            profile_name, 'memory', 'include_group_knowledge', default=True)
+        return val is not False
+
     def get_extended_write_enabled(self, profile_name: Optional[str] = None) -> bool:
         """Per-agent extended path write gate (sandbox_extensions.extended_write_enabled).
 
@@ -1078,13 +1593,31 @@ class ContextFirewall:
         Returns:
             True if the path is allowed for the requested access level
         """
-        if not self.dpc_agent_enabled:
+        def _deny(reason: str) -> bool:
+            if not _SUPPRESS_EXTENDED_PATH_DENIAL_LOG.get():
+                from .action_ledger import record_and_log
+
+                record_and_log(
+                    logger,
+                    level=logging.WARNING,
+                    who=profile_name or "default",
+                    surface="firewall",
+                    action="extended_path_access",
+                    target=str(path),
+                    outcome="denied",
+                    agent_id=profile_name if profile_name and profile_name != "default" else None,
+                    reason=reason,
+                    meta={"require_write": bool(require_write)},
+                )
             return False
+
+        if not self.dpc_agent_enabled:
+            return _deny("dpc_agent_disabled")
 
         try:
             normalized = str(Path(path).expanduser().resolve())
         except Exception:
-            return False
+            return _deny("invalid_path")
 
         # Resolve sandbox paths: per-agent profile overrides global
         if profile_name:
@@ -1107,7 +1640,7 @@ class ContextFirewall:
 
         # If write is required, read_only paths are not sufficient
         if require_write:
-            return False
+            return _deny("write_on_read_only_path")
 
         # Check read_only paths
         for allowed_path in ro_paths:
@@ -1119,7 +1652,7 @@ class ContextFirewall:
             ):
                 return True
 
-        return False
+        return _deny("path_not_in_extended_sandbox")
 
     def get_extended_paths(self, profile_name: Optional[str] = None) -> Dict[str, List[str]]:
         """Get all extended sandbox paths, optionally scoped to a per-agent profile."""
@@ -1209,8 +1742,11 @@ class ContextFirewall:
             if is_enabled:
                 allowed.add(tool_name)
 
-        # Override: get_dpc_context requires personal_context_access
-        if not self.dpc_agent_personal_context_access:
+        # get_dpc_context serves both personal and device and checks each
+        # switch itself; drop it only when both are off (2026-09-18: it is now
+        # the only way an agent sees either context).
+        if not (self.dpc_agent_personal_context_access
+                or self.dpc_agent_device_context_access):
             allowed.discard('get_dpc_context')
 
         # Override: import_skill_from_agent requires accept_peer_skills
@@ -1253,21 +1789,33 @@ class ContextFirewall:
             return profiles[profile_name].copy()
         return None
 
-    def get_agent_permissions_summary(self, agent_id: str = "agent_001") -> Dict[str, Any]:
+    def get_agent_permissions_summary(self, agent_id: Optional[str] = "agent_001") -> Dict[str, Any]:
         """
         Get a complete permissions summary for an agent — for UI transparency.
 
-        Returns all access paths, tools, and capabilities so the user can see
-        exactly what the agent has access to.
+        Every field is read the way enforcement reads it for this profile: the
+        profile's own value, else the global dpc_agent block. An empty id or
+        "default" is the node's default profile (the global block itself): it has
+        no agent folder, so agent_root is None.
 
         Args:
-            agent_id: Agent identifier (e.g., "agent_001")
+            agent_id: Agent identifier (e.g. "agent_001"), or ""/"default" for the node default
 
         Returns:
-            Dict with sandbox_paths, tools, capabilities, and archive_access
+            Dict with scope, sandbox_paths, tools, capabilities, and archive_access
         """
-        # Determine which tool set to use (per-profile or global)
-        allowed_tools = self.get_allowed_agent_tools_for_profile(agent_id)
+        is_default = not agent_id or agent_id == "default"
+        profile = None if is_default else agent_id
+        # The node's master switch comes first, as in the agent's own tool check and the
+        # sandbox check: off, no agent gets a tool or a path, whatever its profile says.
+        node_off = not self.dpc_agent_enabled
+
+        if node_off:
+            allowed_tools: Set[str] = set()
+        elif profile is None:
+            allowed_tools = self.get_allowed_agent_tools()
+        else:
+            allowed_tools = self.get_allowed_agent_tools_for_profile(profile)
 
         # Categorize tools
         from .dpc_agent.tools.registry import CORE_TOOL_NAMES, RESTRICTED_TOOL_NAMES
@@ -1275,13 +1823,35 @@ class ContextFirewall:
         restricted_enabled = sorted(allowed_tools & RESTRICTED_TOOL_NAMES)
         other_enabled = sorted(allowed_tools - CORE_TOOL_NAMES - RESTRICTED_TOOL_NAMES)
 
+        # The paths the sandbox check itself uses (is_extended_path_allowed).
+        ext = {"read_only": [], "read_write": []} if node_off else self.get_extended_paths(profile_name=profile)
+
+        def _ctx(context_type: str) -> bool:
+            # The check enforcement runs; the node default is asked as the global block,
+            # without can_agent_access_context's missing-profile warning.
+            if node_off:
+                return False
+            if profile is None:
+                return {
+                    "personal": self.dpc_agent_personal_context_access,
+                    "device": self.dpc_agent_device_context_access,
+                    "knowledge": self.dpc_agent_human_knowledge_access,
+                }[context_type]
+            return self.can_agent_access_context(context_type, profile_name=profile) if profile else False
+
+        from dpc_protocol.paths import dpc_home
         return {
-            "agent_id": agent_id,
-            "enabled": self.dpc_agent_enabled,
+            "agent_id": "default" if is_default else agent_id,
+            "scope": "node_default" if is_default else "agent",
+            "enabled": (not node_off) and (is_default or self.get_agent_enabled(profile)),
+            # Why nothing is open, in the sandbox check's own word; None when the node is on.
+            "reason": "dpc_agent_disabled" if node_off else None,
             "sandbox_paths": {
-                "agent_root": str(Path.home() / ".dpc" / "agents" / agent_id),
-                "read_only": self.sandbox_read_only_paths,
-                "read_write": self.sandbox_read_write_paths,
+                "agent_root": None if is_default else str(dpc_home() / "agents" / agent_id),
+                "read_only": ext["read_only"],
+                "read_write": ext["read_write"],
+                "extended_read_enabled": self.get_extended_read_enabled(profile),
+                "extended_write_enabled": self.get_extended_write_enabled(profile),
             },
             "tools": {
                 "core_enabled": core_enabled,
@@ -1290,11 +1860,12 @@ class ContextFirewall:
                 "other_enabled": other_enabled,
             },
             "capabilities": {
-                "personal_context_access": self.dpc_agent_personal_context_access,
-                "device_context_access": self.dpc_agent_device_context_access,
-                "human_knowledge_access": self.dpc_agent_human_knowledge_access,
+                "personal_context_access": _ctx("personal"),
+                "device_context_access": _ctx("device"),
+                "human_knowledge_access": _ctx("knowledge"),
             },
-            "archive_access": True,  # read_session_archive is a core tool, always available
+            # read_session_archive is a core tool: open exactly when the tool set holds it.
+            "archive_access": "read_session_archive" in allowed_tools,
         }
 
     def get_allowed_agent_tools_for_profile(self, profile_name: str) -> Set[str]:
@@ -1330,8 +1901,10 @@ class ContextFirewall:
                 allowed.add(tool_name)
 
         # Per-profile overrides mirroring get_allowed_agent_tools()
-        personal_access = profile.get('personal_context_access', self.dpc_agent_personal_context_access)
-        if not personal_access:
+        # 2026-09-18: ask the check get_dpc_context itself runs, so an explicit
+        # null in the profile falls back to global here exactly as it does there.
+        if not (self.can_agent_access_context('personal', profile_name=profile_name)
+                or self.can_agent_access_context('device', profile_name=profile_name)):
             allowed.discard('get_dpc_context')
 
         profile_skills = profile.get('skills', {})
@@ -1366,14 +1939,18 @@ class ContextFirewall:
         if copy_from_global and 'dpc_agent' in self.rules:
             # Copy from global dpc_agent settings
             import copy
-            self.rules['agent_profiles'][profile_name] = copy.deepcopy(self.rules['dpc_agent'])
+            profile = copy.deepcopy(self.rules['dpc_agent'])
+            # The node's own node group stays the node's: the new agent takes it, not pins it.
+            if isinstance(profile, dict) and isinstance(profile.get('memory'), dict):
+                profile['memory'].pop('own_node_group', None)
+            self.rules['agent_profiles'][profile_name] = profile
         else:
             # Create with safe defaults
             self.rules['agent_profiles'][profile_name] = {
                 'enabled': True,
                 'personal_context_access': False,
                 'device_context_access': False,
-                'human_knowledge_access': True,
+                'human_knowledge_access': False,
                 'tools': {
                     'read_file': True,
                     'write_file': False,
@@ -1423,6 +2000,13 @@ class ContextFirewall:
                     "colleagues": [],
                     "family": []
                 },
+                # Node ids refused outright: no connection either way, wins over
+                # every allow below. Changed by Block / Unblock (block_peer,
+                # unblock_peer), not by hand.
+                "blocked_nodes": [],
+                # Extract Knowledge targets the owner chose "don't ask again" for;
+                # written by the question's checkbox, removed in the editor.
+                "knowledge_extraction": {"send_without_asking": []},
                 "file_groups": {
                     "_comment": "Define aliases for groups of context files (supports wildcards)",
                     "work": ["work_*.json", "projects.json"],
@@ -1435,10 +2019,12 @@ class ContextFirewall:
                     "allow_nodes": [],
                     "_allowed_models": "Empty = every model. Since the host designates serving_alias, this list can only refuse a peer that names a model; it never chooses one. A non-empty list that does not contain the serving alias's own model makes this node advertise nothing and refuse everything.",
                     "allowed_models": [],
-                    "_serving_alias": "Deprecated single form of serving_local, still read. What this node serves is serving_local (aliases on this machine; the first is what peers get) and serving_vendor (paid APIs, each needing a USD-per-day ceiling in vendor_quotas). Empty = share nothing (the opposite of allowed_models, where empty = all).",
+                    "_serving_alias": "The local alias a peer request naming none is served from; it must be one of serving_local, and null means the first entry. What this node serves is serving_local (aliases on this machine; every one of them is served to peers) and serving_vendor (paid APIs, each needing a daily ceiling in vendor_quotas, in the currency that vendor bills in). Empty = share nothing (the opposite of allowed_models, where empty = all). Alone, without serving_local, it is read as serving_local = [it].",
                     "serving_alias": None,
-                    "_currency": "ISO 4217 code of the unit the tariff below is priced in, e.g. \"USD\" or \"RUB\". Null = no tariff declared: every call served is a gift, whatever serving_tariff says.",
+                    "_currency": "Default ISO 4217 code of the unit the tariff below is priced in, e.g. \"USD\" or \"RUB\": every local alias, and a vendor alias whose provider names no billing currency. A vendor alias defaults to the currency its provider bills in. Null with no other unit = no tariff declared: every call served on that alias is a gift.",
                     "currency": None,
+                    "_tariff_currency": "Per alias, the ISO 4217 code its tariff is in, over the provider's currency and the default above: {\"alias\": \"RUB\"}.",
+                    "tariff_currency": {},
                     "_serving_tariff": "Rates per 1M input / output tokens, in currency, dated per alias: {\"alias\": [{\"from\": \"2026-09-01\", \"in\": 20, \"out\": 60}]}. The newest entry on or before the call's day (UTC) applies; an alias with no entry is a gift.",
                     "serving_tariff": {},
                     "_free_nodes": "Peers among allow_nodes / allow_groups who get the tariff at zero. Each entry must also be in the matching allow list: these lists distinguish, they do not admit.",
@@ -1455,22 +2041,35 @@ class ContextFirewall:
                     "send_to_nodes": [],
                     "send_to_groups": []
                 },
+                "music": {
+                    "_comment": "Music sharing settings (ADR-054) - Let peers run music steps on this node's engines. The allow-lists are the consent; blocked_nodes wins over them. Peers see only the steps listed in steps, never a path, port or who holds the GPU.",
+                    "enabled": False,
+                    "allow_groups": [],
+                    "allow_nodes": [],
+                    "_steps": "The steps shared, from: acestep.generate, acestep.cover, acestep.repaint, yue2.synth, yue2.transcribe, yue2.tokenize, describe, judge. Empty = none.",
+                    "steps": [],
+                    "_adapters": "YuE2 adapter names shared with peers. Empty = none; voice adapters are for local listening only and stay unshared unless named here.",
+                    "adapters": [],
+                    "_peer_wait_s": "The longest one admitted call of a peer may run on this node, in seconds.",
+                    "peer_wait_s": MUSIC_PEER_WAIT_S_DEFAULT
+                },
                 "nodes": {
                     "_comment": "Per-node access rules - Most specific, overrides group rules. Add entries like: \"dpc-node-xxxx\": {\"personal.json:profile.*\": \"allow\"}"
                 },
+                # No group gets knowledge or the whole personal.json by default:
+                # knowledge is shared topic by topic (personal.json:knowledge.<topic>),
+                # and a topic named here would not exist in a new user's context.
                 "groups": {
-                    "_comment": "Per-group access rules - Applied to all nodes in the group",
+                    "_comment": "Per-group access rules - Applied to all nodes in the group. Knowledge is shared topic by topic: \"personal.json:knowledge.<topic>\": \"allow\"",
                     "friends": {
-                        "personal.json:profile.*": "allow",
-                        "personal.json:knowledge.*": "allow"
+                        "personal.json:profile.*": "allow"
                     },
                     "colleagues": {
                         "personal.json:profile.name": "allow",
-                        "personal.json:profile.description": "allow",
-                        "personal.json:knowledge.professional_skills.*": "allow"
+                        "personal.json:profile.description": "allow"
                     },
                     "family": {
-                        "personal.json:*": "allow"
+                        "personal.json:profile.*": "allow"
                     }
                 },
                 "ai_scopes": {
@@ -1479,7 +2078,6 @@ class ContextFirewall:
                     "work": {
                         "_comment": "Work mode - Work files + hardware specs",
                         "@work:*": "allow",
-                        "personal.json:knowledge.work_projects.*": "allow",
                         "device_context.json:hardware.gpu.*": "allow",
                         "device_context.json:software.dev_tools.*": "allow"
                     },
@@ -1530,11 +2128,12 @@ class ContextFirewall:
                     "enabled": True,
                     "personal_context_access": False,
                     "device_context_access": False,
-                    "human_knowledge_access": True,
+                    "human_knowledge_access": False,
                     "tools": {}
                 },
                 "file_transfer": {
-                    "_comment": "File transfer permissions (v0.11.0+). Configure per-group or per-node settings.",
+                    "_comment": "File transfer permissions (v0.11.0+). Order: node entry, then the sender's first group with an entry, then proved_connection (a peer on a direct TLS connection, whose key it proved: not an acquaintance; allow, ask or deny, ask by default), else the user is asked.",
+                    FILE_TRANSFER_PROVED_CONNECTION_KEY: deepcopy(FILE_TRANSFER_PROVED_CONNECTION_DEFAULT),
                     "groups": {
                         "friends": {
                             "file_transfer.allow": "allow",
@@ -1560,7 +2159,9 @@ class ContextFirewall:
                     "auto_accept_threshold_mb": 25,
                     "allowed_sources": ["clipboard", "file", "camera"],
                     "max_size_mb": 100,
-                    "save_screenshots_to_disk": False
+                    # On by default: with false the chat showed no preview of a
+                    # screenshot (Mike's call, 2026-10-25); an explicit false stays.
+                    "save_screenshots_to_disk": True
                 }
             }
 
@@ -1915,9 +2516,12 @@ class ContextFirewall:
         Args:
             requester_node_id: The node_id of the requesting peer
             model: Optional model name to check if allowed
-            provider: Optional provider alias the peer named. Only the alias
-                this node designates in `compute.serving_alias` is accepted;
-                anything else is refused, including when no model is given.
+            provider: Optional provider alias the peer named. Only an alias
+                this node lists in `compute.serving_local` or
+                `compute.serving_vendor` is accepted; anything else is
+                refused, including when no model is given. Whether a listed
+                alias may actually run — its class, its ceiling, its rate —
+                is the door's next question, not this one.
 
         Returns:
             True if the peer can request inference (and use the specified model if provided)
@@ -1930,12 +2534,20 @@ class ContextFirewall:
         # alias travelled straight from the wire to the router while this check
         # was handed only the model, so `provider: "deepseek_pro"` with no model
         # passed a check that had nothing to look at. Note this refuses the
-        # named alias even when serving_alias is unset — nothing designated,
-        # nothing served.
-        if provider is not None and provider != self.compute_serving_alias:
+        # named alias even when serving_local is empty — nothing designated,
+        # nothing served. Since 2026-09-18 the owner may list any number of
+        # local aliases and every one of them is served (Mike's call, ADR-041
+        # amendment), so this is a membership test, not an equality one. Since
+        # 2026-09-28 the vendor list is served too (Mike's call, ADR-041 D5
+        # amendment): who may spend the owner's vendor key is the allow lists
+        # below, and the ceiling, the rate and the class are the door's.
+        served = list(self.compute_serving_local) + list(self.compute_serving_vendor)
+        if provider is not None and provider not in served:
             logger.warning(
-                "Compute denied for %s: named provider '%s' is not this node's serving alias (%s)",
-                requester_node_id, provider, self.compute_serving_alias or "unset",
+                "Compute denied for %s: named provider '%s' is in none of this node's served "
+                "aliases (%s)",
+                requester_node_id, provider,
+                ", ".join(served) or "none",
             )
             return False
 
@@ -1957,6 +2569,61 @@ class ContextFirewall:
 
         # Not authorized
         return False
+
+    def describe_context_allow_rules(
+        self, peer_id: str, resource_prefix: str = "personal.json"
+    ) -> List[str]:
+        """Return matching allow rules in `nodes`/`groups` for audit attribution."""
+        matched: set[str] = set()
+
+        def _collect(scope: str, scope_key: str, entries: Dict[str, Any]) -> None:
+            if not isinstance(entries, dict):
+                return
+            for pattern, value in entries.items():
+                if str(pattern).startswith("_"):
+                    continue
+                if not isinstance(value, str) or value.lower() != "allow":
+                    continue
+                parts = str(pattern).split(":", 1)
+                if len(parts) != 2:
+                    continue
+                file_pattern = parts[0]
+                file_matched = False
+                if file_pattern.startswith("@"):
+                    group_name = file_pattern[1:]
+                    for gp in self.file_groups.get(group_name, ()):
+                        if fnmatch.fnmatch(resource_prefix, gp):
+                            file_matched = True
+                            break
+                elif fnmatch.fnmatch(resource_prefix, file_pattern):
+                    file_matched = True
+                if file_matched:
+                    matched.add(f"{scope}:{scope_key}:{pattern}")
+
+        node_entries = (self.rules.get("nodes") or {}).get(peer_id, {})
+        _collect("node", peer_id, node_entries)
+        for gn in self._get_groups_for_node(peer_id):
+            group_entries = (self.rules.get("groups") or {}).get(gn, {})
+            _collect("group", gn, group_entries)
+        return sorted(matched)
+
+    def describe_transcription_allow_rule(
+        self, requester_node_id: str, model: Optional[str] = None
+    ) -> Optional[str]:
+        """Return the firewall rule name authorizing remote transcription, or None."""
+        if not self.transcription_enabled:
+            return None
+        model_ok = not (model and self.transcription_allowed_models) or (
+            model in self.transcription_allowed_models
+        )
+        if not model_ok:
+            return None
+        if requester_node_id in self.transcription_allowed_nodes:
+            return "transcription.allowed_nodes"
+        for group in self._get_groups_for_node(requester_node_id):
+            if group in self.transcription_allowed_groups:
+                return f"transcription.allowed_groups:{group}"
+        return None
 
     def can_request_transcription(self, requester_node_id: str, model: str = None) -> bool:
         """
@@ -1991,6 +2658,27 @@ class ContextFirewall:
 
         # Not authorized
         return False
+
+    def can_request_music(self, requester_node_id: str, step: Optional[str] = None,
+                          adapters: Iterable[str] = ()) -> bool:
+        """May this peer run music on this node's engines (ADR-054 D2)?
+
+        Without `step`: is the peer admitted at all (section on, node or group
+        listed). With `step`: is that step shared too; with `adapters`: is every
+        one of them shared. A blocked node is refused whatever the lists say.
+        """
+        if not getattr(self, 'music_enabled', False):
+            return False
+        if self.is_blocked(requester_node_id):
+            return False
+        admitted = requester_node_id in self.music_allowed_nodes or any(
+            group in self.music_allowed_groups for group in self._get_groups_for_node(requester_node_id)
+        )
+        if not admitted:
+            return False
+        if step is not None and step not in self.music_steps:
+            return False
+        return all(name in self.music_adapters for name in adapters or ())
 
     def can_send_audio_to(self, peer_node_id: str) -> bool:
         """May this node hand its own audio to that peer to be transcribed?
@@ -2172,7 +2860,7 @@ class ContextFirewall:
 
         try:
             # Validate top-level structure
-            valid_top_level_keys = ['hub', 'node_groups', 'file_groups', 'compute', 'transcription', 'nodes', 'groups', 'ai_scopes', 'device_sharing', 'file_transfer', 'image_transfer', 'notifications', 'dpc_agent', 'agent_profiles', '_comment']
+            valid_top_level_keys = ['hub', 'blocked_nodes', 'knowledge_extraction', 'node_groups', 'file_groups', 'compute', 'transcription', 'music', 'nodes', 'groups', 'ai_scopes', 'device_sharing', 'file_transfer', 'image_transfer', 'notifications', 'dpc_agent', 'agent_profiles', '_comment']
 
             for key in config_dict.keys():
                 if key not in valid_top_level_keys:
@@ -2188,6 +2876,51 @@ class ContextFirewall:
                             continue  # Skip comments
                         if action not in ['allow', 'deny']:
                             errors.append(f"Invalid action in hub: '{resource_path} = {action}' (should be 'allow' or 'deny')")
+
+            # Validate blocked_nodes: a list of whole node ids, nothing else
+            if 'blocked_nodes' in config_dict:
+                blocked = config_dict['blocked_nodes']
+                if not isinstance(blocked, list):
+                    errors.append("'blocked_nodes' must be a list of node IDs")
+                else:
+                    for node_id in blocked:
+                        if not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id):
+                            errors.append(
+                                f"Invalid node ID in blocked_nodes: {node_id!r} "
+                                f"(should be 'dpc-node-' followed by 32 lowercase hex characters)"
+                            )
+
+            # Validate knowledge_extraction: the remembered Extract Knowledge targets
+            if KNOWLEDGE_EXTRACTION_KEY in config_dict:
+                section = config_dict[KNOWLEDGE_EXTRACTION_KEY]
+                if not isinstance(section, dict):
+                    errors.append(f"'{KNOWLEDGE_EXTRACTION_KEY}' section must be a dictionary")
+                else:
+                    for key in section:
+                        if key != SEND_WITHOUT_ASKING_KEY and not str(key).startswith('_'):
+                            errors.append(f"Unknown key in {KNOWLEDGE_EXTRACTION_KEY}: '{key}'")
+                    entries = section.get(SEND_WITHOUT_ASKING_KEY, [])
+                    label = f"{KNOWLEDGE_EXTRACTION_KEY}.{SEND_WITHOUT_ASKING_KEY}"
+                    if not isinstance(entries, list):
+                        errors.append(f"'{label}' must be a list of target entries")
+                    else:
+                        for index, entry in enumerate(entries):
+                            where = f"{label}[{index}]"
+                            if not isinstance(entry, dict):
+                                errors.append(f"'{where}' must be an object")
+                                continue
+                            for key, value in entry.items():
+                                if key not in KNOWLEDGE_EXTRACTION_ENTRY_FIELDS:
+                                    errors.append(f"Unknown field in {where}: '{key}'")
+                                elif value is not None and not isinstance(value, str):
+                                    errors.append(f"'{where}.{key}' must be a string or null, not {value!r}")
+                            # An entry that names neither a model nor a peer would match a target that has neither.
+                            if not any(isinstance(entry.get(k), str) and entry[k]
+                                       for k in ('provider_alias', 'compute_host')):
+                                errors.append(f"'{where}' must name a provider_alias or a compute_host")
+                            host = entry.get('compute_host')
+                            if isinstance(host, str) and host and not NODE_ID_RE.fullmatch(host):
+                                errors.append(f"Invalid node ID in {where}.compute_host: {host!r}")
 
             # Validate node_groups section
             if 'node_groups' in config_dict:
@@ -2263,6 +2996,27 @@ class ContextFirewall:
                     if 'send_to_groups' in transcription and not isinstance(transcription['send_to_groups'], list):
                         errors.append("'transcription.send_to_groups' must be a list")
 
+            # Validate music section (ADR-054 D2)
+            if 'music' in config_dict:
+                music = config_dict['music']
+                if not isinstance(music, dict):
+                    errors.append("'music' section must be a dictionary")
+                else:
+                    if 'enabled' in music and not isinstance(music['enabled'], bool):
+                        errors.append("'music.enabled' must be a boolean (true or false)")
+                    for key in ('allow_nodes', 'allow_groups', 'steps', 'adapters'):
+                        if key in music and not (isinstance(music[key], list)
+                                                 and all(isinstance(v, str) for v in music[key])):
+                            errors.append(f"'music.{key}' must be a list of strings")
+                    wait = music.get('peer_wait_s')
+                    if 'peer_wait_s' in music and (isinstance(wait, bool) or not isinstance(wait, int) or wait <= 0):
+                        errors.append("'music.peer_wait_s' must be a whole number of seconds above 0")
+                    steps = music.get('steps') if isinstance(music.get('steps'), list) else []
+                    unknown = [s for s in steps if isinstance(s, str) and s not in MUSIC_STEPS]
+                    if unknown:
+                        errors.append(f"'music.steps' names unknown step(s) {', '.join(unknown)} "
+                                      f"(known: {', '.join(MUSIC_STEPS)})")
+
             # Validate nodes section
             if 'nodes' in config_dict:
                 if not isinstance(config_dict['nodes'], dict):
@@ -2281,15 +3035,35 @@ class ContextFirewall:
                                     continue
                                 if action not in ['allow', 'deny']:
                                     errors.append(f"Invalid action for node '{node_id}': '{resource_path} = {action}' (should be 'allow' or 'deny')")
+                                # A node's entry is the one way to narrow a node group for one
+                                # node; a typo in it would narrow nothing (Zcode #120).
+                                agent_entry = _agent_entry_error(resource_path)
+                                if agent_entry:
+                                    errors.append(f"Node '{node_id}': {agent_entry}")
+                                elif (action == 'allow' and (
+                                        str(resource_path).startswith(AGENT_LAYER_ENTRY + ":")
+                                        or resource_path == SHAREABLE_SKILLS_ENTRY)):
+                                    # A node's entry only narrows a node group (ADR-049
+                                    # Decision 3); an allow there would read as a grant.
+                                    errors.append(f"Node '{node_id}': '{resource_path}' can only be "
+                                                  f"'deny' under a node; grant it in a node group")
 
             # Validate groups section
             if 'groups' in config_dict:
                 if not isinstance(config_dict['groups'], dict):
                     errors.append("'groups' section must be a dictionary")
                 else:
+                    known_node_groups = {
+                        name for name in (config_dict.get('node_groups') or {})
+                        if isinstance(name, str) and not name.startswith('_')}
                     for group_name, rules in config_dict['groups'].items():
                         if group_name.startswith('_'):
                             continue  # Skip comments
+                        # A typo here used to close everything without a word (ADR-049
+                        # Decision 3): a node group's rules need the node group.
+                        if group_name not in known_node_groups:
+                            errors.append(f"Rules for group '{group_name}': no node group of that "
+                                          f"name in 'node_groups'")
                         if not isinstance(rules, dict):
                             errors.append(f"Rules for group '{group_name}' must be a dictionary")
                         else:
@@ -2298,6 +3072,9 @@ class ContextFirewall:
                                     continue
                                 if action not in ['allow', 'deny']:
                                     errors.append(f"Invalid action for group '{group_name}': '{resource_path} = {action}' (should be 'allow' or 'deny')")
+                                agent_entry = _agent_entry_error(resource_path)
+                                if agent_entry:
+                                    errors.append(f"Group '{group_name}': {agent_entry}")
 
             # Validate ai_scopes section
             if 'ai_scopes' in config_dict:
@@ -2361,6 +3138,23 @@ class ContextFirewall:
                         if not isinstance(file_transfer['allowed_mime_types'], list):
                             errors.append("'file_transfer.allowed_mime_types' must be a list")
 
+                    if FILE_TRANSFER_PROVED_CONNECTION_KEY in file_transfer:
+                        label = f"file_transfer.{FILE_TRANSFER_PROVED_CONNECTION_KEY}"
+                        entry = file_transfer[FILE_TRANSFER_PROVED_CONNECTION_KEY]
+                        if not isinstance(entry, dict):
+                            errors.append(f"'{label}' must be a dictionary")
+                        else:
+                            allow = entry.get('file_transfer.allow')
+                            if allow is not None and allow not in FILE_TRANSFER_PROVED_CONNECTION_ALLOW_VALUES:
+                                errors.append(f"'{label}.file_transfer.allow' must be 'allow', 'ask' or 'deny', not {allow!r}")
+                            size = entry.get('file_transfer.max_size_mb')
+                            # None (the editor's empty field) and 0 both mean no limit, as for a node entry
+                            if size is not None and (isinstance(size, bool) or not isinstance(size, (int, float)) or size < 0):
+                                errors.append(f"'{label}.file_transfer.max_size_mb' must be a number, 0 or more")
+                            mimes = entry.get('file_transfer.allowed_mime_types')
+                            if mimes is not None and (not isinstance(mimes, list) or not all(isinstance(m, str) for m in mimes)):
+                                errors.append(f"'{label}.file_transfer.allowed_mime_types' must be a list of strings")
+
             # Validate notifications section
             if 'notifications' in config_dict:
                 notifications = config_dict['notifications']
@@ -2395,6 +3189,22 @@ class ContextFirewall:
 
                     if 'human_knowledge_access' in dpc_agent and not isinstance(dpc_agent['human_knowledge_access'], bool):
                         errors.append("'dpc_agent.human_knowledge_access' must be a boolean")
+
+                    history = dpc_agent.get('history')
+                    if (isinstance(history, dict) and 'archive_include_groups' in history
+                            and not isinstance(history['archive_include_groups'], bool)):
+                        errors.append("'dpc_agent.history.archive_include_groups' must be a boolean (true or false)")
+                    glob_mem = dpc_agent.get('memory')
+                    if glob_mem is not None and not isinstance(glob_mem, dict):
+                        errors.append("'dpc_agent.memory' must be a dictionary")
+                    elif isinstance(glob_mem, dict):
+                        if ('include_group_knowledge' in glob_mem
+                                and not isinstance(glob_mem['include_group_knowledge'], bool)):
+                            errors.append("'dpc_agent.memory.include_group_knowledge' must be a boolean (true or false)")
+                        # The node's own node group (ADR-048 Amendment 2): checked as a profile's.
+                        error = _own_node_group_error(glob_mem, 'dpc_agent.memory', config_dict)
+                        if error:
+                            errors.append(error)
 
                     if 'tools' in dpc_agent:
                         tools = dpc_agent['tools']
@@ -2445,6 +3255,12 @@ class ContextFirewall:
                                 errors.append(f"'agent_profiles.{profile_name}.device_context_access' must be a boolean")
                             if 'human_knowledge_access' in profile_config and not isinstance(profile_config['human_knowledge_access'], bool):
                                 errors.append(f"'agent_profiles.{profile_name}.human_knowledge_access' must be a boolean")
+                            # Opens other conversations' archives (ARCHIVE-GROUP-ACCESS): a bool only.
+                            history = profile_config.get('history')
+                            if (isinstance(history, dict) and 'archive_include_groups' in history
+                                    and not isinstance(history['archive_include_groups'], bool)):
+                                errors.append(f"'agent_profiles.{profile_name}.history.archive_include_groups' "
+                                              "must be a boolean (true or false)")
                             # Validate tools
                             if 'tools' in profile_config:
                                 tools = profile_config['tools']
@@ -2460,6 +3276,44 @@ class ContextFirewall:
                                             logger.warning("No registered tool named '%s' — key in agent_profiles.%s.tools is ignored", tool_name, profile_name)
                                         if not isinstance(tool_enabled, bool):
                                             errors.append(f"'agent_profiles.{profile_name}.tools.{tool_name}' must be a boolean")
+                            # Memory switches, read live on every turn (agent.py): a bad
+                            # value is refused here rather than met mid-turn.
+                            if 'memory' in profile_config:
+                                mem = profile_config['memory']
+                                where = f"agent_profiles.{profile_name}.memory"
+                                if not isinstance(mem, dict):
+                                    errors.append(f"'{where}' must be a dictionary")
+                                else:
+                                    # include_group_knowledge: ADR-056 Decision 5, bool only.
+                                    for field in ('enabled', 'active_recall', 'include_group_knowledge'):
+                                        if field in mem and not isinstance(mem[field], bool):
+                                            errors.append(f"'{where}.{field}' must be a boolean (true or false)")
+                                    if 'max_recall_results' in mem:
+                                        n = mem['max_recall_results']
+                                        if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 10:
+                                            errors.append(
+                                                f"'{where}.max_recall_results' must be a whole number from 1 to 10 "
+                                                "(to turn the hints off, clear Active Recall)")
+                                    # Who sees each memory layer (ADR-048). A wrong mark
+                                    # would silently open or close a layer, so refuse it.
+                                    if 'layer_audience' in mem:
+                                        marks = mem['layer_audience']
+                                        if not isinstance(marks, dict):
+                                            errors.append(f"'{where}.layer_audience' must be a dictionary")
+                                        else:
+                                            for layer, value in marks.items():
+                                                if layer not in ('L5', 'L6', 'EXT'):
+                                                    errors.append(
+                                                        f"'{where}.layer_audience' has key '{layer}'; "
+                                                        "the keys are L5, L6 and EXT")
+                                                elif value not in ('private', 'shared'):
+                                                    errors.append(
+                                                        f"'{where}.layer_audience.{layer}' must be "
+                                                        "'private' or 'shared'")
+                                    # A typo here would mean "no own nodes" with nobody told.
+                                    error = _own_node_group_error(mem, where, config_dict)
+                                    if error:
+                                        errors.append(error)
 
             # Validate image_transfer section
             if 'image_transfer' in config_dict:
@@ -2535,6 +3389,18 @@ class ContextFirewall:
 
         except Exception as e:
             return (False, f"Firewall reload failed: {str(e)}")
+
+    def remembered_extraction_targets(self) -> List[Dict[str, Any]]:
+        """The Extract Knowledge targets the owner chose "don't ask again" for.
+
+        Read from the loaded rules; a malformed section yields nothing, which
+        means every target asks.
+        """
+        section = self.rules.get(KNOWLEDGE_EXTRACTION_KEY)
+        entries = section.get(SEND_WITHOUT_ASKING_KEY) if isinstance(section, dict) else None
+        if not isinstance(entries, list):
+            return []
+        return [dict(e) for e in entries if isinstance(e, dict)]
 
     def get_rules_as_dict(self) -> Dict[str, Any]:
         """Read raw rules from disk as a JSON dict."""
@@ -2633,17 +3499,112 @@ class ContextFirewall:
         backup = self.access_file_path.read_text() if self.access_file_path.exists() else None
 
         rules_text = json.dumps(rules_dict, indent=2)
-        self.access_file_path.write_text(rules_text)
+        self._replace_rules_file(rules_text)
 
         success, message = self.reload()
         if not success and backup is not None:
-            self.access_file_path.write_text(backup)
+            self._replace_rules_file(backup)
             logger.warning("Rolled back firewall rules after failed reload")
 
         if success and path_warnings:
             message = f"{message} — {len(path_warnings)} path(s) do not exist:\n" + "\n".join(path_warnings)
 
         return (success, message, [])
+
+    def _replace_rules_file(self, text: str) -> None:
+        """Write the rules file whole or not at all: a temp file beside it, then
+        os.replace. write_text truncated first, so a crash mid-write left an
+        empty or half file — and with it, every block and every deny gone."""
+        tmp = self.access_file_path.with_name(self.access_file_path.name + ".tmp")
+        tmp.write_text(text)
+        os.replace(tmp, self.access_file_path)
+
+    # --- Block / Unblock (blocked_nodes) ---
+
+    def is_blocked(self, node_id: Any) -> bool:
+        """`node_id` is in `blocked_nodes`: no session, no dial, no relay, no gossip,
+        no file, no wake, and no reply from the DHT.
+
+        In the DHT a node names itself and nothing proves it (RPCs are unsigned),
+        so a block by id there stops a client that keeps its id, not one that
+        lies about it. Signing the RPCs is a separate card.
+        """
+        return isinstance(node_id, str) and node_id in getattr(self, 'blocked_nodes', ())
+
+    @staticmethod
+    def _remove_node_mentions(rules: Any, node_id: str, path: str = "") -> List[str]:
+        """Remove, in place, every mention of `node_id` anywhere in `rules`.
+
+        A mention is a dict key, a dict value or a list entry that IS the id. A
+        string that only contains it is not a rule about the node and stays:
+        an agent's sandbox path to `conversations/<node id>/files` would lose
+        its middle and point at nothing. Walked over the whole structure rather
+        than a list of sections, so a section added later is covered too.
+        `blocked_nodes` at the top is left alone. Returns the dotted path of
+        each removed dict entry, and of the list each removed list entry stood in.
+        """
+        removed: List[str] = []
+        if isinstance(rules, dict):
+            for key in list(rules.keys()):
+                if not path and key == 'blocked_nodes':
+                    continue
+                here = f"{path}.{key}" if path else str(key)
+                value = rules[key]
+                if key == node_id or value == node_id:
+                    del rules[key]
+                    removed.append(here)
+                else:
+                    removed.extend(ContextFirewall._remove_node_mentions(value, node_id, here))
+        elif isinstance(rules, list):
+            kept = []
+            for index, value in enumerate(rules):
+                if value == node_id:
+                    removed.append(path)
+                    continue
+                # A remembered Extract Knowledge target on this peer goes whole:
+                # without its compute_host it would be a different target's yes.
+                if (path == f"{KNOWLEDGE_EXTRACTION_KEY}.{SEND_WITHOUT_ASKING_KEY}"
+                        and isinstance(value, dict) and value.get('compute_host') == node_id):
+                    removed.append(f"{path}[{index}]")
+                    continue
+                removed.extend(ContextFirewall._remove_node_mentions(value, node_id, f"{path}[{index}]"))
+                kept.append(value)
+            rules[:] = kept
+        return removed
+
+    def block_node(self, node_id: str) -> Tuple[bool, str, List[str]]:
+        """Add `node_id` to `blocked_nodes` and remove every other mention of it.
+
+        Irreversible for the removed rules: `unblock_node` restores none of
+        them. One save, through the same validation as the editor's.
+        Returns (success, message, removed_paths).
+        """
+        rules = self.get_rules_as_dict()
+        removed = self._remove_node_mentions(rules, node_id)
+        blocked = rules.get('blocked_nodes')
+        if not isinstance(blocked, list):
+            blocked = []
+        if node_id not in blocked:
+            blocked.append(node_id)
+        rules['blocked_nodes'] = blocked
+        success, message, errors = self.save_rules_from_dict(rules)
+        if not success:
+            return (False, "; ".join([message, *errors]), [])
+        logger.info("Blocked %s; removed %d rule(s) naming it", node_id, len(removed))
+        return (True, message, removed)
+
+    def unblock_node(self, node_id: str) -> Tuple[bool, str]:
+        """Remove `node_id` from `blocked_nodes` and nothing else."""
+        rules = self.get_rules_as_dict()
+        blocked = rules.get('blocked_nodes')
+        if not isinstance(blocked, list) or node_id not in blocked:
+            return (False, f"{node_id} is not blocked")
+        rules['blocked_nodes'] = [n for n in blocked if n != node_id]
+        success, message, errors = self.save_rules_from_dict(rules)
+        if not success:
+            return (False, "; ".join([message, *errors]))
+        logger.info("Unblocked %s", node_id)
+        return (True, message)
 
 
 # --- Self-testing block ---

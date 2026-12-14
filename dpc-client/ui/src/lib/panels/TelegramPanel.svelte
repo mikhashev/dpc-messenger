@@ -10,8 +10,10 @@
     telegramVoiceReceived,
     telegramImageReceived,
     telegramFileReceived,
+    sendCommand,
   } from '$lib/coreService';
   import { showNotificationIfBackground } from '$lib/notificationService';
+  import { normalizeTranscription, telegramBubbleId, telegramBubbleTime, upsertById } from '$lib/utils/telegramLiveMessage';
 
   // ---------------------------------------------------------------------------
   // Types
@@ -37,7 +39,7 @@
   } = $props();
 
   // ---------------------------------------------------------------------------
-  // Internal helper — auto-create Telegram conversation in aiChats + localStorage
+  // Internal helper — auto-create Telegram conversation in aiChats, name it in the backend
   // ---------------------------------------------------------------------------
   function ensureTelegramChat(conversation_id: string, sender_name: string) {
     if ($aiChats.has(conversation_id) || conversation_id.startsWith('dpc-node-')) return;
@@ -53,16 +55,16 @@
     });
     console.log(`[Telegram] Auto-created chat ${conversation_id} in sidebar`);
 
-    try {
-      const telegramChats = Object.fromEntries(
-        Array.from($aiChats.entries())
-          .filter(([_, info]) => info.provider === 'telegram')
-          .map(([id, info]) => [id, info])
-      );
-      localStorage.setItem('dpc-telegram-chats', JSON.stringify(telegramChats));
-      console.log('[Telegram] Persisted Telegram chats to localStorage:', Object.keys(telegramChats));
-    } catch (error) {
-      console.error('[Telegram] Failed to persist chats:', error);
+    // The name goes to the backend's record of the chat, not to localStorage:
+    // the chat itself exists because the bridge has a link for it (2026-10-19).
+    if (conversation_id.startsWith('telegram-')) {
+      const sent = sendCommand('save_ai_chat', {
+        conversation_id,
+        record: { name: `📱 Telegram (${sender_name})`, provider: 'telegram' },
+      });
+      if (sent && typeof sent === 'object') {
+        sent.catch((error: unknown) => console.error('[Telegram] Failed to save the chat name:', error));
+      }
     }
   }
 
@@ -74,7 +76,7 @@
   $effect(() => {
     if ($telegramMessageReceived) {
       const { conversation_id, telegram_chat_id, sender_name, text, timestamp } = $telegramMessageReceived;
-      console.log(`[Telegram] Adding message to chat ${conversation_id}: ${text}`);
+      console.log(`[Telegram] Adding message to chat ${conversation_id} (${text?.length ?? 0} chars)`);
 
       ensureTelegramChat(conversation_id, sender_name);
 
@@ -113,39 +115,38 @@
   // Handle Telegram voice messages
   $effect(() => {
     if ($telegramVoiceReceived) {
-      const { conversation_id, telegram_chat_id, sender_name, filename, file_path, duration_seconds, transcription } = $telegramVoiceReceived;
+      const { conversation_id, telegram_chat_id, sender_name, filename, file_path, duration_seconds, transcription, transcription_provider } = $telegramVoiceReceived;
+      const voiceEvent = $telegramVoiceReceived;
       console.log(`[Telegram] Adding voice message to chat ${conversation_id}: ${filename}`);
 
       ensureTelegramChat(conversation_id, sender_name);
 
+      const voiceTime = telegramBubbleTime(voiceEvent);
       chatHistories.update(map => {
         const newMap = new Map(map);
         const currentMessages = newMap.get(conversation_id) || [];
-        newMap.set(conversation_id, [
-          ...currentMessages,
-          {
-            id: `telegram-voice-${Date.now()}`,
-            sender: `telegram-${telegram_chat_id}`,
-            senderName: sender_name,
-            text: transcription ? `Voice message: ${transcription}` : 'Voice message',
-            timestamp: Date.now(),
-            attachments: [{
-              type: 'voice',
-              filename: filename,
-              file_path: file_path,
-              size_bytes: 0,
-              mime_type: 'audio/ogg',
-              voice_metadata: {
-                duration_seconds: duration_seconds,
-                sample_rate: 48000,
-                channels: 1,
-                codec: 'opus',
-                recorded_at: new Date().toISOString()
-              },
-              transcription: transcription ? { text: transcription, provider: 'unknown' } : undefined
-            }]
-          }
-        ]);
+        newMap.set(conversation_id, upsertById(currentMessages, {
+          id: telegramBubbleId(voiceEvent, 'voice'),
+          sender: `telegram-${telegram_chat_id}`,
+          senderName: sender_name,
+          text: transcription ? transcription : 'Voice message',
+          timestamp: voiceTime,
+          attachments: [{
+            type: 'voice',
+            filename: filename,
+            file_path: file_path,
+            size_bytes: 0,
+            mime_type: 'audio/ogg',
+            voice_metadata: {
+              duration_seconds: duration_seconds,
+              sample_rate: 48000,
+              channels: 1,
+              codec: 'opus',
+              recorded_at: new Date(voiceTime).toISOString()
+            },
+            transcription: normalizeTranscription(transcription, transcription_provider || 'unknown')
+          }]
+        }));
         return newMap;
       });
 
@@ -166,6 +167,7 @@
     const imageEvent = $telegramImageReceived;
     if (imageEvent) {
       const { conversation_id, telegram_chat_id, sender_name, filename, file_path, caption, size_bytes } = imageEvent;
+      const imageTime = telegramBubbleTime(imageEvent);
       console.log(`[Telegram] Adding image to chat ${conversation_id}: ${filename}`);
 
       ensureTelegramChat(conversation_id, sender_name);
@@ -173,22 +175,19 @@
       chatHistories.update(map => {
         const newMap = new Map(map);
         const currentMessages = newMap.get(conversation_id) || [];
-        newMap.set(conversation_id, [
-          ...currentMessages,
-          {
-            id: `telegram-image-${Date.now()}`,
-            sender: `telegram-${telegram_chat_id}`,
-            senderName: sender_name,
-            text: caption || "Image",
-            timestamp: Date.now(),
-            attachments: [{
-              type: 'image',
-              filename: filename,
-              file_path: file_path,
-              size_bytes: size_bytes || 0
-            }]
-          }
-        ]);
+        newMap.set(conversation_id, upsertById(currentMessages, {
+          id: telegramBubbleId(imageEvent, 'image'),
+          sender: `telegram-${telegram_chat_id}`,
+          senderName: sender_name,
+          text: caption || "Image",
+          timestamp: imageTime,
+          attachments: [{
+            type: 'image',
+            filename: filename,
+            file_path: file_path,
+            size_bytes: size_bytes || 0
+          }]
+        }));
         return newMap;
       });
 
@@ -209,6 +208,7 @@
     const fileEvent = $telegramFileReceived;
     if (fileEvent) {
       const { conversation_id, telegram_chat_id, sender_name, filename, file_path, caption, size_bytes, mime_type } = fileEvent;
+      const fileTime = telegramBubbleTime(fileEvent);
       console.log(`[Telegram] Adding file to chat ${conversation_id}: ${filename}`);
 
       ensureTelegramChat(conversation_id, sender_name);
@@ -218,23 +218,20 @@
       chatHistories.update(map => {
         const newMap = new Map(map);
         const currentMessages = newMap.get(conversation_id) || [];
-        newMap.set(conversation_id, [
-          ...currentMessages,
-          {
-            id: `telegram-file-${Date.now()}`,
-            sender: `telegram-${telegram_chat_id}`,
-            senderName: sender_name,
-            text: caption || filename,
-            timestamp: Date.now(),
-            attachments: [{
-              type: isImage ? 'image' : 'file',
-              filename: filename,
-              file_path: file_path,
-              size_bytes: size_bytes || 0,
-              mime_type: mime_type
-            }]
-          }
-        ]);
+        newMap.set(conversation_id, upsertById(currentMessages, {
+          id: telegramBubbleId(fileEvent, 'file'),
+          sender: `telegram-${telegram_chat_id}`,
+          senderName: sender_name,
+          text: caption || filename,
+          timestamp: fileTime,
+          attachments: [{
+            type: isImage ? 'image' : 'file',
+            filename: filename,
+            file_path: file_path,
+            size_bytes: size_bytes || 0,
+            mime_type: mime_type
+          }]
+        }));
         return newMap;
       });
 

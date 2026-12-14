@@ -153,7 +153,7 @@ compute cannot read `cost_usd`.
 
 | path | encryption | authentication of the peer's identity |
 |---|---|---|
-| Direct TLS, **inbound** (a peer dials us) | TLS to the peer's self-signed certificate | **three checks, stricter than a CA chain.** `_verify_hello_identity`: cert CN equals the claimed node_id; `SHA256(public key)[:32]` equals it; an RSA-PSS signature over a fresh 32-byte nonce from `HELLO_CHALLENGE`. The identity is self-certifying, so a forged certificate fails check 2 and a stolen public certificate fails check 3 |
+| Direct TLS, **inbound** (a peer dials us) | TLS to the peer's self-signed certificate | **three checks, stricter than a CA chain.** `_verify_hello_identity`: cert CN equals the claimed node_id; `SHA256(public key)[:32]` equals it; an RSA-PSS `hello_signature` over the HELLO preimage (`dptp-hello-v1`: a fresh 32-byte nonce from `HELLO_CHALLENGE`, this node's `node_id` as listener, the claimed one as dialler; DPTP 1.11). The identity is self-certifying, so a forged certificate fails check 2 and a stolen public certificate fails check 3 |
 | Direct TLS, **outbound** (we dial a peer) | the same TLS | **two string comparisons and no proof.** `_validate_peer_certificate` (`p2p_manager.py:923`) reads the certificate's CN, compares it to the node_id from the URI, and stops; `HELLO_ACK` is then checked against a `node_id` the peer merely states. Nothing asks the far end to prove it holds a key |
 | Volunteer relay | end-to-end AES-256-GCM + RSA-OAEP **above** the transport | **recipient and integrity only.** Nothing signs the sender: `grep sign\|signature\|verify` over `transports/relayed_connection.py` and `managers/gossip_manager.py` returns nothing. The certificate *fetch* is sound — `gossip_manager.py:449` derives the node id from the fetched certificate before trusting a `cert:<node_id>` record, so a DHT poisoner cannot substitute a key (Fable F10) |
 | Gossip | the same hybrid scheme | the same |
@@ -796,6 +796,366 @@ configured `reasoning_effort`, a key six of the ten classes never read, so a
 billed row could name a rung the engine was never asked for
 ([[SERVED-EFFORT-REPORTS-THE-OWNERS-INTENT-ON-AN-ALIAS-WHOSE-PROVIDER-NEVER-READS-IT]]).*
 
+*(**Amendment, 2026-09-28 — the host's own cost carries its own currency, the
+provider's report wins by its presence, and the burn series stops asserting a
+zero it never priced.** Mike's call, 2026-09-28, on the team's consensus in the DPC Project group
+(2026-09-27/28).
+
+**The ledger row.** `cost_usd` is retired from the write path. In its place:
+`cost_amount` (a number or `null`), `cost_currency` (ISO 4217, validated
+exactly as `tariff_currency`), `cost_basis` (`charged` | `list_price_reference`
+| `unknown`) and `cost_unpriced_reason` (free text, why nothing priced the
+call). The four columns are one field under one invariant: a non-null,
+non-zero `cost_amount` requires a `cost_currency`; a `null` amount carries no
+currency, because `null` means nobody priced the call, not that the call cost
+nothing; a `0` may carry a `null` currency, because a free local call has no
+vendor and so no unit to be free *in*. Old rows are not rewritten on disk — a
+reader that finds no `cost_amount` key constructs `{amount: cost_usd,
+currency: "USD"}` from the row it does find, so every sum written before this
+amendment reads exactly as it did. The wire is unaffected: `cost_usd` left
+DPTP with the 2026-09-10 amendment above and has not carried the host's own
+cost across it since.
+
+**Who prices a call.** The provider's own report of what the call cost wins,
+detected by the *presence* of the `cost_amount` key in the usage dict the
+provider returns — never by its value. A provider that answers "I could not
+price this" with `cost_amount: None` is read as unpriced, and must not fall
+through to a table that happens to name a matching model; the seven rows this
+amendment corrects (below) are exactly what that fall-through produced. A
+provider that reports no `cost_amount` key at all is priced by its provider
+*type*: `deepseek` and `zai` read `dpc_agent/pricing.py`'s USD tables, every
+local provider type prices at `0`. Matching a model name or alias substring
+against those tables (`pricing._resolve_pay_model`) is the last resort,
+reached only when neither the report nor the type says anything — so a local
+alias whose model string merely *names* a DeepSeek or Z.AI model does not
+reach that resort, because its provider type has already priced it at `0`
+before the name is ever read. `billing` (`subscription` | `pay_per_use`) is
+read from the provider first and from the alias's type only where the
+provider is silent, on the same rule.
+
+**Carried through every writer.** The report crosses from provider to row at
+the three places a row is born: the agent path (`dpc_agent/llm_adapter.py`),
+the gateway — through `LLMManager.query_messages`, so a NeuralDeep call made
+through the gateway is priced exactly as one made directly, because the
+gateway is a caller and never its own pricing authority (Mike's requirement)
+— and `p2p_coordinator.py`. A guest's row (`route=peer`) is unchanged:
+`cost_amount: null`, `cost_currency: null`, because the guest ran nothing and
+prices nothing, as `cost_usd` already meant on that side.
+
+**The vendor ceiling moves currency with the provider.** `compute.vendor_quotas`
+still holds one number per alias, applied separately to each caller through
+`spent_today`; what changes is that the number is no longer assumed to be
+dollars. Its currency comes from the provider at the moment of the call — the
+same `cost_currency` the row just wrote — and a `currency` key on that
+provider's `providers.json` entry is read only as a fallback, for a provider
+that reports an amount with no currency of its own. The gateway and the peer
+door refuse a comparison between a ceiling and a row of a different currency
+rather than sum them, and the comparison counts only rows whose `cost_basis`
+is `charged` (widened the same day to `unknown` as well — see the addition at
+the end of this amendment): a `list_price_reference` row states what a call *would* have
+cost against a metered key, not a debit against this one, and folding it into
+a ceiling would refuse calls nobody was actually charged for. The four places
+on this path that read a hard-coded `"USD"` or printed `$` are rewritten to
+read the row's own currency instead. `compute.currency` — the *tariff*
+currency an owner charges peers for a shared alias — is untouched: it answers
+a different question, settled in the 2026-09-10 amendment above, and was
+never the host's own cost.
+
+**Sums are per currency.** `spent_today`, the ledger's own `_fold` and
+`_fold_role`, the local-API endpoints built on them, and the GAIA eval reader
+fold `cost_amount` by `cost_currency` rather than into one number — the same
+shape `tariff_amount` already has — and the usage tab prints one line per
+currency rather than converting between them.
+
+**A data correction, not a policy change.** The seven usage rows written
+2026-09-26 under the alias `qwen 3.8 27b ND` — a `neuraldeep` alias, model
+`qwen3.8-27b` — carried `cost_usd: 0.0` and `billing: subscription`, not
+because the calls were free but because the writer of that day dropped the
+provider's own report and the old schema had no column that could say
+«nobody priced this». They were rewritten on 2026-09-28 by a one-off script
+run by hand while the backend was stopped, not by any code in this
+repository: in `~/.dpc/ledger/usage-2026-09.jsonl` each of the seven lost
+`cost_usd` and gained `cost_amount: null`, `cost_currency: null`,
+`cost_basis: null` and a `cost_unpriced_reason` naming why; no other line of
+the file changed, and a copy of the file as it stood before is kept beside it
+as `usage-2026-09.jsonl.before-nd-fix-2026-09-28`. This is local data on the
+owner's node alone. Every other node's ledger — the Linux node's among them —
+was not checked, and a row of the same shape there reads as it did. One further row is deliberately left
+untouched by this correction: 2026-09-24, request_id
+`20085658-f296-4f2a-b190-cbc252ada936`, a local alias (`qwen3.8 27b`) whose
+usage row names model `deepseek-v4-flash` and `cost_usd: 0.03903064`. That row
+is a separate, open finding about a call that may have run across a mid-call
+provider switch, filed as its own board card and not decided here.
+
+**The burn series stops asserting a zero.** `dpc_agent/agent.py`'s
+`task_complete` event has written `cost_usd: usage.get("cost", 0)` since
+before this ledger existed — a burn line reading `0` where the true state is
+"nobody priced this call" is the same conflation this amendment closes on the
+ledger row itself, so the default becomes `None`, decided and done in this
+work rather than deferred (Mike's call, 2026-09-28).
+
+**Addition, 2026-09-28 — the ceiling fails closed, and a zero reads as what it
+was.** Mike's call, 2026-09-28, after review of the work above. Four points
+narrow what the amendment said earlier the same day:
+
+- *The ceiling counts `unknown`.* `spent_today` adds every row in the
+  ceiling's currency whose `cost_basis` is `charged` **or `unknown`**; only
+  `list_price_reference` is left out. NeuralDeep writes `unknown` when its
+  `/v1/limits` cannot be read, and counting only `charged` would have opened
+  the ceiling on exactly the day nobody could tell whether the wallet was
+  being debited. A call that may have been charged is counted as charged.
+- *Another currency is left out, not refused.* Where the text above says the
+  doors «refuse a comparison» across currencies, what the code does is skip
+  such a row in the sum without a word: a dollar row does not move a rouble
+  ceiling, and nothing is converted or reported.
+- *An older row's zero is read as what it was.* The reader that constructs
+  the four columns from `cost_usd` reads a number as USD, `charged`, only on a
+  `pay_per_use` row or where it is not zero. The `0.0` every local card's row
+  was written with reads as free — `0` in no currency on no basis — so it is
+  counted under `cost_free` and no longer sits in the USD group. Every
+  DeepSeek row sums to the same dollars as before.
+- *A type with no price is unpriced, not free.* `pricing.price_call` used to
+  end on `0.0` for a provider type none of its sets names (`anthropic`,
+  `gemini`, `openai_compatible`, …) when the model name matched no table. It
+  now ends on `cost_amount: null` with a reason. Only the local types
+  (`firewall.LOCAL_PROVIDER_TYPES`) are free by construction.)*
+
+*(**Amendment, 2026-09-28 — the summary's `cost` excludes
+`list_price_reference`; it is reported separately as `cost_reference`.** Mike's
+call, 2026-09-28 (THE-USAGE-SCREEN-SUMS-A-LIST-PRICE-REFERENCE-AS-IF-IT-WERE-
+SPENT). `spent_today` already left `list_price_reference` rows out of the
+daily ceiling, but `summarize`'s and `usage_by_role`'s per-group `_fold_cost`
+folded them into `cost` beside `charged` rows regardless, so the Usage screen
+showed a spend for calls a subscription or free key had covered — e.g. a
+NeuralDeep call on a subscription key read as roubles spent when the wallet
+was untouched. `_fold_cost` now sends a `list_price_reference` amount to a
+sibling per-currency map, `cost_reference`, same shape as `cost`; `cost` sums
+only `charged` and `unknown` amounts (and a legacy row with no basis, kept as
+before). `cost_free`, `unpriced`, and every `tariff_*` sum are unchanged.)*
+
+*(**Amendment, 2026-09-28 — the tariff currency is per alias.** Mike's call,
+2026-09-28, option b. The 2026-09-10 amendment above made the tariff's unit a
+property of the node: one `compute.currency` for every alias it serves. A node
+that resells a NeuralDeep alias, bought in roubles, beside local aliases priced
+in dollars could therefore not price the first in the currency it pays for it.
+The ledger, the wire and the sums already carried a currency per row
+(`tariff_currency` on the row and in the answer, `tariff_amount` summed per
+currency); only the configuration held one unit.
+
+**The unit resolves per alias**, by one function —
+`ContextFirewall.tariff_currency_for(alias, provider)` — which the served call
+(`P2PCoordinator._tariff_for_call`), the menu row a peer reads
+(`menu_tariff_row`) and the gateway's quote (`CoreService.menu_tariff`) all
+read through `tariff_for`, in this order:
+
+1. an explicit `compute.tariff_currency.<alias>` — an ISO 4217 code, validated
+   at load and at save exactly as `compute.currency` is, the refusal naming the
+   alias;
+2. for an alias in `compute.serving_vendor`, the currency its provider bills in —
+   `pricing.vendor_ceiling_currency`, the function the daily ceiling already
+   reads, so NeuralDeep answers RUB and DeepSeek or Z.AI answer USD, and no
+   second type-to-currency table exists;
+3. `compute.currency`, which becomes the node **default** — for every local
+   alias, and for a vendor alias whose provider names no currency;
+4. nothing — no tariff declared, the gift, as before.
+
+Option b over a single node unit because an alias resold in the currency it is
+bought in keeps the owner's margin readable without an exchange rate: the rate
+and the vendor's price sit in one unit on the same row. Nothing converts
+between currencies, here or anywhere on the path.
+
+**What stays.** A local alias on a node that sets only `compute.currency`
+resolves exactly as before, and every test of that path passes unchanged. The
+dated entries of `serving_tariff` keep their shape `{from, in, out}`: the unit
+is per alias, not per dated line, because the default it overrides — the
+provider's currency — is itself per alias, and because a line carries no unit
+today, so a unit per line would change the shape every existing entry is
+written in. A rename of an alias follows its `tariff_currency` key, as it
+follows `serving_tariff` and `vendor_quotas`.
+
+**What moves, and the owner should check.** A vendor alias that was priced in
+`compute.currency` now takes its provider's currency unless it names its own:
+a DeepSeek alias priced at `in: 20` in a `RUB` node reads `20 USD` after this
+change. The numbers are not rewritten; setting
+`compute.tariff_currency.<alias>` to the old unit keeps the old price. Rows
+already written keep their frozen `tariff_currency`. The P2P door serves only
+`serving_local` today (`ContextFirewall.can_request_inference`) and a peer's
+menu lists only those, so the vendor default is visible in the gateway's quote
+and the Inference Sharing tab before it can reach a served row. (Updated the
+same day: D5's amendment of 2026-09-28 opens the P2P door to `serving_vendor`,
+so the provider step now prices served rows and peers' menu rows as well — a
+NeuralDeep alias served to a peer is quoted and frozen in RUB unless
+`compute.tariff_currency` names another unit.))*
+
+*(**Amendment, 2026-11-04 — a client that leaves ends its call, and the OpenAI
+form hands over the reasoning.** Mike's order on the team's consensus,
+2026-11-04. Two changes; the first stands without the second.
+
+**A client that leaves.** A chunk callback runs inside the provider's stream, so
+a write into a closing transport (`ClientConnectionResetError`, an `OSError`) read
+as the engine's failure and `_is_retryable` retried it. Reproduced over a real
+listener and the real provider against an HTTP double, on both forms, and worst on
+the tools path, where the first write comes after the engine has finished and a
+finished answer was asked for again (Zcode saw seven in 600 s; that count is his).
+`_is_retryable` is not narrowed. A write that finds the client gone no longer
+raises into its caller: it cancels the request's handler, and
+`handler_cancellation` does the same when the connection closes with nothing
+being written, so a whole-answer call, a client gone during the reasoning, and one
+waiting for the card or the semaphore all end too. Everything held is let go by what
+already lets go on a cancellation. **A generation under way loses its connection
+to the engine.** Whether that stops it is the engine's: the launcher's source says
+a slot whose consumer left is stopped (`serve/server.py`, v0.2.9, read and not
+run).
+
+**A cold start is a generation somebody else may be waiting for.** Alone, a client
+that leaves stops the load it began, as any cancelled caller does: nobody wants that
+child. So a client alone whose timeout is shorter than the load stops it each time it
+leaves, and is never answered. A load of 74 s (the team's figure, not measured here)
+needs dsh's timeout past 74 s; dsh's own number was not read here. Any request that
+stays sees it through. With another request on the alias, waiting for its start, in
+line for it, or standing on it between two rounds, the load goes on and holds the
+start lock until it ends, and that request finds the child up. A kept load steps down
+its ladder and rolls back as its caller's would. One that fails says why in the log and
+hands the lock to the request to try for itself; a stop ends it, and so does the last
+request leaving, at the card queue's next poll. A place behind on another alias gets
+its turn either way.
+
+**A call that ended this way still counts**, because a guest's ceiling is summed from
+rows. Before this change the sequence send, take a chunk, drop the link left no row
+either, after retrying until the budget ran out, each attempt paid for. An engine
+reports usage on its last frame, so such a call has only `LLMManager.estimated_usage`:
+one row with `counts_source: ours`, the prompt and what came back counted here, the
+reasoning in `thinking_tokens` as `thinking_source: estimated` and inside the output
+(`output_includes_thinking: includes`), priced by its type or by the provider's own
+list. It is low: what was made and never came back is in nobody's count. A vendor
+call with nothing back is counted for its prompt; a local one with nothing back spent
+no money, nothing is known of it, and it leaves no row. A call that never reached a
+provider leaves none.
+
+On the peer route the guest stops waiting and writes no row. No frame tells a host
+its guest stopped reading, so a host with a live connection generates to the end
+and writes its row (the invariant above: the host's row is the record, the guest's
+may be missing), and each late chunk leaves the guest one warning line, as after a
+timeout. A host whose own chunk send fails had the same retry and now ends its call
+the same way, with its lock freed and that one row.
+
+**The reasoning, OpenAI form.** A stream carries `reasoning_content` deltas and a
+whole message a `reasoning_content` field, the names DeepSeek, llama-server and the
+launcher write. Reasoning reaches the door by `on_reasoning`, which only the door
+passes, so an agent and a peer's chunk sender get what they always got. What a call
+gives:
+
+| Path | Who | What the client sees |
+|---|---|---|
+| Stream, no tools | `llamacpp_server`, `strata`, `deepseek`, `zai`, `neuraldeep` | Deltas as the engine makes them, before the content |
+| Stream, tools | `llamacpp_server`, `strata` (amendment 2026-11-05 below) | Deltas as the engine makes them, the calls whole at the end |
+| Tools, otherwise | `deepseek`, `zai`, `neuraldeep`, `ollama`, and a whole message on any | One delta before the prose and the calls, or the message field |
+| No stream entry point | `anthropic`, `ollama` | One delta before the whole answer |
+| An image without tools, or no stream asked | every provider that stores it | One delta before the text, or the message field |
+| Stream on a peer alias | the host | One delta **after** the text when the host sent chunks, because a chunk carries text and the reasoning rides the frame that ends them; before it when the host sent none |
+| Any | `gemini`, `gigachat`, `openai`, a provider with none | Nothing, and the stream as before. `<think>` tags a model writes into its text stay in that text on a stream, where no rule runs |
+
+Reasoning a provider returned as the answer, as Ollama does when the model answered
+nothing, is the answer and is said once, on either path and across a peer.
+
+**Raw, and that is the decision.** Reasoning can hold written call markup. The
+answer's cleaning rules (`_strip_role_boundaries`, `_written_tool_calls`) run in
+the agent loop over an agent's final answer: no rule runs at this door, on the
+content either, and the agent's own reasoning line is not cleaned. Applied here
+they would cut at the marker and lose what follows, and a stream would have to hold
+back every suffix that might open one. Of 8356 reasoning texts stored on the owner's
+node on 2026-11-04, 5 hold such markup, and in all five the model is talking about a
+call, most often diagnosing its own malformed one: the rule would cut the sentence
+that explains the failure. It calls nothing: a client reads calls from `tool_calls`.
+That is by reading the wire's contract and not by running each client.
+
+**Sent back.** `reasoning_content` on an assistant turn is read by nobody: not
+refused, not text, not a replay. The replay rules stand as they were: the alias's
+`preserve_reasoning` reads the `thinking` an agent kept on its own turn, which this
+door never sets, and DeepSeek pads or looks up its own copy by call id.
+
+**The Messages form stays as it was**: no thinking block and no reasoning text, the
+count alone. A real block carries a signature this door cannot make, the client
+replays it, and on a DeepSeek alias the converter would send a replayed block's text
+to the vendor as `reasoning_content`. Whether an unsigned block is safe in Claude
+Code was not tested; open for Mike.)*
+
+*(**Amendment, 2026-11-05 — a door's stream with tools streams from the engine, on the
+two local provider types.** Mike's call, 2026-11-05. Measured through the door: one tool
+and `stream: true` gave one reasoning delta and one content delta at the end of the call,
+and without tools 28 as they came. dsh sends tools on every call.
+
+`generate_with_tools` of `llamacpp_server` and `strata` opens a stream when it is handed
+`on_reasoning`. Reasoning and text go out as the engine makes them; call deltas are
+assembled by index and come back in the same result, so a call is still one piece on the
+wire, parsed. Nothing is folded into the text on this path. Without `on_reasoning` the
+request stays the one it was, with no `stream` key.
+
+**Who passes it.** The two doors and no agent: the gateway on any stream, the Messages
+form included (its client gets the text as it comes and still no reasoning), and the P2P
+door on a stream a guest asked for. That corrects "only the door passes" above: a guest's
+text on these aliases now leaves the host as it is made, and its reasoning still rides the
+last frame.
+
+**The result is the whole path's.** The launcher's whole reply is its stream collected
+(`openai_collect`, `serve/server.py` v0.2.9), and two of that function's rules are repeated
+here: a call the output ended inside is left out on `strata`, and reasoning equal to the
+answer is not also reasoning. Usage, `timings`, the finish word and
+`strata_rejected_tool_calls` are read off whichever chunk carries them; the launcher puts
+all of them on its last, and the last is where a refused call's name is, absent when none
+was refused. llama-server's whole reply keeps a cut call, so there `tool_use_of` still marks
+`unreadable_arguments`. The door drops that mark, as on the whole path: its client gets `{}`
+under `finish_reason: length`.
+
+**A stream that breaks.** A dropped connection, or an orderly end with no finish word, which
+every ending of the launcher's stream names (`openai_chunks`, read; llama-server's was not
+read or run, only the provider's reader of it). Before any delta went out it is retried, as a
+drop on the whole path is; an `error` frame there goes by `_is_retryable`'s words. After a
+delta none is retried: a second generation would write its text behind the first's. The client
+gets the `error` event, and such a call leaves no row, as any failed call does. The plain stream
+has the same gap on a drop and stays as it was: there it needs this whole rule, because that
+path retries after text today.
+
+An image beside tools stays in its turn and the call streams. The other providers are as
+they were. The launcher's frames were read from one live call with one tool; llama-server's
+were read from code and not run.)*
+
+*(**Amendment, 2026-11-05 — a call the output limit ended inside is told to the client.**
+The paragraph above says the door drops the mark and its client gets `{}` under
+`finish_reason: length`, and on `strata` no call at all. Live that day the client ended the
+turn on it, every token written was lost, and a person's "continue" regenerated the same
+oversized call without end. That is changed, on both routes and in all four forms (OpenAI and
+Messages, whole and streamed). When a completion's `finish_reason` is an output-limit word
+(`length`, `max_tokens`), the door takes out of `tool_calls` any call marked unreadable and a
+last call with no arguments (`{}` is what a closed object and a cut one both say; an earlier
+call was finished before the next began, and stays). `finish_reason` stays `length`
+(`max_tokens` in the Messages form), so a client does not read it as a turn that ended on a
+call. What the call had written is kept in `<DPC home>/gateway/unexecuted/<request id>.txt`
+(the newest 20 files stay; a failed write is logged and the note has no address), and one note
+is appended to the reply text, after a blank line, in the words the agent loop gives a cut call
+(`_cut_call_request`): the call was cut at the output limit of N tokens, inside its arguments,
+so it was not executed; what it had written is kept at the path; make the call again with less
+in it, in smaller parts if it is long. A stream that wrote text first writes the note as one
+more piece before the finish chunk; otherwise it is the text. The ledger row is what was
+measured, and the note is not in it.
+
+How the mark gets there: `unreadable_arguments` travels beside the `tool_use` blocks in
+`query_messages`' result, by position, and only when a call has one, so the blocks a guest is
+sent are the four-key blocks they were. On the peer route the wire has no mark and no ceiling,
+so the guest's door cuts by the empty last call alone, names no number and keeps no file. The
+Strata stream no longer drops a cut call: it keeps it, marked, as llama-server's does. Not
+repaired: a request that is not a stream on `strata` still gets the launcher's whole reply,
+which leaves the call out before the door sees it. A guest served on a streamed `strata` call
+now receives that call as `{}` under `length`, as it already did from `llamacpp_server`.)*
+
+*(**Amendment, 2026-11-05 — the door's usage carries the cache hit its row holds.** Mike's
+call, 2026-11-05. A local call's `cached_tokens` (the number `usage_row` takes) is printed as
+`prompt_tokens_details.cached_tokens`, inside `prompt_tokens`, on the OpenAI form, and in the
+Messages form as `cache_read_input_tokens` with `input_tokens` the prompt minus the hit, as
+Anthropic defines the two, so a client that sums them counts the prompt once. A hit nobody
+measured, or larger than its prompt, is no field; the peer wire carries none, so a
+`remote:` alias prints none.)*
+
 ### D5 — API-backed models are shareable, and the quota is a financial control
 
 Sharing a vendor-backed alias is a different act: **the node holding the key
@@ -864,7 +1224,14 @@ Mike's. And the lists classify the serving alias, which today is
 `serving_local[0]`: a paying alias misfiled there makes the lists a
 configuration error, and the door now refuses rather than guess the class,
 where before it served the call and paid for it. Guessing wrong spends the
-host's money, so the unknown class is refused.*
+host's money, so the unknown class is refused. (Updated 2026-09-28: the
+serving alias is no longer only `serving_local[0]` — the 2026-09-18
+amendment below made it any `serving_local` entry the guest names, and the
+second 2026-09-28 amendment below any `serving_vendor` entry too, with
+`serving_local[0]` left as the default for a request naming none. The
+misfiled case stands: a paying alias under `serving_local` is still a
+configuration error, refused as `misconfigured`, because its place is
+`serving_vendor` and the class decides what bounds it.)*
 
 *Follow-up, closed the same day: `_complete_via_peer` in `gateway.py` maps a
 host's refusal code to an HTTP status, and `insufficient_quota` landed there as
@@ -895,6 +1262,318 @@ add rate tables or to say so on the tab is the open card
 `THE-UNPRICED-REFUSAL-CLOSES-EVERY-VENDOR-ALIAS-WHOSE-TYPE-PRICING-PY-DOES-NOT-RATE`.
 503 rather than 429 on the two new words was put to Mike as this session's own
 choice and is his to overturn.)*
+
+*(**Amendment, 2026-09-18 — the P2P door serves every alias in
+`serving_local`, not the first.** Mike's call, 2026-09-18: the UI is
+where the owner marks which local models are served over P2P, and marking two
+or three of them is the point — the owner marks any number of local aliases as
+served, and the peer door serves each of them.
+The 2026-09-10 amendment above pinned the door to `serving_local[0]`, so a
+second model added to *What I share* was listed as shared on the host and never
+reached a peer: the menu (`CoreService.menu_for_peer`) admitted one row and the
+gate (`ContextFirewall.can_request_inference`) compared the peer's named
+provider with that one alias. Both now read the list: a row per served alias
+that passes `compute.allowed_models`, and a membership test at the gate.
+`compute_serving_alias` survives as the **default** — what a request naming no
+provider is served from, and what the state line reads — because a guest that
+names nothing must still be answered from one alias. Whisper rows are
+unchanged, and the vendor list, the quotas and the onward-sharing refusal (D7)
+are untouched: what is served widened, what may be served did not. Whether the
+marked aliases fit on the node's cards is not this door's question but the
+arbiter's
+(`THE-INTERFACE-LETS-EVERY-AGENT-PICK-ITS-OWN-LOCAL-MODEL-AND-THE-CARD-CAN-HOLD-ONE`);
+a node may also have several GPUs, so «two served aliases» is not by itself two
+models on one card.)*
+
+*(**Amendment, 2026-09-28 — the ceiling's unit follows the provider, not the
+tariff.** Cross-reference to D3's amendment of the same date, the paragraph
+«The vendor ceiling moves currency with the provider» and the addition at its
+end:
+`compute.vendor_quotas` is now compared in the currency the serving provider
+itself reports for the call, read at runtime, with a `currency` key on that
+provider's `providers.json` entry read only as a fallback; it is no longer
+assumed to be USD, and rows whose `cost_basis` is `charged` or `unknown`
+count against it — never `list_price_reference`. `compute.currency` — the tariff an owner charges *peers* for a shared
+alias — is a different number answering a different question and does not
+move.)*
+
+*(**Amendment, 2026-09-28 — the P2P door serves vendor aliases, to the peers
+the owner allows.** Mike's call, 2026-09-28. Until now a vendor alias reached
+peers through nothing: `ContextFirewall.can_request_inference` admitted a named
+alias only from `compute.serving_local`, so the peer-door ceiling of the
+2026-09-14 amendment above guarded a state no configuration could reach, and a
+host could share a vendor model only with its own gateway.
+
+**What is served.** Every alias in either serving list. The gate is a
+membership test over both lists, and an alias in neither is refused there
+(`not_allowed`); the door then asks the gateway's own policy of the classified
+lists — `owner_of`, and for a `vendor` alias the ceiling in the currency its
+provider bills in (`pricing.vendor_ceiling_currency`), `spent_today(alias,
+caller=peer_id, caller_kind="peer", currency=…)`, `insufficient_quota` naming
+that currency, `unrated` for an alias nothing can price. As on the gateway's
+route, a vendor alias does not wait in the card's queue (the peer door's
+`Semaphore(1)`): money bounds it, not the card. The onward-sharing check (D7
+part 1) names the list the alias actually stands on.
+
+**Who may use it is the owner's choice**, through `compute.allow_nodes` /
+`allow_groups` and `allowed_models`, exactly as for a local alias — the same
+refusal, `not_allowed`, before any money gate. **DPC does not check the
+vendor's terms**: whether a vendor permits its key to serve third parties is
+the owner's to read, and the Inference Sharing tab says so beside the vendor
+list. The honesty runs the other way too: **the guest is told the prompt goes
+to the vendor.** A menu row carries `provider_kind` (`vendor` | `self_hosted`,
+DPTP §3.5) — the host's own statement of which list the alias stands on, read
+by the guest over its own type table — and the guest's screen shows «vendor
+model — your prompt goes to <vendor>» beside such a row, the vendor named from
+the row's `type`. The guest's budget therefore repeats the host's word rather than
+judging for itself: `provider_facts._peer_facts` reads the row's `provider_kind` first
+and falls back to its own type table only for an older host that sends none, where an
+`openai_compatible` row, carrying no base_url, stays `unknown`.
+
+**What does not change.** A request naming no alias is still served
+`serving_local[0]` and never a vendor alias: a guest that chose nothing is not
+sent to a vendor on the owner's key, and a node sharing only vendor aliases
+refuses such a request (`model_not_found`). A paying alias misfiled under
+`serving_local` is still `misconfigured`. A local alias is served exactly as
+before, the queue included. A served vendor call is priced from the provider's
+own report (D3's amendment of 2026-09-28), and its tariff takes the provider's
+unit unless `compute.tariff_currency` names one.)*
+
+*(**Amendment, 2026-09-28 — a vendor's own `/v1/limits` reading feeds the same
+quota block a host or a peer reads, and is read the way the vendor's own
+client reads it.** Landed for NeuralDeep (`d3d89e8d`, `1a2f0ad8`, `e273cb0b`,
+`87cacb72`): `NeuralDeepProvider.get_balance()` now normalizes the vendor's raw
+`/v1/limits` payload into a **quota block** — `tier`, `billing_mode`,
+`can_request`, `blockers`, `retry_after_sec`, `windows` (named request/volume
+windows: session, week, per-minute, each with `used`/`limit`/`remaining`/
+`resets_at`), `parallel_limit`, `observed_at`, and `blocked_models` (a
+model-level gate that leaves `can_request` true, so a host reading only the
+account-level decision would miss it — coddy's own scar, a month of 429s on an
+account that read healthy). This is what the owner sees for a key serving
+peers (A-VENDOR-KEYS-QUOTA-WINDOWS-ARE-READ-AND-NEVER-SHOWN): the request
+quota left, not only the wallet.
+
+**Read policy, taken from coddy's own client rather than invented here**
+(`internal/session/provider_usage.go`): a 20s cache TTL serves repeat readers
+without a request; a 15s floor holds between any two actual HTTP attempts,
+successful or not, so a failing endpoint is never hit faster than that even
+with no cache to fall back on; a schema version guards against a silently
+renamed or dropped vendor field being read as "nothing left" rather than as
+unreadable; a 401 is sticky (the key itself is wrong, no further attempts
+until the provider is re-created) while a 403 backs off for the full 5
+minutes even absent a vendor `Retry-After` (a blocked key is not necessarily
+a wrong one, so it is not sticky like a 401 — but it also is not assumed to
+clear soon). Any other non-2xx only pauses when the vendor sends
+`Retry-After`, capped at the same 5 minutes; without one it falls back to the
+15s floor between attempts, not a 5-minute wait. Concurrent readers on one
+provider instance (`get_balance`, the
+daily `billing_mode` re-check, the `get_provider_balances` fan-out) join one
+in-flight fetch rather than each starting their own, and a reader that is
+itself cancelled mid-fetch still resolves every joiner instead of leaving them
+waiting on a future nobody will ever complete.
+
+`blocked_models` is display-only: it says which models this key currently
+cannot reach and why, and is read through `model_blocked(model)`, which takes
+the *caller's* wire model for the call in question — a call running with
+`effort=off` checks the `-noreason` twin, not the alias's own default model.
+
+**Wallets are grouped per account, not per alias.** `service.
+get_provider_balances` now returns `accounts: [{account, provider_type, label,
+aliases, result}]` beside the existing per-alias `balances` map: DeepSeek and
+NeuralDeep each bill one wallet across every alias configured against them
+(Mike's call, 2026-09-28), so two aliases sharing a key are read once, not
+twice, and the account id is a truncated hash of the key — never the key
+itself — so the wallet's identity is stable across restarts without exposing
+what unlocks it.)*
+
+*(**Amendment, 2026-09-29 — the guest ceiling on a subscription key, counted
+in the vendor's own units.** Mike's call, 2026-09-29 ("ну да логично" after
+CC's worked examples), the design points from Ark and Zcode's review the same
+day: `compute.vendor_quotas`'s money ceiling is compared against this node's
+own ledger rows, and on a `billing_mode: "subscription"` key those rows are
+always `list_price_reference` (D3's amendment above) — the ceiling never
+trips, and a vendor alias served to guests off a subscription key spends
+without bound. Observed 2026-09-28 on Mike's NeuralDeep FREE key: `/v1/limits`
+reports `chat.session` (400 requests per rolling "3h" grid), `chat.week`
+(2000, ISO week from Monday 00:00 UTC) and a `daily_capacity` money gate
+(`pct_used` 0–100, `exhausted`) — already parsed into `get_balance()`'s
+`quota` block (commits d3d89e8d, 1a2f0ad8, 76c00ca9, a809461a) but read
+nowhere before this.
+
+**The guest ceiling is counted in those units instead**, one function —
+`dpc_client_core.guest_vendor_quota.guest_vendor_quota_refusal` — called from
+both doors so the *rule* cannot diverge: `p2p_coordinator._vendor_quota_refusal`
+(now `async`, since reading a fresh quota calls the provider's cached
+`get_balance()`) and `Gateway._refuse_vendor_daily_capacity_exhausted`. (The two
+*callers* still legitimately diverge on what happens when the ceiling cannot
+be read at all — see the 2026-09-29 fixes amendment below; "cannot diverge"
+was true of the rule only, and is stated that way now.) Three
+new keys in `privacy_rules.json` under `compute`, keyed by alias like
+`vendor_quotas` (`provider_alias_refs._FIREWALL_KEYED_BY_ALIAS` carries a
+rename): `vendor_request_quotas.<alias>` (`per_session`, `per_week` — request
+counts per guest), `vendor_token_quotas.<alias>.per_day` (tokens per guest per
+UTC day, optional, a proxy for the money gate) and
+`vendor_owner_reserve.<alias>` (a fraction in `[0, 1)`, default `0.25`, kept
+from guests as a whole). Shape validated at load and at save
+(`ContextFirewall._vendor_guest_quota_errors`); *presence* is not, because the
+load path cannot tell a subscription key from a wallet one without a live
+provider read — a subscription alias with no `vendor_request_quotas` entry is
+instead refused at request time, strictly, naming the missing setting.
+
+**The resource is the vendor account, not the alias**: an alias and its
+`-noreason` twin share one key (`CoreService._provider_account_id`), so a
+count is taken over every alias on the same account, the limit still being
+the *called* alias's own entry. **The window is the vendor's own, never
+rolling**: start is `resets_at` minus the window's length (3h for the session
+grid, 7 days for the week), read from the window's own `name`; an unreadable
+`resets_at` refuses rather than guesses a start. `NodeLedger.rows_since` /
+`count_since` / `tokens_since` read every month partition a window can touch,
+because a window near the 1st of a month crosses the boundary
+`spent_today`'s single-partition read never had to. **The daily gate binds
+every caller alike**, guest or owner: `quota.daily_capacity.exhausted` (typed
+field first, `daily_capacity_exhausted` in `blockers` as fallback) refuses the
+gateway's own loopback call too, since it is the vendor's own hard stop and
+not a guest-only ceiling — the docstring calling `daily_capacity`
+"display-only" (`neuraldeep_provider.py`) no longer holds and is corrected.
+Every other check here — the per-guest and aggregate request/token ceilings —
+is skipped for the gateway's own caller (`is_owner_caller=True`), because they
+bound guests, not the owner's own use.
+
+**Every refusal under this ceiling carries `retry_after_sec`** where the
+clearing time is known — a window reset or seconds to UTC midnight — a new
+additive field on `REMOTE_INFERENCE_RESPONSE`'s error form (DPTP v1.8,
+`create_remote_inference_response`, `specs/dptp_v1.md` §3.4) and, on the
+gateway, an HTTP `Retry-After` header (`GatewayError.retry_after_sec`,
+threaded through `_error` / `_anthropic_error`). The word is still
+`insufficient_quota`: every state here clears by itself at a known time, which
+is the test the three-way split of 2026-09-15 drew.
+
+**What this does not do**, stated rather than silently absent: no per-guest
+requests-per-minute ceiling (a host's own 429 backoff retry hits the vendor
+more than once per ledger row — card
+A-GUEST-WAITS-UP-TO-TEN-MINUTES-WHILE-THE-HOST-RETRIES-A-429-ON-A-SHARED-
+VENDOR-KEY — and calls a guest runs in parallel are not serialised, so several
+can cross a ceiling together before the next is refused, the same
+check-then-act gap `spent_today`'s money ceiling already has). Not run live:
+no request has yet been served or refused through this path against a real
+vendor key.)*
+
+*(**Amendment, 2026-09-29 — review fixes: capability gate, iso-week, retry_after
+to the guest, and closing four gaps a review found in the ceiling above.**
+Same day as the design above; landed in a second pass once the design was in.
+
+- **P1a — the capability gate is `reports_billing_mode()`, not "has
+  `get_balance`".** Every `AIProvider` inherits a base `get_balance`, so
+  testing for its presence treated a DeepSeek-shaped wallet key as "cannot be
+  bounded" and refused it. `reports_billing_mode()` is the one question that
+  actually means "this provider can tell me a `billing_mode`"; a provider that
+  answers `False` is admitted here untouched; only one that answers `True` is
+  asked for a balance at all.
+- **P1b — NeuralDeep's own `iso-week` spelling is normalized to `week`**
+  alongside the raw wire word (`vendor_window`), which `guest_vendor_quota`'s
+  `per_week` check reads by the normalized name; before this, every guest with
+  a `per_week` ceiling was refused with a message blaming the vendor for a
+  window that in fact carried a `resets_at`.
+- **P1c — `retry_after_sec` reaches the guest through `PeerRefused` too.**
+  The wire has carried it since the design above; `RemoteInferenceResponseHandler`
+  built the exception without it, so a host's own `Retry-After` never reached
+  the *asking* node's gateway. Threaded through `PeerRefused` ->
+  `RemoteInferenceResponseHandler` -> `GatewayError` -> the HTTP header.
+- **P2b — a failed `/limits` read reaches for the last known-good read before
+  it reaches for `_error_balance()`.** `NeuralDeepProvider.get_balance()` now
+  tries the cache behind `STALE_QUOTA_MAX_AGE` (5 minutes) on any read failure
+  — a rejected/blocked key, an invalid payload, a plain non-2xx, a
+  cancellation — instead of only on the narrow set of cases `_read_limits`
+  already fell back to a cache for (and that fallback itself had no age bound
+  before this — a stale cache from hours earlier could stand in forever,
+  which this amendment also closes). `quota_age_sec` rides on every
+  `get_balance()` answer so a caller can tell how old the numbers are. Past
+  five minutes, or with no cache at all, the two doors are told to do
+  different things by design, not by accident: the peer door has nothing else
+  standing between a guest and the key and refuses fail-closed; the gateway's
+  owner path is the owner's own loopback client, for whom an unreadable vendor
+  quota is the vendor's stop and not this node's, and it proceeds fail-open, as
+  it already did before this amendment. Stated here because the module's own
+  docstring used to claim the two "cannot diverge" without qualification —
+  corrected in `guest_vendor_quota.py`'s own module docstring.
+- **P2c — the owner's reserve is read from the vendor's own live `remaining`,
+  not only from this node's guest rows.** The aggregate check introduced above
+  counted only rows this node itself wrote under `caller_kind="peer"`, which
+  sees nothing of the owner's own calls on the key, or of any other client of
+  the same key (another machine, another app). A guest is now admitted on a
+  window only when the vendor's own `remaining` for it, minus one more call,
+  still leaves `floor(reserve * limit)` intact; `remaining` unknown, or the
+  window's `limit` itself unusable, refuses fail-closed rather than skip the
+  reserve check silently.
+- **P3, six small fixes to the same function:**
+  - `vendor_request_quotas.<alias>.per_session` / `.per_week` = `0`, and
+    `vendor_token_quotas.<alias>.per_day` = `0`, mean **"no guest calls on
+    this window/day at all"** and refuse; the old `if not limit` read a zero
+    as "no ceiling configured" and skipped the check, i.e. served the alias
+    unbounded on exactly the setting meant to close it hardest. The Inference
+    Sharing tab's badges read "guests off" for `0` rather than "0 / 3h"
+    (`inferenceSharing.ts` `requestCeilingBadgeText`, `requestCeilingState`'s
+    new `'off'` state).
+  - A window with no usable `limit` at all now refuses rather than silently
+    skipping the aggregate/reserve check for that window.
+  - `CoreService._provider_account_id` answering `None` for an alias (as
+    opposed to the alias being altogether absent from the map, the ordinary
+    single-alias fallback) refuses with `misconfigured`, rather than falling
+    back to counting the alias alone — a guest ceiling counted per alias where
+    the account is in fact shared would undercount the account's real
+    traffic.
+  - A `billing_mode` that is neither `subscription` nor the one wallet value
+    this node has ever read off a vendor (`pay_per_use`,
+    `docs/CONFIGURATION.md`) now refuses, rather than being defaulted to "must
+    be a wallet, admit it".
+  - A missing `compute.vendor_request_quotas` entry on a subscription alias —
+    the owner's own configuration gap, not a spent window — now refuses with
+    `misconfigured` (503, no `Retry-After`) rather than `insufficient_quota`
+    (429, "come back later"): waiting does not close a gap only the owner can
+    close.
+  - The aggregate guest ceiling and the reserve floor are both `floor()`ed —
+    `guest_ceiling = floor((1 - reserve) * limit)` — matching
+    `inferenceSharing.ts`'s own `guestShareOfWindow` exactly; before this a
+    ceiling of e.g. `300.75` never tripped at the 300th guest row because
+    `300 >= 300.75` is false.
+  - `P2PCoordinator._guest_vendor_quota_refusal` now calls
+    `guest_vendor_quota_refusal` through `asyncio.to_thread`: the function
+    reads ledger partitions off disk synchronously
+    (`NodeLedger.rows_since`/`count_since`/`tokens_since`), and running it
+    in-loop stalled every other connection this node was serving at the same
+    moment.
+  - Which ledger rows count toward a guest's or the aggregate's counters is
+    now stated in `guest_vendor_quota.py`'s own module docstring rather than
+    left to be inferred: every row a guest ceiling can see was written by
+    `_record_peer_call`, always `route="local"` + `caller_kind="peer"`: the
+    one shape a served guest call takes, so no additional `route` filter is
+    needed or added.
+
+None of this changes the design's decided shape — the config keys, the
+account grouping, the window-start rule, the `insufficient_quota` wire word
+for every state that clears itself — only closes gaps a review found in its
+first landing.)*
+
+*(Amendment, 2026-11-11 — an alias whose provider is absent is dropped, not a
+refusal of every list. Mike's call, 2026-11-11, option B of
+A-STALE-ALIAS-IN-A-SERVING-LIST-NOW-CLOSES-THE-WHOLE-GATEWAY-AT-START-INSTEAD-OF-ANSWERING-503-ON-ITSELF.
+This replaces what D5 and the 2026-09-14 amendment said of such an alias: a
+provider removed from providers.json used to make `classify_serving_lists`
+raise, which shut every call on both lists, at the IDE door and over P2P, and
+the Inference Sharing tab said so. Now `classify_serving_lists` drops an alias
+the loaded registry does not carry, logs one WARNING naming it and its list, and
+reports it in `ServingLists.absent`; the other aliases keep their class and are
+served. A call naming the dropped alias gets each door's existing not-served
+answer: 404 `model_not_found` at the gateway (the text adds that the provider
+is absent), `model_not_found` over P2P. The tab shows a warning line naming each
+dropped alias (`serving_absent` in `get_gateway_state`) beside the verdict
+instead of the all-refused banner. What stays refused, as in 2026-09-14: a
+registry that carries no provider at all (the state at early start), so an
+empty or not-yet-loaded registry never turns every alias "absent" and serves
+nothing or, through a misfiled vendor alias, serves it as local; an alias
+present with no type; a wrong class; and somebody else's model (D7).
+Residual: a registry that is loaded but partial for a moment would drop an
+alias for that call and restore it on the next.)*
 
 ### D6 — `aiohttp.web`, declared explicitly
 
@@ -1122,9 +1801,9 @@ dependencies.
 - **D5, the peer door (2026-09-14):** serve a guest a vendor alias until its
   day's rows reach the ceiling, then restart this node and let it ask again —
   the second request must be refused with `insufficient_quota` naming what it
-  spent, and no new usage row may appear. Not run live: today
-  `compute_serving_alias` is `serving_local[0]`, so the classified-vendor path
-  is reached by the tests and not yet by a configuration.
+  spent, and no new usage row may appear. Not run live. Reachable by a
+  configuration since 2026-09-28 (D5 amendment): the guest names an alias in
+  `serving_vendor`.
 - **D7, the enforceable half:** point `compute.serving_alias` at a `remote_peer`
   alias and start the service — it must refuse at load, naming the type. Today
   it starts.

@@ -1,16 +1,45 @@
 <!-- src/lib/panels/ModelDownloadPanel.svelte -->
-<!-- Whisper model download dialog + effects panel (Phase 3 Step 8) -->
-<!-- Owns: showModelDownloadDialog, modelDownloadInfo, isDownloadingModel, toast state -->
-<!-- Manages: whisperModelDownloadRequired/Started/Completed/Failed effects -->
+<!-- Generic model download consent panel (2026-09-24) — any model (Whisper, -->
+<!-- bge-m3, ...) can ask for download consent; this panel queues requests   -->
+<!-- one dialog at a time, keyed by model_name, and offers "ask again" for   -->
+<!-- models the user declined or dismissed without deciding.                -->
+<!-- Owns: dialog queue/current, toast state, download-status map           -->
+<!-- Manages: modelDownloadRequired/Started/Completed/Failed effects        -->
 
 <script lang="ts">
   import {
-    whisperModelDownloadRequired,
-    whisperModelDownloadStarted,
-    whisperModelDownloadCompleted,
-    whisperModelDownloadFailed,
+    modelDownloadRequired,
+    modelDownloadStarted,
+    modelDownloadCompleted,
+    modelDownloadFailed,
+    modelDownloadProgress,
+    connectionStatus,
     sendCommand,
   } from '$lib/coreService';
+  import {
+    downloadModel,
+    declineModelDownload,
+    resetModelDownloadDecline,
+    getModelDownloadStatus,
+    installOptionalExtra,
+  } from '$lib/services/modelDownload';
+  import type { ModelDownloadRequiredEvent, ModelDownloadStatusEntry, ModelDownloadProgressEvent } from '$lib/types';
+  import {
+    STRATA_MODEL_DOWNLOAD,
+    completedToastText,
+    withoutSupersededStrataModel,
+  } from '$lib/utils/strataModelDownload';
+  import { isMusicModelDownload } from '$lib/utils/musicModelDownload';
+  import { copyText } from '$lib/utils/clipboard';
+  import { modelDownloadFailedToast } from '$lib/utils/modelDownloadFailedToast';
+  import {
+    isOptionalExtraDownload,
+    noticeForFailedEvent,
+    noticeAfterInstallAnswer,
+    noticeForAskAgain,
+    restartText,
+    type OptionalExtraNotice,
+  } from '$lib/utils/optionalExtraDownload';
   import ModelDownloadDialog from '$lib/components/ModelDownloadDialog.svelte';
   import Toast from '$lib/components/Toast.svelte';
 
@@ -18,21 +47,118 @@
   // State (all owned here — no external bindings needed)
   // ---------------------------------------------------------------------------
   let showModelDownloadDialog = $state(false);
-  let modelDownloadInfo = $state<any>(null);
+  let current = $state<ModelDownloadRequiredEvent | null>(null);
+  let queue = $state<ModelDownloadRequiredEvent[]>([]);
+  // Every model_name we've ever queued/shown this session — dedupes repeat
+  // `model_download_required` sets on the same store (defensive; the backend
+  // itself only emits once per session per model).
+  let seenModels = new Set<string>();
+  // The last payload taken in, by identity: a Strata model is asked again for every
+  // choice (even the same one), so it is not deduped by name, only by being the same event.
+  let lastHandled: ModelDownloadRequiredEvent | null = null;
+  // Remembered payloads, keyed by model_name — used to build toast text and
+  // to re-open the dialog for "ask again" without another round trip.
+  let rememberedInfo: Record<string, ModelDownloadRequiredEvent> = {};
   let isDownloadingModel = $state(false);
+  // model_name -> latest progress, for every download running now. Kept
+  // apart from `current`: the dialog may be closed while the download runs,
+  // and the notice below keeps the bar.
+  let progressMap = $state<Record<string, ModelDownloadProgressEvent>>({});
+  let runningModels = $state<string[]>([]);
+
   let showModelDownloadToast = $state(false);
   let modelDownloadToastMessage = $state('');
   let modelDownloadToastType = $state<'info' | 'error' | 'warning'>('info');
+  // Set while the toast is the missing-extra notice: a click copies it.
+  let modelDownloadToastCommand = $state<string | null>(null);
+
+  // A missing optional extra (voice-memory, graph-ner), by extra: what is off, Install, the command.
+  let extraNotices = $state<OptionalExtraNotice[]>([]);
+  // Extras whose Install press is waiting for DPC's answer (the buttons stay disabled meanwhile).
+  let installingExtras = $state<string[]>([]);
+  // Extras installed in this run: their features turn on after a restart of DPC.
+  let restartNeeded = $state<string[]>([]);
+
+  // model_name -> status entry, from get_model_download_status
+  let statusMap = $state<Record<string, ModelDownloadStatusEntry>>({});
+  let lastConnectionState: string | null = null;
+
+  // ---------------------------------------------------------------------------
+  // Status refresh
+  // ---------------------------------------------------------------------------
+  async function refreshStatus() {
+    try {
+      const result = await getModelDownloadStatus(sendCommand);
+      if (result && result.models) {
+        statusMap = result.models;
+        // A download that was running before this UI (re)connected.
+        for (const [name, entry] of Object.entries(result.models)) {
+          if (entry.state === 'downloading' && !runningModels.includes(name)) {
+            runningModels = [...runningModels, name];
+            if (entry.bytes_done != null) {
+              progressMap = { ...progressMap, [name]: {
+                model_name: name,
+                bytes_done: entry.bytes_done,
+                total_bytes: entry.total_bytes ?? null,
+                progress_percent: entry.progress_percent ?? null,
+              } };
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.error('[ModelDownload] Failed to fetch download status:', e);
+    }
+  }
+
+  // Fetch once on WS connect (guard flag prevents refetching on every
+  // reactive tick — see the "UI integration pattern" note in docs/CONFIGURATION.md).
+  $effect(() => {
+    const state = $connectionStatus;
+    if (state === 'connected' && lastConnectionState !== 'connected') {
+      refreshStatus();
+    }
+    lastConnectionState = state;
+  });
 
   // ---------------------------------------------------------------------------
   // Effects
   // ---------------------------------------------------------------------------
 
-  // Open dialog when model download is required
+  // Enqueue newly-required models
   $effect(() => {
-    if ($whisperModelDownloadRequired) {
-      console.log('[ModelDownload] Model download required:', $whisperModelDownloadRequired);
-      modelDownloadInfo = $whisperModelDownloadRequired;
+    const payload = $modelDownloadRequired;
+    if (!payload || payload === lastHandled) return;
+    const isStrataModel = payload.model_name === STRATA_MODEL_DOWNLOAD;
+    // A music engine's model files are asked for by the owner's own press ("Install model
+    // files"), asked again on each press: not deduped by name, only while it is already shown.
+    const isMusicModels = isMusicModelDownload(payload.model_name);
+    // An optional extra is asked for by the owner's Install press too, again on each press.
+    const isExtra = isOptionalExtraDownload(payload.model_name);
+    if (!isStrataModel && !isMusicModels && !isExtra && seenModels.has(payload.model_name)) return;
+    if ((isMusicModels || isExtra) && (current?.model_name === payload.model_name
+        || queue.some((p) => p.model_name === payload.model_name))) {
+      lastHandled = payload;
+      return;
+    }
+    console.log('[ModelDownload] Model download required:', payload);
+    lastHandled = payload;
+    seenModels.add(payload.model_name);
+    rememberedInfo[payload.model_name] = payload;
+    // The confirm carries no choice: the backend runs the last one asked, so an older
+    // Strata model request still waiting for an answer gives way to this one.
+    queue = [...withoutSupersededStrataModel(queue, payload), payload];
+    if (isStrataModel && current?.model_name === STRATA_MODEL_DOWNLOAD && !isDownloadingModel) {
+      current = null;
+      showModelDownloadDialog = false;
+    }
+  });
+
+  // Show one dialog at a time
+  $effect(() => {
+    if (!current && queue.length > 0) {
+      current = queue[0];
+      queue = queue.slice(1);
       showModelDownloadDialog = true;
       isDownloadingModel = false;
     }
@@ -40,34 +166,80 @@
 
   // Update download status when download starts
   $effect(() => {
-    if ($whisperModelDownloadStarted) {
-      console.log('[ModelDownload] Download started:', $whisperModelDownloadStarted);
+    const payload = $modelDownloadStarted;
+    if (payload) {
+      console.log('[ModelDownload] Download started:', payload);
       isDownloadingModel = true;
+      if (!runningModels.includes(payload.model_name)) {
+        runningModels = [...runningModels, payload.model_name];
+      }
     }
   });
+
+  $effect(() => {
+    const payload = $modelDownloadProgress;
+    if (payload) {
+      progressMap = { ...progressMap, [payload.model_name]: payload };
+      if (!runningModels.includes(payload.model_name)) {
+        runningModels = [...runningModels, payload.model_name];
+      }
+    }
+  });
+
+  function finishRunning(modelName: string) {
+    runningModels = runningModels.filter((n) => n !== modelName);
+    const { [modelName]: _done, ...rest } = progressMap;
+    progressMap = rest;
+  }
 
   // Close dialog and show success toast when download completes
   $effect(() => {
-    if ($whisperModelDownloadCompleted) {
-      console.log('[ModelDownload] Download completed:', $whisperModelDownloadCompleted);
+    const payload = $modelDownloadCompleted;
+    if (payload) {
+      console.log('[ModelDownload] Download completed:', payload);
+      const info = rememberedInfo[payload.model_name];
       isDownloadingModel = false;
-      showModelDownloadDialog = false;
-      modelDownloadToastMessage = '✅ Model download successful! Voice transcription is now available.';
-      modelDownloadToastType = 'info';
-      showModelDownloadToast = true;
-      whisperModelDownloadCompleted.set(null);
+      finishRunning(payload.model_name);
+      if (current?.model_name === payload.model_name) {
+        showModelDownloadDialog = false;
+        current = null;
+      }
+      if (isOptionalExtraDownload(payload.model_name)) {
+        // Not a toast: the restart is still to do, so the notice stays until dismissed.
+        if (!restartNeeded.includes(payload.model_name)) restartNeeded = [...restartNeeded, payload.model_name];
+        extraNotices = extraNotices.filter((n) => n.extra !== payload.model_name);
+      } else {
+        modelDownloadToastMessage = completedToastText(info, payload);
+        modelDownloadToastType = 'info';
+        modelDownloadToastCommand = null;
+        showModelDownloadToast = true;
+      }
+      modelDownloadCompleted.set(null);
+      refreshStatus();
     }
   });
 
-  // Show error toast when download fails
+  // Show error toast when download fails (dialog stays open for a retry)
   $effect(() => {
-    if ($whisperModelDownloadFailed) {
-      console.error('[ModelDownload] Download failed:', $whisperModelDownloadFailed);
+    const payload = $modelDownloadFailed;
+    if (payload) {
+      console.error('[ModelDownload] Download failed:', payload);
       isDownloadingModel = false;
-      modelDownloadToastMessage = `❌ Model download failed: ${$whisperModelDownloadFailed.error}`;
-      modelDownloadToastType = 'error';
-      showModelDownloadToast = true;
-      whisperModelDownloadFailed.set(null);
+      finishRunning(payload.model_name);
+      const notice = noticeForFailedEvent(payload);
+      if (notice) {
+        // A missing extra, or its own install that failed: a notice that offers Install (again)
+        // with the terminal command, kept until acted on.
+        extraNotices = [...extraNotices.filter((n) => n.extra !== notice.extra), notice];
+      } else {
+        const toast = modelDownloadFailedToast(payload);
+        modelDownloadToastMessage = toast.message;
+        modelDownloadToastType = toast.type;
+        modelDownloadToastCommand = toast.command;
+        showModelDownloadToast = true;
+      }
+      modelDownloadFailed.set(null);
+      refreshStatus();
     }
   });
 
@@ -76,42 +248,292 @@
   // ---------------------------------------------------------------------------
 
   function handleModelDownload(event: CustomEvent) {
+    if (!current) return;
     // Fire-and-forget: the backend downloads in a thread pool; the started/
     // completed/failed effects above drive the UI. No blocking await.
-    const { provider_alias } = event.detail;
+    const providerAlias = event.detail?.provider_alias ?? current.provider_alias ?? undefined;
     isDownloadingModel = true;
-    sendCommand('download_whisper_model', { provider_alias });
+    downloadModel(current.model_name, providerAlias, sendCommand);
   }
 
-  function handleModelDownloadCancel() {
-    console.log('[ModelDownload] User cancelled download');
+  // "Not now" (remember=false) or "Don't remind me" (remember=true), both
+  // dispatched by the dialog's decline buttons.
+  function handleModelDecline(event: CustomEvent) {
+    if (!current) return;
+    const remember = !!event.detail?.remember;
+    declineModelDownload(current.model_name, remember, sendCommand).then(refreshStatus);
     showModelDownloadDialog = false;
-    whisperModelDownloadRequired.set(null);
+    current = null;
   }
+
+  // Esc/X: same as "not now" but sends nothing — the backend already treats
+  // silence as not-persisted (only remember=true is ever written to disk),
+  // so there is nothing useful to tell it. Next start (or "ask again") asks
+  // once more.
+  function handleModelClose() {
+    console.log(isDownloadingModel
+      ? '[ModelDownload] Dialog hidden; the download continues'
+      : '[ModelDownload] Dialog dismissed without a decision');
+    showModelDownloadDialog = false;
+    isDownloadingModel = false;
+    current = null;
+    refreshStatus();
+  }
+
+  // "Ask again" — for a declined model, clear the decline server-side (which
+  // re-asks if still missing); for a merely-missing one (dialog dismissed,
+  // nothing persisted), just re-open the dialog we already have data for.
+  function handleAskAgain(modelName: string, state: string) {
+    if (isOptionalExtraDownload(modelName)) {
+      // Through the Install command, so DPC checks again that it can run uv here.
+      // A notice already on screen for it keeps its text and command if the press fails.
+      handleInstallExtra(noticeForAskAgain(modelName, extraNotices));
+      return;
+    }
+    if (state === 'declined') {
+      seenModels.delete(modelName);
+      resetModelDownloadDecline(modelName, sendCommand).then(refreshStatus);
+    } else {
+      const payload = rememberedInfo[modelName];
+      if (payload && !queue.some((p) => p.model_name === modelName) && current?.model_name !== modelName) {
+        queue = [...queue, payload];
+      }
+    }
+  }
+
+  // Install on a missing-extra notice: the consent dialog follows, or the notice keeps the
+  // reason DPC gave and the terminal command.
+  async function handleInstallExtra(notice: OptionalExtraNotice) {
+    // The command runs a dry run and a size read, which take a while: a second press meanwhile
+    // would send a second dry run.
+    if (installingExtras.includes(notice.extra)) return;
+    installingExtras = [...installingExtras, notice.extra];
+    seenModels.delete(notice.extra);
+    let answer = null;
+    try {
+      answer = await installOptionalExtra(notice.extra, sendCommand);
+    } catch (e) {
+      console.error('[ModelDownload] install_optional_extra failed:', e);
+    } finally {
+      installingExtras = installingExtras.filter((x) => x !== notice.extra);
+    }
+    const next = noticeAfterInstallAnswer(notice, answer);
+    const rest = extraNotices.filter((n) => n.extra !== notice.extra);
+    extraNotices = next ? [...rest, next] : rest;
+    refreshStatus();
+  }
+
+  function dismissExtraNotice(extra: string) {
+    extraNotices = extraNotices.filter((n) => n.extra !== extra);
+  }
+
+  // copyText falls back to execCommand when the webview refuses the clipboard API.
+  async function copyCommand(command: string) {
+    if (!command) return;
+    const ok = await copyText(command);
+    modelDownloadToastMessage = ok ? 'Command copied' : `Copy failed: select the command and copy it: ${command}`;
+    modelDownloadToastType = ok ? 'info' : 'warning';
+    modelDownloadToastCommand = null;
+    showModelDownloadToast = true;
+  }
+
+  // Running downloads get a notice with a bar, except the one whose dialog is
+  // open and already shows it.
+  let visibleRunning = $derived(
+    runningModels.filter((n) => !(showModelDownloadDialog && current?.model_name === n))
+  );
+
+  // Models worth a compact "ask again" notice: declined or missing, and not
+  // already the one being shown or queued.
+  let askAgainModels = $derived(
+    Object.entries(statusMap).filter(([name, entry]) =>
+      (entry.state === 'declined' || entry.state === 'missing') &&
+      name !== STRATA_MODEL_DOWNLOAD &&
+      current?.model_name !== name &&
+      !runningModels.includes(name) &&
+      !queue.some((p) => p.model_name === name)
+    )
+  );
 </script>
 
-<!-- Model Download Dialog (v0.13.5) -->
+<!-- Model Download Dialog (generic, 2026-09-24) -->
 <ModelDownloadDialog
-  bind:open={showModelDownloadDialog}
-  modelName={modelDownloadInfo?.model_name || ''}
-  downloadSizeGb={modelDownloadInfo?.download_size_gb || 3.0}
-  cachePath={modelDownloadInfo?.cache_path || ''}
-  providerAlias={modelDownloadInfo?.provider_alias || ''}
+  open={showModelDownloadDialog}
+  modelName={current?.model_name || ''}
+  purpose={current?.purpose || ''}
+  consequenceIfDeclined={current?.consequence_if_declined || ''}
+  sizeBytes={current?.size_bytes ?? null}
+  sizeSource={current?.size_source ?? null}
+  cachePath={current?.cache_path || ''}
+  installedBytes={current?.installed_bytes ?? null}
+  freeBytes={current?.free_bytes ?? null}
+  sizeBytesMin={current?.size_bytes_min ?? null}
+  installedBytesMin={current?.installed_bytes_min ?? null}
+  providerAlias={current?.provider_alias ?? null}
+  licence={current?.licence ?? null}
   downloading={isDownloadingModel}
+  progressPercent={current ? (progressMap[current.model_name]?.progress_percent ?? null) : null}
+  bytesDone={current ? (progressMap[current.model_name]?.bytes_done ?? null) : null}
+  totalBytes={current ? (progressMap[current.model_name]?.total_bytes ?? null) : null}
   on:download={handleModelDownload}
-  on:cancel={handleModelDownloadCancel}
+  on:decline={handleModelDecline}
+  on:close={handleModelClose}
 />
+
+<!-- Running downloads, shown whether or not the dialog is open, and ask-again
+     notices for models the user declined or never decided on -->
+{#if askAgainModels.length > 0 || visibleRunning.length > 0 || extraNotices.length > 0 || restartNeeded.length > 0}
+  <div class="model-download-notices">
+    {#each restartNeeded as extra (extra)}
+      <div class="model-download-notice restart" data-extra-restart>
+        <span class="notice-text">{restartText(extra)}</span>
+        <button class="notice-action" onclick={() => { restartNeeded = restartNeeded.filter((x) => x !== extra); }} aria-label="Dismiss">✕</button>
+      </div>
+    {/each}
+    {#each extraNotices as notice (notice.extra)}
+      <div class="model-download-notice extra" data-extra-notice>
+        <span class="notice-text">
+          {notice.text}
+          {#if notice.reason}<span class="notice-reason">{notice.reason}</span>{/if}
+        </span>
+        <span class="notice-buttons">
+          {#if notice.installable}
+            <button class="notice-action" disabled={installingExtras.includes(notice.extra)} onclick={() => handleInstallExtra(notice)}>{installingExtras.includes(notice.extra) ? 'Checking…' : 'Install…'}</button>
+          {/if}
+          {#if notice.command}
+            <button class="notice-action" title={notice.command} onclick={() => copyCommand(notice.command)}>Copy command</button>
+          {/if}
+          <button class="notice-action" onclick={() => dismissExtraNotice(notice.extra)} aria-label="Dismiss">✕</button>
+        </span>
+      </div>
+    {/each}
+    {#if visibleRunning.length > 0}
+      {#each visibleRunning as name (name)}
+        {@const p = progressMap[name]}
+        <div class="model-download-notice running">
+          <span class="notice-text">
+            Downloading <strong>{name}</strong>{p?.progress_percent != null ? ` — ${p.progress_percent.toFixed(0)}%` : '…'}
+          </span>
+          <div class="notice-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={p?.progress_percent ?? undefined}>
+            <div class="notice-fill" style="width: {p?.progress_percent ?? 0}%"></div>
+          </div>
+        </div>
+      {/each}
+    {/if}
+    {#each askAgainModels as [name, entry] (name)}
+      <div class="model-download-notice">
+        <span class="notice-text">
+          {rememberedInfo[name]?.purpose || 'A feature'} is off: <strong>{name}</strong> not downloaded
+        </span>
+        <button class="notice-action" disabled={installingExtras.includes(name)} onclick={() => handleAskAgain(name, entry.state)}>
+          Download…
+        </button>
+      </div>
+    {/each}
+  </div>
+{/if}
 
 <!-- Model Download Toast (v0.13.5) -->
 {#if showModelDownloadToast}
   <Toast
     message={modelDownloadToastMessage}
     type={modelDownloadToastType}
-    duration={modelDownloadToastType === 'error' ? 10000 : 5000}
+    duration={modelDownloadToastType === 'error' || modelDownloadToastCommand ? 10000 : 5000}
     dismissible={true}
+    onClick={modelDownloadToastCommand
+      ? () => { copyCommand(modelDownloadToastCommand ?? ''); }
+      : null}
     onDismiss={() => {
       showModelDownloadToast = false;
       modelDownloadToastMessage = '';
     }}
   />
 {/if}
+
+<style>
+  .model-download-notices {
+    position: fixed;
+    bottom: 16px;
+    left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 900;
+    max-width: 360px;
+  }
+
+  .model-download-notice {
+    background: #2a2a2a;
+    border: 1px solid #3c3c3c;
+    border-left: 3px solid #ffa500;
+    border-radius: 4px;
+    padding: 8px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 0.85rem;
+    color: #d0d0d0;
+  }
+
+  .notice-text strong {
+    color: #4a9eff;
+  }
+
+  .model-download-notice.running {
+    flex-direction: column;
+    align-items: stretch;
+    border-left-color: #4a9eff;
+  }
+
+  .notice-bar {
+    height: 6px;
+    background: #3c3c3c;
+    border-radius: 3px;
+    overflow: hidden;
+  }
+
+  .notice-fill {
+    height: 100%;
+    background: #4a9eff;
+    transition: width 0.4s ease;
+  }
+
+  .notice-action {
+    background: transparent;
+    border: 1px solid #4a9eff;
+    color: #4a9eff;
+    border-radius: 4px;
+    padding: 4px 10px;
+    font-size: 0.8rem;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .notice-reason {
+    display: block;
+    margin-top: 4px;
+    color: #b0b0b0;
+    font-size: 0.8rem;
+  }
+
+  .notice-buttons {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .model-download-notice.restart {
+    border-left-color: #28a745;
+  }
+
+  .notice-action:not(:disabled):hover {
+    background: #4a9eff;
+    color: white;
+  }
+
+  .notice-action:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+</style>

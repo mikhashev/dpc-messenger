@@ -391,3 +391,128 @@ async def emit_agent_message(message: str, priority: str = "normal", **kwargs) -
             **kwargs
         }
     )
+
+
+def _normalize_files_changed(
+    files_changed: Optional[Union[List[Union[str, Path]], tuple]],
+) -> List[str]:
+    if not files_changed:
+        return []
+    out: List[str] = []
+    for item in files_changed:
+        if item is None:
+            continue
+        text = str(item)
+        if text:
+            out.append(text)
+    return out
+
+
+def _resolve_background_agent_root(
+    agent_id: Optional[str] = None,
+    agent_root: Optional[Path] = None,
+) -> Optional[Path]:
+    if agent_root is not None:
+        return Path(agent_root)
+    if agent_id and str(agent_id).strip():
+        try:
+            from dpc_protocol import paths as dpc_paths
+
+            home = dpc_paths.dpc_home().expanduser().resolve()
+            if home in dpc_paths._TEST_PROTECTED_HOMES:
+                return None
+            return get_agent_root(str(agent_id).strip())
+        except (ValueError, OSError):
+            return None
+    return None
+
+
+def record_background_mutation(
+    *,
+    action: str,
+    who: str = "agent_background",
+    outcome: str = "ok",
+    agent_id: Optional[str] = None,
+    agent_root: Optional[Path] = None,
+    target: Optional[str] = None,
+    reason: Optional[str] = None,
+    files_changed: Optional[Union[List[Union[str, Path]], tuple]] = None,
+    meta: Optional[Dict[str, Any]] = None,
+    event_type: Union[EventType, str] = "background_mutation",
+    logger_obj: Optional[logging.Logger] = None,
+) -> Optional[Dict[str, Any]]:
+    """Record a background agent state mutation to ``events.jsonl`` and ``action_ledger``.
+
+    Persists structural metadata only (never creates a legacy ``~/.dpc/agent/``
+    directory: ``events.jsonl`` is appended only when ``agent_root`` or a
+    non-empty ``agent_id`` resolves an explicit agent root).
+    """
+    resolved_agent_id = (
+        str(agent_id).strip() if agent_id and str(agent_id).strip() else None
+    )
+    resolved_root = _resolve_background_agent_root(resolved_agent_id, agent_root)
+    if resolved_agent_id is None and resolved_root is not None:
+        resolved_agent_id = resolved_root.name
+
+    files_list = _normalize_files_changed(files_changed)
+    event_type_str = (
+        event_type.value if isinstance(event_type, EventType) else str(event_type)
+    )
+
+    ledger_meta: Dict[str, Any] = dict(meta) if meta else {}
+    if files_list:
+        ledger_meta["files_changed"] = files_list
+
+    event_data: Dict[str, Any] = {
+        "action": action,
+        "who": who,
+        "outcome": outcome,
+    }
+    if resolved_agent_id:
+        event_data["agent_id"] = resolved_agent_id
+    if target:
+        event_data["target"] = str(target)
+    if reason:
+        event_data["reason"] = str(reason)
+    if ledger_meta:
+        event_data.update(ledger_meta)
+
+    target_log = logger_obj or log
+    if resolved_root is not None:
+        try:
+            append_jsonl(
+                resolved_root / "logs" / "events.jsonl",
+                {
+                    "type": event_type_str,
+                    "timestamp": utc_now_iso(),
+                    "data": event_data,
+                },
+            )
+        except Exception as exc:
+            target_log.warning(
+                "Failed to persist background event to events.jsonl: %s", exc
+            )
+
+    try:
+        from .. import action_ledger
+
+        return action_ledger.record_and_log(
+            target_log,
+            who=who,
+            surface="agent_background",
+            action=action,
+            outcome=outcome,
+            target=(
+                str(target)
+                if target is not None
+                else (resolved_agent_id or (files_list[0] if files_list else None))
+            ),
+            agent_id=resolved_agent_id,
+            reason=reason,
+            meta=ledger_meta or None,
+        )
+    except Exception as exc:
+        target_log.warning(
+            "Failed to record background mutation in action ledger: %s", exc
+        )
+        return None

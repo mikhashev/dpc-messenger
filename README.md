@@ -1,6 +1,6 @@
 # D-PC Messenger: Privacy-First Platform for Human-AI Co-Evolution
 
-> **Status:** Alpha | **License:** Multi-License (GPL/LGPL/AGPL/CC0) | **Version:** 0.30.0
+> **Status:** Alpha | **License:** Multi-License (GPL/LGPL/AGPL/CC0) | **Version:** 0.31.0
 > **Runs on:** Windows | Linux | macOS
 
 ---
@@ -26,7 +26,7 @@ Your team connects directly — no servers, no cloud, peer-to-peer. Humans and A
 - **Your data stays yours** — P2P, no servers, end-to-end encryption
 - **AI grows with you** — long-term memory, skills, sleep consolidation between sessions
 - **Knowledge you own** — git-like commits, signed, versioned, yours forever
-- **Works with any AI** — Ollama, Claude, DeepSeek, and more — local or remote
+- **Works with any AI** — llama.cpp, Strata, Ollama, Claude, DeepSeek, and more — local or remote
 - **Privacy on your terms** — granular firewall, field-level control
 - **Direct by default** — IPv6/IPv4 peer-to-peer, LAN or open internet; relay and gossip fallbacks are experimental
 
@@ -39,25 +39,31 @@ Your team connects directly — no servers, no cloud, peer-to-peer. Humans and A
 ## Architecture
 
 ```
-┌──────────────────────────────────────────────────────────────────────────┐
-│                  Human-AI Collaborative Intelligence                     │
-│       P2P Encrypted Communication (Text • Voice • Files • Agent)         │
-└──────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                              Human-AI Collaborative Intelligence                               │
+│                   P2P Encrypted Communication (Text • Voice • Files • Agent)                   │
+└────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-┌─────────────────┐         ┌─────────────────┐         ┌─────────────────┐
-│    Human A      │         │    Human B      │         │    Human C      │
-│  ┌───────────┐  │         │  ┌───────────┐  │         │  ┌───────────┐  │
-│  │ Local AI  │  │ Compute │  │ Remote AI │  │         │  │ Vendor AI │  │
-│  │ (Ollama)  │◄─┼─────────┼──│  (Peer A) │  │         │  │(Anthropic)│  │
-│  └───────────┘  │ Sharing │  └───────────┘  │         │  └───────────┘  │
-│  ┌───────────┐  │         │                 │         │                 │
-│  │ DPC Agent │◄─┼─────────┼─ B uses A's     │         │   • Context     │
-│  │           │  │  Remote │   Agent/AI      │◄───────►│   • Messages    │
-│  └───────────┘  │  Infer. │                 │  Group  │   • Privacy     │
-│   • Context     │         │   • Context     │  Chat   │     Rules       │
-│   • Messages    │         │   • Messages    │         │                 │
-│   • Privacy     │         │   • Privacy     │         │                 │
-│     Rules       │         │     Rules       │         │                 │
+┌─────────────────┐         ┌─────────────────┐         ┌─────────────────┐           outside DPC
+│     Human A     │         │     Human B     │         │     Human C     │
+│ ┌─────────────┐ │         │ ┌─────────────┐ │         │ ┌─────────────┐ │
+│ │  Local AI   │ │ Compute │ │  Remote AI  │ │         │ │  Vendor AI  │ │
+│ │ (llama.cpp, │◄┼─────────┼─│  (Peer A)   │ │         │ │ (DeepSeek,  │ │
+│ │   Strata)   │ │ Sharing │ │             │ │         │ │ NeuralDeep) │ │
+│ └─────────────┘ │         │ └─────────────┘ │         │ └─────────────┘ │         ┌────────────┐
+│ ┌─────────────┐ │         │                 │ Internet│ ┌─────────────┐ │Internet │  Telegram  │
+│ │  DPC Agent  │◄┼─────────┼─ B uses A's     │  (P2P)  │ │  Telegram   │◄┼────────►│   chats    │
+│ │             │ │  Remote │   Agent/AI      │◄───────►│ │   bridge    │ │(bot API)└────────────┘
+│ └─────────────┘ │  Infer. │                 │  Group  │ └─────────────┘ │
+│ ┌─────────────┐ │         │                 │  Chat   │ ┌─────────────┐ │127.0.0.1┌────────────┐
+│ │   Whisper   │◄┼─────────┼─ B transcribes  │ +agents │ │   Gateway   │◄┼─────────┤ Local apps │
+│ │ voice→text  │ │  Voice  │  on A's Whisper │         │ │ OpenAI and  │ │ only    │IDE, scripts│
+│ │             │ │ Sharing │                 │         │ │Anthropic API│ │         └────────────┘
+│ └─────────────┘ │         │                 │         │ └─────────────┘ │
+│   • Context     │         │   • Context     │         │   • Context     │ agents  ┌────────────┐
+│   • Messages    │         │   • Messages    │         │   • Messages    ├────────►│  ComfyUI   │
+│   • Privacy     │         │   • Privacy     │         │   • Privacy     │  tools  │image, video│
+│     Rules       │         │     Rules       │         │     Rules       │         └────────────┘
 └────────┬────────┘         └────────┬────────┘         └────────┬────────┘
          │                           │                           │
          │                  ┌────────▼──────────┐                │
@@ -74,7 +80,7 @@ Your team connects directly — no servers, no cloud, peer-to-peer. Humans and A
    IPv6 → IPv4 → WebRTC → UDP Hole Punch (experimental) → Relay (experimental) → Gossip (experimental)
 ```
 
-**This is peer-to-peer software, not a messaging service.** Messages flow directly between users. The Hub is optional (discovery + signaling only, never sees content).
+**This is peer-to-peer software, not a messaging service.** Messages flow directly between users. The Hub is optional (discovery + signaling only, never sees content). Every node can run each piece shown: the diagram spreads them over A, B and C only to keep it readable.
 
 ---
 
@@ -109,6 +115,8 @@ What you are accepting by using it: `dev` is not a release. It holds work in pro
 
 The repository declares **GPL v3** — the licence of the desktop client, which is what you install and run, and the one GitHub shows. That badge names one licence because GitHub only holds one per repository; the other three above are equally in force for their components. **[LICENSING.md](./LICENSING.md) is the authoritative statement** of which licence covers what, including the GPL section 7 exception for iOS distribution.
 
+Third-party code inside the client, with its own notices, is listed in [LICENSING.md](./LICENSING.md#third-party-code).
+
 ---
 
 ## Legal Notice
@@ -119,7 +127,13 @@ This software is provided 'AS IS' without warranty. Users are responsible for co
 
 ## Acknowledgments
 
-Built with [aiortc](https://github.com/aiortc/aiortc), [Tauri](https://tauri.app/), [FastAPI](https://fastapi.tiangolo.com/), [Ollama](https://ollama.ai/), [Ouroboros](https://github.com/razzant/ouroboros), [Memento-Skills](https://github.com/Memento-Teams/Memento-Skills), [sgr-agent-core](https://github.com/vamplabAI/sgr-agent-core).
+Built with:
+
+- **App:** [Tauri](https://tauri.app/), [Svelte](https://svelte.dev/), [FastAPI](https://fastapi.tiangolo.com/) (Hub), [aiortc](https://github.com/aiortc/aiortc) (WebRTC)
+- **Local inference:** [llama.cpp](https://github.com/ggml-org/llama.cpp), [Strata](https://github.com/Niko1221/Strata), [Ollama](https://ollama.ai/)
+- **Media:** [ComfyUI](https://github.com/Comfy-Org/ComfyUI), [Whisper](https://github.com/openai/whisper), [yue2.cpp](https://github.com/ServeurpersoCom/yue2.cpp), [acestep.cpp](https://github.com/ServeurpersoCom/acestep.cpp)
+- **Memory and retrieval:** [FAISS](https://github.com/facebookresearch/faiss), [BGE-M3](https://huggingface.co/BAAI/bge-m3), [GLiNER](https://github.com/urchade/GLiNER), [Grafeo](https://github.com/GrafeoDB/grafeo)
+- **Agent:** [Ouroboros](https://github.com/razzant/ouroboros), [Memento-Skills](https://github.com/Memento-Teams/Memento-Skills), [sgr-agent-core](https://github.com/vamplabAI/sgr-agent-core), [EvoLib](https://github.com/microsoft/EvoLib), [Camoufox](https://github.com/daijro/camoufox) with [Playwright](https://playwright.dev/)
 
 ---
 

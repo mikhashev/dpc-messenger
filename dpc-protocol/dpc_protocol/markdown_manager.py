@@ -5,6 +5,7 @@ Manages Claude Code-style markdown files for human-readable knowledge storage.
 Provides bidirectional sync between JSON PCM data and markdown files.
 """
 
+import json
 import logging
 import re
 import yaml
@@ -20,7 +21,64 @@ from .pcm_core import (
     KnowledgeEntry,
     KnowledgeSource
 )
-from .crypto import DPC_HOME_DIR
+from .paths import dpc_home, resolve_module_home
+
+_INITIAL_DPC_HOME = dpc_home()
+DPC_HOME_DIR = _INITIAL_DPC_HOME
+
+
+def _quoted(value: Any) -> str:
+    """A YAML double-quoted scalar (JSON's escapes are YAML's), so an id that
+    looks like a number, or holds `: `, reads back as the same string."""
+    return json.dumps("" if value is None else str(value), ensure_ascii=False)
+
+
+def _requote_free_text(frontmatter_text: str) -> str:
+    """The frontmatter with every top-level `key: value` line YAML cannot read on its
+    own written as a quoted scalar. Files written before the free-text fields were
+    quoted hold a topic such as `ADR-056: Group knowledge`, and one such line made
+    the whole block unreadable: the parser answered {} and a colleague's signature
+    rewrote the file with nothing but `signatures:` (Anti's review, 2026-12-09)."""
+    lines = []
+    for line in frontmatter_text.split("\n"):
+        key, sep, value = line.partition(": ")
+        if (sep and key and not line.startswith((" ", "#", "-"))
+                and value.strip() and not value.lstrip().startswith(('"', "'", "[", "{"))):
+            try:
+                ok = isinstance(yaml.safe_load(line), dict)
+            except yaml.YAMLError:
+                ok = False
+            if not ok:
+                line = f"{key}: {_quoted(value.strip())}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+# Identity and free-text fields read as the text the writer put there, never as what
+# YAML 1.1 makes of it: an unquoted `12345` is an int, `Yes` a bool, and ` # rest` a
+# comment that cuts the value (Zcode's review, 2026-12-09).
+_STRING_FIELDS = ("topic", "commit_id", "commit_hash", "parent_commit", "content_hash")
+
+
+def _raw_string_fields(frontmatter_text: str) -> Dict[str, str]:
+    """The `_STRING_FIELDS` of a frontmatter as written: a double-quoted value decoded,
+    any other value verbatim; a field without a value is left out."""
+    found: Dict[str, str] = {}
+    for line in frontmatter_text.split("\n"):
+        if line.startswith((" ", "#", "-")):
+            continue
+        key, sep, value = line.rstrip("\r").partition(": ")
+        if not sep or key not in _STRING_FIELDS or key in found:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                value = value[1:-1]
+        if value:
+            found[key] = value
+    return found
 
 
 class MarkdownKnowledgeManager:
@@ -35,12 +93,13 @@ class MarkdownKnowledgeManager:
         if knowledge_dir:
             self.knowledge_dir = Path(knowledge_dir)
         else:
-            self.knowledge_dir = DPC_HOME_DIR / "knowledge"
+            self.knowledge_dir = resolve_module_home(DPC_HOME_DIR, _INITIAL_DPC_HOME) / "knowledge"
 
         self.knowledge_dir.mkdir(parents=True, exist_ok=True)
 
-    def sanitize_filename(self, text: str, max_length: int = 50) -> str:
-        """Convert text to safe filename
+    @staticmethod
+    def sanitize_filename(text: str, max_length: int = 50) -> str:
+        """Convert text to safe filename (static: naming a file needs no folder)
 
         Args:
             text: Text to convert
@@ -472,19 +531,21 @@ class MarkdownKnowledgeManager:
         # Convert frontmatter to YAML-style format
         lines.append("# Commit Identification")
         if 'topic' in frontmatter:
-            lines.append(f"topic: {frontmatter['topic']}")
+            lines.append(f"topic: {_quoted(frontmatter['topic'])}")
         if 'commit_id' in frontmatter:
             lines.append(f"commit_id: {frontmatter['commit_id']}")
         if 'commit_hash' in frontmatter:
-            lines.append(f"commit_hash: {frontmatter['commit_hash']}")
+            lines.append(f"commit_hash: {_quoted(frontmatter['commit_hash'])}")
         if 'parent_commit' in frontmatter:
-            lines.append(f"parent_commit: {frontmatter['parent_commit']}")
+            # `or ""`: YAML reads an empty parent back as None, and a re-render
+            # (a colleague's signature arriving) wrote "None" as a parent id.
+            lines.append(f"parent_commit: {frontmatter['parent_commit'] or ''}")
         lines.append("")
 
         # Integrity Verification
         lines.append("# Integrity Verification")
         if 'content_hash' in frontmatter:
-            lines.append(f"content_hash: {frontmatter['content_hash']}")
+            lines.append(f"content_hash: {_quoted(frontmatter['content_hash'])}")
         # canonical_json removed from new files (ADR-009/S34).
         # Was: base64-encoded canonical JSON for commit_hash tamper-detection.
         # Not needed for solo extraction (no multi-party voting).
@@ -501,6 +562,8 @@ class MarkdownKnowledgeManager:
             lines.append(f"author: {frontmatter['author']}")
         if 'provenance' in frontmatter:
             lines.append(f"provenance: {frontmatter['provenance']}")
+        if 'conversation_id' in frontmatter:
+            lines.append(f"conversation_id: {_quoted(frontmatter['conversation_id'])}")
         if 'verified_by_this_node' in frontmatter:
             lines.append(
                 f"verified_by_this_node: "
@@ -540,6 +603,27 @@ class MarkdownKnowledgeManager:
         if 'confidence_score' in frontmatter:
             lines.append(f"confidence_score: {frontmatter['confidence_score']}")
         lines.append("")
+
+        # Group (ADR-056): the roster as the writing node held it. Nested, and
+        # its `version` is the roster's, never the topic's `version` above.
+        group = frontmatter.get('group')
+        if isinstance(group, dict) and group:
+            lines.append("# Group")
+            lines.append("group:")
+            if 'group_id' in group:
+                lines.append(f"  group_id: {_quoted(group['group_id'])}")
+            members = list(group.get('members') or [])
+            if members:
+                lines.append("  members:")
+                for m in members:
+                    lines.append(f"    - {_quoted(m)}")
+            else:
+                lines.append("  members: []")
+            try:
+                lines.append(f"  version: {int(group['version'])}")
+            except (KeyError, TypeError, ValueError):
+                pass
+            lines.append("")
 
         # Cryptographic Signatures
         if 'signatures' in frontmatter and frontmatter['signatures']:
@@ -643,13 +727,19 @@ class MarkdownKnowledgeManager:
                 # Skip title line and any following blank lines
                 markdown_content = markdown_content[first_newline + 1:].lstrip('\n')
 
-        # Parse YAML frontmatter
+        # Parse YAML frontmatter. A file written before the free-text fields were
+        # quoted is read again with them quoted rather than as nothing at all.
         try:
             frontmatter = yaml.safe_load(frontmatter_text)
-            if frontmatter is None:
-                frontmatter = {}
         except yaml.YAMLError:
+            try:
+                frontmatter = yaml.safe_load(_requote_free_text(frontmatter_text))
+            except yaml.YAMLError:
+                frontmatter = {}
+        if not isinstance(frontmatter, dict):
             frontmatter = {}
+        if frontmatter:
+            frontmatter.update(_raw_string_fields(frontmatter_text))
 
         return frontmatter, markdown_content
 

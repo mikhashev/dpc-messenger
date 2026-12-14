@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>DPC</title>
+  <!-- DPC logo. Drawn on a 640 grid and scaled to 1024. Flat colours, no fonts. -->
+  <defs>
+    <clipPath id="disc">
+      <circle cx="320" cy="320" r="311"/>
+    </clipPath>
+    <path id="c" d="M552.2 280.2 C525.3 261.6 495.5 256 460.2 256 C369 256 303 319.2 303 402.9 C303 488.5 361.6 534.1 452.7 534.1 C494.6 534.1 524.3 520.1 539.2 497.8 L542.9 482.9 L532.7 447.6 C517.8 453.2 491.8 464.3 454.6 464.3 C415.5 464.3 388.6 432.7 388.6 394.6 C388.6 356.4 415.5 324.8 452.7 324.8 C489.9 324.8 516 331.3 532.7 340.6 Z"/>
+  </defs>
+  <g transform="scale(1.6)">
+    <!-- colour fields -->
+    <g clip-path="url(#disc)">
+      <rect x="0" y="0" width="640" height="640" fill="#FE5115"/>
+      <rect x="259" y="0" width="381" height="640" fill="#FEC901"/>
+      <path fill="#0C2B61" d="M165 668 L185 612 C225 500 255 410 300 348 C354 274 480 262 640 262 L660 262 L660 660 Z"/>
+    </g>
+    <!-- rim -->
+    <circle cx="320" cy="320" r="311" fill="none" stroke="#0A1B43" stroke-width="14"/>
+    <!-- D -->
+    <path fill="#000" fill-rule="evenodd" d="M68 171 H165 C225 171 262 215 262 280 V364 C262 430 225 473 165 473 H68 Z M133 233 V410 H150 C178 410 192 385 192 345 V300 C192 260 178 233 150 233 Z"/>
+    <!-- P -->
+    <path fill="#000" fill-rule="evenodd" d="M274 49 H400 C447 49 476 90 476 136 C476 182 447 223 400 223 H347 V303 H274 Z M347 103 V168 H378 C395 168 404 153 404 135.5 C404 118 395 103 378 103 Z"/>
+    <!-- C: a white outline drawn under the black letter -->
+    <use xlink:href="#c" href="#c" fill="none" stroke="#FFFFFF" stroke-width="28" stroke-linejoin="round"/>
+    <use xlink:href="#c" href="#c" fill="#000"/>
+  </g>
+</svg>

@@ -8,7 +8,8 @@ completed, the message was signed and saved into the room's history, and
 nothing anywhere said the reply was empty.
 
 The marker itself comes from `context.history_prefix`, which puts
-`[#idx | HH:MM:SS | sender] ` on every history line the model reads —
+`[#idx | HH:MM:SS | sender | kind | verdict] ` on every history line the
+model reads —
 including the reader's own past turns, which is the whole reason a model
 writes it: it has never seen its own words without one.
 

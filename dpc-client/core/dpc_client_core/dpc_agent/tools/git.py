@@ -16,7 +16,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from .registry import ToolEntry, ToolContext
-from .process import run_supervised
+from .process import run_supervised, timeout_details
 
 # Conventional commits: type(optional-scope): description
 # Types: feat fix docs style refactor perf test chore build ci revert
@@ -81,11 +81,12 @@ def _run_git(ctx: ToolContext, args: List[str], cwd: Optional[str] = None) -> Di
             # Without this the caller sees a non-zero exit and an empty stderr:
             # the tree was killed under it, and nothing said so.
             return {"success": False,
-                    "error": f"Git and its children reached {result.exceeded_mb} MB, "
-                             f"over the ceiling, and were killed - {result.killed}"}
+                    "error": f"Git and everything it started reached {result.exceeded_mb} MB, "
+                             f"over the {result.ceiling_mb} MB ceiling - {result.killed}"}
         if result.timed_out:
             return {"success": False,
-                    "error": f"Git command timed out (30s) - {result.killed}"}
+                    "error": "\n".join([f"Git command timed out (30s) - {result.killed}.",
+                                        *timeout_details(result, tool="git_tool")])}
 
         return {
             "success": result.returncode == 0,
@@ -147,11 +148,12 @@ def _run_git_external(repo_path: str, args: List[str], timeout: int = 30) -> Dic
             # Without this the caller sees a non-zero exit and an empty stderr:
             # the tree was killed under it, and nothing said so.
             return {"success": False,
-                    "error": f"Git and its children reached {result.exceeded_mb} MB, "
-                             f"over the ceiling, and were killed - {result.killed}"}
+                    "error": f"Git and everything it started reached {result.exceeded_mb} MB, "
+                             f"over the {result.ceiling_mb} MB ceiling - {result.killed}"}
         if result.timed_out:
             return {"success": False,
-                    "error": f"Git command timed out ({timeout}s) - {result.killed}"}
+                    "error": "\n".join([f"Git command timed out ({timeout}s) - {result.killed}.",
+                                        *timeout_details(result, tool="git_tool")])}
         return {
             "success": result.returncode == 0,
             "output": result.stdout.strip() if result.stdout else "",
@@ -162,6 +164,108 @@ def _run_git_external(repo_path: str, args: List[str], timeout: int = 30) -> Dic
         return {"success": False, "error": "Git not found. Please install git."}
     except Exception as e:
         return {"success": False, "error": f"Git error: {e}"}
+
+
+def _option_refusal(**named) -> Optional[str]:
+    """The refusal of a path, ref, file or name that starts with `-`, else None.
+
+    Git reads such a word as an option: `path="--all"` made git_log show every branch's
+    history past the closed-layer check, which judged it as a file name, and `--output=`
+    writes a file. A pathspec also goes after `--`; a ref, a remote or a tag name has no
+    such slot, so the word is refused outright."""
+    for label, value in named.items():
+        for word in ([value] if isinstance(value, str) else (value or [])):
+            if isinstance(word, str) and word.startswith("-"):
+                return (f"⚠️ Not run: {label} {word!r} starts with '-', which git reads as an "
+                        f"option, not a name.")
+    return None
+
+
+def _closed_git_read(ctx: ToolContext, path: str, repo_path: Optional[str],
+                     whole_repo: bool = False) -> Optional[str]:
+    """The refusal of a git read this turn may not make (ADR-048), else None.
+
+    An external repository is an extended path. In the agent's own repository a
+    read of the whole tree (status, or diff/log of the root) shows the agent's
+    memory, so a turn that is not the owner's reads only a path its file tools
+    may open.
+    """
+    from pathlib import Path
+    from .core import _not_owner, closed_to_this_turn, note_non_owner_open
+    open_groups = getattr(ctx, "open_groups", None)
+    if repo_path is not None and open_groups is not None:
+        # Every turn, the owner's too (ADR-056 Decision 7): a repository in or above a
+        # closed group's knowledge folder shows it in its log and diffs (Anti's review).
+        from ..group_knowledge import holds_closed_group_knowledge
+        repo = Path(repo_path).expanduser().resolve()
+        reason = closed_to_this_turn(ctx, repo)
+        if not reason and holds_closed_group_knowledge(repo, open_groups, above_home=True):
+            reason = (f"{repo} holds the group knowledge of a group this turn may not read")
+        if reason:
+            return f"⚠️ Access denied: {reason}"
+    if _not_owner(ctx) is None:
+        return None
+    if repo_path is not None:
+        reason = closed_to_this_turn(ctx, Path(repo_path).expanduser().resolve())
+        return f"⚠️ Access denied: {reason}" if reason else None
+    root = ctx.agent_root.resolve()
+    target = (ctx.agent_root / (path or ".")).resolve()
+    if whole_repo or target == root:
+        return ("⚠️ Access denied: this turn is not the owner's; the agent directory's git "
+                "history as a whole spans its private memory. Name a work folder instead.")
+    reason = closed_to_this_turn(ctx, target)
+    if reason:
+        return f"⚠️ Access denied: {reason}"
+    note_non_owner_open(ctx, target, "read the git history of")
+    return None
+
+
+def _repo_of(target, root):
+    """The repository a sandbox path belongs to: the nearest folder below the agent
+    root that holds .git, else the agent root's own repository."""
+    for folder in (target, *target.parents):
+        if folder == root:
+            return root
+        if (folder / ".git").exists():
+            return folder
+    return root  # outside the root: _run_git refuses it anyway
+
+
+def _closed_git_write(ctx: ToolContext, path: str, repo_path: Optional[str],
+                      init: bool = False) -> Optional[str]:
+    """The refusal of a git write this turn may not make (ADR-048), else None.
+
+    A write in the agent's own repository (add, commit, checkout, reset, merge) moves
+    the whole tree, memory included, so a turn that is not the owner's writes only in
+    a repository of its own below the root that the file gate opens to it. An
+    external repository is an extended path.
+    """
+    from pathlib import Path
+    from .core import _not_owner, closed_to_this_turn, note_non_owner_open
+    if repo_path is not None:
+        # ADR-056 Decision 7, every turn: a repository in a group's knowledge folder, or
+        # one above it in the DPC home, would write into it; agents never do.
+        from ..group_knowledge import holds_group_knowledge, in_group_knowledge
+        repo = Path(repo_path).expanduser().resolve()
+        if in_group_knowledge(repo) or holds_group_knowledge(repo):
+            return ("⚠️ Access denied: a git write there reaches a group's knowledge folder, "
+                    "which agents never write (a group commit is made by a vote).")
+    if _not_owner(ctx) is None:
+        return None
+    if repo_path is not None:
+        reason = closed_to_this_turn(ctx, Path(repo_path).expanduser().resolve())
+        return f"⚠️ Access denied: {reason}" if reason else None
+    root = ctx.agent_root.resolve()
+    target = (ctx.agent_root / (path or ".")).resolve()
+    repo = target if init else _repo_of(target, root)
+    if repo == root:
+        return ("⚠️ Access denied: this turn is not the owner's; a git write in the agent "
+                "directory's own repository moves its private memory too.")
+    reason = closed_to_this_turn(ctx, repo)
+    if reason:
+        return f"⚠️ Access denied: {reason}"
+    note_non_owner_open(ctx, repo, "wrote with git in")
+    return None
 
 
 def git_status(ctx: ToolContext, path: str = ".", repo_path: Optional[str] = None) -> str:
@@ -177,6 +281,9 @@ def git_status(ctx: ToolContext, path: str = ".", repo_path: Optional[str] = Non
     Returns:
         Git status output
     """
+    refusal = _closed_git_read(ctx, path, repo_path, whole_repo=True)
+    if refusal:
+        return refusal
     if repo_path is not None:
         ctx.validate_extended_path(repo_path, require_write=False)
         result = _run_git_external(repo_path, ["status", "--short", "--branch"])
@@ -208,10 +315,13 @@ def git_diff(ctx: ToolContext, path: str = ".", staged: bool = False, repo_path:
     Returns:
         Git diff output
     """
+    refusal = _option_refusal(path=path) or _closed_git_read(ctx, path, repo_path)
+    if refusal:
+        return refusal
     args = ["diff"]
     if staged:
         args.append("--staged")
-    args.append(path)
+    args += ["--", path]
 
     if repo_path is not None:
         result = _run_git_external(repo_path, args)
@@ -247,10 +357,14 @@ def git_log(ctx: ToolContext, path: str = ".", count: int = 10, repo_path: Optio
     Returns:
         Git log output with full commit subjects and bodies
     """
+    refusal = (_option_refusal(path=path, branch=branch)
+               or _closed_git_read(ctx, path, repo_path))
+    if refusal:
+        return refusal
     args = ["log", f"-{count}", "--format=%C(yellow)%h%C(reset) %C(cyan)%D%C(reset)%n%s%n%b"]
     if branch:
         args.append(branch)
-    args.append(path)
+    args += ["--", path]
 
     if repo_path is not None:
         result = _run_git_external(repo_path, args)
@@ -285,11 +399,14 @@ def git_add(ctx: ToolContext, files: List[str], path: str = ".", repo_path: Opti
     if not files:
         return "⚠️ No files specified"
 
+    refusal = _option_refusal(file=files) or _closed_git_write(ctx, path, repo_path)
+    if refusal:
+        return refusal
     if repo_path is not None:
         ctx.validate_extended_path(repo_path, require_write=True)
-        result = _run_git_external(repo_path, ["add"] + files)
+        result = _run_git_external(repo_path, ["add", "--"] + files)
     else:
-        result = _run_git(ctx, ["add"] + files, cwd=path)
+        result = _run_git(ctx, ["add", "--"] + files, cwd=path)
 
     if not result["success"]:
         return f"⚠️ Git add failed: {result.get('error', 'Unknown error')}"
@@ -328,6 +445,10 @@ def git_commit(ctx: ToolContext, message: str, path: str = ".", repo_path: Optio
             f"Got: {message!r}"
         )
 
+    refusal = _closed_git_write(ctx, path, repo_path)
+    if refusal:
+        return refusal
+
     if repo_path is not None:
         ctx.validate_extended_path(repo_path, require_write=True)
         result = _run_git_external(repo_path, ["commit", "-m", message])
@@ -356,6 +477,9 @@ def git_branch(ctx: ToolContext, path: str = ".", repo_path: Optional[str] = Non
     Returns:
         Branch list
     """
+    refusal = _closed_git_read(ctx, path, repo_path)
+    if refusal:
+        return refusal
     if repo_path is not None:
         result = _run_git_external(repo_path, ["branch", "-a"])
     else:
@@ -382,6 +506,9 @@ def git_init(ctx: ToolContext, path: str = ".") -> str:
     Returns:
         Result message
     """
+    refusal = _closed_git_write(ctx, path, None, init=True)
+    if refusal:
+        return refusal
     result = _run_git(ctx, ["init"], cwd=path)
 
     if not result["success"]:
@@ -409,12 +536,17 @@ def git_checkout(ctx: ToolContext, branch: str, create: bool = False, path: str 
     if repo_path is not None and create:
         return "⚠️ Cannot create new branches in external repositories (create=True not allowed with repo_path)"
 
+    refusal = _option_refusal(branch=branch) or _closed_git_write(ctx, path, repo_path)
+    if refusal:
+        return refusal
+
     args = ["checkout"]
     if create:
         args.append("-b")
     args.append(branch)
 
     if repo_path is not None:
+        ctx.validate_extended_path(repo_path, require_write=True)  # as its siblings do (Anti #127)
         result = _run_git_external(repo_path, args)
     else:
         result = _run_git(ctx, args, cwd=path)
@@ -439,6 +571,9 @@ def git_merge(ctx: ToolContext, branch: str, no_ff: bool = False, path: str = ".
     Returns:
         Result message (includes conflict details if merge failed)
     """
+    refusal = _option_refusal(branch=branch) or _closed_git_write(ctx, path, repo_path)
+    if refusal:
+        return refusal
     args = ["merge"]
     if no_ff:
         args.append("--no-ff")
@@ -477,6 +612,9 @@ def git_tag(ctx: ToolContext, name: str, message: Optional[str] = None, path: st
     Returns:
         Result message
     """
+    refusal = _option_refusal(name=name) or _closed_git_write(ctx, path, repo_path)
+    if refusal:
+        return refusal
     if message:
         args = ["tag", "-a", name, "-m", message]
     else:
@@ -519,6 +657,9 @@ def git_reset(
     Returns:
         Result message
     """
+    refusal = _option_refusal(ref=ref) or _closed_git_write(ctx, path, None)
+    if refusal:
+        return refusal
     if files:
         # Restore specific files only — safest option
         args = ["checkout", ref, "--"] + files
@@ -559,6 +700,9 @@ def git_snapshot(ctx: ToolContext, path: str = ".", repo_path: Optional[str] = N
     """
     import datetime as _dt
 
+    refusal = _closed_git_write(ctx, path, repo_path)
+    if refusal:
+        return refusal
     timestamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     message = f"snapshot: {timestamp}"
 
@@ -595,6 +739,10 @@ def git_push(ctx: ToolContext, repo_path: str, remote: str = "origin", branch: O
     Returns:
         Result message
     """
+    refusal = (_option_refusal(remote=remote, branch=branch)
+               or _closed_git_write(ctx, ".", repo_path))
+    if refusal:
+        return refusal
     ctx.validate_extended_path(repo_path, require_write=True)
 
     args = ["push", remote]
@@ -1069,3 +1217,52 @@ def get_tools() -> List[ToolEntry]:
             default_enabled=False,
         ),
     ]
+
+
+# ---------------------------------------------------------------------------
+# ADR-053: every git write asks the owner when someone else asked for the turn
+# ---------------------------------------------------------------------------
+
+def _git_write_approval(verb: str, init: bool = False):
+    """The approval_check of a git write: what `_closed_git_write` refuses is refused before
+    any card (ADR-053 2.7, the same gate the tool applies); otherwise the card names the
+    repository, resolved, and the rest of the call."""
+    def check(ctx: ToolContext, args: Dict[str, Any]):
+        import json
+        from pathlib import Path
+        from ..owner_approval import Ask, Refuse, clip
+        path = args.get("path") or "."
+        repo_path = args.get("repo_path")
+        refusal = _closed_git_write(ctx, path, None if init else repo_path, init=init)
+        if refusal:
+            return Refuse(refusal)
+        try:
+            where = (Path(repo_path).expanduser().resolve() if repo_path
+                     else (ctx.agent_root / path).resolve())
+        except (OSError, ValueError):
+            where = repo_path or path
+        rest = {k: v for k, v in args.items() if k not in ("path", "repo_path") and v is not None}
+        shown = f"git {verb} in {where}"
+        if rest:
+            shown += ": " + json.dumps(rest, ensure_ascii=False, default=str, sort_keys=True)
+        return Ask(clip(shown))
+    return check
+
+
+_get_git_tools_unflagged = get_tools
+
+
+def get_tools() -> List[ToolEntry]:  # noqa: F811 (the flags of ADR-053 on the list above)
+    """Export git tools for registry, with every write flagged (ADR-053 2.5)."""
+    from .registry import mark_owner_approval
+    return mark_owner_approval(_get_git_tools_unflagged(), {
+        "git_add": _git_write_approval("add"),
+        "git_commit": _git_write_approval("commit"),
+        "git_init": _git_write_approval("init", init=True),
+        "git_checkout": _git_write_approval("checkout"),
+        "git_merge": _git_write_approval("merge"),
+        "git_tag": _git_write_approval("tag"),
+        "git_reset": _git_write_approval("reset"),
+        "git_snapshot": _git_write_approval("snapshot"),
+        "git_push": _git_write_approval("push"),
+    })

@@ -75,8 +75,57 @@ class ToolLimitGuard(GuardMiddleware):
         )
 
 
+# Tools whose result counts as progress when the CALL is new to this task:
+# paging a document (read_document pages, read_file offset) or visiting a URL
+# nobody visited yet. The key is the tool name plus the args that identify
+# the piece read; a repeat of the same key is not new ground.
+#
+# Read-only exploration tools (search, listing, repository history, session
+# archive) are in the set too: each call with new args reads something new, and
+# a repeat does not count. run_shell is OUT on purpose. A shell loop is the very
+# spiral this guard exists for, and command strings do not normalise reliably
+# (one command spelled two ways is two "new" calls), so keying on them would
+# turn every rephrased retry into progress.
+_NEW_CALL_PROGRESS_TOOLS = frozenset({
+    "read_document", "read_file", "extended_path_read",
+    "browse_page", "browser_navigate", "fetch_json",
+    "search_in_file", "search_files", "list_dir",
+    "git_log", "git_diff", "git_show",
+    "read_session_detail", "search_session_archives",
+})
+# A tool whose answer is JSON that is not an error string even when nothing was
+# read: read_document with every page failed still returns its envelope, with
+# the per-page failures inside it. For it, "non-error output" is not enough;
+# progress needs this named integer field to be above zero. The guard is coupled
+# to that one field of read_document (`pages_with_text`, tools/document.py). An
+# unparseable answer or a missing field is NOT progress (fails closed).
+_JSON_PROGRESS_FIELD = {"read_document": "pages_with_text"}
+# Tools that read live state with no identifying args: progress is a result
+# that differs from that tool's previous one (the LoopGuard idea).
+_NEW_OUTPUT_PROGRESS_TOOLS = frozenset({"browser_snapshot", "browser_extract"})
+# For the URL tools the URL is the identity; size presets and the like are not.
+_URL_KEYED_TOOLS = frozenset({"browse_page", "browser_navigate"})
+# A refusal or error result starts with a warning sign or a cross mark.
+_FAILURE_PREFIXES = ("⚠", "❌")
+
+
+def _call_key(name: str, raw_args) -> str:
+    """Identity of a call for progress purposes, stable across arg order."""
+    if isinstance(raw_args, str):
+        try:
+            raw_args = json.loads(raw_args)
+        except Exception:
+            return f"{name}::{raw_args}"
+    if isinstance(raw_args, dict):
+        if name in _URL_KEYED_TOOLS:
+            raw_args = {"url": raw_args.get("url", "")}
+        return f"{name}::{json.dumps(raw_args, sort_keys=True, default=str)}"
+    return f"{name}::{raw_args}"
+
+
 class ResearchLimitGuard(GuardMiddleware):
-    """Force a final answer after too many consecutive tool-only rounds.
+    """Force a final answer after too many consecutive tool-only rounds
+    that made no progress.
 
     Counter lives on the instance (per ADR-007: guard-specific state
     does not leak into :class:`HookContext`). Reset on any round that
@@ -85,21 +134,99 @@ class ResearchLimitGuard(GuardMiddleware):
 
     Uses non-strict ``>=``: the counter is incremented before the check,
     so the Nth consecutive tool-only round triggers the stop.
+
+    Progress reset: paging a long document is silent work, not a spiral. A
+    round whose tool results show new ground resets the counter: a page
+    range, offset or URL not seen before in this task with a successful
+    result, or a browser_snapshot / browser_extract result that differs from
+    the tool's previous one. A refusal or error (starts with a warning or
+    cross mark) and a repeat of an earlier call are not progress.
+
+    Timing: AFTER_LLM_CALL fires before the round's tools run, so it sees the
+    calls of this round but the results of the previous one. The guard keeps
+    the previous round's calls itself and pairs them with those results.
+
+    Ceiling: progress cannot run forever. ``max_silent_total`` (60) tool-only
+    rounds since the last text stop the run even when every one made progress.
     """
 
-    def __init__(self, max_consecutive: int = 15) -> None:
+    def __init__(self, max_consecutive: int = 15, max_silent_total: int = 60) -> None:
         self._max = max_consecutive
+        # A policy, not a measurement: past 60 silent rounds the agent must
+        # write text, and any text resets both counters.
+        self._max_total = max_silent_total
+        # Valid for one task only: run_llm_loop builds a fresh guard per run
+        # (loop.py:1019), so nothing here outlives the task it counted.
         self._counter = 0
+        self._silent_total = 0
+        self._ceiling_hit = False
+        self._seen_calls: set[str] = set()
+        self._last_output: dict[str, str] = {}
+        self._prev_calls: list[dict] = []
+
+    def _round_made_progress(self, results: list) -> bool:
+        """Did the previous round's results show new ground?"""
+        queues: dict[str, list] = {}
+        for c in self._prev_calls:
+            queues.setdefault(c.get("name", ""), []).append(c.get("args", {}))
+        progress = False
+        for res in results or []:
+            if not isinstance(res, dict):
+                continue
+            name = res.get("name", "")
+            out = res.get("output", "")
+            out = out if isinstance(out, str) else str(out)
+            failed = out.lstrip().startswith(_FAILURE_PREFIXES)
+            args = queues[name].pop(0) if queues.get(name) else None
+            if name in _NEW_OUTPUT_PROGRESS_TOOLS:
+                prev = self._last_output.get(name)
+                self._last_output[name] = out
+                if not failed and prev != out:
+                    progress = True
+            elif name in _NEW_CALL_PROGRESS_TOOLS and args is not None:
+                key = _call_key(name, args)
+                field = _JSON_PROGRESS_FIELD.get(name)
+                if field and not failed:
+                    try:
+                        failed = not (json.loads(out).get(field, 0) > 0)
+                    except (ValueError, AttributeError, TypeError):
+                        failed = True
+                # Only a success closes the key: a failed fetch may be retried
+                # and the retry is new ground if it works.
+                if not failed:
+                    if key not in self._seen_calls:
+                        progress = True
+                    self._seen_calls.add(key)
+        return progress
 
     async def after_llm_call(self, ctx: HookContext) -> Optional[HookAction]:
+        if self._prev_calls and self._round_made_progress(ctx.recent_tool_results):
+            self._counter = 0
+        self._prev_calls = [
+            c for c in (ctx.recent_tool_args or []) if isinstance(c, dict)
+        ]
+
         if ctx.last_response_has_text:
             self._counter = 0
+            self._silent_total = 0
+            self._prev_calls = []
         elif ctx.tool_calls_this_turn > 0:
             self._counter += 1
+            self._silent_total += 1
 
+        if self._silent_total >= self._max_total:
+            self._ceiling_hit = True
+            log.warning(
+                "ResearchLimitGuard: %d tool-only rounds since the last text "
+                "reached the ceiling %d",
+                self._silent_total,
+                self._max_total,
+            )
+            return HookAction.STOP_LOOP
         if self._counter >= self._max:
             log.warning(
-                "ResearchLimitGuard: %d consecutive tool-only rounds reached max=%d",
+                "ResearchLimitGuard: %d consecutive tool-only rounds without "
+                "progress reached max=%d",
                 self._counter,
                 self._max,
             )
@@ -107,11 +234,18 @@ class ResearchLimitGuard(GuardMiddleware):
         return None
 
     def stop_message(self) -> str:
+        if self._ceiling_hit:
+            return (
+                f"[RESEARCH_LIMIT] You have spent {self._silent_total} rounds "
+                "calling tools without providing any text response to the "
+                "user. Stop researching. Summarise your findings and give "
+                "your answer now."
+            )
         return (
             f"[RESEARCH_LIMIT] You have spent {self._counter} consecutive "
-            "rounds calling tools without providing any text response to "
-            "the user. Stop researching. Summarise your findings and give "
-            "your answer now."
+            "rounds calling tools without progress and without providing any "
+            "text response to the user. Stop researching. Summarise your "
+            "findings and give your answer now."
         )
 
 
@@ -123,6 +257,24 @@ class ResearchLimitGuard(GuardMiddleware):
 # from one call repeated five times).
 _OUTPUT_KEYED_TOOLS = frozenset({
     "comfyui_progress", "comfyui_wait", "comfyui_check", "browser_snapshot",
+    # The music job's twins of comfyui_wait/check (ADR-051 D51): their output
+    # carries no elapsed seconds, so it changes only when the job moved on.
+    "music_wait", "music_check",
+})
+
+# Browser tools whose result reads the page, so a changed result means the
+# page moved on. The action tools are absent on purpose: browser_click answers
+# "Clicked @e15" every time, whatever the page did, so its own output says
+# nothing. A site that reuses one ref for its Next button on every page makes
+# the click fingerprint identical for the whole task.
+_PAGE_STATE_TOOLS = frozenset({
+    "browser_snapshot", "browser_navigate", "browser_extract",
+    "browser_switch_tab", "browser_collect",
+})
+# Action tools whose repeat counters are reset when the page state advanced.
+_BROWSER_ACTION_TOOLS = frozenset({
+    "browser_click", "browser_fill", "browser_select", "browser_wait_for",
+    "browser_scroll",
 })
 
 
@@ -140,6 +292,11 @@ class LoopGuard(GuardMiddleware):
     counter for that tool is reset, so monitoring a slow generation — or
     walking a browser session page by page — is not killed. Output that
     stops changing (done/stuck/same page) still trips the cap.
+
+    Same idea for :data:`_BROWSER_ACTION_TOOLS`: when a page-reading browser
+    result (:data:`_PAGE_STATE_TOOLS`) differs from that tool's previous one,
+    the page advanced, and the action counters reset. The same click five
+    times on a page that never changes still trips.
     """
 
     def __init__(self, max_duplicate_calls: int = 5) -> None:
@@ -150,6 +307,7 @@ class LoopGuard(GuardMiddleware):
         # ComfyUI instance per agent; a multi-instance setup would need to key
         # by (name, api_url) to avoid cross-instance output clobbering.
         self._last_poll_output: dict[str, str] = {}
+        self._last_page_output: dict[str, str] = {}
 
     @staticmethod
     def _fingerprint(call: dict) -> str:
@@ -175,6 +333,13 @@ class LoopGuard(GuardMiddleware):
             if not isinstance(res, dict):
                 continue
             name = res.get("name", "")
+            if name in _PAGE_STATE_TOOLS:
+                page_out = res.get("output", "")
+                if self._last_page_output.get(name) not in (None, page_out):
+                    for k in list(self._counts):
+                        if k.split("::", 1)[0] in _BROWSER_ACTION_TOOLS:
+                            self._counts[k] = 0
+                self._last_page_output[name] = page_out
             if name not in _OUTPUT_KEYED_TOOLS:
                 continue
             out = res.get("output", "")
@@ -228,26 +393,30 @@ class BudgetLimitGuard(GuardMiddleware):
         self._max_fraction = max_fraction
         self._last_cost = 0.0
 
+    def would_stop_at(self, cost: float) -> bool:
+        """Whether `between_rounds` stops at this spend; the loop asks before it adds a round
+        of its own (the return round of an unbacked claim)."""
+        return self._budget is not None and self._budget > 0 and cost > self._budget * self._max_fraction
+
     async def between_rounds(self, ctx: HookContext) -> Optional[HookAction]:
         if self._budget is None or self._budget <= 0:
             return None
         self._last_cost = ctx.accumulated_cost_usd
-        threshold = self._budget * self._max_fraction
-        if ctx.accumulated_cost_usd > threshold:
+        if self.would_stop_at(ctx.accumulated_cost_usd):
             log.warning(
-                "BudgetLimitGuard: %d tokens exceeded %.0f%% of budget %d tokens",
-                int(ctx.accumulated_cost_usd),
+                "BudgetLimitGuard: $%.4f exceeded %.0f%% of the budget of $%.4f",
+                ctx.accumulated_cost_usd,
                 self._max_fraction * 100,
-                int(self._budget),
+                self._budget,
             )
             return HookAction.STOP_LOOP
         return None
 
     def stop_message(self) -> str:
         return (
-            f"[BUDGET_LIMIT] Task consumed {int(self._last_cost)} tokens (>"
-            f"{self._max_fraction * 100:.0f}% of budget "
-            f"{int(self._budget)} tokens). Give your final response now."
+            f"[BUDGET_LIMIT] Task spent ${self._last_cost:.4f} (>"
+            f"{self._max_fraction * 100:.0f}% of its budget of "
+            f"${self._budget:.4f}). Give your final response now."
         )
 
 
@@ -260,6 +429,20 @@ __all__ = [
 ]
 
 
+# Above this share of the window the next round is refused. A reply that stopped there cannot go on.
+CONTEXT_LIMIT_RATIO = 0.95
+
+
+def context_stop_at(window: int, reserve: int = 0, ratio: float = CONTEXT_LIMIT_RATIO) -> int:
+    """The projected prompt size from which `ContextLimitGuard.between_rounds` stops: the window
+    less the answer reserve when the loop set one (a local engine), else `ratio` of the window;
+    0 for an unknown window. The loop's per-round context line warns before it."""
+    if window <= 0:
+        return 0
+    reserve = max(0, min(int(reserve or 0), window))
+    return window - reserve if reserve else int(window * ratio)
+
+
 class ContextLimitGuard(GuardMiddleware):
     """Stop before a round the window cannot hold.
 
@@ -270,22 +453,35 @@ class ContextLimitGuard(GuardMiddleware):
     reaches only tool results outside the recent rounds and reduces each of them
     once.
 
-    A ceiling rather than a predictor, deliberately. It reads the previous
-    round's real input size, which is the same number compaction triggers on, and
-    fires only when that already sits above `ratio` of the window. By then
-    compaction has had every round to work and the size is still there, so what
-    is left is the part it cannot reach. Stopping here ends the turn with its work
+    The last line, after compaction (ADR-045 decision 6). It reads the number the
+    loop projects for the request about to go out: the previous round's measured
+    input size plus an estimate of what the round added, less what this round's
+    cut took out. That is the number compaction triggered on a moment earlier, and
+    it fires only when it still sits above `ratio` of the window, so what is left
+    is the part the cut cannot reach. Stopping here ends the turn with its work
     intact and a named reason, instead of discovering the limit inside the engine
     — where on this platform the likelier answer is not an error but the driver
     paging and prefill collapsing, which reads as an agent that became slow.
 
     Default 0.95: high enough that a run compaction can still rescue is never
     interrupted, low enough to leave room for one more round's growth.
+
+    On a local engine the loop sets `context_reserve` (the pre-flight's answer reserve)
+    and the limit is the window less that reserve instead of the ratio: the engine
+    refuses a request that leaves no room to answer, and 5% of a window can be less
+    than one answer. The stop text then says what this round's cut did (`cut_this_round`):
+    it changed the prompt and was not enough, or there was nothing left for it to take.
     """
 
-    def __init__(self, ratio: float = 0.95) -> None:
+    def __init__(self, ratio: float = CONTEXT_LIMIT_RATIO, compaction_on: Optional[bool] = None) -> None:
         self._ratio = ratio
         self._seen_ratio: Optional[float] = None
+        # Whether a summariser was there to try. None: not said, and the text names no setting.
+        self._compaction_on = compaction_on
+        # What the round that fired this guard knew: whether its cut changed the prompt
+        # (None: not said) and the answer reserve the limit left (0: the ratio's limit).
+        self._cut: Optional[bool] = None
+        self._reserve = 0
 
     async def between_rounds(self, ctx: HookContext) -> Optional[HookAction]:
         window = ctx.context_window
@@ -295,21 +491,51 @@ class ContextLimitGuard(GuardMiddleware):
         if window <= 0 or used <= 0:
             return None
         ratio = used / window
-        if ratio < self._ratio:
+        # On a local engine the limit is what the window leaves after the answer
+        # reserve (`ctx.state.context_reserve`, the pre-flight's own rule), which is never
+        # more than the ratio's share; elsewhere it is the ratio.
+        reserve = max(0, min(int(getattr(ctx.state, "context_reserve", 0) or 0), window))
+        if reserve:
+            if used < window - reserve:
+                return None
+        elif ratio < self._ratio:
             return None
         self._seen_ratio = ratio
+        self._reserve = reserve
+        self._cut = getattr(ctx.state, "cut_this_round", None)
         log.warning(
-            "ContextLimitGuard: last prompt %d tokens is %.1f%% of the %d-token "
-            "window (limit %.0f%%) — stopping before the round that would not fit",
-            used, ratio * 100, window, self._ratio * 100,
+            "ContextLimitGuard: projected next prompt %d tokens is %.1f%% of the %d-token "
+            "window (limit %s) — stopping before the round that would not fit",
+            used, ratio * 100, window,
+            f"{window - reserve} tokens, the window less the {reserve}-token answer reserve"
+            if reserve else f"{self._ratio * 100:.0f}%",
         )
         return HookAction.STOP_LOOP
 
     def stop_message(self) -> str:
         seen = f"{self._seen_ratio * 100:.0f}%" if self._seen_ratio else "the limit"
+        raise_it = "raise the agent's context_window if the model has room"
+        # Said by the round that fired: its cut changed the prompt (True), had nothing to
+        # take (False), or was not reported (None, told as a cut).
+        why = "(too few earlier tool rounds, or no old result large enough)"
+        if self._compaction_on is None:
+            tried = (f"there was nothing left to cut this round {why}" if self._cut is False
+                     else "the cut of old tool results could not bring it under")
+            then = f"Start a new task, or {raise_it}."
+        elif self._compaction_on:
+            tried = (f"compaction found nothing left to cut this round {why}" if self._cut is False
+                     else "compaction cut the old tool results and could not bring it under")
+            then = f"Start a new task, or {raise_it}."
+        else:
+            tried = ("compaction is off for this agent, so there is no summariser, and "
+                     + (f"there was nothing left for the plain cut to take this round {why}"
+                        if self._cut is False
+                        else "the plain cut of old tool results could not bring it under"))
+            then = f"Start a new task, {raise_it}, or turn compaction on for this agent."
+        room = (f", which leaves less than {self._reserve} tokens for the answer"
+                if self._reserve else "")
         return (
-            f"[CONTEXT_LIMIT] The conversation reached {seen} of the model's context "
-            "window and compaction could not reduce it further. Stopping with the work "
-            "so far rather than failing inside the engine. Start a new task, or raise "
-            "the agent's context_window if the model has room."
+            f"[CONTEXT_LIMIT] The next request would be {seen} of the model's context "
+            f"window{room}, and {tried}. Stopping with the work so far rather than failing "
+            f"inside the engine. {then}"
         )

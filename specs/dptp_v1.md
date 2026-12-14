@@ -1,8 +1,8 @@
-# DPTP Specification: D-PC Transfer Protocol v1.7
+# DPTP Specification: D-PC Transfer Protocol v1.21
 
-**Version:** 1.7
+**Version:** 1.21
 **Status:** Draft / PoC
-**Date:** September 2026
+**Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
 
 ## 1. Overview
@@ -62,7 +62,7 @@ All DPTP messages follow a fixed binary framing format:
 
 - **Encoding**: UTF-8 JSON
 - **Structure**: Object with `command` or `status` field
-- **Maximum Size**: 67 108 864 bytes (64 MiB) per payload — `MAX_FRAME_BYTES` in `dpc_protocol/protocol.py` (v1.7). A header declaring more is refused before any of the payload is read: the receiver logs the declared length and the cap, and closes the connection. A sender refuses to frame a larger payload at all, raising at the origin rather than failing silently at the far end. The cap must clear a whole conversation history in one `CHAT_HISTORY_RESPONSE` (3 885 616 bytes at the largest measured) and a base64-encoded image at `vision.max_image_size_mb`; the measurements behind the number are kept beside the constant, and the two move together
+- **Maximum Size**: 67 108 864 bytes (64 MiB) per payload — `MAX_FRAME_BYTES` in `dpc_protocol/protocol.py` (v1.7). A header declaring more is refused before any of the payload is read: the receiver logs the declared length and the cap, and closes the connection. A sender refuses to frame a larger payload at all, raising at the origin rather than failing silently at the far end. The cap must clear a whole conversation history in one `CHAT_HISTORY_RESPONSE` (3 885 616 bytes at the largest measured) and a base64-encoded image at `vision.max_image_size_mb`; the measurements behind the number are kept beside the constant, and the two move together. Before the far end has proved its key the cap is 65 536 bytes (64 KiB) — `MAX_HELLO_FRAME_BYTES`, beside the other: the direct-TLS `HELLO_CHALLENGE`, `HELLO` and `HELLO_ACK` are read under it, and refused the same way. A `HELLO` measured 1 675 bytes framed (v1.11); after `HELLO_ACK` the 64 MiB cap applies. The optional `local_addresses` of §3.1 (v1.12) adds at most 119 bytes to a `HELLO` or `HELLO_ACK`
 
 ### Example Wire Format
 
@@ -86,8 +86,12 @@ Identifies the remote peer. What is sent, and how it is answered, differs by tie
 
 - **Direct TLS** (IPv4/IPv6, `p2p_manager.py`): the listener sends **HELLO_CHALLENGE**
   first; the dialling side answers with an authenticated HELLO that proves it holds the
-  private key behind the `node_id` it claims; the listener answers **HELLO_ACK**. The
-  connection is not used for anything else before this three-message exchange completes.
+  private key behind the `node_id` it claims, for this listener; the listener answers
+  **HELLO_ACK**. Only the dialler sends HELLO here. The connection is not used for
+  anything else before this three-message exchange completes. TLS proves the listener to
+  the dialler (its certificate's CN and key hash are checked against the dialled
+  `node_id`); the dialler presents no TLS client certificate, so the HELLO signature is
+  its only proof.
 - **Hub WebRTC**: identity is already established through Hub signalling before the data
   channel opens, so HELLO here is a lighter, unauthenticated, post-connection message
   carrying only `node_id` and `name` — a display-name exchange, read by the router's
@@ -102,13 +106,36 @@ Identifies the remote peer. What is sent, and how it is answered, differs by tie
 {
   "command": "HELLO_CHALLENGE",
   "payload": {
-    "nonce": "base64-encoded 32 random bytes"
+    "nonce": "base64-encoded 32 random bytes",
+    "hello_preimage_version": "dptp-hello-v1"
   }
 }
 ```
-- `nonce` (string, required): Base64-encoded 32-byte random challenge. The dialling side
-  signs it (RSA-PSS, SHA-256, MGF1) with the private key behind its claimed `node_id` and
-  returns the signature in HELLO's `nonce_signature`.
+- `nonce` (string, required): Base64-encoded random challenge of exactly 32 bytes
+  (`HELLO_NONCE_BYTES`, `p2p_manager.py`). A dialler refuses a challenge whose nonce is
+  not valid base64 or does not decode to exactly 32 bytes, and sends no HELLO.
+- `hello_preimage_version` (string, required, v1.11): `dptp-hello-v1`
+  (`HELLO_PREIMAGE_VERSION`), the preimage the dialler is to sign. A dialler refuses a
+  challenge without it ("peer may be running an outdated version") and signs nothing.
+
+**The HELLO preimage** (`dpc_protocol/message_signing.py`, `hello_preimage`), in the §4.1
+encoding — length-prefixed UTF-8 fields in this fixed order:
+
+| # | Field |
+|---|---|
+| 1 | `dptp-hello-v1` (constant `HELLO_PREIMAGE_VERSION`) |
+| 2 | the challenge `nonce`, base64 (standard alphabet, padded, as on the wire) |
+| 3 | the listener's `node_id`: for the dialler, the id it dialled and the TLS certificate proved; for the listener, its own |
+| 4 | the dialler's `node_id`, the one HELLO claims |
+
+`hello_content_hash = SHA256(preimage)` as lowercase hex, and `hello_signature` is
+`RSA-PSS(SHA256, MGF1-SHA256, MAX_LENGTH salt)` over that hex string's ASCII bytes,
+base64-encoded — the same signing call as §4.1 (`CommitSigner.sign_commit`). The dialler
+never signs the nonce itself: the nonce is the listener's choice, and the key that signs
+HELLO also signs messages, votes, gossip and knowledge commits. The version tag keeps a
+HELLO hash from equalling any of theirs, and the two node ids keep a signature made for
+one listener from verifying at another, so a node the dialler reached cannot pass a third
+node's nonce through and present the dialler's HELLO there.
 
 **Format (direct TLS — answering a HELLO_CHALLENGE):**
 ```json
@@ -118,7 +145,10 @@ Identifies the remote peer. What is sent, and how it is answered, differs by tie
     "node_id": "dpc-node-[32 hex characters]",
     "name": "Alice",
     "cert_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
-    "nonce_signature": "base64-encoded RSA-PSS signature over the challenge nonce"
+    "hello_preimage_version": "dptp-hello-v1",
+    "hello_signature": "base64-encoded RSA-PSS signature over hello_content_hash",
+    "local_addresses": ["192.168.1.10:8888"],
+    "link_ping": 1
   }
 }
 ```
@@ -138,15 +168,26 @@ Identifies the remote peer. What is sent, and how it is answered, differs by tie
 - `node_id` (string, required): Cryptographic node identifier (format: `dpc-node-[32 hex characters]`)
 - `name` (string, optional): Human-readable display name
 - `cert_pem` (string, required on direct TLS): PEM-encoded X.509 certificate for `node_id`.
-  A direct-TLS HELLO lacking it is rejected — "sent HELLO without cert_pem or
-  nonce_signature — rejecting (peer may be running an outdated version)"
-  (`p2p_manager.py`, `_handle_direct_connection`)
-- `nonce_signature` (string, required on direct TLS): Base64-encoded RSA-PSS(SHA-256)
-  signature over the `nonce` from HELLO_CHALLENGE, made with the private key behind
-  `cert_pem`. The listener's `_verify_hello_identity` checks three things before
-  accepting the connection: the certificate's CN matches `node_id`; the certificate's
-  public key hashes to `node_id` (`generate_node_id`); the signature verifies against the
-  certificate's public key. Any failure closes the connection.
+- `hello_preimage_version` (string, required on direct TLS, v1.11): `dptp-hello-v1`.
+- `hello_signature` (string, required on direct TLS, v1.11): the signature over
+  `hello_content_hash` described above, made with the private key behind `cert_pem`.
+  Replaces v1.10's `nonce_signature`, which is no longer sent or read.
+- `local_addresses` (array of strings, optional, v1.12): the dialler's own LAN addresses;
+  see **local_addresses** below.
+- `link_ping` (integer, optional, v1.13): `1` — the dialler answers LINK_PING; see
+  **LINK_PING and LINK_PONG** below.
+
+A direct-TLS HELLO lacking `cert_pem`, `hello_signature` or `hello_preimage_version`
+`dptp-hello-v1` is rejected — "sent HELLO without cert_pem, hello_signature or
+hello_preimage_version 'dptp-hello-v1' — rejecting (peer may be running an outdated
+version)" (`p2p_manager.py`, `_handle_direct_connection`). A HELLO carrying only the
+v1.10 `nonce_signature` is refused the same way: there is no fallback in either
+direction, because a fallback to the raw-nonce signature hands the relay back. The
+listener's `_verify_hello_identity` then checks three things before accepting the
+connection: the certificate's CN matches `node_id`; the certificate's public key hashes
+to `node_id` (`generate_node_id`); `hello_signature` verifies against the certificate's
+public key over the HELLO preimage rebuilt with the listener's own `node_id` as field 3
+and the claimed `node_id` as field 4. Any failure closes the connection.
 
 **HELLO_ACK** (direct TLS only — top-level frame, no `payload` wrapper):
 ```json
@@ -154,7 +195,9 @@ Identifies the remote peer. What is sent, and how it is answered, differs by tie
   "command": "HELLO_ACK",
   "status": "OK",
   "name": "Bob",
-  "node_id": "dpc-node-[32 hex characters]"
+  "node_id": "dpc-node-[32 hex characters]",
+  "local_addresses": ["10.1.2.3:9001", "192.168.1.20:9001"],
+  "link_ping": 1
 }
 ```
 - `status` (string, required): `"OK"`
@@ -162,9 +205,93 @@ Identifies the remote peer. What is sent, and how it is answered, differs by tie
 - `node_id` (string, required): The listener's own `node_id`. The dialling side checks it
   against the `node_id` it dialled; a mismatch is treated as a possible MITM and the
   connection is dropped.
+- `local_addresses` (array of strings, optional, v1.12): the listener's own LAN
+  addresses; see below.
+- `link_ping` (integer, optional, v1.13): `1` — the listener answers LINK_PING; see
+  **LINK_PING and LINK_PONG** below.
+
+**local_addresses** (direct TLS, HELLO from the dialler and HELLO_ACK from the listener,
+v1.12). The sender's own addresses on its local networks, as `"ip:port"` strings — the
+format of `IPv4Info.local` in `models/peer_endpoint.py` — with the port its P2P listener
+is bound to: private IPv4 only (RFC 1918: 10/8, 172.16/12, 192.168/16), at most 4, in the
+sender's order of preference (`own_addresses.lan_addresses`: interfaces that are up, have
+a link-layer address and are not tunnels or virtual adapters by name; 192.168/16, then
+172.16/12, then 10/8, the default route's address first within its range). A node not
+listening sends an empty list. The field is sent only to a peer the sender already knows —
+one in a group with it, or one it has dialled successfully before (an address with
+direction `out` in its peer cache; an entry written only by inbound connections does not
+count), judged on the proven `node_id` before this handshake updates the cache — and is
+left out for any other node.
+
+- **Receiver.** The field is ignored when it is not a list (logged at DEBUG). Of a list,
+  the first 4 entries are read; an entry is dropped unless it is a string `ip:port` with a
+  dotted-decimal RFC 1918 IPv4 address and a decimal port of 1–65535, and dropped when the
+  address is one of the receiver's own or repeats an earlier entry. Drops are logged at
+  DEBUG by count, never by address. The checked list is kept per peer
+  (`peer_cache.json`, `metadata.local_addresses`) and **replaced, not merged**, on every
+  HELLO or HELLO_ACK from that peer that carries the field; an empty list clears it, and a
+  frame without the field leaves it as it was. It is read only after the identity checks
+  of the handshake have passed.
+- **An advertised address becomes known only after it answers.** It is never written into
+  the peer cache's `addresses`, which means "every address a direct connection worked on".
+  A dial from the cache tries the advertised addresses first, each with a budget of 2 s
+  (`ADVERTISED_ADDRESS_DIAL_TIMEOUT_S`, `peer_cache.py`: a host on the same LAN answers
+  in milliseconds or refuses at once), skipping one whose `ip:port` is already in
+  `addresses`, then the answered addresses as before. A candidate that answers is recorded
+  into `addresses` by the dial's own success path, with direction `out`.
+- **The field is unsigned.** It is a hint about where to dial, not a claim of identity:
+  every dial over it is a full direct-TLS handshake that proves the peer by its
+  certificate and HELLO_ACK `node_id`, so a false address costs at most a few failed
+  2-second dials and can never bind an address to the wrong node.
+- **Older nodes.** There is no version field on the wire. A v1.11 node ignores the key:
+  its listener reads only the named HELLO payload keys (`node_id`, `name`, `cert_pem`,
+  `hello_preimage_version`, `hello_signature`) and its dialler only `status`, `node_id`
+  and `name` of HELLO_ACK (`p2p_manager.py`, `_handle_direct_connection` and
+  `connect_directly`, by `dict.get`). A v1.12 node handles a frame without the field as
+  before and stores nothing.
 
 **Response:** Hub WebRTC — none, fire-and-forget. Direct TLS — HELLO_CHALLENGE precedes
 HELLO and HELLO_ACK follows it; the connection is not usable before HELLO_ACK.
+
+#### LINK_PING and LINK_PONG
+
+Direct TLS only, v1.13: an answer that crosses TLS end to end, so a node learns that a
+link is dead when the kernel does not (a VPN or middlebox can keep the TCP side answered
+after the far end is gone).
+
+```json
+{"command": "LINK_PING", "payload": {"sent_at": 51234.5}}
+{"command": "LINK_PONG", "payload": {"sent_at": 51234.5}}
+```
+- `sent_at` (number): the pinging node's own monotonic clock. The answer echoes the
+  ping's `payload` unchanged; the pinging node reads it only to log the round trip at
+  DEBUG.
+
+- **Capability.** A node that answers LINK_PING says so with `link_ping: 1` in its HELLO
+  payload (dialler) or HELLO_ACK (listener). A receiver treats an integer of 1 or more as
+  the capability and anything else, the key's absence included, as none. The key is
+  outside the HELLO preimage, like `local_addresses`.
+- **Any frame counts.** The silence clock is the time since the last bytes read from the
+  connection: it is reset by every frame, a LINK_PONG no more than the rest, and while a
+  frame arrives by every slice of up to 64 KiB of it, so a large frame on a slow link is
+  not taken for silence. A busy link carries no LINK_PING at all.
+- **Sender.** Both ends run the same clock, whoever dialled, and only for a peer that
+  advertised the capability. After a third of `[connection] link_silence_timeout`
+  (default 90 s, so 30 s) with nothing from the peer, a LINK_PING goes out, and again
+  after each further third. At the threshold the node logs one WARNING —
+  `No frame from peer <node_id> for <s>s (threshold <t>s) — ending the connection` — and
+  one INFO line naming the path (both socket ends, who dialled, when the last frame came,
+  whether the peer's address is one of the node's own, whether the local address is still
+  on an interface), then aborts the connection. The disconnect that follows is the one
+  any lost link takes; the dialler redials as after any loss.
+- **Receiver.** A LINK_PING is answered with a LINK_PONG at once, by the connection's
+  reader before anything is routed; neither command is handed to the message router.
+  A write that does not drain within a third of the threshold is abandoned, never awaited
+  further.
+- **Older nodes.** A v1.12 node sends no `link_ping`, so a v1.13 node never pings it and
+  never ends its link for silence — TCP keepalive stays its only check. A LINK_PING that
+  reached a v1.12 node anyway would be logged as an unknown command and ignored, the link
+  kept (§7, Extensions).
 
 ---
 
@@ -288,7 +415,8 @@ Requests the peer to execute an AI inference query using their local compute res
       {"name": "get_weather", "description": "Current weather for a city",
        "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}
     ],
-    "stream": false            // Optional: ask for REMOTE_INFERENCE_CHUNK frames (v1.7+)
+    "stream": false,           // Optional: ask for REMOTE_INFERENCE_CHUNK frames (v1.7+)
+    "max_tokens": 16384        // Optional: the longest answer the guest wants (v1.14+)
   }
 }
 ```
@@ -315,6 +443,7 @@ Requests the peer to execute an AI inference query using their local compute res
 - `system` (string or array, optional, v1.7+): The system prompt that goes with `messages`; a string or a list of content blocks. Meaningless without `messages`, and already folded into `prompt` by the sender.
 - `tools` (array, optional, v1.7+): Anthropic tool definitions — `name`, `description`, `input_schema` — the model may call. Any calls it makes come back in the response's `tool_calls`; the guest runs them and sends the next request with the results in `messages`. A host whose serving alias has no native tool-calling path answers with the error response rather than answering without the tools: a text answer to a request that asked for tools breaks the caller's loop. `supports_tools` in PROVIDERS_RESPONSE (§3.5) lets a guest see that before it spends a round trip; the host's refusal here is the gate.
 - `stream` (boolean, optional, v1.7+, default false): Whether the host should send REMOTE_INFERENCE_CHUNK frames as the answer is made. A host that does not know the field sends none, and the guest receives the whole answer in the response, as it always did.
+- `max_tokens` (integer, optional, v1.14+): The longest answer the guest wants, in tokens, reasoning included where the host's provider counts it inside the answer. A request, not an instruction, like `reasoning_effort`: the host lowers it to the ceiling its menu row states for the serving alias (`settings.max_output_tokens`, §3.5) and never serves more than that. Absent means the guest did not choose, and the host answers at its own ceiling, as before the field. Where the row states no ceiling the host sends nothing to its provider and answers at the alias's own; a guest that needs the number reads the row before it calls. The host applies it where the call takes its prompt door — a request carrying no `messages`, or carrying `images` — and a request with `messages` is served at the alias's ceiling. A value that is not a positive whole number is answered with the error response (`invalid_value`) before anything runs. How long the guest waits for the answer is its own and does not travel.
 
 Fields a receiver does not recognise are ignored, never refused: a newer guest must still be answered by an older host.
 
@@ -418,7 +547,7 @@ Returns the result of a remote inference request. When the request asked for `st
 - `tokens_used` (integer, optional): Total tokens consumed
 - `prompt_tokens` (integer, optional): Tokens in prompt, as the host's engine reported them where it reported any — its count is the one the host is billed on and the one that sees the chat template and an image's tokens — and as the host's own count over the prompt text otherwise
 - `response_tokens` (integer, optional): Tokens in response, from the same source as `prompt_tokens`; `output_includes_thinking` says what is inside it
-- `model_max_tokens` (integer, optional): Model's context window size
+- `model_max_tokens` (integer, optional): Context window of the alias that served the call; absent when the host does not know it, which a receiver reads as unknown and never as a size
 - `thinking` (string, optional): Thinking/reasoning content from models with extended reasoning (DeepSeek R1, Claude Extended Thinking, OpenAI o1/o3)
 - `thinking_tokens` (integer, optional): Tokens used for thinking/reasoning
 - `output_includes_thinking` (string, optional, v1.7+): Whether `response_tokens` already has `thinking_tokens` inside it — `includes`, `excludes` or `unknown` — as the node that produced the count knows it, so the requester can check the arithmetic on the numbers beside it rather than assume a convention. Absent from an older host, which the requester reads as `unknown`. Never sent on an error. Under `includes` the reasoning is inside the output count and never larger than it: `thinking_tokens <= response_tokens`. A count that breaks the invariant is an estimate that overflowed the total it sits inside, and a receiver writes the row with `thinking_tokens` clamped to `response_tokens` and `thinking_source` set to `estimated` rather than refusing a record of a call that was made.
@@ -446,15 +575,18 @@ What the call cost the *host* is not on the wire. A `cost_usd` field was added h
   - `onward_sharing_refused` — the alias the host would have served is itself somebody else's model, and what is shared is not shared onward (ADR-041 D7 part 1)
   - `invalid_value` — the request asked for something the host cannot take, refused at a gate before anything ran: a reasoning effort word the alias has no rung for (the text lists the words it accepts), or a `request_id` already in flight from this peer. A failure raised inside the host's own call carries no code, whatever its type: only a gate that names the guest's request sends a word that blames it
   - `tools_unsupported` — the request carried tools and the host's serving alias has no native tool-calling path, which is refused rather than answered without them; or it carried tools beside images on a path that cannot carry both — `image` blocks in `messages` on an alias that cannot see or has no tools path, or the `images` field, whose vision entry point takes no tools. One word for both, because a receiver acts on both the same way: change the request or the alias. Since 2026-09-17
-  - `insufficient_quota` — the alias the host serves is a vendor alias, bounded by money rather than by the card, and this guest has spent its daily ceiling on it (ADR-041 D5). The ceiling is per caller and counted from the host's own usage rows, so it is the guest's own spending and not the host's total; the text names what was spent and what the ceiling is, and the call is served again after midnight UTC
+  - `insufficient_quota` — the alias the host serves is a vendor alias and a ceiling on it is spent for this guest. On a metered (pay-per-use) key it is money: the per-caller daily ceiling in `compute.vendor_quotas`, counted from the host's own usage rows, so it is the guest's own spending and not the host's total, and it clears at UTC midnight. On a subscription key, where that money ceiling never trips (its rows are `list_price_reference`, ADR-041 D3's amendment), the same code covers four other causes instead (ADR-041 D5, amendment 2026-09-29): the vendor's own per-guest request window (`vendor_request_quotas`, a fixed session or week grid), the vendor's per-guest token-per-day proxy (`vendor_token_quotas`), the vendor's own `daily_capacity.exhausted` spend gate (binding every caller, guest or owner), and a subscription alias with no `vendor_request_quotas` entry configured for it (refused rather than served unbounded). The text names which of the five applies; `retry_after_sec` carries when it is known
   - `unrated` — the alias the host serves is a vendor alias, and the host has no rate for its model, so what a call spends cannot be counted against the ceiling in `compute.vendor_quotas`: the meter is absent rather than slow, and the alias is refused rather than served against a ceiling that would read zero for ever. The repair is on the host and is a rate, not time — nothing about waiting makes this call succeed
   - `misconfigured` — the host cannot classify its own serving lists, so the class of the alias it would serve is unknown, and an alias whose class is unknown is not served (a paying alias filed under `compute.serving_local` is the state that reaches this gate). The host's own configuration, repaired by editing it; this names no fault of the guest's and nothing the guest can do
+  - `provider_unavailable` — the host's local engine behind the alias cannot take a peer now (ADR-044 points 4 and 9): on any local alias, the card is held by the host's other local engine, a request of the host's own is waiting for the card (a new peer's call does not go ahead of it, ADR-044's card queue, since 2026-11-02), or the engine is stopping; on a Strata alias also, it is not running and a peer's request may not start it now, or it was stopped after an engine failure and waits for its owner to reset it. The host owner's own conversations parked in the engine's conversation cache are not a cause since 2026-10-20: a peer's call is sent with checkpointing off and parks nothing, so it is served beside them, queued behind an owner call that is running (ADR-044 point 9, Mike's call). The state ends without the guest changing anything, so the guest may come back later, but no wait of the guest's ends it soon; the host does not queue or retry the call, and sends no `retry_after_sec`, because it does not know when the state ends. A model that is merely loading is not this word but `provider_loading`, below. The word is the guest gateway's own for a listed alias whose provider is not there. Since 2026-10-18
+  - `provider_loading` (v1.9+) — the host's local engine behind the alias is loading its model, including a start a peer's request has just begun (ADR-044 point 9). It has its own word because a code is read as an instruction and this one's differs from `provider_unavailable`'s: a load ends by itself, and soon, so a guest may ask again shortly, where a card held by the other engine or a launcher its owner has to reset is not ended by any wait. Like `provider_unavailable` the host does not queue or retry the call and sends no `retry_after_sec`, because it does not know how long the load takes. What a receiver does with it is its own: a guest **agent** in this tree asks again every 10 s for up to 120 s, shows its person that the model is loading, and ends the turn with a notice rather than an error when the wait runs out (Mike's call, 2026-10-20); every other refusal is told once, unretried. A receiver that predates the word reads it as an unknown code, that is as absent, and treats the refusal as any other (below)
+  - `insufficient_host_resources` — the host refused to start its local engine because free host RAM, Windows commit, or primed CPU cores fell below the owner's `[local_engines]` pre-start threshold. Like `unrated` and `misconfigured`, retrying does not fix it on its own; 503 without `Retry-After` at the gateway, told once and never retried. To avoid exposing host memory geometry, both peer-facing and gateway-facing error prose omit host RAM/commit figures and threshold setting names (recording them only in the host owner's log)
 
-  The last three are one cause split into three words on 2026-09-15, while v1.7 is unreleased, because a code is read as an instruction: only `insufficient_quota` refills by itself, and answering the other two with the same word tells a client to retry a state that never changes on its own.
+  The three money-shaped codes (`insufficient_quota`, `unrated`, `misconfigured`) are one cause split into three words on 2026-09-15, while v1.7 is unreleased, because a code is read as an instruction: only `insufficient_quota` refills by itself, and answering the other two with the same word tells a client to retry a state that never changes on its own.
 
   Absent means the host has no word for this refusal — a failure mid-call rather than a gate, or a host that predates the field — and is never itself a reason. A receiver reads an unknown word exactly as it reads an absent one, because a newer host may name a cause this one has no word for; no receiver refuses a message over its code. Sent on the error form only: a served call carries no code.
 
-  What a receiver does with the word is the receiver's own. The guest in this tree runs an OpenAI-compatible gateway (ADR-041) and answers its own HTTP clients with the status the cause deserves:
+  What a receiver does with the word is the receiver's own. The guest in this tree runs an OpenAI- and Anthropic-compatible gateway (ADR-041) and answers its own HTTP clients with the status the cause deserves:
 
   | code | status | what the client is being told |
   |---|---|---|
@@ -464,12 +596,17 @@ What the call cost the *host* is not on the wire. A `cost_usd` field was added h
   | `not_allowed` | 403 | that host's door; ask a person |
   | `identity_unproved` | 403 | that host's door; ask a person |
   | `onward_sharing_refused` | 403 | that host's door; ask a person |
-  | `insufficient_quota` | 429 | your ceiling on that host, spent for today; come back tomorrow |
+  | `insufficient_quota` | 429 | your ceiling on that host, spent for now; `retry_after_sec`/`Retry-After` names when, where the host knows |
   | `unrated` | 503 | that host cannot price this alias; its owner must add a rate |
   | `misconfigured` | 503 | that host cannot read its own serving lists; its owner must fix them |
+  | `provider_unavailable` | 503 | that host's engine is off, stopping or failed, or the card is held by its other engine or waited for by its owner; try again later |
+  | `provider_loading` | 503 | that host's engine is loading its model; try again shortly |
+  | `insufficient_host_resources` | 503 | that host lacks free RAM, commit, or CPU cores under its owner's `[local_engines]` threshold; do not auto-retry |
   | unknown or absent | 502 | refused, and nothing here can say why |
 
-  The two 503s carry no `Retry-After`: neither state ends with time, and a 429 there would set an auto-retrying client looping against a host only its owner can repair. Before the code every row above was the same 502, and an IDE could not tell a request it should fix from a door it should ask a person about.
+  The 503s carry no `Retry-After`. `unrated` and `misconfigured` do not end with time, and a 429 there would set an auto-retrying client looping against a host only its owner can repair. Before the code every row above was the same 502, and an IDE could not tell a request it should fix from a door it should ask a person about.
+
+- `retry_after_sec` (number, optional, v1.8+): rides only on the error form, and only where the host knows when the refusal clears — the vendor's own window reset (`resets_at` minus the read window's length) or seconds to UTC midnight for a daily money gate (ADR-041 D5, amendment 2026-09-29, the per-guest ceiling counted in a subscription vendor's own request and token units). Absent means the host has no such time, which `misconfigured` and `unrated` never do. Additive: a receiver that does not read the field is unaffected, and the gateway's own `Retry-After` header for `insufficient_quota` (429) is set from it when present.
 
 ---
 
@@ -662,8 +799,8 @@ Returns a list of AI providers available on the peer's system.
     predates the field may take image blocks beside tools to a path that drops the
     pictures without a word, and a guest must not send them there. Like `supports_tools`, an
     optimisation over the host's refusal (§3.4), not a permission
-  - `context_window` (integer or null, required): Context window in tokens; `null` when
-    the model is unknown to the sender, which a receiver must distinguish from a real size
+  - `context_window` (integer or null, required): Context window of this alias in tokens;
+    `null` when the sender does not know it, which a receiver must distinguish from a real size
   - `reasoning_words` (array of strings, optional): The reasoning-effort words this alias
     accepts — the words its provider can put on the wire, never a table the sender fell
     back to. Present when the sender read them from the model's own chat template, and
@@ -689,8 +826,10 @@ Returns a list of AI providers available on the peer's system.
     - `in`, `out` (number, required): the rates, in `unit`, for prompt and for output
       tokens. Reasoning is billable output at `out`, on the convention §3.4's
       `output_includes_thinking` states
-    - `currency` (string, required): ISO 4217, the sender's own `compute.currency`. The
-      protocol picks no currency, and parity between two nodes' units is their agreement
+    - `currency` (string, required): ISO 4217, the unit the sender resolved for this
+      alias — its own `compute.tariff_currency` entry, else for a vendor alias the currency
+      its provider bills in, else the node default `compute.currency`. The protocol picks
+      no currency, and parity between two nodes' units is their agreement
     - `from` (string, required): the `YYYY-MM-DD` day the dated entry that applied begins,
       so a receiver can see which line of the declaration it was quoted
     - `unit` (string, required): the unit of `in` and `out`. `per_1m_tokens` is the only
@@ -709,6 +848,16 @@ Returns a list of AI providers available on the peer's system.
     (string) — the build behind `model` where the sender can read one, such as a GGUF file
     name. `context_window` and `reasoning_default` stay where they are, at the top of the
     row, and are not repeated here
+  - `provider_kind` (string, optional, v1.7+): Which of the sender's serving lists the
+    alias stands on — `vendor` (a paid API: a call leaves the sender for the vendor named by
+    `type`, with the recipient's prompt in it, under the sender's key) or `self_hosted` (a
+    model on the sender's own hardware). The sender's statement, which a receiver reads
+    over any classification of its own by `type`: an `openai_compatible` alias may be
+    either, and only the sender knows which list it filed it under. A receiver shows a
+    `vendor` row as a vendor's model before it calls. Present if and only if the alias is on
+    one of the sender's serving lists, so a transcription alias listed in
+    `compute.serving_local` carries `self_hosted`; absent on a row on neither list and on a
+    sender that predates the field — absent is not `self_hosted`
 
 ---
 
@@ -821,7 +970,7 @@ Casts a vote on a knowledge commit proposal.
     "vote_hash": "sha256:...",
     "signature": "base64-encoded RSA-PSS signature",
     "signer_node_id": "dpc-node-alice",
-    "vote_preimage_version": "vote-v1"
+    "vote_preimage_version": "dptp-vote-v1"
   }
 }
 ```
@@ -935,6 +1084,177 @@ Notifies all participants of voting outcome after all votes are collected or the
 - **Revision Needed**: More "request_changes" than "reject" votes
 - **Abstention**: A participant that cannot judge the proposal — it does not hold the messages the extraction read — answers `"abstain"` with a mandatory `comment` giving the reason. An abstention stays in the denominator, so it cannot approve and it does not pretend to; with two or three participants it is enough to stop the commit on its own.
 - **Timeout**: Deadline reached with participants still unanswered. **A timeout never approves**: the proposal ends as `"timeout"` and the knowledge is not written. Otherwise the rule above could be bypassed by waiting, which is how two commits were applied on one voice of two on 2026-09-06 and 2026-09-07.
+
+---
+
+#### COMMIT_SIGNED
+
+A node's signature over a commit it has applied, sent so every copy of the commit
+accumulates the participants' signatures (v1.18 documents it; it has been live since the
+commit-integrity work of ADR-036).
+
+**Sent by:** each node, after it applied a commit it attests: one it minted from a proposal
+it voted on, or a received one whose provenance was `verified` and which it judged
+(`knowledge_service.py`, `_on_commit_signed`). Not sent for a commit applied without a
+judgement or with an unverified provenance. Sent to every participant except itself.
+
+**Format:**
+```json
+{
+  "command": "COMMIT_SIGNED",
+  "payload": {
+    "commit_id": "commit-3f2a9c1d0b7e4a65",
+    "commit_hash": "3f2a9c1d0b7e4a65…(64 hex characters)",
+    "node_id": "dpc-node-alice",
+    "signature": "base64-encoded RSA-PSS signature",
+    "conversation_id": "group-0a52389f2bb6"
+  }
+}
+```
+
+**Fields:**
+- `commit_id` (string, required): The commit the signature covers
+- `commit_hash` (string, required): The SHA-256 hash the signature was made over
+- `node_id` (string, optional): The signer; the sending node when absent
+- `signature` (string, required): Base64 RSA-PSS (SHA-256, MGF1, maximum salt) over the
+  UTF-8 bytes of `commit_hash`, as `CommitSigner.sign_commit` makes it
+- `conversation_id` (string, optional, v1.18): The commit's chat. A receiver looks for a
+  `group-` commit in that group's folder, `conversations/<group folder>/knowledge/`
+  (ADR-056); without it the receiver looks in `~/.dpc/knowledge`, so a group commit
+  signed by an older node is not recorded on a v1.18 node
+
+**Receiver:**
+- A message missing `commit_id`, `commit_hash` or `signature` is dropped.
+- The signature is checked against the signer's certificate: one that does not hold is
+  refused; one whose certificate is not cached is stored as unverified.
+- The commit's file is found by its `commit_id` (see `conversation_id`); none found, nothing
+  is stored. A `commit_hash` other than the one in the file's frontmatter is refused.
+- The signature is added to the file's `signatures`; the rest of the frontmatter, its
+  `conversation_id` and `group` block included, is written back unchanged.
+- Relayed once per `(commit_id, signer)` to the members of a group chat for which this node
+  holds a voting session naming the sender as a participant.
+
+**Response:** None.
+
+**Additive:** an older receiver ignores `conversation_id`.
+
+---
+
+#### COMMIT_ACK
+
+A node's confirmation that it applied a commit, so the commit's minter can tell which
+participants hold it (v1.18 documents it).
+
+**Sent by:** each node after every successful apply (`knowledge_service.py`,
+`_on_commit_ack`), to every participant except itself; and by a node that receives an
+`APPLY_KNOWLEDGE_COMMIT` for a commit it already holds (v1.18), since the retransmit means
+its first ACK did not arrive.
+
+**Format:**
+```json
+{
+  "command": "COMMIT_ACK",
+  "payload": {
+    "commit_id": "commit-3f2a9c1d0b7e4a65",
+    "node_id": "dpc-node-bob",
+    "participants": ["dpc-node-alice", "dpc-node-bob"]
+  }
+}
+```
+
+**Fields:**
+- `commit_id` (string, required): The commit that was applied
+- `node_id` (string, optional): The node that applied it; the sending node when absent
+- `participants` (array, optional): The commit's participants, so a receiver can tell when
+  every one of them has confirmed
+
+**Receiver:** records the ACK; when every participant has confirmed, logs the convergence.
+Relayed once per `(commit_id, node_id)` to the participants this node is connected to,
+except itself and the sender. A minter that has not heard from a participant 60 s after its
+own apply sends that participant the commit (`APPLY_KNOWLEDGE_COMMIT`).
+
+**Response:** None.
+
+---
+
+#### APPLY_KNOWLEDGE_COMMIT
+
+The whole of an approved commit, sent to a participant that never confirmed it (v1.18
+documents it).
+
+**Sent by:** the node that minted a commit from its own proposal, once, to each participant
+that sent no `COMMIT_ACK` within 60 s of its apply (`consensus_manager.py`,
+`arm_ack_retransmit`). A node that applied a commit it received does not retransmit it.
+
+**Format:** the commit as `KnowledgeCommit.to_dict()` writes it:
+```json
+{
+  "command": "APPLY_KNOWLEDGE_COMMIT",
+  "payload": {
+    "commit_id": "commit-3f2a9c1d0b7e4a65",
+    "parent_commit_id": "commit-0123456789abcdef",
+    "proposal_id": "prop-abc123",
+    "summary": "Environmental storytelling principles",
+    "description": "Approved by 2/2 participants",
+    "topic": "game_design",
+    "entries": [{"content": "…", "tags": ["game_design"], "source": {"type": "ai_summary"}, "…": "…"}],
+    "conversation_id": "group-0a52389f2bb6",
+    "participants": ["dpc-node-alice", "dpc-node-bob"],
+    "proposed_by": "dpc-node-alice",
+    "initiated_by": "user_request",
+    "timestamp": "2026-12-08T10:00:00+00:00",
+    "consensus_type": "unanimous",
+    "approved_by": ["dpc-node-alice", "dpc-node-bob"],
+    "rejected_by": [],
+    "vote_comments": {},
+    "cultural_perspectives_considered": [],
+    "confidence_score": 0.9,
+    "sources_cited": [],
+    "dissenting_opinion": null,
+    "extraction_model": "llama3.1:70b",
+    "extraction_host": "dpc-node-alice",
+    "commit_hash": "3f2a9c1d0b7e4a65…(64 hex characters)",
+    "signatures": {"dpc-node-alice": "base64-encoded RSA-PSS signature"}
+  }
+}
+```
+
+**Fields:** those of the commit. The ones a receiver depends on:
+- `commit_id` (string, required): `commit-` and the first 16 hex characters of `commit_hash`
+- `commit_hash` (string, required): SHA-256 of the canonical JSON of the commit
+  (`commit_integrity.compute_canonical_json`: parent, timestamp, topic, summary,
+  description, entries, participants, approved_by, rejected_by, cultural perspectives,
+  confidence). `conversation_id` is not part of it
+- `conversation_id` (string, required): The chat the commit was approved in
+- `participants` (array, required): The roster that voted
+- `entries` (array, required): Knowledge entries as in PROPOSE_KNOWLEDGE_COMMIT, each with
+  its `source`
+- `signatures` (object, optional): node id → base64 signature over `commit_hash`
+
+**Receiver** (`message_handlers/knowledge_handler.py`, `ApplyKnowledgeCommitHandler`):
+1. Without `commit_id`, dropped.
+2. Refused unless the chat is one this node shares with the sender — a group whose roster
+   here lists both, or the 1:1 chat with one of the owner's own nodes (ADR-053 point 3) —
+   and the commit's `participants` name this node.
+3. For a `group-` commit, refused unless its `participants` are that group's roster on this
+   node (v1.18, ADR-056 Decision 8): the hash does not cover `conversation_id`, so without
+   this a peer in two groups could file one group's commit into the other. The proposal
+   path applies the same rule to PROPOSE_KNOWLEDGE_COMMIT.
+4. A commit already applied here — for a `group-` commit, a file `*_<commit_id>.md` in the
+   group's folder (v1.18); for any other, an entry in the local commit history — is not
+   written again and is answered with `COMMIT_ACK` (v1.18).
+5. Provenance is checked (ADR-036): a hash that does not match the content, or a signature
+   that does not hold, refuses the commit; a signer whose certificate is not cached is
+   asked for with CERT_REQUEST.
+6. A commit of a proposal this node did not vote on waits for the owner's approval card,
+   60 s; no answer or a refusal leaves it unapplied (ADR-053 point 3).
+7. Applied with its provenance verdict as `provenance`, signed with this node's key only
+   when the verdict is `verified` and this node judged the proposal. A `group-` commit is
+   written to `conversations/<group folder>/knowledge/` and leaves `personal.json` as it
+   was (v1.18, ADR-056); an unsafe group id writes nothing. Any other commit is written to
+   `~/.dpc/knowledge` and recorded in `personal.json`.
+
+**Response:** `COMMIT_ACK` and, when attested, `COMMIT_SIGNED`, as after any apply.
 
 ---
 
@@ -1093,7 +1413,10 @@ Epidemic message routing for store-and-forward delivery with end-to-end encrypti
       "created_at": 1705329600.0,
       "already_forwarded": ["dpc-node-alice123", "dpc-node-charlie789"],
       "vector_clock": {"dpc-node-alice123": 5},
-      "priority": "normal"
+      "priority": "normal",
+      "gossip_preimage_version": "dptp-gossip-v1",
+      "cert_pem": "-----BEGIN CERTIFICATE-----\n...",
+      "signature": "base64-rsa-pss-signature"
     }
   }
 }
@@ -1114,17 +1437,74 @@ Epidemic message routing for store-and-forward delivery with end-to-end encrypti
 - `already_forwarded` (array, required): Node IDs that have forwarded this message
 - `vector_clock` (object, required): Causality tracking (node_id → counter)
 - `priority` (string, required): Message priority ("normal", "high", "low")
+- `gossip_preimage_version` (string, required): `dptp-gossip-v1` — the preimage the
+  signature was made over
+- `cert_pem` (string, required): the **source's** X.509 certificate, PEM
+- `signature` (string, required): RSA-PSS by the source's key, see *Origin signature*
+
+**Origin signature:**
+
+The source signs when it creates the message; relays never re-sign. The preimage
+(`dpc_protocol/message_signing.py`, `gossip_preimage`) uses the §4.1 encoding —
+length-prefixed UTF-8 fields in this fixed order, structured values as §4.1
+canonical JSON:
+
+| # | Field |
+|---|---|
+| 1 | `dptp-gossip-v1` (constant `GOSSIP_PREIMAGE_VERSION`) |
+| 2 | `id` |
+| 3 | `source` |
+| 4 | `destination` |
+| 5 | `payload`, canonical JSON |
+| 6 | `max_hops`, canonical JSON |
+| 7 | `created_at`, canonical JSON |
+| 8 | `ttl`, canonical JSON |
+| 9 | `priority` |
+| 10 | `vector_clock`, canonical JSON |
+
+`signature = RSA-PSS(SHA256, MAX_LENGTH salt)` over the lowercase hex
+`SHA256(preimage)`, as in §4.1. `hops` and `already_forwarded` are **not** covered:
+every relay rewrites them. A relay can therefore reset them; how long it can keep
+such a message alive is bounded by the signed `created_at` + `ttl`, and a node
+acts on one message `id` once.
+
+`already_forwarded` is a routing hint, not a fact: unsigned, a relay that pads it
+with names can suppress `_forward_message`'s fanout to those peers but cannot
+prevent delivery. `handle_gossip_sync` ignores the list and resends by
+`message_ids` alone every `sync_interval` (default 300s), so the ceiling such a
+relay can impose is one anti-entropy interval per hop it sits on.
+
+A node running code older than v1.7 rebuilds the message from its own
+11-field model when it relays, dropping `signature`, `cert_pem` and
+`gossip_preimage_version` — a signed message forwarded through such a node
+therefore arrives unsigned and is refused. There is no mixed-version tier: every
+node must run v1.7 before signed gossip works across the pair (Mike's call,
+2026-09-23). No negative acknowledgement is sent for a refused frame; refusals
+are visible only in the receiver's `get_stats()` counters.
+
+The certificate travels with the message so any hop can check it without a DHT or
+cache lookup, which can miss or be poisoned. The binding is the node id itself:
+`generate_node_id(cert_pem's public key)` (§4) must equal `source`. Encryption to
+the destination proves nothing about the author — anyone can encrypt to a public key.
 
 **Behavior:**
 
 Receiver performs these checks in order:
 
-1. **TTL check**: Drop if `current_time - created_at > ttl`
-2. **Hop limit check**: Drop if `hops >= max_hops`
-3. **Destination check**: If `destination == self.node_id` → decrypt and deliver locally
-4. **Deduplication**: If message ID seen before → ignore (already processed)
-5. **Already forwarded**: If `self.node_id` in `already_forwarded` → ignore (loop prevention)
-6. **Forward**: Otherwise, forward to N=3 random connected peers (epidemic fanout)
+1. **Origin check — before anything else**: drop the message if `signature`,
+   `cert_pem` or `gossip_preimage_version` is absent, if the node id derived from
+   `cert_pem` is not `source`, or if the signature does not verify over the
+   preimage above. A dropped message is not delivered, stored, merged into the
+   vector clock or forwarded. There is no acceptance of unsigned messages: a node
+   older than this rule is refused
+2. **TTL check**: Drop if `current_time - created_at > ttl`
+3. **Deduplication**: If message ID seen before → ignore (already processed; also
+   keeps a replayed message from being delivered twice)
+4. **Destination check**: If `destination == self.node_id` → decrypt and deliver
+   locally, attributed to `source`
+5. **Hop limit check**: Drop if `hops >= max_hops`
+6. **Forward**: Otherwise, forward to N=3 random connected peers not in
+   `already_forwarded` (epidemic fanout)
 
 **Security (End-to-End Encryption):**
 - Payload encrypted for the recipient with hybrid encryption: a random AES-256 key
@@ -1180,7 +1560,19 @@ Offers a file to the peer for transfer.
 - `size_bytes` (integer, required): Total file size in bytes
 - `hash` (string, required): SHA256 hash for integrity verification (format: `sha256:hex_string`)
 - `mime_type` (string, required): MIME type of the file
-- `chunk_size` (integer, required): Bytes per chunk (typically 65536 = 64KB)
+- `chunk_size` (integer, required): Bytes per chunk, chosen by the sender for this file
+  before it computes `chunk_hashes`. Since 2026-11-19 (ADR-047 phase 0) a sender picks it
+  per file: by size (64 KiB up to 100 MiB, 1 MiB up to 1 GiB, 4 MiB above), capped by the
+  connection tier (1 MiB on WebRTC, 64 KiB on a relay, gossip or UDP) and by the rate it last
+  measured to this peer (one chunk crosses in about 0.2 s; 1 MiB while no rate is known), or
+  takes the owner's fixed `[file_transfer] chunk_size` — which since 2026-11-20 is held to the
+  tier cap on every tier but direct TLS. Either way the size is then raised, over every cap
+  (the tier's included), to the smallest power of two that keeps `chunk_hashes` within 2^17
+  entries, about 1.4 MB of JSON (a 10 GiB file through a relay goes in 128 KiB chunks); the
+  receiver enforces only the §2 frame cap on an offer, so this bound is the sender's to keep.
+  A receiver must use this value and nothing else; every receiver since `cda6364f` does. No
+  wire change: any positive size is valid, and a frame stays under the §2 cap (a 16 MiB chunk
+  is about 21.3 MiB framed)
 - `chunk_hashes` (array of strings, optional): CRC32 hashes per chunk (v0.11.1+, 8-char hex strings)
 - `image_metadata` (object, optional): Metadata for image transfers (v0.12.0)
   - `dimensions` (object, required): Image dimensions
@@ -1195,16 +1587,127 @@ Offers a file to the peer for transfer.
   - `channels` (integer, required): Number of audio channels (1 = mono, 2 = stereo)
   - `codec` (string, required): Audio codec used (e.g., "opus", "aac")
   - `recorded_at` (string, required): ISO 8601 timestamp when voice was recorded
+- `text` (string, optional): what the sender wrote with a plain file (no `image_metadata`,
+  no `voice_metadata`). The file and the text are one message: the receiver uses it as
+  the text of its record of the file instead of "Received file: …", as the sender does
+  for its own. A relay copies it unchanged. Anything but a non-empty string is read as
+  absent; a peer that predates the field ignores it and records the file alone. An
+  image's caption travels in `image_metadata.text` instead.
 - `group_id` (string, optional): Group ID for group file transfers (v0.21.0)
   - If present, indicates this file was sent in a group chat context
   - Receiver stores file in group's conversation folder (`~/.dpc/conversations/{group_id}/files/`)
   - If absent, file is stored in sender's peer folder (P2P transfer)
+- `message_id` (string, optional, with `group_id`): the author's id for this group file —
+  the id of the author's own record of it, the same word and the same role as on
+  `GROUP_TEXT`. Every relay copies it unchanged. At most 128 characters; anything else
+  is read as absent.
+- `sender_node_id` (string, optional, with `message_id`): the node that wrote the group
+  file, copied unchanged by every relay. The offer travels over a hop that may be a
+  relay, so this is the author's name as claimed, unsigned: it decides whether a member
+  takes the copy and where a relay may go, and never whom the file is credited to.
+- `request_id` (string, optional, v1.16): the `FILE_REQUEST` this offer answers, copied
+  from it. A receiver that has that request open from this sender, for the same
+  `group_id`, accepts the offer without asking its user (it asked for the file), keeps
+  the file even when it does not keep screenshots, completes the record the request
+  named instead of writing a new one, and does not relay the file on; a second offer
+  for a request already being served is refused with FILE_CANCEL `already_received`.
+  The offer must be the file requested: its `filename` the requested one, its
+  `size_bytes` the record's size when the record has one, its `hash` the record's
+  content hash when the record has one; any other offer is refused with FILE_CANCEL
+  `not_the_requested_file` and the requester asks the next peer. When the record has a
+  hash, the received bytes are hashed and compared with the record's hash, not the
+  offer's (even when the receiver's `verify_hash` is off); a mismatch is
+  `hash_mismatch`, and the next peer is asked. A record without a hash is completed on
+  its name and size, the bytes checked only against the offer's own hash in transit, and
+  the completed attachment carries `content_verified: false`; a record with neither a
+  hash nor a size is not requested. The author's own record of a group file, screenshot
+  or voice message carries the content hash as `hash` on its attachment (a file's once
+  it has been hashed, which happens after the send's answer when nobody was offered it),
+  so a record synced from it is checked by hash; only records written before that remain
+  hashless. The attachment is outside the signed preimage (§4.1), so the hash is as
+  unsigned as the name and size beside it. A holder's offer that answers a request
+  always carries the SHA-256, whatever its own `verify_hash` says. (Found by Zcode in
+  review, 2026-11-19: the offer's
+  name, size and hash were once never compared, so a peer that was asked could have any
+  bytes completed a record.) The firewall's "who may send this node a file" still
+  decides, after these checks. The holder adds no record of its own when the transfer
+  completes. A receiver that predates the field ignores it and takes the offer as any
+  other.
+- `file_description` (object, optional, v1.17): the author's signed description of the
+  file (ADR-047 phase 1; §4.4), exactly these keys in this order:
+  `file_preimage_version` (`dptp-file-v1`), `message_id` (the author's record id),
+  `sender_node_id` (the author), `size_bytes`, `chunk_size` (the description's own,
+  by the file's size alone: 64 KiB up to 100 MiB, 1 MiB up to 1 GiB, 4 MiB above, raised
+  to keep 2^17 chunks at most; never the wire `chunk_size` beside it), `hash` (SHA-256 of
+  the file, lowercase hex, no prefix), `chunks_hash` (SHA-256 of the 32-byte SHA-256
+  digests of every description chunk, in order; for an empty file the SHA-256 of
+  nothing), `filename` (the author's name for the file), `mime_type`, `file_signature`
+  (RSA-PSS over the hex SHA-256 of the §4.4 preimage). The author signs it once per
+  message, after the fingerprint and before any offer (one signature for a whole group
+  fan-out); a node without a key sends no description. A relay and a holder answering
+  FILE_REQUEST copy it **byte for byte** and never sign it again, and pass on only one
+  that verifies on them: an `unverified` one is left off (it may be a stranger's junk
+  under the author's name). `sender_node_id` is exactly `dpc-node-` and 32 lowercase hex
+  characters, and `chunk_size` exactly the rule above for `size_bytes`. When it is present
+  the offer's `filename`, `size_bytes`, `hash` and `mime_type`, and on a group offer
+  `message_id` and `sender_node_id`, must equal the described ones, and the offer's
+  `hash` is the author's SHA-256 whatever the sender's `verify_hash` says. The
+  receiver judges it after the firewall and before FILE_ACCEPT (§4.4): `verified`
+  accepts; `unverified` (no certificate for the author cached) sends CERT_REQUEST to
+  the hop and takes the file from this one source, checked again at the end; `legacy`
+  (no description, or another `file_preimage_version`) takes the offer as today;
+  `rejected` (a field altered, a signer other than `sender_node_id`, a description of
+  another chat, a `chunk_size` other than the rule's for `size_bytes`, a
+  `sender_node_id` that is not a node id, or an offer that is not the described file)
+  is refused with FILE_CANCEL `file_signature_rejected`. The receiver reads the file at
+  the end in blocks of at most 8 MiB, whatever chunk size it was handed. With a description not
+  rejected, the received bytes must hash to its `hash` whatever the receiver's
+  `verify_hash` says (`hash_mismatch` otherwise), and the receiver recomputes its
+  `chunks_hash` in the same read; bytes that match `hash` but not `chunks_hash` are
+  kept and the description is marked rejected and never re-served. The receiver keeps
+  the description on its record's attachment as `file_description`, beside its own
+  verdict `file_verdict` (a local field, dropped when history is imported); a pushed
+  file without one is marked `file_verdict: legacy`. A stored description that is
+  still `unverified` is checked again when its author's certificate arrives: marked
+  `verified`, or dropped when it does not hold. History sync exports a description only
+  when it verifies on the exporting node. A receiver that predates the field ignores it.
+
+**Group file relay and its identity.** A member that receives a group file offers it on
+to every member it is connected to except itself, the hop it came from and the author
+(`sender_node_id`), because in a star topology the other members cannot reach the
+author. The pair `group_id` + `message_id` is the file's identity across hops. A member
+answers FILE_CANCEL `already_received` to an offer whose identity it has already
+received, is receiving now, or sent itself, and to an offer that names it as the author;
+it relays each identity once. An offer with no `message_id` — from a peer that predates
+the field, or passed on by one — is judged by `group_id` + `hash` instead, which costs
+one thing: such a peer sending the same bytes to the group twice in one session has the
+second copy refused as `already_received`. A member that sees an identity first can
+make the others refuse later copies of it, so a member could suppress another's file by
+claiming its `message_id` ahead of it; the copy it delivers instead is still credited to
+that member, the socket it came over, so the harm is a missing file, never a forged one.
+
+**Crediting a relayed file.** The receiver completes the author's own signed record of
+the file when history sync has brought it (found by `message_id`), so the file shows
+under its author. Until then the receiver's note of the file names the hop it arrived
+from, keyed by the author's `message_id`, and the author's record takes the note's place
+when it arrives. A relaying member adds no record of its own when its relay completes.
 
 **Response:** FILE_ACCEPT (if accepted) or FILE_CANCEL (if rejected)
 
 **Security:** Peer may reject based on firewall rules (`privacy_rules.json` → `file_transfer.allow_nodes/allow_groups`)
 
 **UI Behavior:** Opens accept/reject dialog showing filename, size, sender, and hash for user approval
+
+**Deadline.** An offer that waits for a person — the question "allow files from X?" put
+for a sender no rule decides for, and the accept button of an ordinary file alike —
+is held for 120 s (`OFFER_ANSWER_DEADLINE_S`). With no answer the receiver refuses it
+with FILE_CANCEL `no_answer` and drops the download. The sender keeps its upload slot
+until the receiver answers and, independently, frees an upload that has had neither
+FILE_ACCEPT nor FILE_CANCEL for 180 s (`UNANSWERED_UPLOAD_RELEASE_S`), so a receiver
+that never sends `no_answer` cannot hold a slot for good; it then sends FILE_CANCEL
+`no_answer` itself, which clears the offer an older receiver may still be showing.
+Neither number is configurable. An offer the receiver accepts on arrival (a voice
+message, a screenshot or a group file from a sender a rule allows) has no deadline.
 
 ---
 
@@ -1250,14 +1753,41 @@ Transfers a single chunk of file data.
 - `transfer_id` (string, required): Transfer identifier
 - `chunk_index` (integer, required): Zero-based chunk index
 - `total_chunks` (integer, required): Total number of chunks in transfer
-- `data` (string, required): Base64-encoded chunk data (typically 64KB when decoded)
+- `data` (string, required): Base64-encoded chunk data, `chunk_size` bytes when decoded (the last chunk may be shorter)
 
 **Behavior:**
-- Receiver stores chunks to temporary buffer
+- Receiver writes each verified chunk at `chunk_index × chunk_size` (the FILE_OFFER's
+  `chunk_size`, never its own setting) into a temporary file; no chunk is held in memory
 - **Per-chunk verification (v0.11.1+):** If `chunk_hashes` provided in FILE_OFFER, receiver verifies CRC32 of each chunk
 - **Retry on failure (v0.11.1+):** If chunk verification fails, sends FILE_CHUNK_RETRY (max 3 retries per chunk)
 - Progress tracking: `(chunk_index + 1) / total_chunks * 100%`
 - Receiver sends FILE_COMPLETE after receiving all chunks
+- **Sending (2026-11-19, ADR-047 phases 0 and 2; bounds restated 2026-11-20):** the sender
+  sends chunks in windows behind every other message on that connection. Within a window it
+  hands the connection one chunk at a time, each only once no other message is on its way and
+  the connection has taken the chunk before it (it is below its write mark), and it ends
+  every window with a turn of its event loop. A chat line sent during a transfer therefore
+  waits behind at most the one chunk already handed to the transport (on TLS, one in the TLS
+  layer and one in the socket transport beneath it, besides each layer's 64 KiB write mark),
+  plus what the operating system's socket buffer already holds — which the sender does not
+  control. The one exception is a sender whose event loop, not the link, held back its last
+  window (a node busy with a model): it may leave the rest of the next window in the
+  transport, at most what the link was last measured to move in 0.1 s, or what it was seen to
+  take from the transport within a turn of that event loop (at a cold start doubling from
+  one chunk while it keeps up, or 1 MiB on a connection whose buffer cannot be read; once a
+  window finds the link behind, what the link moved per turn, with no more doubling; never
+  past 8 MiB), and nothing after a window the link held back, nor after one whose second
+  reading did not come within 1 s on a connection that can report its buffer.
+  "Held back by the event loop" takes two signals: the loop's lag, counted for every
+  wait in the window, and the transport's write buffer read a turn of the loop after
+  the window's last chunk (two on Windows' Proactor, which sends a buffer one write per
+  turn), compared with what the window handed over (not with zero: on
+  Windows an empty buffer means handed to the operating system). The rest of the window is
+  cut to that bound whenever it falls, and it is set only while the window holds the
+  connection, never by one transfer for another's window. A window the connection does not
+  take within its timeout (at least 10 s) halves
+  the window and releases the connection; three such windows in a row that move nothing end
+  the transfer with `send_error`. This is sender behaviour only; the frames are unchanged
 
 ---
 
@@ -1310,6 +1840,11 @@ Cancels an in-progress or pending file transfer.
 
 **Fields:**
 - `transfer_id` (string, required): Transfer identifier
+- `denial_reason` (string, optional): With `firewall_denied`, the receiver's firewall
+  sentence saying why the offer was refused; with `user_rejected` of an offer that was
+  put to the user, the sentence saying so. The sender's reader keeps at most the
+  first 300 characters (`file_cancel_handler.py`). A sender that does not know the
+  field ignores it.
 - `reason` (string, required): Cancellation reason. The set below is what senders in
   this tree actually emit (`managers/file_transfer_manager.py`;
   `message_handlers/file_offer_handler.py`); it replaces an earlier list that mixed in
@@ -1317,18 +1852,50 @@ Cancels an in-progress or pending file transfer.
   rejected size is folded into `firewall_denied` instead) and omitted two the code does
   send.
   - `user_cancelled` - User manually cancelled (`cancel_transfer`'s default)
+  - `user_rejected` - The receiving user declined the offer in its accept dialog,
+    including an offer from a peer no rule names that was put to them
+    (`ChatPanel.svelte`; see `awaiting_permission` in the glossary)
+  - `no_answer` - The offer expired unanswered; see *Deadline* under FILE_OFFER. The
+    receiver sends it when its user did not answer within 120 s; the sender sends it
+    when it releases an upload that got neither FILE_ACCEPT nor FILE_CANCEL within
+    180 s. Not a refusal and not a failure: the sender frees the upload and tells its
+    user the receiver did not answer, without an error tone. An older peer takes it as
+    any other cancel
+  - `already_received` - The receiver already has this group file under the same
+    identity (see *Group file relay and its identity* under FILE_OFFER): received,
+    receiving, or sent by itself. Not a failure: the sender frees the upload and shows
+    nothing. An older sender takes it as any other cancel
   - `firewall_denied` - Receiver's firewall rejected the offer, including a transfer
     over the receiver's size limit (`file_offer_handler.py`)
-  - `hash_mismatch` - SHA256 verification failed
+  - `not_a_member` (v1.17) - A group file offered for a group the receiver does not
+    hold, or by a sender outside its roster; one word for both, as GROUP_ACCESS_DENIED
+    (§3.18, `group_access.py`). Checked before the firewall; no folder is made for it.
+    An older sender takes it as any other cancel
+  - `hash_mismatch` - SHA256 verification failed (for an offer that answers a
+    FILE_REQUEST, against the requested record's hash)
+  - `not_the_requested_file` (v1.16) - The offer answers the receiver's FILE_REQUEST
+    with another file: a name, a size or a hash the requested record does not have,
+    or (v1.17) another `file_description` than the record holds, or none while the
+    offer's name, size, hash or MIME type is not the held description's.
+    The receiver asks its next peer. An older sender takes it as any other cancel
+  - `file_signature_rejected` (v1.17) - The offer's `file_description` does not hold
+    (§4.4): a field altered, signed by a node other than its `sender_node_id`, made for
+    another chat, or the offer around it is not the described file. A requester asks
+    its next peer. An older sender takes it as any other cancel
   - `chunk_verification_failed` - Chunk CRC32 verification failed after max retries (v0.11.1+)
-  - `missing_chunks` - Reassembly timed out with chunks still missing
+  - `missing_chunks` - Reassembly timed out with chunks still missing: after 30 s with
+    no chunk the receiver re-asks up to 64 missing indices through FILE_CHUNK_RETRY, and
+    after 3 such rounds with no new chunk it cancels
   - `send_error` - Error occurred while sending
+  - `receive_error` - The receiver could not write the file to its own disk (no space,
+    no permission, the final rename failed); the sibling of `send_error`
   - The handler's own docstring (`file_cancel_handler.py`) additionally lists `timeout`
     among the reasons it expects; no sender in this tree produces it
 
 **Behavior:**
 - Both sender and receiver can send FILE_CANCEL
-- Receiver cleans up partial transfer data
+- Receiver deletes its partial file on any cancel, failure or disconnect; there is no
+  resume, a transfer that ends starts over
 - Sender stops sending chunks
 - Transfer marked as failed in UI
 
@@ -1371,6 +1938,138 @@ Requests re-transmission of a specific chunk that failed verification (v0.11.1+)
 
 ---
 
+#### FILE_REQUEST
+
+Asks a peer to offer this node the file of a record it has and whose file is not on its
+disk (v1.16). History sync carries records, never bytes: a member that was offline, or
+added to a group, after a file was sent holds the author's record with a path on the
+author's disk and no file. The node's user asks for the file; the automatic fetch after
+sync (ADR-047's holder list and pull) is meant to send the same request.
+
+**Format:**
+```json
+{
+  "command": "FILE_REQUEST",
+  "payload": {
+    "request_id": "0f8c2a5e-6b1d-4e0b-9a51-2f4c7d9e1a33",
+    "group_id": "group-0a52389f2bb6",
+    "message_id": "5d0c1e9a7b3f2a44",
+    "filename": "track.mp3",
+    "size_bytes": 4918633,
+    "hash": "a1b2c3d4e5f6..."
+  }
+}
+```
+
+**Fields:**
+- `request_id` (string, required): the requester's id for this request, at most 128
+  characters; the answer carries it back.
+- `message_id` (string, required): the id of the record the file belongs to.
+- `filename` (string, required): the attachment's `filename` in that record.
+- `group_id` (string, optional): the group the record is in. Absent, the request is about
+  the one-to-one chat between the two nodes.
+- `size_bytes` (integer, optional), `hash` (string, optional): the attachment's size and
+  SHA-256 when the record carries them. They identify the file together with
+  `filename`, as `attachment_matches` does: the name, then the hash when both sides have
+  a real one, else the size.
+
+**Who is asked.** One connected peer at a time: for a group, the record's author first
+(`sender_node_id`), then the other connected members of the group; for a one-to-one chat,
+its other party. The requester waits up to 10 s for each (`REQUEST_ANSWER_TIMEOUT_S`, the
+precedent is SKILL_SEARCH) and stops at the first offer. An offer that arrives after the
+wait is still taken while the request is remembered (one hour).
+
+**Who answers, and how.** The peer serves the file only if all of these hold, checked on
+every request:
+- for a group file, the group exists on this node, the requester is in its `members` and
+  so is this node; the record is looked up in that group's history only;
+- for a one-to-one file, the record is looked up in this node's chat with the requester
+  only;
+- a record with that `message_id` holds a file, image or voice attachment matching the
+  request, or, when the request carries a real `hash`, a record of the same conversation
+  holds one with that hash (a one-to-one record has a different id on each side); and
+  the attachment's `file_path` is a file on this node's disk.
+
+It then sends an ordinary **FILE_OFFER** carrying the request's `request_id` (for a group
+file also `group_id`, the record's `message_id` and its author as `sender_node_id`). In
+every other case — not a member, not that conversation, no such record, no file on disk
+— it answers **FILE_REQUEST_DECLINED** with `not_held`, the one answer for all of them
+(ADR-047 §4), so the answer tells a non-member nothing about what this node holds. The
+requester is never told a path.
+
+**Limits.** A peer answers `busy` to more than 20 requests a minute from one requester
+(`retry_after_sec` 60), when its upload slots (`max_concurrent_transfers`) are all
+taken, and when it would serve the requester a file it is sending that requester now or
+offered it less than 60 s ago (`SAME_FILE_INTERVAL_S`; `retry_after_sec` the seconds
+left, or 60 while the upload runs), so one member cannot have a large file sent to it
+again and again. The per-file wait is checked only after the request is found
+servable, so a `busy` for it tells nobody else what the peer holds. A peer forgets a
+requester that sent it nothing for a minute.
+
+**The requester and `busy`.** When nobody offered the file and a peer answered `busy`
+with a `retry_after_sec` of at most 120 s, the requester waits that long once, still
+`requesting`, and asks that peer again. Otherwise the request ends as `busy` (with
+the longest `retry_after_sec` named) rather than as `not_held`.
+
+**Older peers.** A peer that predates the command logs it as unknown and drops it
+(§7); it never answers, so the requester moves on after the wait, and when nobody
+offered the file reports that a peer did not answer rather than that nobody holds it.
+
+**The author's description (v1.17).** A holder offers the record's
+`file_description` (FILE_OFFER) byte for byte when its attachment holds one that
+verifies on the holder; one it cannot verify is left off. A requester whose record
+holds a description that verifies on it takes an offer carrying the same one, or an
+offer carrying none whose name, size, hash and MIME type are the described ones (a
+holder that lacks the author's certificate serves none): the download then carries the
+requester's own description, and the bytes are checked against its `hash` and
+`chunks_hash` at the end. An offer with another description, or with none and another
+file, is `not_the_requested_file`, so a stripped or swapped signature cannot downgrade
+the file to legacy (under either legacy policy). A description the
+requester cannot verify binds nothing (a member could have planted it in the history it
+exported): an offer without one is taken, and an offer with another one is taken when
+that one names the record's author, its `message_id` (on a group record), and its hash
+and size where the record has them; its signature is then judged as below. A record
+without one takes a group offer's description only when it names the requested
+`message_id`. An offer whose description is `rejected` is refused with
+`file_signature_rejected` and the next peer is asked. An `unverified` one (no
+certificate for the author here) is held without FILE_ACCEPT while the requester asks
+the holder for the certificate (CERT_REQUEST): verified within the answer wait (10 s),
+it is accepted; otherwise, when another peer remains to be asked, it is given up with
+FILE_CANCEL `no_answer` and the next peer is asked, so a holder that withholds the
+certificate cannot keep the file from being checked. The last peer's unverified offer
+is taken single-source and checked again at the end; still unverified then, the file
+is kept, its attachment marked `file_verdict: unverified` and `content_verified: false`.
+
+---
+
+#### FILE_REQUEST_DECLINED
+
+The answer to FILE_REQUEST when the peer does not offer the file (v1.16).
+
+**Format:**
+```json
+{
+  "command": "FILE_REQUEST_DECLINED",
+  "payload": {
+    "request_id": "0f8c2a5e-6b1d-4e0b-9a51-2f4c7d9e1a33",
+    "reason": "not_held"
+  }
+}
+```
+
+**Fields:**
+- `request_id` (string, required): copied from the request.
+- `reason` (string, required): `not_held` — not served, for any reason but load — or
+  `busy` — served later. Any other value is read as `not_held`.
+- `retry_after_sec` (integer, optional, with `busy`): when asking again makes sense; the
+  requester honours it (see *The requester and `busy`* under FILE_REQUEST).
+
+A requester ignores an answer for a request it does not have open, or from a peer it did
+not ask. When every peer asked answered `not_held` it reports that nobody online holds
+the file.
+
+---
+
 **File Transfer Configuration:**
 
 Firewall rules (`~/.dpc/privacy_rules.json`):
@@ -1389,7 +2088,8 @@ Client configuration (`~/.dpc/config.ini`):
 ```ini
 [file_transfer]
 enabled = true
-chunk_size = 65536
+chunk_size = auto        # or a fixed size: 65537, 64KiB, 1MiB; the legacy 65536 reads as auto
+chunk_delay = 0          # seconds of pause after each window; the legacy 0.001 reads as 0
 background_threshold_mb = 50
 max_concurrent_transfers = 3
 verify_hash = true
@@ -1462,6 +2162,20 @@ Broadcasts transcription result to all participants in a voice message conversat
 **Response:** None (broadcast message, no acknowledgment required)
 
 **Behavior:**
+- In a group (`group_id` present) the transcription is text put into the group, so it is a
+  member's. The group must be held; the transport sender and the `transcriber_node_id` it
+  names must both be on the receiver's `members` (any member holding the voice message may
+  transcribe it); and it must name a `transfer_id`. A sender off the roster is answered
+  `GROUP_ACCESS_DENIED` `not_a_member`; a relayed copy naming a transcriber off the roster,
+  an unheld group and a transcription naming no `transfer_id` are dropped with a WARNING.
+  Nothing is stored, shown or relayed in any of these. The voice record need not be held
+  yet: the sender transcribes after the first `FILE_COMPLETE`, or a star relay forwards it,
+  while a member is still downloading the file. A member's transcription whose voice record
+  (matched by `transfer_id`, or by `filename` for the sender's own record) is not in the
+  group's history is parked: kept in the registry, relayed and announced as usual, and merged
+  into the view when the record arrives. At most 32 are parked per group (the oldest is
+  dropped for a new one) and one is dropped after 6 hours with no record; one whose record
+  has arrived is no longer parked. An absent `transfer_id` or `filename` matches no record.
 - Receiver checks for duplicate (via `transfer_id` in registry)
 - If duplicate: ignores message (transcription already stored)
 - If new: stores transcription data in registry
@@ -1818,7 +2532,7 @@ Casts a vote on a session reset proposal.
     "vote_hash": "sha256:...",
     "signature": "base64-encoded RSA-PSS signature",
     "signer_node_id": "dpc-node-bob-456",
-    "vote_preimage_version": "vote-v1"
+    "vote_preimage_version": "dptp-vote-v1"
   }
 }
 ```
@@ -2153,6 +2867,1150 @@ A `skill_received` WebSocket event is broadcast to the UI on successful save.
 
 ---
 
+### 3.18 Group Chat Messages (v0.19.0)
+
+A group is one conversation fanned out to N members under a `group_id`
+(docs/GROUP_CHAT.md). There is no group server and no shared copy. Every member keeps its
+own copy of the **group record** (metadata, above all the **roster**) and of the group's
+history, and the two converge by different commands: the record by `GROUP_CREATE` and
+`GROUP_SYNC`, the history by the `GROUP_HISTORY_*` exchange, and a live message travels as
+`GROUP_TEXT`.
+
+This section describes what the reference implementation sends and accepts **today**.
+ADR-038 (accepted) decides a stricter model: `created_by` pinned at first sight, authority
+per field, every roster change signed by the node entitled to it. Part 1, the pin, is
+built. Of part 2 only one field is: `members` is taken only from the creator, judged by
+the transport sender because nothing is signed yet. Part 3 is not built. Each place where
+the code is looser than the ADR is marked **Not yet**, and nothing under a **Not yet** is
+current behaviour.
+
+**Conventions common to every command below**
+
+- **Paths and lines.** `Source:` lines give paths relative to
+  `dpc-client/core/dpc_client_core/` and the line numbers of the tree this revision was
+  written against; they exist so a later reader can re-check a rule, and they drift.
+- **Transport sender and author.** A handler is given the node id the session proved (the
+  *transport sender*). For every command here but `GROUP_TEXT` that is the only identity
+  the handler uses; a `sender_node_id` field in those payloads is never read. For
+  `GROUP_TEXT` the *author* may differ from the transport sender, because a receiver
+  relays (below), and is decided by the signature (§4.2).
+- **Fan-out.** A sender addresses the members of its own copy of the roster, except
+  itself, and only those currently connected. Nothing is queued for an absent member; it
+  catches up through the on-connect exchange below (`service.py:6016-6030`).
+- **Relaying.** Only `GROUP_TEXT` is forwarded by a receiver. `GROUP_CREATE`,
+  `GROUP_SYNC`, `GROUP_LEAVE`, `GROUP_DELETE`, `GROUP_DELETED_STATUS` and the
+  `GROUP_HISTORY_*` commands reach only the nodes the sender is directly connected to.
+- **Blocked nodes.** A frame from a node in `blocked_nodes` is dropped before routing
+  (`service.py:1992-1996`). `GROUP_CREATE` and `GROUP_SYNC` check the block again in
+  their handler; a roster that lists a blocked node is applied as the group's state, with
+  one INFO line, and the block still holds (`group_handler.py:814-819`).
+- **Failure is silent.** A handler that raises, for example on a record with no
+  `group_id` or `name`, is logged and the frame is dropped; no reply is sent
+  (`message_router.py:94-96`). The only refusal that is spoken is `GROUP_ACCESS_DENIED`.
+- **Not in this section.** Other frames carry group traffic and are specified where they
+  belong: `FILE_OFFER` with `group_id` (§3.11), `PROPOSE_NEW_SESSION`,
+  `VOTE_NEW_SESSION` and `NEW_SESSION_RESULT` for a group conversation (§3.15; the
+  receiver relays them to the roster), the knowledge-commit commands (§3.7), and
+  `REQUEST_CHAT_HISTORY` / `CHAT_HISTORY_RESPONSE` with a `group-` conversation id
+  (§3.16), which `REQUEST_CHAT_HISTORY` gates exactly as `GROUP_HISTORY_REQUEST` is gated
+  and refuses with `GROUP_ACCESS_DENIED` (`message_handlers/chat_history_handlers.py:83-92`).
+  `CERT_REQUEST`, sent when a `GROUP_TEXT` author's certificate is missing, has no section
+  yet.
+- **The library factories are not the wire.** `create_group_create_message` and
+  `create_group_text_message` (`dpc-protocol/dpc_protocol/protocol.py:585-651`) have no
+  caller, and build a reduced shape (no `agents`, no signature fields). The frames below
+  are the ones `service.py` builds.
+
+**On-connect exchange.** Each time the set of connected peers changes, a node runs this for
+**every** connected peer, not only the one that just arrived (`service.on_peer_list_change`,
+`service.py:1846-1983`):
+
+1. Deliver the removals owed (below): a `GROUP_SYNC` to each connected node that was
+   removed from a group while it was offline.
+2. For each group in which both this node and that peer are on the roster
+   (`group_manager.get_groups_for_peer`, `group_manager.py:506-518`), except the pairs that
+   peer has answered with `GROUP_ACCESS_DENIED` during this session: a `GROUP_SYNC`
+   followed at once by a `GROUP_HISTORY_STATUS`.
+3. If this node's deleted-groups registry is not empty: a `GROUP_DELETED_STATUS` to every
+   connected peer, whether or not that peer has anything to do with those groups.
+
+---
+
+#### The group record
+
+The payload of `GROUP_CREATE` and `GROUP_SYNC` is the whole record
+(`GroupMetadata.to_dict`, `managers/group_manager.py:55-101`), never a delta:
+
+| Field | Type | What a receiver does with it |
+|---|---|---|
+| `group_id` | string, required | Identity: `group-` and 12 hex characters when created here. A record without it raises and is dropped. |
+| `name` | string, required | Applied with the record. A record without it raises and is dropped. |
+| `topic` | string, default `""` | Applied with the record. |
+| `created_by` | string, default `""` | **Pinned at first sight.** Taken from the record that creates the receiver's copy, which is accepted only from the creator it names (or naming none); afterwards a record naming any other value is refused whole (step 1 below). An empty value is pinned too: that group has no creator. |
+| `created_at` | string, default `""` | Applied as received. |
+| `members` | array of node ids, default `[]` | **The creator's.** Applied only from a record the creator itself sent (step 2 below); from anyone else the receiver keeps its own. When applied, not validated: not for duplicates, not for length (`MAX_MEMBERS` is 20 and is enforced only where a member is added locally, `group_manager.py:113`), not for containing the sender or the receiver. |
+| `agents` | object: node id to array of agent ids, default `{}` | Applied as received, every node's entry. An id starting `ext:` names an external agent. |
+| `agent_names` | object: node id to object (agent id to display name), default `{}` | Applied as received. |
+| `version` | integer, default 1 | Orders records; see below. |
+| `is_discord_bridge` | boolean, default `false` | Applied as received. Not in the content hash. |
+| `reasoning_effort` | string or null | **Sent and never applied.** A local setting of the sending node. The receiver keeps its own value, or none when it holds no copy (`group_manager.py:796-807`). |
+| `session_started_at` | string or null | The session marker: the moment the group last agreed to start over (ISO 8601 UTC). See *Session marker*. |
+| `session_reset_evidence` | object or null | `{proposal_id, conversation_id, participants, votes}`; `votes` maps a node id to that node's signed vote as in `VOTE_NEW_SESSION` (`vote`, `vote_hash`, `signature`, `signer_node_id`, `vote_preimage_version`, `timestamp`). |
+
+`version` is incremented by the node that makes a local change, and by nothing else except
+the tie-break below: adding a member, removing one, setting this node's agents, editing the
+topic, setting the marker (`group_manager.py:472, 481, 540, 564, 680`). Setting
+`reasoning_effort` does not: it is a local setting that no receiver applies, so it leaves
+`version` alone.
+
+**Accepting a record** (`GroupManager.apply_sync`, `group_manager.py`). One procedure
+serves `GROUP_CREATE` and `GROUP_SYNC`; the handlers differ only in the gates that run
+before it. Both pass it the transport sender: the record is unsigned, so the sender is the
+only author a receiver can name.
+
+Build the record from the payload with the defaults above, then:
+
+1. **Creator pin.** If the receiver holds a copy and the record's `created_by` differs from
+   the copy's, the record is refused whole, whatever its `version`, with a WARNING naming
+   the sender and both creators (`_creator_pin_holds`). No copy held: a record whose
+   `created_by` is not empty and is not the transport sender is refused, with a WARNING
+   naming the declared creator and the sender (`_first_sight_from_its_creator`; a sender
+   that cannot be named counts as not the creator); otherwise the record's value becomes
+   the pin. An empty `created_by` is not refused here: it keeps its meaning, a group with
+   no creator.
+2. **Roster.** If the receiver holds a copy, the sender is not the copy's `created_by`
+   (a sender that cannot be named counts as not the creator), and the record's `members`
+   differ from the copy's as a set: the record takes the copy's `members`, with a WARNING
+   naming the sender and the creator (`_roster_from_its_owner`). The rest of the record
+   goes on, so another field still rides a higher `version`; and since this runs before the
+   version rule, a refused roster cannot win the tie-break of step 6.
+3. Replace the carried `reasoning_effort` with the receiver's own (null when it has no copy).
+4. **Session marker.** A carried marker that is not an ISO 8601 moment, or lies more than
+   `BOUNDARY_CLOCK_SKEW` (five minutes, `conversation_monitor.py:185`, the bound a peer's
+   live-history boundary meets) past the receiver's clock, is refused with a WARNING naming
+   the transport sender: the record takes the receiver's own marker and evidence, or none
+   when it holds none, and the rest of the record goes on to step 4. Otherwise, if the
+   receiver holds a session marker and the record carries none, or an earlier one, copy the
+   receiver's marker and evidence into the record: the **later** marker survives whatever
+   the versions say. Markers are compared as moments (`parse_moment`), so `Z` and `+00:00`
+   spellings order by time; a stored marker that is unreadable or in the future (one stored
+   before this rule) outranks nothing (`group_manager.py`, `_marker_survives_sync`).
+5. If the receiver holds a copy with a **higher** `version`: keep the copy, apply nothing,
+   with one exception. A record from the creator whose `members` differ from the copy's
+   has its `members` written onto the copy, and only those: the copy's other fields stay,
+   its `version` is raised by one so the next sync carries the result, and an INFO line
+   names both versions. The creator is the only node that changes `members`, so its copy
+   holds the newest roster whatever its `version` says, while a member's copy can be ahead
+   on other fields: a removed node's own `agents` change, carried to a third member, would
+   otherwise keep the removed node on that member's roster until the creator next sent at a
+   version the member had not passed.
+6. If the versions are **equal**: compare the content hashes (below). Equal hashes: apply
+   nothing. A record from the creator whose `members` differ from the copy's, or a record
+   whose hash is greater than the copy's: apply the record with its `version` raised by
+   one, so the next sync carries the winner. Otherwise keep the copy. Hash comparison is
+   string comparison of the 16 hex characters. The creator's roster wins outright because a
+   member's copy can hold the creator's `version` with the old roster (step 2 kept it), and
+   the hash alone could then keep the two apart until the creator changed something.
+7. Otherwise (a higher `version`, or no copy at all): the record, as steps 1 to 4 left it,
+   **replaces** the copy and is written to disk.
+
+**What the roster rule costs** (ADR-038, Consequences). The creator's copy is the single
+source of `members`: if it is rolled back (restored from an old copy), step 5 and step 6
+carry the old roster to every member it meets, with the freshest `version` in the room, and
+no member can repair it; only the creator adding or removing again does. The other fields
+are not rolled back: the creator takes the room's with the next record above its own. Steps
+2, 5 and 6 judge the creator by the receiver's pin, so they are right only as far as the pin
+is. For a copy held with an empty `created_by` no sender is the creator, so its roster moves
+by no record. At equal versions two members holding different rosters each compare the
+offered record with their own roster put into it, so both can take the other's record and a
+concurrent `agents` change can be lost, by the node that made it too; the copies still
+converge.
+
+**Content hash.** The first 16 hex characters of the SHA-256 of the UTF-8 bytes of
+`name`, `topic`, `json.dumps(sorted(members))`, `json.dumps(agents, sort_keys=True)` and
+`json.dumps(agent_names, sort_keys=True)` joined with `|`, where `json.dumps` is Python's
+with its default separators. `created_by`, `created_at`, `is_discord_bridge`,
+`reasoning_effort`, the session fields and `version` are not in it, so two records that
+differ only in those fields at one version are "equal" and the receiver keeps its own.
+
+**Session marker.** `GroupSyncHandler` reads the marker after the record is applied
+(`_honour_session_marker`, `message_handlers/group_handler.py:703-766`). The record, marker
+included, is stored by step 7 whether or not the marker is proven; what the proof gates is
+only the trimming of history, and it runs once, on the sync that first brings the marker.
+It does nothing unless **all** of these hold:
+
+1. The record was applied (a kept copy never trims).
+2. The record's marker differs from the one the receiver held before the sync and is later
+   than it, compared as moments. A marker refused by step 4 of the procedure never gets
+   here: the record carries the receiver's own.
+3. The receiver held a roster before the sync.
+4. `session_reset_evidence.conversation_id` equals the group id, and `quorum_is_proven`
+   (`signing.py:48-95`) holds over **the receiver's own roster from before the sync**: every
+   node on it has a vote in `votes` that approves (`true`, `"approve"` or `"yes"`), whose
+   `vote_preimage_version` is `dptp-vote-v1`, whose `signer_node_id` is that node, whose
+   recomputed `vote_hash` matches, and whose signature verifies against that node's cached
+   certificate. A vote whose certificate is not cached counts as not proven. The evidence's
+   own `participants` list and the record's `members` are not consulted: they arrive in the
+   same frame as the marker and would prove only that the sender agrees with itself.
+
+When they hold, the receiver archives (does not delete) every record dated before the
+marker, keeps the later ones, and moves its own live-history boundary to the marker
+(`ConversationMonitor.clear_before`, `conversation_monitor.py:2376`; a failed archive
+cancels the trim). Dates are compared as moments, not as strings (`is_before_boundary`):
+`Z` and `+00:00` spellings order by time, and a record with no readable timestamp stays
+live. When they do not, history is untouched and a WARNING says why.
+**Not yet:** the roster that supplies the quorum is itself unsigned (ADR-038, Pending).
+
+**Live-history boundary.** A node's statement that it keeps no live history older than a
+moment (ADR-038, amendment 2026-09-23). It is **not** a field of the group record, is
+never applied from a frame, and travels only inside `GROUP_HISTORY_STATUS`.
+
+---
+
+#### GROUP_CREATE
+
+Invites a node into a group, carrying the whole record.
+
+**Format:**
+```json
+{
+  "command": "GROUP_CREATE",
+  "payload": {
+    "group_id": "group-0123456789ab",
+    "name": "Project",
+    "topic": "",
+    "created_by": "dpc-node-alice-123",
+    "created_at": "2026-11-01T09:00:00.000000+00:00",
+    "members": ["dpc-node-alice-123", "dpc-node-bob-456"],
+    "agents": {},
+    "agent_names": {},
+    "version": 1,
+    "is_discord_bridge": false,
+    "reasoning_effort": null,
+    "session_started_at": null,
+    "session_reset_evidence": null
+  }
+}
+```
+
+**Sent:** by the creator to every connected invited member when the group is created, and
+by the creator when it adds a member (no other node may add one, see *Local roster
+changes*), to that one member only and only if it is connected, at the record's new version, followed at once by a `GROUP_HISTORY_STATUS` for the group
+(`service.py:6768-6796`, `7574-7628`). Nothing is sent to a member who is not connected, and
+the on-connect exchange does not send `GROUP_CREATE`.
+
+**Receiver:**
+
+1. A blocked sender: ignored.
+2. **Deleted group.** A `group_id` in the receiver's deleted-groups registry: refused,
+   whoever sends it (the creator too), with a WARNING naming the sender and the group id.
+   Nothing is created, announced or stored, and no `GROUP_HISTORY_STATUS` is sent. The
+   registry only grows, so a deleted id stays refused; a group is never re-created under
+   its old id.
+3. **Held group, not its creator.** For a group the receiver holds, a sender other than
+   the pinned `created_by` is ignored whole, with a WARNING: nothing is applied, announced
+   or stored, and no `GROUP_HISTORY_STATUS` is sent. The procedure keeps only `members`
+   from a non-creator, so without this `topic`, `agents`, `agent_names` and the `version`
+   would move at a higher version from any connected node, member or not.
+4. The record is accepted by the procedure above. A group that was not held is created,
+   stored and listed in the UI at once (`group_invite_received`); the UI event announces
+   the group, it does not wait for an answer.
+5. When the record was kept or refused instead, nothing is announced.
+6. In both cases the receiver then sends a `GROUP_HISTORY_STATUS` for the group to the
+   sender, provided that after step 4 this node and the sender are both on the roster.
+   That is what lets a re-added member that kept its history compare and merge it.
+
+**Reply:** none, apart from that `GROUP_HISTORY_STATUS`.
+
+Only the creator sends `GROUP_CREATE` (the two senders above are its own create and add,
+and the frame is not relayed), so step 1 of the procedure refusing an invitation for an
+unheld group from anyone but the `created_by` it names costs no legitimate path. A node of
+an older version that let a non-creator add members could still send one; it is refused.
+
+**Not yet:** for a group the receiver does not hold, nothing checks that the receiver is
+among the record's `members`, and a record with an empty `created_by` is accepted from any
+connected, unblocked node (it creates a group with no creator, whose roster nobody can
+change). For a group the receiver holds, only the creator's `GROUP_CREATE` is applied
+(step 3); a member's `GROUP_SYNC` still moves `topic`, `name`, `agents` and `agent_names`
+with a higher `version` (ADR-038 part 2, see *The group record*). Invitation and joining
+are still one act
+(GROUP-CREATE-FABRICATES-GROUP-ROSTER-AND-HISTORY).
+
+**Source:** `message_handlers/group_handler.py:104-166`; sender `service.py:6784-6787`,
+`7602-7610`.
+
+---
+
+#### GROUP_SYNC
+
+Carries a node's copy of the record to a node that should converge on it. The payload is the
+same object as `GROUP_CREATE` (see *The group record*).
+
+**Sent** (always `group.to_dict()` of the sender's copy):
+
+- On connect, as step 2 of the on-connect exchange (`service.py:1922-1939`).
+- To a connected node that was **removed while offline**, first thing on its connect
+  (`service._deliver_removals_owed`, `service.py:1823-1845`). The removal is recorded when
+  the member is removed while not connected (`~/.dpc/groups/removal_registry.json`,
+  `group_manager.py:407-424`); it is forgotten after the frame is sent, and without sending
+  when the group has been deleted or the node is back on the roster.
+- After a local change, to the connected members: this node's agents set
+  (`service.py:6835`), a member added (`7595`, then `GROUP_CREATE` to the new member), a
+  member removed (`7651` to the remaining members, and `7664` to the removed node itself
+  if it is connected, which is how it learns), the topic edited (`7679`).
+
+**Receiver** (`GroupSyncHandler.handle`, `group_handler.py:768-861`), in this order:
+
+1. A blocked sender: ignored.
+2. **Unknown group:** the receiver holds no copy of `group_id` (or the payload has none):
+   ignored, WARNING. A sync is not a way into a group; an invitation is `GROUP_CREATE`.
+3. **Membership gate:** the sender is not on the receiver's **own** roster for the group:
+   ignored, WARNING. No reply is sent, unlike the history commands.
+4. The record is accepted by the procedure in *The group record*, with the receiver's
+   roster and marker from before the sync kept for step 5.
+5. The session marker is honoured as described there.
+6. If the record was applied and the receiver's own node id is on the applied roster, the
+   standing `GROUP_ACCESS_DENIED` for that `(sender, group)` is cleared.
+7. If the record was applied, the UI is told (`group_updated`).
+8. If the receiver's history file for the group is missing or empty and it has no
+   live-history boundary, it sends the sender a `GROUP_HISTORY_STATUS` (only when both are on
+   the roster as it stands now). This runs whether or not the record was applied.
+
+A record that **removes the receiver** from `members` is applied like any other: the
+receiver keeps the group, its history and its files, now with a roster that leaves it out.
+Nothing is deleted by a sync. That node's next requests to a member that has removed it
+are refused with `GROUP_ACCESS_DENIED`.
+
+**Reply:** none.
+
+**Local roster changes** (`service.py`: `add_group_member`, `remove_group_member`,
+`leave_group`, `roster_refusal`). A node that is not the group's `created_by` refuses to
+add or remove another member, with an error to its UI and nothing sent; a member asked to
+remove itself leaves instead (`leave_group`, so the frame is `GROUP_LEAVE`); a group whose
+`created_by` is empty has no creator, so nobody changes its roster. The creator refuses to
+leave (no ownership transfer exists, so it deletes the group instead; Mike's call,
+2026-10-23) and to remove itself; `GroupManager.leave_group` refuses the creator as well,
+which also covers deleting a group's conversation (`delete_conversation` answers the
+creator that it cannot leave and should delete the group instead). The same rule is held by the module, not
+only by the service: `GroupManager.add_member` and `remove_member` take the requesting node
+and refuse, with a WARNING, an add or remove asked by anyone but the creator, except a
+member removing itself (which is how `GROUP_LEAVE` is applied) and never the creator
+removing itself (`roster_change_refusal`). That method is the rule's one owner:
+`roster_refusal` only turns its answer into the UI's error.
+
+**Not yet** (ADR-038):
+
+- **The other fields.** A member's record with a higher `version` still moves `topic`,
+  `name` and every node's `agents` and `agent_names`. ADR-038 part 2 limits `topic` to the
+  creator, makes `name` immutable and lets a node change only its own agent entry (the
+  creator may remove one). Enforced by the transport sender, as `members` is, those rules
+  would stop a field from crossing the star (a node reached only through another member);
+  they wait for part 3.
+  The interface hides the topic edit from a node that is not the creator, and
+  `update_group_topic` refuses it locally; no receiver does.
+- **Unsigned.** The record carries no signature (ADR-038 part 3), so the author of a roster
+  change is taken to be the node that sent it. A roster change therefore reaches only the
+  members directly connected to the creator: a member that hears the group only from
+  another member keeps the old roster until it connects to the creator itself. A signed
+  roster would let any node carry the creator's change. The handler forwards nothing.
+- **No transfer.** Ownership cannot move. A creator lost for good freezes the roster; the
+  way out is a new group (ADR-038 Q2).
+- **Refusals are silent to the sender.** ADR-038 Q1 asks that a refused change be reported
+  to the node that sent it; no frame does.
+
+**Source:** `message_handlers/group_handler.py:696-861`; `managers/group_manager.py:630-851`.
+
+---
+
+#### GROUP_LEAVE
+
+A member says it is leaving.
+
+**Format:**
+```json
+{
+  "command": "GROUP_LEAVE",
+  "payload": { "group_id": "group-0123456789ab" }
+}
+```
+
+**Sent:** by the leaving node to its connected members, before it deletes its own copy of
+the group and its folder (`service.py:7743-7771`).
+
+**Receiver:** removes the **transport sender** from its roster, raises its `version` by one,
+writes the record, and tells the UI (`group_member_left`). This is a member removing
+itself, not a roster change, so it does not need the creator. A group it does not hold:
+nothing (WARNING from the manager). A sender that is not on the roster, any connected node
+that names a group the receiver holds: the roster is unchanged, `version` is not raised and
+`group_member_left` is not raised: the UI is told only of a node that was removed. The
+leaver's `agents` and `agent_names` entries stay in the record. A `GROUP_LEAVE` from the
+group's creator is refused (WARNING, roster and `version` unchanged, no UI event): the
+creator cannot leave, and its own node refuses to as well (see *Local roster changes*
+under `GROUP_SYNC`). The frame names no node to remove; the payload's other fields are not
+read, so it cannot remove anyone but its sender. A member that hears of the leave only through
+another member's `GROUP_SYNC` keeps the leaver on its roster, because that roster change
+does not come from the creator; and when the creator itself never received the leave, its
+next `GROUP_SYNC` puts the leaver back on the rosters of the members that did, until the
+creator removes it.
+
+**Reply:** none. Not relayed: a member the leaver is not connected to learns from the next
+accepted `GROUP_SYNC`.
+
+**Source:** `message_handlers/group_handler.py:597-632`; `managers/group_manager.py:547-567`.
+
+---
+
+#### GROUP_DELETE
+
+The creator deletes the group.
+
+**Format:**
+```json
+{
+  "command": "GROUP_DELETE",
+  "payload": { "group_id": "group-0123456789ab" }
+}
+```
+
+**Sent:** by the node whose id is `created_by` in its own copy, to its connected members,
+before it deletes the group locally and writes it into its deleted-groups registry. A node
+that is not the creator refuses locally (`service.py:7773-7799`).
+
+**Receiver:**
+
+1. A group it holds, whose `created_by` is not the transport sender: ignored, WARNING.
+2. A group it holds, `created_by` the sender: the group's folder (metadata, history, files)
+   is removed, the group is written into the receiver's own deleted-groups registry with the
+   creator as `deleted_by`, its conversation monitor is dropped, and the UI is told
+   (`group_deleted`).
+3. A group it does **not** hold: ignored, with a DEBUG line. Nothing is removed and the UI is
+   not told, so a node that holds no copy cannot raise `group_deleted` for an id.
+
+**Reply:** none. Not relayed.
+
+The creator check rests on the pinned `created_by`, which no record can rewrite once the
+receiver holds the group. **Not yet:** a member that is not directly connected to the
+creator receives this frame from nobody, and the `GROUP_DELETED_STATUS` another node later sends it is honoured
+only when that node is the creator.
+
+**Source:** `message_handlers/group_handler.py:635-693`; `managers/group_manager.py:569-599,
+853-872`.
+
+---
+
+#### GROUP_DELETED_STATUS
+
+A node's list of the groups it knows to be deleted, offered so that deletions made while a
+member was offline still arrive.
+
+**Format:**
+```json
+{
+  "command": "GROUP_DELETED_STATUS",
+  "payload": { "deleted_groups": ["group-0123456789ab", "group-ba9876543210"] }
+}
+```
+
+**Fields:**
+- `deleted_groups` (array of strings, required to have effect): group ids from the sender's
+  deleted-groups registry. The registry has no removal operation; it only grows.
+
+**Sent:** on the on-connect exchange (step 3), to every connected peer, when the registry is
+not empty (`service.py:1971-1985`). The list therefore reaches peers that never belonged to
+those groups.
+
+**Receiver:** an empty or missing list: nothing. For each id the receiver holds: if its
+`created_by` is the transport sender, the group is removed exactly as for `GROUP_DELETE`
+(step 2 there); otherwise it is left alone. An id the receiver does not hold is ignored.
+
+**Reply:** none.
+
+**Source:** `message_handlers/group_handler.py:1287-1348`; `managers/group_manager.py:317-375`.
+
+---
+
+#### GROUP_TEXT
+
+A message in a group: a human's, or an agent's.
+
+**Format (a human's post):**
+```json
+{
+  "command": "GROUP_TEXT",
+  "payload": {
+    "group_id": "group-0123456789ab",
+    "text": "Hello @Bob",
+    "sender_name": "Alice",
+    "sender_type": "human",
+    "sender_node_id": "dpc-node-alice-123",
+    "agent_owner": null,
+    "content_hash": "…",
+    "signature": "base64…",
+    "signer_node_id": "dpc-node-alice-123",
+    "preimage_version": "dptp-msg-v3",
+    "mentions": [{"node_id": "dpc-node-bob-456", "name": "Bob", "start": 6, "end": 10}],
+    "message_id": "c0ffee00-0000-4000-8000-000000000000",
+    "timestamp": "2026-11-12T10:00:00.000000+00:00",
+    "msg_index": 17
+  }
+}
+```
+
+**Fields:**
+- `group_id` (string, required): the group.
+- `text` (string, required): the message.
+- `message_id` (string): the author's id for the message; a human's is a UUID, an agent's
+  16 hex characters. A receiver that is given none derives one from a hash of group, author,
+  text and its own clock, which no other node derives alike.
+- `timestamp` (string): ISO 8601, the author's clock. Absent: the receiver's now.
+- `sender_node_id` (string): the claimed author. Read only to be checked against
+  `signer_node_id`.
+- `sender_name` (string): display name; for an agent, the agent's name.
+- `sender_type` (string): `"human"` or `"agent"`.
+- `agent_owner` (string or null): for an agent's post, the node that runs the agent; null
+  for a human's.
+- `content_hash`, `signature`, `signer_node_id`, `preimage_version` (strings): the author's
+  signature over the preimage of §4.1, with `conversation_id` the `group_id`. All four are
+  sent together or not at all.
+- `tool_calls_digest` (string, optional): the digest §4.1 covers in v2 and v3, present when
+  the post had tool calls. The calls themselves are not sent to a peer; a receiver still
+  stores `tool_calls` from a payload that carries them (a v1 sender).
+- `mention_depth` (integer, optional): §4.3; written by an agent's post only when 1 or
+  more.
+- `is_agent` (boolean, agent posts): `true`. Unsigned; §4.3 says when it is read.
+- `mentions` (array): who the text names, as the sender resolved them. The receiver passes
+  it to its UI and resolves mentions itself.
+- `msg_index` (integer): the sender's own position for the message. The receiver assigns
+  its own and ignores this one.
+
+**Receiver** (`GroupTextHandler.handle`, `group_handler.py:275-437`), in this order:
+
+1. **Held group.** No `group_id`, or a `group_id` the receiver holds no group for: dropped
+   before anything below runs, and counted (`GroupTextHandler.dropped_not_held`, with
+   counts per transport sender and per sender and group). Since the drop precedes any
+   signature check, its log line is a WARNING only on the first drop for a (sender, group)
+   and then on every 100th (`DROP_LOG_EVERY`), carrying the counts; DEBUG otherwise. A
+   sender that has had ten groups announced (`DROP_LOG_DISTINCT_GROUPS_PER_SENDER`) gets no more
+   first-drop WARNINGs, only one per 100 of its drops. The count tables keep at most 4096
+   entries each, dropping the oldest. The group id, chosen by the sender, is cut to its
+   first 20 characters as the sender's id is, both in the line and as the count key, so
+   ids that share those characters count as one group.
+   Nothing is verified, stored, relayed or shown, no folder is created, nobody is woken,
+   and nothing is answered. The test is the receiver's own record of the group, not the
+   id's spelling: no `group-` prefix is required (the prefix is how this implementation
+   makes ids, not a wire rule), and an id that names a 1:1 conversation is dropped like any
+   other unheld id. The membership test needs the author, so it is step 2's last part.
+2. **Author and verdict** (§4.2). Not all of `content_hash`, `signature`,
+   `signer_node_id` present, or a `preimage_version` the receiver cannot recompute:
+   `legacy`, and the author is the transport sender — unless the receiver's
+   `reject_unsigned` setting is on, in which case both are `rejected` (reasons
+   `unsigned` and `unknown_preimage`) and kept as rejected records, like any
+   refusal this step makes. `signer_node_id` differing from
+   `sender_node_id`, a recomputed hash differing from `content_hash`, or a signature that
+   fails or cannot be evaluated: `rejected`. No cached certificate for the signer:
+   `unverified`, author as claimed. Otherwise `verified`, author as claimed
+   (`_authenticate_author`, `group_handler.py:181-273`). `rejected`: the frame is dropped —
+   not stored in the history, not relayed, nothing is answered — and kept as a **rejected
+   record**: a red row in the chat at the record's own time with the text folded, and a row in
+   this node's rejected-records store (`<dpc home>/state/rejected_records.json`; rows past
+   the caps of 100 per delivering node and 1000 in all move to
+   `rejected_records.archive.jsonl`, nothing is deleted) naming the node that
+   delivered it, the claimed author, the reason, the id and the time. The
+   record's text never enters `message_history`, an export or an agent's prompt. Then the **member test**: an
+   author (any verdict but `rejected`) that is not on the receiver's `members` is refused
+   before steps 3-8: nothing is stored, relayed, shown or woken, and no dedup key is kept.
+   When the author is the transport sender it is answered `GROUP_ACCESS_DENIED` with reason
+   `not_a_member`; a relayed copy is dropped with a WARNING and the relaying member is told
+   nothing, since it is not the node refused. A relayed copy handed over by a member is kept
+   as a **rejected record**, reason `not_a_member`, naming the member that relayed it. An
+   `agents` entry is not membership: a removal keeps it so a re-add restores it, and nothing
+   writes one for a node outside `members`.
+   `unverified` where the author is not the transport sender: a `CERT_REQUEST` for the
+   author goes to the transport sender.
+3. **Blocked author.** When the author or the `agent_owner` is in `blocked_nodes`, the
+   message is stored and shown, but not relayed and it wakes nobody.
+4. **Duplicate.** A `group_id:message_id` already seen in this session, or already in the
+   group's history on disk: dropped without a trace. The session set holds at most 1000
+   keys; past that, the oldest half is dropped, in the order the keys were added
+   (`processed_message_ids.py`). An id already held with a different content — its text,
+   or its `content_hash` when both copies carry one — is not a duplicate: the arriving
+   copy is kept as a **rejected record**, reason `conflict`, the held copy is not touched,
+   and nothing is answered.
+5. **Relay.** Unless the author is blocked, the receiver forwards the
+   received payload **unchanged** as `GROUP_TEXT` to each member of its roster that is
+   connected, except itself and the author. The transport sender is not excluded;
+   a copy that returns is dropped by step 4.
+6. **Store.** The record is written to the group's history with the author, the signature
+   fields (not for `legacy`), and the `mention_depth` only where the signature covers it
+   (a `preimage_version` after v2). The sender's `msg_index` is replaced by the receiver's.
+   This happens before the UI event so the event can carry the number.
+7. **UI event** `group_text_received`, carrying the `verification` verdict.
+8. **Agent mentions** (§4.3), unless the author is blocked.
+
+**Reply:** none.
+
+**Not yet:** the roster the member test reads is unsigned (ADR-037 P1, membership as
+signed state, which ADR-038 answers and has not built), so a member whose copy is stale
+still stores and relays a removed node's post until the creator's roster reaches it. The
+history exchange (`GROUP_HISTORY_RESPONSE`, step 5) does not merge as new a record whose
+author is off the receiver's roster: with no removal time on the roster it cannot tell a
+former member's post from before its removal from one made after, so both are withheld,
+and records already held are kept.
+
+**Source:** `message_handlers/group_handler.py:169-437`; senders `service.py:6914-6996`
+(human), `7323-7476` (agent; `tool_calls` and `speed_summary` are removed from the copy
+sent to peers).
+
+---
+
+#### GROUP_HISTORY_STATUS
+
+Opens, answers and corrects a comparison of what two nodes hold of one group's history.
+
+**Format:**
+```json
+{
+  "command": "GROUP_HISTORY_STATUS",
+  "payload": {
+    "group_id": "group-0123456789ab",
+    "history_hash": "sha256:1a2b3c4d5e6f7a8b",
+    "message_count": 42,
+    "history_digest": {
+      "authors": {
+        "dpc-node-alice-123": {"count": 30, "digest": "sha256:1a2b3c4d5e6f7a8b"},
+        "dpc-node-bob-456": {"count": 12, "digest": "sha256:0f1e2d3c4b5a6978"}
+      },
+      "digest": "sha256:aabbccddeeff0011"
+    },
+    "live_history_boundary": null,
+    "digest_since": null,
+    "is_reply": true,
+    "is_correction": true
+  }
+}
+```
+
+**Fields** (built by one function, `history_status_for`, `conversation_monitor.py:280-308`):
+- `group_id` (string, required).
+- `history_hash` (string): `sha256:` and 16 hex characters of the sender's chain tip, or
+  `sha256:empty`. It depends on arrival order and on the reader, so two honest nodes seldom
+  agree on it; it is compared only when a digest is missing.
+- `message_count` (integer): the records in the sender's live history, whatever the window.
+  Informational.
+- `history_digest` (object): `authors`, a map from author node id to `{count, digest}`,
+  where `digest` is `sha256:` and 16 hex characters of the SHA-256 of that author's record
+  keys, sorted and joined with `|`; a record's key is its `content_hash`, or `id:<id>` when
+  it has none. `digest` is the same over the whole map; no receiver compares it. The digest
+  leaves out a record this node wrote about a peer's file, and every record dated before
+  the window `digest_since` names; a record with no readable timestamp stays in.
+- `live_history_boundary` (string or null): the sender's own boundary. Absent or null
+  means "I accept everything", and is never replaced by the moment a member joined.
+- `digest_since` (string or null): the window the digest covers, the later of the sender's
+  boundary and the peer's boundary when it knew it. A peer that predates the field sends
+  none and its digest covers its whole history.
+- `is_reply` (boolean, optional): `true` on every status sent in answer to one.
+- `is_correction` (boolean, optional): `true` on the one extra reply described below.
+
+**Sent:** unprompted by the initiating node on the on-connect exchange (step 2); by
+`add_group_member` to the node just added; by a node that has received `GROUP_CREATE`, or a
+`GROUP_SYNC` that left its history empty (both through `send_history_status`, which sends
+only while both nodes are on its roster, `group_handler.py:78-101`); and to every connected
+member by a node whose group history was just repaired from a split store
+(`knowledge_service.py:394`).
+
+**Receiver** (`GroupHistoryStatusHandler`, `group_handler.py:1123-1284`):
+
+1. **Gate.** The group is unknown or the sender is not on the roster: refused with
+   `GROUP_ACCESS_DENIED` before anything else is said (so a stranger is never told the
+   receiver's count or digest).
+2. **Window.** The sender's `live_history_boundary` is used only if it is a readable ISO 8601
+   moment not more than five minutes ahead of the receiver's clock; otherwise it is treated
+   as absent and a WARNING is written. The pair's window is the later of the receiver's own
+   boundary and that one. The receiver recomputes its own status over that window.
+3. **Reply.** A status that is not a reply is answered with the receiver's status over the
+   window, `is_reply: true`. A status that **is** a reply is answered only if the sender
+   named a `digest_since`, was not itself a correction, and the window differs from the
+   receiver's own boundary (this node opened the exchange and digested over its own boundary
+   alone, and the replier's boundary was the later one): one more status with `is_reply` and
+   `is_correction` both true. A correction is never answered.
+4. **Comparable?** A status with no `digest_since` key (an older peer) is compared over its
+   whole history. Otherwise it is compared only when its `digest_since` is the same moment
+   as the window; if not, nothing is compared and the exchange ends here, DEBUG logged.
+5. **Differences.** With a digest on both sides, the authors whose `{count, digest}` differ
+   (an author present on one side only differs) are collected. None: the histories agree
+   and the exchange ends. Authors off the receiver's roster are left out, INFO logged,
+   since their records would be withheld on arrival (`GROUP_HISTORY_RESPONSE` step 5) and
+   the request would repeat at every status; none left ends the exchange. Some: a
+   `GROUP_HISTORY_REQUEST` naming those authors, with `since` the window when there is
+   one. With a digest missing on either side, the
+   `history_hash` values are compared instead and a difference sends a request with no
+   `authors`.
+6. A request to the same peer for the same group over the same window that covers the same
+   authors and is still waiting for its answer suppresses a second one: two statuses cross
+   when both sides open the exchange.
+
+**Reply:** `GROUP_HISTORY_STATUS` (rule 3), then `GROUP_HISTORY_REQUEST` (rules 5 and 6),
+or `GROUP_ACCESS_DENIED` (rule 1).
+
+**Source:** `message_handlers/group_handler.py:1123-1284`;
+`conversation_monitor.py:183-308, 311-375`.
+
+---
+
+#### GROUP_HISTORY_REQUEST
+
+Asks a member for the records of a group that the asker lacks.
+
+**Format:**
+```json
+{
+  "command": "GROUP_HISTORY_REQUEST",
+  "payload": {
+    "group_id": "group-0123456789ab",
+    "request_id": "1f2e3d4c",
+    "authors": ["dpc-node-bob-456"],
+    "since": "2026-11-10T08:00:00+00:00"
+  }
+}
+```
+
+**Fields:**
+- `group_id` (string, required).
+- `request_id` (string, sent): 8 hex characters; echoed in the answer. The asker records
+  `(peer, group, request_id)` as outstanding when it sends.
+- `authors` (array of node ids, optional): limit the answer to records whose
+  `sender_node_id` is in it. Absent: every author. An **empty** array: nothing.
+- `content_hashes` (array of strings, optional): exact records by `content_hash`, which
+  wins over `authors`. Used by a voter on a knowledge commit that lacks records of the
+  proposal's extraction window, which sends it **instead of** `authors` and `since`
+  (`knowledge_service.py:912-918`). An empty array: nothing.
+- `since` (string, optional): the pair's window. Records dated earlier are not sent. Ignored
+  if not a string. Absent from a peer that predates it.
+
+**Receiver** (`group_handler.py:864-944`):
+
+1. **Gate.** The group is unknown or the sender is not on the roster: `GROUP_ACCESS_DENIED`
+   (the same words for both cases), and nothing else. The receiver's own membership is not
+   asked: a node that has been removed still answers the members that remain.
+2. The receiver loads the group's history (from disk if no monitor is loaded) and exports
+   it as described under `GROUP_HISTORY_RESPONSE`, filtered by `content_hashes`, else by
+   `authors`, then by `since`.
+
+**Reply:** `GROUP_HISTORY_RESPONSE`, always, even with an empty `history`.
+
+**Source:** `message_handlers/group_handler.py:864-944`;
+`conversation_monitor.py:2944-3050`.
+
+---
+
+#### GROUP_HISTORY_RESPONSE
+
+The records a `GROUP_HISTORY_REQUEST` asked for.
+
+**Format:**
+```json
+{
+  "command": "GROUP_HISTORY_RESPONSE",
+  "payload": {
+    "group_id": "group-0123456789ab",
+    "request_id": "1f2e3d4c",
+    "authors": ["dpc-node-bob-456"],
+    "history": [
+      {
+        "id": "c0ffee00-0000-4000-8000-000000000000",
+        "role": "peer",
+        "content": "Hello",
+        "timestamp": "2026-11-12T10:00:00.000000+00:00",
+        "sender_node_id": "dpc-node-bob-456",
+        "sender_name": "Bob",
+        "sender_type": "human",
+        "content_hash": "…",
+        "signature": "base64…",
+        "signer_node_id": "dpc-node-bob-456",
+        "preimage_version": "dptp-msg-v3"
+      }
+    ]
+  }
+}
+```
+
+**Fields:**
+- `group_id` (string, required).
+- `history` (array, required): records, oldest first as the sender holds them. Each has
+  `id`, `role` and `content`; `timestamp` only when the record has one (a missing value is
+  never replaced by "now", because the signature covers it); `attachments` when present;
+  `sender_node_id`, `sender_name`, `sender_type`, `agent_owner`, `isAgent`, `mention_depth`
+  when present; and, only when the record's `preimage_version` is one the sender can still
+  build, `content_hash`, `signature`, `signer_node_id`, `preimage_version`,
+  `tool_calls_digest`. Not sent: `tool_calls` (the digest stands for them), `msg_index` and
+  `chain_hash` (they describe one node's copy), and any record a node wrote about a peer's
+  file, which every receiver would refuse. `role` is the sender's view, differs by reader
+  and is not signed.
+- `request_id` (string): echoed from the request when it had one.
+- `authors` (array): echoed, when the request limited the answer to authors, so a short
+  answer can be told from a short history.
+- `content_hashes` (array): echoed, when the request carried it.
+
+**Receiver** (`group_handler.py:947-1120`), in this order:
+
+1. **Gate.** The group is unknown or the sender is not on the roster: discarded with a
+   WARNING, with no `GROUP_ACCESS_DENIED`, since that would answer a frame nobody asked
+   for.
+2. **Claim.** The answer must match a question this node asked: with a `request_id`, the
+   exact `(sender, group, request_id)`, which is consumed; without one (an older peer), any
+   outstanding question to that sender about that group, which is consumed. No match:
+   discarded as unsolicited. Outstanding questions are dropped when the peer disconnects.
+3. A deferred knowledge-commit vote waiting on records of this group is re-tried after every
+   answer that passes step 2, including an empty one.
+4. An empty `history` stops here.
+5. **Authors off the roster.** A record whose `sender_node_id` is not on the receiver's
+   current `members`, and whose `id` the receiver does not already hold, is withheld: not
+   merged, not shown, never woken, one WARNING per answer naming the authors. Records
+   already held stay; a record naming no author is left to the merge. This also withholds
+   a former member's legitimate post from before its removal that the receiver never got,
+   because the roster records no removal time (ADR-037 P1). If nothing is left, the
+   exchange stops here.
+6. **Merge** (`merge_history`, `conversation_monitor.py:4072-4160`), record by record:
+   - A record with all three of `content_hash`, `signature`, `signer_node_id` and a known
+     `preimage_version` is checked: the hash is recomputed over the **receiver's own** name
+     for the group, never one read from the record; `signer_node_id` must equal
+     `sender_node_id`; the signature is verified. A mismatch or a bad signature: refused
+     (and listed in `last_merge_rejected`). Kept as a **rejected record** too, arrived `sync`.
+     No cached certificate: kept as `unverified`.
+   - A record without a signature, or signed over a preimage the receiver cannot
+     recompute: kept as `legacy`, or refused when the setting `reject_unsigned` is on.
+     A refused one is kept as a **rejected record**, reason `unsigned` or `unknown_preimage`.
+   - The record's `verification` field, if any, is overwritten. The receiver writes it.
+   - A record dated before the receiver's own live-history boundary goes to the receiver's
+     archive, not its live history.
+   - A record whose `id` the receiver already holds is not added; the first copy stands.
+     When the arriving copy's content differs from the one held, it is kept as a
+     **rejected record**, reason `conflict`, and the held copy is not touched.
+   - A record that matches a note the receiver wrote about the same file replaces the note.
+   - Added records are re-chained for this node and the history is put back into time
+     order.
+7. The UI is told (`group_history_synced`).
+8. Each added record that names an agent is routed as a live mention would be (§4.3), once,
+   and only within one hour of the record's own timestamp, and only while its author is on
+   the roster.
+
+**Reply:** none.
+
+**Source:** `message_handlers/group_handler.py:947-1120`;
+`message_handlers/chat_history_handlers.py:8-54` (the registry);
+`conversation_monitor.py:3953-4010, 4072-4160`.
+
+---
+
+#### GROUP_ACCESS_DENIED
+
+The one spoken refusal: "I do not hold that group, or you are not in it."
+
+**Format:**
+```json
+{
+  "command": "GROUP_ACCESS_DENIED",
+  "payload": { "group_id": "group-0123456789ab", "reason": "not_a_member" }
+}
+```
+
+**Fields:**
+- `group_id` (string): the group the refused request named.
+- `reason` (string): always `"not_a_member"`, for an unknown group and for a sender outside
+  the roster alike. One answer for both is deliberate: two answers would let a stranger walk
+  group ids and learn which this node holds.
+
+**Sent** by a node that receives a `GROUP_HISTORY_REQUEST`, a `GROUP_HISTORY_STATUS`, or a
+`REQUEST_CHAT_HISTORY` for a `group-` conversation from a node that fails the roster gate,
+once per refused frame (`message_handlers/group_access.py:34-62`). A removed member is not
+told it was removed; this refusal is how it finds out. `GROUP_SYNC` and `GROUP_TEXT` are
+not answered with it.
+
+**Receiver** (`group_handler.py:1351-1388`): remembers `(sender, group_id)` for the rest of
+the session so the on-connect exchange stops asking that peer about that group, and tells the
+UI (`group_access_denied`). It erases nothing: a peer cannot delete a group from another
+node by saying no. The memory is cleared when the same peer later sends a `GROUP_SYNC` that
+applies and lists the receiver. A frame without `group_id` is only logged.
+
+**Reply:** none.
+
+**Source:** `message_handlers/group_access.py:1-62`;
+`message_handlers/group_handler.py:1351-1388`; `service.py:6008-6014`.
+
+---
+
+### 3.19 Remote Music (v1.19, v1.20, v1.21)
+
+A peer runs its music jobs on its own node and may call another node's music engines one
+step at a time (ADR-054). v1.19 carries the capability probe: which steps the other node
+shares with this one. v1.20 adds one call end to end (below); v1.21 lets the peer cancel it,
+holds an output the peer did not take, and answers a repeated request from its call. The other
+steps are later versions.
+
+#### MUSIC_CAPABILITIES_REQUEST
+
+Asks the peer which music steps it shares with the sender.
+
+**Format:**
+```json
+{
+  "command": "MUSIC_CAPABILITIES_REQUEST",
+  "payload": {
+    "request_id": "550e8400-e29b-41d4-a716-446655440000"
+  }
+}
+```
+
+**Fields:**
+- `request_id` (string, required): minted by the sender, copied into the response.
+
+**Receiver:** answers only a peer whose key is proved on this connection (direct TLS,
+ADR-041 D2), before it reads any rule; otherwise `identity_unproved`. Then the
+`privacy_rules.json` `music` section: `enabled`, and the sender in `allow_nodes` or in a
+group of `allow_groups`; a node in `blocked_nodes` is refused whatever the lists say. A
+peer not admitted gets `not_allowed`, with the same text whether the section is off, the
+peer is not listed or it is blocked.
+
+**Response:** MUSIC_CAPABILITIES_RESPONSE
+
+---
+
+#### MUSIC_CAPABILITIES_RESPONSE
+
+**Success Format:**
+```json
+{
+  "command": "MUSIC_CAPABILITIES_RESPONSE",
+  "payload": {
+    "request_id": "550e8400-e29b-41d4-a716-446655440000",
+    "status": "success",
+    "steps": {
+      "yue2.synth": {"status": "shared", "state": "stopped"},
+      "acestep.generate": {"status": "unavailable", "state": "not_installed"},
+      "describe": {"status": "not_shared"}
+    },
+    "adapters": [{"name": "voice-a", "kind": "voice", "note": "..."}]
+  }
+}
+```
+
+**Error Format:**
+```json
+{
+  "command": "MUSIC_CAPABILITIES_RESPONSE",
+  "payload": {
+    "request_id": "550e8400-e29b-41d4-a716-446655440000",
+    "status": "error",
+    "error": "Access denied: this node does not share music with you",
+    "code": "not_allowed"
+  }
+}
+```
+
+**Fields (Success):**
+- `steps` (object, required): one entry per step the sender knows, keyed by the call kind:
+  `acestep.generate`, `acestep.cover`, `acestep.repaint`, `yue2.synth`, `yue2.transcribe`,
+  `yue2.tokenize`, `describe`, `judge`. Each is `{status}`, one of `shared`, `not_shared`
+  (the owner does not share it: the same answer whether its model exists or not) and
+  `unavailable` (shared, but its model cannot run now), and, for a shared engine step,
+  `state`, the engine status word (`not_built`, `not_installed`, `stopped`, `starting`,
+  `running`, `error`). Nothing else: no path, port, process id, alias or holder of the GPU.
+- `adapters` (array, required): the YuE2 adapters the owner shares and has, each
+  `{name, kind}` (`kind` is `voice`, `instrumental` or `other`), and `note` on a voice
+  adapter ("for local listening only"). Empty when no YuE2 step is shared.
+
+**Fields (Error):** `request_id`, `status` `"error"`, `error` (text), `code`
+(`identity_unproved` or `not_allowed`; absent when the report could not be built).
+
+**Receiver of the response:** keeps it only as the answer to a request it sent to that
+peer, takes only the known steps and words (an unknown step is dropped, an unknown status
+reads `not_shared`), and drops a kept report on a refusal.
+
+**Older nodes:** a v1.18 node logs the request as an unknown command and does not answer;
+the sender gives up after its timeout (10 s by default) and shows no steps for that node.
+
+**Source:** `dpc_protocol/protocol.py` (`create_music_capabilities_*`);
+`p2p_coordinator.py` (`handle_music_capabilities_request`, `_response`);
+`music/capabilities.py` (`peer_report`, `normalize_peer_report`, `merge_peer_reports`);
+`firewall.py` (`can_request_music`).
+
+---
+
+#### One music call (v1.20)
+
+A peer's job runs on the peer; one of its model-backed steps is one call to the owner's node
+(ADR-054 S2). v1.20 carries one call end to end, for the step `yue2.synth` only: the request,
+its status, the output's passport and media, and the peer's acknowledgement. v1.21 adds the
+cancel, the hold and the repeated request (below); the other steps are a later version.
+
+```
+peer                                   owner
+ | MUSIC_CALL_REQUEST ------------------> |  proof, music section, free card, one call per peer, typed rebuild
+ | <------------------- MUSIC_CALL_STATUS |  running (or not_allowed / busy / failed, and the call ends)
+ | <------------------- MUSIC_CALL_RESULT |  passport + media {media_id, bytes, sha256, chunks}
+ | <-------------- MUSIC_MEDIA_CHUNK x N  |  data lane, never a chat line
+ | MUSIC_CALL_ACK ----------------------> |  received: the owner deletes its copy; else it is held (v1.21)
+```
+
+#### MUSIC_CALL_REQUEST
+
+```json
+{
+  "command": "MUSIC_CALL_REQUEST",
+  "payload": {
+    "request_id": "550e8400-e29b-41d4-a716-446655440000",
+    "kind": "yue2.synth",
+    "params": {"engine": "yue2", "lyrics": null, "style": "warm lo-fi piano", "duration_s": 60,
+               "backbone": "stock", "cot": "full",
+               "adapters": [{"name": "YuE2-instrumental-cot-full-loras", "music": 1.0, "sound": 1.0}]},
+    "seed": 123456,
+    "variant": 1
+  }
+}
+```
+
+**Fields:**
+- `request_id` (string, required, at most 128 characters): minted by the peer; every later
+  message of the call carries it.
+- `kind` (string, required): the call kind, one of the steps of §3.19's report; v1.20 runs
+  `yue2.synth`.
+- `params` (object, required): the job's typed params, only `engine` (`yue2`), `lyrics` (text,
+  or null for an instrumental), `style`, `duration_s`, `backbone`, `cot`, `adapters`
+  (`[{name, music, sound}]`). Never an engine body, a model file, a step count or a batch size:
+  the owner checks the params with its own rules and builds the engine request itself.
+- `seed` (integer, required): the job's seed; `variant` (integer, required, 1-4): the variant
+  this call makes. The engine runs on the variant's seed, `seed + variant - 1`.
+
+**Receiver (the owner), in this order:** the key proved on this connection (direct TLS),
+before any rule is read, else `not_allowed` with `code` `identity_unproved`; the
+`privacy_rules.json` `music` section admits the sender for this step and every named adapter
+(`blocked_nodes` wins), else `not_allowed` with `code` `not_allowed`, the same words whatever
+the reason; the GPU card free for a guest: no owner's music job queued or running and nothing
+of the owner holding or waiting for the card (an idle holder only on the terms a peer may swap
+it), else `busy` at once with "the owner's GPU is busy, try again later" (the call never waits
+in the card queue); no other call of this sender in flight, else `busy`; then the params,
+else `failed` with `class` `invalid_params`. The call runs under the owner's card lease as a
+peer's request, bounded by `music.peer_wait_s` (default 1800 s). The owner logs no lyrics, style
+or params and keeps no job or take of the call.
+
+**The same `request_id` again (v1.21):** checked after the proof and the `music` section (the
+permission is read again every time) and before the free card. The owner keeps each call it
+admitted by sender and `request_id` while it runs and, once it ends, for `[music]
+peer_result_hold_h` hours (default 24): an output the peer did not take (no ACK, `rejected`, the
+send failed, the peer gone) and a `failed` status, with its class and words. A repeated request
+for a call still running answers `running` and starts nothing; for a done call the owner sends
+MUSIC_CALL_RESULT and the chunks again from the first (the same `media`), with no engine and no
+second usage row; for a failed call the same `failed` status. The engine never runs twice for one
+`request_id`. A call the owner's restart cut is `failed` with `class` `owner_restarted`, never run
+again; a done output survives the restart and is served. A call past its hold, or taken (ACK
+`received`) or cancelled, is forgotten: the same `request_id` then is a new call. A peer that
+leaves while its call waits for the card drops the call; once the engine runs, the call finishes
+and its output is held. **The peer**, when the owner disconnects during a call, waits within its
+own bound and, once the owner is back on a proved key, sends the same MUSIC_CALL_REQUEST again
+(same `request_id`, `kind`, `params`, `seed`, `variant`), dropping whatever of the output had
+arrived: a transfer cut part-way is fetched again from the start.
+
+---
+
+#### MUSIC_CALL_STATUS
+
+```json
+{"command": "MUSIC_CALL_STATUS",
+ "payload": {"request_id": "550e8400-...", "status": "busy",
+             "error": "the owner's GPU is busy, try again later"}}
+```
+
+**Fields:** `request_id`; `status`: `running` (admitted; the output follows), or one that ends
+the call: `not_allowed` (with `code`: `identity_unproved` or `not_allowed`), `busy`, `failed`
+(with `class`: `not_shared`, `invalid_params`, `engine_failed`, `timed_out`, `privacy_check`,
+`cancelled_by_owner`: the owner's Stop or the owner's own job took the engine, a retry may pass;
+`owner_restarted`: the owner's node shut down under the call, a retry may pass once it is back);
+`running` is sent once the owner's card is held for the call, and an engine start the owner's
+machine cannot afford now (not enough free memory, the card taken) answers `busy`;
+`error` (text, never an engine's own message, path or log tail).
+
+---
+
+#### MUSIC_CALL_RESULT
+
+```json
+{"command": "MUSIC_CALL_RESULT",
+ "payload": {"request_id": "550e8400-...",
+             "passport": {"engine": "yue2.cpp", "engine_version": "...", "models": [...],
+                          "adapters": [...], "device": {...}, "engine_output": {...},
+                          "licence": {"key": "...", "non_commercial": true, "components": [...]},
+                          "sent": {...}, "replay": {...}, "lm_seed": 123456, "backbone": "stock"},
+             "media": {"media_id": "9f1c...", "format": "wav", "bytes": 5760044,
+                       "sha256": "sha256:...", "chunk_bytes": 262144, "chunks": 22}}}
+```
+
+**Fields:** `passport`: built from a whitelist (names and hashes, no path, process id, port or
+holder) and checked for private data before it is sent; `licence` is the owner's reading by its
+own table. `media`: the output as the engine wrote it (`format` `wav`, wav24), its size, the
+sha256 of those bytes (the passport's `engine_output.sha256`), and how it is cut.
+
+**Receiver (the peer):** takes it only as the answer to its own call to that node (once per
+delivery; a delivery after the peer asked again is taken afresh), refuses a
+passport over the provenance size cap or one that fails its own privacy check, and media out of
+bounds (over 256 MiB, a chunk count that does not match), answering MUSIC_CALL_ACK `rejected`.
+It computes the take's licence from its own table and the names in the passport; the owner's
+`licence` is kept beside it as `asserted_by`, never used as the licence.
+
+---
+
+#### MUSIC_MEDIA_CHUNK
+
+```json
+{"command": "MUSIC_MEDIA_CHUNK",
+ "payload": {"request_id": "550e8400-...", "media_id": "9f1c...", "index": 0, "data": "UklGR..."}}
+```
+
+**Fields:** `index` (0-based); `data`: base64 of `chunk_bytes` bytes (the last chunk the rest).
+Sent on the data lane behind chat; no chat history line is written on either side. A chunk out
+of range, repeated or of the wrong length is ignored or ends the call (`rejected`).
+
+---
+
+#### MUSIC_CALL_ACK
+
+```json
+{"command": "MUSIC_CALL_ACK",
+ "payload": {"request_id": "550e8400-...", "media_id": "9f1c...", "status": "received",
+             "sha256": "sha256:..."}}
+```
+
+**Fields:** `status`: `received` (the bytes match `media.sha256`) or `rejected`; `sha256`: what the
+peer computed. **Receiver (the owner):** only from a proved key, only for that sender's own call.
+On `received` the owner deletes its copy. On `rejected`, when the send fails, or when no ACK
+arrives within 120 s, v1.21 holds the output for `peer_result_hold_h` and sends it again to a
+repeated request (above); a v1.20 owner deleted it in every case.
+
+**Older nodes:** a v1.19 node logs MUSIC_CALL_REQUEST as an unknown command and does not answer; the
+peer's call ends at its own bound.
+
+#### MUSIC_CALL_CANCEL (v1.21)
+
+```json
+{"command": "MUSIC_CALL_CANCEL", "payload": {"request_id": "550e8400-..."}}
+```
+
+**Sender (the peer):** when it gives up a call the owner has not answered for good: the person
+cancelled the job, or the peer's own bound (`peer_wait_s` of its side) passed. Not sent when the
+connection is gone. **Receiver (the owner):** only from a proved key, only for that sender's own
+call; the engine job is cancelled at the call's next check (about every half second), no status
+is sent, an ACK it waits for ends as refused, and its copy is deleted; a cancel for a held call
+deletes it. A cancel for another call, or for a call the owner no longer has, is ignored. **Older nodes:** a v1.20 node logs it as an unknown command and the
+call runs to its end; its output then waits 120 s for an ACK that does not come.
+
+**Source:** `dpc_protocol/protocol.py` (`create_music_call_*`, `create_music_media_chunk`);
+`p2p_coordinator.py` (`handle_music_call_request`, `_serve_music_call`, `handle_music_call_ack`,
+`request_music_call`, `handle_music_call_status`, `handle_music_call_result`,
+`handle_music_media_chunk`); `music/peer_calls.py` (the rebuild, the run, the door's folder);
+`music/remote_engine.py` (the peer's side); `managers/card_lease.py`
+(`why_a_peer_may_not_have_the_card`).
+
+---
+
 ## 4. Node Identity System
 
 ### Node ID Format
@@ -2201,9 +4059,10 @@ authority participates.
 A message signature covers a **canonical preimage**, never the message dict
 and never a locally rebuilt string.
 
-**Version tag:** `dptp-msg-v2` (constant `PREIMAGE_VERSION`). `dptp-msg-v1` remains
-readable for good — a verifier builds the preimage for the version the record
-declares, never for the one it happens to run (`LEGACY_PREIMAGE_VERSIONS`).
+**Version tag:** `dptp-msg-v3` (constant `PREIMAGE_VERSION`, v1.10). `dptp-msg-v2`
+and `dptp-msg-v1` remain readable for good — a verifier builds the preimage for
+the version the record declares, never for the one it happens to run
+(`LEGACY_PREIMAGE_VERSIONS`). A record with no version tag is read as v1.
 
 **Covered fields, in this order — the order is part of the format:**
 
@@ -2218,7 +4077,10 @@ declares, never for the one it happens to run (`LEGACY_PREIMAGE_VERSIONS`).
 | 7 | `agent_owner` | not an agent message |
 | 8 | `timestamp`, canonicalised | absent |
 | 9 | `content` | empty message |
-| 10 | **v2:** `sha256` of the canonical JSON of `tool_calls`, hex — **v1:** that JSON itself | no tool calls (both spell it as empty) |
+| 10 | **v2, v3:** `sha256` of the canonical JSON of `tool_calls`, hex — **v1:** that JSON itself | no tool calls (all spell it as empty) |
+| 11 | **v3 only:** `mention_depth` in decimal (§4.3) | 0 or absent — the two are the same value and hash the same |
+
+v1 and v2 end at field 10; v3 appends field 11 and changes nothing before it.
 
 **Why the digest (ADR-042).** A verifier has to hold every field it checks, so
 covering the calls themselves meant shipping them: an agent's tool inputs, full
@@ -2235,7 +4097,7 @@ digest and never the calls.
 `<byte-length>":"<bytes>`, concatenated in the order above:
 
 ```
-11:dptp-msg-v2 21:group-b88b65076b85 36:c0ffee00-… …
+11:dptp-msg-v3 21:group-b88b65076b85 36:c0ffee00-… …
 ```
 (spaces shown for readability only; the wire form has none)
 
@@ -2280,6 +4142,13 @@ Every arriving record leaves verification carrying exactly one verdict:
 | `legacy` | no signature this receiver can recompute — fields absent, or a `PREIMAGE_VERSION` it does not implement |
 | `rejected` | a signature is present and wrong: hash mismatch, signer ≠ sender, or a failed check |
 
+A `signer_node_id` (or a vote's, a commit's, a file description's author) that is not
+exactly `dpc-node-` and 32 lowercase hex characters, the shape `generate_node_id` writes,
+is `rejected` before any certificate is looked up (v1.17): the id names the certificate
+file, and `dpc-node-<victim>/../dpc-node-<attacker>` or an upper-case copy of an id
+would load another node's certificate on Windows and macOS. A CERT_REQUEST for such an
+id is not answered.
+
 **Rules that follow, and none of them is optional:**
 
 1. **The verdict is the receiver's.** A `verification` field arriving on the
@@ -2295,7 +4164,10 @@ Every arriving record leaves verification carrying exactly one verdict:
    that is the reason to be able to refuse `legacy` at all.
 4. **An unimplementable `PREIMAGE_VERSION` is `legacy`, not `rejected`.** That
    is what a node one version ahead looks like; refusing it is an outage, not a
-   security decision.
+   security decision. The `reject_unsigned` gate, where the implementation has
+   one, refuses it when on all the same — as it refuses a record with no
+   signature — and keeps it as a rejected record; the verdict stays `legacy`
+   wherever the gate is off.
 5. **`conversation_id` is recomputed from the receiver's own state**, never
    read from the message — otherwise a record signed for one room verifies in
    another. In a 1:1 conversation the two sides do not agree on the name: each
@@ -2307,6 +4179,156 @@ Every arriving record leaves verification carrying exactly one verdict:
 
 **Implementation:** `conversation_monitor._verify_incoming`,
 `message_handlers/group_handler._authenticate_author`
+
+### 4.3 Agent mentions across nodes
+
+An `@Name` in a group post wakes the named agent (docs/GROUP_CHAT.md — Mention
+routing). Inside one node an agent's post may wake another agent; across nodes
+an agent's post may wake one agent on the receiving node, and the post that
+agent writes may not wake anyone on another node again — **depth 1** (Mike's
+call, 2026-10-20).
+
+**`mention_depth`** (integer, optional, on a `GROUP_TEXT` with
+`sender_type: "agent"`): how many cross-node agent mentions stand behind the
+post. Absent means 0, and a sender writes it only when it is 1 or more. It is
+field 11 of the `dptp-msg-v3` preimage (§4.1), so a relay cannot lower it.
+
+**Counting.**
+
+| The post | Its `mention_depth` |
+|---|---|
+| a human's post | 0 (never carried) |
+| an agent's reply to a run woken by a human's post, local or from a peer | 0 |
+| an agent's reply to a run woken by an agent post from **this** node | that post's depth — a hop inside one node does not count |
+| an agent's reply to a run woken by an agent post from **another** node | that post's depth + 1 |
+
+**Receiving rule.** On a `GROUP_TEXT` from another node:
+
+1. A human's post routes as before.
+2. An agent's post that is `verified` (§4.2) over `dptp-msg-v3` or later is an
+   agent's post because its signed `sender_type` says `agent`; the unsigned
+   `is_agent` is not read. It may wake an agent on this node only while its
+   signed `mention_depth` is below **1** (`CROSS_NODE_MENTION_DEPTH_LIMIT`). A
+   `mention_depth` that is not a whole number >= 0 (`0.5`, `"0"`, `true`) wakes
+   nobody; it is not rounded.
+3. An agent's post signed over v1 or v2, `unverified`, or `legacy` wakes
+   nobody — either `is_agent` or `sender_type: "agent"` is enough — which is
+   the rule every node followed before v1.10. An older peer's agent therefore
+   still reaches no agent across nodes.
+4. An agent's post never expands `@all`, and an agent named like the sender is
+   not woken by it — the send path's two rules, applied on receipt too.
+5. Code is removed before mentions are parsed, fenced and inline alike, as on
+   the send path.
+
+**Worked chain.** A human on node 1 asks `@A` (node 1); A's reply, depth 0,
+names `@B` (node 2); node 2 wakes B. B's reply carries depth 1 and names `@A`;
+node 1 receives an agent post at depth 1 and wakes nobody. A human on node 2
+asking `@A` gives the same chain: the human's post wakes A at 0, A's reply wakes
+B, B's reply stops.
+
+**External agents.** An external agent (`ext:` tag, the Claude Code bridge)
+posts through `send_group_agent_message` and is counted by the same table. The
+node's local `cc_group_mention` event carries `mention_depth`: the depth the
+woken agent's reply carries, the value an embedded agent woken by the same post
+is given. The bridge prints it as `[--mention-depth N]`, and its history
+view marks an agent's post with the `N` a reply to it carries — one deeper for
+a post from another node even where the node would have woken nobody, the
+direction that stops a chain. The bridge carries the number itself: it
+remembers, per group and tag, the largest `N` it printed for a mention of its
+own tag within the last hour (by the mention's time), the next post it sends
+there carries it and consumes it, and `--mention-depth N` overrides it, 0
+included. The bound therefore no longer rests on the caller passing the number
+on; it is lost only to a send more than an hour after the mention.
+
+**Not bounded here.** A `check_back` result and a morning brief carry 0.
+Agent-to-agent mentions inside one node have no bound of their own.
+
+**Implementation:** `message_handlers/group_handler.signed_mention_depth`,
+`GroupTextHandler._handle_agent_mentions`, `service.send_group_agent_message`,
+`cc_group_chat_bridge.py` (`--mention-depth`, `_reply_mention_depth`,
+`_remember_reply_depth`, `_depth_for_send`)
+
+### 4.4 File description signing
+
+A file's author binds what the file is to its key (ADR-047 phase 1), so a relay or a
+second holder cannot serve other bytes under its name, nor the right bytes under
+another name or MIME type. The description travels as `file_description` on
+FILE_OFFER (§3.11); the names below are proposals pending Mike.
+
+**Version tag:** `dptp-file-v1` (constant `FILE_PREIMAGE_VERSION`), field 1, for the
+reason the HELLO preimage has one: `node.key` signs messages, votes, gossip, commits,
+HELLOs and files, and the tag keeps a file signature from standing for any of them.
+
+**Covered fields, in this order, in the §4.1 encoding (`<byte-length>":"<bytes>`):**
+
+| # | Field |
+|---|---|
+| 1 | `dptp-file-v1` |
+| 2 | `conversation_id`: the `group_id`; for a one-to-one file, the recipient's `node_id`. Never on the wire |
+| 3 | `message_id`: the author's record id |
+| 4 | `sender_node_id`: the author |
+| 5 | `size_bytes`, decimal |
+| 6 | `chunk_size` of the description, decimal (the frozen table below) |
+| 7 | `hash`: SHA-256 of the file, lowercase hex, no `sha256:` prefix |
+| 8 | `chunks_hash`: SHA-256 of the 32-byte SHA-256 digests of every `chunk_size` slice, in order |
+| 9 | `filename`: the author's name, as carried on the offer, never re-read from a disk |
+| 10 | `mime_type` |
+
+**The description chunk size is frozen for `dptp-file-v1`.** `chunk_size` is the
+file's size alone run through this table: 64 KiB up to 100 MiB, 1 MiB up to 1 GiB,
+4 MiB above, then raised to the smallest power of two that keeps the file within 2^17
+chunks. A receiver refuses a description whose `chunk_size` is not the table's for its
+`size_bytes`, so the table is part of the acceptance rule: changing it would have
+every node built before the change reject every description built after it. A
+different table needs a new version tag. The wire `chunk_size` of FILE_OFFER is not
+bound by it (§3.11).
+
+`created_at` is not covered: the record's own signed timestamp dates the file, and the
+content never changes, so there is no freshness to check; replay into another chat is
+blocked by fields 2 and 3 (M1, pending Mike). The preimage is UTF-8, decimal integers
+and lowercase hex: no locale and no timestamp, so it is the same bytes on Windows,
+Linux and macOS (a macOS NFD name or a trailing dot Windows drops never reaches it,
+since the name is the author's string).
+
+**Signature.** `file_content_hash = SHA256(preimage)` as lowercase hex;
+`file_signature = RSA-PSS(SHA256, MAX_LENGTH salt)` over that hex string by the
+author's key (`CommitSigner.sign_commit`), the §4.1 call.
+
+**Verdicts on receipt** (the §4.2 words, the receiver's own, never read off the wire):
+
+| Verdict | When |
+|---|---|
+| `verified` | the signature checks against the cached certificate of `sender_node_id`, for the conversation the receiver works out itself, and the offer's name, size, hash, MIME type (and a group offer's identity) are the described ones |
+| `unverified` | all of that, except that no certificate for `sender_node_id` is cached: CERT_REQUEST to the hop; checked again when the file is complete |
+| `legacy` | no description, or a `file_preimage_version` the receiver does not implement |
+| `rejected` | anything else, a `chunk_size` other than the rule's for `size_bytes` and an author that is not a node id included: FILE_CANCEL `file_signature_rejected` |
+
+**The conversation is the receiver's.** A group file is checked against the group the
+offer came for. A one-to-one file was signed for its recipient: a node that receives
+it from its author checks it against its own `node_id`, and an author that gets its own
+file back (FILE_REQUEST) against the other party's; a one-to-one description whose
+author is neither party is another chat's and rejected.
+
+**What a verified description gives today.** The bytes are bound to it whatever
+`verify_hash` says, and its `chunks_hash` is recomputed at the end. The per-chunk
+digests are computed in the same single read as the file's SHA-256, with a rolling
+digest, so any wire chunk (a pinned 65537 included) gives the same `chunks_hash`. Later
+phases fetch the digest list itself from any holder and check it against
+`chunks_hash`; this version does not send the list.
+
+**Storage.** The author's record keeps the description on its attachment as
+`file_description`; so does a receiver's, when it is not rejected and names that record
+(its author and its `message_id`; in a one-to-one chat, its author). The receiver's
+verdict is the local field `file_verdict`, dropped on history import and computed
+again on use. History sync ships attachments whole, so a member that synced a record
+holds its author's description before it asks for the file; an imported description
+that is not the record's, or whose signature fails, is dropped.
+
+**Implementation:** `dpc-protocol/dpc_protocol/message_signing.py` (`file_preimage`,
+`file_content_hash`), `dpc_client_core/signing.py` (`sign_file_description`,
+`file_description_verdict`, `file_conversation_id`),
+`managers/file_transfer_manager.py` (`offer_file_description`, the finalize checks),
+`message_handlers/file_offer_handler.py`, `managers/file_request.py`
 
 ## 5. Connection Flow
 
@@ -2458,7 +4480,7 @@ Every arriving record leaves verification carrying exactly one verdict:
 ### Attack Mitigation
 
 - **Message Flooding**: Implementations should rate-limit incoming messages
-- **Resource Exhaustion**: Limit maximum payload size, enforce timeouts — §2 states the cap; the reference listener also bounds its wait for HELLO after the challenge (`[connection] hello_timeout`) and counts connections still before `HELLO_ACK` per address (`max_pending_hellos_per_ip`), since a peer that never finishes a HELLO never fails one
+- **Resource Exhaustion**: Limit maximum payload size, enforce timeouts — §2 states the cap; the reference listener also bounds its TLS handshake and its wait for HELLO after the challenge by one clock (`[connection] hello_timeout`) and counts connections still before `HELLO_ACK` per address (`max_pending_hellos_per_ip`), since a peer that never finishes a HELLO never fails one
 - **MITM Attacks**: Certificate pinning on first connection (TOFU - Trust On First Use)
 - **Gossip Attacks**:
   - Message replay prevention via vector clocks and message IDs
@@ -2529,7 +4551,254 @@ DPTP is designed to be extensible. New commands can be added by:
 
 ## 9. Changelog
 
+### v1.21 (December 2026)
+- **§3.19 MUSIC_CALL_CANCEL** (ADR-054 S3) — the peer gives up its call (a cancelled job, its own
+  bound); the owner stops the engine's work for it. `running` is sent once the owner's card is
+  held, an engine start the owner cannot afford now answers `busy`, and a call stopped while the
+  owner shuts down fails with class `owner_restarted`. **Additive:** an older owner ignores the
+  cancel and finishes the call.
+- **§3.19 the same `request_id` again** (ADR-054 S3) — the owner keeps each admitted call by sender
+  and `request_id`, and holds an output not taken and a failure for `[music] peer_result_hold_h`
+  (24 h): a repeated request answers `running`, sends the output again from the first chunk, or
+  repeats the failure, and never runs the engine twice; a call cut by the owner's restart is
+  `failed` `owner_restarted`. Once the engine runs, a peer that leaves no longer stops the call.
+  The peer, when the owner disconnects mid-call, asks again with the same request once the owner
+  is back, and fetches the output from the start. **Additive:** a v1.20 owner runs a repeated
+  request as a new call (it kept nothing), and a v1.20 peer gives up when the owner disconnects.
+
+### v1.20 (December 2026)
+- **§3.19 MUSIC_CALL_REQUEST, MUSIC_CALL_STATUS, MUSIC_CALL_RESULT, MUSIC_MEDIA_CHUNK,
+  MUSIC_CALL_ACK** (ADR-054 S2) — one `yue2.synth` call end to end: typed params checked and
+  rebuilt by the owner, admitted only onto a free GPU card (else `busy` at once, Amendment 2),
+  one call per peer, the WAV and its passport sent in hash-checked chunks on the data lane, the
+  owner's copy deleted on the peer's ACK. New `music.peer_wait_s` in `privacy_rules.json`.
+  **Additive:** an older node does not answer a call.
+
+### v1.19 (December 2026)
+- **§3.19 MUSIC_CAPABILITIES_REQUEST, MUSIC_CAPABILITIES_RESPONSE** (ADR-054 S1) — a peer
+  asks another node which music steps it shares: per step `shared`, `not_shared` or
+  `unavailable` with the engine status word, and the shared YuE2 adapters. Proof of the
+  peer's key first, then the new `music` section of `privacy_rules.json` (off by default,
+  node and group allow-lists, `steps`, `adapters`; `blocked_nodes` wins). **Additive:** an
+  older node does not answer, and the asker shows no steps for it.
+
+### v1.18 (December 2026)
+- **§3.7 COMMIT_SIGNED, COMMIT_ACK, APPLY_KNOWLEDGE_COMMIT** — the three commands were live
+  in the code and absent from this spec; written here as the code builds and handles them
+  (ADR-056 Decision 11). With them, ADR-056's write path for **group knowledge**: a commit
+  approved in a group chat is written to `conversations/<group folder>/knowledge/`, not to
+  `~/.dpc/knowledge` or `personal.json`. COMMIT_SIGNED gains an optional `conversation_id`
+  so a receiver finds a group commit in its group's folder; APPLY_KNOWLEDGE_COMMIT refuses a
+  group commit whose participants are not that group's roster here, and answers a commit it
+  already holds with COMMIT_ACK instead of writing it again. **Additive:** an older node
+  ignores `conversation_id`; a group commit an older node signs without it is not recorded
+  on a v1.18 node.
+
+### v1.17 (November 2026)
+- **§4.4 File description signing, §3.11 FILE_OFFER `file_description`, FILE_CANCEL
+  `file_signature_rejected`, FILE_REQUEST** (ADR-047 phase 1, 2026-11-20) — the author
+  signs a description of each file it sends (`dptp-file-v1`: conversation, message id,
+  author, size, description chunk size, SHA-256, `chunks_hash`, name, MIME type), once
+  per message; relays and holders re-serve it byte for byte. A receiver checks it after
+  the firewall: a description that does not hold, or an offer that is not the described
+  file, is refused; one whose author's certificate is missing is fetched with
+  CERT_REQUEST, and a requester gives up a holder that withholds it for the next one
+  (W2); a verified description binds the bytes whatever `verify_hash` says. A record
+  that holds a description takes no offer without it (`not_the_requested_file`).
+  `created_at` is not signed (M1) and offers without a description stay accepted
+  single-source (M2), both pending Mike, as are the new names. Sender-side signing
+  covers plain files, group and one-to-one; screenshots and voice messages are not
+  signed yet. **Additive:** an older receiver ignores the field and an older sender
+  sends none, which reads as legacy.
+- **§3.11, §4.2, §4.4, FILE_REQUEST: review fixes** (2026-11-20, found in review by a
+  fresh subagent) — a description's `chunk_size` must be the rule's for its size, and the
+  end-of-download read is bounded; a stored description binds a request only when it
+  verifies, is re-served, relayed and exported only then, and is checked again when its
+  author's certificate arrives; a signer id that is not a node id is `rejected` for every
+  signature (messages, votes, commits, file descriptions) and a CERT_REQUEST for one is
+  not answered; a pushed file without a description is marked `file_verdict: legacy`.
+- **§4.4, FILE_REQUEST: second review fixes** (2026-11-20, found in the second review by
+  a fresh subagent) — a `file_verdict` that arrives with a synced record is dropped before
+  any merge, a record claiming the receiver's own id included; a requester holding a
+  verified description takes an offer without one when it is the described file, and
+  keeps its own description for the end-of-download check; the description chunk-size
+  table is pinned to `dptp-file-v1`.
+- **§3.11 FILE_CANCEL `not_a_member`** (2026-11-20, found in review by Ark) — a group
+  FILE_OFFER for a group the receiver does not hold, or from a sender outside its roster,
+  is refused with this reason instead of left unanswered, so the sender frees its upload.
+
+### v1.16 (November 2026)
+- **§3.11 FILE_OFFER `chunk_size`, FILE_CHUNK sending** (2026-11-20, sender behaviour only,
+  no wire change) — the 2^17 bound on `chunk_hashes` wins over the tier cap for an adaptive
+  size as it did for a pinned one; the exception that lets a busy sender leave more than one
+  chunk in the transport is decided by the loop's lag and the transport's buffer together, is
+  bounded by the current budget, and applies to the window that holds the connection only.
+  After a second review the same day: a reading that did not come earns nothing (the 1 MiB
+  cold start stays with connections that cannot report their buffer), a selector loop reads
+  one turn after the window rather than two, and no `TCP_NOTSENT_LOWAT` is set.
+- **§3.11 FILE_REQUEST, FILE_REQUEST_DECLINED** and the optional `request_id` on
+  FILE_OFFER — a node that holds a record whose file is not on its disk (history sync
+  carries records, never bytes) asks the peers online for the file, the author first; a
+  holder answers with an ordinary offer that completes the existing record, everyone
+  else with `not_held`. Serving is limited to members of the record's group, or to the
+  other party of a one-to-one chat (Mike's call, 2026-11-19: show that the file is not on
+  the node and let the node request it). The requester takes only the file requested
+  (name, the record's size and content hash) and refuses any other offer with the new
+  FILE_CANCEL reason `not_the_requested_file`; a holder serves one file to one
+  requester at most once a minute (found by Zcode in review, 2026-11-19).
+  **Additive:** an older peer drops the request as an unknown command and the requester
+  moves on after 10 s; an older receiver ignores `request_id`.
+
+### v1.15 (November 2026)
+- **§3.18 Group Chat Messages** — new section for the ten `GROUP_*` commands the code sends
+  and handles and the spec never named: `GROUP_CREATE`, `GROUP_SYNC`, `GROUP_LEAVE`,
+  `GROUP_DELETE`, `GROUP_DELETED_STATUS`, `GROUP_TEXT`, `GROUP_HISTORY_STATUS`,
+  `GROUP_HISTORY_REQUEST`, `GROUP_HISTORY_RESPONSE`, `GROUP_ACCESS_DENIED`. For each: who
+  sends it and when, the payload, the receiver's acceptance rules as the code has them
+  (the membership gate and the unknown-group drop on `GROUP_SYNC`, version precedence and
+  the content-hash tie-break, the fields that stay local, the session marker and the
+  live-history boundary, removal delivered on connect, the history exchange's gates and
+  verdicts) and, wherever the code is looser than ADR-038, a **Not yet** note. **Documentation
+  only:** it describes what v1.14 nodes already do and changes no frame.
+
+### v1.14 (November 2026)
+- **§3.4 REMOTE_INFERENCE_REQUEST** — optional `max_tokens`: the longest answer the guest
+  wants. The host lowers it to the `max_output_tokens` its menu row states for the serving
+  alias, sends nothing where the row states none, and refuses a value that is not a
+  positive whole number with `invalid_value`. Until now an agent pinned to a peer's model
+  could not say how long an answer it had room for: a sleep synthesis that reserved
+  16384 tokens was answered at whatever the host's alias runs at (Mike's call,
+  2026-11-06). **Additive:** an older host ignores the field and answers as
+  before, and a request without it is byte-identical to a v1.13 request.
+
+### v1.13 (October 2026)
+- **§3.1 LINK_PING, LINK_PONG** — an application-level liveness check on direct TLS, and
+  the `link_ping` capability key in HELLO and HELLO_ACK. Any frame resets the silence
+  clock; after a third of `link_silence_timeout` (default 90 s) of silence a capable peer
+  is pinged, at the threshold the link is aborted and logged. **Additive:** a peer that
+  did not advertise `link_ping` is never pinged and never cut.
+
+### v1.12 (October 2026)
+- **§3.1 HELLO, HELLO_ACK** — optional `local_addresses`: the sender's own LAN
+  addresses, `"ip:port"`, RFC 1918 IPv4 only, at most 4. The receiver checks the
+  entries, keeps them per peer replaced on every handshake, and dials them first with a
+  2 s budget before the addresses that already worked; an advertised address enters the
+  peer cache's `addresses` only after a dial over it succeeds (Mike's rule, 2026-10-29).
+  Unsigned: a hint where to dial, the dial still proves the peer. **Additive:** a v1.11
+  node ignores the key and a v1.12 node handles its frames as before.
+
+### v1.11 (October 2026)
+- **§3.1 HELLO** — the direct-TLS HELLO signature covers a domain-separated preimage,
+  `dptp-hello-v1`, over the challenge nonce, the listener's `node_id` and the dialler's
+  `node_id`, instead of the bare nonce. HELLO_CHALLENGE gains `hello_preimage_version`
+  and its nonce must be exactly 32 bytes; HELLO's `nonce_signature` is replaced by
+  `hello_preimage_version` + `hello_signature`. Two defects closed. The old signature
+  named nobody, so a node the dialler reached could dial a third node, pass that node's
+  nonce through and present the dialler's HELLO there, holding the dialler's identity on
+  the third node for the rest of the connection. And the dialler signed whatever bytes
+  the listener sent, of any length, with the key and the RSA-PSS parameters of §4.1 —
+  so a listener could send a content hash as the nonce and get the dialler's valid
+  signature over a group message, vote, gossip origin or knowledge commit. **Hard cut,
+  not backward compatible by design:** a v1.11 listener refuses a v1.10 HELLO and a v1.11
+  dialler refuses a v1.10 challenge, each naming an outdated version; a fallback to the
+  raw-nonce signature in either direction would restore the relay. Direct TLS between a
+  v1.10 and a v1.11 node does not complete until both update; the Hub WebRTC HELLO is
+  unchanged.
+
+### v1.10 (October 2026)
+- **§2 Payload Format** — a frame read before the far end has proved its key
+  (direct-TLS `HELLO_CHALLENGE`, `HELLO`, `HELLO_ACK`) is capped at 64 KiB,
+  `MAX_HELLO_FRAME_BYTES`, rather than 64 MiB; a `HELLO` measures 1 632 bytes.
+  The reference listener's TLS handshake is bounded by `hello_timeout` too.
+  No wire change: a peer whose handshake frames exceed 64 KiB is refused.
+- **§3.11 FILE_CANCEL** — optional `denial_reason` (the receiver's firewall
+  sentence, read to 300 characters); reason `receive_error` for a receive that
+  cannot be written to disk. Receiving is a behaviour change with no new
+  command: chunks are written at their offsets into a temporary file, renamed
+  on completion; after 30 s with no chunk the receiver re-asks up to 64
+  missing indices, and after 3 rounds with no new chunk it cancels with
+  `missing_chunks`.
+- **§3.11 FILE_OFFER** — optional `message_id` and `sender_node_id` on a group
+  file, the author's identity carried unchanged by every relay; FILE_CANCEL
+  reason `already_received` refuses a copy a member already has, so a full mesh
+  no longer relays one file for as long as everyone is online (Mike's word,
+  2026-10-25). A relay never goes back to the author. An older peer sends
+  neither field and is judged by `group_id` + `hash`. `user_rejected`, sent
+  since the accept dialog existed, is now listed.
+- **§3.11 FILE_CANCEL** — reason `no_answer`: an offer that waited for a person
+  and was not answered is refused by the receiver after 120 s, and an upload with
+  neither FILE_ACCEPT nor FILE_CANCEL is freed by the sender after 180 s, which
+  also sends `no_answer` (Mike's call, 2026-10-25). An older peer takes it as any
+  other cancel; an older receiver never sends it, which is what the sender's 180 s
+  is for. The receiver's default for a sender on a proved (direct TLS) connection
+  that no rule names is now to ask its user, as for any stranger: a proved key says
+  the peer holds the key of its node id, not that the user knows it. No wire change.
+- **§3.4 REMOTE_INFERENCE_RESPONSE** — `provider_unavailable` no longer
+  covers the host owner's parked conversations: a Strata host sends a peer's
+  call with checkpointing off, so the call parks nothing and is served beside
+  them, queued behind an owner call that is running (ADR-044 point 9, Mike's
+  call, 2026-10-20). No wire change.
+- **§4.1 Message Signing** — preimage `dptp-msg-v3`: v2's ten fields plus
+  `mention_depth` as field 11. v2 and v1 records keep verifying under their own
+  field sets.
+- **§4.3 Agent mentions across nodes** (new) — an agent post from another node
+  may wake an agent here while its signed `mention_depth` is below 1; the woken
+  agent's reply carries depth + 1, so it wakes nobody on another node (Mike's
+  call, 2026-10-20). On a verified v3 post the guard reads the signed
+  `sender_type`, not the unsigned `is_agent`. Not additive for a node running
+  v1.9 or older: it reads a v3 signature as `legacy` (§4.2 rule 4), so until it
+  updates it attributes a relayed post to the relay, and it still wakes nothing
+  from an agent post. An external agent's bridge is counted too: the local
+  `cc_group_mention` event hands it the depth its reply carries, and the
+  bridge carries it to its next post in that group itself (`--mention-depth`
+  overrides).
+
+### v1.9 (October 2026)
+- **§3.4 REMOTE_INFERENCE_RESPONSE** — refusal code `provider_loading` (the
+  eleventh word): the host's engine is loading its model, including a start a
+  peer's request has just begun. It was `provider_unavailable`, which also
+  covers a card held by the other engine and the owner's parked conversations,
+  and which no wait ends; a code is read as an instruction, so a load that
+  does end has its own word. A guest agent waits for it — asks again every
+  10 s, up to 120 s, and tells its person the model is loading — where every
+  `provider_unavailable` is told once and not retried (Mike's call,
+  2026-10-20). The guest gateway answers it 503 without `Retry-After`, as it
+  answers `provider_unavailable`. Additive: a receiver that predates the word
+  reads it as an unknown code, that is as absent, and treats the refusal as
+  any other. The v1.9 draft first carried the load as an
+  `engine_state: "starting"` field beside `provider_unavailable`; that field
+  was dropped for this word.
+
+### v1.8 (September 2026)
+- **§3.4 REMOTE_INFERENCE_RESPONSE** — `retry_after_sec` (number, optional):
+  rides only on the error form, and only where the host knows when the
+  refusal clears — the vendor's own window reset, or seconds to UTC midnight
+  for a daily money gate (ADR-041 D5, amendment 2026-09-29: the per-guest
+  ceiling on a subscription vendor key, counted in the vendor's own request
+  and token units). Additive: a receiver that does not read the field is
+  unaffected, and the guest's own gateway sets it as the `Retry-After` header
+  on its 429 for `insufficient_quota`.
+- **`insufficient_quota`** now also covers four causes on a subscription
+  vendor key, where the money ceiling in `compute.vendor_quotas` never trips
+  (its rows are `list_price_reference`): a spent per-guest request window, a
+  spent per-guest token-per-day proxy, the vendor's own daily-capacity gate,
+  and a subscription alias configured with no per-guest request quota at all.
+
 ### v1.7 (September 2026)
+- **§3.10 GOSSIP_MESSAGE** — the source now signs at origin: required
+  `gossip_preimage_version` (`dptp-gossip-v1`), `cert_pem` and `signature` over
+  every field fixed at creation except `hops` and `already_forwarded`. A receiver
+  checks it first — the node id derived from `cert_pem` must be `source`, the
+  signature must verify — and drops a message that fails, unsigned included,
+  before it delivers, stores or forwards it. Before this any connected peer could
+  deliver any command as any node id. Not backward compatible by design: a node
+  that does not sign is refused. The receiver order is also restated as the code
+  runs it (dedup before delivery). A pre-v1.7 relay rebuilds the message from
+  its own field set and drops the signature, so there is no mixed-version
+  operation for this tier — every node updates before signed gossip works
+  across it — and refusals carry no NACK, visible only in `get_stats()`.
+  `already_forwarded` is stated as a hint the anti-entropy pull ignores, not a
+  guarantee. Added 2026-09-23
 - **§3.4 REMOTE_INFERENCE_REQUEST** — optional `messages`, `system`, `tools` and
   `stream`: the conversation un-flattened in the Anthropic shape, its system
   prompt, the tool definitions the model may call, and whether the host should
@@ -2722,6 +4991,13 @@ DPTP is designed to be extensible. New commands can be added by:
   the prompt, the tools and the history gone without a word, and a guest refused the
   combination outright — so Claude Code, which attaches its tools to every request, could
   not show a peer's model a screenshot. Added 2026-09-17 while v1.7 is unreleased
+- **§3.5 PROVIDERS_RESPONSE** — optional `provider_kind` on a provider row: `vendor` or
+  `self_hosted`, the serving list the sender filed the alias under. A sender now serves its
+  vendor aliases to peers as well as its local ones (ADR-041 D5, amendment of 2026-09-28),
+  and a guest calling one sends its prompt on to that vendor; the row tells the guest so
+  before it calls, in the sender's own words rather than a guess from `type`. The
+  `tariff.currency` text is restated for the per-alias unit of the same date. Added
+  2026-09-28 while v1.7 is unreleased
 
 ### v1.6 (August 2026)
 - **§4.1 Message Signing** — the canonical preimage (`dptp-msg-v2`; `v1` still read), added with

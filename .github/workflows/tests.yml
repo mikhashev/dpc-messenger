@@ -21,43 +21,82 @@ concurrency:
 jobs:
   core:
     name: dpc-client/core
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Not ubuntu-latest: on 26.04 `playwright install chromium` refuses the OS below
+    # Playwright 1.61, and pyproject.toml holds playwright <1.61 for Camoufox. 24.04
+    # also gives Python 3.12, what the nodes run. Back to latest when that pin lifts.
+    runs-on: ubuntu-24.04
+    # A safety net, not a budget: pytest-timeout below fails a hanging test in
+    # minutes with a stack trace, so this limit only catches a hang outside a
+    # test (sync, collection). Raised from 30 when the suite passed ~34 min.
+    timeout-minutes: 90
     steps:
+      # Full history: the long-tier eval golds are pinned to GOLD_COMMIT and their
+      # tests `git archive` that commit, which a depth-1 clone does not hold
+      # ("fatal: not a tree object"). Red on every dev push from 2026-10-18 until this.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
       # Extras rather than skip-if-missing: 31 of the 35 failures on 2026-08-27
       # were these packages missing, and a skip would hide 31 tests that run
-      # here perfectly well. camoufox needs its Firefox build only for the
-      # browser-launching tests, which this suite does not contain. mlx stays
-      # out — Apple Silicon only.
+      # here perfectly well. camoufox's Firefox build is not fetched: no test
+      # here launches it. mlx stays out — Apple Silicon only.
       #
       # This stays a hand-written list where the release form is `--all-extras`,
       # and the difference is the point: the release describes a whole
       # environment, this job installs only the extras whose tests exist here.
-      # `graph-grafeo` was on this line until 2026-09-18 and is gone from
-      # `pyproject.toml` (Mike's call) — an undefined extra is not ignored, uv
-      # refuses with "Extra `X` is not defined", so the removal had to land in
-      # the same commit or this job would have failed on the next push. The
-      # grafeo parity tests now skip themselves through `pytest.importorskip`.
+      # `graph-grafeo` is declared again since 2026-11-07, pinned to
+      # `grafeo==0.5.42` (Mike's call). This job still does not install it, so
+      # the grafeo parity tests keep skipping here through `pytest.importorskip`.
+      #
+      # CPU build of torch, CI only. pyproject.toml pins torch to the CUDA 12.8
+      # index so a user's `uv sync` gets the GPU build; the tests never touch a
+      # GPU, and that build drags in ~4.7 GB of nvidia-* wheels (venv ~6.5 GB,
+      # ~1.8 GB with the CPU build). So this job points the same named index at
+      # the CPU wheels in its own checkout (pyproject.toml is edited here and
+      # never committed; user installs are unchanged). uv.lock is gitignored in
+      # this repository, so CI resolves fresh on every run, as it did before
+      # this change, now against the CPU wheels. A command-line `--index`
+      # override does not work instead: it drops `explicit`, and uv then
+      # resolves certifi etc. from the PyTorch index.
       - name: Sync (with the extras whose tests exist here)
         working-directory: dpc-client/core
-        run: uv sync --extra browser --extra pdf
+        run: |
+          sed -i 's#download.pytorch.org/whl/cu128#download.pytorch.org/whl/cpu#' pyproject.toml
+          grep -q 'download.pytorch.org/whl/cpu' pyproject.toml
+          uv sync --extra browser --extra pdf --extra voice-memory
+          uv run python -c "import torch; assert torch.version.cuda is None, torch.__version__; print('torch', torch.__version__)"
+      # The extra brings the playwright package and no browser. The snapshot
+      # secret-field tests run the real walk in Chromium and skip cleanly
+      # without a binary — which here would mean ~60 skips under a green run,
+      # and a leak guard that exists only on a developer's machine.
+      - name: Chromium for the tests that run the snapshot walk
+        working-directory: dpc-client/core
+        run: uv run playwright install --with-deps chromium
+      # ffmpeg and ffprobe for the music tests that decode, measure or encode a real file
+      # through them: both are found with `shutil.which`, and this one package carries both.
+      # The engine is a fake in these tests, but without the binaries the job is answered
+      # `unsupported` and the take is never measured (the run of 2026-11-28: 21 of this
+      # job's 23 failures). The version is the runner's, 6.1 on 24.04, not the one a
+      # developer has on Windows; a difference in what it produces shows as a red test.
+      - name: ffmpeg and ffprobe for the music tests
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg
       # Baseline measured on Windows 2026-08-20: 4 failed · 2086 passed · 3 skipped (160s).
-      # The four are deselected by name, not hidden by a bare `|| true`, and each one has a
-      # backlog entry (CI-BASELINE-FOUR-TESTS-FAIL-BEFORE-THE-FIRST-RUN). A gate that is red
+      # They were deselected by name, not hidden by a bare `|| true`, and each one has a
+      # backlog entry (CI-BASELINE-FOUR-TESTS-FAIL-BEFORE-THE-FIRST-RUN). One remains: the two
+      # web-audit tests were renamed on 2026-09-11 and their lines matched nothing, so they
+      # were removed on 2026-09-28; test_bootstrap_partial_failure was a real bootstrap
+      # defect, fixed and un-deselected in 9b07645d on 2026-09-30. A gate that is red
       # for reasons unrelated to the change teaches everyone to ignore it; a silent skip
       # teaches that the suite is green. Neither — name them here and delete lines as they fix.
       - name: Pytest
         working-directory: dpc-client/core
         run: >
           uv run python -m pytest -q
-          --deselect tests/dht/test_manager.py::test_bootstrap_partial_failure
+          --timeout=300
           --deselect tests/test_turn.py::test_turn_connectivity
-          --deselect tests/test_web_audit.py::test_browse_page_audit_on_firewall_denied
-          --deselect tests/test_web_audit.py::test_browse_page_audit_on_auth_required
 
   protocol:
     name: dpc-protocol
@@ -74,7 +113,8 @@ jobs:
       # dpc-protocol declares no test dependency at all, so a bare `uv sync` leaves its six
       # test files unrunnable. `--with pytest` supplies it for the run instead of editing a
       # shared package's pyproject.toml from CI's side; move it into a dev group there when
-      # someone touches that file for its own reasons.
+      # someone touches that file for its own reasons. PyYAML is no longer supplied here: the
+      # package declares it (2026-12-14), so a missing declaration fails this job again.
       - name: Pytest
         working-directory: dpc-protocol
         run: uv run --with pytest python -m pytest -q

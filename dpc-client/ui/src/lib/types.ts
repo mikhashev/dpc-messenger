@@ -6,6 +6,9 @@
 // Canonical definitions used across +page.svelte, ChatPanel, AgentPanel, ChatMessageList.
 // Single source of truth — do not redefine locally in components.
 
+import type { StopNote } from './utils/stopNotes';
+import type { UnbackedClaim } from './utils/unbackedClaim';
+
 export type Mention = {
   node_id: string;
   name: string;
@@ -23,7 +26,14 @@ export type MessageAttachment = {
   mime_type?: string;
   transfer_id?: string;
   status?: string;
+  available?: boolean;         // false: the record names a file that is not on this node (synced from another)
   data_url?: string;           // Base64 data URL (used in ChatPanel image preview)
+  duration_seconds?: number;   // An audio file's length when the record knows it; else the player measures it
+  sha256?: string;             // Hex digest of the kept file's bytes (keep_agent_chat_attachment)
+  caption?: string;            // A line the agent posted with the file (chat_post_file)
+  // The library track this file is, when the agent posted a music take (ADR-051 D40).
+  // "Open in player" shows only when track_id is set.
+  music?: { track_id?: string; take_id?: string; job_id?: string };
   thumbnail?: string;          // Base64 thumbnail data URL
   // Image-specific fields (Phase 2.4):
   dimensions?: { width: number; height: number };
@@ -49,6 +59,10 @@ export type MessageAttachment = {
   };
 };
 
+/** Why an agent turn ended without an answer: the closed values of a history
+ *  record's `turn_end` (conversation_monitor.TURN_END_VALUES). Absent on an answer. */
+export type TurnEnd = 'stopped' | 'killed' | 'failed' | 'refused' | 'guard';
+
 export type Message = {
   id: string;
   sender: string;
@@ -60,9 +74,11 @@ export type Message = {
   streamingRaw?: string;       // v0.16.0+: Raw streaming text (shown in collapsible)
   thinking?: string;           // Thinking/reasoning content (v1.4+)
   thinkingTokens?: number;     // Tokens used for thinking (v1.4+)
+  thinkingSource?: string;     // How thinkingTokens were counted ('engine' | 'estimated' | 'none')
   mentions?: Mention[];        // @-mentions in group chat messages
   attachments?: MessageAttachment[];
   isError?: boolean;           // Error message styling (v0.19.2+)
+  turnEnd?: TurnEnd;           // Why an agent turn ended without an answer (history `turn_end`)
   pending?: boolean;           // Optimistic bubble awaiting server confirmation (group image send)
   describing?: boolean;        // Optimistic "Describing… (VL)" indicator while backend runs vision
   isAgent?: boolean;           // Agent message in group chat (v0.25.0+)
@@ -76,6 +92,73 @@ export type Message = {
     duration_ms: number;
     round: number;
   }>;
+  speed_summary?: SpeedSummary; // The finished turn's strip (history `speed_summary`, beside tool_calls)
+  stop_notes?: StopNote[];      // The Stop lines of a stopped turn (history `stop_notes`)
+  unbacked_claim?: UnbackedClaim; // The answer reported actions its turn never performed (history `unbacked_claim`)
+  verification?: string;        // Signature verdict of the record's author (group records, DPC #111)
+};
+
+/** The finished agent turn's strip, made by the backend (loop.py speed_summary_of)
+ *  and stored on the message: medians of the rounds' speeds, the last round's
+ *  occupancy, the cache counts summed over the rounds that stated both. */
+export interface SpeedSummary {
+  rounds?: number;
+  prefill_tok_s?: number | null;
+  decode_tok_s?: number | null;
+  total_tok_s?: number | null;
+  context_used?: number | null;
+  context_window?: number | null;
+  context_reserve?: number | null;
+  cached_tokens?: number | null;
+  prompt_tokens?: number | null;
+  round?: number | null;
+  model?: string;
+  median?: boolean;
+}
+
+/** A chat record this node refused because its signature is wrong (DPC #111):
+ *  the backend keeps it in a store of its own, never in the history, and the
+ *  UI shows it as a red row at the record's own place in time. Every
+ *  `claimed_*` field is the record's own say-so — untrusted by definition. */
+export type RejectedRecord = {
+  key: string;                     // stable id of the row: the UI upserts by it
+  conversation_id: string;
+  record_id: string | null;        // the refused record's own id
+  reason: 'signer_mismatch' | 'content_hash_mismatch' | 'signature_check_failed'
+        | 'invalid_signature' | 'unsigned' | 'unknown_preimage' | 'conflict' | 'not_a_member'
+        | 'unnamed';
+  transport_node_id: string | null;       // the node that handed the record over
+  claimed_sender_node_id: string | null;  // who the record says wrote it
+  claimed_sender_name: string | null;
+  claimed_sender_type: string | null;
+  claimed_agent_owner: string | null;
+  signer_node_id: string | null;          // who the record says signed it
+  claimed_content_hash: string | null;
+  computed_content_hash: string | null;
+  signature: string | null;
+  preimage_version: string | null;
+  record_timestamp: string | null;        // the record's own time as it arrived, ISO 8601 (may be absent or garbage)
+  first_seen: string;                     // ISO 8601 UTC
+  last_seen: string;                      // ISO 8601 UTC
+  repeat_count: number;
+  live_count: number;                     // how many of the repeats came live...
+  sync_count: number;                     // ...and how many by history sync
+  repair_count: number;                   // ...and how many the split-folder repair found
+  text: string;
+  text_truncated: boolean;
+  /** false when the chat keeps no history, so the text was not stored with the
+   *  refusal; absent on a row written before the field existed (read as kept). */
+  text_kept?: boolean;
+};
+
+/** What the red rows cannot say by themselves (DPC #111): how many of this
+ *  chat's refused records moved to the store's archive — past the caps, kept
+ *  on disk, never read back at runtime — and whether the store itself last
+ *  failed to read or keep, in which case the rows on screen may be
+ *  incomplete. `error` is a fixed sentence, never the raw error text. */
+export type RejectedRecordsMeta = {
+  archived: number;        // rows of this chat that moved to the archive
+  error: string | null;    // set while the store could not be read or kept
 };
 
 // --- Provider System ---
@@ -86,6 +169,11 @@ export interface ProviderInfo {
     type: string;
     supports_vision: boolean;
     supports_voice?: boolean;  // v0.13.0+
+    /** Vendor rows only: the currency `compute.vendor_quotas` is counted in for
+     *  this alias (`pricing.vendor_ceiling_currency`), or null where the doors
+     *  refuse it as unrated. Absent on local rows and from an older backend.
+     *  Also the default unit of the alias's tariff (`tariffCurrencyOf`). */
+    ceiling_currency?: string | null;
 }
 
 export interface DefaultProvidersResponse {
@@ -113,13 +201,20 @@ export interface AgentInfo {
     updated_at?: string;
     compute_host?: string;
     reasoning_effort?: string;
+    // Role names (main, sleep, snapshot, compaction) whose alias is absent from this
+    // node's providers; [] for an agent that runs on a peer.
+    missing_aliases?: string[];
+    // {role: alias} for every model role of an agent that runs its models here.
+    alias_roles?: Record<string, string>;
     // Telegram integration fields (v0.22.0+)
     telegram_enabled?: boolean;
     telegram_bot_token?: string;
     telegram_allowed_chat_ids?: string[];
+    telegram_owner_user_id?: string | null;
     telegram_event_filter?: string[];
     telegram_max_events_per_minute?: number;
     telegram_cooldown_seconds?: number;
+    telegram_burst_quiet_seconds?: number | null;
     telegram_transcription_enabled?: boolean;
     telegram_linked_at?: string;
     // Legacy field (deprecated in favor of telegram_allowed_chat_ids)
@@ -150,6 +245,11 @@ export interface FileTransfer {
     status: 'pending' | 'transferring' | 'complete' | 'cancelled' | 'error';
     size_bytes?: number;
     mime_type?: string;
+    bytes_per_second?: number;     // From file_transfer_progress: speed over the last 5 s
+    seconds_left?: number | null;  // From file_transfer_progress: null while the speed is not known
+    group_id?: string;             // A group file, either direction
+    sender_name?: string;          // An incoming offer's name for node_id
+    sender_node_id?: string;       // A group file's author as the offer claims it (unsigned); node_id is the hop
 }
 
 // --- Group Chat ---
@@ -164,6 +264,13 @@ export interface GroupChat {
     agent_names?: Record<string, Record<string, string>>; // node_id -> {agent_id -> name}
     version?: number;
     reasoning_effort?: string;
+    // Local to this node, never synced (ADR-049): the chat's kind as the backend computed it,
+    // the group's own audience mark, and the kind without the mark.
+    kind?: string;
+    audience?: 'private' | 'shared' | null;
+    roster_kind?: string;
+    node_groups?: string[];  // node groups of the other nodes in the room
+    own_nodes?: string[];    // node ids that are own nodes for every agent of this node here
 }
 
 // --- Node / Connection Status ---
@@ -183,6 +290,8 @@ export interface NodeStatus {
     peer_info?: PeerInfo[];
     connected_peers?: string[];
     p2p_peers?: string[];      // Legacy: flat list of connected peer node_ids
+    /** False when the optional voice-memory extra is missing; absent on an older backend. */
+    voice_memory_installed?: boolean;
 }
 
 // --- P2P Messaging ---
@@ -194,6 +303,8 @@ export interface P2PMessage {
     text: string;
     timestamp?: number;
     attachments?: MessageAttachment[];
+    /** A received file that completed a record already here: its place in that record's attachments. */
+    attachment_index?: number;
 }
 
 // --- Knowledge Commit ---
@@ -250,6 +361,10 @@ export interface VoiceTranscription {
     // One voice message becomes one transfer per recipient, so the sender's own
     // record carries no transfer id; the file name is minted once and joins them.
     filename?: string;
+    // The conversation the backend bound it to (a group id or the peer's node id);
+    // the chat window updates that chat only. The record's id, when known.
+    conversation_id?: string;
+    message_id?: string;
     text: string;
     provider: string;
     confidence?: number;
@@ -264,6 +379,9 @@ export interface VoiceTranscription {
 export interface AgentProgressEvent {
     conversation_id: string;
     message?: string;
+    // Set on a status line about a Stop ('pressed' | 'summary' | 'kill' | 'before_round_1');
+    // the line is in `message`. See utils/stopNotes.ts.
+    stop_note?: string;
     round?: number;
     tool_name?: string;
     agent_name?: string;
@@ -286,6 +404,21 @@ export interface AgentProgressEvent {
         context_used?: number;
         context_window?: number;
         context_reserve?: number;
+        // The prompt cache of the same round (loop.py: round_progress_payload):
+        // what the provider reused of `prompt_tokens`. Absent when the provider
+        // stated no split; a stated 0 is 0. The header shows cached / prompt.
+        cached_tokens?: number;
+        // The turn so far, rounds up to and including this one (loop.py
+        // speed_summary_of); absent from an older backend.
+        speed_summary?: SpeedSummary;
+        // The run's last context cut (loop.py: round_progress_payload); absent
+        // before the first. The header shows it after the context part.
+        last_context_cut?: {
+            round: number;
+            reason: 'rounds' | 'pressure' | 'summary';
+            freed_tokens: number;
+            kept_rounds: number;
+        };
     } | null;
 }
 
@@ -297,6 +430,8 @@ export interface AgentTextChunkEvent {
     conversation_id: string;
     chunk: string;
     ts?: string;
+    // The text streamed so far in this turn is withdrawn (loop on_stream_discard); no chunk.
+    reset?: boolean;
 }
 
 export interface AgentTelegramLinkedEvent {
@@ -338,6 +473,9 @@ export interface FileTransferOfferEvent {
     sender_name?: string;
     group_id?: string;             // Present for group file transfers
     voice_metadata?: MessageAttachment['voice_metadata'];
+    awaiting_permission?: boolean; // No rule names the sender: the dialog asks "allow files from X?"
+    sender_node_id?: string;       // A group file's author as the offer claims it (unsigned); node_id is the hop
+    kind?: 'file' | 'image' | 'voice';  // Sent with awaiting_permission
 }
 
 export interface FileTransferProgressEvent {
@@ -345,6 +483,8 @@ export interface FileTransferProgressEvent {
     progress_percent: number;
     bytes_sent?: number;
     bytes_total?: number;
+    bytes_per_second?: number;
+    seconds_left?: number | null;
 }
 
 export interface FileTransferCompleteEvent {
@@ -360,6 +500,11 @@ export interface FileTransferCancelledEvent {
     transfer_id: string;
     reason: string;
     filename?: string;
+    node_id?: string;
+    direction?: string;
+    group_id?: string;
+    /** The receiver's own sentence behind `firewall_denied`; absent from an older peer. */
+    denial_reason?: string;
 }
 
 export interface FilePreparationStartedEvent {
@@ -388,12 +533,91 @@ export interface WhisperModelEvent {
     provider?: string;         // Provider alias (used in loading events)
     provider_alias?: string;
     vram_freed_gb?: number;
+    reason?: string;           // Unload events: idle, released, switched_provider, ...
     download_url?: string;
     size_mb?: number;
 }
 
 export interface WhisperModelFailedEvent extends WhisperModelEvent {
     error: string | null;      // Always present on failure events
+}
+
+// --- Generic Model Download Event Payloads (2026-09-24) ---
+// One event family for any model requiring a download (Whisper, the bge-m3
+// embedding model, ...) — replaces the old whisper_model_download_* events.
+
+export interface ModelDownloadRequiredEvent {
+    model_name: string;
+    revision: string | null;
+    purpose: string;                       // e.g. "Voice transcription"
+    consequence_if_declined: string;
+    on_decline: 'degrade' | 'block';
+    size_bytes: number | null;
+    // 'package_max': an upper bound (Strata's engine package depends on the card);
+    // 'package': the exact package the alias's strata_engine_backend names.
+    // 'model_table': Strata's own rounded download_gb for a Strata model (0 with files in place).
+    size_source: 'measured' | 'hf_api' | 'package_max' | 'package' | 'model_table' | null;
+    cache_path: string;
+    // Bytes it occupies once unpacked; null = not stated, never 0.
+    installed_bytes?: number | null;
+    // Free bytes on cache_path's volume; null when unknown or not checked.
+    free_bytes?: number | null;
+    // With 'package_max': the smallest variant's sizes, which alone may refuse.
+    size_bytes_min?: number | null;
+    installed_bytes_min?: number | null;
+    provider_alias: string | null;
+    // 'strata-model' only: the owner's choice, which the confirm does not carry back
+    // (the backend keeps the last one asked); gguf_dir is null when absent.
+    strata_model?: { family: string; model: string; images: boolean; gguf_dir: string | null } | null;
+    // The weights' licence, shown before the person agrees (a music engine's model files);
+    // absent for a download that states none.
+    licence?: DownloadLicence | null;
+}
+
+export interface DownloadLicence {
+    key: string;              // e.g. 'cc-by-nc-4.0', 'mit'
+    url?: string | null;      // the licence text
+    note?: string | null;     // one line, e.g. 'CC BY-NC 4.0: non-commercial use only'
+}
+
+export interface ModelDownloadStartedEvent {
+    model_name: string;
+}
+
+export interface ModelDownloadCompletedEvent {
+    model_name: string;
+    // 'strata-model' only: the absolute path of the run config setup wrote.
+    run_config?: string;
+}
+
+export interface ModelDownloadFailedEvent {
+    model_name: string;
+    error: string;
+    // Both set only when nothing failed: an optional extra is not installed.
+    extra?: 'voice-memory' | 'graph-ner';
+    // Also set alone when an optional extra's own install failed (model_name is the extra).
+    command?: string;
+}
+
+// At most one per 0.5 s per download (model_download_service.py,
+// PROGRESS_MIN_INTERVAL_S); total_bytes / progress_percent are null when the
+// size is unknown.
+export interface ModelDownloadProgressEvent {
+    model_name: string;
+    bytes_done: number;
+    total_bytes: number | null;
+    progress_percent: number | null;
+}
+
+export type ModelDownloadStatusState = 'cached' | 'missing' | 'downloading' | 'failed' | 'declined';
+
+export interface ModelDownloadStatusEntry {
+    state: ModelDownloadStatusState;
+    error?: string;
+    // Present while state is 'downloading' and a progress report has arrived.
+    bytes_done?: number;
+    total_bytes?: number | null;
+    progress_percent?: number | null;
 }
 
 // --- Group Chat Event Payloads ---
@@ -407,10 +631,14 @@ export interface GroupMessageEvent {
     timestamp?: number;
     attachments?: MessageAttachment[];
     mentions?: Mention[];
-    is_agent?: boolean;
-    sender_type?: string;
-    agent_owner?: string | null;
-    msg_index?: number;
+  is_agent?: boolean;
+  sender_type?: string;
+  agent_owner?: string | null;
+  msg_index?: number;
+  /** The signature verdict of the record's author (DPC #111): 'verified',
+   *  'unverified', 'legacy' — a 'rejected' record never reaches the UI. Absent
+   *  on records stored before verdicts existed and on this node's own records. */
+  verification?: string;
 }
 
 export interface GroupFileEvent {
@@ -420,12 +648,32 @@ export interface GroupFileEvent {
     msg_index?: number;
     sender_node_id?: string;
     sender_name?: string;
+    /** "agent" for a file an agent of this node posted into the group (chat_post_file, ADR-051 D50 G). */
+    sender_type?: string;
+    agent_owner?: string;
     filename: string;
     transfer_id?: string;
     size_bytes?: number;
     mime_type?: string;
     text?: string;
     attachments?: MessageAttachment[];
+    /** A received file that completed a record already here: its place in that record's attachments. */
+    attachment_index?: number;
+}
+
+/** `group_invite_received`: the whole group record after `apply_sync`, plus the creator's name. */
+export interface GroupInviteReceivedEvent extends GroupChat {
+    creator_name: string;
+    created_at?: string;
+    is_discord_bridge?: boolean;
+    session_started_at?: string | null;
+    session_reset_evidence?: unknown;
+}
+
+/** `group_updated`: the fields one local action or one accepted GROUP_SYNC changed, with the version after it. */
+export interface GroupUpdatedEvent extends Partial<GroupChat> {
+    group_id: string;
+    version: number;
 }
 
 export interface GroupMemberLeftEvent {
@@ -433,6 +681,7 @@ export interface GroupMemberLeftEvent {
     node_id: string;
     member_name?: string;
     remaining_members: string[];
+    version: number;
 }
 
 export interface GroupDeletedEvent {
@@ -472,13 +721,20 @@ export interface TelegramVoiceEvent {
     file_path?: string;
     transfer_id?: string;
     duration_seconds?: number;
-    transcription?: MessageAttachment['transcription'];
+    /** The wire carries the bare text; the panel wraps it as {text, provider}. */
+    transcription?: string;
+    transcription_provider?: string;
+    /** Id and time of the stored copy (`telegram-voice-<id>`, Telegram's send time). */
+    message_id?: string;
+    timestamp?: string;
 }
 
 export interface TelegramImageEvent {
     conversation_id: string;
     telegram_chat_id: string;
     sender_name: string;
+    message_id?: string;
+    timestamp?: string;
     filename: string;
     caption?: string;
     file_path?: string;
@@ -489,6 +745,8 @@ export interface TelegramFileEvent {
     conversation_id: string;
     telegram_chat_id: string;
     sender_name: string;
+    message_id?: string;
+    timestamp?: string;
     filename: string;
     caption?: string;
     file_path?: string;
@@ -579,6 +837,8 @@ export interface KnowledgeCommitResultEvent {
 export interface AIResponseWithImageEvent {
     conversation_id: string;
     response: string;
+    /** An agent's name, as its stored answer carries it; absent for an AI chat. */
+    sender_name?: string;
     provider?: string;
     model?: string;
 }

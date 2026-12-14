@@ -17,15 +17,21 @@ clamp — on the host's own row from the clamp, on the requester's row from the
 wire; None means no effort control was applied, which is not `off`, and a row
 written before the column reads as None), whether the node at the other end of
 the call had its key proved and over which tier (`peer_proved`,
-`peer_connection_type`; see `usage_row` for what «proved» means on each side)
-and what it cost (`billing`, `cost_usd`) —
+`peer_connection_type`; see `usage_row` for what «proved» means on each side),
+what the engine said about the round (`ENGINE_FIELDS`, null where it said nothing;
+a vendor's prompt cache split lands in two of them)
+and what it cost (`billing`, `cost_amount` in `cost_currency` on a
+`cost_basis`, and `cost_unpriced_reason` where nobody could price it) —
 priced at `started_at` by the node that made the call and never re-priced,
 which is the invariant `dpc_agent/pricing.py` states for itself. A null
-`cost_usd` is a call nobody priced; a zero is a price.
+`cost_amount` is a call nobody priced; a zero is a price. Until 2026-09-28 the
+column was `cost_usd`, which no writer fills any more; `NodeLedger.rows()` reads
+an older row's `cost_usd` as a charged amount in USD, or as free where it was
+the zero a local card was written with (`_read_cost`).
 
 Two columns beyond D3's list, both optional: `task_id` and `conversation_id`.
 D3's own consistency rule — the sum of a task's rows equals the
-`task_complete.cost_usd` the burn series already carries — needs a join key,
+`task_complete` cost the burn series already carries — needs a join key,
 and the task id is it. One caveat on today's value rather than on the column:
 `agent.py` hands `run_llm_loop` the conversation id as its `task_id`, so on the
 chat path a row's `task_id` is the conversation, and the join to
@@ -38,8 +44,9 @@ Four more, optional and travelling as one group, with a fifth beside them:
 currency, because rows are forever and the declaration is not: the rates per
 1M tokens, the ISO 4217 unit they are in, and the `from` day of the entry that
 applied. Absent is «not declared», the gift; zero is «declared free»; more is
-paid (ADR-041 D3, amendment). `cost_usd` beside them is the host's own cost
-and stays USD — what the call cost this node, not what it charges for it.
+paid (ADR-041 D3, amendment). `cost_amount` beside them is the host's own
+cost in its vendor's currency — what the call cost this node, not what it
+charges for it.
 `tariff_amount` is what those rates came to on this call's own counts, in
 `tariff_currency` — computed by `tariff_amount_for` at write time and never
 again — or null where the counts' convention is unknown and nothing may be
@@ -66,15 +73,18 @@ import logging
 import math
 import os
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional
 
 from .firewall import ISO_4217_CODES, parse_iso_date
 
 log = logging.getLogger(__name__)
 
-CALLER_KINDS = ("agent", "peer", "gateway")
+# `owner`: this node's own person, as a music job they asked for run on another node (ADR-054 S2);
+# a job records that person as `person`, its row as `owner`.
+OWNER_CALLER_KIND = "owner"
+CALLER_KINDS = ("agent", "peer", "gateway", OWNER_CALLER_KIND)
 ROUTES = ("local", "peer")
 COUNTS_SOURCES = ("ours", "engine")
 OUTPUT_INCLUDES_THINKING = ("includes", "excludes", "unknown")
@@ -115,6 +125,12 @@ def stated_thinking_source(value: Any, *, peer: str, log: logging.Logger) -> Opt
     )
     return None
 BILLINGS = ("subscription", "pay_per_use")
+# What a `cost_amount` is — the words of `pricing.COST_BASES`, named here where
+# the column lives. A daily ceiling counts every basis but the reference one.
+COST_BASES = ("charged", "list_price_reference", "unknown")
+#: The basis a daily ceiling leaves out: a price quoted for a call a
+#: subscription covered. `unknown` counts — fail-closed (Mike's call, 2026-09-28).
+NOT_DEBITED_BASIS = "list_price_reference"
 
 LOCK_TIMEOUT_S = 2.0
 LOCK_STALE_S = 10.0
@@ -123,7 +139,8 @@ LOCK_SLEEP_S = 0.01
 
 def ledger_dir() -> Path:
     """Where this node keeps its ledger; `DPC_HOME` is honoured as elsewhere."""
-    return Path(os.environ.get("DPC_HOME", Path.home() / ".dpc")) / "ledger"
+    from dpc_protocol.paths import dpc_home
+    return dpc_home() / "ledger"
 
 
 def _count(value: Any) -> Optional[int]:
@@ -145,7 +162,10 @@ def usage_row(
     started_at: datetime,
     duration_s: float,
     billing: str,
-    cost_usd: Any,
+    cost_amount: Any = None,
+    cost_currency: Optional[str] = None,
+    cost_basis: Optional[str] = None,
+    cost_unpriced_reason: Optional[str] = None,
     task_id: Optional[str] = None,
     conversation_id: Optional[str] = None,
     tariff_in: Any = None,
@@ -159,12 +179,35 @@ def usage_row(
     served_by: Optional[str] = None,
     peer_proved: Optional[bool] = None,
     peer_connection_type: Optional[str] = None,
+    content_chars: Any = None,
+    tool_calls: Any = None,
+    finish_reason: Optional[str] = None,
+    max_tokens: Any = None,
+    prefilled_tokens: Any = None,
+    cached_tokens: Any = None,
+    prompt_ms: Any = None,
+    predicted_ms: Any = None,
 ) -> Dict[str, Any]:
     """One row in D3's column order.
 
+    `ENGINE_FIELDS` are the engine's own word on the round, named as the
+    provider's usage dict names them: why it stopped, the ceiling the request
+    carried, the prompt tokens re-read and reused, and each phase's raw clock.
+    Counters and milliseconds, never a rate; None is «not reported». A vendor
+    fills only the middle two, from the cache split it priced the call on
+    (`prompt_cache_split`).
+
+    `content_chars` and `tool_calls` say what the model left visible: the
+    length of its stripped assistant text and the number of tool calls in the
+    response, the words `eval/loop/round_metrics.py` already uses for them.
+    A round the server cut inside its reasoning budget then reads 0 and 0 (or
+    0 and 1) beside its thinking count, which a long answer never does. They
+    come from `response_counts`, and None is «the writer did not see that half
+    of the response», never 0, which is «measured, and empty».
+
     A value outside the vocabulary is refused here rather than written: a row
     saying `caller_kind=stranger` would be read by nothing. `gateway` is
-    accepted and emitted by nothing yet — it is reserved for the gateway child.
+    accepted, and emitted by `gateway.py` (its `CALLER_KIND`).
 
     The four rate columns are written when `tariff_in` is given and
     then all together: half a tariff would be a price to one reader and a
@@ -194,8 +237,9 @@ def usage_row(
     knows the connection this call travelled over. True means the far end's
     key was proved on that connection, and that is two different checks:
     inbound, `P2PManager._verify_hello_identity` required the certificate's CN
-    to be the claimed node_id, its public key to hash to that node_id, and an
-    RSA-PSS signature over a nonce this node chose to verify under it;
+    to be the claimed node_id, its public key to hash to that node_id, and a
+    signature over the HELLO preimage (a nonce this node chose, this node's id
+    and the claimed one) to verify under it;
     outbound, `_validate_peer_certificate` required the same CN and the same
     key hash, TLS having already made the far end prove it holds the private
     half. False means a tier that runs neither — the name is then the Hub's
@@ -204,6 +248,12 @@ def usage_row(
     is not reached over a tier, and a row written before the column reads the
     same way. `peer_connection_type` is the connection's own word for its
     tier, which is where the answer came from.
+
+    `cost_amount` is what the call cost this node, in `cost_currency` (ISO
+    4217) on a `cost_basis` from `COST_BASES`. A non-zero amount needs its
+    currency and a null amount may carry none: half a price is read as dollars
+    by one reader and as nothing by another. A zero may stand without one — a
+    local card's call costs nothing in no currency.
 
     `served_by` is the node that ran a call this node only consumed: the host
     id on a `route=peer` row, written beside the tariff group because the two
@@ -251,6 +301,13 @@ def usage_row(
         raise ValueError(f"peer_proved={peer_proved!r} is not True, False or None")
     if peer_connection_type is not None and not isinstance(peer_connection_type, str):
         raise ValueError(f"peer_connection_type={peer_connection_type!r} is not a connection's word for itself")
+    for name, value in (("content_chars", content_chars), ("tool_calls", tool_calls)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+            raise ValueError(f"{name}={value!r} is not a non-negative int or None")
+    engine = _engine_columns(
+        finish_reason, max_tokens, prefilled_tokens, cached_tokens, prompt_ms, predicted_ms,
+    )
+    cost = _cost_columns(cost_amount, cost_currency, cost_basis, cost_unpriced_reason)
     row: Dict[str, Any] = {
         "request_id": str(request_id),
         "caller": caller,
@@ -264,15 +321,18 @@ def usage_row(
         "counts_source": counts_source,
         "output_includes_thinking": output_includes_thinking,
         "thinking_source": thinking_source,
+        "content_chars": content_chars,
+        "tool_calls": tool_calls,
+        **engine,
         "served_effort": served_effort,
         "peer_proved": peer_proved,
         "peer_connection_type": peer_connection_type,
         "started_at": started_at.astimezone(timezone.utc).isoformat(),
         "duration_s": round(float(duration_s), 3),
         "billing": billing,
-        "cost_usd": None if cost_usd is None else float(cost_usd),
+        **cost,
     }
-    if billing == "pay_per_use" and cost_usd is None:
+    if billing == "pay_per_use" and cost["cost_amount"] is None:
         log.warning("Usage row %s is pay_per_use with no cost: the price was not computed", request_id)
     row.update(tariff)
     if served_by:
@@ -282,6 +342,132 @@ def usage_row(
     if conversation_id:
         row["conversation_id"] = conversation_id
     return row
+
+
+def response_counts(text: Any, tool_calls: Any) -> Dict[str, Optional[int]]:
+    """`content_chars` and `tool_calls` for `usage_row`, from what the writer saw.
+
+    `text` is the visible assistant text and `tool_calls` the list of calls in
+    the response; either one None is a half the writer did not see, and its
+    column is then None rather than a 0 nobody measured.
+    """
+    return {
+        "content_chars": None if text is None else len(str(text).strip()),
+        "tool_calls": None if tool_calls is None else len(tool_calls),
+    }
+
+
+#: The engine's own word on a round, in the row's column order (`usage_row`).
+ENGINE_FIELDS = (
+    "finish_reason", "max_tokens", "prefilled_tokens", "cached_tokens", "prompt_ms", "predicted_ms",
+)
+
+
+def _whole(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def prompt_cache_split(usage: Dict[str, Any]) -> Dict[str, Optional[int]]:
+    """`prefilled_tokens` and `cached_tokens` from a provider's usage dict.
+
+    A local engine names the two itself, and its words are kept. A vendor's
+    split goes into the same columns: the cache hit (`prompt_cache_hit_tokens`,
+    else `cache_read_input_tokens`) is `cached_tokens`, and the prompt read
+    fresh — `prompt_cache_miss_tokens`, else the rest of `prompt_tokens` — is
+    `prefilled_tokens`. Anthropic's `cache_creation_input_tokens` falls in that
+    rest: written into the cache, but read fresh on this call. No split
+    reported, or a hit larger than its prompt, leaves both None.
+    """
+    if usage.get("cached_tokens") is not None or usage.get("prefilled_tokens") is not None:
+        return {"prefilled_tokens": usage.get("prefilled_tokens"), "cached_tokens": usage.get("cached_tokens")}
+    if usage.get("prompt_cache_hit_tokens") is not None:
+        hit, fresh = _whole(usage["prompt_cache_hit_tokens"]), _whole(usage.get("prompt_cache_miss_tokens"))
+    elif usage.get("cache_read_input_tokens") is not None:
+        hit, fresh = _whole(usage["cache_read_input_tokens"]), None
+    else:
+        return {"prefilled_tokens": None, "cached_tokens": None}
+    prompt = _whole(usage.get("prompt_tokens"))
+    if hit is None or (prompt is not None and hit > prompt):
+        return {"prefilled_tokens": None, "cached_tokens": None}
+    if fresh is None and prompt is not None:
+        fresh = prompt - hit
+    return {"prefilled_tokens": fresh, "cached_tokens": hit}
+
+
+def _engine_columns(
+    finish_reason: Any, max_tokens: Any, prefilled_tokens: Any, cached_tokens: Any,
+    prompt_ms: Any, predicted_ms: Any,
+) -> Dict[str, Any]:
+    """The six engine columns, None where the provider reported nothing, or a
+    ValueError naming the one whose type is wrong."""
+    if finish_reason is not None and not isinstance(finish_reason, str):
+        raise ValueError(f"finish_reason={finish_reason!r} is not the engine's word for why it stopped")
+    # A ceiling is a positive whole number of tokens (`providers.base.positive_ceiling`).
+    if max_tokens is not None and (
+        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0
+    ):
+        raise ValueError(f"max_tokens={max_tokens!r} is not a positive int or None")
+    for name, value in (("prefilled_tokens", prefilled_tokens), ("cached_tokens", cached_tokens)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+            raise ValueError(f"{name}={value!r} is not a non-negative int or None")
+    for name, value in (("prompt_ms", prompt_ms), ("predicted_ms", predicted_ms)):
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value < 0
+        ):
+            raise ValueError(f"{name}={value!r} is not a finite, non-negative number of milliseconds")
+    return {
+        "finish_reason": finish_reason,
+        "max_tokens": max_tokens,
+        "prefilled_tokens": prefilled_tokens,
+        "cached_tokens": cached_tokens,
+        "prompt_ms": None if prompt_ms is None else float(prompt_ms),
+        "predicted_ms": None if predicted_ms is None else float(predicted_ms),
+    }
+
+
+def _cost_columns(amount: Any, currency: Any, basis: Any, reason: Any) -> Dict[str, Any]:
+    """The four cost columns, or a ValueError naming what is wrong."""
+    if amount is not None:
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+            raise ValueError(f"cost_amount={amount!r} is not a number")
+        if not math.isfinite(amount) or amount < 0:
+            raise ValueError(f"cost_amount={amount!r} is not a finite, non-negative amount")
+    if currency is not None and currency not in ISO_4217_CODES:
+        raise ValueError(f"cost_currency={currency!r} is not an ISO 4217 code")
+    if amount is None and currency is not None:
+        raise ValueError(f"cost_currency={currency!r} with no cost_amount: a currency needs an amount")
+    if amount and currency is None:
+        raise ValueError(f"cost_amount={amount!r} with no cost_currency: an amount needs its currency")
+    if basis is not None and basis not in COST_BASES:
+        raise ValueError(f"cost_basis={basis!r} is not one of {COST_BASES}")
+    if amount is None and basis is not None:
+        raise ValueError(f"cost_basis={basis!r} with no cost_amount: a basis says what an amount is")
+    return {
+        "cost_amount": None if amount is None else float(amount),
+        "cost_currency": currency,
+        "cost_basis": basis,
+        "cost_unpriced_reason": None if reason is None else str(reason),
+    }
+
+
+def _read_cost(row: Dict[str, Any]) -> None:
+    """Give a row read from disk the four cost columns. A row written before
+    2026-09-28 has only `cost_usd`, and a null there was a call nobody priced.
+    A number was a charged amount in USD where the row is `pay_per_use` or the
+    number is not zero — only the per-token tables of DeepSeek and Z.AI ever
+    produced one. A zero on any other row is the subscription branch's 0.0,
+    written for every local card: free, in no currency, on no basis.
+    `cost_usd` itself stays on the dict, as read."""
+    if "cost_amount" not in row and "cost_usd" in row:
+        legacy = row.get("cost_usd")
+        priced = isinstance(legacy, (int, float)) and not isinstance(legacy, bool)
+        charged = priced and (row.get("billing") == "pay_per_use" or legacy != 0)
+        row["cost_amount"] = float(legacy) if priced else None
+        row["cost_currency"] = "USD" if charged else None
+        row["cost_basis"] = "charged" if charged else None
+    for name in ("cost_amount", "cost_currency", "cost_basis", "cost_unpriced_reason"):
+        row.setdefault(name, None)
 
 
 def _thinking_inside_the_output(
@@ -435,7 +621,9 @@ def _partition_lock(path: Path) -> Iterator[None]:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
+            # Windows raises PermissionError (Errno 13) when lock_path is delete-pending
+            # between os.close and unlink by another concurrent writer.
             try:
                 if time.time() - lock_path.stat().st_mtime > LOCK_STALE_S:
                     lock_path.unlink()
@@ -537,9 +725,16 @@ class NodeLedger:
                                 # did not record which host served it».
                                 row.setdefault("served_by", None)
                             row.setdefault("thinking_source", None)
+                            # A row written before the two columns did not see the response.
+                            row.setdefault("content_chars", None)
+                            row.setdefault("tool_calls", None)
+                            # ... nor the engine's word on the round (2026-10-19).
+                            for name in ENGINE_FIELDS:
+                                row.setdefault(name, None)
                             row.setdefault("served_effort", None)
                             row.setdefault("peer_proved", None)
                             row.setdefault("peer_connection_type", None)
+                            _read_cost(row)
                             yield row
             except FileNotFoundError:
                 continue
@@ -551,16 +746,23 @@ class NodeLedger:
         caller: Optional[str],
         caller_kind: Optional[str] = None,
         now: Optional[datetime] = None,
+        currency: str = "USD",
     ) -> float:
-        """USD this caller has spent on this alias in the current UTC day.
+        """What this caller has been charged on this alias in the current UTC
+        day, in `currency` — the unit of the alias's ceiling.
 
         The first reader of the ledger, and the one a vendor quota is checked
         against (ADR-041 D5). The ceiling is per caller — each caller's own
         sum, never a total over callers — so the caller is a required
         argument even where it has one value. `caller_kind` narrows further
-        when given. A null `cost_usd` is a call nobody priced and adds
-        nothing; the row's `started_at` is already UTC, so the day is its
-        first ten characters.
+        when given. Rows in `currency` add whether their `cost_basis` is
+        `charged` or `unknown`: a call that may have been debited is counted
+        as debited, so a wallet nobody could read does not open the ceiling
+        (fail-closed, Mike's call, 2026-09-28). A `list_price_reference` row
+        does not add — a subscription covered it — and neither does a row in
+        another currency, which is left out without a word rather than
+        converted. A null amount is a call nobody priced. The row's
+        `started_at` is already UTC, so the day is its first ten characters.
         """
         moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         day = moment.date().isoformat()
@@ -572,9 +774,91 @@ class NodeLedger:
                 continue
             if not str(row.get("started_at", "")).startswith(day):
                 continue
-            cost = row.get("cost_usd")
+            if row.get("cost_basis") == NOT_DEBITED_BASIS or row.get("cost_currency") != currency:
+                continue
+            cost = row.get("cost_amount")
             if cost is not None:
                 total += float(cost)
+        return total
+
+    def rows_since(
+        self, since: datetime, *, until: Optional[datetime] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """Every row whose `started_at` falls in `[since, until]` (`until`
+        defaults to now), read from every month partition the window can
+        touch — never assumes the window sits inside one calendar month
+        (ADR-041 D5, amendment 2026-09-29: a guest's request-window count can
+        cross a month boundary near the 1st)."""
+        since = since.astimezone(timezone.utc)
+        until = (until or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        months: List[str] = []
+        cur = since.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        while cur <= until:
+            months.append(cur.strftime("%Y-%m"))
+            cur = (cur.replace(day=28) + timedelta(days=4)).replace(day=1)
+        for month in months:
+            for row in self.rows(month=month):
+                started = row.get("started_at")
+                if not started:
+                    continue
+                try:
+                    started_dt = datetime.fromisoformat(str(started).replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if started_dt.tzinfo is None:
+                    started_dt = started_dt.replace(tzinfo=timezone.utc)
+                if since <= started_dt <= until:
+                    yield row
+
+    def count_since(
+        self,
+        *,
+        aliases: Iterable[str],
+        since: datetime,
+        caller: Optional[str] = None,
+        caller_kind: Optional[str] = None,
+        until: Optional[datetime] = None,
+    ) -> int:
+        """How many rows on any of `aliases` fall in the window, optionally
+        narrowed to one caller and/or `caller_kind` — the guest-window request
+        count of ADR-041 D5's amendment. `aliases` is the called alias plus
+        its account siblings (an alias and its -noreason twin share one key),
+        because the vendor counts requests against the account, not the
+        alias."""
+        alias_set = set(aliases)
+        n = 0
+        for row in self.rows_since(since, until=until):
+            if row.get("alias") not in alias_set:
+                continue
+            if caller is not None and row.get("caller") != caller:
+                continue
+            if caller_kind is not None and row.get("caller_kind") != caller_kind:
+                continue
+            n += 1
+        return n
+
+    def tokens_since(
+        self,
+        *,
+        aliases: Iterable[str],
+        since: datetime,
+        caller: Optional[str] = None,
+        caller_kind: Optional[str] = None,
+        until: Optional[datetime] = None,
+    ) -> int:
+        """Prompt + completion tokens on any of `aliases` in the window — the
+        proxy this ceiling uses for the vendor's own money-based daily gate
+        (ADR-041 D5's amendment: `vendor_token_quotas`)."""
+        alias_set = set(aliases)
+        total = 0
+        for row in self.rows_since(since, until=until):
+            if row.get("alias") not in alias_set:
+                continue
+            if caller is not None and row.get("caller") != caller:
+                continue
+            if caller_kind is not None and row.get("caller_kind") != caller_kind:
+                continue
+            total += int(row.get("prompt_tokens") or 0) + int(row.get("completion_tokens") or 0)
         return total
 
 
@@ -585,10 +869,10 @@ def burn_rows(rows: Iterator[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
 
     One predicate, `route == "local"`: this node made the vendor call itself,
     whoever asked — its own agent, its own gateway client, or a guest this node
-    served on its own key (the guest's tokens, this node's dollars; what the
-    guest is charged is `tariff_amount`, not `cost_usd`). `route=peer` is
+    served on its own key (the guest's tokens, this node's money; what the
+    guest is charged is `tariff_amount`, not `cost_amount`). `route=peer` is
     excluded regardless of `caller_kind`: the money stayed with the node that
-    ran the call. Filtered on `route`, not on `cost_usd is not None`, because
+    ran the call. Filtered on `route`, not on `cost_amount is not None`, because
     `route` is the row's own answer to who ran the call.
 
     Distinct from `own_rows`, which is this set minus the rows served to peers:
@@ -602,7 +886,7 @@ def burn_rows(rows: Iterator[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
 def served_rows(rows: Iterator[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
     """What this node ran for somebody else: `route == "local"` and
     `caller_kind == "peer"`. The owner's side of a shared call — the tokens are
-    the guest's, the dollars in `cost_usd` are this node's, and what the guest
+    the guest's, the money in `cost_amount` is this node's, and what the guest
     owes for them is `tariff_amount`. A `gateway` caller is not here: the
     gateway door is local, so its client is this node's own user (D3), and its
     rows belong to `own_rows`.
@@ -615,7 +899,7 @@ def served_rows(rows: Iterator[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
 def consumed_rows(rows: Iterator[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
     """What another node ran for this one: `route == "peer"`, whoever here
     asked — an agent, or a gateway client of this node's own door. The guest's
-    side: `cost_usd` is null by construction (this node priced nothing) and the
+    side: `cost_amount` is null by construction (this node priced nothing) and the
     tariff group is the host's copy of what it charges, so `tariff_amount` is
     what is owed and `served_by` is whom it is owed to.
     """
@@ -628,7 +912,7 @@ def own_rows(rows: Iterator[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
     """This node's own consumption on its own hardware and its own key:
     `route == "local"` with a caller that is not a peer. The complement of
     `served_rows` inside `burn_rows`, which stays what the burn reader wants —
-    every local row, this node's dollars whoever asked.
+    every local row, this node's money whoever asked.
     """
     for row in rows:
         if row.get("route") == "local" and row.get("caller_kind") != "peer":
@@ -655,29 +939,54 @@ def _new_group_entry() -> Dict[str, Any]:
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "thinking_tokens": 0,
-        "cost_usd": 0.0,
+        "cost": {},
+        "cost_reference": {},
+        "cost_free": 0,
         "unpriced": 0,
         "peer_proved": {"true": 0, "false": 0, "none": 0},
         "output_includes_thinking": {"includes": 0, "excludes": 0, "unknown": 0},
+        "thinking_source": {"engine": 0, "estimated": 0, "none": 0},
     }
+
+
+def _fold_cost(entry: Dict[str, Any], row: Dict[str, Any]) -> None:
+    """Add a row's cost to its group as the row carries it (D3: never
+    re-priced): per `cost_currency` under `cost`, because two currencies do not
+    add. A zero in no currency — a local card's call — is counted under
+    `cost_free`, and a null under `unpriced`; neither is summed in as an amount.
+
+    A `NOT_DEBITED_BASIS` row (`list_price_reference`) is a price quoted for a
+    call that debited no money — a subscription or free key covered it — so it
+    is kept out of `cost` and summed separately under `cost_reference`, same
+    shape, per currency. Folding it into `cost` would show a spend that never
+    happened (THE-USAGE-SCREEN-SUMS-A-LIST-PRICE-REFERENCE-AS-IF-IT-WERE-SPENT,
+    Mike's call, 2026-09-28)."""
+    amount = row.get("cost_amount")
+    currency = row.get("cost_currency")
+    if amount is None:
+        entry["unpriced"] += 1
+    elif currency is None:
+        entry["cost_free"] += 1
+    elif row.get("cost_basis") == NOT_DEBITED_BASIS:
+        reference = entry["cost_reference"].setdefault(str(currency), {"amount": 0.0, "rows": 0})
+        reference["amount"] += float(amount)
+        reference["rows"] += 1
+    else:
+        spent = entry["cost"].setdefault(str(currency), {"amount": 0.0, "rows": 0})
+        spent["amount"] += float(amount)
+        spent["rows"] += 1
 
 
 def _fold(bucket: Dict[str, Any], key: Any, row: Dict[str, Any]) -> None:
     # A missing group key lands under "none", matching how JSON renders a
-    # None dict key, so a direct call and a round trip agree. cost_usd is
-    # added as the row carries it (D3: never re-priced); a null adds to
-    # unpriced instead.
+    # None dict key, so a direct call and a round trip agree.
     group_key = str(key) if key is not None else "none"
     entry = bucket.setdefault(group_key, _new_group_entry())
     entry["row_count"] += 1
     entry["prompt_tokens"] += row.get("prompt_tokens") or 0
     entry["completion_tokens"] += row.get("completion_tokens") or 0
     entry["thinking_tokens"] += row.get("thinking_tokens") or 0
-    cost = row.get("cost_usd")
-    if cost is None:
-        entry["unpriced"] += 1
-    else:
-        entry["cost_usd"] += float(cost)
+    _fold_cost(entry, row)
     proved = row.get("peer_proved")
     proved_key = "true" if proved is True else "false" if proved is False else "none"
     entry["peer_proved"][proved_key] += 1
@@ -685,6 +994,9 @@ def _fold(bucket: Dict[str, Any], key: Any, row: Dict[str, Any]) -> None:
     if includes not in OUTPUT_INCLUDES_THINKING:
         includes = "unknown"
     entry["output_includes_thinking"][includes] += 1
+    ts = row.get("thinking_source")
+    ts_key = ts if ts in THINKING_SOURCES else "none"
+    entry["thinking_source"][ts_key] += 1
 
 
 def _within(started_at: Any, since_dt: Optional[datetime], until_dt: Optional[datetime]) -> bool:
@@ -717,7 +1029,10 @@ def _new_role_entry() -> Dict[str, Any]:
         "duration_s": 0.0,
         "counts_source": {"ours": 0, "engine": 0},
         "peer_proved": {"true": 0, "false": 0, "none": 0},
-        "cost_usd": 0.0,
+        "thinking_source": {"engine": 0, "estimated": 0, "none": 0},
+        "cost": {},
+        "cost_reference": {},
+        "cost_free": 0,
         "unpriced": 0,
         "tariff": {},
         "tariff_unpriceable": 0,
@@ -736,7 +1051,8 @@ def _fold_role(
     add, and the two states that are not an amount are counted rather than
     summed as zero — `tariff_unpriceable` is a tariff that applied over counts
     nobody could price, `untariffed` is a call with no tariff declared, the
-    gift. `unpriced` does the same for a null `cost_usd`. A row whose
+    gift. The host's own cost folds the same way (`_fold_cost`): per
+    `cost_currency`, with `cost_free` and `unpriced` counted. A row whose
     `counts_source` is neither word counts into `row_count` and into neither
     side of that split.
     """
@@ -761,11 +1077,11 @@ def _fold_role(
     proved_key = "true" if proved is True else "false" if proved is False else "none"
     entry["peer_proved"][proved_key] += 1
 
-    cost = row.get("cost_usd")
-    if cost is None:
-        entry["unpriced"] += 1
-    else:
-        entry["cost_usd"] += float(cost)
+    ts = row.get("thinking_source")
+    ts_key = ts if ts in THINKING_SOURCES else "none"
+    entry["thinking_source"][ts_key] += 1
+
+    _fold_cost(entry, row)
 
     currency = row.get("tariff_currency")
     amount = row.get("tariff_amount")
@@ -814,10 +1130,11 @@ def usage_by_role(
 
     * `served` — what this node ran for peers, by the peer that asked
       (`by_caller`, each carrying its own `by_alias`) and by the alias that
-      answered. `cost_usd` is what this node spent, `tariff` what it is owed.
+      answered. `cost` is what this node spent, `tariff` what it is owed,
+      each per currency.
     * `consumed` — what peers ran for this node, by `consumed_key`
       (`remote:<host>:<alias>`, the host `?` where the row names none), each
-      group echoing `node_id` and `alias` so no reader parses the key. `cost_usd` is
+      group echoing `node_id` and `alias` so no reader parses the key. `cost_amount` is
       null on every such row by construction, so the money here is `tariff`:
       what this node owes, per currency.
     * `own` — this node's own calls on its own key, by alias: no peer asked,
@@ -867,7 +1184,7 @@ def summarize(
     touches no disk. Does not fold `tariff_amount`, and must never derive one:
     the amount is written once by the node that made the call, and computing it
     here from `tariff_in`/`tariff_out` would be the re-derivation D3 forbids
-    for `cost_usd`. Summing the amounts a row already carries is the reader's
+    for `cost_amount`. Summing the amounts a row already carries is the reader's
     own next step, and it has to sum per currency. `since`/`until` are ISO datetimes compared as
     datetimes, both bounds inclusive; a row whose `started_at` will not
     parse is excluded from a windowed summary.

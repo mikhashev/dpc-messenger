@@ -1,0 +1,413 @@
+"""
+Music Model Fetcher: the model files of the two music engines, from Hugging Face, pinned.
+
+Two download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`), one per
+engine: `yue2-models` (yue2.cpp's YuE2 3B Q8 backbone and its VAE) and `acestep-models`
+(acestep.cpp's four GGUF files). Each file is pinned by its repository, the revision commit,
+its sha256 and its size, all read from the Hugging Face tree listing of that commit; the URL
+is `https://huggingface.co/<repo>/resolve/<revision>/<file>`.
+
+Only the model files: the engine programs are not fetched here (step 2 of the install card);
+where a program is missing the Create panel says so and offers nothing.
+
+**Where the files go** is where each engine reads them first: yue2.cpp's `serveurperso/`
+subfolder of `[music] yue2_models_dir` (`music/yue2.py` `BACKBONE_FILES["stock"]`,
+`VAE_FILES`), acestep.cpp's `[music] acestep_models_dir` itself (`music/acestep.py`
+`MODEL_FILES`). The service gets the folder from `download_config(settings)`, read the way
+the engine reads it (`read_config`), so a folder the person set is the one filled.
+
+**Present** means the pinned file is at its place with the pinned size, or (yue2.cpp) the
+engine finds that role's file at another place it reads; nothing is hashed to say so. A
+present file is never downloaded again.
+
+**Resume.** A file lands in `<name>.part` beside its place. A connection that drops mid-way
+is continued from the `.part` with an HTTP Range request, a few times in one download and
+again at the next install; a server that ignores the Range (200) is read from the start. The
+sha256 covers the whole file (what was in the `.part` is read once to seed it); a mismatch
+deletes the `.part` and fails, naming the file. The `.part` becomes the file through
+`os.replace`.
+
+**Licence**: each set carries `LICENCE` (`key`, `url`, `note`), which the consent dialog
+shows before the person agrees.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import logging
+import os
+import socket
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from . import local_engine_pin_fetcher
+
+logger = logging.getLogger(__name__)
+
+# Tests point this at a local server.
+HF_BASE = "https://huggingface.co"
+
+_CHUNK = 1 << 20
+_TIMEOUT_S = 60
+# Tries per file in one download; each continues from what the .part holds.
+_ATTEMPTS = 4
+# Seconds before the second try, twice that before the third, and so on.
+_RETRY_PAUSE_S = 2.0
+
+
+@dataclass(frozen=True)
+class PinnedFile:
+    repo: str
+    revision: str
+    name: str                # the file's name in the repository
+    target: str              # where it goes, relative to the engine's models folder
+    size: int
+    sha256: str
+    role: str
+
+    def url(self) -> str:
+        return f"{HF_BASE}/{self.repo}/resolve/{self.revision}/{self.name}"
+
+
+class DownloadError(RuntimeError):
+    """A file did not arrive whole; what is in its .part is kept for the next try."""
+
+
+class _RangeNotContinued(DownloadError):
+    """The server answered the range from another byte: the .part cannot be continued."""
+
+
+# -- the pins (Hugging Face tree listings of these commits, read 2026-12-12) ----------------
+
+YUE2_REPO = "Serveurperso/YuE2-GGUF"
+YUE2_REVISION = "e630f2b8f6aedf8254c3186438633c1b5eeaf80a"
+ACESTEP_REPO = "Serveurperso/ACE-Step-1.5-GGUF"
+ACESTEP_REVISION = "666ac70204440867d8c01ba4b119cc79c95b370a"
+
+YUE2_FILES: Tuple[PinnedFile, ...] = (
+    PinnedFile(YUE2_REPO, YUE2_REVISION, "YuE2-3B-Q8_0.gguf", "serveurperso/YuE2-3B-Q8_0.gguf",
+               3810232064, "41121ce97786d7795a325bcf123ca196956c03bb252c9e75384cfc1f2fc19e6b", "backbone"),
+    PinnedFile(YUE2_REPO, YUE2_REVISION, "YuE2-Vae-F32.gguf", "serveurperso/YuE2-Vae-F32.gguf",
+               530497344, "93e49dfb1970e89ad64cacb17cf13b5d05f6bb30ef7ed3adae3050bcb728638a", "vae"),
+)
+
+ACESTEP_FILES: Tuple[PinnedFile, ...] = (
+    PinnedFile(ACESTEP_REPO, ACESTEP_REVISION, "acestep-5Hz-lm-4B-Q8_0.gguf", "acestep-5Hz-lm-4B-Q8_0.gguf",
+               4457323648, "972f91147a167f0c041f1b158d67985a82c0f6a852e68cdf70e46030cf08b1bc", "lm"),
+    PinnedFile(ACESTEP_REPO, ACESTEP_REVISION, "acestep-v15-turbo-Q8_0.gguf", "acestep-v15-turbo-Q8_0.gguf",
+               2549528000, "288f708a61cfc241013a98a62f98ba331f83fe34d0d3559acdd9b0f6a2f7cd6b", "dit"),
+    PinnedFile(ACESTEP_REPO, ACESTEP_REVISION, "Qwen3-Embedding-0.6B-Q8_0.gguf", "Qwen3-Embedding-0.6B-Q8_0.gguf",
+               784144960, "972f23255e46adfe744a0eb9a0039f3c63988f65753b0968d776e8b27168c321", "text_encoder"),
+    PinnedFile(ACESTEP_REPO, ACESTEP_REVISION, "vae-BF16.gguf", "vae-BF16.gguf",
+               337420928, "0599862ac5d15cd308e1d2e368373aea6c02e25ebd1737ad4a4562a0901b0ef8", "vae"),
+)
+
+
+# -- one file -------------------------------------------------------------------------------
+
+
+def _part_of(dest: Path, pinned: PinnedFile) -> Path:
+    """The .part of `dest` for this pin: named by the pin's sha256, so a .part an older pin left is
+    never continued into a file that cannot match (Zcode #177, 3)."""
+    return dest.with_name(f"{dest.name}.{pinned.sha256[:12]}.part")
+
+
+def _parts_of(dest: Path) -> List[Path]:
+    """Every .part beside `dest`, of any pin, and the unnamed one an earlier version wrote."""
+    found = list(dest.parent.glob(f"{dest.name}.*.part")) if dest.parent.is_dir() else []
+    bare = dest.with_name(dest.name + ".part")
+    return found + ([bare] if bare.is_file() else [])
+
+
+def _drop_parts(dest: Path, keep: Optional[Path] = None) -> None:
+    for part in _parts_of(dest):
+        if part != keep:
+            logger.info("%s: removing %s, which no download continues", dest.name, part.name)
+            part.unlink(missing_ok=True)
+
+
+def _seed(part: Path, have: int) -> "hashlib._Hash":
+    digest = hashlib.sha256()
+    if have:
+        with open(part, "rb") as src:
+            while True:
+                chunk = src.read(_CHUNK)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    return digest
+
+
+def _range_start(content_range: Optional[str]) -> Optional[int]:
+    """The first byte of `bytes <first>-<last>/<total>`, or None when it does not read."""
+    if not content_range or not content_range.strip().lower().startswith("bytes "):
+        return None
+    try:
+        return int(content_range.strip()[6:].split("-", 1)[0])
+    except ValueError:
+        return None
+
+
+class _Landed:
+    """What the .part holds: its byte count and the sha256 of those bytes, kept in step."""
+
+    def __init__(self, part: Path):
+        self.have = part.stat().st_size if part.is_file() else 0
+        self.digest = _seed(part, self.have) if self.have else hashlib.sha256()
+
+    def restart(self) -> None:
+        self.have, self.digest = 0, hashlib.sha256()
+
+
+def _one_request(pinned: PinnedFile, part: Path, landed: _Landed,
+                 progress: Optional[Callable[[int], None]]) -> None:
+    """One GET of the rest of the file into `part`. Raises on a dropped connection, after
+    keeping what arrived (`landed` stays in step with the .part)."""
+    headers = {"Range": f"bytes={landed.have}-"} if landed.have else {}
+    request = urllib.request.Request(pinned.url(), headers=headers)
+    with urllib.request.urlopen(request, timeout=_TIMEOUT_S) as resp:
+        status = getattr(resp, "status", None) or resp.getcode()
+        if landed.have and status == 206:
+            start = _range_start(resp.headers.get("Content-Range"))
+            if start != landed.have:
+                raise _RangeNotContinued(f"{pinned.name}: the server answered the range from byte {start}, "
+                                         f"not {landed.have}")
+            mode = "ab"
+        elif status == 200:
+            length = resp.headers.get("Content-Length")
+            if length is not None and length.isdigit() and int(length) != pinned.size:
+                raise ValueError(f"{pinned.name}: the server offers {int(length)} bytes, the pin says "
+                                 f"{pinned.size}; it is not the file we pinned")
+            if landed.have:
+                logger.info("%s: the server ignored the range; reading it from the start", pinned.name)
+            landed.restart()
+            mode = "wb"
+        else:
+            raise DownloadError(f"{pinned.name}: the server answered HTTP {status}")
+        with open(part, mode) as out:
+            while True:
+                chunk = resp.read(_CHUNK)
+                if not chunk:
+                    break
+                if landed.have + len(chunk) > pinned.size:
+                    raise ValueError(f"{pinned.name}: the server sent more than the pinned {pinned.size} bytes")
+                out.write(chunk)
+                landed.digest.update(chunk)
+                landed.have += len(chunk)
+                if progress:
+                    progress(landed.have)
+            # On disk before it can be renamed: "present" is read from the size alone (Zcode #177).
+            out.flush()
+            os.fsync(out.fileno())
+
+
+# A dropped or stalled connection: the next try continues from the .part.
+_DROPPED = (ConnectionError, TimeoutError, socket.timeout, http.client.HTTPException, DownloadError)
+
+
+def fetch_file(pinned: PinnedFile, dest: Path, progress: Optional[Callable[[int], None]] = None,
+               attempts: int = _ATTEMPTS) -> None:
+    """Bring `pinned` to `dest`, continuing a `.part` beside it; blocking. `progress(bytes)` gets
+    the bytes of this file on disk so far. ValueError on a sha256 or size the pin does not
+    match (the .part is deleted); DownloadError when the file did not arrive whole (kept)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = _part_of(dest, pinned)
+    _drop_parts(dest, keep=part)
+    if part.is_file() and part.stat().st_size > pinned.size:
+        logger.warning("%s: %s holds more than the pinned size; starting again", pinned.name, part)
+        part.unlink()
+    landed = _Landed(part)
+    if landed.have and progress:
+        progress(landed.have)
+    last_error: Optional[BaseException] = None
+    for attempt in range(1, attempts + 1):
+        if landed.have >= pinned.size:
+            break
+        if attempt > 1 and _RETRY_PAUSE_S:
+            time.sleep(_RETRY_PAUSE_S * (attempt - 1))
+        try:
+            _one_request(pinned, part, landed, progress)
+        except _RangeNotContinued as e:
+            logger.warning("%s: %s; starting again", pinned.name, e)
+            part.unlink(missing_ok=True)
+            landed.restart()
+            last_error = e
+            continue
+        except urllib.error.HTTPError as e:
+            if e.code == 416 and landed.have:
+                # The server cannot give this range: the .part is not a start of this file.
+                logger.warning("%s: range from %d refused (416); starting again", pinned.name, landed.have)
+                part.unlink(missing_ok=True)
+                landed.restart()
+                last_error = e
+                continue
+            raise DownloadError(f"{pinned.name}: HTTP {e.code} from {pinned.url()}") from e
+        except ValueError:
+            part.unlink(missing_ok=True)
+            raise
+        except (urllib.error.URLError, *_DROPPED) as e:
+            last_error = e
+        if landed.have < pinned.size:
+            logger.info("%s: %d of %d bytes after try %d (%s); continuing", pinned.name, landed.have,
+                        pinned.size, attempt, last_error or "the connection ended early")
+    if landed.have < pinned.size:
+        raise DownloadError(
+            f"{pinned.name}: the download stopped at {landed.have} of {pinned.size} bytes "
+            f"({last_error or 'the connection ended early'}); install again to continue from there")
+    actual = landed.digest.hexdigest()
+    if actual != pinned.sha256:
+        part.unlink(missing_ok=True)
+        raise ValueError(f"{pinned.name}: sha256 mismatch, expected {pinned.sha256}, got {actual}; "
+                         "the download is not the file we pinned and was deleted")
+    os.replace(part, dest)
+
+
+# -- one engine's set -----------------------------------------------------------------------
+
+
+class MusicModelSet:
+    """One engine's model files as a download module (`DOWNLOAD_NAME`, `PURPOSE`,
+    `CONSEQUENCE_IF_DECLINED`, `LICENCE`, `is_present`, `size_bytes`, `location`, `download`)."""
+
+    def __init__(self, *, engine: str, download_name: str, purpose: str, consequence: str,
+                 licence: Dict[str, str], files: Sequence[PinnedFile], models_subdir: Tuple[str, ...]):
+        self.ENGINE = engine
+        self.DOWNLOAD_NAME = download_name
+        self.PURPOSE = purpose
+        self.CONSEQUENCE_IF_DECLINED = consequence
+        self.LICENCE = dict(licence)
+        self.FILES: Tuple[PinnedFile, ...] = tuple(files)
+        self._models_subdir = models_subdir
+
+    def __repr__(self) -> str:
+        return f"<MusicModelSet {self.DOWNLOAD_NAME}>"
+
+    # -- the folder --------------------------------------------------------------------
+
+    def download_config(self, settings: Any) -> Dict[str, Any]:
+        """`{"models_dir": ...}` as the engine reads it from `[music]` (its `read_config`)."""
+        home = Path(settings.dpc_home_dir)
+        if self.ENGINE == "yue2":
+            from ..music.yue2 import read_config
+        else:
+            from ..music.acestep import read_config
+        return {"models_dir": str(read_config(settings.get, home).models_dir)}
+
+    def models_dir(self, config: Optional[Dict[str, Any]] = None) -> Path:
+        raw = (config or {}).get("models_dir")
+        if raw:
+            return Path(raw)
+        return local_engine_pin_fetcher.current_dpc_home().joinpath("models", "music", *self._models_subdir)
+
+    def _elsewhere(self, role: str) -> Sequence[str]:
+        """The other places the engine reads `role`'s file from (relative), beside the target."""
+        if self.ENGINE == "yue2":
+            from ..music import yue2
+            return {"backbone": tuple(yue2.BACKBONE_FILES["stock"]), "vae": tuple(yue2.VAE_FILES)}.get(role, ())
+        return ()
+
+    # -- the reads ---------------------------------------------------------------------
+
+    def _present(self, pinned: PinnedFile, folder: Path) -> bool:
+        target = folder / pinned.target
+        try:
+            if target.is_file() and target.stat().st_size == pinned.size:
+                return True
+        except OSError:
+            pass
+        return any((folder / rel).is_file() for rel in self._elsewhere(pinned.role) if rel != pinned.target)
+
+    def missing(self, config: Optional[Dict[str, Any]] = None) -> List[PinnedFile]:
+        folder = self.models_dir(config)
+        return [f for f in self.FILES if not self._present(f, folder)]
+
+    def is_present(self, config: Optional[Dict[str, Any]] = None) -> bool:
+        return not self.missing(config)
+
+    def size_bytes(self, config: Optional[Dict[str, Any]] = None) -> int:
+        """The bytes still to fetch: the pinned sizes of the files not present, less what a .part of
+        the same pin already holds (the dialog's size and the free-space check, Zcode #177, 1)."""
+        folder = self.models_dir(config)
+        left = 0
+        for f in self.missing(config):
+            part = _part_of(folder / f.target, f)
+            try:
+                have = part.stat().st_size if part.is_file() else 0
+            except OSError:
+                have = 0
+            left += f.size - min(have, f.size)
+        return left
+
+    def location(self, config: Optional[Dict[str, Any]] = None) -> str:
+        return str(self.models_dir(config))
+
+    def drop_parts_of_present(self, config: Optional[Dict[str, Any]] = None,
+                              missing: Optional[List[PinnedFile]] = None) -> None:
+        """Remove the .part of every file already in place: it came another way, nothing
+        continues it (Zcode #177, 4; #195, also when nothing is left to download)."""
+        folder = self.models_dir(config)
+        todo = self.missing(config) if missing is None else missing
+        for pinned in self.FILES:
+            if pinned not in todo:
+                _drop_parts(folder / pinned.target)
+
+    # -- the download ------------------------------------------------------------------
+
+    def download(self, on_progress: Optional[Callable[[int, int], None]] = None,
+                 config: Optional[Dict[str, Any]] = None) -> None:
+        """Fetch every missing file, one bar across them; blocking, run it in a thread."""
+        folder = self.models_dir(config)
+        todo = self.missing(config)
+        self.drop_parts_of_present(config, todo)
+        total = sum(f.size for f in todo)
+        done = 0
+        for pinned in todo:
+            dest = folder / pinned.target
+            logger.info("Fetching %s %s (%d bytes) into %s", pinned.repo, pinned.name, pinned.size, dest)
+
+            def _report(got: int, base: int = done) -> None:
+                if on_progress:
+                    on_progress(base + got, total)
+
+            fetch_file(pinned, dest, _report)
+            done += pinned.size
+        if on_progress and total:
+            on_progress(total, total)
+
+
+YUE2_MODELS = MusicModelSet(
+    engine="yue2",
+    download_name="yue2-models",
+    purpose="Making songs with yue2.cpp in the Music Player's Create panel (the YuE2 3B Q8 backbone and its VAE)",
+    consequence="yue2.cpp stays not installed in the Create panel until its model files are downloaded.",
+    licence={"key": "cc-by-nc-4.0",
+             "url": f"https://huggingface.co/{YUE2_REPO}/blob/{YUE2_REVISION}/LICENSE",
+             "note": "CC BY-NC 4.0: non-commercial use only"},
+    files=YUE2_FILES,
+    models_subdir=("yue2",),
+)
+
+ACESTEP_MODELS = MusicModelSet(
+    engine="acestep",
+    download_name="acestep-models",
+    purpose=("Making songs with acestep.cpp in the Music Player's Create panel (the ACE-Step 1.5 4B LM, "
+             "turbo DiT, text encoder and VAE)"),
+    consequence="acestep.cpp stays not installed in the Create panel until its model files are downloaded.",
+    licence={"key": "mit",
+             "url": f"https://huggingface.co/{ACESTEP_REPO}/blob/{ACESTEP_REVISION}/LICENSE",
+             "note": "MIT: commercial use allowed"},
+    files=ACESTEP_FILES,
+    models_subdir=("ace-step",),
+)
+
+SETS: Dict[str, MusicModelSet] = {"yue2": YUE2_MODELS, "acestep": ACESTEP_MODELS}
+
+
+def for_engine(engine: str) -> MusicModelSet:
+    """The model set of engine `yue2` or `acestep`; KeyError for anything else."""
+    return SETS[engine]

@@ -2,21 +2,50 @@
 <!-- Displays connection status, node info, peer list, chat list, and action buttons -->
 
 <script lang="ts">
-  import { providerBalance, getProviderBalance } from '$lib/coreService';
+  import { providerAccounts, getProviderBalances, sendCommand } from '$lib/coreService';
+  import { voiceMemoryNote } from '$lib/utils/voiceMemoryExtra';
+  import {
+    cachedPeerLines,
+    cachedPeerName,
+    cachedPeerSeen,
+    cachedPeersRemoveAllQuestion,
+    type CachedPeerRow,
+  } from '$lib/utils/cachedPeers';
+  import { copyText } from '$lib/utils/clipboard';
+  import { peerRowLabel } from '$lib/utils/peerRowLabel';
   import { buildAgentModelConfigPayload } from '$lib/agentModelConfig';
+  import { accountLevel, formatQuotaLine, providerTypeLabel } from './inferenceSharing';
+  import { agentTurns } from '$lib/services/agents';
+  import { agentHostDisplay, heldModelLabel, missingModelBadge, type HostPeer } from './agentComputeHost';
+  import { compactionOffLine, computeHostNote, modelRoute, optionWithRoute, routeForAlias } from './agentModelRoute';
+  import { BURST_QUIET_DEFAULT_SECONDS, BURST_QUIET_MAX_SECONDS, burstQuietFromAgent, burstQuietToSend } from '$lib/utils/burstQuiet';
+  import { ownerUserIdFromAgent, ownerUserIdToSend } from '$lib/utils/telegramOwner';
+  import { agentStatusLine, buttonSummary, chatNamer } from '$lib/utils/agentMap';
+  import { musicButtonSummary } from '$lib/services/music';
+  import MarqueeText from './MarqueeText.svelte';
+  import { logAction } from '$lib/utils/actionLog';
 
-  // DeepSeek account balance pill (Phase 2b cut 2) — always-visible operational indicator.
-  let balPill = $derived.by(() => {
-    const b = $providerBalance;
-    if (!b || b.status !== 'success' || !b.balance) return null;
-    const infos = b.balance.balance_infos;
-    const info = Array.isArray(infos) && infos.length ? infos[0] : null;
-    if (!info) return null;
-    const total = parseFloat(info.total_balance);
-    const available = b.balance.is_available !== false;
-    const level = (!available || (!isNaN(total) && total < 1)) ? 'critical'
-      : (!isNaN(total) && total < 3) ? 'low' : 'ok';
-    return { currency: info.currency || 'USD', total: info.total_balance, level };
+  // Account balance rows (one per DeepSeek/NeuralDeep/... account, 2026-09-28
+  // — was a single hard-coded DeepSeek pill with no provider name). Level
+  // colours the left border the same way the old pill did; a subscription
+  // account's wallet is not debited, so its level comes from the quota
+  // instead (accountLevel), never from the wallet number.
+  let balanceRows = $derived.by(() => {
+    return $providerAccounts.map((row) => {
+      const balance = row.result?.balance;
+      const info = balance?.balance_infos?.[0];
+      const label = row.label || providerTypeLabel(row.provider_type);
+      const quotaLine = balance ? formatQuotaLine(balance) : '';
+      return {
+        account: row.account,
+        label,
+        aliases: row.aliases,
+        currency: info?.currency ?? null,
+        total: info?.total_balance ?? null,
+        level: accountLevel(balance),
+        quotaLine,
+      };
+    });
   });
 
   // State for Telegram linking dialog
@@ -34,8 +63,15 @@
   let modelConfigCompactionEnabled = $state<boolean>(false);
   let modelConfigCompactionProvider = $state('');
   let modelConfigCompactionThreshold = $state<number>(0.8);
-  let modelConfigProvidersList = $state<{alias: string, model: string, type: string, is_remote?: boolean, peer_id?: string}[]>([]);
+  let modelConfigProvidersList = $state<{alias: string, model: string, type: string, is_remote?: boolean, peer_id?: string, route?: string, provider_kind?: string, host_scope?: string, supports_vision?: boolean, supports_voice?: boolean}[]>([]);
+  // The agent's own Voice model ('' = the node's global one), and what the global
+  // one is, for the "Default (global)" option to name.
+  let modelConfigVoiceProvider = $state('');
+  let modelConfigGlobalVoice = $state('');
+  // Voice runs on this node: a peer's row is never offered.
+  let modelConfigVoiceRows = $derived(modelConfigProvidersList.filter(p => !p.is_remote && p.supports_voice));
   let modelConfigSaving = $state(false);
+  let modelConfigError = $state('');
   let modelConfigReasoningEffort = $state('');
   // The words belong to the model picked above, so the sentence follows the dropdown.
   const FLEET_EFFORTS = ['low', 'medium', 'high', 'max'];
@@ -65,11 +101,16 @@
       ? { words: row.reasoning_words as string[], default: row.reasoning_default as string | null }
       : null;
   });
+  // The node the agent's Main LLM runs on (its stored `compute_host`; '' = this node)
+  // and the aliases the dialog opened with. A peer's models are in no list while the
+  // peer is offline, so these are what keep the dropdowns from going empty.
+  let modelConfigComputeHost = $state('');
+  let modelConfigLoaded = $state({ main: '', sleep: '', snapshot: '', compaction: '' });
+  // Names of peers that are not connected now, from the peer cache; only read to
+  // name a host. Whether a host is connected comes from the status alone.
+  let knownPeerRows = $state<HostPeer[]>([]);
   let modelConfigRetrievalVector = $state<'native' | 'grafeo'>('native');
   let modelConfigRetrievalText = $state<'native' | 'grafeo'>('native');
-  let mainConfigPeerId = $derived(
-    modelConfigProvidersList.find(p => p.alias === modelConfigProviderAlias && p.is_remote)?.peer_id || ''
-  );
 
   // All available agent event types (mirrors EVENT_EMOJIS in agent_telegram_bridge.py)
   const ALL_EVENT_TYPES: { key: string; label: string }[] = [
@@ -108,11 +149,28 @@
   // Telegram configuration fields
   let telegramBotToken = $state('');
   let telegramAllowedChatIds = $state('');
+  let telegramOwnerUserId = $state('');
   let telegramEventFilter = $state(DEFAULT_EVENT_FILTER);
   let telegramMaxEventsPerMinute = $state(20);
   let telegramCooldownSeconds = $state(3.0);
+  let telegramBurstQuietSeconds = $state<number | null>(BURST_QUIET_DEFAULT_SECONDS);
   let telegramTranscriptionEnabled = $state(true);
   let telegramUnifiedConversation = $state(false);
+
+  // The peer row's "more actions" menu: one open at a time, closed by an outside
+  // click or Escape.
+  let openPeerMenu = $state<string | null>(null);
+
+  function closePeerMenuOnOutsideClick(e: MouseEvent) {
+    if (openPeerMenu && !(e.target as Element | null)?.closest?.('.row-menu')) openPeerMenu = null;
+  }
+
+  function closePeerMenuOnEscape(e: KeyboardEvent) {
+    if (e.key !== 'Escape' || !openPeerMenu) return;
+    const opener = document.querySelector<HTMLElement>('.row-menu-btn[aria-expanded="true"]');
+    openPeerMenu = null;
+    opener?.focus();
+  }
 
   // Handle Telegram link button click
   function handleLinkTelegram(agentId: string) {
@@ -122,9 +180,11 @@
     // Pre-populate with existing config or defaults
     telegramBotToken = agent?.telegram_bot_token || '';
     telegramAllowedChatIds = agent?.telegram_allowed_chat_ids?.join(', ') || '';
+    telegramOwnerUserId = ownerUserIdFromAgent(agent?.telegram_owner_user_id);
     telegramEventFilter = agent?.telegram_event_filter?.join(',') || DEFAULT_EVENT_FILTER;
     telegramMaxEventsPerMinute = agent?.telegram_max_events_per_minute || 20;
     telegramCooldownSeconds = agent?.telegram_cooldown_seconds || 3.0;
+    telegramBurstQuietSeconds = burstQuietFromAgent(agent?.telegram_burst_quiet_seconds);
     telegramTranscriptionEnabled = agent?.telegram_transcription_enabled !== false;
     telegramUnifiedConversation = agent?.telegram_unified_conversation === true;
 
@@ -143,13 +203,25 @@
       try {
         const chatIds = telegramAllowedChatIds.split(',').map(id => id.trim()).filter(id => id);
         const eventFilter = telegramEventFilter.split(',').map(e => e.trim()).filter(e => e);
+        const burstQuiet = burstQuietToSend(telegramBurstQuietSeconds);
+        if ('error' in burstQuiet) {
+          linkErrorMessage = burstQuiet.error;
+          return;
+        }
+        const ownerUserId = ownerUserIdToSend(telegramOwnerUserId);
+        if ('error' in ownerUserId) {
+          linkErrorMessage = ownerUserId.error;
+          return;
+        }
 
         await onLinkAgentTelegram(linkingAgentId, {
           bot_token: telegramBotToken.trim(),
           chat_ids: chatIds,
+          owner_user_id: ownerUserId.value,
           event_filter: eventFilter,
           max_events_per_minute: telegramMaxEventsPerMinute,
           cooldown_seconds: telegramCooldownSeconds,
+          burst_quiet_seconds: burstQuiet.value,
           transcription_enabled: telegramTranscriptionEnabled,
           unified_conversation: telegramUnifiedConversation,
         });
@@ -157,9 +229,11 @@
         showTelegramLinkDialog = false;
         telegramBotToken = '';
         telegramAllowedChatIds = '';
+        telegramOwnerUserId = '';
         telegramEventFilter = DEFAULT_EVENT_FILTER;
         telegramMaxEventsPerMinute = 20;
         telegramCooldownSeconds = 3.0;
+        telegramBurstQuietSeconds = BURST_QUIET_DEFAULT_SECONDS;
         telegramTranscriptionEnabled = true;
         telegramUnifiedConversation = false;
         linkErrorMessage = '';
@@ -188,9 +262,11 @@
         showTelegramLinkDialog = false;
         telegramBotToken = '';
         telegramAllowedChatIds = '';
+        telegramOwnerUserId = '';
         telegramEventFilter = DEFAULT_EVENT_FILTER;
         telegramMaxEventsPerMinute = 20;
         telegramCooldownSeconds = 3.0;
+        telegramBurstQuietSeconds = BURST_QUIET_DEFAULT_SECONDS;
         telegramTranscriptionEnabled = true;
         telegramUnifiedConversation = false;
         linkErrorMessage = '';
@@ -206,9 +282,11 @@
     showTelegramLinkDialog = false;
     telegramBotToken = '';
     telegramAllowedChatIds = '';
+    telegramOwnerUserId = '';
     telegramEventFilter = 'task_completed,task_failed,agent_message';
     telegramMaxEventsPerMinute = 20;
     telegramCooldownSeconds = 3.0;
+    telegramBurstQuietSeconds = BURST_QUIET_DEFAULT_SECONDS;
     telegramTranscriptionEnabled = true;
     telegramUnifiedConversation = false;
     linkErrorMessage = '';
@@ -224,23 +302,34 @@
   async function handleModelConfig(agentId: string) {
     modelConfigAgentId = agentId;
     modelConfigSaving = false;
+    modelConfigError = '';
     try {
       const result = await onGetAgentModelConfig(agentId);
       modelConfigProviderAlias = result.provider_alias || '';
       modelConfigSleepProvider = result.sleep_provider_alias || '';
       modelConfigSnapshotProvider = result.snapshot_summarize_provider || '';
+      modelConfigComputeHost = result.compute_host || '';
       modelConfigSnapshotThreshold = Number(result.snapshot_summarize_threshold) > 0
         ? Number(result.snapshot_summarize_threshold)
         : 8000;
       modelConfigCompactionEnabled = result.compaction_enabled === true;
       modelConfigCompactionProvider = result.compaction_provider || '';
+      modelConfigLoaded = {
+        main: modelConfigProviderAlias,
+        sleep: modelConfigSleepProvider,
+        snapshot: modelConfigSnapshotProvider,
+        compaction: modelConfigCompactionProvider,
+      };
       modelConfigCompactionThreshold = Number(result.compaction_threshold) > 0
         ? Number(result.compaction_threshold)
         : 0.8;
       modelConfigProvidersList = result.providers || [];
       modelConfigReasoningEffort = result.reasoning_effort || '';
+      modelConfigVoiceProvider = result.voice_provider_alias || '';
+      modelConfigGlobalVoice = result.global_voice_provider || '';
       modelConfigRetrievalVector = (result.retrieval_vector === 'grafeo') ? 'grafeo' : 'native';
       modelConfigRetrievalText = (result.retrieval_text === 'grafeo') ? 'grafeo' : 'native';
+      if (hostOffline(modelConfigComputeHost)) await loadKnownPeerNames();
       showModelConfigPopup = true;
     } catch (error) {
       console.error('Failed to load agent model config:', error);
@@ -249,6 +338,7 @@
 
   async function saveModelConfig() {
     modelConfigSaving = true;
+    modelConfigError = '';
     try {
       await onSaveAgentModelConfig(modelConfigAgentId, buildAgentModelConfigPayload({
         providerAlias: modelConfigProviderAlias,
@@ -261,10 +351,13 @@
         retrievalVector: modelConfigRetrievalVector,
         retrievalText: modelConfigRetrievalText,
         reasoningEffort: modelConfigReasoningEffort,
+        voiceProvider: modelConfigVoiceProvider,
+        loadedProviderAlias: modelConfigLoaded.main,
       }));
       showModelConfigPopup = false;
     } catch (error) {
       console.error('Failed to save agent model config:', error);
+      modelConfigError = error instanceof Error ? error.message : String(error);
     } finally {
       modelConfigSaving = false;
     }
@@ -284,6 +377,7 @@
     peer_info?: Array<{ node_id: string; name?: string }>;
     p2p_peers?: string[];
     cached_peers_count?: number;
+    voice_memory_installed?: boolean;
   };
 
   type ChatInfo = {
@@ -299,6 +393,10 @@
     name: string;
     provider_alias: string;
     reasoning_effort?: string;
+    compute_host?: string;
+    // Role names whose alias is absent from this node's providers; [] for an agent on a peer.
+    missing_aliases?: string[];
+    alias_roles?: Record<string, string>;
     profile_name: string;
     instruction_set_name?: string;
     created_at: string;
@@ -307,9 +405,11 @@
     telegram_enabled?: boolean;
     telegram_bot_token?: string;
     telegram_allowed_chat_ids?: string[];
+    telegram_owner_user_id?: string | null;
     telegram_event_filter?: string[];
     telegram_max_events_per_minute?: number;
     telegram_cooldown_seconds?: number;
+    telegram_burst_quiet_seconds?: number | null;
     telegram_transcription_enabled?: boolean;
     telegram_unified_conversation?: boolean;
     telegram_linked_at?: string;
@@ -337,7 +437,15 @@
     onOpenInstructionsEditor,
     onOpenFirewallEditor,
     onOpenProvidersEditor,
+    onOpenVoiceSettings,
+    onOpenBackgroundModels,
+    onOpenPrivacyLogging,
+    onOpenTelegramDiscord,
+    onOpenNetwork,
     onOpenAgentBoard,
+    onOpenAgentMap,
+    onOpenMusicPlayer,
+    onOpenVideoPlayer,
     onConnectPeer,
     onResetUnreadCount,
     onGetPeerDisplayName,
@@ -345,11 +453,9 @@
     onAddAgentChat,
     onDeleteAIChat,
     onDisconnectPeer,
+    onBlockPeer,
     groupChats = new Map(),
     onCreateGroup,
-    onLeaveGroup,
-    onDeleteGroup,
-    selfNodeId = "",
     // Agent list (Phase 4)
     agents = [],
     onSelectAgent,
@@ -376,7 +482,15 @@
     onOpenInstructionsEditor: () => void;
     onOpenFirewallEditor: () => void;
     onOpenProvidersEditor: () => void;
+    onOpenVoiceSettings?: () => void;
+    onOpenBackgroundModels?: () => void;
+    onOpenPrivacyLogging?: () => void;
+    onOpenTelegramDiscord?: () => void;
+    onOpenNetwork?: () => void;
     onOpenAgentBoard?: () => void;
+    onOpenAgentMap?: () => void;
+    onOpenMusicPlayer?: () => void;
+    onOpenVideoPlayer?: () => void;
     onConnectPeer: () => void;
     onResetUnreadCount: (peerId: string) => void;
     onGetPeerDisplayName: (peerId: string) => string;
@@ -384,11 +498,9 @@
     onAddAgentChat?: () => void;
     onDeleteAIChat: (chatId: string) => void;
     onDisconnectPeer: (peerId: string) => void;
+    onBlockPeer?: (peerId: string) => void;
     groupChats?: Map<string, any>;
     onCreateGroup?: () => void;
-    onLeaveGroup?: (groupId: string) => void;
-    onDeleteGroup?: (groupId: string) => void;
-    selfNodeId?: string;
     // Agent list (Phase 4)
     agents?: AgentInfo[];
     onSelectAgent?: (agentId: string) => void;
@@ -396,16 +508,18 @@
     onLinkAgentTelegram?: (agentId: string, config: {
       bot_token: string;
       chat_ids: string[];
+      owner_user_id?: string | null;
       event_filter?: string[];
       max_events_per_minute?: number;
       cooldown_seconds?: number;
+      burst_quiet_seconds?: number;
       transcription_enabled?: boolean;
       unified_conversation?: boolean;
     }) => Promise<void>;
     onUnlinkAgentTelegram?: (agentId: string) => Promise<void>;
     onSetAgentTelegramEnabled?: (agentId: string, enabled: boolean) => Promise<void>;
     onGetAgentModelConfig: (agentId: string) => Promise<any>;
-    onSaveAgentModelConfig: (agentId: string, config: { provider_alias: string; sleep_provider_alias: string | null; snapshot_summarize_provider?: string | null; snapshot_summarize_threshold?: number | null; compaction_enabled?: boolean; compaction_provider?: string | null; compaction_threshold?: number | null; retrieval_vector?: 'native' | 'grafeo'; retrieval_text?: 'native' | 'grafeo' }) => Promise<void>;
+    onSaveAgentModelConfig: (agentId: string, config: { provider_alias: string | null; sleep_provider_alias: string | null; snapshot_summarize_provider?: string | null; snapshot_summarize_threshold?: number | null; compaction_enabled?: boolean; compaction_provider?: string | null; compaction_threshold?: number | null; retrieval_vector?: 'native' | 'grafeo'; retrieval_text?: 'native' | 'grafeo'; voice_provider_alias?: string }) => Promise<void>;
   } = $props();
 
   // The agent whose dialog is open, and the two states it can be in. Being
@@ -419,7 +533,181 @@
   const linkingAgent = $derived(agents.find(a => a.agent_id === linkingAgentId));
   const linkingConfigured = $derived(isTelegramConfigured(linkingAgent));
   const linkingEnabled = $derived(!!linkingAgent?.telegram_enabled);
+
+  // The Main LLM's host: what the dialog and the agent rows say when it is offline.
+  // Connected peers first, so a cached row never overrides what the status says.
+  let hostPeers = $derived<HostPeer[]>([...(nodeStatus?.peer_info ?? []), ...knownPeerRows]);
+
+  // Unknown (no status yet) is not offline.
+  function hostOffline(host?: string): boolean {
+    return !!host && host !== 'local' && !!nodeStatus && !agentHostDisplay(host, nodeStatus.peer_info).connected;
+  }
+  function hostName(host: string): string {
+    return agentHostDisplay(host, hostPeers).shortName;
+  }
+
+  async function loadKnownPeerNames() {
+    try {
+      const r: any = await sendCommand('list_cached_peers', {});
+      if (r?.status === 'success' && Array.isArray(r.peers)) {
+        knownPeerRows = r.peers.map((row: any) => ({
+          node_id: row.node_id,
+          display_name: row.display_name || undefined,
+          is_connected: false,
+        }));
+      }
+    } catch (e) {
+      // Names are a courtesy; the node id is shown without them.
+    }
+  }
+
+  // The value the agent has stored stays on the list when no list carries it,
+  // the way a reasoning level the model does not know stays on its list.
+  function heldOption(alias: string): { value: string; label: string } | null {
+    if (!alias || modelConfigProvidersList.some(p => p.alias === alias)) return null;
+    return { value: alias, label: heldModelLabel(alias, modelConfigComputeHost, hostPeers) };
+  }
+  let heldMain = $derived(heldOption(modelConfigLoaded.main));
+  let heldSleep = $derived(heldOption(modelConfigLoaded.sleep));
+  let heldSnapshot = $derived(heldOption(modelConfigLoaded.snapshot));
+  let heldCompaction = $derived(heldOption(modelConfigLoaded.compaction));
+
+  let mainConfigPeerId = $derived(
+    modelConfigProvidersList.find(p => p.alias === modelConfigProviderAlias && p.is_remote)?.peer_id
+      || (heldMain && modelConfigProviderAlias === heldMain.value ? modelConfigComputeHost : '')
+  );
+
+  // Where each role's calls go, from the row the select shows: data leaves this machine for a vendor or a node.
+  function routeOf(alias: string) {
+    return routeForAlias(alias, modelConfigProvidersList, modelConfigComputeHost, hostPeers);
+  }
+  function optionText(p: (typeof modelConfigProvidersList)[number]): string {
+    return optionWithRoute(providerOptionLabel(p), modelRoute(p, modelConfigComputeHost, hostPeers));
+  }
+  let routeMain = $derived(routeOf(modelConfigProviderAlias));
+  let routeSleep = $derived(routeOf(modelConfigSleepProvider));
+  let routeSnapshot = $derived(routeOf(modelConfigSnapshotProvider));
+  let routeCompaction = $derived(routeOf(modelConfigCompactionProvider));
+  let compactionOffNote = $derived(compactionOffLine(routeCompaction));
+  let hostNote = $derived(computeHostNote(modelConfigComputeHost, hostPeers));
+
+  let modelConfigAgentName = $derived(
+    agents.find(a => a.agent_id === modelConfigAgentId)?.name || modelConfigAgentId
+  );
+  // Still on the model the dialog opened with, whose host is not connected.
+  let modelConfigHostOffline = $derived(
+    hostOffline(modelConfigComputeHost) && modelConfigProviderAlias === modelConfigLoaded.main
+  );
+
+  // Name the hosts of agents that are offline, once per change in that set.
+  let offlineHostIds = $derived(
+    agents.map(a => a.compute_host).filter(h => hostOffline(h)).join(',')
+  );
+  $effect(() => {
+    if (offlineHostIds && connectionStatus === 'connected') loadKnownPeerNames();
+  });
+
+  // The "N cached peers" line opens a list of them to copy names and node ids from.
+  // The status carries only the count, so the list is read when it is opened.
+  let showCachedPeers = $state(false);
+  let cachedPeers = $state<CachedPeerRow[]>([]);
+  let cachedPeersError = $state('');
+  let cachedPeersCopied = $state('');
+
+  // Forgetting a peer. "Remove all" asks inline first: a native confirm() does not
+  // block in Tauri's WebView2 (see utils/dialog.ts), so it would remove at once.
+  let cachedPeersConfirmingAll = $state(false);
+  let cachedPeersActionError = $state('');
+
+  async function openCachedPeers() {
+    showCachedPeers = true;
+    cachedPeersError = '';
+    cachedPeersCopied = '';
+    cachedPeersActionError = '';
+    cachedPeersConfirmingAll = false;
+    await loadCachedPeers();
+  }
+
+  async function loadCachedPeers() {
+    cachedPeersError = '';
+    let result: any;
+    try {
+      result = await (sendCommand('list_cached_peers', {}) as Promise<any>);
+    } catch (e) {
+      // A refused command rejects rather than answering, and would otherwise
+      // leave the list saying there are no peers.
+      cachedPeers = [];
+      cachedPeersError = `The cached peers could not be read: ${e instanceof Error ? e.message : e}`;
+      return;
+    }
+    if (result?.status !== 'success' || !Array.isArray(result.peers)) {
+      cachedPeers = [];
+      cachedPeersError = result?.message || 'The cached peers could not be read.';
+      return;
+    }
+    cachedPeers = result.peers;
+  }
+
+  // Runs one of the two removal commands, says why it failed, and re-reads the list
+  // either way, so the dialog shows what the cache holds now.
+  async function removeFromCache(command: string, payload: Record<string, unknown>): Promise<any> {
+    cachedPeersActionError = '';
+    cachedPeersCopied = '';
+    let result: any = null;
+    try {
+      result = await (sendCommand(command, payload) as Promise<any>);
+      if (result?.status !== 'success') {
+        cachedPeersActionError = result?.message || 'The cache could not be changed.';
+      }
+    } catch (e) {
+      cachedPeersActionError = `The cache could not be changed: ${e instanceof Error ? e.message : e}`;
+    }
+    await loadCachedPeers();
+    return result;
+  }
+
+  async function forgetCachedPeer(peer: CachedPeerRow) {
+    await removeFromCache('remove_cached_peer', { node_id: peer.node_id });
+  }
+
+  async function forgetAllCachedPeers() {
+    cachedPeersConfirmingAll = false;
+    const result = await removeFromCache('clear_peer_cache', {});
+    if (result?.status === 'success') {
+      const n = Array.isArray(result.removed) ? result.removed.length : 0;
+      cachedPeersCopied = `Removed ${n} ${n === 1 ? 'peer' : 'peers'}.`;
+    }
+  }
+
+  async function copyCachedPeer(what: string, text: string) {
+    const ok = await copyText(text);
+    cachedPeersCopied = ok ? `${what} copied.` : `Could not copy ${what}; select the text and copy it by hand.`;
+  }
+
+  // The AGENTS MAP button's counts come from the live turns; the process count
+  // needs list_processes, which only the open map reads.
+  const agentMapSummary = $derived(buttonSummary($agentTurns));
+
+  // The line under each agent reads the same turns; its durations need a clock,
+  // which runs only while some agent has a turn.
+  // A chat is named as the map names it: the turn's own title, else the group's name,
+  // "<agent> (1:1)", the peer's name, the id.
+  const chatOf = $derived(chatNamer($agentTurns, {
+    groups: groupChats,
+    agents,
+    peers: nodeStatus?.peer_info ?? [],
+  }));
+  let statusNow = $state(Date.now());
+  const anyTurn = $derived(Object.values($agentTurns).some((s) => !!s.turn));
+  $effect(() => {
+    if (!anyTurn) return;
+    statusNow = Date.now();
+    const tick = setInterval(() => (statusNow = Date.now()), 1000);
+    return () => clearInterval(tick);
+  });
 </script>
+
+<svelte:window onclick={closePeerMenuOnOutsideClick} onkeydown={closePeerMenuOnEscape} />
 
 <div class="sidebar">
   <!-- Status Bar (only shown when NOT connected) -->
@@ -599,20 +887,57 @@
         Firewall and Privacy Rules
       </button>
 
-      {#if balPill}
+      {#each balanceRows as row (row.account)}
         <button
-          class="balance-pill balance-pill-{balPill.level}"
-          onclick={() => getProviderBalance()}
-          title="DeepSeek account balance — click to refresh"
+          class="balance-pill balance-pill-{row.level}"
+          onclick={() => getProviderBalances()}
+          title="{row.aliases.join(', ')}{row.quotaLine ? ` — ${row.quotaLine}` : ''} — click to refresh"
         >
-          <span class="balance-pill-label">💰 Balance</span>
-          <span class="balance-pill-amount">{balPill.currency} {balPill.total}</span>
+          <span class="balance-pill-label">{row.label}</span>
+          <span class="balance-pill-amount">
+            {#if row.total !== null}{row.currency} {row.total}{:else}—{/if}
+          </span>
         </button>
-      {/if}
+      {/each}
 
       <button class="btn-context" onclick={onOpenProvidersEditor}>
         AI Providers
       </button>
+
+      {#if onOpenVoiceSettings}
+        <button class="btn-context" onclick={onOpenVoiceSettings}
+          title="Voice transcription, local transcription and voice message settings">
+          Voice and Transcription
+        </button>
+      {/if}
+
+      {#if onOpenBackgroundModels}
+        <button class="btn-context" onclick={onOpenBackgroundModels}
+          title="Where the background models run and which graph store they use">
+          Background Models
+        </button>
+      {/if}
+
+      {#if onOpenPrivacyLogging}
+        <button class="btn-context" onclick={onOpenPrivacyLogging}
+          title="What this node collects about the device it runs on, and its log levels">
+          Privacy and Logging
+        </button>
+      {/if}
+
+      {#if onOpenTelegramDiscord}
+        <button class="btn-context" onclick={onOpenTelegramDiscord}
+          title="The Telegram and Discord enable switches, their bot tokens and the Discord limits">
+          Telegram and Discord
+        </button>
+      {/if}
+
+      {#if onOpenNetwork}
+        <button class="btn-context" onclick={onOpenNetwork}
+          title="The network, hub and gateway settings: timeouts, DHT, relay, gossip, hole punching, TURN, STUN, OAuth and the gateway port">
+          Network and Gateway
+        </button>
+      {/if}
 
       {#if onOpenAgentBoard}
         <button class="btn-context" onclick={onOpenAgentBoard}>
@@ -687,7 +1012,12 @@
               {/each}
             </ul>
             {#if nodeStatus.cached_peers_count && nodeStatus.cached_peers_count > 0}
-              <p class="cached-info">💾 {nodeStatus.cached_peers_count} cached peer(s)</p>
+              <button
+                type="button"
+                class="cached-info cached-info-btn"
+                onclick={openCachedPeers}
+                title="Show the cached peers: names and node ids, to copy"
+              >💾 {nodeStatus.cached_peers_count} cached peer(s)</button>
             {/if}
           </div>
         </details>
@@ -717,11 +1047,32 @@
           {/if}
         </div>
       </div>
+      {#if onOpenAgentMap}
+        <button type="button" class="btn-agent-map" onclick={onOpenAgentMap} title="What each agent is doing and the processes it started">
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.5"></circle><circle cx="19" cy="5" r="2.5"></circle><circle cx="19" cy="12" r="2.5"></circle><circle cx="19" cy="19" r="2.5"></circle><path d="M7.5 12 H16.5 M12 12 V5 H16.5 M12 12 V19 H16.5"></path></svg>
+          <span class="agent-map-label">AGENTS MAP</span>
+          {#if agentMapSummary}<span class="agent-map-summary">{agentMapSummary}</span>{/if}
+        </button>
+      {/if}
+      {#if onOpenMusicPlayer}
+        <button type="button" class="btn-agent-map btn-music-player" onclick={onOpenMusicPlayer} title="Listen to your music library; minimised, it keeps playing across chats">
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
+          <span class="agent-map-label">MUSIC PLAYER</span>
+          {#if $musicButtonSummary}<span class="agent-map-summary music-player-summary" title={$musicButtonSummary}><MarqueeText text={$musicButtonSummary} /></span>{/if}
+        </button>
+      {/if}
+      {#if onOpenVideoPlayer}
+        <button type="button" class="btn-agent-map btn-video-player" onclick={onOpenVideoPlayer} title="The Video Player is planned: the button opens a note about it">
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="15" height="14" rx="2"></rect><path d="M17 10l5-3v10l-5-3z"></path></svg>
+          <span class="agent-map-label">VIDEO PLAYER</span>
+          <span class="agent-map-summary">planned</span>
+        </button>
+      {/if}
       <ul>
         <!-- Agent List (Phase 4) -->
         {#if agents && agents.length > 0}
-          <li class="section-divider"><span>Agents</span></li>
           {#each agents as agent (agent.agent_id)}
+            {@const status = agentStatusLine($agentTurns[agent.agent_id], statusNow, chatOf)}
             <li class="peer-item">
               <button
                 type="button"
@@ -735,58 +1086,77 @@
                 }}
                 title="{agent.name} (Profile: {agent.profile_name}, LLM: {agent.provider_alias})"
               >
-                <span class="agent-name">{agent.name}</span>
-                {#if (unreadMessageCounts.get(agent.agent_id) ?? 0) > 0}
-                  <span class="unread-badge">{unreadMessageCounts.get(agent.agent_id)}</span>
-                {/if}
-                <span
-                  role="button"
-                  tabindex="0"
-                  class="agent-provider"
-                  title="Click to configure models"
-                  onclick={(e) => { e.stopPropagation(); handleModelConfig(agent.agent_id); }}
-                  onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.stopPropagation(); handleModelConfig(agent.agent_id); } }}
-                >{agent.provider_alias}</span>
-                <span
-                  role="button"
-                  tabindex="0"
-                  class="agent-effort"
-                  title={agent.reasoning_effort
-                    ? `Reasoning: ${agent.reasoning_effort} — click to change`
-                    : 'Reasoning: not set, the model decides — click to change'}
-                  onclick={(e) => { e.stopPropagation(); handleModelConfig(agent.agent_id); }}
-                  onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.stopPropagation(); handleModelConfig(agent.agent_id); } }}
-                >{agent.reasoning_effort || '—'}</span>
-                {#if isTelegramConfigured(agent)}
+                <span class="agent-line">
+                  <span class="agent-name">{agent.name}</span>
+                  {#if (unreadMessageCounts.get(agent.agent_id) ?? 0) > 0}
+                    <span class="unread-badge">{unreadMessageCounts.get(agent.agent_id)}</span>
+                  {/if}
                   <span
                     role="button"
                     tabindex="0"
-                    class="telegram-link-badge"
-                    class:paused={!agent.telegram_enabled}
-                    title={agent.telegram_enabled
-                      ? 'Linked to Telegram — click to edit settings'
-                      : 'Telegram link disabled, settings kept — click to edit or enable'}
-                    onclick={(e) => { e.stopPropagation(); handleLinkTelegram(agent.agent_id); }}
-                    onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.stopPropagation(); handleLinkTelegram(agent.agent_id); } }}
-                  >{agent.telegram_enabled ? '✓ 📱' : '⏸ 📱'}</span>
-                {/if}
+                    class="agent-provider"
+                    title="{agent.provider_alias} - click to configure models"
+                    onclick={(e) => { e.stopPropagation(); handleModelConfig(agent.agent_id); }}
+                    onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.stopPropagation(); handleModelConfig(agent.agent_id); } }}
+                  >{agent.provider_alias}</span>
+                  {#if missingModelBadge(agent)}
+                    {@const gone = missingModelBadge(agent)}
+                    <span
+                      role="button"
+                      tabindex="0"
+                      class="agent-model-missing"
+                      title={gone?.title}
+                      onclick={(e) => { e.stopPropagation(); handleModelConfig(agent.agent_id); }}
+                      onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.stopPropagation(); handleModelConfig(agent.agent_id); } }}
+                    >{gone?.text}</span>
+                  {/if}
+                  {#if hostOffline(agent.compute_host)}
+                    <span
+                      role="button"
+                      tabindex="0"
+                      class="agent-host-offline"
+                      title="Runs on {hostName(agent.compute_host ?? '')}, which is offline now. This agent will not answer until that node is back or its model is changed."
+                      onclick={(e) => { e.stopPropagation(); handleModelConfig(agent.agent_id); }}
+                      onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.stopPropagation(); handleModelConfig(agent.agent_id); } }}
+                    >⚠ offline</span>
+                  {/if}
+                  <span
+                    role="button"
+                    tabindex="0"
+                    class="agent-effort"
+                    title={agent.reasoning_effort
+                      ? `Reasoning: ${agent.reasoning_effort} — click to change`
+                      : 'Reasoning: not set, the model decides — click to change'}
+                    onclick={(e) => { e.stopPropagation(); handleModelConfig(agent.agent_id); }}
+                    onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.stopPropagation(); handleModelConfig(agent.agent_id); } }}
+                  >{agent.reasoning_effort || '—'}</span>
+                </span>
+                <span class="agent-status">
+                  <span class="status-dot {status.dot}"></span>
+                  <span class="status-line">{status.line}</span>
+                  {#if status.waiting}<span class="status-chip">{status.waiting}</span>{/if}
+                </span>
               </button>
-              <div class="agent-actions">
-                {#if !isTelegramConfigured(agent) && onLinkAgentTelegram}
+              <div class="row-actions">
+                {#if isTelegramConfigured(agent) || onLinkAgentTelegram}
                   <button
                     type="button"
-                    class="telegram-action-btn link-btn"
+                    class="telegram-action-btn"
+                    class:linked={isTelegramConfigured(agent) && agent.telegram_enabled}
+                    class:paused={isTelegramConfigured(agent) && !agent.telegram_enabled}
                     onclick={(e) => { e.stopPropagation(); handleLinkTelegram(agent.agent_id); }}
-                    title="Link to Telegram"
-                  >
-                    📱+
-                  </button>
+                    title={!isTelegramConfigured(agent)
+                      ? 'Link to Telegram'
+                      : agent.telegram_enabled
+                        ? 'Linked to Telegram — click to edit settings'
+                        : 'Telegram link disabled, settings kept — click to edit or enable'}
+                  >{!isTelegramConfigured(agent) ? '📱+' : agent.telegram_enabled ? '✓ 📱' : '⏸ 📱'}</button>
                 {/if}
                 {#if onDeleteAgent}
                   <button
                     type="button"
                     class="disconnect-btn"
-                    onclick={(e) => { e.stopPropagation(); onDeleteAgent(agent.agent_id); }}
+                    onclick={(e) => { e.stopPropagation(); logAction('delete', agent.agent_id, e); onDeleteAgent(agent.agent_id); }}
                     title="Delete agent"
                   >
                     ×
@@ -811,20 +1181,22 @@
               }}
               title={chatInfo.provider ? `Provider: ${chatInfo.provider}` : 'Default AI Assistant'}
             >
-              {chatInfo.name}
+              <span class="peer-name">{chatInfo.name}</span>
               {#if (unreadMessageCounts.get(chatId) ?? 0) > 0}
                 <span class="unread-badge">{unreadMessageCounts.get(chatId)}</span>
               {/if}
             </button>
             {#if chatId !== 'local_ai'}
-              <button
-                type="button"
-                class="disconnect-btn"
-                onclick={(e) => { e.stopPropagation(); onDeleteAIChat(chatId); }}
-                title={chatInfo.provider === 'telegram' ? 'Delete Telegram chat' : 'Delete AI chat'}
-              >
-                ×
-              </button>
+              <div class="row-actions">
+                <button
+                  type="button"
+                  class="disconnect-btn"
+                  onclick={(e) => { e.stopPropagation(); logAction('delete', chatId, e); onDeleteAIChat(chatId); }}
+                  title={chatInfo.provider === 'telegram' ? 'Delete Telegram chat' : 'Delete AI chat'}
+                >
+                  ×
+                </button>
+              </div>
             {/if}
           </li>
         {/each}
@@ -843,19 +1215,45 @@
                 }}
                 title={peerId}
               >
-                <span class="peer-name">👤 {onGetPeerDisplayName(peerId)}</span>
+                <span class="peer-name">👤 {peerRowLabel(onGetPeerDisplayName(peerId))}</span>
                 {#if (unreadMessageCounts.get(peerId) ?? 0) > 0}
                   <span class="unread-badge">{unreadMessageCounts.get(peerId)}</span>
                 {/if}
               </button>
-              <button
-                type="button"
-                class="disconnect-btn"
-                onclick={(e) => { e.stopPropagation(); onDisconnectPeer(peerId); }}
-                title="Disconnect from peer"
-              >
-                ×
-              </button>
+              <div class="row-actions row-menu">
+                <button
+                  type="button"
+                  class="row-menu-btn"
+                  aria-haspopup="true"
+                  aria-expanded={openPeerMenu === peerId}
+                  onclick={(e) => { e.stopPropagation(); openPeerMenu = openPeerMenu === peerId ? null : peerId; }}
+                  title="More actions"
+                >
+                  ⋯
+                </button>
+                {#if openPeerMenu === peerId}
+                  <div class="row-menu-list" aria-label="Actions for {peerRowLabel(onGetPeerDisplayName(peerId))}">
+                    <button
+                      type="button"
+                      class="row-menu-item"
+                      onclick={(e) => { e.stopPropagation(); openPeerMenu = null; onDisconnectPeer(peerId); }}
+                      title="Disconnect from peer"
+                    >
+                      Disconnect
+                    </button>
+                    {#if onBlockPeer}
+                      <button
+                        type="button"
+                        class="row-menu-item"
+                        onclick={(e) => { e.stopPropagation(); openPeerMenu = null; logAction('block', peerId, e); onBlockPeer(peerId); }}
+                        title="Block this peer: ends the connection and stops it from connecting again"
+                      >
+                        Block
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
             </li>
           {/each}
         {:else}
@@ -882,21 +1280,6 @@
                 {#if (unreadMessageCounts.get(group.group_id) ?? 0) > 0}
                   <span class="unread-badge">{unreadMessageCounts.get(group.group_id)}</span>
                 {/if}
-              </button>
-              <button
-                type="button"
-                class="disconnect-btn"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  if (group.created_by === selfNodeId) {
-                    onDeleteGroup?.(group.group_id);
-                  } else {
-                    onLeaveGroup?.(group.group_id);
-                  }
-                }}
-                title={group.created_by === selfNodeId ? "Delete group" : "Leave group"}
-              >
-                ×
               </button>
             </li>
           {/each}
@@ -932,7 +1315,7 @@
   <div class="telegram-link-dialog-overlay" role="presentation" onkeydown={(e) => e.key === 'Escape' && (showModelConfigPopup = false)}>
     <div class="telegram-link-dialog" role="dialog" aria-modal="true" aria-labelledby="model-config-title">
       <div class="dialog-header">
-        <h3 id="model-config-title">Agent Models Configuration</h3>
+        <h3 id="model-config-title">Agent {modelConfigAgentName} Configuration</h3>
         <button type="button" class="dialog-close-btn" onclick={() => showModelConfigPopup = false} aria-label="Close dialog">&times;</button>
       </div>
       <div class="dialog-content">
@@ -941,15 +1324,25 @@
             Configure LLM providers for this agent. Each agent can use a different model for chat and sleep consolidation.
           </p>
         </div>
+        {#if hostNote}
+          <p class="dialog-route route-peer" role="note" title={modelConfigComputeHost}>{hostNote}</p>
+        {/if}
         <hr class="dialog-divider">
 
         <label for="main-llm" class="dialog-label">Agent Main LLM:</label>
         <select id="main-llm" class="dialog-input" bind:value={modelConfigProviderAlias}>
+          {#if heldMain}<option value={heldMain.value}>{heldMain.label}</option>{/if}
           {#each modelConfigProvidersList as p}
-            <option value={p.alias}>{providerOptionLabel(p)}</option>
+            <option value={p.alias}>{optionText(p)}</option>
           {/each}
         </select>
+        {#if routeMain}<p class="dialog-route route-{routeMain.where}">{routeMain.line}</p>{/if}
         <p class="dialog-hint">Primary language model used for agent conversations.</p>
+        {#if modelConfigHostOffline}
+          <p class="dialog-warning" role="alert" title={modelConfigComputeHost}>
+            ⚠ This agent runs on {hostName(modelConfigComputeHost)}, which is offline now, so it will not answer until that node is back or you change the Main LLM.
+          </p>
+        {/if}
 
         <label for="agent-reasoning" class="dialog-label">Reasoning effort:</label>
         <select id="agent-reasoning" class="dialog-input" bind:value={modelConfigReasoningEffort}>
@@ -970,22 +1363,42 @@
           {/if}
         </p>
 
+        <label for="agent-voice" class="dialog-label">Voice model:</label>
+        <select id="agent-voice" class="dialog-input" bind:value={modelConfigVoiceProvider}>
+          <option value="">Default (global{modelConfigGlobalVoice ? `: ${modelConfigGlobalVoice}` : ': automatic'})</option>
+          {#if modelConfigVoiceProvider && !modelConfigVoiceRows.some(p => p.alias === modelConfigVoiceProvider)}
+            <option value={modelConfigVoiceProvider}>{modelConfigVoiceProvider} — not available now</option>
+          {/if}
+          {#each modelConfigVoiceRows as p}
+            <option value={p.alias}>{optionText(p)}</option>
+          {/each}
+        </select>
+        <p class="dialog-hint">
+          Who transcribes your voice for this agent: dictation in its chat, voice messages to its Telegram
+          bot, and the default of its transcribe_audio_file tool. Runs on this node. "Default" uses the
+          global voice provider.
+        </p>
+
         <label for="sleep-llm" class="dialog-label">Sleep feature LLM:</label>
         <select id="sleep-llm" class="dialog-input" bind:value={modelConfigSleepProvider}>
           <option value="">Default (global)</option>
+          {#if heldSleep}<option value={heldSleep.value}>{heldSleep.label}</option>{/if}
           {#each modelConfigProvidersList as p}
-            <option value={p.alias} disabled={p.is_remote && p.peer_id !== mainConfigPeerId}>{providerOptionLabel(p)}</option>
+            <option value={p.alias} disabled={p.is_remote && p.peer_id !== mainConfigPeerId}>{optionText(p)}</option>
           {/each}
         </select>
+        {#if routeSleep}<p class="dialog-route route-{routeSleep.where}">{routeSleep.line}</p>{/if}
         <p class="dialog-hint">Model used for sleep consolidation analysis. "Default" uses the global provider. Remote (peer) models are selectable only when the Main LLM runs on that same peer.</p>
 
         <label for="snapshot-llm" class="dialog-label">Snapshot summarization LLM:</label>
         <select id="snapshot-llm" class="dialog-input" bind:value={modelConfigSnapshotProvider}>
           <option value="">Default (global)</option>
+          {#if heldSnapshot}<option value={heldSnapshot.value}>{heldSnapshot.label}</option>{/if}
           {#each modelConfigProvidersList as p}
-            <option value={p.alias} disabled={p.is_remote && p.peer_id !== mainConfigPeerId}>{providerOptionLabel(p)}</option>
+            <option value={p.alias} disabled={p.is_remote && p.peer_id !== mainConfigPeerId}>{optionText(p)}</option>
           {/each}
         </select>
+        {#if routeSnapshot}<p class="dialog-route route-{routeSnapshot.where}">{routeSnapshot.line}</p>{/if}
         <p class="dialog-hint">Model used to extract task-relevant parts from oversized browser snapshots (accessibility-tree). Falls back to line-based truncation when not set or the call fails. Remote (peer) models are selectable only when the Main LLM runs on that same peer.</p>
 
         <label for="snapshot-threshold" class="dialog-label">Snapshot summarization threshold (chars):</label>
@@ -1005,18 +1418,20 @@
             type="checkbox"
             bind:checked={modelConfigCompactionEnabled}
           />
-          Enable tool-history compaction
+          Summarize old tool results with a model
         </label>
-        <p class="dialog-hint">Off by default: the agent uses the current round-based truncation. When on, old tool results are summarized by the model below as the context window fills — one point of failure, no silent model switch.</p>
+        <p class="dialog-hint">Off: as the context fills, old tool results are cut to short notes. On: a model summarizes them instead.</p>
 
         {#if modelConfigCompactionEnabled}
           <label for="compaction-llm" class="dialog-label">Compaction LLM:</label>
           <select id="compaction-llm" class="dialog-input" bind:value={modelConfigCompactionProvider}>
             <option value="">Default (global)</option>
+            {#if heldCompaction}<option value={heldCompaction.value}>{heldCompaction.label}</option>{/if}
             {#each modelConfigProvidersList as p}
-              <option value={p.alias} disabled={p.is_remote && p.peer_id !== mainConfigPeerId}>{providerOptionLabel(p)}</option>
+              <option value={p.alias} disabled={p.is_remote && p.peer_id !== mainConfigPeerId}>{optionText(p)}</option>
             {/each}
           </select>
+          {#if routeCompaction}<p class="dialog-route route-{routeCompaction.where}">{routeCompaction.line}</p>{/if}
           <p class="dialog-hint">Model used to summarize old tool results. A fast, reasoning-disabled model is recommended (reasoning adds latency without helping this task). On failure the agent degrades to deterministic truncation and notifies you.</p>
 
           <label for="compaction-threshold" class="dialog-label">Compaction threshold (fraction of the agent's Main LLM model context window):</label>
@@ -1030,6 +1445,8 @@
             bind:value={modelConfigCompactionThreshold}
           />
           <p class="dialog-hint">Fraction of the agent's main model context window (not the compaction model's). Start compacting once usage crosses it, and keep compacting each round until usage falls back below (fraction − 0.2), then stop (hysteresis). Default 0.8.</p>
+        {:else if compactionOffNote}
+          <p class="dialog-route route-{routeCompaction?.where}">{compactionOffNote}</p>
         {/if}
 
         <hr class="dialog-divider">
@@ -1048,11 +1465,92 @@
         </select>
         <p class="dialog-hint">Text/keyword search backend. native is the safe default; grafeo is opt-in (parity work in progress).</p>
       </div>
+      {#if modelConfigError}
+        <p class="dialog-error" role="alert">{modelConfigError}</p>
+      {/if}
       <div class="dialog-actions">
         <button type="button" class="btn-cancel" onclick={() => showModelConfigPopup = false}>Cancel</button>
         <button type="button" class="btn-save" onclick={saveModelConfig} disabled={modelConfigSaving}>
           {modelConfigSaving ? 'Saving...' : 'Save'}
         </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if showCachedPeers}
+  <div class="telegram-link-dialog-overlay" role="presentation" onkeydown={(e) => e.key === 'Escape' && (showCachedPeers = false)}>
+    <div class="telegram-link-dialog cached-peers-dialog" role="dialog" aria-modal="true" aria-labelledby="cached-peers-title">
+      <div class="dialog-header">
+        <h3 id="cached-peers-title">Cached peers ({cachedPeers.length})</h3>
+        <button
+          type="button"
+          class="dialog-close-btn"
+          onclick={() => (showCachedPeers = false)}
+          aria-label="Close dialog"
+        >
+          ×
+        </button>
+      </div>
+      <div class="dialog-content">
+        {#if cachedPeersError}
+          <p class="dialog-info">{cachedPeersError}</p>
+        {:else if cachedPeers.length === 0}
+          <p class="dialog-info">No cached peers.</p>
+        {:else}
+          <p class="dialog-info small">Newest first. Addresses are not shown.</p>
+          {#each cachedPeers as peer (peer.node_id)}
+            <div class="cached-peer-row">
+              <div class="cached-peer-text">
+                <span class="cached-peer-name">{cachedPeerName(peer)}</span>
+                {#if cachedPeerSeen(peer)}<span class="cached-peer-seen">seen {cachedPeerSeen(peer)}</span>{/if}
+                <code class="cached-peer-id">{peer.node_id}</code>
+              </div>
+              {#if peer.is_connected}
+                <span class="cached-peer-connected">connected</span>
+              {:else}
+                <button
+                  type="button"
+                  class="cached-peer-forget"
+                  title="Forget this peer"
+                  aria-label="Forget this peer"
+                  onclick={() => forgetCachedPeer(peer)}
+                >×</button>
+              {/if}
+            </div>
+          {/each}
+          {#if cachedPeersConfirmingAll}
+            <p class="dialog-info" role="alert">{cachedPeersRemoveAllQuestion(cachedPeers)}</p>
+            <div class="dialog-actions">
+              <button
+                type="button"
+                class="dialog-btn dialog-btn-unlink"
+                onclick={forgetAllCachedPeers}
+              >Confirm</button>
+              <button
+                type="button"
+                class="dialog-btn dialog-btn-cancel"
+                onclick={() => (cachedPeersConfirmingAll = false)}
+              >Cancel</button>
+            </div>
+          {:else}
+            <div class="dialog-actions">
+              <button
+                type="button"
+                class="dialog-btn dialog-btn-cancel"
+                onclick={() => copyCachedPeer('All peers', cachedPeerLines(cachedPeers))}
+              >Copy all</button>
+              <button
+                type="button"
+                class="dialog-btn dialog-btn-cancel"
+                disabled={cachedPeersRemoveAllQuestion(cachedPeers) === ''}
+                onclick={() => (cachedPeersConfirmingAll = true)}
+              >Remove all</button>
+            </div>
+          {/if}
+        {/if}
+        {#if cachedPeersActionError}<p class="dialog-info small" role="alert">{cachedPeersActionError}</p>{/if}
+        {#if cachedPeersCopied}<p class="dialog-info small" role="status">{cachedPeersCopied}</p>{/if}
       </div>
     </div>
   </div>
@@ -1150,6 +1648,21 @@
           Enter multiple chat IDs separated by commas. Use negative IDs for groups.
         </p>
 
+        <!-- The owner's own Telegram user id (telegram_owner_user_id) -->
+        <label for="telegram-owner-user-id" class="dialog-label">
+          Your Telegram user ID (owner):
+        </label>
+        <input
+          id="telegram-owner-user-id"
+          type="text"
+          inputmode="numeric"
+          bind:value={telegramOwnerUserId}
+          placeholder="123456789"
+          onkeydown={(e) => e.key === 'Enter' && confirmTelegramLink()}
+          class="dialog-input"
+        />
+        <p class="dialog-hint">Turns from this user in a private chat with the bot count as yours and get the agent's memory; in a group chat they do not. Empty: every Telegram turn is treated as not yours.</p>
+
         <!-- Event Filter -->
         <span class="dialog-label">Event Filter:</span>
         <div class="event-filter-grid">
@@ -1196,6 +1709,25 @@
           </div>
         </div>
 
+        <!-- Messages sent in a row -->
+        <div class="form-row">
+          <div class="form-col">
+            <label for="telegram-burst-quiet" class="dialog-label">
+              Join messages sent within (seconds):
+            </label>
+            <input
+              id="telegram-burst-quiet"
+              type="number"
+              bind:value={telegramBurstQuietSeconds}
+              min="0"
+              max={BURST_QUIET_MAX_SECONDS}
+              step="1"
+              class="dialog-input"
+            />
+          </div>
+        </div>
+        <p class="dialog-hint">Messages you send in a row, each within this many seconds of the one before, reach the agent as one request; the agent waits that long after your last message before it starts (default 20, at most 300). A stream that never pauses is cut after three times this long. 0 means no waiting: each message goes at once, and only messages that arrive while the agent is busy are still gathered and sent together when it is free.</p>
+
         <!-- Transcription -->
         <label class="dialog-label checkbox-label">
           <input
@@ -1204,6 +1736,9 @@
           />
           Enable voice message transcription
         </label>
+        {#if voiceMemoryNote(nodeStatus)}
+          <p class="dialog-hint">{voiceMemoryNote(nodeStatus)}</p>
+        {/if}
 
         <!-- Unified conversation -->
         <label class="dialog-label checkbox-label">
@@ -1484,6 +2019,9 @@
   .balance-pill-low .balance-pill-amount { color: #ffc107; }
   .balance-pill-critical { border-left-color: #e53935; }
   .balance-pill-critical .balance-pill-amount { color: #ff6b6b; }
+  /* A subscription wallet is not debited, so it carries no wallet-level
+     colour of its own — neutral unless its quota says otherwise. */
+  .balance-pill-neutral { border-left-color: #6c7086; }
 
   .btn-context {
     width: 100%;
@@ -1561,6 +2099,50 @@
     gap: 0.5rem;
   }
 
+  .btn-agent-map {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 44px;
+    box-sizing: border-box;
+    margin-bottom: 0.5rem;
+    padding: 8px 12px;
+    border: 2px solid #111827;
+    border-radius: 10px;
+    background: transparent;
+    color: #111827;
+    cursor: pointer;
+  }
+
+  .btn-agent-map:hover {
+    color: #1d4ed8;
+    border-color: #1d4ed8;
+  }
+
+  .agent-map-label {
+    font-size: 14px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+  }
+
+  .agent-map-summary {
+    margin-left: auto;
+    font-size: 13px;
+    color: #4b5563;
+  }
+
+  /* The title is a ticker (MarqueeText) that scrolls only when it overflows; the whole button
+     is its hover target, so the line holds still while the pointer is on the button. */
+  .music-player-summary {
+    min-width: 0;
+    overflow: hidden;
+  }
+  .btn-music-player:hover :global(.marquee.run .marquee-inner),
+  .btn-music-player:focus-visible :global(.marquee.run .marquee-inner) {
+    animation-play-state: paused;
+  }
+
   .btn-add-agent {
     background: #9333ea;
     box-shadow: 0 2px 4px rgba(147, 51, 234, 0.3);
@@ -1569,6 +2151,14 @@
   .btn-add-agent:hover {
     background: #7c3aed;
     box-shadow: 0 4px 8px rgba(147, 51, 234, 0.4);
+  }
+
+  /* No row may widen the panel. `clip` (with `hidden` as the fallback) keeps the
+     list from becoming a scroll container, so the peer menu can still hang below it. */
+  .chat-list,
+  .chat-list ul {
+    overflow-x: hidden;
+    overflow-x: clip;
   }
 
   .chat-list ul {
@@ -1597,6 +2187,7 @@
     padding: 0.6rem;
     transition: all 0.2s;
     flex: 1;
+    min-width: 0;
     position: relative;
   }
 
@@ -1648,18 +2239,63 @@
     margin-left: 0.5rem;
     min-width: 1.2rem;
     text-align: center;
+    flex: 0 0 auto;
   }
 
-  .disconnect-btn {
-    padding: 0.3rem 0.6rem;
+  /* The right-hand column: a fixed box, so the x does not depend on the row's text. */
+  .disconnect-btn,
+  .row-menu-btn {
+    flex: 0 0 28px;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     background: transparent;
     color: #999;
-    font-size: 1.5rem;
+    font-size: 1.25rem;
+    line-height: 1;
     border: 1px solid transparent;
-    flex: 1;
   }
 
-  .disconnect-btn:hover {
+  .disconnect-btn:hover:not(:disabled),
+  .row-menu-btn:hover:not(:disabled),
+  .row-menu-btn[aria-expanded="true"] {
+    background: #ffebee;
+    color: #dc3545;
+  }
+
+  /* The peer row's menu: Disconnect and Block behind one button. */
+  .row-menu {
+    position: relative;
+  }
+
+  .row-menu-list {
+    position: absolute;
+    top: calc(100% + 2px);
+    right: 0;
+    z-index: 20;
+    min-width: 8rem;
+    padding: 0.25rem;
+    background: white;
+    border: 1px solid #e0e0e0;
+    border-radius: 6px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+  }
+
+  .row-menu-item {
+    display: block;
+    width: 100%;
+    padding: 0.4rem 0.7rem;
+    background: transparent;
+    color: #333;
+    font-size: 0.85rem;
+    text-align: left;
+    border-radius: 4px;
+  }
+
+  .row-menu-item:hover:not(:disabled) {
     background: #ffebee;
     color: #dc3545;
   }
@@ -1667,13 +2303,48 @@
   /* Agent button styles (Phase 4) */
   .agent-button {
     display: flex;
-    align-items: center;
-    gap: 0.5rem;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.2rem;
     width: 100%;
   }
 
+  /* First line: never wraps. The model chip shrinks first, the name keeps a floor. */
+  .agent-button .agent-line {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 0.35rem;
+    min-width: 0;
+  }
+
+  /* The state line under the name: a dot, the map's words, the waiting-chat count. */
+  .agent-button .agent-status {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: 0.75rem;
+    font-weight: normal;
+    color: #4b5563;
+  }
+  .status-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; background: #9ca3af; }
+  .status-dot.working { background: #16a34a; }
+  .status-dot.waiting { background: #d97706; }
+  .status-dot.idle { background: #9ca3af; }
+  .status-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .status-chip {
+    flex: 0 0 auto;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: #fef3c7;
+    color: #92400e;
+  }
+
   .agent-button .agent-name {
-    flex: 1;
+    flex: 1 1 0;
+    min-width: 5ch;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1685,9 +2356,14 @@
     background: #313244;
     padding: 0.1rem 0.3rem;
     border-radius: 3px;
-    margin-left: 0.25rem;
     cursor: pointer;
     transition: background 0.2s;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 40%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .agent-button .agent-provider:hover {
@@ -1754,6 +2430,85 @@
     background: #f0f0f0;
     border-radius: 4px;
     text-align: center;
+  }
+
+  /* The count is a button that opens the list; it keeps the line's look. */
+  .cached-info-btn {
+    display: block;
+    width: 100%;
+    border: none;
+    cursor: pointer;
+    font-family: inherit;
+  }
+
+  .cached-info-btn:hover {
+    background: #e4e4e4;
+    color: #333;
+  }
+
+  .cached-peers-dialog {
+    max-width: 560px;
+  }
+
+  .cached-peer-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.6rem 0;
+    border-bottom: 1px solid #eee;
+  }
+
+  /* Selectable on purpose: the buttons are the easy way, a hand-made selection the fallback. */
+  .cached-peer-text {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    min-width: 0;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .cached-peer-name {
+    font-weight: 600;
+    color: #333;
+  }
+
+  .cached-peer-seen {
+    font-size: 0.75rem;
+    color: #888;
+  }
+
+  .cached-peer-forget {
+    flex: none;
+    width: 1.75rem;
+    height: 1.75rem;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: #888;
+    font-size: 1.2rem;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .cached-peer-forget:hover {
+    background: #fdecea;
+    color: #d32f2f;
+  }
+
+  .cached-peer-connected {
+    flex: none;
+    font-size: 0.75rem;
+    color: #888;
+  }
+
+  .cached-peer-id {
+    font-size: 0.8rem;
+    color: #444;
+    word-break: break-all;
+    user-select: text;
+    -webkit-user-select: text;
   }
 
   /* DPC URI Styles - Redesigned for better UX */
@@ -2035,25 +2790,49 @@
     margin-bottom: 0.5rem;
   }
 
-  /* Agent Actions */
-  .agent-actions {
+  /* Right-hand column of a chat row: controls sit flush right, in fixed-size boxes. */
+  .row-actions {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
+    justify-content: flex-end;
     gap: 0.25rem;
   }
 
+  /* One Telegram control, one width in all three states (not linked, linked, paused). */
   .telegram-action-btn {
-    padding: 0.3rem 0.5rem;
+    flex: 0 0 auto;
+    width: 2.6rem;
+    height: 28px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
     background: transparent;
     color: #0088cc;
-    font-size: 0.9rem;
+    font-size: 0.75rem;
     border: 1px solid #0088cc;
-    flex: 0 0 auto;
     min-width: auto;
-    width: auto;
     border-radius: 4px;
     cursor: pointer;
     transition: all 0.2s;
+  }
+
+  .telegram-action-btn.linked {
+    background: #0088cc;
+    color: white;
+  }
+
+  .telegram-action-btn.linked:hover:not(:disabled) {
+    background: #0077b6;
+  }
+
+  .telegram-action-btn.paused,
+  .telegram-action-btn.paused:hover:not(:disabled) {
+    background: #8a8a8a;
+    border-color: #8a8a8a;
+    color: white;
   }
 
   .telegram-action-btn:hover:not(:disabled) {
@@ -2066,6 +2845,36 @@
     cursor: not-allowed;
   }
 
+  .agent-host-offline {
+    font-size: 0.65rem;
+    color: #f9e2af;
+    background: rgba(249, 226, 175, 0.12);
+    border: 1px solid rgba(249, 226, 175, 0.4);
+    padding: 0.1rem 0.3rem;
+    border-radius: 3px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }
+
+  /* The main model is not among this node's providers: the offline badge's colours,
+     but it gives way to the name instead of pushing the row wider. */
+  .agent-model-missing {
+    font-size: 0.65rem;
+    color: #f9e2af;
+    background: rgba(249, 226, 175, 0.12);
+    border: 1px solid rgba(249, 226, 175, 0.4);
+    padding: 0.1rem 0.3rem;
+    border-radius: 3px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 45%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .agent-effort {
     font-size: 0.68rem;
     padding: 1px 5px;
@@ -2075,21 +2884,7 @@
     border: 1px solid var(--border-color, #3a3a3a);
     cursor: pointer;
     white-space: nowrap;
-  }
-
-  .telegram-link-badge {
-    font-size: 0.65rem;
-    background: #0088cc;
-    color: white;
-    padding: 0.1rem 0.3rem;
-    border-radius: 3px;
-    margin-left: 0.25rem;
-    border: none;
-    cursor: pointer;
-    line-height: 1;
-  }
-  .telegram-link-badge:hover {
-    background: #0077b6;
+    flex: 0 0 auto;
   }
 
   /* Telegram Link Dialog */
@@ -2196,6 +2991,32 @@
     margin: -0.25rem 0 0.5rem 0;
   }
 
+  .dialog-warning {
+    color: #b8860b;
+    background: rgba(255, 193, 7, 0.12);
+    border: 1px solid rgba(255, 193, 7, 0.5);
+    border-radius: 4px;
+    padding: 0.4rem 0.6rem;
+    font-size: 0.85rem;
+    line-height: 1.4;
+    margin: 0 0 0.5rem 0;
+  }
+
+  /* Where a chosen model's calls go. The sentence says it; the colour only echoes it. */
+  .dialog-route {
+    font-size: 0.8rem;
+    line-height: 1.4;
+    margin: -0.25rem 0 0.35rem 0;
+    padding: 0.2rem 0.5rem;
+    border-left: 3px solid #888;
+    color: #888;
+  }
+  .dialog-route.route-local { border-left-color: #2e8b57; color: #2e8b57; }
+  .dialog-route.route-lan { border-left-color: #4a7fb5; color: #4a7fb5; }
+  .dialog-route.route-vendor { border-left-color: #c77700; color: #b8860b; }
+  .dialog-route.route-peer { border-left-color: #c77700; color: #b8860b; }
+  .dialog-route.route-unknown { border-left-color: #888; color: #888; }
+
   .dialog-hint {
     color: #888;
     font-size: 0.8rem;
@@ -2258,6 +3079,11 @@
     background: #d0d0d0;
   }
 
+  .dialog-btn-cancel:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
   .dialog-btn-confirm {
     background: #0088cc;
     color: white;
@@ -2315,9 +3141,6 @@
     padding: 0.05rem 0.35rem;
     margin-right: 0.3rem;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  }
-  .telegram-link-badge.paused {
-    background: #8a8a8a;
   }
   .existing-link-info.paused {
     background: #f1f1f1;

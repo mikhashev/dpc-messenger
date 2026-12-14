@@ -225,7 +225,7 @@ class TestAnExternalTagIsNeverAnAgentFolder:
         async def _broadcast(event, payload):
             broadcast.append((event, payload))
 
-        async def _invoke(group_id, text, sender_name, aid, trigger_id=None):
+        async def _invoke(group_id, text, sender_name, aid, trigger_id=None, **_):
             invoked.append(aid)
 
         svc = SimpleNamespace(
@@ -237,6 +237,8 @@ class TestAnExternalTagIsNeverAnAgentFolder:
             _get_agent_display_name=lambda aid: {"agent_001": "Ubu"}.get(aid, aid),
             get_cc_display_name=lambda: "CC",
             _invoke_agent_in_group_serialized=_invoke,
+            _group_chat_context=lambda gid: None,
+            _group_token_usage_for_bridge=lambda gid: None,
         )
         return svc, invoked, broadcast
 

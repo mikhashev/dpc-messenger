@@ -16,7 +16,7 @@ most powerful operation of the three checked nothing.
 import pytest
 
 from dpc_client_core.managers.group_manager import GroupManager
-from dpc_client_core.message_handlers.group_handler import GroupSyncHandler
+from dpc_client_core.message_handlers.group_handler import GroupDeleteHandler, GroupSyncHandler
 from dpc_client_core.message_handlers.chat_history_handlers import (
     ChatHistoryResponseHandler,
     HistoryRequestRegistry,
@@ -49,10 +49,12 @@ class _P2P:
 class _Monitor:
     def __init__(self):
         self.imported = None
+        self.imported_from = None
         self.message_history = [{"id": "local-1", "content": "the original"}]
 
-    def import_history(self, messages):
+    def import_history(self, messages, *, transport_node_id=None):
         self.imported = messages
+        self.imported_from = transport_node_id
         self.message_history = list(messages)
 
 
@@ -71,6 +73,8 @@ class _Service:
         self.knowledge_service = None
         self.history_requests = HistoryRequestRegistry()
         self.denials_cleared = []
+        # The group events name a node from it when the double has no `_peer_name`.
+        self.peer_metadata = {}
 
     def clear_group_access_denied(self, peer_id, group_id):
         self.denials_cleared.append((peer_id, group_id))
@@ -226,6 +230,66 @@ async def test_a_request_is_answered_once(group_manager):
     assert monitor.message_history == [{"id": "peer-1", "content": "first"}]
 
 
+class _Knowledge:
+    """Records the monitor (and so the `conversations/<group>` folder) it is asked to make."""
+
+    def __init__(self):
+        self.made = []
+
+    def _get_or_create_conversation_monitor(self, key):
+        self.made.append(key)
+        return _Monitor()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["sender_not_a_member", "unknown_group"])
+async def test_a_claimed_group_answer_from_a_non_member_creates_no_monitor_or_folder(
+        group_manager, case):
+    """Card ADR-047-REVIEW-LEFTOVERS-WAIT-WITHOUT-A-CARD, item 7.
+
+    A group answer reaches CHAT_HISTORY_RESPONSE only by claiming a question this
+    node put (a GROUP_HISTORY_REQUEST shares the registry), so the peer was asked;
+    it may have left the roster since. The claim alone made the monitor and its
+    folder; GROUP_HISTORY_RESPONSE already asked `may_share_group` first.
+    """
+    manager, group = group_manager
+    service = _Service(manager)
+    service.knowledge_service = _Knowledge()
+    handler = ChatHistoryResponseHandler(service)
+    group_id = group.group_id if case == "sender_not_a_member" else "group-0000000000ff"
+    service.history_requests.note(OUTSIDER, group_id, "req-1")
+
+    await handler.handle(OUTSIDER, {
+        "conversation_id": group_id,
+        "request_id": "req-1",
+        "messages": [{"id": "peer-1", "content": "from outside the roster"}],
+        "total_count": 1,
+    })
+
+    assert service.knowledge_service.made == [], "no monitor, so no folder, was made"
+    assert service.conversation_monitors == {}
+    assert service.local_api.events == []
+    assert service.p2p_manager.sent == [], "an answer is dropped, not refused out loud"
+
+
+@pytest.mark.asyncio
+async def test_a_claimed_group_answer_from_a_member_still_makes_its_monitor(group_manager):
+    manager, group = group_manager
+    service = _Service(manager)
+    service.knowledge_service = _Knowledge()
+    handler = ChatHistoryResponseHandler(service)
+    service.history_requests.note(MEMBER, group.group_id, "req-1")
+
+    await handler.handle(MEMBER, {
+        "conversation_id": group.group_id,
+        "request_id": "req-1",
+        "messages": [{"id": "peer-1", "content": "what was said"}],
+        "total_count": 1,
+    })
+
+    assert service.knowledge_service.made == [group.group_id]
+
+
 # --- door 3: who may read, or rewrite, a group's history ------------------
 #
 # The three GROUP_HISTORY_* handlers and the group branch of the 1:1 request
@@ -256,7 +320,7 @@ def served(group_manager):
     service = _Service(manager)
     monitor = _Monitor()
     monitor.export_history = lambda authors=None: [{"id": "m-1", "content": "ours"}]
-    monitor.merge_history = lambda messages: len(messages)
+    monitor.merge_history = lambda messages, transport_node_id=None, author_kind_of=None: len(messages)
     monitor.compute_history_hash = lambda: "sha256:ours"
     monitor.history_digest = lambda: {"authors": {MEMBER: "digest"}}
     service.conversation_monitors[group.group_id] = monitor
@@ -313,7 +377,8 @@ async def test_an_unknown_group_answers_exactly_like_a_refused_one(served):
 async def test_an_outsiders_history_is_not_merged(served):
     service, group, monitor = served
     merged = []
-    monitor.merge_history = lambda messages: merged.extend(messages) or len(messages)
+    monitor.merge_history = lambda messages, transport_node_id=None, author_kind_of=None: (
+        merged.extend(messages) or len(messages))
 
     await GroupHistoryResponseHandler(service).handle(
         OUTSIDER,
@@ -433,13 +498,16 @@ def test_a_removed_node_stops_advertising_the_group(tmp_path):
     for ever.
     """
     manager = GroupManager(dpc_home=tmp_path, node_id=SELF)
-    group = manager.create_group("work", "topic", [MEMBER])
+    # MEMBER's group: only the creator's roster removes anybody (ADR-038).
+    invited = GroupManager(dpc_home=tmp_path / "member", node_id=MEMBER).create_group(
+        "work", "topic", [SELF])
+    group = manager.apply_sync(invited.to_dict(), MEMBER)
     assert group.group_id in [g.group_id for g in manager.get_groups_for_peer(MEMBER)]
 
     removed = group.to_dict()
     removed["version"] = group.version + 1
     removed["members"] = [MEMBER]          # the roster that leaves SELF out
-    manager.apply_sync(removed)
+    manager.apply_sync(removed, MEMBER)
 
     assert manager.get_groups_for_peer(MEMBER) == []
 
@@ -457,7 +525,8 @@ def test_a_removed_node_stops_advertising_the_group(tmp_path):
 async def test_an_unasked_group_history_is_discarded_even_from_a_member(served):
     service, group, monitor = served
     merged = []
-    monitor.merge_history = lambda messages: merged.extend(messages) or len(messages)
+    monitor.merge_history = lambda messages, transport_node_id=None, author_kind_of=None: (
+        merged.extend(messages) or len(messages))
 
     await GroupHistoryResponseHandler(service).handle(
         MEMBER,
@@ -472,7 +541,8 @@ async def test_an_unasked_group_history_is_discarded_even_from_a_member(served):
 async def test_the_answer_to_our_own_question_is_merged(served):
     service, group, monitor = served
     merged = []
-    monitor.merge_history = lambda messages: merged.extend(messages) or len(messages)
+    monitor.merge_history = lambda messages, transport_node_id=None, author_kind_of=None: (
+        merged.extend(messages) or len(messages))
     service.history_requests.note(MEMBER, group.group_id, "r-1")
 
     await GroupHistoryResponseHandler(service).handle(
@@ -489,7 +559,8 @@ async def test_one_question_earns_one_answer(served):
     """A peer cannot keep rewriting by replaying the id we handed it."""
     service, group, monitor = served
     merged = []
-    monitor.merge_history = lambda messages: merged.extend(messages) or len(messages)
+    monitor.merge_history = lambda messages, transport_node_id=None, author_kind_of=None: (
+        merged.extend(messages) or len(messages))
     service.history_requests.note(MEMBER, group.group_id, "r-1")
     reply = {"group_id": group.group_id, "history": [{"id": "x", "content": "again"}],
              "request_id": "r-1"}
@@ -505,7 +576,8 @@ async def test_a_peer_on_the_older_build_is_still_understood(served):
     """It answers without echoing the id; what must hold is that we asked."""
     service, group, monitor = served
     merged = []
-    monitor.merge_history = lambda messages: merged.extend(messages) or len(messages)
+    monitor.merge_history = lambda messages, transport_node_id=None, author_kind_of=None: (
+        merged.extend(messages) or len(messages))
     service.history_requests.note(MEMBER, group.group_id, "r-1")
 
     await GroupHistoryResponseHandler(service).handle(
@@ -534,3 +606,43 @@ async def test_the_request_we_send_carries_an_id_and_is_recorded(served):
     request_id = asked[0]["payload"]["request_id"]
     assert request_id
     assert service.history_requests.claim(MEMBER, group.group_id, request_id)
+
+
+# --- GROUP_DELETE: no phantom announcement ------------------------------
+
+@pytest.mark.asyncio
+async def test_a_delete_for_an_unheld_group_announces_nothing(group_manager):
+    """A stranger naming a group id this node never held raises no UI event."""
+    manager, _ = group_manager
+    service = _Service(manager)
+    handler = GroupDeleteHandler(service)
+
+    await handler.handle(OUTSIDER, {"group_id": "group-never-held"})
+
+    assert [name for name, _ in service.local_api.events if name == "group_deleted"] == []
+
+
+@pytest.mark.asyncio
+async def test_the_creators_delete_still_removes_and_announces(group_manager):
+    manager, group = group_manager
+    service = _Service(manager)
+    handler = GroupDeleteHandler(service)
+
+    await handler.handle(SELF, {"group_id": group.group_id})
+
+    assert manager.get_group(group.group_id) is None
+    assert [(n, p["group_id"], p["group_name"]) for n, p in service.local_api.events] == [
+        ("group_deleted", group.group_id, "work"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_from_a_non_creator_for_a_held_group_is_still_ignored(group_manager):
+    manager, group = group_manager
+    service = _Service(manager)
+    handler = GroupDeleteHandler(service)
+
+    await handler.handle(OUTSIDER, {"group_id": group.group_id})
+
+    assert manager.get_group(group.group_id) is not None
+    assert service.local_api.events == []

@@ -3,9 +3,15 @@
    * AgentPermissionsPanel - Unified panel for editing agent permissions
    * Works for both global settings (dpc_agent) and individual agent profiles
    */
-  import { sendCommand } from '$lib/coreService';
+  import { nodeStatus, sendCommand } from '$lib/coreService';
+  import { voiceMemoryNote } from '$lib/utils/voiceMemoryExtra';
+  import { MUSIC_TOOL_CATEGORY, categoryOwnerOnly, OWNER_ONLY_BADGE, OWNER_ONLY_HINT, type PermissionCategory } from '$lib/utils/musicToolPermissions';
+  import { ownNodeGroupOptions, withOwnNodeGroup, ownNodeGroupLabel, ownNodeGroupDefaultLabel, ownNodeGroupOf } from '$lib/utils/ownNodeGroup';
+  import { includeGroupKnowledge, withIncludeGroupKnowledge } from '$lib/utils/groupKnowledge';
   import { openPath } from '@tauri-apps/plugin-opener';
   import { onMount } from 'svelte';
+  import { appendPickedPath } from '$lib/utils/pathList';
+  import { summaryAgentKey, replyIsForSelectedAgent, summaryIsStale } from '$lib/utils/permissionsSummaryReply';
 
   export let displaySettings: any = null;  // Settings for display mode
   export let editSettings: any = null;     // Settings for edit mode (bindable)
@@ -17,12 +23,28 @@
   // Archive status passed from FirewallEditor after get_session_archive_info
   export let archiveInfo: { count: number; max_sessions: number; archive_path: string; sessions: any[] } | null = null;
   export let conversationId: string = '';  // agent_id used as conversation_id for archive commands
+  // The firewall's top-level node_groups, for the own_node_group picker (ADR-053 step 7).
+  export let nodeGroups: Record<string, string[]> | null = null;
+  export let globalMemory: Record<string, unknown> | null = null;  // global dpc_agent.memory, the fallback for an agent profile that does not set a key
+
+  // ADR-056 Decision 5: absent means true, so the box is set from the helper, not bound.
+  function setIncludeGroupKnowledge(value: boolean) {
+    if (!editSettings) return;
+    editSettings.memory = withIncludeGroupKnowledge(editSettings.memory, value);
+    editSettings = editSettings;  // Trigger reactivity
+  }
+
+  function chooseOwnNodeGroup(name: string) {
+    if (!editSettings) return;
+    editSettings.memory = withOwnNodeGroup(editSettings.memory, name);
+    editSettings = editSettings;  // Trigger reactivity
+  }
 
   // Backend-discovered registry tools (populated on mount via list_all_tools).
   // Lets the panel surface tools that exist in code but aren't in any
   // hardcoded category below — closes the AGENT-TOOL-FIREWALL-DEFAULT-DRIFT
   // gap from S145 backlog (Mike picked Option 2 in S147 chat).
-  let allRegisteredTools: Array<{name: string; description: string; default_enabled: boolean; is_restricted: boolean}> = [];
+  let allRegisteredTools: Array<{name: string; description: string; default_enabled: boolean; is_restricted: boolean; owner_only?: boolean; owner_approval_for_others?: boolean}> = [];
 
   // Tool modules the backend could not import. Their tools are absent from the
   // list above and from every agent, and until now the only trace was a line in
@@ -30,7 +52,7 @@
   let toolLoadFailures: Array<{module: string; error: string}> = [];
 
   // Tool definitions by category
-  const toolCategories = [
+  const toolCategories: PermissionCategory[] = [
     {
       name: 'File Operations',
       tools: [
@@ -67,11 +89,13 @@
         { key: 'browser_scroll', label: 'Scroll', desc: 'Scroll page up/down' },
         { key: 'browser_click', label: 'Click', desc: 'Click element on page' },
         { key: 'browser_fill', label: 'Fill', desc: 'Fill input field with text' },
+        { key: 'browser_select', label: 'Select', desc: 'Choose an option of a native <select> dropdown' },
         { key: 'browser_wait_for', label: 'Wait For', desc: 'Wait for element or condition' },
         { key: 'browser_extract', label: 'Extract', desc: 'Extract data from page elements' },
         { key: 'browser_screenshot', label: 'Screenshot', desc: 'Take screenshot of current page' },
         { key: 'browser_switch_tab', label: 'Switch Tab', desc: 'Switch between browser tabs' },
         { key: 'browser_collect', label: 'Collect', desc: 'Collect structured data from page' },
+        { key: 'browser_download', label: 'Download', desc: 'Save a file the page downloads into the agent sandbox' },
         { key: 'browser_close', label: 'Close', desc: 'Close browser session' },
       ]
     },
@@ -117,7 +141,7 @@
       isDanger: true,
       tools: [
         { key: 'run_shell', label: 'Shell Access', desc: 'Execute shell commands' },
-        { key: 'claude_code_edit', label: 'Code Editing', desc: 'Not implemented — placeholder. Code edits currently coordinated via CC (Claude Code) in group chat. See docs/agent/CC_INTEGRATION_GUIDE.md' },
+        { key: 'claude_code_edit', label: 'Code Editing', desc: 'Not implemented — placeholder. Code edits currently coordinated via CC (Claude Code) in group chat. See docs/agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md' },
       ]
     },
     {
@@ -138,15 +162,18 @@
     },
     {
       name: 'ComfyUI Tools (image/video generation)',
+      ownerOnly: true,
       tools: [
         { key: 'comfyui_submit', label: 'Submit Workflow', desc: 'Submit ComfyUI workflow for execution' },
         { key: 'comfyui_check', label: 'Check Status', desc: 'Check status of submitted workflow' },
         { key: 'comfyui_wait', label: 'Wait Complete', desc: 'Wait for workflow to complete (blocking)' },
-        { key: 'comfyui_queue_status', label: 'Queue Status', desc: 'Check ComfyUI queue length and running jobs' },
+        { key: 'comfyui_capabilities', label: 'Capabilities', desc: 'Check ComfyUI status, queue, node classes, models, and saved workflows' },
         { key: 'comfyui_progress', label: 'Progress', desc: 'Get real-time progress of running workflow' },
         { key: 'comfyui_convert', label: 'Convert Workflow', desc: 'Convert UI-format workflow to API format' },
       ]
     },
+    // The twelve music_* tools and chat_post_file (ADR-051 D42); off by default, ask the owner for others.
+    MUSIC_TOOL_CATEGORY,
     {
       name: 'Session Archives (read-only)',
       tools: [
@@ -222,12 +249,41 @@
 
   function addPath(type: 'read_only' | 'read_write') {
     if (!editSettings) return;
+    pathNote = { type: '', text: '' };
     ensureSandboxExtensions();
     if (!editSettings.sandbox_extensions[type]) {
       editSettings.sandbox_extensions[type] = [];
     }
     editSettings.sandbox_extensions[type] = [...editSettings.sandbox_extensions[type], ''];
     editSettings = editSettings;  // Trigger reactivity
+  }
+
+  // Tauri only: the browser dev server has no folder dialog, so no button there.
+  $: canBrowse = typeof window !== 'undefined'
+    && ((window as any).isTauri === true || !!(window as any).__TAURI__);
+  let pathNote: { type: string; text: string } = { type: '', text: '' };
+  // The note belongs to one agent's edit: it goes when the agent or the mode changes.
+  $: conversationId, editMode, (pathNote = { type: '', text: '' });
+
+  async function pickFolder(type: 'read_only' | 'read_write') {
+    if (!editSettings || !canBrowse) return;
+    pathNote = { type: '', text: '' };
+    try {
+      const { open: openDialog } = await import('@tauri-apps/plugin-dialog');
+      const picked = await openDialog({ multiple: false, directory: true, title: 'Choose a folder for the agent' });
+      // Editing may have been closed while the dialog was open.
+      if (!editSettings || !editMode) return;
+      ensureSandboxExtensions();
+      const r = appendPickedPath(editSettings.sandbox_extensions[type], picked);
+      if (r.added) {
+        editSettings.sandbox_extensions[type] = r.list;
+        editSettings = editSettings;
+      } else if (typeof picked === 'string' && picked) {
+        pathNote = { type, text: 'That folder is already in this list.' };
+      }
+    } catch (err) {
+      console.error('[AgentPermissionsPanel] folder dialog failed:', err);
+    }
   }
 
   // Ensure sandbox_extensions has extended access fields when entering edit mode
@@ -284,6 +340,7 @@
       editSettings.history = {
         preserve_on_reset: true,
         max_archived_sessions: 0,
+        archive_include_groups: false,
       };
     }
   }
@@ -439,27 +496,40 @@
   let permissionsSummary: any = null;
   let permissionsLoading = false;
   let permissionsExpanded = false;
+  // The agent the held summary was loaded for ('' = the node default), and the one
+  // a request is in flight for; a reply for another agent than the selected is dropped.
+  let permissionsLoadedFor: string | null = null;
+  let permissionsRequestedFor: string | null = null;
 
   async function loadPermissionsSummary() {
-    if (permissionsSummary || permissionsLoading) return;
+    const requestedFor = summaryAgentKey(conversationId);
+    if (permissionsLoading && permissionsRequestedFor === requestedFor) return;
     permissionsLoading = true;
+    permissionsRequestedFor = requestedFor;
+    permissionsSummary = null;
     try {
-      const agentId = conversationId || 'agent_001';
-      const result = await sendCommand('get_agent_permissions', { agent_id: agentId });
-      if (result.status === 'ok') {
-        permissionsSummary = result;
+      const result = await sendCommand('get_agent_permissions', { agent_id: requestedFor });
+      if (replyIsForSelectedAgent(requestedFor, conversationId)) {
+        if (result.status === 'ok') {
+          permissionsSummary = result;
+          permissionsLoadedFor = requestedFor;
+        }
       }
     } catch (e) {
       console.error('Failed to load permissions summary:', e);
     }
-    permissionsLoading = false;
+    if (permissionsRequestedFor === requestedFor) {
+      permissionsLoading = false;
+    }
   }
 
   function togglePermissions() {
     permissionsExpanded = !permissionsExpanded;
-    if (permissionsExpanded && !permissionsSummary) {
-      loadPermissionsSummary();
-    }
+  }
+
+  // Load when the block opens, and again when another agent is selected while it is open.
+  $: if (permissionsExpanded && summaryIsStale(permissionsLoadedFor, conversationId)) {
+    loadPermissionsSummary();
   }
 
   // Derived: near-limit warning threshold.
@@ -556,9 +626,17 @@
             <p class="help-text-small">Loading...</p>
           {:else if permissionsSummary}
             <div class="permissions-summary">
+              {#if permissionsSummary.reason === 'dpc_agent_disabled'}
+                <p class="perm-deny">The node's "Enable DPC Agent" is off: no agent gets a tool or a path until it is on.</p>
+              {/if}
               <div class="perm-group">
-                <strong>Agent Root:</strong>
-                <code class="perm-path">{permissionsSummary.sandbox_paths?.agent_root || '~/.dpc/agents/agent_001'}</code>
+                {#if permissionsSummary.sandbox_paths?.agent_root}
+                  <strong>Agent Root:</strong>
+                  <code class="perm-path">{permissionsSummary.sandbox_paths.agent_root}</code>
+                {:else}
+                  <strong>Node default profile</strong>
+                  <span class="help-text-small">no agent folder; the settings every agent without its own inherits</span>
+                {/if}
               </div>
 
               {#if permissionsSummary.sandbox_paths?.read_only?.length > 0}
@@ -679,16 +757,21 @@
               {/if}
               <span>Enable Memory System</span>
             </label>
-            <p class="help-text-small">Enables embedding-based knowledge search and Active Recall hints</p>
+            <p class="help-text-small">Enables memory search (the memory_search tool) and Active Recall hints</p>
+            {#if voiceMemoryNote($nodeStatus)}
+              <p class="help-text-small">{voiceMemoryNote($nodeStatus)}</p>
+            {/if}
           </div>
 
-          <div class="setting-item">
+          <div class="setting-item" style="margin-left: 1.5rem;">
             <label>
               {#if editMode && editSettings?.memory}
+                <!-- Active Recall works only while the memory system is on -->
                 <input
                   type="checkbox"
                   id="agent-memory-active-recall"
                   bind:checked={editSettings.memory.active_recall}
+                  disabled={!editSettings.memory.enabled}
                 />
               {:else}
                 <input
@@ -701,6 +784,34 @@
               <span>Active Recall</span>
             </label>
             <p class="help-text-small">Inject relevant memory hints into agent context automatically</p>
+          </div>
+
+          <!-- ADR-053 step 7, ADR-048 Amendment 2: the node's own node group unless this agent names another. -->
+          <div class="setting-item">
+            <label for="agent-own-node-group">
+              <span>Own node group</span>
+            </label>
+            {#if editMode && editSettings?.memory}
+              <select
+                id="agent-own-node-group"
+                value={editSettings.memory.own_node_group || ''}
+                on:change={(e) => chooseOwnNodeGroup(e.currentTarget.value)}
+              >
+                <option value="">{ownNodeGroupDefaultLabel(ownNodeGroupOf(globalMemory))}</option>
+                {#each ownNodeGroupOptions(nodeGroups) as groupName}
+                  <option value={groupName}>{groupName}</option>
+                {/each}
+              </select>
+            {:else}
+              <span class="help-text-small">{ownNodeGroupLabel(displaySettings?.memory === globalMemory ? null : displaySettings?.memory, globalMemory)}</span>
+            {/if}
+            <p class="help-text-small">
+              Requests from the nodes in this group count as yours: their tool calls run without an approval card.
+              Anyone else's request asks you first. A group with only these nodes also counts as private for memory.
+              The group grants no file rights by itself. Groups are listed under Firewall Rules, Node Groups.
+              The default is the group marked there as your own nodes; another group here applies to this agent only,
+              and an empty group makes this agent treat even your other nodes as foreign.
+            </p>
           </div>
         </div>
       {/if}
@@ -773,6 +884,47 @@
               <span>Preserve session history on reset</span>
             </label>
             <p class="help-text-small">Archive the conversation before clearing it so you can review old sessions.</p>
+          </div>
+
+          <div class="setting-item">
+            <label>
+              {#if editMode && editSettings}
+                <input
+                  type="checkbox"
+                  id="agent-history-include-groups"
+                  bind:checked={editSettings.history.archive_include_groups}
+                />
+              {:else}
+                <input
+                  type="checkbox"
+                  checked={displaySettings.history?.archive_include_groups ?? false}
+                  disabled
+                />
+              {/if}
+              <span>Include group sessions</span>
+            </label>
+            <p class="help-text-small">On your own turns the archive tools also read the sessions of group chats this agent is in. In a group with another person's node the agent reads only that group's sessions every current member was in.</p>
+          </div>
+
+          <div class="setting-item">
+            <label>
+              {#if editMode && editSettings}
+                <input
+                  type="checkbox"
+                  id="agent-memory-include-group-knowledge"
+                  checked={includeGroupKnowledge(editSettings.memory, globalMemory)}
+                  on:change={(e) => setIncludeGroupKnowledge(e.currentTarget.checked)}
+                />
+              {:else}
+                <input
+                  type="checkbox"
+                  checked={includeGroupKnowledge(displaySettings.memory, globalMemory)}
+                  disabled
+                />
+              {/if}
+              <span>Include group knowledge</span>
+            </label>
+            <p class="help-text-small">On your own turns the agent also reads the knowledge commits approved in the group chats it is in. A turn in a group reads that group's knowledge whatever this box says, and never another group's.</p>
           </div>
 
           {#if (editMode ? editSettings?.history?.preserve_on_reset : (displaySettings.history?.preserve_on_reset ?? true))}
@@ -941,6 +1093,9 @@
         {#each toolCategories as category}
           <h5 style="margin-top: 1rem; margin-bottom: 0.5rem; color: {category.isDanger ? 'var(--danger)' : 'var(--text-secondary)'};">
             {category.name}
+            {#if categoryOwnerOnly(category, allRegisteredTools)}
+              <span class="owner-only-badge" title={OWNER_ONLY_HINT}>{OWNER_ONLY_BADGE}</span>
+            {/if}
           </h5>
           <div class="notification-events">
             {#each category.tools as tool}
@@ -1155,11 +1310,6 @@
               <div class="path-group-card">
                 <div class="path-group-header">
                   <span class="path-label">📖 Read-Only Paths</span>
-                  <button
-                    type="button"
-                    class="btn-path-add"
-                    on:click={() => addPath('read_only')}
-                  >+ Add Path</button>
                 </div>
                 <p class="help-text-small">Agent can read but not modify files in these directories</p>
 
@@ -1200,6 +1350,13 @@
                     <p class="empty-small">No paths configured</p>
                   {/each}
                 </div>
+                <div class="path-add-row">
+                  <button type="button" class="btn-path-add" on:click={() => addPath('read_only')}>+ Add Path</button>
+                  {#if canBrowse}
+                    <button type="button" class="btn-path-add" on:click={() => pickFolder('read_only')}>Choose folder…</button>
+                  {/if}
+                </div>
+                {#if pathNote.type === 'read_only'}<p class="help-text-small">{pathNote.text}</p>{/if}
               </div>
 
               <!-- Excluded Directories for Indexing -->
@@ -1227,11 +1384,6 @@
               <div class="path-group-card">
                 <div class="path-group-header">
                   <span class="path-label">✏️ Read-Write Paths</span>
-                  <button
-                    type="button"
-                    class="btn-path-add"
-                    on:click={() => addPath('read_write')}
-                  >+ Add Path</button>
                 </div>
                 <p class="help-text-small">Agent can read and modify files in these directories</p>
 
@@ -1255,6 +1407,13 @@
                     <p class="empty-small">No paths configured</p>
                   {/each}
                 </div>
+                <div class="path-add-row">
+                  <button type="button" class="btn-path-add" on:click={() => addPath('read_write')}>+ Add Path</button>
+                  {#if canBrowse}
+                    <button type="button" class="btn-path-add" on:click={() => pickFolder('read_write')}>Choose folder…</button>
+                  {/if}
+                </div>
+                {#if pathNote.type === 'read_write'}<p class="help-text-small">{pathNote.text}</p>{/if}
               </div>
             </div>
           {:else if displaySettings?.sandbox_extensions}
@@ -1355,7 +1514,7 @@
     flex-direction: column;
     gap: 0.5rem;
     padding: 0.5rem;
-    background: var(--bg-secondary, #1e1e1e);
+    background: var(--bg-secondary, #f5f5f5);
     border-radius: 4px;
     font-size: 0.85em;
   }
@@ -1368,7 +1527,7 @@
   .perm-path {
     display: block;
     padding: 2px 6px;
-    background: var(--bg-tertiary, #2a2a2a);
+    background: var(--bg-tertiary, #e8e8e8);
     border-radius: 3px;
     font-size: 0.85em;
     word-break: break-all;
@@ -1376,6 +1535,18 @@
   .perm-ok { color: #4caf50; }
   .perm-deny { color: #f44336; }
   .perm-warn { color: #ff9800; }
+
+  /* A category whose tools only run in the owner's turns (the registry's owner_only). */
+  .owner-only-badge {
+    margin-left: 0.5rem;
+    padding: 1px 6px;
+    border: 1px solid currentColor;
+    border-radius: 4px;
+    font-size: 0.75em;
+    font-weight: normal;
+    opacity: 0.85;
+    cursor: help;
+  }
 
   .compute-settings {
     display: flex;
@@ -1487,6 +1658,12 @@
     margin-bottom: 0.25rem;
   }
 
+  .path-add-row {
+    display: flex;
+    gap: 0.5rem;
+    margin-top: 0.5rem;
+  }
+
   .path-label {
     font-weight: 600;
   }
@@ -1522,8 +1699,8 @@
 
   .excluded-dirs-input {
     width: 100%;
-    background: var(--bg-secondary, #1e1e1e);
-    border: 1px solid var(--border-color, #333);
+    background: var(--bg-secondary, #fff);
+    border: 1px solid var(--border-color, #ccc);
     border-radius: 4px;
     padding: 0.4rem;
     font-family: monospace;
@@ -1700,7 +1877,7 @@
     justify-content: space-between;
     gap: 0.75rem;
     padding: 0.5rem 0.6rem;
-    border: 1px solid var(--border, #333);
+    border: 1px solid var(--border, #ccc);
     border-radius: 4px;
   }
 
@@ -1726,7 +1903,7 @@
   .whitelist-section {
     margin: 8px 0 4px 28px;
     padding: 8px;
-    border-left: 2px solid var(--border, #333);
+    border-left: 2px solid var(--border, #ccc);
   }
 
   .whitelist-entries {
@@ -1761,10 +1938,10 @@
   .wl-input {
     margin-top: 4px;
     padding: 4px 8px;
-    border: 1px solid var(--border, #333);
+    border: 1px solid var(--border, #ccc);
     border-radius: 4px;
-    background: var(--bg-tertiary, #11111b);
-    color: var(--text-primary, #cdd6f4);
+    background: var(--bg-tertiary, #fff);
+    color: var(--text-primary, #222);
     font-size: 0.85em;
     width: 200px;
   }

@@ -41,6 +41,12 @@ async def list_auth_domains(ctx: ToolContext) -> str:
     # agent_id. If the agent storage layout changes, this derivation
     # must move to a helper there — track via grep on `agent_root.name`.
     # (Same contract as browser.browse_page use_auth path.)
+    # Which sites the agent can open as the owner is not told in a room with another
+    # person's node, whoever asks (ADR-049 Decision 9).
+    from .browser import _room_login_refusal
+    room = _room_login_refusal(ctx, "list_auth_domains")
+    if room:
+        return room
     agent_id = ctx.agent_root.name
 
     # Lazy import so the tool module stays importable when web_auth's
@@ -118,3 +124,22 @@ def get_tools() -> List[ToolEntry]:
             default_enabled=True,
         ),
     ]
+
+
+# ADR-053 (Zcode's review, P1): which sites this agent can open as the owner is the owner's
+# to tell a stranger, so the list asks when someone else asked for the turn.
+_get_web_auth_tools_unflagged = get_tools
+
+
+def get_tools() -> List[ToolEntry]:  # noqa: F811
+    from .registry import mark_owner_approval
+    from .browser import _room_login_refusal
+
+    def _list_auth_domains_approval(ctx, args):
+        # The room before the card (ADR-049 Decision 9, Anti #127).
+        from ..owner_approval import Refuse
+        refusal = _room_login_refusal(ctx, "list_auth_domains")
+        return Refuse(refusal) if refusal else None
+
+    return mark_owner_approval(_get_web_auth_tools_unflagged(),
+                               {"list_auth_domains": _list_auth_domains_approval})

@@ -9,47 +9,75 @@
 
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { providersList, nodeStatus, sendCommand, firewallRulesUpdated } from '$lib/coreService';
+  import { providersList, nodeStatus, sendCommand, firewallRulesUpdated, getProviderBalances, providerBalances } from '$lib/coreService';
   import {
     addAllowed,
     addAllowedModel,
     addServing,
     addTariffEntry,
+    anyTariffCurrency,
+    balanceErrorText,
     callerPriceBadge,
+    blockedModelLine,
     clientLabel,
     computeBlockErrors,
     computeErrorsOf,
     contextWindowLine,
+    DEFAULT_OWNER_RESERVE_PCT,
     doorAddress,
     foldServingAlias,
+    formatQuotaBlockers,
+    formatQuotaLine,
+    formatQuotaLineTitle,
     gatewayVerdict,
+    absentAliasesWarning,
     groupGatewayMenu,
+    guestWindowSummaryLine,
     isFree,
     isIso4217,
     ISO_4217_CODES,
+    isSubscriptionAccount,
     knownGroups,
     knownNodes,
     maskedHeader,
     menuVerdict,
     MENU_IS_LIVE_NOTE,
+    missingRequestCeilingWarning,
     offeredProviders,
+    perSessionExceedsGuestShare,
+    quotaHasWarning,
     removeAllowed,
     removeAllowedModel,
     removeServing,
     removeTariffEntry,
+    requestCeilingBadgeText,
+    requestCeilingState,
+    reserveFractionToPercent,
     selectedMenuEntry,
     SERVES_NO_LOCAL_ALIAS,
+    servingDefault,
+    setAliasCurrency,
     setCurrency,
     setFree,
+    setServingDefault,
+    setVendorOwnerReservePct,
     setVendorQuota,
+    setVendorRequestQuota,
+    setVendorTokenQuota,
     soleMenuChoiceLine,
+    subscriptionCeilingNote,
     tariffAliases,
+    tariffCurrencyOf,
+    tariffCurrencySourceLabel,
     tariffEntryErrors,
     tariffHistory,
     tariffState,
     unmatchedModels,
     utcToday,
     validationDraft,
+    vendorOwnerReserveFraction,
+    vendorQuotaBadge,
+    vendorQuotaLabel,
     type CallerKind,
     type ClientLinesResult,
     type ComputeRules,
@@ -59,7 +87,7 @@
     type ServingList,
     type TariffEntry,
   } from './inferenceSharing';
-  import { priceLine } from './peerMenu';
+  import { priceLine, vendorLine } from './peerMenu';
   import InferenceUsage from './InferenceUsage.svelte';
 
   export let displayCompute: ComputeRules | null = null;
@@ -103,6 +131,75 @@
   $: providerByAlias = new Map(($providersList || []).map((p) => [p.alias, p]));
   let pickLocal = '';
   let pickVendor = '';
+  // The alias a peer request naming none is served from (ADR-044 point 9).
+  $: defaultLocal = servingDefault(view);
+
+  // A vendor alias's request quota (A-VENDOR-KEYS-QUOTA-WINDOWS-ARE-READ-AND-
+  // NEVER-SHOWN): fetched once on mount — /v1/limits-style reads spend no
+  // quota, but this still calls every alias's endpoint — and again on demand
+  // from the refresh button. Read out of the shared `providerBalances` store
+  // (also filled by ProvidersEditor) rather than a local copy, so the two
+  // tabs never show two different answers for the same alias.
+  let quotaLoading = false;
+  async function refreshQuota() {
+    quotaLoading = true;
+    try { await getProviderBalances(); } finally { quotaLoading = false; }
+  }
+  onMount(refreshQuota);
+  $: quotaBlockersOf = (alias: string) => formatQuotaBlockers($providerBalances?.[alias]?.balance);
+  $: quotaLineOf = (alias: string) => formatQuotaLine($providerBalances?.[alias]?.balance);
+  $: quotaLineTitleOf = (alias: string) => formatQuotaLineTitle($providerBalances?.[alias]?.balance);
+  $: quotaWarnOf = (alias: string) => quotaHasWarning($providerBalances?.[alias]?.balance);
+  $: quotaBlockedModelOf = (alias: string) =>
+    blockedModelLine($providerBalances?.[alias]?.balance?.quota, providerByAlias.get(alias)?.model);
+  // Today this alias's balance call itself failed (key rejected/blocked,
+  // vendor unavailable, ...) — shown in place of the quota line, which the
+  // failed call has nothing to report for (Do §5: was rendering nothing, or
+  // reading as plain "insufficient").
+  $: quotaErrorOf = (alias: string) => balanceErrorText($providerBalances?.[alias]);
+
+  // --- Guest ceilings on a subscription vendor key (Mike's call, 2026-09-29)
+  // Everything below reads the same $providerBalances[alias] the quota line
+  // above reads, so a guest ceiling and its warnings speak of the same
+  // balance read a caller would see.
+  $: billingModeOf = (alias: string) => {
+    const balance = $providerBalances?.[alias]?.balance;
+    return balance?.quota?.billing_mode ?? balance?.billing_mode ?? null;
+  };
+  $: isSubscriptionOf = (alias: string) => isSubscriptionAccount($providerBalances?.[alias]?.balance);
+  $: requestCeilingStateOf = (alias: string) =>
+    requestCeilingState(billingModeOf(alias), view?.vendor_request_quotas?.[alias]);
+  $: missingCeilingWarningOf = (alias: string) =>
+    missingRequestCeilingWarning(billingModeOf(alias), view?.vendor_request_quotas?.[alias]);
+  $: subscriptionNoteOf = (alias: string) => subscriptionCeilingNote(billingModeOf(alias));
+  $: reserveFractionOf = (alias: string) => (view ? vendorOwnerReserveFraction(view, alias) : DEFAULT_OWNER_RESERVE_PCT / 100);
+  $: reservePctOf = (alias: string) => reserveFractionToPercent(reserveFractionOf(alias));
+  $: windowSummaryOf = (alias: string) =>
+    guestWindowSummaryLine($providerBalances?.[alias]?.balance?.quota, reserveFractionOf(alias));
+  $: perSessionTooHighOf = (alias: string) =>
+    perSessionExceedsGuestShare(
+      $providerBalances?.[alias]?.balance?.quota,
+      reserveFractionOf(alias),
+      view?.vendor_request_quotas?.[alias]?.per_session,
+    );
+
+  function requestQuotaInput(alias: string, field: 'per_session' | 'per_week', raw: string) {
+    if (!editCompute) return;
+    const text = raw.trim();
+    apply(setVendorRequestQuota(editCompute, alias, field, text.length === 0 ? null : Number(text)));
+  }
+
+  function tokenQuotaInput(alias: string, raw: string) {
+    if (!editCompute) return;
+    const text = raw.trim();
+    apply(setVendorTokenQuota(editCompute, alias, text.length === 0 ? null : Number(text)));
+  }
+
+  function reserveInput(alias: string, raw: string) {
+    if (!editCompute) return;
+    const text = raw.trim();
+    apply(setVendorOwnerReservePct(editCompute, alias, text.length === 0 ? null : Number(text)));
+  }
 
   function addPicked(list: ServingList) {
     const alias = list === 'local' ? pickLocal : pickVendor;
@@ -172,6 +269,7 @@
   // --- (4) Tariff ------------------------------------------------------
   $: today = utcToday();
   $: aliasesToPrice = view ? tariffAliases(view) : [];
+  $: declaredUnit = view ? anyTariffCurrency(view, providerByAlias) : null;
   // Lines appended in this edit session, by alias: the only ones that may be
   // taken back. An older line is a declaration already made.
   let addedThisSession: Record<string, Set<string>> = {};
@@ -192,7 +290,10 @@
 
   function confirmEntry() {
     if (!editCompute || !addingFor) return;
-    const entry: TariffEntry = { from: newFrom, in: newIn.trim() === '' ? NaN : Number(newIn), out: newOut.trim() === '' ? NaN : Number(newOut) };
+    // A number input bound with bind:value hands back a number, or null when
+    // empty — not the string these were declared as — so read it either way.
+    const rateOf = (v: unknown) => (v === null || v === undefined || String(v).trim() === '' ? NaN : Number(v));
+    const entry: TariffEntry = { from: newFrom, in: rateOf(newIn), out: rateOf(newOut) };
     newEntryErrors = tariffEntryErrors(editCompute.serving_tariff?.[addingFor], entry);
     if (newEntryErrors.length > 0) return;
     apply(addTariffEntry(editCompute, addingFor, entry));
@@ -211,6 +312,11 @@
   function currencyInput(raw: string) {
     if (!editCompute) return;
     apply(setCurrency(editCompute, raw));
+  }
+
+  function aliasCurrencyInput(alias: string, raw: string) {
+    if (!editCompute) return;
+    apply(setAliasCurrency(editCompute, alias, raw));
   }
 
   // --- What the validator would say ------------------------------------
@@ -269,6 +375,7 @@
 
   // The firewall in memory is what serves a call; the saved file's flag is
   // what the tab can say before the door has answered.
+  $: absentWarning = absentAliasesWarning(gateway);
   $: doorVerdict = gatewayVerdict(gateway, gateway ? !!gateway.compute_enabled : !!displayCompute?.enabled);
 
   // The client-lines selector: which id the blocks below are rendered for,
@@ -395,6 +502,7 @@
   <!-- The two doors in one sentence: the P2P one these rules govern, and the
        IDE one on this machine, which config.ini governs and a restart reads. -->
   <div class="verdict verdict-{doorVerdict.tone}" role="status">{doorVerdict.text}</div>
+  {#if absentWarning}<div class="verdict verdict-error" role="status">{absentWarning}</div>{/if}
   {#if gatewayError}
     <div class="refusal" role="alert">The IDE door could not be read: {gatewayError}</div>
   {/if}
@@ -410,11 +518,12 @@
           {/if}
           <strong>Share my models with peers</strong>
         </label>
-        <p class="help-text-small">
+        <p class="help-text-small">Lets peers run inference on this node's models.</p>
+        <details class="why"><summary>why</summary>
           Using a peer's model does not need this. Serving one does: peers' prompts arrive on
           this machine in plaintext, and this application shows, stores and logs none of them
           (ADR-041 D7, amendment 2026-09-14).
-        </p>
+        </details>
       </div>
 
       {#if refusedWith.length > 0}
@@ -457,19 +566,28 @@
         <div class="subsection">
           <h4>1. What I share</h4>
           <p class="help-text-small">
-            Two lists, by what an alias spends. A <strong>local</strong> alias (Ollama, llama.cpp) spends this
-            card; the first one is what peers are served from over P2P. A <strong>vendor</strong> alias spends
-            money and needs a daily ceiling per caller, in USD. A remote peer's model and an agent are never
-            offered: what is shared is not shared onward (ADR-041 D7). Whisper is shared under Transcription Sharing.
+            The aliases this node serves &mdash; every one listed is served over P2P, and
+            <strong>a vendor alias needs a daily ceiling</strong>.
           </p>
+          <details class="why"><summary>why</summary>
+            Two lists, by what an alias spends. A <strong>local</strong> alias (Ollama, llama.cpp) spends this
+            card; every one listed is served to peers over P2P (Mike's call, 2026-09-18), and the one chosen
+            below (else the first) is what a request naming no alias gets. A Strata alias answers a peer
+            503 while it loads, while it is not running (a peer's request starts it only when the card is free). A <strong>vendor</strong> alias spends money, so its ceiling is
+            per caller, per day, in the currency its provider bills in; it is served over P2P too
+            (Mike's call, 2026-09-28), only to a peer that names it, and never as the default. A remote peer's model and an agent are never offered: what is shared is
+            not shared onward (ADR-041 D7). Whisper is shared under Transcription Sharing.
+          </details>
 
           <h5>Local (spends this card)</h5>
           <div class="rule-list">
-            {#each view.serving_local ?? [] as alias, index (alias)}
+            {#each view.serving_local ?? [] as alias (alias)}
               <div class="rule-row">
                 <span class="alias-cell">
                   <code class="rule-path">{alias}</code>
-                  {#if index === 0}<span class="badge badge-first">served over P2P</span>{/if}
+                  <!-- Every listed alias is served over P2P since 2026-09-18 (Mike's
+                       call), so the badge is on every row, not on the first. -->
+                  <span class="badge badge-first">served over P2P</span>
                   {#if providerByAlias.has(alias)}
                     <span class="muted">({providerByAlias.get(alias)?.model})</span>
                   {:else}
@@ -481,9 +599,31 @@
                 {/if}
               </div>
             {:else}
-              <p class="empty-small">No local alias shared &mdash; peer inference is refused.</p>
+              <p class="empty-small">No local alias shared &mdash; a peer request naming no alias is refused.</p>
             {/each}
           </div>
+          {#if (view.serving_local ?? []).length > 0}
+            <div class="inline-input-row">
+              <label for="compute-default-local" class="muted">A request naming no alias is served from</label>
+              {#if editMode && editCompute}
+                <select
+                  id="compute-default-local"
+                  name="compute-default-local"
+                  class="inline-input"
+                  value={defaultLocal.explicit ? defaultLocal.alias : ''}
+                  on:change={(e) => editCompute && apply(setServingDefault(editCompute, e.currentTarget.value || null))}
+                >
+                  <option value="">the first in the list ({(view.serving_local ?? [])[0]})</option>
+                  {#each view.serving_local ?? [] as alias (alias)}
+                    <option value={alias}>{alias}</option>
+                  {/each}
+                </select>
+              {:else}
+                <code class="rule-path">{defaultLocal.alias}</code>
+                <span class="muted">{defaultLocal.explicit ? '(chosen)' : '(first in the list)'}</span>
+              {/if}
+            </div>
+          {/if}
           {#if editMode}
             <div class="inline-input-row">
               <select id="compute-pick-local" name="compute-pick-local" class="inline-input" bind:value={pickLocal}>
@@ -496,21 +636,51 @@
             </div>
           {/if}
 
-          <h5>Vendor (spends money; ceiling per caller, USD per day)</h5>
+          <h5>Vendor (spends money; ceiling per caller, per day, in the provider's own currency)</h5>
+          <p class="help-text-small owner-duty">
+            A peer you allow sends its prompt through this node to the vendor, under your key. Whether
+            the vendor's terms permit that is yours to check &mdash; DPC does not read them.
+          </p>
+          {#if (view.serving_vendor ?? []).length > 0}
+            <div class="inline-input-row">
+              <button class="btn-small" on:click={refreshQuota} disabled={quotaLoading}>
+                {quotaLoading ? 'Checking quotas…' : 'Refresh vendor quotas'}
+              </button>
+            </div>
+          {/if}
           <div class="rule-list">
             {#each view.serving_vendor ?? [] as alias (alias)}
               <div class="rule-row">
                 <span class="alias-cell">
                   <code class="rule-path">{alias}</code>
+                  <span class="badge badge-first">served over P2P</span>
                   {#if providerByAlias.has(alias)}
                     <span class="muted">({providerByAlias.get(alias)?.model})</span>
+                    {#if providerByAlias.get(alias)?.ceiling_currency === null}
+                      <span class="badge badge-missing">unrated &mdash; refused: no rate to count a ceiling in</span>
+                    {/if}
                   {:else}
                     <span class="badge badge-missing">not in providers.json</span>
+                  {/if}
+                  {#if quotaBlockersOf(alias)}
+                    <span class="badge badge-missing">{quotaBlockersOf(alias)}</span>
+                  {/if}
+                  {#if quotaBlockedModelOf(alias)}
+                    <span class="badge badge-missing">{quotaBlockedModelOf(alias)}</span>
+                  {/if}
+                  {#if quotaErrorOf(alias)}
+                    <span class="badge badge-missing">⚠ {quotaErrorOf(alias)}</span>
+                  {:else if quotaLineOf(alias)}
+                    <span
+                      class="muted quota-line"
+                      class:quota-line-warn={quotaWarnOf(alias)}
+                      title={quotaLineTitleOf(alias)}
+                    >{quotaLineOf(alias)}</span>
                   {/if}
                 </span>
                 <span class="quota-cell">
                   {#if editMode && editCompute}
-                    <label class="muted" for="compute-quota-{alias}">USD/day</label>
+                    <label class="muted" for="compute-quota-{alias}">{vendorQuotaLabel(providerByAlias.get(alias))}</label>
                     <input
                       id="compute-quota-{alias}"
                       name="compute-quota-{alias}"
@@ -524,12 +694,101 @@
                     />
                     <button class="btn-icon-small" title="Stop serving {alias}" on:click={() => editCompute && apply(removeServing(editCompute, 'vendor', alias))}>×</button>
                   {:else if typeof view.vendor_quotas?.[alias] === 'number'}
-                    <span class="badge badge-quota">{view.vendor_quotas?.[alias]} USD/day per caller</span>
+                    <span class="badge" class:badge-quota={providerByAlias.get(alias)?.ceiling_currency !== null} class:badge-missing={providerByAlias.get(alias)?.ceiling_currency === null}>{vendorQuotaBadge(view.vendor_quotas?.[alias] ?? 0, providerByAlias.get(alias))}</span>
                   {:else}
                     <span class="badge badge-missing">no ceiling &mdash; refused</span>
                   {/if}
+                  {#if subscriptionNoteOf(alias)}
+                    <span class="badge muted" title="A subscription key is not debited per call; the money ceiling above counts nothing.">{subscriptionNoteOf(alias)}</span>
+                  {/if}
                 </span>
               </div>
+              {#if missingCeilingWarningOf(alias)}
+                <p class="rule-warning">{missingCeilingWarningOf(alias)}</p>
+              {/if}
+
+              <!-- Guest ceilings on a subscription vendor key, in the vendor's
+                   own units (Mike's call, 2026-09-29): request windows are
+                   `vendor_request_quotas`, required ('strict') once the alias
+                   is billed by subscription; the token ceiling and the owner's
+                   reserve are optional on either billing mode. -->
+              <div class="rule-row guest-ceiling-row">
+                <span class="alias-cell muted">
+                  guest ceilings ({isSubscriptionOf(alias) ? 'subscription — request ceiling required' : 'wallet — request ceiling optional'})
+                </span>
+                <span class="quota-cell">
+                  {#if editMode && editCompute}
+                    <label class="muted" for="compute-req-session-{alias}">requests / guest / 3h window</label>
+                    <input
+                      id="compute-req-session-{alias}"
+                      class="inline-input quota-input"
+                      type="number"
+                      min="0"
+                      step="1"
+                      placeholder={isSubscriptionOf(alias) ? 'required' : 'optional'}
+                      value={view.vendor_request_quotas?.[alias]?.per_session ?? ''}
+                      on:input={(e) => requestQuotaInput(alias, 'per_session', e.currentTarget.value)}
+                    />
+                    <label class="muted" for="compute-req-week-{alias}">per week</label>
+                    <input
+                      id="compute-req-week-{alias}"
+                      class="inline-input quota-input"
+                      type="number"
+                      min="0"
+                      step="1"
+                      placeholder="optional"
+                      value={view.vendor_request_quotas?.[alias]?.per_week ?? ''}
+                      on:input={(e) => requestQuotaInput(alias, 'per_week', e.currentTarget.value)}
+                    />
+                    <label class="muted" for="compute-tok-day-{alias}">tokens / guest / day</label>
+                    <input
+                      id="compute-tok-day-{alias}"
+                      class="inline-input quota-input"
+                      type="number"
+                      min="0"
+                      step="1"
+                      placeholder="optional"
+                      value={view.vendor_token_quotas?.[alias]?.per_day ?? ''}
+                      on:input={(e) => tokenQuotaInput(alias, e.currentTarget.value)}
+                    />
+                    <label class="muted" for="compute-reserve-{alias}">owner reserve %</label>
+                    <input
+                      id="compute-reserve-{alias}"
+                      class="inline-input quota-input"
+                      type="number"
+                      min="0"
+                      max="99"
+                      step="1"
+                      placeholder={String(DEFAULT_OWNER_RESERVE_PCT)}
+                      value={view.vendor_owner_reserve?.[alias] != null ? reservePctOf(alias) : ''}
+                      on:input={(e) => reserveInput(alias, e.currentTarget.value)}
+                    />
+                  {:else}
+                    <span class="badge" class:badge-quota={requestCeilingStateOf(alias) === 'set'} class:badge-missing={requestCeilingStateOf(alias) === 'required-missing'}>
+                      {#if view.vendor_request_quotas?.[alias]?.per_session != null}
+                        {requestCeilingBadgeText(view.vendor_request_quotas[alias].per_session, '/ 3h')}
+                      {:else}
+                        no per-session ceiling
+                      {/if}
+                    </span>
+                    {#if view.vendor_request_quotas?.[alias]?.per_week != null}
+                      <span class="badge badge-quota">{requestCeilingBadgeText(view.vendor_request_quotas[alias].per_week, '/ week')}</span>
+                    {/if}
+                    {#if view.vendor_token_quotas?.[alias]?.per_day != null}
+                      <span class="badge badge-quota">{requestCeilingBadgeText(view.vendor_token_quotas[alias].per_day, 'tokens/day')}</span>
+                    {/if}
+                    <span class="muted">reserve {reservePctOf(alias)}%</span>
+                  {/if}
+                </span>
+              </div>
+              {#if windowSummaryOf(alias)}
+                <p class="help-text-small muted">
+                  {windowSummaryOf(alias)}
+                  {#if perSessionTooHighOf(alias)}
+                    <span class="rule-warning">— this guest's per-session ceiling exceeds the guests' combined share.</span>
+                  {/if}
+                </p>
+              {/if}
             {:else}
               <p class="empty-small">No vendor alias shared.</p>
             {/each}
@@ -548,11 +807,13 @@
 
           <h5>1b. Models this door will accept</h5>
           <p class="help-text-small">
-            A filter on what a caller may ask for, not a third list of what is served.
-            <strong>An empty list accepts every model</strong> &mdash; the opposite of the two lists above,
+            A filter on what a caller may ask for. <strong>An empty list accepts every model</strong>.
+          </p>
+          <details class="why"><summary>why</summary>
+            Not a third list of what is served: empty here is the opposite of the two lists above,
             where an empty list serves nobody. Name one model and only that one may be asked for, on any
             alias shared above.
-          </p>
+          </details>
           <div class="rule-list">
             {#each view.allowed_models ?? [] as model (model)}
               <div class="rule-row">
@@ -603,13 +864,16 @@
         <div class="subsection">
           <h4>2. Who may call &mdash; and who calls for free</h4>
           <p class="help-text-small">
-            Peers and groups admitted to the aliases above. <strong>Free</strong> marks an admitted caller who
-            gets the tariff at zero; it distinguishes, it does not admit &mdash; removing a caller removes the
-            mark with it (ADR-041 D3). Groups are the ones on the Node Groups tab.
-            {#if !view.currency}
+            Peers and groups admitted to the aliases above; <strong>free</strong> puts an admitted
+            caller's tariff at zero.
+            {#if !declaredUnit}
               <em>No tariff is declared, so today every call is a gift whatever the mark says.</em>
             {/if}
           </p>
+          <details class="why"><summary>why</summary>
+            The mark distinguishes, it does not admit &mdash; removing a caller removes the mark with it
+            (ADR-041 D3). Groups are the ones on the Node Groups tab.
+          </details>
 
           <h5>Nodes</h5>
           <div class="rule-list">
@@ -636,7 +900,7 @@
                     <button class="btn-icon-small" title="Remove {nodeId}" on:click={() => editCompute && apply(removeAllowed(editCompute, 'nodes', nodeId))}>×</button>
                   {:else}
                     <span class="action-badge" class:allow={isFree(view, 'nodes', nodeId)} class:tariff={!isFree(view, 'nodes', nodeId)}>
-                      {callerPriceBadge(isFree(view, 'nodes', nodeId), view.currency)}
+                      {callerPriceBadge(isFree(view, 'nodes', nodeId), declaredUnit)}
                     </span>
                   {/if}
                 </span>
@@ -697,7 +961,7 @@
                     <button class="btn-icon-small" title="Remove {groupName}" on:click={() => editCompute && apply(removeAllowed(editCompute, 'groups', groupName))}>×</button>
                   {:else}
                     <span class="action-badge" class:allow={isFree(view, 'groups', groupName)} class:tariff={!isFree(view, 'groups', groupName)}>
-                      {callerPriceBadge(isFree(view, 'groups', groupName), view.currency)}
+                      {callerPriceBadge(isFree(view, 'groups', groupName), declaredUnit)}
                     </span>
                   {/if}
                 </span>
@@ -723,14 +987,19 @@
         <div class="subsection">
           <h4>3. Tariff</h4>
           <p class="help-text-small">
-            Rates per 1M tokens in and out, in this node's currency, dated per alias. The newest line on or
-            before the day of the call applies (UTC). Three states: <em>not declared</em> &mdash; the call is a
-            gift; <em>declared 0</em> &mdash; free by decision; above zero &mdash; paid. A line once written is
-            not edited: add a new one from a later date.
+            Rates per 1M tokens in and out, dated per alias, each in its alias's currency: the one set
+            for the alias, else for a vendor alias the one its provider bills in, else the default below.
           </p>
+          <details class="why"><summary>why</summary>
+            The newest line on or before the day of the call applies (UTC). Three states:
+            <em>not declared</em> &mdash; the call is a gift; <em>declared 0</em> &mdash; free by decision;
+            above zero &mdash; paid. A line once written is not edited: add a new one from a later date.
+            An alias resold in the currency it is bought in keeps the margin readable without an exchange
+            rate; nothing converts between currencies.
+          </details>
 
           <div class="rule-row currency-row">
-            <span class="alias-cell"><strong>Currency</strong> <span class="muted">(ISO 4217)</span></span>
+            <span class="alias-cell"><strong>Default currency</strong> <span class="muted">(ISO 4217; local aliases, and a vendor alias whose provider names none)</span></span>
             <span class="quota-cell">
               {#if editMode && editCompute}
                 <input
@@ -752,19 +1021,41 @@
               {:else if view.currency}
                 <span class="badge badge-quota">{view.currency}</span>
               {:else}
-                <span class="badge badge-gift">none &mdash; no tariff declared</span>
+                <span class="badge badge-gift">none</span>
               {/if}
             </span>
           </div>
 
           {#each aliasesToPrice as { alias, served } (alias)}
-            {@const state = tariffState(view.serving_tariff?.[alias], view.currency, today)}
+            {@const unit = tariffCurrencyOf(view, alias, providerByAlias.get(alias))}
+            {@const state = tariffState(view.serving_tariff?.[alias], unit.currency, today)}
             <div class="peer-card tariff-card">
               <div class="group-header">
                 <h5>
                   {alias}
                   {#if !served}<span class="badge badge-missing">priced, not served</span>{/if}
                 </h5>
+                <span class="currency-cell">
+                  {#if editMode && editCompute}
+                    <input
+                      id="compute-tariff-currency-{alias}"
+                      name="compute-tariff-currency-{alias}"
+                      class="inline-input currency-input"
+                      list="compute-iso4217"
+                      maxlength="3"
+                      placeholder={unit.source === 'explicit' ? '' : (unit.currency ?? 'none')}
+                      title="This alias's own currency; empty takes the provider's or the default"
+                      value={view.tariff_currency?.[alias] ?? ''}
+                      on:change={(e) => aliasCurrencyInput(alias, e.currentTarget.value)}
+                    />
+                  {/if}
+                  {#if unit.currency && !isIso4217(unit.currency)}
+                    <span class="badge badge-missing">{unit.currency} &mdash; not an ISO 4217 code</span>
+                  {:else if unit.currency}
+                    <span class="badge badge-quota" title={tariffCurrencySourceLabel(unit.source)}>{unit.currency}</span>
+                  {/if}
+                  <span class="muted">{tariffCurrencySourceLabel(unit.source)}</span>
+                </span>
                 {#if state.kind === 'gift'}
                   <span class="action-badge gift">
                     {#if state.reason === 'no-currency'}gift &mdash; no currency
@@ -774,7 +1065,7 @@
                 {:else if state.kind === 'free'}
                   <span class="action-badge allow">free by decision since {state.entry.from}</span>
                 {:else}
-                  <span class="action-badge tariff">{rate(state.entry, view.currency)} since {state.entry.from}</span>
+                  <span class="action-badge tariff">{rate(state.entry, unit.currency)} since {state.entry.from}</span>
                 {/if}
               </div>
 
@@ -783,7 +1074,7 @@
                   <div class="rule-row history-row" class:current={state.kind !== 'gift' && state.entry.from === entry.from} class:upcoming={entry.from > today}>
                     <span class="alias-cell">
                       <code class="rule-path">from {entry.from}</code>
-                      <span class="muted">{rate(entry, view.currency)}</span>
+                      <span class="muted">{rate(entry, unit.currency)}</span>
                       {#if entry.from > today}<span class="badge badge-first">upcoming</span>{/if}
                       {#if entry.in === 0 && entry.out === 0}<span class="badge badge-gift">0 &mdash; free by decision</span>{/if}
                     </span>
@@ -834,13 +1125,17 @@
       <div class="subsection">
         <h4>5. IDE door</h4>
         <p class="help-text-small">
-          An OpenAI-compatible listener for the clients on this machine &mdash; Continue, Cursor,
-          Claude Code, curl. It is switched, bound and ported by <code>[gateway]</code> in
-          <code>config.ini</code>, which is read once at start, so there is no switch here: what a
-          restart would change is shown, not offered. The serving lists close this node's own
-          aliases only: a call to <code>remote:&lt;peer&gt;:&lt;alias&gt;</code> is carried to the
-          peer that serves it whatever those lists hold.
+          An OpenAI- and Anthropic-compatible listener for the clients on this machine &mdash;
+          Continue, Cursor, Claude Code, curl.
         </p>
+        <details class="why"><summary>why</summary>
+          It is switched, bound and ported by <code>[gateway]</code> in <code>config.ini</code>, which is
+          read once at start, so there is no switch here: what a restart would change is shown, not
+          offered. The switch and the port are set in the Network and Gateway form, which says they
+          apply after a restart. The serving lists close this node's own aliases only: a call to
+          <code>remote:&lt;peer&gt;:&lt;alias&gt;</code> is carried to the peer that serves it whatever
+          those lists hold.
+        </details>
 
         <div class="rule-list">
           <div class="rule-row">
@@ -964,6 +1259,10 @@
                 <h5>{clientLabel(line.client)}</h5>
                 <button class="btn-small" on:click={() => copy(line.text, clientLabel(line.client))}>Copy</button>
               </div>
+              <!-- Outside the body on purpose: what Copy hands over is the
+                   block itself, and a JSON one would stop parsing if a note
+                   were written into it. -->
+              {#if line.note}<p class="help-text-small">{line.note}</p>{/if}
               <pre>{line.text}</pre>
             </div>
           {:else}
@@ -1027,6 +1326,7 @@
                     {#if row.supports_vision}<span class="badge badge-first">vision</span>{/if}
                     {#if row.supports_voice}<span class="badge badge-first">voice</span>{/if}
                     {#if row.supports_tools}<span class="badge badge-first">tools</span>{/if}
+                    {#if vendorLine(row)}<span class="badge badge-quota">{vendorLine(row)}</span>{/if}
                   </span>
                   <span class="numbers-cell muted">
                     <span class="money">{priceLine(row.tariff).short}</span>
@@ -1051,6 +1351,12 @@
   .section h3 { margin: 0 0 0.5rem 0; font-size: 1.2rem; color: #333; }
   .help-text { color: #666; font-size: 0.9rem; margin: 0 0 1rem 0; }
   .help-text-small { color: #666; font-size: 0.85rem; margin: 0.25rem 0 0.5rem 0; }
+  .owner-duty { color: #8d6e00; }
+  /* The rationale each block used to print in full: kept, folded away
+     (Mike's call, 2026-09-18 — the tab read like the ADR that designed it). */
+  .why { color: #666; font-size: 0.85rem; margin: 0 0 0.5rem 0; }
+  .why summary { cursor: pointer; color: #888; }
+  .why > :global(*) { margin-top: 0.25rem; }
   .compute-settings { display: flex; flex-direction: column; gap: 1rem; }
   .setting-item { display: flex; align-items: center; gap: 0.5rem; }
   .subsection { margin-top: 1rem; padding-left: 1rem; border-left: 3px solid #e0e0e0; }
@@ -1073,6 +1379,19 @@
   .btn-small.btn-cancel { background: #757575; }
   .inline-input-row { display: flex; align-items: center; gap: 0.5rem; margin-top: 0.5rem; flex-wrap: wrap; }
   .inline-input { flex: 1; min-width: 8rem; padding: 0.25rem 0.5rem; font-size: 0.85rem; border: 1px solid #555; border-radius: 4px; background: #2a2a2a; color: #e0e0e0; }
+  /* WebKitGTK (Linux) paints its light GTK menulist over the author background
+     unless native appearance is dropped, leaving light text on a near-white box.
+     background-color, not the shorthand, so the arrow image survives. */
+  select.inline-input {
+    color-scheme: dark;
+    -webkit-appearance: none;
+    appearance: none;
+    background-color: #2a2a2a;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%23aaa'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 8px center;
+    padding-right: 24px;
+  }
   .btn-icon-small { background: none; border: none; cursor: pointer; font-size: 1.5rem; color: #999; line-height: 1; }
   .btn-icon-small:hover { color: #f44336; }
 
@@ -1086,11 +1405,16 @@
   .badge { padding: 0.1rem 0.5rem; border-radius: 10px; font-size: 0.75rem; white-space: nowrap; }
   .badge-first { background: #e3f2fd; color: #0d47a1; }
   .badge-missing { background: #fff3cd; color: #856404; }
+  .quota-line { display: block; font-size: 0.85em; margin-top: 0.15rem; }
+  .quota-line-warn { color: #856404; font-weight: 600; }
   .badge-quota { background: #e8f5e9; color: #1b5e20; }
   .badge-gift { background: #f3e5f5; color: #4a148c; }
   .badge-live { background: #d4edda; color: #155724; }
+  .rule-warning { color: #dc3545; font-size: 0.85rem; margin: 0.15rem 0 0.5rem 0; }
+  .guest-ceiling-row { flex-wrap: wrap; }
   .free-toggle { display: flex; align-items: center; gap: 0.25rem; font-size: 0.85rem; color: #333; cursor: pointer; }
   .currency-row { margin-bottom: 0.75rem; }
+  .currency-cell { display: inline-flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
   .tariff-card { margin-top: 0.5rem; }
   .history-row.current { border-left: 3px solid #1976d2; }
   .history-row.upcoming { opacity: 0.8; }

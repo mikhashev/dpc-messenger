@@ -21,6 +21,22 @@ def manager(tmp_dpc_home):
     return GroupManager(tmp_dpc_home, node_id="dpc-node-self-abc")
 
 
+ALICE = "dpc-node-alice-123"
+
+
+def _received_from_alice(manager, name, members=()):
+    """A group ALICE created and this node holds a copy of.
+
+    The roster is the creator's (ADR-038), so a test that changes `members`
+    by sync, or leaves, needs a group this node did not create.
+    """
+    record = GroupMetadata(
+        group_id="group-" + name.lower().encode().hex()[:12].ljust(12, "0"), name=name, created_by=ALICE,
+        members=[ALICE, "dpc-node-self-abc", *members], version=1,
+    ).to_dict()
+    return manager.apply_sync(record, ALICE)
+
+
 class TestGroupMetadata:
     def test_to_dict_roundtrip(self):
         group = GroupMetadata(
@@ -57,7 +73,7 @@ class TestGroupReasoningEffort:
         v0 = group.version
         updated = manager.set_group_reasoning_effort(gid, "max")
         assert updated.reasoning_effort == "max"
-        assert updated.version == v0 + 1
+        assert updated.version == v0
         cleared = manager.set_group_reasoning_effort(gid, None)
         assert cleared.reasoning_effort is None
 
@@ -71,6 +87,20 @@ class TestGroupReasoningEffort:
 
     def test_set_effort_nonexistent_group(self, manager):
         assert manager.set_group_reasoning_effort("group-nope", "max") is None
+
+    def test_local_effort_changes_do_not_outrank_a_peer_roster_change(self, manager):
+        group = _received_from_alice(manager, "Roster", ["dpc-node-bob-456"])
+        gid = group.group_id
+        v0 = group.version
+        manager.set_group_reasoning_effort(gid, "low")
+        manager.set_group_reasoning_effort(gid, "high")
+        remote = manager.get_group(gid).to_dict()
+        remote["version"] = v0 + 1
+        remote["members"] = [m for m in remote["members"] if m != "dpc-node-bob-456"]
+        applied = manager.apply_sync(remote, ALICE)
+        assert applied is not None
+        assert "dpc-node-bob-456" not in manager.get_group(gid).members
+        assert manager.get_group(gid).reasoning_effort == "high"
 
     def test_apply_sync_preserves_local_effort(self, manager):
         group = manager.create_group("Sync", "", [])
@@ -139,40 +169,40 @@ class TestGroupManagerCRUD:
 
     def test_add_member(self, manager):
         group = manager.create_group("Test", "", [])
-        updated = manager.add_member(group.group_id, "dpc-node-alice-123")
+        updated = manager.add_member(group.group_id, "dpc-node-alice-123", manager.node_id)
         assert "dpc-node-alice-123" in updated.members
         assert updated.version == 2
 
     def test_add_member_already_present(self, manager):
         group = manager.create_group("Test", "", ["dpc-node-alice-123"])
         original_version = group.version
-        updated = manager.add_member(group.group_id, "dpc-node-alice-123")
+        updated = manager.add_member(group.group_id, "dpc-node-alice-123", manager.node_id)
         assert updated.version == original_version  # No version bump
 
     def test_add_member_nonexistent_group(self, manager):
-        assert manager.add_member("group-nope", "dpc-node-alice-123") is None
+        assert manager.add_member("group-nope", "dpc-node-alice-123", manager.node_id) is None
 
     def test_add_member_max_enforced(self, manager):
         members = [f"dpc-node-peer-{i:03d}" for i in range(19)]
         group = manager.create_group("Full", "", members)
         assert len(group.members) == 20  # 19 + creator
         with pytest.raises(ValueError, match="cannot exceed"):
-            manager.add_member(group.group_id, "dpc-node-extra-999")
+            manager.add_member(group.group_id, "dpc-node-extra-999", manager.node_id)
 
     def test_remove_member(self, manager):
         group = manager.create_group("Test", "", ["dpc-node-alice-123"])
-        updated = manager.remove_member(group.group_id, "dpc-node-alice-123")
+        updated = manager.remove_member(group.group_id, "dpc-node-alice-123", manager.node_id)
         assert "dpc-node-alice-123" not in updated.members
         assert updated.version == 2
 
     def test_remove_member_not_present(self, manager):
         group = manager.create_group("Test", "", [])
         original_version = group.version
-        updated = manager.remove_member(group.group_id, "dpc-node-nobody-999")
+        updated = manager.remove_member(group.group_id, "dpc-node-nobody-999", manager.node_id)
         assert updated.version == original_version
 
     def test_remove_member_nonexistent_group(self, manager):
-        assert manager.remove_member("group-nope", "dpc-node-alice-123") is None
+        assert manager.remove_member("group-nope", "dpc-node-alice-123", manager.node_id) is None
 
 
 class TestGroupManagerDelete:
@@ -199,7 +229,7 @@ class TestGroupManagerDelete:
 
 class TestGroupManagerLeave:
     def test_leave_group(self, manager):
-        group = manager.create_group("Test", "", ["dpc-node-alice-123"])
+        group = _received_from_alice(manager, "Test")
         assert manager.leave_group(group.group_id) is True
         assert manager.get_group(group.group_id) is None
 
@@ -207,11 +237,19 @@ class TestGroupManagerLeave:
         assert manager.leave_group("group-nope") is False
 
     def test_leave_removes_file(self, manager):
-        group = manager.create_group("Test", "", [])
+        group = _received_from_alice(manager, "Test")
         conv_dir = manager._get_conversation_dir(group.group_id)
         assert (conv_dir / "metadata.json").exists()
         manager.leave_group(group.group_id)
         assert not conv_dir.exists()
+
+    def test_the_creator_cannot_leave(self, manager):
+        """Mike's call, 2026-10-23: transfer (which does not exist) or delete."""
+        group = manager.create_group("Mine", "", [ALICE])
+        conv_dir = manager._get_conversation_dir(group.group_id)
+        assert manager.leave_group(group.group_id) is False
+        assert manager.get_group(group.group_id) is not None
+        assert (conv_dir / "metadata.json").exists()
 
 
 class TestGroupManagerPersistence:
@@ -242,7 +280,7 @@ class TestGroupManagerPersistence:
     def test_version_persists_after_update(self, tmp_dpc_home):
         manager1 = GroupManager(tmp_dpc_home, "dpc-node-self-abc")
         group = manager1.create_group("Test", "", [])
-        manager1.add_member(group.group_id, "dpc-node-alice-123")
+        manager1.add_member(group.group_id, "dpc-node-alice-123", manager1.node_id)
 
         manager2 = GroupManager(tmp_dpc_home, "dpc-node-self-abc")
         manager2.load_from_disk()
@@ -252,13 +290,13 @@ class TestGroupManagerPersistence:
 
 class TestGroupManagerSync:
     def test_apply_newer_version(self, manager):
-        group = manager.create_group("Old", "", [])
+        group = _received_from_alice(manager, "Old")
         remote = group.to_dict()
         remote["version"] = 5
         remote["name"] = "Updated"
         remote["members"].append("dpc-node-new-999")
 
-        result = manager.apply_sync(remote)
+        result = manager.apply_sync(remote, ALICE)
         assert result is not None
         assert result.name == "Updated"
         assert result.version == 5
@@ -266,7 +304,7 @@ class TestGroupManagerSync:
 
     def test_ignore_older_version(self, manager):
         group = manager.create_group("Current", "", [])
-        manager.add_member(group.group_id, "dpc-node-alice-123")  # bumps to v2
+        manager.add_member(group.group_id, "dpc-node-alice-123", manager.node_id)  # bumps to v2
 
         remote = group.to_dict()
         remote["version"] = 1  # older
@@ -278,7 +316,7 @@ class TestGroupManagerSync:
 
     def test_apply_new_group_via_sync(self, manager):
         remote = {
-            "group_id": "group-remote-xyz",
+            "group_id": "group-0000000a2e5e",
             "name": "Remote Group",
             "topic": "",
             "created_by": "dpc-node-alice-123",
@@ -286,9 +324,9 @@ class TestGroupManagerSync:
             "members": ["dpc-node-alice-123", "dpc-node-self-abc"],
             "version": 1,
         }
-        result = manager.apply_sync(remote)
+        result = manager.apply_sync(remote, ALICE)
         assert result is not None
-        assert manager.get_group("group-remote-xyz") is not None
+        assert manager.get_group("group-0000000a2e5e") is not None
 
     def test_handle_group_deleted(self, manager):
         group = manager.create_group("Doomed", "", [])
@@ -421,7 +459,7 @@ class TestEffortTransitionsAreAudible:
 
     def test_a_group_arriving_by_sync_with_no_local_copy_says_it_starts_empty(self, manager, caplog):
         remote = GroupMetadata(
-            group_id="group-fromelsewhere",
+            group_id="group-00000e15e0e0",
             name="Elsewhere",
             members=["dpc-node-other"],
             version=3,
@@ -434,7 +472,7 @@ class TestEffortTransitionsAreAudible:
             "a room that materialises from a sync keeps no effort — that is the moment "
             "worth naming, because afterwards nothing distinguishes it from a room that never had one"
         )
-        assert manager.get_group("group-fromelsewhere").reasoning_effort is None
+        assert manager.get_group("group-00000e15e0e0").reasoning_effort is None
         assert "-> high" not in said, (
             "the first version wrote `none -> high` here for a room that stayed empty, "
             "and this very test passed while asserting the opposite value two lines up"

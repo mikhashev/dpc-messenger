@@ -38,6 +38,11 @@ class _Monitor:
     def get_message_history(self):
         return self._history
 
+    def held_copy_conflicts(self, message_id, content, content_hash):
+        # What the real ConversationMonitor answers with nothing held (its
+        # message_ids is empty): no conflict, the frame goes on to the dedup.
+        return False
+
     message_ids = ()
 
 
@@ -60,9 +65,17 @@ class _Service:
         return self.monitor
 
 
+class _Group:
+    # Held, the author a member (an author off the roster is refused), and no
+    # other member connected: no relay fan-out in this test.
+    members = [_P2P.node_id, PEER]
+
+
 class _GroupManager:
     def get_group(self, group_id):
-        return None  # no relay fan-out in this test
+        # A group this node does not hold is dropped before storage, so the
+        # fake holds the one these tests write to.
+        return _Group() if group_id == GROUP else None
 
 
 def _payload(message_id="m-1", text="hello"):

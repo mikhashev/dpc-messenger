@@ -21,6 +21,24 @@
 const LOCAL_PREFIX = 'local:';
 
 /**
+ * The alias a message in this chat asks its agent to run on, or `null`: the agent's
+ * configured alias. Until 2026-11-25 an agent chat's Text selector could name another
+ * alias for that chat only (a second agent on it); the selector is gone and the model
+ * is set in Agent Configuration, so an alias left in the map from then is not sent.
+ *
+ * @param chatProvider what the map holds for this chat
+ * @param configuredAlias the chat's record of the agent's alias
+ */
+export function agentAliasToSend(
+    chatProvider: string,
+    configuredAlias: string | null | undefined,
+    isAgentChat: boolean,
+): string | null {
+    if (chatProvider === 'dpc_agent' || isAgentChat) return configuredAlias || null;
+    return null;
+}
+
+/**
  * The alias to store for this chat, or `null` when nothing should be written.
  *
  * @param uniqueId the dropdown's value

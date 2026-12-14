@@ -4,11 +4,21 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { providerToRemember } from '$lib/utils/rememberedProvider';
+  import { DEFAULT_AI_CHAT_NAME, DEFAULT_CHAT_INSTRUCTION_SET } from '$lib/utils/aiChatStore';
   import { voteStatusAppliesTo } from '$lib/utils/voteStatusIdentity';
-  import { writable } from "svelte/store";
-  import { connectionStatus, nodeStatus, sendCommand, resetReconnection, connectToCoreService, knowledgeCommitProposal, knowledgeVoteStatus, personalContext, tokenWarning, extractionFailure, extractionFallback, availableProviders, peerProviders, unreadMessageCounts, resetUnreadCount, setActiveChat, newSessionProposal, proposeNewSession, voteNewSession, defaultProviders, providersList, groupChats, listAgents, agentsList, sleepStateChanged, sleepProgress, sleepAgentStates, tokenUsageUpdated, setGroupReasoningEffort, updateAgentConfig } from "$lib/coreService";
+  import { writable, get } from "svelte/store";
+  import { voiceMemoryNote } from "$lib/utils/voiceMemoryExtra";
+  import { chatKindHeading, chatKindLabel, chatKindNote } from '$lib/utils/chatKind';
+  import GroupAudienceSelect from '$lib/components/GroupAudienceSelect.svelte';
+  import { connectionStatus, nodeStatus, sendCommand, resetReconnection, connectToCoreService, knowledgeCommitProposal, knowledgeVoteStatus, personalContext, tokenWarning, extractionFailure, extractionFallback, availableProviders, peerProviders, unreadMessageCounts, resetUnreadCount, setActiveChat, newSessionProposal, proposeNewSession, voteNewSession, defaultProviders, providersList, groupChats, listAgents, agentsList, sleepStateChanged, sleepProgress, sleepAgentStates, tokenUsageUpdated, setGroupReasoningEffort, setGroupAudience, updateAgentConfig, blockedNodeIds, loadGroups, noticeToast } from "$lib/coreService";
+  import ComfyUIFailureToast from "$lib/components/ComfyUIFailureToast.svelte";
+  import { loadBlockedNodes, resetBlockedNodesLoad, blockPeer, unblockPeer } from "$lib/services/blockedPeers";
+  import { blockConfirmQuestion, blockedNotice, unblockedNotice, groupsWithMember, peerLabel } from "$lib/utils/blockedPeers";
   import { confirmAsync } from "$lib/utils/dialog";
+  import { cancelOutcome, requestExtraction, type ConsentDecision } from "$lib/extractionConsent";
+  import ExtractionConsentDialog from "$lib/components/ExtractionConsentDialog.svelte";
   import { mapBackendMessage, dedupeMessagesById, formatDedupeDrop } from "$lib/utils/messageMapper";
+  import { HISTORY_PAGE_LIMIT, olderThanPage, mergeReloadedPage, historyPagers, recordPageReload, resetPager, liveTotalFor, storedMessageCount } from "$lib/utils/historyPaging";
   import KnowledgeCommitDialog from "$lib/components/KnowledgeCommitDialog.svelte";
   import NewSessionDialog from "$lib/components/NewSessionDialog.svelte";
   import VoteResultDialog from "$lib/components/VoteResultDialog.svelte";
@@ -17,8 +27,18 @@
   import InstructionsEditor from "$lib/components/InstructionsEditor.svelte";
   import FirewallEditor from "$lib/components/FirewallEditor.svelte";
   import ProvidersEditor from "$lib/components/ProvidersEditor.svelte";
+  import VoiceSettingsEditor from "$lib/components/VoiceSettingsEditor.svelte";
+  import BackgroundModelsSettingsEditor from "$lib/components/BackgroundModelsSettingsEditor.svelte";
+  import PrivacyLoggingSettingsEditor from "$lib/components/PrivacyLoggingSettingsEditor.svelte";
+  import TelegramDiscordSettingsEditor from "$lib/components/TelegramDiscordSettingsEditor.svelte";
+  import NetworkSettingsEditor from "$lib/components/NetworkSettingsEditor.svelte";
+  import AgentMap from "$lib/components/AgentMap.svelte";
+  import MusicPlayer from "$lib/components/music/MusicPlayer.svelte";
+  import VideoPlayer from "$lib/components/video/VideoPlayer.svelte";
+  import { musicWindowRequests } from "$lib/services/music";
   import ScheduleApprovalDialog from "$lib/components/ScheduleApprovalDialog.svelte";
   import ProviderSelector from "$lib/components/ProviderSelector.svelte";
+  import { aiChatWindow, chatEffortOptions, selectedModelRow } from "$lib/utils/chatEffort";
   import Toast from "$lib/components/Toast.svelte";
   import ChatMessageList from "$lib/components/ChatMessageList.svelte";
   import SessionControls from "$lib/components/SessionControls.svelte";
@@ -26,6 +46,7 @@
   import Sidebar from "$lib/components/Sidebar.svelte";
   import NewGroupDialog from "$lib/components/NewGroupDialog.svelte";
   import GroupSettingsDialog from "$lib/components/GroupSettingsDialog.svelte";
+  import { logAction } from "$lib/utils/actionLog";
   import ShellApprovalDialog from "$lib/components/ShellApprovalDialog.svelte";
   import ChatPanel from "$lib/panels/ChatPanel.svelte";
   import AgentPanel from "$lib/panels/AgentPanel.svelte";
@@ -98,6 +119,8 @@
   let agentStreamingText = $state<string>('');
   // Component ref — used to call flushAndCapture() in the AI response handler
   let agentPanelComp: AgentPanel | null = $state(null);
+  // Component ref — loadOlderPage() when the reader scrolls a chat to the top
+  let chatHistorySyncComp: ChatHistorySyncPanel | null = $state(null);
 
   // Helper: clear streaming state — delegates to AgentPanel (kept for compatibility)
   function clearAgentStreaming() {
@@ -122,15 +145,15 @@
   // Store provider selection per chat (chatId -> provider alias)
   const chatProviders = writable<Map<string, string>>(new Map());
   // The reasoning level for a chat that has no agent to store one. An agent
-  // keeps its level in its own config and that path works; Local AI Chat is an
-  // entry in `aiChats` with no agent behind it, so its selector used to write to
+  // keeps its level in its own config and that path works; AI Chat (`local_ai`) is
+  // an entry in `aiChats` with no agent behind it, so its selector used to write to
   // `updateAgentConfig("local_ai")` and be answered «Agent not found» inside an
   // envelope that says OK. Same shape as `chatProviders` above, on purpose.
   const chatEfforts = writable<Map<string, string>>(new Map());
 
   // Store AI chat metadata (chatId -> {name: string, provider: string, instruction_set_name?: string})
   const aiChats = writable<Map<string, {name: string, provider: string, instruction_set_name?: string, profile_name?: string, llm_provider?: string, compute_host?: string}>>(
-    new Map([['local_ai', {name: 'Local AI Chat', provider: '', instruction_set_name: 'general'}]])
+    new Map([['local_ai', {name: DEFAULT_AI_CHAT_NAME, provider: '', instruction_set_name: DEFAULT_CHAT_INSTRUCTION_SET}]])
   );
 
   // Track which chat each AI command belongs to (commandId -> chatId).
@@ -164,7 +187,23 @@
   let showInstructionsEditor = $state(false);
   let showFirewallEditor = $state(false);
   let showProvidersEditor = $state(false);
+  let showVoiceSettingsEditor = $state(false);
+  let showBackgroundModelsEditor = $state(false);
+  let showPrivacyLoggingEditor = $state(false);
+  let showTelegramDiscordEditor = $state(false);
+  let showNetworkSettingsEditor = $state(false);
   let showAgentBoard = $state(false);
+  let showAgentMap = $state(false);
+  // The Music Player window (ADR-051 D1); its audio lives in services/music.ts, so
+  // closing or minimising the window, or switching chats, does not stop playback.
+  let showMusicPlayer = $state(false);
+  let musicPlayerMinimised = $state(false);
+  // The Video Player: a stub window until the player is built.
+  let showVideoPlayer = $state(false);
+  // A chat bubble's "Open in player" (services/music.ts openTrackInPlayer) asks for the window.
+  $effect(() => {
+    if ($musicWindowRequests > 0) { showMusicPlayer = true; musicPlayerMinimised = false; }
+  });
   let showCommitDialog = $state(false);
   let commitVoteError = $state("");
   let extractingChats = $state(new Set<string>());
@@ -173,7 +212,7 @@
   // showGroupInviteDialog + pendingGroupInvite moved to GroupPanel.svelte (Step 7)
   let showGroupSettingsDialog = $state(false);  // v0.19.0: group settings/members panel
   // Token tracking state (Phase 2)
-  let tokenUsageMap = $state(new Map<string, {used: number, limit: number, historyTokens?: number, tokensAfterLastResponse?: number, tokensAfterLastResponseAt?: string | null, contextBreakdown?: Array<{name: string, tokens: number}> | null, contextAgent?: string, contextAgents?: Array<{name: string, tokens: number, limit: number, percent: number}> | null}>());
+  let tokenUsageMap = $state(new Map<string, {used: number, limit: number, windowUnknown?: boolean, historyTokens?: number, tokensAfterLastResponse?: number, tokensAfterLastResponseAt?: string | null, contextBreakdown?: Array<{name: string, tokens: number}> | null, contextAgent?: string, contextAgents?: Array<{name: string, tokens: number, limit: number, percent: number}> | null}>());
   let showTokenWarning = $state(false);
   let tokenWarningMessage = $state("");
 
@@ -199,6 +238,8 @@
   let showAgentToast = $state(false);
   let agentToastMessage = $state("");
   let agentToastType = $state<"info" | "error" | "warning">("info");
+  // Set only by a `notice_toast` (how long it stays); null means the per-type default.
+  let agentToastDuration = $state<number | null>(null);
 
   // Add AI Chat dialog state moved to AddAIChatPanel.svelte
 
@@ -251,16 +292,25 @@
       for (const id of ids) memberAgentIds.add(id);
     }
     const filtered = new Map();
-    for (const [aid, state] of $sleepAgentStates) {
-      if (memberAgentIds.has(aid) && state.origin_chat_id === activeChatId) {
-        filtered.set(aid, state);
+    for (const state of $sleepAgentStates.values()) {
+      if (memberAgentIds.has(state.agent_id) && state.origin_chat_id === activeChatId) {
+        filtered.set(state.agent_id, state);
       }
     }
     return filtered;
   });
 
-  function handleToggleSleep() {
-    sendCommand('toggle_sleep', { agent_id: activeChatId });
+  async function handleToggleSleep() {
+    // A refusal (the agent is in a turn) comes back as a response, not an event;
+    // without this the button press would do nothing and say nothing.
+    const result: any = await sendCommand('toggle_sleep', { agent_id: activeChatId });
+    const refusal = result?.status === 'error' ? result.message : '';
+    if (refusal) {
+      agentToastMessage = refusal;
+      agentToastType = 'warning';
+      showAgentToast = true;
+      setTimeout(() => { showAgentToast = false; }, 5000);
+    }
   }
 
   async function handleGroupSleep() {
@@ -281,7 +331,7 @@
     const sleepMatchesActive = state && (state.agent_id === activeChatId || state.group_id === activeChatId);
     if (sleepMatchesActive) {
       if (state.status === 'awake') {
-        const cmd = sendCommand('get_conversation_history', { conversation_id: state.agent_id });
+        const cmd = sendCommand('get_conversation_history', { conversation_id: state.agent_id, limit: HISTORY_PAGE_LIMIT });
         if (cmd && typeof cmd === 'object' && 'then' in cmd) (cmd as Promise<any>).then((result: any) => {
           if (result?.status === 'success' && result.messages?.length > 0) {
             chatHistories.update(map => {
@@ -302,9 +352,13 @@
               if (droppedCount > 0) {
                 console.warn(`[AgentWake] Dropped ${formatDedupeDrop(droppedCount, conflictCount)} in reloaded history for ${state.agent_id}`);
               }
-              newMap.set(state.agent_id, dedupedMsgs);
+              // The newest page: older pages and pending placeholders stay.
+              newMap.set(state.agent_id, mergeReloadedPage(newMap.get(state.agent_id) || [], dedupedMsgs));
               return newMap;
             });
+          }
+          if (result?.status === 'success') {
+            recordPageReload(state.agent_id, result, storedMessageCount(get(chatHistories).get(state.agent_id) || []));
           }
         });
       }
@@ -314,7 +368,7 @@
   // Whisper loading effects moved to VoicePanel.svelte (Step 6)
   // Agent progress and streaming effects moved to AgentPanel.svelte (Step 5)
 
-  // AI chat + history localStorage persistence moved to PersistencePanel.svelte
+  // AI chats are listed from the backend by PersistencePanel.svelte
 
   // Telegram message effects moved to TelegramPanel.svelte (Step 8)
 
@@ -365,122 +419,10 @@
     // connection-gated $effect below (avoids the startup race where this
     // fired before the socket opened and logged "WebSocket not connected").
 
-    // Restore Telegram chats from localStorage (for page refresh recovery)
-    try {
-      const savedTelegramChats = localStorage.getItem('dpc-telegram-chats');
-      if (savedTelegramChats) {
-        const telegramChats = JSON.parse(savedTelegramChats);
-        let restoredCount = 0;
-
-        aiChats.update(chats => {
-          const newMap = new Map(chats);
-          for (const [id, info] of Object.entries(telegramChats)) {
-            // Only restore if not already in aiChats
-            if (!newMap.has(id)) {
-              newMap.set(id, info as { name: string; provider: string; instruction_set_name?: string });
-              restoredCount++;
-            }
-          }
-          return newMap;
-        });
-
-        // Also populate telegramLinkedChats by extracting chat_id from conversation_id
-        // Format: telegram-{chat_id} -> {chat_id}
-        const restoredLinks: Record<string, string> = {};
-        for (const conversationId of Object.keys(telegramChats)) {
-          if (conversationId.startsWith('telegram-')) {
-            const chatId = conversationId.replace('telegram-', '');
-            restoredLinks[conversationId] = chatId;
-          }
-        }
-
-        if (Object.keys(restoredLinks).length > 0) {
-          import('$lib/coreService.js').then(({ telegramLinkedChats }) => {
-            telegramLinkedChats.set(new Map(Object.entries(restoredLinks)));
-            console.log(`[Telegram] Restored ${Object.keys(restoredLinks).length} conversation links from localStorage`);
-          });
-        }
-
-        if (restoredCount > 0) {
-          console.log(`[Telegram] Restored ${restoredCount} Telegram chats from localStorage`);
-        }
-      }
-    } catch (error) {
-      console.error('[Telegram] Failed to restore chats from localStorage:', error);
-    }
-
-    // Restore AI chats (including Agent chats) from localStorage (for page refresh recovery)
-    try {
-      const savedAIChats = localStorage.getItem('dpc-ai-chats');
-      if (savedAIChats) {
-        const aiChatsData = JSON.parse(savedAIChats);
-        let restoredCount = 0;
-
-        aiChats.update(chats => {
-          const newMap = new Map(chats);
-          // Remove any stale entries where a P2P node_id was mistakenly stored as an AI/Telegram chat
-          for (const id of newMap.keys()) {
-            if (id.startsWith('dpc-node-')) {
-              newMap.delete(id);
-              console.warn(`[AI Chats] Removed stale P2P node entry from aiChats: ${id}`);
-            }
-          }
-          for (const [id, info] of Object.entries(aiChatsData)) {
-            // Only restore if not already in aiChats (excluding telegram chats and P2P node IDs)
-            if (!newMap.has(id) && !id.startsWith('telegram-') && !id.startsWith('dpc-node-')) {
-              newMap.set(id, info as { name: string; provider: string; instruction_set_name?: string });
-              restoredCount++;
-            }
-          }
-          return newMap;
-        });
-
-        if (restoredCount > 0) {
-          console.log(`[AI Chats] Restored ${restoredCount} AI chats from localStorage`);
-        }
-
-        // Populate chatProviders from restored aiChats (fixes Agent chat provider reset on refresh)
-        chatProviders.update(map => {
-          const newMap = new Map(map);
-          for (const [id, info] of Object.entries(aiChatsData)) {
-            const chatInfo = info as { name: string; provider: string; instruction_set_name?: string };
-            if (chatInfo.provider && !id.startsWith('telegram-') && !id.startsWith('dpc-node-')) {
-              newMap.set(id, chatInfo.provider);
-            }
-          }
-          return newMap;
-        });
-      }
-    } catch (error) {
-      console.error('[AI Chats] Failed to restore chats from localStorage:', error);
-    }
-
-    // Restore AI chat histories from localStorage (for page refresh recovery)
-    try {
-      const savedHistories = localStorage.getItem('dpc-ai-chat-histories');
-      if (savedHistories) {
-        const historiesData = JSON.parse(savedHistories);
-        let restoredCount = 0;
-
-        chatHistories.update(h => {
-          const newMap = new Map(h);
-          for (const [id, messages] of Object.entries(historiesData)) {
-            // Only restore if not already in chatHistories (excluding telegram chats)
-            if (!newMap.has(id) && !id.startsWith('telegram-')) {
-              newMap.set(id, messages as Message[]);
-              restoredCount++;
-            }
-          }
-          return newMap;
-        });
-
-        if (restoredCount > 0) {
-          console.log(`[AI Chats] Restored ${restoredCount} chat histories from localStorage`);
-        }
-      }
-    } catch (error) {
-      console.error('[AI Chats] Failed to restore chat histories from localStorage:', error);
-    }
+    // AI chats, Telegram chats and AI chat histories come from the backend
+    // (PersistencePanel lists them on connect, ChatHistorySyncPanel loads a
+    // history when its chat opens). They used to be restored here from
+    // localStorage without asking the backend — see aiChatStore.ts.
 
     // Group chats are loaded by the WebSocket open handler (coreService.ts)
     // on every (re)connect — no eager load here (it raced the socket open).
@@ -516,13 +458,14 @@
       sendCommand('activate_group_chat', { group_id: activeChatId });
     }
     if (activeChatId.startsWith('agent_') && $connectionStatus === 'connected') {
+      const reqAgentId = activeChatId;
       // sendCommand returns `boolean | Promise<any>`; connected branch is always Promise.
-      (sendCommand('get_conversation_history', { conversation_id: activeChatId }) as Promise<any>).then((result: any) => {
+      (sendCommand('get_conversation_history', { conversation_id: reqAgentId, limit: HISTORY_PAGE_LIMIT }) as Promise<any>).then((result: any) => {
         if (result?.status === 'success' && result.messages?.length > 0) {
-          const agentName = $agentsList?.find((a: any) => a.agent_id === activeChatId)?.name || activeChatId;
+          const agentName = $agentsList?.find((a: any) => a.agent_id === reqAgentId)?.name || reqAgentId;
           chatHistories.update(map => {
             const newMap = new Map(map);
-            const localHistory: any[] = newMap.get(activeChatId) || [];
+            const localHistory: any[] = newMap.get(reqAgentId) || [];
             const localById = new Map(localHistory.map((m: any) => [m.id, m]));
             let previousTimestamp: number | undefined;
             const msgs: Message[] = result.messages.map((msg: any, index: number) => {
@@ -530,8 +473,8 @@
               const mapped = mapBackendMessage(msg, {
                 index,
                 totalCount: result.messages.length,
-                identity: { agentSelfId: activeChatId, agentSelfName: agentName, selfNodeId: $nodeStatus?.node_id || '' },
-                local: local ? { thinking: local.thinking, streamingRaw: local.streamingRaw, tool_calls: local.tool_calls } : undefined,
+                identity: { agentSelfId: reqAgentId, agentSelfName: agentName, selfNodeId: $nodeStatus?.node_id || '' },
+                local: local ? { thinking: local.thinking, streamingRaw: local.streamingRaw, tool_calls: local.tool_calls, speed_summary: local.speed_summary, stop_notes: local.stop_notes } : undefined,
                 previousTimestamp,
               });
               previousTimestamp = mapped.timestamp;
@@ -539,11 +482,15 @@
             });
             const { kept: dedupedMsgs, droppedCount, conflictCount } = dedupeMessagesById(msgs);
             if (droppedCount > 0) {
-              console.warn(`[ActiveChat] Dropped ${formatDedupeDrop(droppedCount, conflictCount)} in reloaded history for ${activeChatId}`);
+              console.warn(`[ActiveChat] Dropped ${formatDedupeDrop(droppedCount, conflictCount)} in reloaded history for ${reqAgentId}`);
             }
-            newMap.set(activeChatId, dedupedMsgs);
+            // The newest page: older pages and pending placeholders stay.
+            newMap.set(reqAgentId, mergeReloadedPage(localHistory, dedupedMsgs));
             return newMap;
           });
+        }
+        if (result?.status === 'success') {
+          recordPageReload(reqAgentId, result, storedMessageCount(get(chatHistories).get(reqAgentId) || []));
         }
       }).catch(() => {});
     }
@@ -556,7 +503,7 @@
   // `else` branch — silently returning the user to `default_provider`, which on
   // this machine is a paid alias at max effort. Reproduced from the log: three
   // queries on a local free model, a detour into another chat, and the very next
-  // query back in Local AI Chat routed to `deepseek_flash` at `effort=max` for
+  // query back in the default AI Chat routed to `deepseek_flash` at `effort=max` for
   // «какое сегодня число?». The reverse direction would be harmless; this one is
   // billed.
   //
@@ -595,26 +542,6 @@
   // Session proposal/result/reset effects moved to SessionEventsPanel.svelte
 
 
-  // Reactive: Get current chat's token usage
-  const DEFAULT_TOKEN_LIMIT = 16384; // Default limit for new AI chats (before first message)
-  let currentTokenUsage = $derived(tokenUsageMap.get(activeChatId) || {used: 0, limit: 0});
-
-  // Use effective limit (default if not yet set by backend)
-  let effectiveTokenUsage = $derived({
-    used: currentTokenUsage.used,
-    limit: currentTokenUsage.limit > 0 ? currentTokenUsage.limit : DEFAULT_TOKEN_LIMIT,
-    historyTokens: currentTokenUsage.historyTokens ?? 0,
-    tokensAfterLastResponse: currentTokenUsage.tokensAfterLastResponse ?? 0,
-    tokensAfterLastResponseAt: currentTokenUsage.tokensAfterLastResponseAt ?? null,
-    contextBreakdown: currentTokenUsage.contextBreakdown ?? null,
-    contextAgent: currentTokenUsage.contextAgent ?? '',
-    contextAgents: currentTokenUsage.contextAgents ?? null,
-  });
-
-  // Reactive: Estimate token usage including current input (real-time feedback in SessionControls)
-  let estimatedUsage = $derived(
-    estimateConversationUsage(effectiveTokenUsage, currentInput)
-  );
 
   // Reactive: Check if current peer/group is connected (for enabling/disabling send controls)
   let isPeerConnected = $derived(
@@ -642,9 +569,45 @@
   // Reactive: Check if current chat is an AI chat (excluding Telegram which are stored in aiChats for sidebar)
   // Telegram chats are in $aiChats for sidebar display but are NOT AI chats
   let isActuallyAIChat = $derived($aiChats.has(activeChatId) && !activeChatId.startsWith('telegram-'));
+  // 2026-09-18: same test ChatPanel applies — an agent chat's vision model is
+  // decided by the backend, so the header states it instead of offering it.
+  let isAgentChatHeader = $derived(
+    $chatProviders.get(activeChatId) === 'dpc_agent' ||
+    (agentChatToAgentId.get(activeChatId) ?? activeChatId).startsWith('agent_')
+  );
 
   // Reactive: Check if current chat is a group chat (v0.19.0)
   let isGroupChat = $derived(activeChatId.startsWith('group-'));
+
+  // Reactive: Get current chat's token usage
+  const DEFAULT_TOKEN_LIMIT = 16384; // Default limit for new AI chats (before first message)
+  let currentTokenUsage = $derived(tokenUsageMap.get(activeChatId) || {used: 0, limit: 0});
+
+  // The selected Text model of a plain AI chat: its reasoning words and its window.
+  let aiChatModelRow = $derived(
+    isActuallyAIChat && !isAgentChatHeader
+      ? selectedModelRow(selectedTextProvider, $providersList as any[], $peerProviders as any)
+      : null
+  );
+  let aiChatEfforts = $derived(chatEffortOptions(aiChatModelRow, $chatEfforts.get(activeChatId) || ''));
+  let aiChatLimit = $derived(aiChatModelRow ? aiChatWindow(aiChatModelRow, currentTokenUsage.limit) : currentTokenUsage.limit);
+
+  // Use effective limit (default if not yet set by backend)
+  let effectiveTokenUsage = $derived({
+    used: currentTokenUsage.used,
+    limit: aiChatLimit > 0 ? aiChatLimit : DEFAULT_TOKEN_LIMIT,
+    historyTokens: currentTokenUsage.historyTokens ?? 0,
+    tokensAfterLastResponse: currentTokenUsage.tokensAfterLastResponse ?? 0,
+    tokensAfterLastResponseAt: currentTokenUsage.tokensAfterLastResponseAt ?? null,
+    contextBreakdown: currentTokenUsage.contextBreakdown ?? null,
+    contextAgent: currentTokenUsage.contextAgent ?? '',
+    contextAgents: currentTokenUsage.contextAgents ?? null,
+  });
+
+  // Reactive: Estimate token usage including current input (real-time feedback in SessionControls)
+  let estimatedUsage = $derived(
+    estimateConversationUsage(effectiveTokenUsage, currentInput)
+  );
 
   // Chat history sync on chat switch moved to ChatHistorySyncPanel.svelte
 
@@ -817,6 +780,69 @@
     }
   }
   
+  // The block list is read once per connection; later changes arrive through the
+  // firewall_rules_updated broadcast. The load guard lives in loadBlockedNodes, so
+  // this effect depends on the connection status alone.
+  $effect(() => {
+    if ($connectionStatus === 'connected') {
+      void loadBlockedNodes(sendCommand);
+    } else {
+      resetBlockedNodesLoad();
+    }
+  });
+
+  // A `notice_toast` (a local engine swap): non-blocking, gone after the backend's duration.
+  $effect(() => {
+    const n = $noticeToast;
+    if (!n) return;
+    const ms = n.duration && n.duration > 0 ? n.duration : 10000;
+    agentToastMessage = n.message;
+    agentToastType = n.kind ?? 'info';
+    agentToastDuration = ms;
+    showAgentToast = true;
+    setTimeout(() => { showAgentToast = false; agentToastDuration = null; }, ms);
+  });
+
+  function showBlockToast(message: string, type: 'info' | 'warning' | 'error') {
+    agentToastMessage = message;
+    agentToastType = type;
+    showAgentToast = true;
+    setTimeout(() => { showAgentToast = false; }, type === 'error' ? 6000 : 5000);
+  }
+
+  async function handleBlockPeer(nodeId: string) {
+    const label = peerLabel(nodeId, peerDisplayNames.get(nodeId));
+    const groupCount = groupsWithMember($groupChats.values(), nodeId);
+    const ok = await confirmAsync(blockConfirmQuestion(label, groupCount), { kind: 'warning', title: 'Block peer' });
+    if (!ok) return;
+    try {
+      const result: any = await blockPeer(nodeId, sendCommand);
+      if (result?.status === 'success') {
+        showBlockToast(blockedNotice(label, result), 'info');
+        // Group membership changed on the backend; re-read the groups.
+        void loadGroups();
+      } else {
+        showBlockToast(`Could not block ${label}: ${result?.message || 'no answer from the backend'}`, 'error');
+      }
+    } catch (error: any) {
+      showBlockToast(`Could not block ${label}: ${error?.message || error}`, 'error');
+    }
+  }
+
+  async function handleUnblockPeer(nodeId: string) {
+    const label = peerLabel(nodeId, peerDisplayNames.get(nodeId));
+    try {
+      const result: any = await unblockPeer(nodeId, sendCommand);
+      if (result?.status === 'success') {
+        showBlockToast(unblockedNotice(label), 'info');
+      } else {
+        showBlockToast(`Could not unblock ${label}: ${result?.message || 'no answer from the backend'}`, 'error');
+      }
+    } catch (error: any) {
+      showBlockToast(`Could not unblock ${label}: ${error?.message || error}`, 'error');
+    }
+  }
+
   function handleReconnect() {
     resetReconnection();
     connectToCoreService();
@@ -845,6 +871,26 @@
 
   function openProvidersEditor() {
     showProvidersEditor = true;
+  }
+
+  function openVoiceSettings() {
+    showVoiceSettingsEditor = true;
+  }
+
+  function openBackgroundModels() {
+    showBackgroundModelsEditor = true;
+  }
+
+  function openPrivacyLogging() {
+    showPrivacyLoggingEditor = true;
+  }
+
+  function openTelegramDiscord() {
+    showTelegramDiscordEditor = true;
+  }
+
+  function openNetworkSettings() {
+    showNetworkSettingsEditor = true;
   }
 
   async function handleCommitVote(event: CustomEvent) {
@@ -922,26 +968,76 @@
 
   // handleCreateGroup, handleLeaveGroup, handleDeleteGroup moved to GroupManagementPanel.svelte
   async function handleCreateGroup(event: CustomEvent) { groupManagementPanelRef?.handleCreateGroup(event); }
-  async function handleLeaveGroup(groupId: string) { groupManagementPanelRef?.handleLeaveGroup(groupId, activeChatId); }
-  async function handleDeleteGroup(groupId: string) { groupManagementPanelRef?.handleDeleteGroup(groupId, activeChatId, ask); }
+  async function handleLeaveGroup(groupId: string): Promise<boolean> { return (await groupManagementPanelRef?.handleLeaveGroup(groupId, activeChatId)) ?? false; }
+  async function handleDeleteGroup(groupId: string): Promise<boolean> { return (await groupManagementPanelRef?.handleDeleteGroup(groupId, activeChatId, ask)) ?? false; }
 
     // Model download dialog handlers (v0.13.5)
   // handleModelDownload + handleModelDownloadCancel moved to ModelDownloadPanel.svelte (Step 8)
 
+  // Every Extract Knowledge button comes here. A model this machine runs gets no
+  // dialog; for any other the backend answers consent_required before sending,
+  // and only a yes resends the command with consent.
+  // The question is a dialog with a box, not a bare confirm: a pending one holds the
+  // press until the owner answers. A newer question declines the older one.
+  let extractionAsk = $state<{ text: string; rememberLabel: string; conversationId: string; resolve: (d: ConsentDecision) => void } | null>(null);
+
+  function askExtraction(conversationId: string, text: string, rememberLabel: string): Promise<ConsentDecision> {
+    extractionAsk?.resolve({ proceed: false, remember: false });
+    return new Promise((resolve) => { extractionAsk = { text, rememberLabel, conversationId, resolve }; });
+  }
+
+  function answerExtraction(proceed: boolean, remember: boolean) {
+    const pending = extractionAsk;
+    extractionAsk = null;
+    pending?.resolve({ proceed, remember: proceed && remember });
+  }
+
   async function handleEndSession(conversationId: string) {
-    // No confirm dialog — user can Reject the proposal if extraction was accidental.
     extractingChats = new Set(extractingChats).add(conversationId);
     // The response is read, not only the events: the backend answers a refusal
     // under an OK envelope, and a caller that ignores it leaves the button
     // disabled at "Extracting..." with no way back.
     try {
-      const answer: any = await sendCommand("end_conversation_session", {
-        conversation_id: conversationId
-      });
-      if (answer === false || answer?.status === "error") stopExtracting(conversationId);
+      const outcome = await requestExtraction(
+        conversationId, sendCommand,
+        (text, label) => askExtraction(conversationId, text, label),
+        (nodeId) => getPeerDisplayName(nodeId),
+      );
+      if (outcome.kind !== "running") stopExtracting(conversationId);
+      if (outcome.kind === "failed") {
+        // A refusal also arrives as an event with the same sentence; every
+        // other way out arrives only here.
+        showExtractionFailure = true;
+        extractionFailureMessage = outcome.message;
+      }
     } catch (e) {
       // A timeout or a transport error produces no event at all.
       stopExtracting(conversationId);
+      showExtractionFailure = true;
+      extractionFailureMessage = (e as Error).message;
+    }
+  }
+
+  // The same button while extracting: stop the model before the vote starts. A
+  // cancel taken leaves the state to the pressed command, which answers
+  // `cancelled` (and the knowledge_extraction_cancelled event follows); no
+  // failure dialog either way, and an open vote dialog is not touched.
+  async function handleCancelExtraction(conversationId: string) {
+    // While the consent question is open nothing runs in the backend yet: Cancel
+    // is a no to that question, so a later Yes cannot start an extraction the
+    // button no longer shows (the declined press clears the state).
+    if (extractionAsk?.conversationId === conversationId) {
+      answerExtraction(false, false);
+      return;
+    }
+    try {
+      const outcome = cancelOutcome(await sendCommand("cancel_knowledge_extraction", { conversation_id: conversationId }));
+      if (outcome.stop) stopExtracting(conversationId);
+      if (outcome.message) {
+        showExtractionFailure = true;
+        extractionFailureMessage = outcome.message;
+      }
+    } catch (e) {
       showExtractionFailure = true;
       extractionFailureMessage = (e as Error).message;
     }
@@ -1060,7 +1156,15 @@
       onOpenInstructionsEditor={openInstructionsEditor}
       onOpenFirewallEditor={openFirewallEditor}
       onOpenProvidersEditor={openProvidersEditor}
+      onOpenVoiceSettings={openVoiceSettings}
+      onOpenBackgroundModels={openBackgroundModels}
+      onOpenPrivacyLogging={openPrivacyLogging}
+      onOpenTelegramDiscord={openTelegramDiscord}
+      onOpenNetwork={openNetworkSettings}
       onOpenAgentBoard={openAgentBoard}
+      onOpenAgentMap={() => showAgentMap = true}
+      onOpenMusicPlayer={() => { showMusicPlayer = true; musicPlayerMinimised = false; }}
+      onOpenVideoPlayer={() => (showVideoPlayer = true)}
       onConnectPeer={handleConnectPeer}
       onResetUnreadCount={resetUnreadCount}
       onGetPeerDisplayName={getPeerDisplayName}
@@ -1068,11 +1172,9 @@
       onAddAgentChat={handleAddAgentChat}
       onDeleteAIChat={handleDeleteAIChat}
       onDisconnectPeer={handleDisconnectPeer}
+      onBlockPeer={handleBlockPeer}
       groupChats={$groupChats}
       onCreateGroup={() => showNewGroupDialog = true}
-      onLeaveGroup={handleLeaveGroup}
-      onDeleteGroup={handleDeleteGroup}
-      selfNodeId={$nodeStatus?.node_id || ""}
       agents={$agentsList}
       onSelectAgent={handleSelectAgent}
       onDeleteAgent={handleDeleteAgent}
@@ -1080,7 +1182,7 @@
       onUnlinkAgentTelegram={handleUnlinkAgentTelegram}
       onSetAgentTelegramEnabled={handleSetAgentTelegramEnabled}
       onGetAgentModelConfig={async (agentId) => await sendCommand('get_agent_model_config', { agent_id: agentId })}
-      onSaveAgentModelConfig={async (agentId, config) => { const res = await sendCommand('save_agent_model_config', { agent_id: agentId, ...config }); const r = await listAgents(); if (r?.status === 'success' && r.agents) agentsList.set(r.agents); if (config.provider_alias) aiChats.update(m => { const e = m.get(agentId); if (e) { e.llm_provider = config.provider_alias; } return new Map(m); }); if (config.provider_alias && res?.context_window) { tokenUsageMap = new Map(tokenUsageMap); const cur = tokenUsageMap.get(agentId); tokenUsageMap.set(agentId, { ...cur, used: cur?.used ?? 0, limit: Number(res.context_window) }); } }}
+      onSaveAgentModelConfig={async (agentId, config) => { const res = await sendCommand('save_agent_model_config', { agent_id: agentId, ...config }); if (res?.status === 'error') throw new Error(res.message || 'Failed to save the agent model config'); const r = await listAgents(); if (r?.status === 'success' && r.agents) agentsList.set(r.agents); const chosenAlias = config.provider_alias; if (chosenAlias) { aiChats.update(m => { const e = m.get(agentId); if (e) { e.llm_provider = chosenAlias; } return new Map(m); }); chatProviders.update(m => m.has(agentId) ? new Map(m).set(agentId, 'dpc_agent') : m); } if (config.provider_alias) { tokenUsageMap = new Map(tokenUsageMap); const cur = tokenUsageMap.get(agentId); const answered = Number(res?.context_window) || 0; tokenUsageMap.set(agentId, { ...cur, used: cur?.used ?? 0, limit: answered, windowUnknown: answered === 0 }); } }}
     />
 
 
@@ -1088,6 +1190,7 @@
     <div class="chat-panel" style="height: {chatPanelHeight}px;">
       <div class="chat-header">
         <div class="chat-title-section">
+          <div class="chat-title-row">
           <button
             type="button"
             class="chat-header-toggle"
@@ -1118,6 +1221,7 @@
               {/if}
             </h2>
           </button>
+          </div>
 
           <!-- Group topic display (v0.19.0) - inside title section for proper positioning -->
           {#if !chatHeaderCollapsed && isGroupChat && $groupChats.get(activeChatId)?.topic}
@@ -1141,9 +1245,46 @@
                 <option value="max">Max</option>
               </select>
             </div>
+            <!-- ADR-049 Decision 8: the chat's kind, computed by the backend, and the local mark. -->
+            <div class="group-effort" title={chatKindNote($groupChats.get(activeChatId)?.kind, $groupChats.get(activeChatId)?.roster_kind, $groupChats.get(activeChatId)?.audience)}>
+              <span class="group-effort-label">{chatKindHeading($groupChats.get(activeChatId)?.kind, $groupChats.get(activeChatId)?.node_groups)}:</span>
+              <GroupAudienceSelect groupId={activeChatId} className="group-effort-select" />
+            </div>
+            {#if chatKindNote($groupChats.get(activeChatId)?.kind, $groupChats.get(activeChatId)?.roster_kind, $groupChats.get(activeChatId)?.audience)}
+              <div class="group-topic">{chatKindNote($groupChats.get(activeChatId)?.kind, $groupChats.get(activeChatId)?.roster_kind, $groupChats.get(activeChatId)?.audience)}</div>
+            {/if}
           {/if}
 
-          {#if !chatHeaderCollapsed && isActuallyAIChat}
+          {#if !chatHeaderCollapsed && isActuallyAIChat && !isAgentChatHeader}
+            <!-- A plain AI chat: the selected Text model's own levels (chatEffort.ts). -->
+            <div class="group-effort">
+              <span class="group-effort-label">Reasoning:</span>
+              <select
+                class="group-effort-select"
+                title={aiChatEfforts.fromModel
+                  ? `How hard the model reasons before answering. The levels listed are the ones ${aiChatModelRow?.alias ?? 'this model'} accepts, read from the model itself; change the Text model and the list changes with it. Model default sends nothing, so the model applies its own default. Off turns thinking off and every provider takes it. A level this chat already had that the model does not know stays on the list, marked.`
+                  : "How hard the model reasons before answering. This model names no levels of its own, so the list is the shared scale and the provider folds it onto what its model can do. Model default sends nothing, so the model applies its own default. Off turns thinking off and every provider takes it."}
+                value={$chatEfforts.get(activeChatId) || ''}
+                onchange={(e: Event) => {
+                  const level = (e.currentTarget as HTMLSelectElement).value;
+                  chatEfforts.update(m => new Map(m).set(activeChatId, level));
+                }}
+              >
+                <option value="">{aiChatEfforts.emptyLabel}</option>
+                {#each aiChatEfforts.options as option (option.value)}
+                  <option value={option.value}>{option.label}</option>
+                {/each}
+              </select>
+            </div>
+          {/if}
+
+          {#if !chatHeaderCollapsed && isActuallyAIChat && isAgentChatHeader}
+            <div class="group-effort">
+              <span class="group-effort-label">{chatKindLabel('personal_chat')}</span>
+            </div>
+          {/if}
+
+          {#if !chatHeaderCollapsed && isActuallyAIChat && isAgentChatHeader}
             <div class="group-effort">
               <span class="group-effort-label">Reasoning:</span>
               <select
@@ -1152,7 +1293,7 @@
                 value={$chatEfforts.get(activeChatId) || ''}
                 onchange={(e: Event) => {
                   // A lever over this chat, not the agent's setting: the level the
-                  // agent keeps lives in Agent Models Configuration, and the empty
+                  // agent keeps lives in the Agent <name> Configuration dialog, and the empty
                   // option is how a chat hands the choice back to it.
                   const level = (e.currentTarget as HTMLSelectElement).value;
                   chatEfforts.update(m => new Map(m).set(activeChatId, level));
@@ -1168,27 +1309,8 @@
             </div>
           {/if}
 
-          <!-- Auto Transcribe toggle (P2P and Telegram chats, NOT AI or group chats — groups have it in Settings) -->
-          {#if !$aiChats.has(activeChatId) && activeChatId !== 'local_ai' && !activeChatId.startsWith('group-')}
-            <label class="auto-transcribe-toggle" title="Automatically transcribe received voice messages">
-              <input
-                type="checkbox"
-                bind:checked={autoTranscribeEnabled}
-                onchange={() => voicePanelComp?.saveAutoTranscribeSetting()}
-                disabled={whisperModelLoading}
-              />
-              <span>Auto Transcribe</span>
-              {#if whisperModelLoading}
-                <span class="whisper-loading-indicator" title="Loading Whisper model...">⏳</span>
-              {/if}
-              {#if whisperModelLoadError}
-                <span class="whisper-error-indicator" title={whisperModelLoadError}>⚠️</span>
-              {/if}
-            </label>
-          {/if}
-
           <!-- Telegram bot integration status (v0.14.0+) - P2P chats only -->
-          {#if isP2PChat}
+          {#if isP2PChat && !chatHeaderCollapsed}
             <TelegramStatus conversationId={activeChatId} />
           {/if}
         </div>
@@ -1209,6 +1331,8 @@
             nodeStatus={$nodeStatus}
             defaultProviders={$defaultProviders}
             agentLlmProvider={$aiChats.get(activeChatId)?.llm_provider || ""}
+            isAgentChat={isAgentChatHeader}
+            agentComputeHost={$aiChats.get(activeChatId)?.compute_host || ""}
           />
           {/if}
 
@@ -1218,8 +1342,10 @@
             isAIChat={isActuallyAIChat}
             isPeerConnected={isPeerConnected}
             isTelegramChat={isTelegramChat}
+            {isP2PChat}
             tokenUsed={effectiveTokenUsage.used}
             tokenLimit={effectiveTokenUsage.limit}
+            windowUnknown={currentTokenUsage.windowUnknown ?? false}
             estimatedTokens={estimatedUsage.estimated}
             showEstimation={estimatedUsage.isEstimated}
             historyTokens={effectiveTokenUsage.historyTokens ?? 0}
@@ -1229,6 +1355,7 @@
             contextAgent={effectiveTokenUsage.contextAgent ?? ''}
             contextAgents={effectiveTokenUsage.contextAgents ?? null}
             messageCount={$chatHistories.get(activeChatId)?.length ?? 0}
+            liveMessageCount={liveTotalFor($chatHistories.get(activeChatId)?.length ?? 0, $historyPagers.get(activeChatId))}
             bind:enableMarkdown
             isExtracting={extractingChats.has(activeChatId)}
             {isSleeping}
@@ -1238,9 +1365,55 @@
             sleepAgents={groupSleepAgents}
             onNewSession={handleNewChat}
             onEndSession={handleEndSession}
+            onCancelExtraction={handleCancelExtraction}
             onToggleSleep={handleToggleSleep}
             onGroupSleep={handleGroupSleep}
-          />
+          >
+            <!-- Drawn first in SessionControls' own button row, so a person-to-person
+                 header is one row of controls (Block, Auto Transcribe, New Session,
+                 Extract Knowledge, Markdown), not a badge stacked over a pill. -->
+            {#snippet leadingActions()}
+              <!-- Block / Unblock: person-to-person chats only, folded away with the rest of the header -->
+              {#if isP2PChat}
+                {#if $blockedNodeIds.includes(activeChatId)}
+                  <button
+                    type="button"
+                    class="peer-block-btn"
+                    title="Unblock this peer: it may connect again, but groups and firewall rules it was removed from are not restored"
+                    onclick={(e) => { logAction('unblock', activeChatId, e); handleUnblockPeer(activeChatId); }}
+                  >Unblock</button>
+                {:else}
+                  <button
+                    type="button"
+                    class="peer-block-btn"
+                    title="Block this peer: ends the connection, removes it from groups and deletes the firewall rules that name it"
+                    onclick={(e) => { logAction('block', activeChatId, e); handleBlockPeer(activeChatId); }}
+                  >Block</button>
+                {/if}
+              {/if}
+              <!-- Auto Transcribe toggle (P2P and Telegram chats, NOT AI or group chats — groups have it in Settings) -->
+              {#if !$aiChats.has(activeChatId) && activeChatId !== 'local_ai' && !activeChatId.startsWith('group-')}
+                <label class="auto-transcribe-toggle" title="Automatically transcribe received voice messages">
+                  <input
+                    type="checkbox"
+                    bind:checked={autoTranscribeEnabled}
+                    onchange={() => voicePanelComp?.saveAutoTranscribeSetting()}
+                    disabled={whisperModelLoading}
+                  />
+                  <span>Auto Transcribe</span>
+                  {#if whisperModelLoading}
+                    <span class="whisper-loading-indicator" title="Loading Whisper model...">⏳</span>
+                  {/if}
+                  {#if whisperModelLoadError}
+                    <span class="whisper-error-indicator" title={whisperModelLoadError}>⚠️</span>
+                  {/if}
+                </label>
+                {#if voiceMemoryNote($nodeStatus)}
+                  <p class="voice-memory-note">{voiceMemoryNote($nodeStatus)}</p>
+                {/if}
+              {/if}
+            {/snippet}
+          </SessionControls>
         {/if}
       </div>
 
@@ -1260,6 +1433,7 @@
         peerDisplayNames={peerDisplayNames}
         selfNodeId={$nodeStatus?.node_id || ''}
         selfName={$personalContext?.profile?.name || ''}
+        onLoadOlder={(chatId, beforeInsert) => chatHistorySyncComp?.loadOlderPage(chatId, beforeInsert) ?? Promise.resolve(0)}
       />
 
       <ChatPanel
@@ -1291,6 +1465,9 @@
         {whisperModelLoading}
         {groupPanelRef}
         {isSleeping}
+        onEndSession={handleEndSession}
+        isExtracting={extractingChats.has(activeChatId)}
+        onCancelExtraction={handleCancelExtraction}
         bind:chatPanelHeight
         bind:showAgentBoard
         bind:currentInput
@@ -1360,6 +1537,7 @@
   {persistCommandToChatMap}
   {currentContextHash}
   {aiChats}
+  {agentChatToAgentId}
   onSetChatLoading={setChatLoading}
   onUpdateTokenUsage={(chatId, usage) => {
     tokenUsageMap = new Map(tokenUsageMap);
@@ -1391,8 +1569,11 @@
      coreService.ts shell_approval_request WS handler. -->
 <ShellApprovalDialog />
 
+<ExtractionConsentDialog question={extractionAsk} onAnswer={answerExtraction} />
+
 <!-- ChatHistorySyncPanel: loads history from backend when switching to peer/agent/group chat (Step 8) -->
 <ChatHistorySyncPanel
+  bind:this={chatHistorySyncComp}
   {activeChatId}
   {chatHistories}
   {loadingHistory}
@@ -1431,6 +1612,7 @@
   proposal={$knowledgeCommitProposal}
   sourceChat={chatLabel($knowledgeCommitProposal?.conversation_id ?? '')}
   voteError={commitVoteError}
+  selfNodeId={$nodeStatus?.node_id || ''}
   on:vote={handleCommitVote}
   on:close={closeCommitDialog}
 />
@@ -1479,21 +1661,13 @@
   {whisperModelLoading}
   on:addMember={handleGroupAddMember}
   on:removeMember={handleGroupRemoveMember}
+  on:leaveGroup={async (e) => { if (await handleLeaveGroup(e.detail.group_id)) showGroupSettingsDialog = false; }}
+  on:deleteGroup={async (e) => { if (await handleDeleteGroup(e.detail.group_id)) showGroupSettingsDialog = false; }}
   on:toggleAutoTranscribe={() => { autoTranscribeEnabled = !autoTranscribeEnabled; voicePanelComp?.saveAutoTranscribeSetting(); }}
   on:updateAgents={async (e) => {
-    const result = await sendCommand('set_group_agents', { group_id: e.detail.group_id, agent_ids: e.detail.agent_ids });
-    if (result?.status === 'success') {
-      groupChats.update(map => {
-        const newMap = new Map(map);
-        const grp = newMap.get(e.detail.group_id);
-        if (grp) {
-          const agents = { ...(grp.agents || {}) };
-          agents[$nodeStatus?.node_id || ''] = e.detail.agent_ids;
-          newMap.set(e.detail.group_id, { ...grp, agents });
-        }
-        return newMap;
-      });
-    }
+    // The store learns the change from the group_updated event the command sends,
+    // with its agent names and version; a local copy here would carry neither.
+    await sendCommand('set_group_agents', { group_id: e.detail.group_id, agent_ids: e.detail.agent_ids });
   }}
 />
 
@@ -1518,6 +1692,36 @@
   bind:open={showProvidersEditor}
   on:close={() => showProvidersEditor = false}
 />
+
+<VoiceSettingsEditor
+  bind:open={showVoiceSettingsEditor}
+  on:close={() => showVoiceSettingsEditor = false}
+/>
+
+<BackgroundModelsSettingsEditor
+  bind:open={showBackgroundModelsEditor}
+  on:close={() => showBackgroundModelsEditor = false}
+/>
+
+<PrivacyLoggingSettingsEditor
+  bind:open={showPrivacyLoggingEditor}
+  on:close={() => showPrivacyLoggingEditor = false}
+/>
+
+<TelegramDiscordSettingsEditor
+  bind:open={showTelegramDiscordEditor}
+  on:close={() => showTelegramDiscordEditor = false}
+/>
+
+<NetworkSettingsEditor
+  bind:open={showNetworkSettingsEditor}
+  on:close={() => showNetworkSettingsEditor = false}
+/>
+
+<AgentMap bind:open={showAgentMap} />
+
+<MusicPlayer bind:open={showMusicPlayer} bind:minimised={musicPlayerMinimised} />
+<VideoPlayer bind:open={showVideoPlayer} />
 
 <!-- Token Warning Toast (Phase 2) -->
 {#if showTokenWarning}
@@ -1584,12 +1788,15 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="confirm-overlay" role="dialog" aria-modal="true" aria-label="New session?">
     <div class="confirm-dialog">
-      <p>Start new session? Current history will be archived.</p>
+      <!-- local_ai and 1:1 peer chats keep no history on disk: nothing to archive. -->
+      <p>{pendingNewSessionChatId === 'local_ai' || pendingNewSessionChatId?.startsWith('dpc-node-')
+        ? 'Start new session? Current history will be cleared and not saved.'
+        : 'Start new session? Current history will be archived.'}</p>
       <div class="confirm-actions">
-        <button class="btn-confirm-yes" onclick={confirmNewSession}>
+        <button class="btn-confirm-yes" onclick={(e) => { logAction('confirm_start_session', pendingNewSessionChatId, e); confirmNewSession(); }}>
           Yes, new session
         </button>
-        <button class="btn-confirm-no" onclick={cancelNewSession}>
+        <button class="btn-confirm-no" onclick={(e) => { logAction('cancel_start_session', pendingNewSessionChatId, e); cancelNewSession(); }}>
           Cancel
         </button>
       </div>
@@ -1617,9 +1824,12 @@
   <Toast
     message={agentToastMessage}
     type={agentToastType}
-    duration={agentToastType === 'error' ? 5000 : 3000}
+    duration={agentToastDuration ?? (agentToastType === 'error' ? 5000 : 3000)}
   />
 {/if}
+
+<!-- ComfyUI Job Failed Toast -->
+<ComfyUIFailureToast />
 
 <!-- Vote Result Details Dialog -->
 <VoteResultDialog
@@ -1655,8 +1865,8 @@
   onCloseNewGroupDialog={() => { showNewGroupDialog = false; }}
 />
 
-<!-- PersistencePanel: debounced localStorage persistence for aiChats + chatHistories -->
-<PersistencePanel {aiChats} {chatHistories} />
+<!-- PersistencePanel: lists AI chats + Telegram chats from the backend, one-time import of the old localStorage copy -->
+<PersistencePanel {aiChats} {chatProviders} />
 
 <!-- KnowledgeEventsPanel: commit/token/extraction/context hash events -->
 <KnowledgeEventsPanel
@@ -1681,6 +1891,7 @@
       closeCommitDialog();
     }
   }}
+  onExtractionCancelled={(conversationId) => stopExtracting(conversationId)}
   onShowExtractionFallback={(message, conversationId) => {
     showExtractionFallback = true;
     extractionFallbackMessage = message;
@@ -1720,6 +1931,7 @@
     clear();
   }}
   onClearStateForConversation={(convId) => {
+    resetPager(convId);
     tokenUsageMap = new Map(tokenUsageMap);
     tokenUsageMap.delete(convId);
     lastSentContextHash = new Map(lastSentContextHash);
@@ -1870,6 +2082,8 @@
     display: flex;
     align-items: center;
     gap: 0.5rem;
+    /* A peer title carries the full node id: let it break rather than run under the controls. */
+    overflow-wrap: anywhere;
   }
 
   .chat-header-toggle {
@@ -1893,6 +2107,42 @@
     color: #888;
     font-weight: 400;
     margin-left: 0.3em;
+  }
+
+  .chat-title-row {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    min-width: 0;
+  }
+
+  /* Block and Auto Transcribe sit in SessionControls' .chat-actions row (flex,
+     align-items: center, wrap). They take the buttons' metrics (0.9rem text,
+     6px radius, 1rem side padding) and stretch to the row's height. Block is a
+     button like its neighbours, so their padding less its 1px border gives it
+     the same height. Auto Transcribe is a label in the body font, whose
+     line-height differs per engine and font, so it keeps less vertical padding
+     than the buttons: it never sets the row's height, the buttons do, and the
+     stretch brings it up to theirs. */
+  .peer-block-btn {
+    flex: 0 0 auto;
+    align-self: stretch;
+    box-sizing: border-box;
+    padding: calc(0.6rem - 1px) 1rem;
+    background: #fff3cd;
+    color: #856404;
+    font-size: 0.9rem;
+    font-weight: 500;
+    white-space: nowrap;
+    border: 1px solid #ffc107;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+
+  .peer-block-btn:hover {
+    background: #ffebee;
+    color: #dc3545;
+    border-color: #dc3545;
   }
 
   .group-settings-btn {
@@ -1928,11 +2178,20 @@
   .group-effort-select {
     font-size: 0.8rem;
     color: #ddd;
-    background: #2a2a2a;
     border: 1px solid #444;
     border-radius: 3px;
     padding: 1px 4px;
+    padding-right: 18px;
     cursor: pointer;
+    /* WebKitGTK (Linux) paints its light GTK menulist unless native appearance
+       is dropped; background-color, not the shorthand, keeps the arrow image. */
+    color-scheme: dark;
+    -webkit-appearance: none;
+    appearance: none;
+    background-color: #2a2a2a;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%23aaa'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 5px center;
   }
 
   .collapse-indicator {
@@ -1946,13 +2205,16 @@
   /* Auto Transcribe Toggle (v0.13.2+) */
   .auto-transcribe-toggle {
     display: flex;
+    flex: 0 0 auto;
+    align-self: stretch;
+    box-sizing: border-box;
     align-items: center;
     gap: 0.5rem;
-    font-size: 14px;
+    font-size: 0.9rem;
     color: #555;
     cursor: pointer;
-    padding: 0.5rem 0.75rem;
-    margin-left: auto;
+    padding: 0.3rem 1rem;
+    border: 1px solid transparent;
     background: #f5f5f5;
     border-radius: 6px;
     transition: all 0.2s ease;
@@ -1989,6 +2251,18 @@
   .whisper-error-indicator {
     font-size: 14px;
     color: #ff9800;
+  }
+
+  /* The voice-memory extra is missing: a line of its own under the control row
+     (full width and ordered last inside the wrapping .chat-actions), right-aligned
+     like the controls above it. */
+  .voice-memory-note {
+    flex: 0 0 100%;
+    order: 1;
+    margin: 0;
+    text-align: right;
+    font-size: 12px;
+    color: #856404;
   }
 
 </style>

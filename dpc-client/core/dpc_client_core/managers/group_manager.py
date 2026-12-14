@@ -9,6 +9,7 @@ Legacy location ~/.dpc/groups/ is supported for migration.
 import hashlib
 import json
 import logging
+import re
 import uuid
 import shutil
 from pathlib import Path
@@ -17,8 +18,38 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, asdict, field
 
 from dpc_client_core import conversation_paths
+from dpc_client_core.action_ledger import record_and_log
+from dpc_client_core.conversation_monitor import BOUNDARY_CLOCK_SKEW, parse_moment
 
 logger = logging.getLogger(__name__)
+
+# The shape `create_group` writes: `group-` and 12 lowercase hex characters.
+GROUP_ID_RE = re.compile(r"group-[0-9a-f]{12}")
+
+
+def is_valid_group_id(value) -> bool:
+    """Whether `value` is a group id as `create_group` writes it, and nothing more.
+
+    A group id names the group's folder under `conversations/`, and a peer
+    chooses the id it puts in GROUP_CREATE, GROUP_SYNC or a group FILE_OFFER.
+    Anything else could name another conversation's folder — `dpc-node-<peer>`,
+    `agent_001`, an upper-case copy of a real group's id (Windows and macOS fold
+    case, and the store lookup compares case-insensitively everywhere), or a
+    prefix that matches `<id>-<slug>` — which GROUP_DELETE from the same peer
+    then removed with `shutil.rmtree`; and a relative or absolute id let the
+    legacy `groups/<id>.json` clean-up unlink a file outside `groups/`.
+    `re.fullmatch`, so a trailing newline does not pass.
+    """
+    return isinstance(value, str) and GROUP_ID_RE.fullmatch(value) is not None
+
+
+def _knowledge_files(knowledge: Path) -> List[Path]:
+    """The top-level .md files of a group's knowledge folder: what was indexed."""
+    try:
+        return [f for f in sorted(knowledge.iterdir())
+                if f.is_file() and f.suffix.lower() == ".md"]
+    except OSError:
+        return []
 
 
 def _note_effort(group_id: str, old: Optional[str], new: Optional[str], source: str) -> None:
@@ -29,6 +60,26 @@ def _note_effort(group_id: str, old: Optional[str], new: Optional[str], source: 
         "Group %s reasoning_effort %s -> %s (%s)",
         group_id, old or "none", new or "none", source,
     )
+
+
+def _marker_refusal(marker: Any) -> Optional[str]:
+    """Why a session marker cannot be taken, or None when it can.
+
+    The same rule a peer's live-history boundary meets: a moment, and not
+    further ahead of our clock than BOUNDARY_CLOCK_SKEW. A marker past that
+    would sort after every genuine reset and refuse them all.
+    """
+    moment = parse_moment(marker)
+    if moment is None:
+        return "it is not a readable moment"
+    if moment > datetime.now(timezone.utc) + BOUNDARY_CLOCK_SKEW:
+        return "it lies in the future"
+    return None
+
+
+def _marker_counts(marker: Any) -> bool:
+    """A stored marker that may outrank another: readable and not in the future."""
+    return bool(marker) and _marker_refusal(marker) is None
 
 
 @dataclass
@@ -99,6 +150,9 @@ class GroupManager:
         self._groups: Dict[str, GroupMetadata] = {}
         self._deleted_groups: Dict[str, Dict[str, str]] = {}  # group_id -> {deleted_at, deleted_by}
         self._deleted_registry_path = self.groups_dir / "deleted_registry.json"
+        # node_id -> group ids it was removed from while offline, owed a GROUP_SYNC
+        self._removed_while_offline: Dict[str, List[str]] = {}
+        self._removal_registry_path = self.groups_dir / "removal_registry.json"
 
     @staticmethod
     def _slugify(name: str) -> str:
@@ -167,13 +221,23 @@ class GroupManager:
         # First, check for legacy groups that need migration
         if self.groups_dir.exists():
             for legacy_file in self.groups_dir.glob("*.json"):
-                # Skip the deleted registry file
-                if legacy_file.name == "deleted_registry.json":
+                # Skip registry files and standalone history files (migrated alongside metadata)
+                if (
+                    legacy_file.name in ("deleted_registry.json", "removal_registry.json")
+                    or legacy_file.stem.endswith("_history")
+                ):
                     continue
 
                 try:
                     # Extract group_id from filename (e.g., "group-abc123.json" -> "group-abc123")
                     group_id = legacy_file.stem
+                    if not is_valid_group_id(group_id):
+                        logger.warning(
+                            "Skipping legacy group file %s: %r is not a valid group id",
+                            legacy_file.name,
+                            group_id,
+                        )
+                        continue
                     new_path = self._get_group_metadata_path(group_id)
 
                     # If new location doesn't exist, migrate
@@ -198,11 +262,12 @@ class GroupManager:
         if self.conversations_dir.exists():
             for conv_dir in self.conversations_dir.iterdir():
                 # Only process directories that look like group IDs.
-                # Exclude legacy _history-suffixed dirs (old conversation format).
+                # Exclude legacy _history-suffixed dirs, merged and retired folders.
                 if (
                     not conv_dir.is_dir()
                     or not conv_dir.name.startswith("group-")
                     or conv_dir.name.endswith("_history")
+                    or conversation_paths.is_merged_or_retired(conv_dir.name)
                 ):
                     continue
 
@@ -220,6 +285,21 @@ class GroupManager:
                         )
                         continue
                     group = GroupMetadata.from_dict(data)
+                    if not is_valid_group_id(group.group_id):
+                        logger.warning(
+                            "Skipping %s: %r is not a valid group id",
+                            metadata_file,
+                            group.group_id,
+                        )
+                        continue
+                    if not conversation_paths.is_store_dir_name(conv_dir.name, group.group_id):
+                        logger.warning(
+                            "Skipping %s: group_id %r does not match folder %s",
+                            metadata_file,
+                            group.group_id,
+                            conv_dir.name,
+                        )
+                        continue
                     _note_effort(group.group_id, None, group.reasoning_effort, "read from disk at startup")
                     self._groups[group.group_id] = group
                     loaded += 1
@@ -233,6 +313,7 @@ class GroupManager:
 
         # Load deleted groups registry (v0.20.0) - kept in groups dir
         self._load_deleted_registry()
+        self._load_removal_registry()
 
     def _save_group(self, group_id: str):
         """Save a single group metadata file to disk.
@@ -257,21 +338,89 @@ class GroupManager:
 
         This removes metadata, history, and all files received in this group.
         """
+        # A group held from before `is_valid_group_id` (e.g. a peer node id,
+        # `agent_001`, a prefix such as `dpc-node` or `group`, an upper-case
+        # alias of a real group id, or a traversal path) must never match
+        # another conversation's folder via `existing_store_dirs` or unlink
+        # outside `groups/`. Callers still drop it from `_groups`.
+        if not is_valid_group_id(group_id):
+            logger.warning("Not deleting files for invalid group id %r", group_id)
+            return
+
         try:
             # Every store folder, not just the canonical one: a group split
             # across two by the old name-dependent path would otherwise leave
             # half of itself behind, and that half would become the store again
-            # the next time the group was re-created. Folders already retired by
-            # a consolidation (`…merged-<date>`) are deliberately left: they are
-            # named as backups, not as the group, and they exist to survive
+            # the next time the group was re-created. Merged and retired folders
+            # (`….merged-<date>`, `….retired-<date>`) are deliberately left: they
+            # are named as backups, not as the group, and they exist to survive
             # exactly this kind of sweep.
+            base_resolved = self.conversations_dir.resolve()
+            # Read before the folders go: the agents whose indexes hold this
+            # group's rows, and the files those rows name (ADR-056 D8).
+            agent_ids = self._agents_under_this_node(group_id)
+            forgotten: List[str] = []
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
             for conv_dir in conversation_paths.existing_store_dirs(
                 self.conversations_dir, group_id
             ):
-                shutil.rmtree(conv_dir)
+                if (
+                    conv_dir.is_symlink()
+                    or (hasattr(conv_dir, "is_junction") and conv_dir.is_junction())
+                    or conv_dir.resolve().parent != base_resolved
+                ):
+                    logger.warning(
+                        "Not deleting %s for group %s: symlink or outside conversations dir",
+                        conv_dir,
+                        group_id,
+                    )
+                    continue
+                agent_ids |= self._agents_in_metadata(conv_dir)
+                knowledge = conv_dir / "knowledge"
+                try:
+                    names = [f.name for f in _knowledge_files(knowledge)]
+                    holds_commits = knowledge.is_dir() and any(knowledge.rglob("*.md"))
+                except OSError as e:
+                    logger.warning("Group %s: knowledge/ in %s not readable: %s",
+                                   group_id, conv_dir.name, e)
+                    names, holds_commits = [], True  # keep it rather than delete unread
+                # Counted before anything is removed: a delete that fails half-way
+                # (a locked file on Windows) must still drop the rows (Anti's review).
+                forgotten.extend(names)
+                try:
+                    if holds_commits and conversation_paths.retire_group_knowledge(
+                            conv_dir, stamp) is None:
+                        # The commits could not be moved out. Retire the whole folder
+                        # under the retired name instead and empty it but for them: left
+                        # under its live name it would stay the group's store, and a
+                        # group re-created with this id would chain onto its commits
+                        # (Zcode's review). If even that fails, nothing is deleted.
+                        retired = conversation_paths.retire_orphan(
+                            conv_dir, stamp, conversation_paths.RETIRED_MARKER)
+                        if retired is None:
+                            logger.error(
+                                "Group %s: knowledge/ could not be retired; %s is kept whole "
+                                "and stays a store of the group", group_id, conv_dir.name)
+                            continue
+                        for child in list(retired.iterdir()):
+                            if child.name == "knowledge":
+                                continue
+                            if child.is_dir() and not child.is_symlink():
+                                shutil.rmtree(child)
+                            else:
+                                child.unlink()
+                        logger.warning("Group %s: %s retired whole as %s, its knowledge kept",
+                                       group_id, conv_dir.name, retired.name)
+                        continue
+                    shutil.rmtree(conv_dir)
+                except OSError as e:
+                    logger.error("Group %s: folder %s not fully deleted: %s",
+                                 group_id, conv_dir.name, e)
+                    continue
                 logger.info(
                     "Deleted conversation folder %s for group %s", conv_dir.name, group_id
                 )
+            self._forget_group_rows(group_id, agent_ids, forgotten)
 
             # Also clean up legacy files if they still exist (shouldn't after migration)
             legacy_file = self._get_legacy_group_path(group_id)
@@ -286,6 +435,72 @@ class GroupManager:
 
         except Exception as e:
             logger.error("Error deleting group files for %s: %s", group_id, e)
+
+    def _agents_under_this_node(self, group_id: str) -> set:
+        """The agent ids the held group lists under this node."""
+        group = self._groups.get(group_id)
+        ids = (group.agents or {}).get(self.node_id) if group else None
+        return {a for a in ids if isinstance(a, str)} if isinstance(ids, list) else set()
+
+    def _agents_in_metadata(self, conv_dir: Path) -> set:
+        """The agent ids a store's metadata.json lists under this node: what the
+        indexer read when it wrote the group's rows."""
+        try:
+            with open(conv_dir / "metadata.json", encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            return set()
+        agents = meta.get("agents") if isinstance(meta, dict) else None
+        ids = agents.get(self.node_id) if isinstance(agents, dict) else None
+        return {a for a in ids if isinstance(a, str)} if isinstance(ids, list) else set()
+
+    def _forget_group_rows(self, group_id: str, agent_ids: set, file_names: List[str]) -> None:
+        """Drop the group's rows from these agents' indexes (ADR-056 D8), so no hint
+        points at a file that has left the group folder.
+
+        Queued on each agent's index writer and not waited for: the callers run on
+        the event loop, and a wait there would stop it for as long as that agent's
+        queue is busy. Besides the files just retired, any key the index still holds
+        under `group/<id>/` goes too (a file deleted earlier by hand).
+        """
+        from dpc_client_core.dpc_agent.index_keys import GROUP_PREFIX, group_key
+        from dpc_client_core.dpc_agent.index_writer import writer_for
+
+        agents_dir = self.dpc_home / "agents"
+        named = {group_key(group_id, n) for n in file_names}
+        prefix = f"{GROUP_PREFIX}/{group_id}/"
+        for agent_id in sorted(agent_ids):
+            # An agents map comes from a synced roster: only a plain folder name.
+            if not agent_id or Path(agent_id).name != agent_id or agent_id in (".", ".."):
+                continue
+            agent_root = agents_dir / agent_id
+            index_dir = agent_root / "state" / "memory_index"
+            if not index_dir.is_dir():
+                continue
+
+            def _forget(agent_root=agent_root, index_dir=index_dir) -> int:
+                from dpc_client_core.dpc_agent.index_meta import read_meta
+                from dpc_client_core.dpc_agent.indexing_pipeline import forget_in_index
+                hashes = read_meta(index_dir / "index_meta.json").get("file_hashes")
+                held = {k for k in hashes if isinstance(k, str) and k.startswith(prefix)} \
+                    if isinstance(hashes, dict) else set()
+                keys = sorted(named | held)
+                if not keys:
+                    return 0
+                return forget_in_index(agent_root, keys)
+
+            def _done(future, agent_id=agent_id) -> None:
+                try:
+                    removed = future.result()
+                except Exception as e:
+                    logger.warning("Group %s rows not removed from %s's index: %s",
+                                   group_id, agent_id, e)
+                    return
+                if removed:
+                    logger.info("Removed %d row(s) of group %s from %s's index",
+                                removed, group_id, agent_id)
+
+            writer_for(index_dir).submit(_forget).add_done_callback(_done)
 
     # --- Deleted Groups Registry (v0.20.0) ---
 
@@ -349,6 +564,55 @@ class GroupManager:
         """
         return list(self._deleted_groups.keys())
 
+    # --- Removals a node has not heard of yet ---
+    #
+    # A node removed while offline learns it only from the next GROUP_SYNC we
+    # send it. Kept on disk, so a restart in between does not turn the news
+    # back into a refusal (REMOVING-AN-OFFLINE-MEMBER-QUEUES-NOTHING...).
+
+    def _load_removal_registry(self):
+        if not self._removal_registry_path.exists():
+            return
+        try:
+            with open(self._removal_registry_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            owed = data.get("removed_while_offline", {})
+            self._removed_while_offline = {
+                str(node): [str(g) for g in groups]
+                for node, groups in owed.items() if isinstance(groups, list)
+            }
+        except Exception as e:
+            logger.error("Error loading removal registry: %s", e)
+
+    def _save_removal_registry(self):
+        try:
+            self.groups_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self._removal_registry_path.with_suffix(".json.tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "removed_while_offline": self._removed_while_offline}, f, indent=2)
+            tmp.replace(self._removal_registry_path)
+        except Exception as e:
+            logger.error("Error saving removal registry: %s", e)
+
+    def note_removed_while_offline(self, group_id: str, node_id: str) -> None:
+        groups = self._removed_while_offline.setdefault(node_id, [])
+        if group_id not in groups:
+            groups.append(group_id)
+            self._save_removal_registry()
+
+    def removals_owed_to(self, node_id: str) -> List[str]:
+        """Groups `node_id` was removed from while offline and has not been told."""
+        return list(self._removed_while_offline.get(node_id, []))
+
+    def forget_removal(self, group_id: str, node_id: str) -> None:
+        groups = self._removed_while_offline.get(node_id)
+        if not groups or group_id not in groups:
+            return
+        groups.remove(group_id)
+        if not groups:
+            del self._removed_while_offline[node_id]
+        self._save_removal_registry()
+
     def create_group(self, name: str, topic: str, member_node_ids: List[str]) -> GroupMetadata:
         """
         Create a new group chat.
@@ -397,6 +661,15 @@ class GroupManager:
             group.agent_names[node_id] = agent_names
         group.version += 1
         self._save_group(group_id)
+        record_and_log(
+            logger,
+            who=node_id or "local",
+            surface="p2p",
+            action="group_set_node_agents",
+            target=group_id,
+            outcome="ok",
+            meta={"agent_ids": list(agent_ids), "version": group.version},
+        )
 
     def update_topic(self, group_id: str, topic: str) -> Optional[GroupMetadata]:
         """Update a group's topic/description."""
@@ -406,6 +679,15 @@ class GroupManager:
         group.topic = topic
         group.version += 1
         self._save_group(group_id)
+        record_and_log(
+            logger,
+            who="local",
+            surface="p2p",
+            action="group_update_topic",
+            target=group_id,
+            outcome="ok",
+            meta={"version": group.version, "topic_len": len(topic or "")},
+        )
         return group
 
     def set_group_reasoning_effort(self, group_id: str, effort: Optional[str]) -> Optional[GroupMetadata]:
@@ -415,7 +697,9 @@ class GroupManager:
             return None
         _note_effort(group_id, group.reasoning_effort, effort, "set by command")
         group.reasoning_effort = effort
-        group.version += 1
+        # No version bump: the effort is a local knob, apply_sync discards the
+        # value a peer carries, so a bump would only let an older roster outrank
+        # a newer one at the next sync.
         self._save_group(group_id)
         return group
 
@@ -441,16 +725,50 @@ class GroupManager:
             if node_id in g.members and self.node_id in g.members
         ]
 
-    def add_member(self, group_id: str, node_id: str) -> Optional[GroupMetadata]:
+    @staticmethod
+    def roster_change_refusal(group: GroupMetadata, requester_node_id: str, node_id: str,
+                              removing: bool) -> Optional[str]:
+        """Why `requester_node_id` may not add or remove `node_id`, or None when it may.
+
+        The roster is the creator's (ADR-038 part 1). One exception: a member
+        removing itself, which is what GROUP_LEAVE is, needs nobody's leave,
+        except the creator, which cannot leave (Mike's call, 2026-10-23). A group
+        with an empty `created_by` has no creator, so nobody else changes it.
+
+        The one owner of this rule: `service.roster_refusal` only words its
+        answer for the UI, so the screen and the module cannot disagree.
+        """
+        if removing and node_id == requester_node_id:
+            if node_id == group.created_by:
+                return "the creator cannot remove itself; it deletes the group instead"
+            return None
+        if not group.created_by:
+            return "the group has no creator, so nobody changes its roster"
+        if requester_node_id != group.created_by:
+            return f"only the creator {group.created_by} changes members"
+        return None
+
+    def add_member(self, group_id: str, node_id: str,
+                   requester_node_id: str) -> Optional[GroupMetadata]:
         """
         Add a member to a group.
 
+        Args:
+            requester_node_id: The node asking for the change; only the
+                creator may add (ADR-038 part 1).
+
         Returns:
-            Updated GroupMetadata, or None if group not found
+            Updated GroupMetadata, or None if the group is not found or the
+            requester may not change its roster
         """
         group = self._groups.get(group_id)
         if not group:
             logger.warning("Cannot add member: group %s not found", group_id)
+            return None
+        reason = self.roster_change_refusal(group, requester_node_id, node_id, removing=False)
+        if reason:
+            logger.warning("Refusing to add %s to group %s for %s: %s",
+                           node_id, group_id, requester_node_id, reason)
             return None
 
         if node_id in group.members:
@@ -463,19 +781,32 @@ class GroupManager:
         group.members.append(node_id)
         group.version += 1
         self._save_group(group_id)
+        # Back in the roster: the invitation itself carries the news now.
+        self.forget_removal(group_id, node_id)
         logger.info("Added %s to group %s (v%d)", node_id, group_id, group.version)
         return group
 
-    def remove_member(self, group_id: str, node_id: str) -> Optional[GroupMetadata]:
+    def remove_member(self, group_id: str, node_id: str,
+                      requester_node_id: str) -> Optional[GroupMetadata]:
         """
         Remove a member from a group.
 
+        Args:
+            requester_node_id: The node asking for the change: the creator, or
+                the member itself when it leaves (GROUP_LEAVE).
+
         Returns:
-            Updated GroupMetadata, or None if group not found
+            Updated GroupMetadata, or None if the group is not found or the
+            requester may not make this change
         """
         group = self._groups.get(group_id)
         if not group:
             logger.warning("Cannot remove member: group %s not found", group_id)
+            return None
+        reason = self.roster_change_refusal(group, requester_node_id, node_id, removing=True)
+        if reason:
+            logger.warning("Refusing to remove %s from group %s for %s: %s",
+                           node_id, group_id, requester_node_id, reason)
             return None
 
         if node_id not in group.members:
@@ -531,6 +862,16 @@ class GroupManager:
         if not group:
             return False
 
+        # The creator cannot leave: it would take the roster's only owner with
+        # it, and no ownership transfer exists (Mike's call, 2026-10-23). It
+        # deletes the group instead.
+        if group.created_by == self.node_id:
+            logger.warning(
+                "Refusing to leave group %s: this node is its creator; delete it instead",
+                group_id,
+            )
+            return False
+
         if self.node_id in group.members:
             group.members.remove(self.node_id)
 
@@ -573,7 +914,18 @@ class GroupManager:
         group = self._groups.get(group_id)
         if not group:
             return None
-        if group.session_started_at and group.session_started_at >= started_at:
+        reason = _marker_refusal(started_at)
+        if reason:
+            logger.warning(
+                "Refusing session marker %r for %s set by this node: %s",
+                started_at, group_id, reason,
+            )
+            return None
+        # Moments, not strings. A stored marker that is unreadable or lies in
+        # the future blocks nothing: it is what a poisoned sync left behind.
+        if _marker_counts(group.session_started_at) and (
+            parse_moment(group.session_started_at) >= parse_moment(started_at)
+        ):
             return None
 
         group.session_started_at = started_at
@@ -585,30 +937,124 @@ class GroupManager:
         )
         return group
 
-    def _marker_survives_sync(self, local: Optional[GroupMetadata], remote: GroupMetadata) -> None:
+    def _marker_survives_sync(
+        self, local: Optional[GroupMetadata], remote: GroupMetadata,
+        sender_node_id: Optional[str] = None,
+    ) -> None:
         """Keep whichever session boundary is later, whatever the version says.
 
         Version ordering answers "who wrote last", which is not the same
         question. A peer that has not heard about the reset syncs a record with
         no marker at all and, on a higher version, would erase ours — and with
         it the only thing telling a returning node what to clear.
+
+        A carried marker that is not a moment, or lies further ahead of our
+        clock than BOUNDARY_CLOCK_SKEW, is refused: the record keeps the
+        receiver's own marker (none when it has none), so the refusal never
+        resets what the receiver already holds.
         """
-        if not local or not local.session_started_at:
+        carried = remote.session_started_at
+        if carried:
+            reason = _marker_refusal(carried)
+            if reason:
+                logger.warning(
+                    "Refusing session marker %r for %s from %s: %s",
+                    carried, remote.group_id, sender_node_id or "an unnamed sender", reason,
+                )
+                remote.session_started_at = local.session_started_at if local else None
+                remote.session_reset_evidence = local.session_reset_evidence if local else None
+                return
+        if not local or not _marker_counts(local.session_started_at):
             return
-        if remote.session_started_at and remote.session_started_at >= local.session_started_at:
+        if carried and parse_moment(carried) >= parse_moment(local.session_started_at):
             return
         remote.session_started_at = local.session_started_at
         remote.session_reset_evidence = local.session_reset_evidence
 
-    def apply_sync(self, remote_group: Dict[str, Any]) -> Optional[GroupMetadata]:
+    def _creator_pin_holds(self, local: Optional[GroupMetadata], remote: GroupMetadata,
+                           sender_node_id: Optional[str]) -> bool:
+        """ADR-038 part 1: `created_by` is fixed at first sight, never from the wire.
+
+        An empty `created_by` on a copy we hold (a file written before the
+        field existed) is pinned like any other value: such a group has no
+        creator, so nobody may change its roster, and no record may name one.
+        Taking the first non-empty value instead would hand the roster to
+        whichever member claimed it first — the very rewrite the pin exists
+        to stop.
+        """
+        if local is None or remote.created_by == local.created_by:
+            return True
+        logger.warning(
+            "Refusing group record for %s from %s: it names creator %s, the creator pinned here is %s",
+            remote.group_id, sender_node_id or "an unnamed sender",
+            remote.created_by or "(none)", local.created_by or "(none)",
+        )
+        return False
+
+    def _first_sight_from_its_creator(self, local: Optional[GroupMetadata], remote: GroupMetadata,
+                                      sender_node_id: Optional[str]) -> bool:
+        """A group this node does not hold is taken only from the creator it names.
+
+        The record that creates our copy also fixes the pin, so it must not come
+        from a node naming somebody else as creator: an outsider could otherwise
+        enrol us in a group "Alice created", with a roster of its choosing, and
+        every later record from Alice would then be judged against it. An empty
+        `created_by` keeps its old meaning, a group with no creator, and is not
+        refused here (that copy's roster is frozen by the pin instead). A sender
+        that cannot be named is not the creator.
+        """
+        if local is not None or not remote.created_by or remote.created_by == sender_node_id:
+            return True
+        logger.warning(
+            "Refusing group record for %s from %s: this node does not hold the group, and the "
+            "record names creator %s, not its sender",
+            remote.group_id, sender_node_id or "an unnamed sender", remote.created_by,
+        )
+        return False
+
+    def _roster_from_its_owner(self, local: Optional[GroupMetadata], remote: GroupMetadata,
+                               sender_node_id: Optional[str]) -> None:
+        """Keep our `members` unless the record comes from the creator.
+
+        The roster belongs to the creator (ADR-038). Without signatures the
+        only author a receiver can name is the node that sent the record, so a
+        roster that differs from ours is taken only from the creator itself;
+        from anybody else the record goes on with our `members`, and its other
+        fields still ride its version. Before the version rule, so a refused
+        roster cannot win the equal-version tie-break either.
+        """
+        if local is None or (sender_node_id and sender_node_id == local.created_by):
+            return
+        if sorted(remote.members) == sorted(local.members):
+            return
+        logger.warning(
+            "Not applying the roster change for %s from %s: only the creator %s changes members "
+            "(kept %d, offered %d)",
+            remote.group_id, sender_node_id or "an unnamed sender",
+            local.created_by or "(none)", len(local.members), len(remote.members),
+        )
+        remote.members = list(local.members)
+
+    def apply_sync(
+        self, remote_group: Dict[str, Any], sender_node_id: Optional[str] = None,
+    ) -> Optional[GroupMetadata]:
         """
         Apply a GROUP_SYNC from a remote peer. Highest version wins; equal
         versions with divergent content are resolved by content-hash tie-break
         (higher hash wins on both sides, the accepting side bumps the version
         so the next sync propagates the winner).
 
+        Before that: a record for a group not held here is refused when it
+        names a creator other than its sender, a record naming another creator
+        than the pinned one is refused whole, and `members` is taken only from
+        the creator. At equal
+        versions a roster the creator sends wins outright, so its copy and a
+        member's cannot stay split by the hash.
+
         Args:
             remote_group: Group metadata dict from remote peer
+            sender_node_id: The transport sender: the only author an unsigned
+                record has. None is treated as not the creator.
 
         Returns:
             Updated GroupMetadata if applied, None if the local copy is kept
@@ -616,6 +1062,19 @@ class GroupManager:
         remote = GroupMetadata.from_dict(remote_group)
 
         local = self._groups.get(remote.group_id)
+        if local is None and not is_valid_group_id(remote.group_id):
+            # First sight is the only door a peer has into `_groups`; past it the
+            # id names folders. A group already held here was checked when it came.
+            logger.warning(
+                "Refusing a group record from %s: %r is not a group id",
+                str(sender_node_id)[:20], remote.group_id,
+            )
+            return None
+        if not self._first_sight_from_its_creator(local, remote, sender_node_id):
+            return None
+        if not self._creator_pin_holds(local, remote, sender_node_id):
+            return None
+        self._roster_from_its_owner(local, remote, sender_node_id)
         # Not an arrow. What a sync does here is discard the value it carried and
         # keep the local one, so a transition would name a state the room never
         # entered — the first version of this line did exactly that, and its own
@@ -632,8 +1091,26 @@ class GroupManager:
                 "Group %s arrived by sync with no local copy — reasoning_effort starts empty",
                 remote.group_id,
             )
-        self._marker_survives_sync(local, remote)
+        self._marker_survives_sync(local, remote, sender_node_id)
         if local and local.version > remote.version:
+            if (sender_node_id and sender_node_id == local.created_by
+                    and sorted(remote.members) != sorted(local.members)):
+                # The creator is the only node that changes `members`, so its
+                # copy holds the newest roster whatever its version says. A
+                # member's copy can outrun it on other fields — a removed node's
+                # own agents change, carried by a third member, did exactly that
+                # in Ark's three-hop case — and the version rule alone would then
+                # keep the removed node here. Only `members` is taken; the rest
+                # of our newer copy stays, and the bump carries the result on.
+                local.members = list(remote.members)
+                local.version += 1
+                self._save_group(local.group_id)
+                logger.info(
+                    "Applied the creator's roster for %s from an older record "
+                    "(remote v%d < local v%d, bumped to v%d)",
+                    local.group_id, remote.version, local.version - 1, local.version,
+                )
+                return local
             logger.debug(
                 "Ignoring GROUP_SYNC for %s: local v%d > remote v%d",
                 remote.group_id, local.version, remote.version,
@@ -645,13 +1122,19 @@ class GroupManager:
             remote_hash = self._content_hash(remote)
             if local_hash == remote_hash:
                 return None
-            if remote_hash > local_hash:
+            creators_roster = (
+                bool(sender_node_id) and sender_node_id == local.created_by
+                and sorted(remote.members) != sorted(local.members)
+            )
+            if creators_roster or remote_hash > local_hash:
                 remote.version += 1
                 self._groups[remote.group_id] = remote
                 self._save_group(remote.group_id)
                 logger.info(
-                    "Applied GROUP_SYNC tie-break for %s (v%d, remote hash wins, bumped to v%d)",
-                    remote.group_id, local.version, remote.version,
+                    "Applied GROUP_SYNC tie-break for %s (v%d, %s, bumped to v%d)",
+                    remote.group_id, local.version,
+                    "the creator's roster wins" if creators_roster else "remote hash wins",
+                    remote.version,
                 )
                 return remote
             logger.debug(

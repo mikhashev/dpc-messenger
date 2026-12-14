@@ -54,6 +54,41 @@ def gossip_message_frame(msg: GossipMessage) -> Dict:
     }
 
 
+def proven_origin(msg: GossipMessage) -> "tuple[Optional[str], Optional[str]]":
+    """(refusal, proven_id) for ``msg`` — never both non-None.
+
+    Self-contained: the key is the certificate the message carries, bound to
+    ``source`` by re-deriving the node id from its public key, so no DHT or
+    cache lookup (which can miss or be poisoned) stands between a frame and
+    its check. Encryption to us proves nothing - anyone holds our key.
+
+    ``proven_id`` is what the certificate itself derives to, for a caller to
+    deliver under - not ``msg.source`` re-read, which a mutation after this
+    check would desync from it.
+    """
+    from cryptography import x509
+    from dpc_protocol.commit_integrity import CommitSigner
+    from dpc_protocol.crypto import generate_node_id
+    from dpc_protocol.message_signing import GOSSIP_PREIMAGE_VERSION
+
+    if not (msg.signature and msg.cert_pem and msg.gossip_preimage_version):
+        return "unsigned_frames_refused", None
+    try:
+        cert = x509.load_pem_x509_certificate(msg.cert_pem.encode("utf-8"))
+        signer_id = generate_node_id(cert.public_key())
+    except Exception:  # noqa: BLE001 - an unreadable certificate binds nothing
+        return "source_mismatch_frames_refused", None
+    if signer_id != msg.source:
+        return "source_mismatch_frames_refused", None
+    if msg.gossip_preimage_version != GOSSIP_PREIMAGE_VERSION:
+        return "bad_signature_frames_refused", None
+    if not CommitSigner.verify_with_public_key(
+        cert.public_key(), msg.origin_hash(), msg.signature
+    ):
+        return "bad_signature_frames_refused", None
+    return None, signer_id
+
+
 class GossipManager:
     """
     Manages gossip protocol for store-and-forward messaging.
@@ -142,9 +177,11 @@ class GossipManager:
             "messages_delivered": 0,
             "messages_dropped": 0,
             "sync_cycles": 0,
-            # Flat GOSSIP_MESSAGE frames read from nodes older than 2026-09-14;
-            # counted by GossipMessageHandler. See gossip_message_frame().
-            "flat_frames_accepted": 0,
+            # Frames refused before anything else because the origin signature
+            # does not show they come from their `source`. See proven_origin().
+            "unsigned_frames_refused": 0,
+            "source_mismatch_frames_refused": 0,
+            "bad_signature_frames_refused": 0,
         }
 
         logger.info(
@@ -302,7 +339,9 @@ class GossipManager:
             logger.debug(f"Decrypting payload ({len(encrypted_bytes)} bytes)")
 
             # Load own private key
-            dpc_dir = Path(os.getenv("DPC_DIR", Path.home() / ".dpc"))
+            from dpc_protocol.paths import dpc_home
+            _dpc_dir_env = os.getenv("DPC_DIR")
+            dpc_dir = Path(_dpc_dir_env) if _dpc_dir_env else dpc_home()
             key_path = dpc_dir / "node.key"
 
             with open(key_path, "rb") as f:
@@ -345,7 +384,9 @@ class GossipManager:
             import os
             from cryptography.hazmat.primitives import serialization
 
-            dpc_dir = Path(os.getenv("DPC_DIR", Path.home() / ".dpc"))
+            from dpc_protocol.paths import dpc_home
+            _dpc_dir_env = os.getenv("DPC_DIR")
+            dpc_dir = Path(_dpc_dir_env) if _dpc_dir_env else dpc_home()
             cert_path = dpc_dir / "node.crt"
 
             if not cert_path.exists():
@@ -383,7 +424,7 @@ class GossipManager:
 
     async def _get_peer_certificate(self, node_id: str):
         """
-        Retrieve peer's certificate from cache or DHT.
+        Retrieve peer's certificate from the peers store or the DHT.
 
         Returns X.509 certificate with public key.
 
@@ -394,24 +435,20 @@ class GossipManager:
             X.509 certificate or None if not found
 
         Note:
-            First checks peer cache, then active connection, finally queries DHT.
+            First reads ``~/.dpc/peers/<node_id>.crt``, where P2PManager keeps every
+            certificate it has proved, then queries the DHT. The store is read
+            through ``load_persisted_peer_certificate``, so a file whose key does not
+            hash to ``node_id`` is refused there.
         """
-        # Check peer cache first
-        if hasattr(self.p2p_manager, 'peer_cache') and self.p2p_manager.peer_cache:
-            peer = self.p2p_manager.peer_cache.get_peer(node_id)
-            if peer and hasattr(peer, 'certificate'):
-                logger.debug(f"Found certificate for {node_id[:20]} in peer cache")
-                return peer.certificate
+        from ..p2p_manager import load_persisted_peer_certificate
 
-        # Try to get from active connection
-        if hasattr(self.p2p_manager, 'peers') and node_id in self.p2p_manager.peers:
-            conn = self.p2p_manager.peers[node_id]
-            if hasattr(conn, 'peer_cert'):
-                logger.debug(f"Found certificate for {node_id[:20]} from active connection")
-                return conn.peer_cert
+        cert = load_persisted_peer_certificate(node_id)
+        if cert is not None:
+            logger.debug(f"Found certificate for {node_id[:20]} in the peers store")
+            return cert
 
         # Query DHT for certificate
-        logger.debug(f"Certificate not in cache, querying DHT for {node_id[:20]}")
+        logger.debug(f"Certificate not in the peers store, querying DHT for {node_id[:20]}")
         return await self._query_dht_for_certificate(node_id)
 
     async def _query_dht_for_certificate(self, node_id: str):
@@ -495,6 +532,26 @@ class GossipManager:
             logger.error(f"Error querying DHT for certificate: {e}", exc_info=True)
             return None
 
+    def _origin_identity(self):
+        """(CommitSigner, certificate PEM) for this node, or (None, None).
+
+        The certificate is read beside the key signing.node_signer() loads, so
+        the one carried is the one that matches the signing key.
+        """
+        from pathlib import Path
+        from ..signing import node_signer
+
+        signer = node_signer()
+        if signer is None:
+            return None, None
+        try:
+            from dpc_protocol.paths import dpc_home
+            cert_pem = (dpc_home() / "node.crt").read_text(encoding="utf-8")
+        except OSError as e:
+            logger.warning("Cannot read node certificate for gossip signing: %s", e)
+            return None, None
+        return signer, cert_pem
+
     async def send_gossip(
         self,
         destination: str,
@@ -516,7 +573,8 @@ class GossipManager:
             Message ID
 
         Raises:
-            ValueError: If recipient's certificate cannot be found
+            ValueError: If recipient's certificate cannot be found, or this
+                node has no key to sign with (receivers drop unsigned frames)
             Exception: If encryption fails
 
         Example:
@@ -529,6 +587,11 @@ class GossipManager:
         Note:
             Intermediate hops cannot decrypt the payload (end-to-end encryption).
         """
+        signer, cert_pem = self._origin_identity()
+        if signer is None:
+            logger.error("Cannot send gossip to %s: no node key to sign with", destination[:20])
+            raise ValueError("No node key to sign the gossip message with")
+
         # Increment vector clock
         self.vector_clock.increment()
 
@@ -550,6 +613,13 @@ class GossipManager:
             priority=priority,
             vector_clock=self.vector_clock.to_dict()
         )
+        # Signed at origin over the fields fixed here (DPTP §3.10); the
+        # certificate travels so every hop can check it without a lookup.
+        from dpc_protocol.message_signing import GOSSIP_PREIMAGE_VERSION
+
+        msg.gossip_preimage_version = GOSSIP_PREIMAGE_VERSION
+        msg.cert_pem = cert_pem
+        msg.signature = signer.sign_commit(msg.origin_hash())
 
         # Store message
         self.messages[msg.id] = msg
@@ -567,21 +637,13 @@ class GossipManager:
 
         return msg.id
 
-    async def handle_gossip_message(self, msg: GossipMessage):
+    async def handle_gossip_message(self, msg: GossipMessage, sender_node_id: str = "?"):
         """
         Handle incoming gossip message.
 
-        Algorithm:
-        1. Check if destination is us → deliver
-        2. Check if seen before → ignore (deduplication)
-        3. Check TTL/hops → drop if exceeded
-        4. Store and forward to N random peers
-
-        Args:
-            msg: Gossip message received
-
-        Example:
-            >>> await manager.handle_gossip_message(gossip_msg)
+        Order: origin signature, TTL, dedup, deliver if ours, hop limit, then
+        store and forward to N random peers. ``sender_node_id`` is the
+        transport peer that handed the frame over, named in the refusal log.
         """
         logger.debug(
             "Received gossip message: %s (src=%s, dst=%s, hops=%d/%d)",
@@ -590,20 +652,34 @@ class GossipManager:
 
         self.stats["messages_received"] += 1
 
-        # Step 1: Deliver if destination is us
-        if msg.destination == self.node_id:
-            await self._deliver_message(msg)
+        # First, before deliver, dedup, store, clock merge or forward.
+        refusal, proven_id = proven_origin(msg)
+        if refusal:
+            self.stats[refusal] += 1
+            logger.warning(
+                "Refused gossip message %s claiming source %s, handed over by %s: %s",
+                msg.id, str(msg.source)[:20], str(sender_node_id)[:20], refusal,
+            )
             return
 
-        # Step 2: Deduplication (seen before?)
+        # created_at and ttl are signed: this bounds a replay with hops reset.
+        if msg.is_expired():
+            logger.debug("Message %s expired - dropping", msg.id)
+            self.stats["messages_dropped"] += 1
+            return
+
+        # Before delivery too, so a replayed message is delivered once.
         if msg.id in self.seen_messages:
             logger.debug("Message %s already seen - ignoring", msg.id)
             return
 
-        # Step 3: Check TTL and hops
-        if msg.is_expired():
-            logger.debug("Message %s expired - dropping", msg.id)
-            self.stats["messages_dropped"] += 1
+        if msg.destination == self.node_id:
+            # By the origin its signature proved, not the hop that handed it over.
+            refuse = getattr(self.p2p_manager, "refuse_if_blocked", None)
+            if callable(refuse) and refuse(proven_id, "gossip delivery") is True:
+                self.seen_messages.add(msg.id)
+                return
+            await self._deliver_message(msg, proven_id)
             return
 
         if not msg.can_forward():
@@ -678,16 +754,11 @@ class GossipManager:
             except Exception as e:
                 logger.debug("Failed to forward message %s to %s: %s", msg.id, peer.node_id[:20], e)
 
-    async def _deliver_message(self, msg: GossipMessage):
-        """
-        Deliver message to local application (with decryption).
+    async def _deliver_message(self, msg: GossipMessage, proven_source: str):
+        """Deliver message to local application (with decryption).
 
-        Args:
-            msg: Message for this node (with encrypted payload)
-
-        Note:
-            Decrypts payload before delivering to callback.
-            Only the intended recipient can decrypt (end-to-end encryption).
+        proven_source is the id proven_origin() derived from the cert, used
+        for attribution instead of msg.source re-read.
         """
         logger.info(
             "Delivering gossip message %s from %s (hops: %d)",
@@ -712,7 +783,7 @@ class GossipManager:
             return
 
         # Notify GossipConnection if callback registered
-        source_peer = msg.source
+        source_peer = proven_source
         if hasattr(self, 'delivery_callbacks') and source_peer in self.delivery_callbacks:
             try:
                 callback = self.delivery_callbacks[source_peer]

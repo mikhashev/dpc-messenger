@@ -16,14 +16,17 @@
   import {
     durationLabel,
     durationTitle,
-    formatAmount,
     formatDuration,
     formatOwed,
+    formatReference,
+    formatSpent,
+    formatThinkingLabel,
     formatTokens,
     monthKey,
     monthLabel,
     shapeUsage,
     shiftMonth,
+    thinkingTitle,
     type NamedNode,
     type UsageResponse,
     type UsageView,
@@ -130,15 +133,17 @@
             <span class="numbers-cell muted">
               <span>{row.calls} {row.calls === 1 ? 'call' : 'calls'}</span>
               <span>{formatTokens(row.promptTokens)} in / {formatTokens(row.completionTokens)} out</span>
-              {#if row.thinkingTokens > 0}<span>{formatTokens(row.thinkingTokens)} thinking</span>{/if}
+              {#if row.thinkingTokens > 0}<span title={thinkingTitle(row)}>{formatThinkingLabel(row)}</span>{/if}
               <span title={durationTitle(list.role)}>{formatDuration(row.durationS)} {durationLabel(list.role)}</span>
               {#if list.role === 'served'}
                 <span class="money">owed to this node {formatOwed(row.owed)}</span>
-                {#if row.costUsd > 0}<span>cost here ${formatAmount(row.costUsd)}</span>{/if}
+                {#if row.spent.length > 0}<span>cost here {formatOwed(row.spent)}</span>{/if}
+                {#if row.reference.length > 0}<span class="muted">{formatReference(row.reference)}</span>{/if}
               {:else if list.role === 'consumed'}
                 <span class="money">owed to the host {formatOwed(row.owed)}</span>
               {:else}
-                <span class="money">${formatAmount(row.costUsd)}</span>
+                <span class="money">{formatSpent(row.spent, row.free)}</span>
+                {#if row.reference.length > 0}<span class="muted">{formatReference(row.reference)}</span>{/if}
               {/if}
               {#if list.role !== 'consumed' && row.unpriced > 0}
                 <span>{row.unpriced} unpriced</span>

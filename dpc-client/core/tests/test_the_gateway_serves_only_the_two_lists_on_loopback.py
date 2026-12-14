@@ -47,9 +47,9 @@ INFERENCE_TIMEOUT_S = 0.2
 # What `[vision] max_image_size_mb` ships as, which is the cap the gateway
 # reads off the settings for an image at either door.
 MAX_IMAGE_MB = 5
-# What `LLMManager.lookup_context_window` would answer for the models below.
-# The vendor model is absent on purpose: that is the «unknown» the real
-# lookup answers None for, and the row must then carry no window at all.
+# What `LLMManager.alias_context_window` would answer for aliases of the models
+# below. The vendor model is absent on purpose: that is the «unknown» the real
+# reader answers None for, and the row must then carry no window at all.
 LOCAL_WINDOW = 32768
 CONTEXT_WINDOWS = {"qwen3:8b": LOCAL_WINDOW}
 
@@ -137,7 +137,7 @@ def _service(tmp_path: Path, compute: dict, *, providers=None, fail=None, finish
         firewall=ContextFirewall(rules),
         llm_manager=types.SimpleNamespace(providers=providers, query=query,
                                           query_messages=query_messages,
-                                          lookup_context_window=lambda model: CONTEXT_WINDOWS.get(model)),
+                                          alias_context_window=lambda alias: CONTEXT_WINDOWS.get(providers[alias].model)),
         p2p_manager=types.SimpleNamespace(node_id=NODE_ID),
         settings=types.SimpleNamespace(
             get_remote_inference_timeout=lambda: INFERENCE_TIMEOUT_S,
@@ -314,7 +314,7 @@ async def test_a_local_completion_is_openai_shaped_and_leaves_one_gateway_row(tm
         assert (row["alias"], row["model"]) == (LOCAL, "qwen3:8b")
         assert (row["prompt_tokens"], row["completion_tokens"], row["thinking_tokens"]) == (12, 5, None)
         assert row["counts_source"] == "ours"
-        assert (row["billing"], row["cost_usd"]) == ("subscription", 0.0)
+        assert (row["billing"], row["cost_amount"], row["cost_currency"]) == ("subscription", 0.0, None)
         assert body["id"] == "chatcmpl-" + row["request_id"]
 
 
@@ -326,7 +326,7 @@ def _spend(ledger, *, cost, started_at, caller=NODE_ID, caller_kind="gateway", a
         request_id=request_id, caller=caller, caller_kind=caller_kind, alias=alias,
         model="deepseek-v4-flash", route="local", prompt_tokens=1, completion_tokens=1,
         thinking_tokens=None, counts_source="ours", started_at=started_at, duration_s=0.1,
-        billing="pay_per_use", cost_usd=cost,
+        billing="pay_per_use", cost_amount=cost, cost_currency="USD", cost_basis="charged",
     ))
 
 
@@ -353,8 +353,8 @@ async def test_a_vendor_alias_over_its_daily_quota_is_429_and_under_it_the_row_a
         seeded = {"earlier-today", "a-peers", "yesterday"}
         (row,) = [r for r in ledger.rows() if r["request_id"] not in seeded]
         assert row["caller_kind"] == "gateway" and row["billing"] == "pay_per_use"
-        assert row["cost_usd"] > 0
-        assert ledger.spent_today(VENDOR, caller=NODE_ID, caller_kind="gateway") == pytest.approx(before + row["cost_usd"])
+        assert row["cost_amount"] > 0 and row["cost_currency"] == "USD"
+        assert ledger.spent_today(VENDOR, caller=NODE_ID, caller_kind="gateway") == pytest.approx(before + row["cost_amount"])
 
         _spend(ledger, cost=quota, started_at=now, request_id="the-rest-of-the-day")
         status, text = await _request(server, "POST", "/v1/chat/completions", key=key, body=_chat(VENDOR))
@@ -369,7 +369,7 @@ async def test_a_vendor_alias_this_node_cannot_price_is_503_unrated_before_anyth
     tmp_path, caplog,
 ):
     """The ceiling is counted from the rows, and a row for an alias no rate
-    table knows carries $0.00 — so `vendor_quotas` on it guards nothing at all
+    table knows carries no charged amount — so `vendor_quotas` on it guards nothing at all
     and the meter is absent rather than slow (Ark, 2026-09-14). `unrated` and
     503, not the ceiling's 429: a client that retries a 429 tomorrow finds the
     same missing rate, and only this node's owner can write one."""
@@ -405,7 +405,7 @@ async def test_a_priced_vendor_alias_under_its_ceiling_is_served(tmp_path):
 
         assert status == 200
         (row,) = list(ledger.rows())
-        assert row["alias"] == VENDOR and row["cost_usd"] > 0
+        assert row["alias"] == VENDOR and row["cost_amount"] > 0
 
 
 # --- (7) stream: true ---------------------------------------------------------------
@@ -479,6 +479,23 @@ async def test_an_alias_listed_but_not_loaded_keeps_the_door_shut_and_names_itse
             pass
 
     assert "gone" in str(refused.value) and "not loaded" in str(refused.value)
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_alias_answers_model_not_found_and_the_others_still_serve(tmp_path):
+    """Amended 2026-11-11: an alias whose provider left a loaded registry is
+    dropped from the lists; the door opens and answers 404 for it only."""
+    service = _service(tmp_path, {"enabled": True, "serving_local": [LOCAL, "gone"]})
+    async with _running(tmp_path, service) as (server, _ledger):
+        status, text = await _request(server, "POST", "/v1/chat/completions",
+                                      key=_key(tmp_path), body=_chat("gone"))
+        assert status == 404
+        error = json.loads(text)["error"]
+        assert error["code"] == "model_not_found" and "gone" in error["message"]
+        assert "absent from providers.json" in error["message"]
+        status, _ = await _request(server, "POST", "/v1/chat/completions",
+                                   key=_key(tmp_path), body=_chat(LOCAL))
+        assert status == 200
 
 
 @pytest.mark.asyncio
@@ -564,9 +581,10 @@ async def test_a_serving_list_refused_after_the_port_opened_is_503_and_leaves_a_
         key = _key(tmp_path)
         assert (await _request(server, "GET", "/v1/models", key=key))[0] == 200
 
-        # The registry loses an alias the serving list still names, which is
-        # what `classify_serving_lists` refuses — after the port is open.
-        service.llm_manager.providers.pop(LOCAL)
+        # The registry empties (a reload that read no providers), which is what
+        # `classify_serving_lists` still refuses — after the port is open. One
+        # alias leaving a loaded registry is dropped instead (2026-11-11).
+        service.llm_manager.providers.clear()
         with caplog.at_level(logging.ERROR, logger="dpc_client_core.gateway"):
             status, text = await _request(server, "GET", "/v1/models", key=key)
 

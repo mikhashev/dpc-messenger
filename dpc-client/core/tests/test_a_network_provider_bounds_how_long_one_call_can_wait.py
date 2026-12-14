@@ -32,7 +32,9 @@ import pytest
 from dpc_client_core.providers.base import (
     NETWORK_CONNECT_TIMEOUT,
     NETWORK_MAX_RETRIES,
+    NETWORK_POOL_TIMEOUT,
     NETWORK_READ_TIMEOUT,
+    NETWORK_WRITE_TIMEOUT,
     network_client_bounds,
 )
 
@@ -130,6 +132,104 @@ def test_the_local_providers_are_left_alone(monkeypatch):
         source = inspect.getsource(module)
         assert "timeout" in source, module.__name__
         assert "network_client_bounds" not in source, module.__name__
+
+
+def test_anthropic_provider_builds_timeout_with_its_own_sdk_class(monkeypatch):
+    """AnthropicProvider must pass its SDK's own Timeout class to network_client_bounds
+    so an httpx2-backed AsyncAnthropic does not reject an httpx.Timeout."""
+    monkeypatch.setenv("TEST_PROVIDER_KEY", "sk-not-a-real-key")
+    from dpc_client_core.providers import anthropic_provider
+
+    class _StrictSdkTimeout:
+        def __init__(self, *, connect, read, write, pool):
+            self.connect = connect
+            self.read = read
+            self.write = write
+            self.pool = pool
+
+    captured = {}
+
+    class _FakeAsyncAnthropic:
+        def __init__(self, *, api_key, timeout, max_retries):
+            if not isinstance(timeout, _StrictSdkTimeout):
+                raise TypeError(
+                    f"Invalid timeout: expected _StrictSdkTimeout, got {type(timeout).__name__}"
+                )
+            captured["api_key"] = api_key
+            captured["timeout"] = timeout
+            captured["max_retries"] = max_retries
+            self.timeout = timeout
+            self.max_retries = max_retries
+
+    monkeypatch.setattr(anthropic_provider, "AnthropicTimeout", _StrictSdkTimeout)
+    monkeypatch.setattr(anthropic_provider, "AsyncAnthropic", _FakeAsyncAnthropic)
+
+    provider = anthropic_provider.AnthropicProvider(
+        "t",
+        {
+            "api_key_env": "TEST_PROVIDER_KEY",
+            "model": "a-model",
+            "timeout_seconds": 42,
+            "connect_timeout_seconds": 3,
+            "write_timeout_seconds": 15,
+            "max_retries": 0,
+        },
+    )
+
+    assert isinstance(provider.client.timeout, _StrictSdkTimeout)
+    assert captured["timeout"] is provider.client.timeout
+    assert captured["timeout"].connect == 3.0
+    assert captured["timeout"].read == 42.0
+    assert captured["timeout"].write == 15.0
+    assert captured["timeout"].pool == NETWORK_POOL_TIMEOUT
+    assert captured["max_retries"] == 0
+
+
+def test_network_client_bounds_uses_custom_timeout_cls_for_valid_and_invalid_inputs():
+    """Custom timeout_cls handles valid overrides and invalid/non-positive fallbacks,
+    while omitting timeout_cls returns an httpx.Timeout."""
+    import httpx
+
+    class _CustomTimeout:
+        def __init__(self, *, connect, read, write, pool):
+            self.connect = connect
+            self.read = read
+            self.write = write
+            self.pool = pool
+
+    valid = network_client_bounds(
+        {
+            "timeout_seconds": 42,
+            "connect_timeout_seconds": 3,
+            "write_timeout_seconds": 15,
+            "max_retries": 2,
+        },
+        timeout_cls=_CustomTimeout,
+    )
+    assert isinstance(valid["timeout"], _CustomTimeout)
+    assert valid["timeout"].connect == 3.0
+    assert valid["timeout"].read == 42.0
+    assert valid["timeout"].write == 15.0
+    assert valid["timeout"].pool == NETWORK_POOL_TIMEOUT
+    assert valid["max_retries"] == 2
+
+    for bad in (0, -1, "bad", None):
+        fallback = network_client_bounds(
+            {
+                "timeout_seconds": bad,
+                "connect_timeout_seconds": bad,
+                "write_timeout_seconds": bad,
+            },
+            timeout_cls=_CustomTimeout,
+        )
+        assert isinstance(fallback["timeout"], _CustomTimeout), bad
+        assert fallback["timeout"].connect == NETWORK_CONNECT_TIMEOUT, bad
+        assert fallback["timeout"].read == NETWORK_READ_TIMEOUT, bad
+        assert fallback["timeout"].write == NETWORK_WRITE_TIMEOUT, bad
+        assert fallback["timeout"].pool == NETWORK_POOL_TIMEOUT, bad
+
+    default_bounds = network_client_bounds({})
+    assert isinstance(default_bounds["timeout"], httpx.Timeout)
 
 
 # --- The second layer, found in review the same day -------------------------
@@ -301,3 +401,94 @@ async def test_the_zai_loop_is_bounded_the_same_way(monkeypatch):
     assert clock.now <= provider.max_retry_seconds, (
         f"budget {provider.max_retry_seconds}s, left at {clock.now}s"
     )
+
+
+def _recording_anthropic_client(captured_calls: list[dict]):
+    """Build a fake AsyncAnthropic-like client that validates kwargs against AsyncMessages.create."""
+    import inspect
+    from types import SimpleNamespace
+    from anthropic.resources.messages.messages import AsyncMessages
+
+    sig = inspect.signature(AsyncMessages.create)
+
+    class _FakeMessages:
+        async def create(self, **kwargs):
+            sig.bind(None, **kwargs)
+            captured_calls.append(kwargs)
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="ok")],
+                usage=None,
+            )
+
+    return SimpleNamespace(messages=_FakeMessages())
+
+
+@pytest.mark.asyncio
+async def test_anthropic_generate_response_arguments_bind_real_sdk_signature(monkeypatch):
+    """AnthropicProvider.generate_response kwargs must bind AsyncMessages.create
+    and omit `temperature` (removed in anthropic>=2) for both plain and thinking calls."""
+    monkeypatch.setenv("TEST_PROVIDER_KEY", "sk-not-a-real-key")
+    from dpc_client_core.providers.anthropic_provider import AnthropicProvider
+
+    plain = AnthropicProvider(
+        "t",
+        {
+            "api_key_env": "TEST_PROVIDER_KEY",
+            "model": "claude-sonnet-4-5",
+            "temperature": 0.7,
+        },
+    )
+    thinking = AnthropicProvider(
+        "t-think",
+        {
+            "api_key_env": "TEST_PROVIDER_KEY",
+            "model": "claude-sonnet-4-5",
+            "temperature": 0.7,
+            "thinking": {"enabled": True, "budget_tokens": 2048},
+        },
+    )
+
+    plain_calls: list[dict] = []
+    thinking_calls: list[dict] = []
+    plain.client = _recording_anthropic_client(plain_calls)
+    thinking.client = _recording_anthropic_client(thinking_calls)
+
+    assert await plain.generate_response("hello", temperature=0.3) == "ok"
+    assert await thinking.generate_response("hello", temperature=0.3) == "ok"
+
+    assert len(plain_calls) == 1
+    assert "temperature" not in plain_calls[0]
+    assert "thinking" not in plain_calls[0]
+
+    assert len(thinking_calls) == 1
+    assert "temperature" not in thinking_calls[0]
+    assert thinking_calls[0]["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+
+
+@pytest.mark.asyncio
+async def test_anthropic_generate_with_vision_arguments_bind_real_sdk_signature(monkeypatch):
+    """AnthropicProvider.generate_with_vision kwargs must bind AsyncMessages.create
+    and omit `temperature` (removed in anthropic>=2)."""
+    monkeypatch.setenv("TEST_PROVIDER_KEY", "sk-not-a-real-key")
+    from dpc_client_core.providers.anthropic_provider import AnthropicProvider
+
+    provider = AnthropicProvider(
+        "t",
+        {
+            "api_key_env": "TEST_PROVIDER_KEY",
+            "model": "claude-sonnet-4-5",
+            "temperature": 0.7,
+        },
+    )
+    calls: list[dict] = []
+    provider.client = _recording_anthropic_client(calls)
+
+    result = await provider.generate_with_vision(
+        "describe",
+        [{"base64": "AQID", "mime_type": "image/png"}],
+        temperature=0.2,
+    )
+
+    assert result == "ok"
+    assert len(calls) == 1
+    assert "temperature" not in calls[0]

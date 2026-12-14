@@ -28,14 +28,21 @@ class MemoryConfig:
     # not decide how much memory an indexing pass needs. Changing it moves the vectors
     # of every document longer than the limit, so it wants a reindex, not a restart.
     max_tokens: int = 4096
-    # Where the embedding model runs. None keeps the automatic choice — cuda, then
-    # mps, then cpu — which is what every install had before this field existed.
-    # "cpu" is the reason it exists: the card this process shares is the binding
-    # constraint on the model the agents wait for, and embeddings are background
-    # work (indexing, Active Recall) whose latency nobody watches. The model is a
-    # per-process singleton, so the first agent to build it decides for all of
-    # them; a later disagreement is logged rather than silently honoured.
-    embedding_device: Optional[str] = None
+    # Where the embedding model runs is NOT here: the model is one per process, so
+    # its device belongs to the node — `[memory] embedding_device` in config.ini
+    # (memory.py, _resolve_embedding_device). The per-profile copies this field
+    # once held were migrated into config.ini once and retired; a hand-written
+    # `memory.embedding_device` left in a profile is dropped by from_dict and
+    # decides nothing.
+    # Who sees each layer, {"L5"|"L6"|"EXT": "private"|"shared"}; None or a missing key
+    # keeps agent.DEFAULT_LAYER_AUDIENCE. And the node_groups entry naming the owner's
+    # own nodes; None takes the node's (ADR-048 Amendment 2). ADR-048; read live by
+    # agent.DpcAgent.turn_audience and firewall.get_own_node_group.
+    layer_audience: Optional[dict] = None
+    own_node_group: Optional[str] = None
+    # The owner's turns see the group knowledge of the groups that list this agent
+    # (ADR-056 Decision 5); firewall.get_include_group_knowledge reads it live.
+    include_group_knowledge: bool = True
 
     @classmethod
     def from_dict(cls, data: dict) -> "MemoryConfig":

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { log } from '$lib/logger';
 
   // Detect if running in Tauri (check in onMount when window is ready)
   let isTauri = $state(false);
@@ -40,8 +41,13 @@
   interface VoicePlayerProps {
     audioUrl: string;
     filePath?: string;  // Local file path (for Tauri desktop app)
-    duration: number;
+    // Seconds; 0 or absent when the record knows no length (an audio file sent
+    // as a file): the audio element's loadedmetadata supplies it then.
+    duration?: number;
     timestamp?: string;
+    downloadName?: string;  // The download link's file name; a voice message's own otherwise
+    // A file attachment is already on disk with "Show in folder" beside it: no download link there.
+    showDownload?: boolean;
     compact?: boolean;
     transcription?: {  // v0.13.2+ auto-transcription
       text: string;
@@ -54,7 +60,11 @@
     showTranscriberName?: boolean;  // Whether to show who transcribed (v0.13.2+)
   }
 
-  let { audioUrl, filePath, duration, timestamp, compact = false, transcription, showTranscriberName = false }: VoicePlayerProps = $props();
+  let { audioUrl, filePath, duration = 0, timestamp, downloadName, showDownload = true, compact = false, transcription, showTranscriberName = false }: VoicePlayerProps = $props();
+
+  // The length the element reports once it has read the file's header.
+  let measuredDuration = $state(0);
+  let shownDuration = $derived(duration > 0 ? duration : measuredDuration);
 
   // Debug props immediately
   $effect(() => {
@@ -104,7 +114,7 @@
       if (conversationsIndex !== -1 && conversationsIndex + 3 < pathParts.length) {
         const peerId = pathParts[conversationsIndex + 1];
         const filename = pathParts[pathParts.length - 1];  // Last part is filename
-        const httpUrl = `http://localhost:9998/files/${peerId}/${filename}`;
+        const httpUrl = `http://localhost:9998/files/${encodeURIComponent(peerId)}/${encodeURIComponent(filename)}`;
         console.log(`[VoicePlayer] ✅ TAURI (Linux): Using HTTP file server: ${httpUrl}`);
         actualAudioUrl = httpUrl;
       } else {
@@ -135,7 +145,7 @@
     if (conversationsIndex !== -1 && conversationsIndex + 3 < pathParts.length) {
       const peerId = pathParts[conversationsIndex + 1];
       const filename = pathParts[pathParts.length - 1];  // Last part is filename
-      const httpUrl = `http://localhost:9998/files/${peerId}/${filename}`;
+      const httpUrl = `http://localhost:9998/files/${encodeURIComponent(peerId)}/${encodeURIComponent(filename)}`;
       console.log(`[VoicePlayer] ✅ BROWSER: Using HTTP file server: ${httpUrl}`);
       actualAudioUrl = httpUrl;
     } else {
@@ -150,8 +160,47 @@
     if (isPlaying) {
       audioElement.pause();
     } else {
-      audioElement.play();
+      // play() rejects (NotSupportedError, NotAllowedError, AbortError, ...); without
+      // a catch that was an unhandled rejection and no trace in ui.log.
+      audioElement.play().catch((e: unknown) => {
+        const err = e as { name?: string; message?: string } | null;
+        log.warn('voice', `play() rejected name=${err?.name ?? 'unknown'} message=${JSON.stringify(err?.message ?? String(e))} ${voiceSnapshot()}`);
+      });
     }
+  }
+
+  // Compact media diagnostics, to ui.log through the console relay (grep "[voice]").
+  // `timeupdate` is never logged; events that repeat are cut to one line per second per
+  // kind, seeks and errors always. Same shape as the `[music]` lines.
+  const voiceId = Math.random().toString(36).slice(2, 6);
+  const lastVoiceLog = new Map<string, { at: number; folded: number }>();
+  const VOICE_NEVER_FOLDED = new Set(['loadedmetadata', 'seeking', 'seeked', 'error', 'ended']);
+
+  function voiceSnapshot(): string {
+    const a = audioElement;
+    if (!a) return 'no-element';
+    const ranges = (r: TimeRanges) => {
+      try {
+        if (!r.length) return 'none';
+        return Array.from({ length: Math.min(r.length, 4) }, (_, i) => `${r.start(i).toFixed(1)}-${r.end(i).toFixed(1)}`).join(',');
+      } catch { return 'unreadable'; }
+    };
+    return `t=${a.currentTime.toFixed(2)} readyState=${a.readyState} networkState=${a.networkState} ` +
+      `buffered=${ranges(a.buffered)} seekable=${ranges(a.seekable)} paused=${a.paused}`;
+  }
+
+  function voiceLog(kind: string, extra = '') {
+    try {
+      let suffix = '';
+      if (!VOICE_NEVER_FOLDED.has(kind)) {
+        const now = Date.now();
+        const last = lastVoiceLog.get(kind);
+        if (last && now - last.at < 1000) { last.folded++; return; }
+        if (last?.folded) suffix = ` (+${last.folded} folded)`;
+        lastVoiceLog.set(kind, { at: now, folded: 0 });
+      }
+      log.debug('voice', `${kind} #${voiceId} ${extra}${extra ? ' ' : ''}${voiceSnapshot()}${suffix}`);
+    } catch { /* a log line never breaks playback */ }
   }
 
   function handleSeek(e: Event) {
@@ -202,16 +251,43 @@
       currentTime = 0;
     };
 
+    const handleDuration = () => {
+      const d = audioElement?.duration;
+      if (Number.isFinite(d) && d > 0) measuredDuration = d;
+    };
+
+    const diagnosticKinds = ['waiting', 'stalled', 'suspend', 'playing', 'play', 'pause', 'emptied', 'abort', 'seeking', 'seeked', 'ended'];
+    const diagnosticHandlers = diagnosticKinds.map((kind) => [kind, () => voiceLog(kind)] as const);
+    const handleLoadedMetadata = () => {
+      const d = audioElement?.duration;
+      voiceLog('loadedmetadata', `duration=${Number.isFinite(d) ? d.toFixed(2) : d}`);
+    };
+    const handleError = () => {
+      const a = audioElement;
+      if (!a || !a.getAttribute('src')) return;
+      voiceLog('error', `code=${a.error?.code ?? 'none'} message=${JSON.stringify(a.error?.message ?? '')}`);
+    };
+
     // Create audio element (initially without src)
     audioElement = new Audio();
     audioElement.volume = volume;
+    for (const [kind, h] of diagnosticHandlers) audioElement.addEventListener(kind, h);
+    audioElement.addEventListener('loadedmetadata', handleLoadedMetadata);
+    audioElement.addEventListener('error', handleError);
     audioElement.addEventListener('timeupdate', handleTimeUpdate);
     audioElement.addEventListener('play', handlePlay);
     audioElement.addEventListener('pause', handlePause);
     audioElement.addEventListener('ended', handleEnded);
+    audioElement.addEventListener('loadedmetadata', handleDuration);
+    audioElement.addEventListener('durationchange', handleDuration);
 
     return () => {
       if (audioElement) {
+        for (const [kind, h] of diagnosticHandlers) audioElement.removeEventListener(kind, h);
+        audioElement.removeEventListener('loadedmetadata', handleLoadedMetadata);
+        audioElement.removeEventListener('error', handleError);
+        audioElement.removeEventListener('loadedmetadata', handleDuration);
+        audioElement.removeEventListener('durationchange', handleDuration);
         audioElement.removeEventListener('timeupdate', handleTimeUpdate);
         audioElement.removeEventListener('play', handlePlay);
         audioElement.removeEventListener('pause', handlePause);
@@ -255,12 +331,12 @@
       <input
         type="range"
         min="0"
-        max={duration}
+        max={shownDuration}
         value={currentTime}
         oninput={handleSeek}
         class="progress-bar"
       />
-      <span class="time-total">{formatTime(duration)}</span>
+      <span class="time-total">{shownDuration > 0 ? formatTime(shownDuration) : '--:--'}</span>
     </div>
 
     <button
@@ -286,13 +362,13 @@
       />
     </div>
   {:else}
-    <span class="compact-duration">{formatTime(duration)}</span>
+    <span class="compact-duration">{shownDuration > 0 ? formatTime(shownDuration) : '--:--'}</span>
   {/if}
 
-  {#if !compact}
+  {#if !compact && showDownload}
     <a
       href={audioUrl}
-      download={timestamp ? `voice_${timestamp}.webm` : 'voice.webm'}
+      download={downloadName ?? (timestamp ? `voice_${timestamp}.webm` : 'voice.webm')}
       class="download-button"
       title="Download voice message"
     >

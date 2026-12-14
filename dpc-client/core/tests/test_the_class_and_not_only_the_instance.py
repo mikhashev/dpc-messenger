@@ -172,9 +172,11 @@ class TestABadEnvironmentVariableIsNotAnOutage:
         monkeypatch.setenv("DPC_SHELL_MEMORY_LIMIT_MB", "0")
         assert _read_memory_ceiling() == 0
 
-    def test_the_default_holds_when_nothing_is_set(self, monkeypatch):
+    def test_the_default_holds_when_nothing_is_set(self, monkeypatch, tmp_path):
         from dpc_client_core.dpc_agent.tools.shell import _read_memory_ceiling
         monkeypatch.delenv("DPC_SHELL_MEMORY_LIMIT_MB", raising=False)
+        monkeypatch.delenv("DPC_SYSTEM_SHELL_MEMORY_LIMIT_MB", raising=False)
+        monkeypatch.setenv("DPC_HOME", str(tmp_path))  # no config.ini there
         assert _read_memory_ceiling() == 8192
 
 
@@ -188,14 +190,10 @@ class TestTheAgentIsToldWhyItsCommandDied:
 
     def test_the_timeout_branch_reports_the_ceiling_when_the_ceiling_killed_it(self, monkeypatch):
         from dpc_client_core.dpc_agent.tools import shell as shell_tool
+        from tests.bounded_allocator import hungry_grandchild
 
         monkeypatch.setattr(shell_tool, "_MEMORY_CEILING_MB", 200)
-        hungry = (
-            'python -c "import subprocess, sys, time; '
-            "subprocess.Popen([sys.executable, '-c', "
-            "'import time\\nb=[]\\nwhile True:\\n    b.append(bytearray(20*1024*1024))\\n    time.sleep(0.2)']); "
-            'time.sleep(300)"'
-        )
+        hungry = hungry_grandchild()
         # Make every kill fail, so the watcher fires, nothing dies, and the
         # command runs into its own timeout — the shape the report was wrong for.
         monkeypatch.setattr(shell_tool, "_kill_process_tree",
@@ -255,5 +253,6 @@ class TestTheKillReportsWhatItActuallyDid:
         process = types.SimpleNamespace(pid=4242, kill=lambda: None)
 
         assert shell_tool._kill_process_tree(process) == (
-            "the command and its descendants were killed"
+            "the command and the descendants its parent links reach were killed; "
+            "one whose parent had already exited may survive"
         )

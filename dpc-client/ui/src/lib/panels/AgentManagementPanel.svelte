@@ -161,9 +161,11 @@
   export async function handleLinkAgentTelegram(agentId: string, config: {
     bot_token: string;
     chat_ids: string[];
+    owner_user_id?: string | null;
     event_filter?: string[];
     max_events_per_minute?: number;
     cooldown_seconds?: number;
+    burst_quiet_seconds?: number;
     transcription_enabled?: boolean;
     unified_conversation?: boolean;
   }) {
@@ -174,9 +176,12 @@
         agent_id: agentId,
         bot_token: config.bot_token,
         chat_ids: config.chat_ids,
+        // Empty is null: no Telegram turn is the owner's (the backend checks digits again).
+        owner_user_id: config.owner_user_id ?? null,
         event_filter: config.event_filter,
         max_events_per_minute: config.max_events_per_minute || 20,
         cooldown_seconds: config.cooldown_seconds || 3.0,
+        burst_quiet_seconds: config.burst_quiet_seconds,
         transcription_enabled: config.transcription_enabled !== false,
         unified_conversation: config.unified_conversation === true,
       });

@@ -65,7 +65,7 @@ uv run pytest --cov=dpc_client_core
 
 | File | Purpose |
 |------|---------|
-| [`dpc_client_core/llm_manager.py`](dpc_client_core/llm_manager.py) | Provider registry — routes to the implementations in `providers/`; tested against Ollama, Anthropic and DeepSeek |
+| [`dpc_client_core/llm_manager.py`](dpc_client_core/llm_manager.py) | Provider registry — routes to the implementations in `providers/` (local: `llama-server` and Strata, which DPC supervises, and Ollama; remote: Anthropic, DeepSeek and others) |
 | [`dpc_client_core/providers/`](dpc_client_core/providers/) | Per-provider implementations |
 | [`dpc_client_core/firewall.py`](dpc_client_core/firewall.py) | Context access control (the single gate between agent/peer requests and personal data) |
 | [`dpc_client_core/conversation_monitor.py`](dpc_client_core/conversation_monitor.py) | Knowledge-commit proposal pipeline |
@@ -80,7 +80,7 @@ archive, messaging) and the runtime list is available inside the agent
 via `list_my_tools`.
 
 For the full agent guide (identity files, skills, scheduling,
-evolution, Telegram linking): [`../../docs/agent/DPC_AGENT_GUIDE.md`](../../docs/DPC_AGENT_GUIDE.md).
+evolution, Telegram linking): [`../../docs/agent/DPC_AGENT_GUIDE.md`](../../docs/agent/DPC_AGENT_GUIDE.md).
 
 ### Federation Hub client (optional)
 
@@ -114,6 +114,6 @@ Full reference: [`../../docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md).
 ## Related
 
 - [`../../README.md`](../../README.md) — project overview
-- [`../../docs/agent/DPC_AGENT_GUIDE.md`](../../docs/DPC_AGENT_GUIDE.md) — agent usage and tools
+- [`../../docs/agent/DPC_AGENT_GUIDE.md`](../../docs/agent/DPC_AGENT_GUIDE.md) — agent usage and tools
 - [`../../docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md) — configuration reference
 - [`../../specs/dptp_v1.md`](../../specs/dptp_v1.md) — wire protocol spec

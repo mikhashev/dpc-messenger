@@ -6,8 +6,10 @@ Coordinates multi-party approval with devil's advocate mechanism.
 """
 
 import asyncio
+import json
 import logging
 import random
+from pathlib import Path
 from typing import List, Dict, Optional, Callable, Any
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone, timedelta
@@ -18,6 +20,8 @@ from dpc_protocol.knowledge_commit import (
     KnowledgeCommit
 )
 from dpc_protocol.pcm_core import PCMCore, PersonalContext
+
+from .action_ledger import record_and_log
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +34,10 @@ class VotingSession:
     required_dissenter: Optional[str] = None
     deadline: Optional[datetime] = None
     status: str = "voting"  # voting, approved, rejected, timeout
+    # The peer that handed us this proposal; None when this node proposed it.
+    # Decides whose commit an approval makes (_finalize_vote) and whether this
+    # node may revise it (KnowledgeService._agent_auto_revise_proposal).
+    received_from: Optional[str] = None
 
     def __post_init__(self):
         if self.votes is None:
@@ -37,6 +45,121 @@ class VotingSession:
 
 
 VOTE_VALUES = ("approve", "reject", "request_changes", "abstain")
+
+# The `origin` of a commit this node minted from a proposal a peer made: the
+# hash is computed here (every participant computes the same one), but the
+# author is the proposer, not this node, and the record says so.
+PEER_PROPOSAL_ORIGIN = "peer_proposal"
+
+# What a finalize ends in (_build_result_payload), and so all a peer's result may say.
+RESULT_OUTCOMES = ("approved", "rejected", "revision_needed", "timeout")
+
+
+# --- group knowledge (ADR-056) ---------------------------------------------
+
+def is_group_commit(conversation_id: Any) -> bool:
+    """A commit approved in a group chat: written beside the group's history."""
+    return isinstance(conversation_id, str) and conversation_id.startswith("group-")
+
+
+def _dpc_home() -> Path:
+    """The home `~/.dpc/knowledge` is resolved against, so the owner's folder and a
+    group's folder never sit under two different homes (tests patch this one)."""
+    from dpc_protocol import markdown_manager as _mm
+    from dpc_protocol.paths import resolve_module_home
+    return resolve_module_home(_mm.DPC_HOME_DIR, _mm._INITIAL_DPC_HOME)
+
+
+def group_knowledge_dir(group_id: str) -> Path:
+    """`<conversations>/<store dir>/knowledge`; ValueError for an unsafe id."""
+    from . import conversation_paths
+    return conversation_paths.group_knowledge_dir(_dpc_home() / "conversations", group_id)
+
+
+def find_commit_file(folder: Path, commit_id: str) -> Optional[Path]:
+    """The `<topic>_<commit_id>.md` in `folder`, matched by name rather than by a
+    glob, so a commit id carrying glob characters cannot match another file."""
+    if not commit_id or not folder.is_dir():
+        return None
+    suffix = f"_{commit_id}.md"
+    for path in sorted(folder.iterdir()):
+        if path.name.endswith(suffix) and path.is_file():
+            return path
+    return None
+
+
+def _instant(value: Any) -> datetime:
+    """A frontmatter timestamp as an aware datetime; a re-rendered file holds
+    `2026-12-08 10:00:00+00:00`, a fresh one `2026-12-08T10:00:00+00:00`."""
+    if isinstance(value, datetime):
+        moment = value
+    else:
+        try:
+            moment = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        except ValueError:
+            return datetime.min.replace(tzinfo=timezone.utc)
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def folder_commits(folder: Path) -> List[Dict[str, Any]]:
+    """`{commit_id, topic, timestamp}` of every commit file in `folder`.
+
+    Read with the line parser of `commit_integrity`, which survives a topic
+    holding `: ` that a YAML parser refuses."""
+    from dpc_protocol.commit_integrity import parse_markdown_with_frontmatter
+    found: List[Dict[str, Any]] = []
+    if not folder.is_dir():
+        return found
+    for path in sorted(folder.glob("*_commit-*.md")):
+        try:
+            frontmatter, _ = parse_markdown_with_frontmatter(path)
+        except Exception as e:
+            logger.warning("Group knowledge file %s could not be read: %s", path.name, e)
+            continue
+        commit_id = frontmatter.get("commit_id")
+        if not commit_id:
+            continue
+        found.append({
+            "commit_id": str(commit_id),
+            "topic": str(frontmatter.get("topic", "")),
+            "timestamp": _instant(frontmatter.get("timestamp", "")),
+        })
+    return found
+
+
+def newest_commit_id(folder: Path) -> Optional[str]:
+    """The parent of the next commit in `folder`: ordered by (timestamp, commit_id),
+    so a tie on the timestamp is decided the same way on every node."""
+    commits = folder_commits(folder)
+    if not commits:
+        return None
+    return max(commits, key=lambda c: (c["timestamp"], c["commit_id"]))["commit_id"]
+
+
+def group_block(store_dir: Path, group_id: str) -> Optional[Dict[str, Any]]:
+    """`{group_id, members, version}` from this node's `metadata.json` of the group,
+    or None when it holds none."""
+    try:
+        data = json.loads((store_dir / "metadata.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        logger.warning("Group %s: no readable metadata.json for the commit's group block (%s)",
+                       group_id, e)
+        return None
+    if not isinstance(data, dict):
+        logger.warning("Group %s: metadata.json is not an object; no group block", group_id)
+        return None
+    members = data.get("members")
+    if not isinstance(members, list):
+        members = []
+    try:
+        version = int(data.get("version", 1))
+    except (TypeError, ValueError):
+        version = 1
+    return {
+        "group_id": str(data.get("group_id") or group_id),
+        "members": [str(m) for m in members],
+        "version": version,
+    }
 
 
 def _everyone_answered(session) -> bool:
@@ -94,6 +217,13 @@ class ConsensusManager:
         self.on_commit_apply_failed: Optional[Callable] = None  # Called when _apply_commit fails (disk error etc); arg: (commit, error_msg)
         self.on_apply_retransmit: Optional[Callable] = None  # Called when the ACK window closes on a silent participant; args: (commit, node_ids)
 
+        # (conversation_id, sender_node_id) -> the voters of that chat as this
+        # node knows them, or None when this node and the sender do not share
+        # it. Not set means no peer proposal is accepted (fail closed): the
+        # roster a proposal carries is written by its sender, and trusting it
+        # let one peer be the whole electorate on this node.
+        self.peer_proposal_roster: Optional[Callable[[str, str], Optional[List[str]]]] = None
+
         # Tracks which nodes confirmed successful apply per commit_id (Gap 3 observability)
         self.commit_acks: Dict[str, set] = {}  # commit_id -> set of node_ids that sent COMMIT_ACK
 
@@ -128,7 +258,16 @@ class ConsensusManager:
         # Anchor parent commit to proposer's current HEAD so all nodes hash identically.
         # Without this, each node sets parent_commit_id from its own local state at apply
         # time, causing divergent commit_id values for the same logical commit.
-        if proposal.parent_commit_id is None:
+        if proposal.parent_commit_id is None and is_group_commit(proposal.conversation_id):
+            # ADR-056: a group chains in its own folder, never through personal.json,
+            # so one group's commit is never another group's parent.
+            try:
+                proposal.parent_commit_id = newest_commit_id(
+                    group_knowledge_dir(proposal.conversation_id))
+            except ValueError as e:
+                logger.warning("Proposal %s: no parent read for group %r: %s",
+                               proposal.proposal_id, proposal.conversation_id, e)
+        elif proposal.parent_commit_id is None:
             try:
                 context = self.pcm_core.load_context()
                 proposal.parent_commit_id = context.last_commit_id
@@ -154,6 +293,20 @@ class ConsensusManager:
             'command': 'PROPOSE_KNOWLEDGE_COMMIT',
             'payload': proposal.to_dict()
         })
+
+        record_and_log(
+            logger,
+            who=self.node_id or "local",
+            surface="p2p",
+            action="propose_commit",
+            target=proposal.proposal_id,
+            correlation_id=proposal.proposal_id,
+            outcome="ok",
+            meta={
+                "participants_count": len(proposal.participants),
+                "required_dissenter": proposal.required_dissenter,
+            },
+        )
 
         # Start deadline timer
         asyncio.create_task(self._handle_vote_deadline(proposal.proposal_id))
@@ -211,6 +364,16 @@ class ConsensusManager:
 
         # Record vote
         session.votes[self.node_id] = vote_obj
+        record_and_log(
+            logger,
+            who=self.node_id or "local",
+            surface="p2p",
+            action="cast_vote",
+            target=proposal_id,
+            correlation_id=proposal_id,
+            outcome="ok",
+            meta={"vote": vote, "is_required_dissent": is_required_dissent},
+        )
 
         # Broadcast vote if function provided. Signed and carrying its own
         # conversation, for the reasons VOTE_NEW_SESSION is: the vote is relayed
@@ -320,24 +483,41 @@ class ConsensusManager:
     async def receive_vote(
         self,
         vote: CommitVote
-    ) -> None:
+    ) -> bool:
         """Receive vote from peer
 
         Args:
             vote: CommitVote object from peer
+
+        Returns:
+            True when the vote entered the tally and changed it; False when it
+            was dropped (unknown proposal, session not voting, voter outside
+            the roster) or repeated an identical verdict already held.
         """
         proposal_id = vote.proposal_id
 
         if proposal_id not in self.sessions:
             logger.warning("Received vote for unknown proposal %s", proposal_id)
-            return
+            return False
 
         session = self.sessions[proposal_id]
 
         if session.status not in ("voting",):
             logger.debug("receive_vote: session %s is in status '%s', ignoring late vote from %s",
                          proposal_id, session.status, vote.voter_node_id)
-            return
+            return False
+
+        roster = set(session.proposal.participants or ())
+        previous = session.votes.get(vote.voter_node_id)
+        counted = True
+        if roster and vote.voter_node_id not in roster:
+            counted = False
+            logger.info("Not counting vote by %s on %s: not a participant",
+                        str(vote.voter_node_id)[:20], str(proposal_id)[:8])
+        elif previous is not None and previous.vote == vote.vote:
+            counted = False
+            logger.debug("Not counting vote by %s on %s: duplicate %s",
+                         str(vote.voter_node_id)[:20], str(proposal_id)[:8], vote.vote)
 
         # Record vote
         session.votes[vote.voter_node_id] = vote
@@ -350,6 +530,21 @@ class ConsensusManager:
         # Trigger callback
         if self.on_vote_received:
             await self.on_vote_received(vote)
+
+        return counted
+
+    def vote_tally(self, proposal_id: str) -> tuple:
+        """(votes from participants, participants) for a session, for log lines.
+
+        A proposal that named nobody has no roster: the pair is (votes, 0), and a
+        caller says "no roster" rather than a fraction of nothing."""
+        session = self.sessions.get(proposal_id)
+        if session is None:
+            return (0, 0)
+        roster = set(session.proposal.participants or ())
+        if not roster:
+            return (len(session.votes), 0)
+        return (sum(1 for n in session.votes if n in roster), len(roster))
 
     async def _finalize_vote(self, session: VotingSession) -> None:
         """Finalize voting and determine outcome
@@ -394,7 +589,7 @@ class ConsensusManager:
         total_votes = len(votes)
         # Participants, not votes cast: otherwise the group shrinks to whoever
         # answered and one voice becomes unanimity.
-        participant_count = len(proposal.participants) or total_votes
+        participant_count = len(proposal.participants)
         approval_rate = approve_count / participant_count if participant_count else 0
 
         # No votes cast (timeout with no user action) — expire, don't treat as request_changes
@@ -422,10 +617,16 @@ class ConsensusManager:
         if deadline_fired:
             session.status = "timeout"
             proposal.status = "timeout"
-            logger.info(
-                "Proposal %s reached its deadline with %d of %d participants answered — "
-                "not approved", proposal.proposal_id, total_votes, participant_count,
-            )
+            if participant_count:
+                logger.info(
+                    "Proposal %s reached its deadline with %d of %d participants answered — "
+                    "not approved", proposal.proposal_id, total_votes, participant_count,
+                )
+            else:
+                logger.info(
+                    "Proposal %s reached its deadline with %d vote(s), no roster — "
+                    "not approved", proposal.proposal_id, total_votes,
+                )
             if self.on_commit_rejected:
                 await self.on_commit_rejected(proposal, votes)
         elif approval_rate >= self.consensus_threshold:
@@ -433,15 +634,26 @@ class ConsensusManager:
             session.status = "approved"
             proposal.status = "approved"
 
+            # A proposal that names nobody (reachable only at a threshold of 0)
+            # has no "of N" and nobody to be unanimous among. "majority" because
+            # KnowledgeCommit.consensus_type declares only unanimous / majority /
+            # disputed; the description is what says there was no roster.
+            if participant_count:
+                description = f"Approved by {approve_count}/{participant_count} participants"
+                consensus_type = "unanimous" if approve_count == participant_count else "majority"
+            else:
+                description = f"Approved by {approve_count} votes, no roster"
+                consensus_type = "majority"
+
             # Create finalized commit
             commit = KnowledgeCommit(
                 summary=proposal.summary,
-                description=f"Approved by {approve_count}/{participant_count} participants",
+                description=description,
                 topic=proposal.topic,
                 entries=proposal.entries,
                 conversation_id=proposal.conversation_id,
                 participants=proposal.participants,
-                consensus_type="unanimous" if approve_count == participant_count else "majority",
+                consensus_type=consensus_type,
                 approved_by=[nid for nid, v in votes.items() if v.vote == "approve"],
                 rejected_by=[nid for nid, v in votes.items() if v.vote == "reject"],
                 vote_comments={nid: v.comment for nid, v in votes.items() if v.comment},
@@ -465,8 +677,19 @@ class ConsensusManager:
                 timestamp=proposal.timestamp,
             )
 
-            # Apply commit to local context; only fire success callbacks if write succeeded
-            apply_ok = await self._apply_commit(commit)
+            # Apply commit to local context; only fire success callbacks if write succeeded.
+            # A peer's proposal is the peer's commit: this node computes the
+            # same hash but neither authored it nor, unless it voted, judged it.
+            received_from = getattr(session, "received_from", None)
+            if received_from is None:
+                apply_ok = await self._apply_commit(commit)
+            else:
+                own_vote = votes.get(self.node_id)
+                apply_ok = await self._apply_commit(
+                    commit,
+                    origin=PEER_PROPOSAL_ORIGIN,
+                    judged_here=own_vote is not None and own_vote.vote != "abstain",
+                )
 
             if not apply_ok:
                 # Disk write failed — mark session as failed so peers can detect missing ACK,
@@ -572,14 +795,18 @@ class ConsensusManager:
     ) -> bool:
         """Apply approved commit to local PCM; False on any error.
 
-        `origin` is "local" or the verdict `verify_provenance()` gave a received
-        commit: one from elsewhere keeps the hash it arrived with, and only a
-        hash we could check is signed with our key (ADR-036 §4).
+        `origin` is "local" (a proposal this node made), PEER_PROPOSAL_ORIGIN (a
+        peer's proposal this node counted to approval itself), or the verdict
+        `verify_provenance()` gave a received commit: one from elsewhere keeps
+        the hash it arrived with, and only a hash we could check is signed with
+        our key (ADR-036 §4). A commit minted here from a peer's proposal hashes
+        itself like a local one but is recorded as the proposer's.
         """
+        minted_here = origin in ("local", PEER_PROPOSAL_ORIGIN)
         # A signature is a judgement, not a delivery receipt: a node that could
         # not read the text the knowledge came from applies it and says so,
         # rather than vouching for it.
-        attested = origin in ("local", "verified") and judged_here
+        attested = (minted_here or origin == "verified") and judged_here
         if not judged_here:
             logger.info(
                 "Applying commit %s without signing it: this node did not judge the proposal",
@@ -590,17 +817,34 @@ class ConsensusManager:
             from dpc_protocol.crypto import load_identity
             from cryptography.hazmat.primitives import serialization
 
-            # Load current context
-            context = self.pcm_core.load_context()
+            # ADR-056: a group commit lives in the group's folder and leaves
+            # personal.json alone; resolved first, so an unsafe id writes nothing.
+            group_dir = None
+            if is_group_commit(commit.conversation_id):
+                try:
+                    group_dir = group_knowledge_dir(commit.conversation_id)
+                except ValueError as e:
+                    logger.warning(
+                        "Group commit %s (proposal %s, topic %r) not written: %s",
+                        commit.commit_id, commit.proposal_id, commit.topic, e,
+                    )
+                    if self.on_commit_apply_failed:
+                        await self.on_commit_apply_failed(commit, str(e))
+                    return False
+
+            # personal.json is read for a 1:1, agent, local_ai or Telegram commit only.
+            context = None if group_dir is not None else self.pcm_core.load_context()
 
             # 1. parent_commit_id is already set from the proposal (anchored by the proposer
             # at propose time so all nodes compute the same commit_hash). Only fall back to
-            # local context.last_commit_id if the proposal pre-dates this fix.
-            if commit.parent_commit_id is None and origin == "local":
+            # local context.last_commit_id if the proposal pre-dates this fix. A group commit
+            # has no fallback: None there is the proposer's "first in this group", and a
+            # parent filled in here would mint a commit id nobody else holds.
+            if commit.parent_commit_id is None and minted_here and context is not None:
                 commit.parent_commit_id = context.last_commit_id
 
             # 2. Compute hash-based commit ID
-            if origin == "local":
+            if minted_here:
                 commit.compute_hash()  # Sets commit_hash and commit_id
                 logger.info("Created commit %s (hash: %s...)", commit.commit_id, commit.commit_hash[:16])
             else:
@@ -608,6 +852,21 @@ class ConsensusManager:
                     "Applying %s commit %s (hash: %s...) as received",
                     origin, commit.commit_id, (commit.commit_hash or "")[:16],
                 )
+
+            # A commit is written once. The same proposal counted again (a
+            # replayed proposal, a session revived after it closed) mints the
+            # same id, and applying it twice would duplicate the topic's entries.
+            if group_dir is not None:
+                already = find_commit_file(group_dir, commit.commit_id) is not None
+            else:
+                already = any(e.get('commit_id') == commit.commit_id
+                              for e in (context.commit_history or []))
+            if already:
+                logger.warning(
+                    "Commit %s is already applied here — not applying it again",
+                    commit.commit_id,
+                )
+                return True
 
             # 3. Sign commit with our private key
             node_id, key_path, cert_path = load_identity()
@@ -625,8 +884,14 @@ class ConsensusManager:
 
             # 4. Add or update topic
             topic_name = commit.topic
+            from dpc_protocol.pcm_core import Topic
 
-            if topic_name in context.knowledge:
+            if group_dir is not None:
+                # The topic's version counts this group's commits of that topic only.
+                same_topic = sum(1 for c in folder_commits(group_dir) if c["topic"] == topic_name)
+                topic = Topic(summary=commit.summary, entries=commit.entries,
+                              version=same_topic + 1)
+            elif topic_name in context.knowledge:
                 # Update existing topic
                 topic = context.knowledge[topic_name]
                 topic.entries.extend(commit.entries)
@@ -634,39 +899,41 @@ class ConsensusManager:
                 topic.last_modified = datetime.now(timezone.utc).isoformat()
             else:
                 # Create new topic
-                from dpc_protocol.pcm_core import Topic
                 context.knowledge[topic_name] = Topic(
                     summary=commit.summary,
                     entries=commit.entries,
                     version=1
                 )
 
-            topic = context.knowledge[topic_name]
+            if group_dir is None:
+                topic = context.knowledge[topic_name]
 
-            # 5. Update context metadata
-            context.version += 1
-            context.last_commit_id = commit.commit_id
-            context.last_commit_message = commit.summary
-            context.last_commit_timestamp = commit.timestamp
+                # 5. Update context metadata
+                context.version += 1
+                context.last_commit_id = commit.commit_id
+                context.last_commit_message = commit.summary
+                context.last_commit_timestamp = commit.timestamp
 
-            # 6. Add to commit history with cryptographic fields and parent tracking
-            context.commit_history.append({
-                'commit_id': commit.commit_id,
-                'commit_hash': commit.commit_hash,
-                'parent_commit_id': commit.parent_commit_id,  # Track commit ancestry
-                'timestamp': commit.timestamp,
-                'message': commit.summary,
-                'participants': commit.participants,
-                'consensus': commit.consensus_type,
-                'approved_by': commit.approved_by,
-                'signatures': commit.signatures,
-                'provenance': origin
-            })
+                # 6. Add to commit history with cryptographic fields and parent tracking
+                context.commit_history.append({
+                    'commit_id': commit.commit_id,
+                    'commit_hash': commit.commit_hash,
+                    'parent_commit_id': commit.parent_commit_id,  # Track commit ancestry
+                    'timestamp': commit.timestamp,
+                    'message': commit.summary,
+                    'participants': commit.participants,
+                    'consensus': commit.consensus_type,
+                    'approved_by': commit.approved_by,
+                    'signatures': commit.signatures,
+                    'provenance': origin
+                })
 
             # 7. Create versioned markdown file with frontmatter
             from dpc_protocol.markdown_manager import MarkdownKnowledgeManager
 
-            markdown_manager = MarkdownKnowledgeManager()
+            # Built on the group's folder for a group commit, so ~/.dpc/knowledge is
+            # neither created nor touched by it.
+            markdown_manager = MarkdownKnowledgeManager(group_dir)
 
             # Compute content hash for markdown
             markdown_content = markdown_manager.topic_to_markdown_content(topic)
@@ -698,6 +965,9 @@ class ConsensusManager:
                 'author': node_id if origin == "local" else (commit.proposed_by or "peer"),
                 'provenance': origin,
                 'verified_by_this_node': bool(judged_here),
+                # ADR-056 Decision 3: where the commit came from. Neither key enters
+                # compute_canonical_json, so the commit hash does not move.
+                'conversation_id': commit.conversation_id or "",
                 'participants': commit.participants,
                 'approved_by': commit.approved_by,
                 'rejected_by': commit.rejected_by,
@@ -711,6 +981,10 @@ class ConsensusManager:
                 'extraction_model': commit.extraction_model or "unknown",
                 'extraction_host': commit.extraction_host or "unknown"
             }
+            if group_dir is not None:
+                block = group_block(group_dir.parent, commit.conversation_id)
+                if block is not None:
+                    frontmatter['group'] = block
 
             markdown_manager.write_markdown_with_frontmatter(
                 markdown_path,
@@ -718,13 +992,14 @@ class ConsensusManager:
                 markdown_content
             )
 
-            # Update topic reference
-            topic.markdown_file = f"knowledge/{markdown_filename}"
-            topic.commit_id = commit.commit_id
-            topic.entries = []  # Clear entries (markdown is source of truth)
+            if group_dir is None:
+                # Update topic reference
+                topic.markdown_file = f"knowledge/{markdown_filename}"
+                topic.commit_id = commit.commit_id
+                topic.entries = []  # Clear entries (markdown is source of truth)
 
-            # 8. Save context
-            self.pcm_core.save_context(context)
+                # 8. Save context
+                self.pcm_core.save_context(context)
 
             logger.info("Applied commit: %s", commit.commit_id)
             logger.info("   Topic: %s", topic_name)
@@ -759,7 +1034,8 @@ class ConsensusManager:
         commit_id: str,
         commit_hash: str,
         signer_node_id: str,
-        signature_b64: str
+        signature_b64: str,
+        conversation_id: Optional[str] = None,
     ) -> bool:
         """Record a peer's signature for an already-applied commit.
 
@@ -771,6 +1047,9 @@ class ConsensusManager:
             commit_hash: Hash the signature was made over (must match frontmatter).
             signer_node_id: Node that produced the signature.
             signature_b64: Base64-encoded RSA-PSS signature.
+            conversation_id: The commit's chat, when the sender names it (ADR-056
+                Decision 8): a group commit is looked for in that group's folder.
+                Absent (an older peer), ~/.dpc/knowledge is searched as before.
 
         Returns:
             True if signature was valid and stored, False otherwise.
@@ -794,13 +1073,35 @@ class ConsensusManager:
             )
 
         # Locate the markdown file (filename: {topic}_{commit_id}.md)
-        markdown_manager = MarkdownKnowledgeManager()
-        candidates = list(markdown_manager.knowledge_dir.glob(f"*_{commit_id}.md"))
-        if not candidates:
-            logger.debug("record_commit_signature: no markdown file found for commit %s", commit_id[:12])
+        if is_group_commit(conversation_id):
+            try:
+                folder = group_knowledge_dir(conversation_id)
+            except ValueError as e:
+                logger.warning("COMMIT_SIGNED from %s for commit %s not recorded: %s",
+                               signer_node_id, commit_id[:12], e)
+                return False
+            if not folder.is_dir():
+                logger.debug("record_commit_signature: group %s holds no knowledge folder",
+                             conversation_id)
+                return False
+            markdown_manager = MarkdownKnowledgeManager(folder)
+        else:
+            markdown_manager = MarkdownKnowledgeManager()
+        markdown_path = find_commit_file(markdown_manager.knowledge_dir, commit_id)
+        if markdown_path is None:
+            if conversation_id is None:
+                # A sender that names no chat is on a build before ADR-056: a group
+                # commit it signed is in that group's folder here, so the signature
+                # is lost. Said, so the owner learns a node needs updating.
+                logger.warning(
+                    "COMMIT_SIGNED from %s for commit %s names no chat and ~/.dpc/knowledge "
+                    "holds no such commit: a node on a build before group knowledge "
+                    "(ADR-056) signing a group commit? The signature is not recorded; "
+                    "update every node of the group", signer_node_id, commit_id[:12])
+            else:
+                logger.debug("record_commit_signature: no markdown file found for commit %s",
+                             commit_id[:12])
             return False
-
-        markdown_path = candidates[0]
 
         try:
             frontmatter, content = markdown_manager.parse_markdown_with_frontmatter(markdown_path)
@@ -808,8 +1109,15 @@ class ConsensusManager:
             # Confirm commit_hash matches what's in the file
             # str(): yaml turns an all-digit hash into an integer, and comparing
             # that against the received string always mismatches (see S61).
-            stored_hash = str(frontmatter.get('commit_hash', ''))
-            if stored_hash and stored_hash != commit_hash:
+            stored_hash = str(frontmatter.get('commit_hash') or '')
+            if not stored_hash:
+                # An unreadable frontmatter parses as {}: rewriting the file from it
+                # would keep only `signatures:` and drop the commit's identity.
+                logger.warning(
+                    "record_commit_signature: %s holds no readable commit_hash; the "
+                    "signature from %s is not recorded", markdown_path.name, signer_node_id)
+                return False
+            if stored_hash != commit_hash:
                 logger.warning(
                     "record_commit_signature: commit_hash mismatch for %s (stored=%s, received=%s)",
                     commit_id[:12], stored_hash[:12], commit_hash[:12]
@@ -852,7 +1160,7 @@ class ConsensusManager:
 
         logger.info(
             "COMMIT_ACK from %s for commit %s (%d/%d participants confirmed)",
-            ack_node_id[:20], commit_id[:12], len(acked), len(expected)
+            ack_node_id, commit_id[:12], len(acked), len(expected)
         )
 
         if expected and expected.issubset(acked):
@@ -990,22 +1298,84 @@ class ConsensusManager:
 
         return len(to_remove)
 
-    async def handle_proposal_message(self, sender_node_id: str, payload: Dict[str, Any]) -> None:
+    async def handle_proposal_message(self, sender_node_id: str, payload: Dict[str, Any]) -> bool:
         """Handle PROPOSE_KNOWLEDGE_COMMIT message from peer
 
+        Accepted only for a chat this node shares with the sender
+        (`peer_proposal_roster`), and counted against that chat's roster as this
+        node knows it. A proposal whose own roster names other voters is
+        refused rather than corrected: participants are part of the commit
+        hash, so a corrected roster would mint a commit nobody else holds.
+
         Args:
-            sender_node_id: Node ID of the proposer
+            sender_node_id: the peer that handed us the proposal (the proposer,
+                or a group member relaying it)
             payload: Proposal payload (dict format)
+
+        Returns:
+            True when a voting session was opened for it; False when refused.
         """
         try:
             # Reconstruct proposal from dict
             proposal = KnowledgeCommitProposal.from_dict(payload)
+            conversation_id = proposal.conversation_id or ""
+
+            # This node's proposals start here and never arrive from a peer.
+            if proposal.proposed_by == self.node_id:
+                logger.warning(
+                    "Refusing PROPOSE_KNOWLEDGE_COMMIT from %s for %s: proposal %s claims "
+                    "to be this node's own",
+                    sender_node_id, conversation_id, proposal.proposal_id,
+                )
+                return False
+
+            existing = self.sessions.get(proposal.proposal_id)
+            if existing is not None and getattr(existing, "received_from", None) is None:
+                logger.warning(
+                    "Refusing PROPOSE_KNOWLEDGE_COMMIT from %s for %s: proposal %s is "
+                    "this node's own and a peer cannot replace it",
+                    sender_node_id, conversation_id, proposal.proposal_id,
+                )
+                return False
+            # A revision reopens a session sent back for changes; nothing reopens a closed one.
+            if existing is not None and existing.status not in ("voting", "revision_needed"):
+                logger.warning(
+                    "Refusing PROPOSE_KNOWLEDGE_COMMIT from %s for %s: proposal %s is "
+                    "already closed here (%s)",
+                    sender_node_id, conversation_id, proposal.proposal_id, existing.status,
+                )
+                return False
+
+            resolve = self.peer_proposal_roster
+            roster = resolve(conversation_id, sender_node_id) if resolve else None
+            if not roster or self.node_id not in roster or sender_node_id not in roster:
+                logger.warning(
+                    "Refusing PROPOSE_KNOWLEDGE_COMMIT from %s for %s: not a chat this "
+                    "node shares with the sender",
+                    sender_node_id, conversation_id,
+                )
+                return False
+
+            if set(proposal.participants or ()) != set(roster):
+                logger.warning(
+                    "Refusing PROPOSE_KNOWLEDGE_COMMIT from %s for %s: its roster %s is "
+                    "not this chat's roster here %s",
+                    sender_node_id, conversation_id,
+                    sorted(proposal.participants or ()), sorted(roster),
+                )
+                return False
+
+            # The roster this node counts against is its own, not the payload's.
+            proposal.participants = list(roster)
+            if proposal.required_dissenter not in roster:
+                proposal.required_dissenter = None
 
             # Create voting session
             session = VotingSession(
                 proposal=proposal,
                 required_dissenter=proposal.required_dissenter,
-                deadline=datetime.fromisoformat(proposal.vote_deadline) if proposal.vote_deadline else None
+                deadline=datetime.fromisoformat(proposal.vote_deadline) if proposal.vote_deadline else None,
+                received_from=sender_node_id,
             )
 
             self.sessions[proposal.proposal_id] = session
@@ -1019,8 +1389,49 @@ class ConsensusManager:
             if self.on_proposal_received:
                 await self.on_proposal_received(proposal)
 
+            return True
+
         except Exception as e:
             logger.error("Error handling proposal message from %s: %s", sender_node_id, e, exc_info=True)
+            return False
+
+    def is_own_proposal(self, proposal_id: str) -> bool:
+        """Did this node make that proposal (rather than receive it from a peer)?"""
+        session = self.sessions.get(proposal_id)
+        return session is not None and getattr(session, "received_from", None) is None
+
+    def record_peer_result(self, session: VotingSession, sender_node_id: str, status: str) -> bool:
+        """Take a KNOWLEDGE_COMMIT_RESULT a peer sent about one of our sessions.
+
+        False when the sender is not a participant, or when the proposal is
+        this node's own (this node announces that outcome; a peer's word would
+        close the vote and drop the real votes still coming): such a result is
+        neither shown nor relayed. Otherwise True, and the status moves only
+        from "voting" to an outcome. A result never reopens a session — a
+        session back in "voting" counts the next vote to a second finalize.
+        """
+        if getattr(session, "received_from", None) is None:
+            logger.warning(
+                "Ignoring KNOWLEDGE_COMMIT_RESULT from %s for %s (%s): the proposal is "
+                "this node's own",
+                sender_node_id, session.proposal.proposal_id, session.proposal.conversation_id,
+            )
+            return False
+        roster = set(session.proposal.participants or ())
+        if sender_node_id not in roster:
+            logger.warning(
+                "Ignoring KNOWLEDGE_COMMIT_RESULT from %s for %s (%s): not a participant",
+                sender_node_id, session.proposal.proposal_id, session.proposal.conversation_id,
+            )
+            return False
+        if session.status == "voting" and status in RESULT_OUTCOMES:
+            session.status = status
+        elif status != session.status:
+            logger.info(
+                "Not moving proposal %s from %s to %s on a result from %s",
+                session.proposal.proposal_id, session.status, status, sender_node_id,
+            )
+        return True
 
     async def handle_vote_message(
         self,
@@ -1044,12 +1455,12 @@ class ConsensusManager:
             if payload.get('vote') not in VOTE_VALUES:
                 logger.warning(
                     "Discarding vote from %s: %r is not a vote value",
-                    sender_node_id[:20], payload.get('vote'),
+                    sender_node_id, payload.get('vote'),
                 )
                 return
             if payload.get('vote') == "abstain" and not (payload.get('comment') or "").strip():
                 logger.warning(
-                    "Discarding abstention from %s: no reason given", sender_node_id[:20],
+                    "Discarding abstention from %s: no reason given", sender_node_id,
                 )
                 return
 
@@ -1064,9 +1475,16 @@ class ConsensusManager:
             )
 
             # Process vote (receive_vote internally triggers on_vote_received callback)
-            await self.receive_vote(vote)
+            counted = await self.receive_vote(vote)
 
-            logger.info("Received vote from %s: %s", sender_node_id, vote.vote)
+            if counted:
+                k, n = self.vote_tally(vote.proposal_id)
+                logger.info(
+                    "Counted %s vote by %s via %s on %s (%s)",
+                    vote.vote, vote.voter_node_id, sender_node_id,
+                    vote.proposal_id,
+                    f"{k}/{n}" if n else f"{k} vote{'' if k == 1 else 's'}, no roster",
+                )
 
         except Exception as e:
             logger.error("Error handling vote message from %s: %s", sender_node_id, e, exc_info=True)

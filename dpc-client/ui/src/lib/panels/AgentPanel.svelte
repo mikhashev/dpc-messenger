@@ -7,7 +7,7 @@
 <script lang="ts">
   import { type Writable, get } from 'svelte/store';
   import { untrack } from 'svelte';
-  import { mapBackendMessage, resolveSenderIdentity, dedupeMessagesById, formatDedupeDrop } from '$lib/utils/messageMapper';
+  import { mapBackendMessage, resolveSenderIdentity, dedupeMessagesById, formatDedupeDrop, turnEndOf } from '$lib/utils/messageMapper';
   import { nextStrip, clearedStrip } from '$lib/utils/speedStripOwner';
   import {
     historyUpdateApplies,
@@ -15,6 +15,7 @@
     mayDropLiveTextOnCompletion,
   } from '$lib/utils/liveTextHandover';
   import { showNotificationIfBackground } from '$lib/notificationService';
+  import { HISTORY_PAGE_LIMIT, mergeReloadedPage, olderThanPage, readerIsAtBottom, setPager, pageFacts, unloadedOlderCount } from '$lib/utils/historyPaging';
   import {
     agentProgress,
     agentProgressClear,
@@ -48,9 +49,6 @@
     agentProgressRound = $bindable<number>(0),
     agentProgressName = $bindable<string>(''),
     agentProgressSpeed = $bindable<Record<string, unknown> | null>(null),
-    // UI-side per-turn speed samples; aggregated into the finished message on
-    // clear. Not persisted to history — a live-session view.
-    liveSpeedSamples = [],
     agentProgressAgentId = $bindable<string>(''),
     agentStreamingText = $bindable<string>(''),
   }: {
@@ -67,7 +65,6 @@
     agentProgressRound?: number;
     agentProgressName?: string;
     agentProgressSpeed?: Record<string, unknown> | null;
-    liveSpeedSamples?: Array<Record<string, any>>;
     agentProgressAgentId?: string;
     agentStreamingText?: string;
   } = $props();
@@ -171,19 +168,21 @@
         console.log(`[Agents] Loaded ${agentsResult.agents.length} agents from backend`);
 
         // Proactively fetch each agent's conversation history from the backend.
-        // The backend is authoritative (includes Telegram messages received while app was closed).
-        // We merge with any localStorage snapshot so that UI metadata (thinking blocks,
-        // raw tool-call output) is preserved for messages that already exist locally.
-        // New messages that arrived while the app was closed are added without metadata.
+        // The backend is authoritative (includes Telegram messages received while app was closed)
+        // and, since 2026-10-19, the only copy: history.json carries thinking and streaming_raw.
+        // What is already on screen in this session still lends its thinking blocks and raw
+        // tool-call output to the matching backend message.
         for (const agent of agentsResult.agents) {
           const conv_id = agent.agent_id;
           try {
-            const histResult = await sendCommand('get_conversation_history', { conversation_id: conv_id });
+            // The newest page only; older ones load when the reader scrolls up.
+            const histResult = await sendCommand('get_conversation_history', { conversation_id: conv_id, limit: HISTORY_PAGE_LIMIT });
+            let pageLen = 0;
             if (histResult?.status === 'success' && histResult.messages?.length > 0) {
               chatHistories.update(map => {
                 const newMap = new Map(map);
 
-                // Build a lookup of existing localStorage messages by stable ID so we can
+                // Build a lookup of messages already on screen by stable ID so we can
                 // carry over thinking blocks and streamingRaw onto matching backend messages.
                 const localHistory: any[] = newMap.get(conv_id) || [];
                 const localById = new Map(localHistory.map((m: any) => [m.id, m]));
@@ -213,10 +212,20 @@
                 if (droppedCount > 0) {
                   console.warn(`[Agents] Dropped ${formatDedupeDrop(droppedCount, conflictCount)} in history for ${conv_id}`);
                 }
-                newMap.set(conv_id, dedupedMsgs);
+                pageLen = dedupedMsgs.length;
+                newMap.set(conv_id, mergeReloadedPage(localHistory, dedupedMsgs));
                 return newMap;
               });
               console.log(`[Agents] Restored ${histResult.message_count} messages for ${conv_id}`);
+            }
+            if (histResult?.status === 'success') {
+              const facts = pageFacts(histResult);
+              setPager(conv_id, {
+                ...facts,
+                unloadedCount: unloadedOlderCount(facts, pageLen),
+                stopped: false,
+                loading: false,
+              });
             }
           } catch (err) {
             console.warn(`[Agents] Failed to load history for ${conv_id}:`, err);
@@ -257,11 +266,8 @@
         speedOwnerAgentId = upd.ownerAgentId;
         speedOwnerSpeed = upd.speed;
         agentProgressSpeed = upd.speed;
-        if (upd.resetSamples) liveSpeedSamples.length = 0;
-        // Per-round samples for the medians shown beside the finished round
-        // count. Median, not mean: one cold first round would drag a mean down
-        // and misreport the model's speed.
-        if (upd.appendSample) liveSpeedSamples.push(upd.appendSample);
+        // The finished header's medians are not made here: the backend stores
+        // them with the message (`speed_summary`, loop.py speed_summary_of).
         // The name belongs to the run, not to the room. It is update-only for
         // the same reason the speed is, and `agent_name` can arrive empty
         // (`_current_agent_display_name` defaults to ''), so without this a new
@@ -299,17 +305,12 @@
       // showing another room's agent name and `197,235 / 1,000,000`, two lines
       // under its own header saying `53,960 / 1,000,000`.
       //
-      // A run in progress that the user steps away from and back to loses the
-      // samples it had collected, and shows only what arrives after the return.
-      // That is the intended trade: a partial number about this agent beats a
-      // complete one about a different agent.
       const cleared = clearedStrip();
       agentProgressName = '';
       agentProgressAgentId = '';
       agentProgressSpeed = cleared.speed;
       speedOwnerAgentId = cleared.ownerAgentId;
       speedOwnerSpeed = cleared.speed;
-      liveSpeedSamples.length = 0;
       clearAgentStreaming();
       lastActiveChatId = activeChatId;
     }
@@ -331,65 +332,6 @@
       // event must not read as a continuation of this one.
       speedOwnerAgentId = null;
       speedOwnerSpeed = null;
-      // Aggregate the turn's per-round speeds onto the last agent message so
-      // the finished header (N rounds · M actions) carries medians. Client-side
-      // only — history on disk keeps its shape.
-      if (liveSpeedSamples.length > 0) {
-        const median = (key: string): number | null => {
-          const vals = liveSpeedSamples
-            .map((s) => Number(s[key]))
-            .filter((v) => Number.isFinite(v) && v > 0)
-            .sort((a, b) => a - b);
-          if (!vals.length) return null;
-          return vals[Math.floor(vals.length / 2)];
-        };
-        // Context occupancy is the one number here that must NOT be a median:
-        // it grows through the turn, so the last round is the peak the next
-        // turn starts from, and an average would understate exactly the case
-        // the user needs to see. The window and the reserve travel with it so
-        // the finished header colours by the same rule as the live one.
-        const last = liveSpeedSamples[liveSpeedSamples.length - 1] || {};
-        const lastNum = (key: string): number | null => {
-          const v = Number(last[key]);
-          return Number.isFinite(v) && v > 0 ? v : null;
-        };
-        const summary: Record<string, any> = {
-          rounds: liveSpeedSamples.length,
-          prefill_tok_s: median('prefill_tok_s'),
-          decode_tok_s: median('decode_tok_s'),
-          total_tok_s: median('total_tok_s'),
-          context_used: lastNum('context_used'),
-          context_window: lastNum('context_window'),
-          context_reserve: lastNum('context_reserve'),
-          round: Number(last.round) || null,
-          model: last.model || '',
-          median: true,
-        };
-        liveSpeedSamples.length = 0;
-        // The clear can land before the final agent message reaches the
-        // history, so attach on the next ticks too; and rebuild the Map and
-        // the array — mutating in place and setting the same reference does
-        // not notify subscribers.
-        const attach = () => {
-          const histories = get(chatHistories);
-          const hist = [...(histories.get(conversation_id) || [])];
-          for (let i = hist.length - 1; i >= 0; i--) {
-            const m: any = hist[i];
-            if (m && m.sender !== 'user' && (m.tool_calls?.length || m.senderName)) {
-              hist[i] = { ...m, speed_summary: summary };
-              const next = new Map(histories);
-              next.set(conversation_id, hist);
-              chatHistories.set(next);
-              return true;
-            }
-          }
-          return false;
-        };
-        if (!attach()) {
-          setTimeout(attach, 400);
-          setTimeout(attach, 1200);
-        }
-      }
       if (isActiveChatConv(conversation_id)) {
         // The second way the answer used to disappear, and the one the backlog entry
         // never named: completion fires at exactly the moment the user described —
@@ -412,8 +354,11 @@
   // DPC Agent streaming text — throttled chunk accumulation
   $effect(() => {
     if ($agentTextChunk) {
-      const { conversation_id, chunk } = $agentTextChunk;
-      if (isActiveChatConv(conversation_id)) {
+      const { conversation_id, chunk, reset } = $agentTextChunk;
+      if (isActiveChatConv(conversation_id) && reset) {
+        // The loop withdrew what it streamed (an answer that reported actions no tool performed).
+        clearAgentStreaming();
+      } else if (isActiveChatConv(conversation_id)) {
         streamingBuffer += chunk;
 
         // Throttle state updates — flush buffer to state every 100ms
@@ -477,13 +422,29 @@
         }
 
         let historyApplied = false;
+        const wasAtBottom = readerIsAtBottom(chatWindow);
         chatHistories.update(map => {
           const newMap = new Map(map);
           const existing = map.get(conversation_id) || [];
 
-          // Defence-in-depth: never overwrite UI history with a shorter backend payload (B1 guard).
+          // B2 Fix 1: Use backend msg.id for stable IDs (prevents dedup collisions on same-timestamp msgs)
+          const mappedMessages = (messages || []).map((msg: any, index: number) => {
+            const { sender, senderName } = mapMessageSender(msg, conversation_id, getAgentName(conversation_id));
+            const stableId = msg.id || `${conversation_id}-${msg.timestamp ? new Date(msg.timestamp).getTime() : index}`;
+            const mapped = mapBackendMessage(msg, { fallbackSender: sender, fallbackSenderName: senderName });
+            mapped.id = stableId;
+            mapped.text = msg.content;
+            return mapped;
+          }) as Message[];
+
+          // The payload can be the newest page (get_conversation_history) rather
+          // than the whole history: what is older than it stays, and only the
+          // part it covers is compared below.
           const nonPendingExisting = existing.filter((m: any) => !m.commandId);
-          if (!historyUpdateApplies((messages || []).length, nonPendingExisting.length)) {
+          const olderKept = olderThanPage(nonPendingExisting, mappedMessages);
+
+          // Defence-in-depth: never overwrite UI history with a shorter backend payload (B1 guard).
+          if (!historyUpdateApplies((messages || []).length, nonPendingExisting.length - olderKept.length)) {
             // Logged because whether this fires at all was an open question on
             // AGENT-REPLY-VANISHES-UNTIL-YOU-LEAVE-THE-CHAT for two weeks, and one
             // line answers it the next time the symptom is reported.
@@ -498,16 +459,6 @@
 
           // Preserve any pending DPC execute_ai_query placeholders
           const pendingMsgs = existing.filter((m: any) => m.commandId);
-
-          // B2 Fix 1: Use backend msg.id for stable IDs (prevents dedup collisions on same-timestamp msgs)
-          const mappedMessages = (messages || []).map((msg: any, index: number) => {
-            const { sender, senderName } = mapMessageSender(msg, conversation_id, getAgentName(conversation_id));
-            const stableId = msg.id || `${conversation_id}-${msg.timestamp ? new Date(msg.timestamp).getTime() : index}`;
-            const mapped = mapBackendMessage(msg, { fallbackSender: sender, fallbackSenderName: senderName });
-            mapped.id = stableId;
-            mapped.text = msg.content;
-            return mapped;
-          }) as Message[];
 
           // Same guard as the get_conversation_history load paths: this batch
           // is a backend-pushed snapshot too, and a repeated id reaches the
@@ -532,7 +483,7 @@
           // Backend messages are authoritative for content; pending placeholders kept until resolved
           const backendIds = new Set(dedupedMappedMessages.map((m: any) => m.id));
           const keptPending = pendingMsgs.filter((m: any) => !backendIds.has(m.id));
-          const merged = [...dedupedMappedMessages, ...keptPending];
+          const merged = [...olderKept, ...dedupedMappedMessages, ...keptPending];
           merged.sort((a: any, b: any) => (a.timestamp || 0) - (b.timestamp || 0));
 
           newMap.set(conversation_id, merged);
@@ -546,8 +497,9 @@
           clearAgentStreaming();
         }
 
-        // Scroll to bottom if this is the active chat (two rAF calls for layout accuracy)
-        if (isActiveChatConv(conversation_id)) {
+        // Scroll to bottom if this is the active chat and the reader was at the
+        // bottom (two rAF calls for layout accuracy); one scrolled up stays put.
+        if (isActiveChatConv(conversation_id) && wasAtBottom) {
           requestAnimationFrame(() => requestAnimationFrame(() => {
             if (chatWindow) chatWindow.scrollTop = chatWindow.scrollHeight;
           }));
@@ -560,11 +512,12 @@
   // or Ark chain-triggered responses via _invoke_ark_in_agent_chat)
   $effect(() => {
     if ($agentChatMessage) {
-      const { conversation_id, message_id, content, sender_name, sender_node_id, timestamp, role, thinking, streaming_raw,
+      const { conversation_id, message_id, content, sender_name, sender_node_id, timestamp, role, thinking, streaming_raw, turn_end,
               msg_index, tokens_after_last_response, tokens_after_last_response_at, history_tokens, tokens_limit, context_breakdown: cb } = $agentChatMessage;
 
       untrack(() => {
         const { sender, senderName } = mapMessageSender({ role, sender_node_id, sender_name }, conversation_id, getAgentName(conversation_id));
+        const wasAtBottom = readerIsAtBottom(chatWindow);
 
         chatHistories.update(map => {
           const newMap = new Map(map);
@@ -580,6 +533,7 @@
             msg_index: msg_index || 0,
             thinking: thinking || undefined,
             streamingRaw: streaming_raw || undefined,
+            turnEnd: turnEndOf(turn_end),
           };
           newMap.set(conversation_id, [...existing, newMsg]);
           return newMap;
@@ -606,8 +560,8 @@
           });
         }
 
-        // Scroll to bottom if active
-        if (isActiveChatConv(conversation_id)) {
+        // Scroll to bottom if active and the reader was at the bottom
+        if (isActiveChatConv(conversation_id) && wasAtBottom) {
           requestAnimationFrame(() => requestAnimationFrame(() => {
             if (chatWindow) chatWindow.scrollTop = chatWindow.scrollHeight;
           }));

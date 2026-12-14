@@ -778,6 +778,7 @@ def test_validate_config_with_nested_comments():
     from dpc_client_core.firewall import ContextFirewall
 
     config = {
+        "node_groups": {"test_group": ["dpc-node-test-123"]},
         "nodes": {
             "dpc-node-test-123": {
                 "_comment": "Test node with comment",
@@ -823,18 +824,52 @@ class TestAgentContextDefaultDeny:
     def test_global_fallback_denies_personal_and_device(self, firewall_minimal):
         assert firewall_minimal.can_agent_access_context('personal', profile_name='agent_x') is False
         assert firewall_minimal.can_agent_access_context('device', profile_name='agent_x') is False
+        assert firewall_minimal.can_agent_access_context('knowledge', profile_name='agent_x') is False
 
     def test_new_profile_safe_defaults_deny(self, firewall_minimal):
         firewall_minimal.create_agent_profile('agent_new', copy_from_global=False)
         profile = firewall_minimal.rules['agent_profiles']['agent_new']
         assert profile['personal_context_access'] is False
         assert profile['device_context_access'] is False
+        assert profile['human_knowledge_access'] is False
 
     def test_new_profile_copied_from_global_denies(self, firewall_minimal):
         firewall_minimal.create_agent_profile('agent_copy', copy_from_global=True)
         firewall_minimal._parse_dpc_agent_settings()
         assert firewall_minimal.can_agent_access_context('personal', profile_name='agent_copy') is False
         assert firewall_minimal.can_agent_access_context('device', profile_name='agent_copy') is False
+        assert firewall_minimal.can_agent_access_context('knowledge', profile_name='agent_copy') is False
+
+    def test_fresh_rules_file_denies_knowledge(self, tmp_path):
+        rules_file = tmp_path / "privacy_rules.json"
+        fw = ContextFirewall(rules_file)
+        assert rules_file.exists()
+        assert fw.rules['dpc_agent']['human_knowledge_access'] is False
+        assert fw.can_agent_access_context('knowledge', profile_name='agent_x') is False
+
+    def test_a_fresh_rules_file_names_no_knowledge_topic_and_hands_no_group_everything(self, tmp_path):
+        """A new install's rules: knowledge is shared topic by topic and a new
+        user has no topics, so a rule naming one ('professional_skills',
+        'work_projects') allows nothing, and 'knowledge.*' or 'personal.json:*'
+        on a group would hand peers the whole of it once the filter reads
+        inside fields. The example file a reader copies says the same."""
+        import json
+        from pathlib import Path
+
+        rules_file = tmp_path / "privacy_rules.json"
+        ContextFirewall(rules_file)
+        example = Path(__file__).resolve().parents[2] / "privacy_rules.example.json"
+
+        for rules in (json.loads(rules_file.read_text(encoding="utf-8")),
+                      json.loads(example.read_text(encoding="utf-8"))):
+            for section in ("groups", "nodes", "ai_scopes"):
+                for name, entry in rules.get(section, {}).items():
+                    if not isinstance(entry, dict):
+                        continue
+                    for path in entry:
+                        assert not path.startswith("personal.json:knowledge."), (section, name, path)
+                        if section == "groups":
+                            assert path != "personal.json:*", (section, name, path)
 
     def test_explicit_allow_still_works(self, tmp_path):
         import json
@@ -846,12 +881,92 @@ class TestAgentContextDefaultDeny:
                     "enabled": True,
                     "personal_context_access": True,
                     "device_context_access": True,
+                    "human_knowledge_access": True,
                 }
             }
         }))
         fw = ContextFirewall(rules_file)
         assert fw.can_agent_access_context('personal', profile_name='agent_allowed') is True
         assert fw.can_agent_access_context('device', profile_name='agent_allowed') is True
+        assert fw.can_agent_access_context('knowledge', profile_name='agent_allowed') is True
+        assert fw.rules['agent_profiles']['agent_allowed']['human_knowledge_access'] is True
+
+    def test_explicit_global_knowledge_is_kept_either_way(self, tmp_path):
+        import json
+        for value in (True, False):
+            rules_file = tmp_path / f"privacy_rules_{value}.json"
+            rules_file.write_text(json.dumps({
+                "dpc_agent": {"enabled": True, "human_knowledge_access": value},
+            }))
+            fw = ContextFirewall(rules_file)
+            assert fw.can_agent_access_context('knowledge', profile_name='agent_x') is value
+            assert json.loads(rules_file.read_text())['dpc_agent']['human_knowledge_access'] is value
+
+
+class TestGetDpcContextToolGate:
+    """2026-09-18: get_dpc_context is the only way an agent sees either context,
+    so it stays while *either* switch is on. The live agents are personal=false,
+    device=true; gating on personal alone left them no device access at all."""
+
+    CASES = [
+        (False, True, True),
+        (True, False, True),
+        (True, True, True),
+        (False, False, False),
+    ]
+
+    @staticmethod
+    def _fw(tmp_path, rules):
+        import json
+        rules_file = tmp_path / "privacy_rules.json"
+        rules_file.write_text(json.dumps(rules))
+        return ContextFirewall(rules_file)
+
+    @pytest.mark.parametrize("personal,device,kept", CASES)
+    def test_global(self, tmp_path, personal, device, kept):
+        fw = self._fw(tmp_path, {"dpc_agent": {
+            "enabled": True,
+            "personal_context_access": personal,
+            "device_context_access": device,
+        }})
+        assert ('get_dpc_context' in fw.get_allowed_agent_tools()) is kept
+
+    @pytest.mark.parametrize("personal,device,kept", CASES)
+    def test_per_profile(self, tmp_path, personal, device, kept):
+        # Global switches point the other way, so a profile value that is not
+        # read would flip the answer.
+        fw = self._fw(tmp_path, {
+            "dpc_agent": {"enabled": True,
+                          "personal_context_access": not personal,
+                          "device_context_access": not device},
+            "agent_profiles": {"agent_x": {
+                "enabled": True,
+                "personal_context_access": personal,
+                "device_context_access": device,
+            }},
+        })
+        assert ('get_dpc_context' in fw.get_allowed_agent_tools_for_profile('agent_x')) is kept
+
+    def test_per_profile_device_falls_back_to_global(self, tmp_path):
+        fw = self._fw(tmp_path, {
+            "dpc_agent": {"enabled": True, "device_context_access": True},
+            "agent_profiles": {"agent_x": {"enabled": True,
+                                           "personal_context_access": False}},
+        })
+        assert 'get_dpc_context' in fw.get_allowed_agent_tools_for_profile('agent_x')
+
+    def test_per_profile_null_falls_back_to_global_like_the_runtime_check(self, tmp_path):
+        """An explicit null reads as absent in can_agent_access_context; the
+        gate must agree, or the tool vanishes while the check would allow it."""
+        fw = self._fw(tmp_path, {
+            "dpc_agent": {"enabled": True, "personal_context_access": False,
+                          "device_context_access": True},
+            "agent_profiles": {"agent_x": {"enabled": True,
+                                           "personal_context_access": None,
+                                           "device_context_access": None}},
+        })
+        assert fw.can_agent_access_context('device', profile_name='agent_x') is True
+        assert 'get_dpc_context' in fw.get_allowed_agent_tools_for_profile('agent_x')
 
 
 if __name__ == "__main__":
@@ -911,6 +1026,31 @@ class TestComputeServingAlias:
             "dpc-node-alice-123", provider="deepseek_pro") is False
         assert firewall_serving.can_request_inference(
             "dpc-node-alice-123", provider="deepseek_flash") is False
+
+    @pytest.fixture
+    def firewall_two_local(self, tmp_path):
+        """Two aliases marked served over P2P — Mike's call, 2026-09-18."""
+        import json
+        rules_file = tmp_path / ".dpc_access.json"
+        rules_file.write_text(json.dumps({
+            "compute": {
+                "enabled": True,
+                "allow_nodes": ["dpc-node-alice-123"],
+                "serving_local": ["ollama_local", "bonsai"],
+            }
+        }))
+        return ContextFirewall(rules_file)
+
+    def test_every_alias_in_serving_local_passes_the_gate(self, firewall_two_local):
+        # Before 2026-09-18 the gate compared with serving_local[0], so the
+        # second shared local model was refused at the door.
+        for alias in ("ollama_local", "bonsai"):
+            assert firewall_two_local.can_request_inference(
+                "dpc-node-alice-123", provider=alias) is True
+
+    def test_an_alias_off_the_list_is_still_refused(self, firewall_two_local):
+        assert firewall_two_local.can_request_inference(
+            "dpc-node-alice-123", provider="deepseek_pro") is False
 
     def test_a_named_provider_is_refused_even_with_no_model(self, firewall_without_serving):
         # Johnny's case verbatim: provider named, model omitted. Before D4-0 the

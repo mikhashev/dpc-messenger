@@ -6,10 +6,13 @@ import type {
     GroupChat,
     GroupMessageEvent,
     GroupFileEvent,
+    GroupInviteReceivedEvent,
+    GroupUpdatedEvent,
     GroupMemberLeftEvent,
     GroupDeletedEvent,
     GroupHistorySyncedEvent,
 } from '$lib/types';
+import { getLocalFileSize } from '$lib/fileSendTimeout';
 
 // Group state
 export const groupChats = writable<Map<string, GroupChat>>(new Map());
@@ -17,8 +20,8 @@ export const groupChats = writable<Map<string, GroupChat>>(new Map());
 // Group events
 export const groupTextReceived = writable<GroupMessageEvent | null>(null);
 export const groupFileReceived = writable<GroupFileEvent | null>(null);
-export const groupInviteReceived = writable<GroupChat | null>(null);
-export const groupUpdated = writable<GroupChat | null>(null);
+export const groupInviteReceived = writable<GroupInviteReceivedEvent | null>(null);
+export const groupUpdated = writable<GroupUpdatedEvent | null>(null);
 export const groupMemberLeft = writable<GroupMemberLeftEvent | null>(null);
 export const groupDeleted = writable<GroupDeletedEvent | null>(null);
 export const groupHistorySynced = writable<GroupHistorySyncedEvent | null>(null);
@@ -64,7 +67,7 @@ export async function sendGroupVoiceMessage(groupId: string, audioBase64: string
 }
 
 export async function sendGroupFile(groupId: string, filePath: string, sendCmd: SendCommandFn): Promise<any> {
-    return sendCmd('send_group_file', { group_id: groupId, file_path: filePath });
+    return sendCmd('send_group_file', { group_id: groupId, file_path: filePath, file_size_bytes: await getLocalFileSize(filePath) });
 }
 
 export async function addGroupMember(groupId: string, nodeId: string, sendCmd: SendCommandFn): Promise<any> {

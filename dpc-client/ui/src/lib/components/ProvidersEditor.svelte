@@ -2,16 +2,100 @@
 <!-- View and manage AI provider configuration -->
 
 <script lang="ts">
-  import { createEventDispatcher } from 'svelte';
-  import { sendCommand, peerProviders, providerBalance, getProviderBalance } from '$lib/coreService';
+  import { createEventDispatcher, onDestroy } from 'svelte';
+  import { nodeStatus, sendCommand, peerProviders, providerAccounts, getProviderBalances, modelDownloadCompleted, agentsList } from '$lib/coreService';
+  import { get } from 'svelte/store';
+  import { agentHostDisplay, deleteProviderPrompt, NOT_AVAILABLE_NOW } from './agentComputeHost';
+  import {
+    peerChoices, peerDisplayName, peerModelChoices, remotePeerFields, remotePeerModelState,
+    REMOTE_PEER_TYPE_LABEL, type PeerModelChoice,
+  } from '$lib/utils/remotePeerProvider';
+  import { voiceMemoryNote } from '$lib/utils/voiceMemoryExtra';
+  import {
+    blockedModelLine, formatQuotaLine, formatQuotaLineTitle, quotaHasWarning,
+    accountLevel, balanceErrorText, providerTypeLabel, type AccountRow,
+  } from './inferenceSharing';
   import { confirmAsync } from '$lib/utils/dialog';
+  import { enginePinLines, runsRetainedPin, type EnginePins } from '$lib/utils/enginePins';
+  import {
+    isUncPath, kvSnapshotBlocks, ttlPlaceholder, KV_SNAPSHOT_DEFAULT_MAX_GIB, KV_SNAPSHOTS_DISK_HINT,
+    KV_SNAPSHOTS_FOLDER_LABEL, KV_SNAPSHOTS_HELP, KV_SNAPSHOTS_UNC_WARNING, type KvSnapshotsRow,
+  } from '$lib/utils/kvSnapshots';
+  import {
+    backgroundSkipLines, cardQueueLines, noLocalEngineText, otherCardHolderLines,
+    type BackgroundSkipRow, type CardHolderRow, type CardQueueRow,
+  } from '$lib/utils/cardQueue';
   import { trackRename } from '$lib/utils/aliasRenames';
+  import {
+    groupModelFiles, modelFileLabel, mmprojAfterChoosing, projectorsBeside, type ModelFileRow,
+  } from '$lib/utils/modelFiles';
+  import {
+    runConfigOptions, sizeForRunConfig, strataSizeLine, suggestedConversationCacheMib, suggestionMarkText, cacheSuggestionMayNotFit,
+    freeCommitMibOf, STRATA_ESTIMATE_LABEL, suggestedResidentBudget, residentSuggestionMarkText, residentSuggestionWhy, residentBudgetError,
+    type ResidentSuggestion, type StrataModelFamily, type StrataModelSize,
+  } from '$lib/utils/strataInstall';
+  import { STRATA_MODEL_DOWNLOAD } from '$lib/utils/strataModelDownload';
+  import { groupModels, modelOptionLabel, type ProviderModel } from '$lib/utils/providerModelOptions';
+  import { envNameOrUndefined, looksLikeKey } from '$lib/utils/apiKeyEnv';
+  import { parseSwapWait, SWAP_WAIT_REFUSAL } from '$lib/utils/swapWait';
+  import { isProviderDraftFilled, validateProviderDraftForAdd, suggestProviderAlias } from '$lib/utils/providerDraft';
+  import {
+    STRATA_MODEL_PARAMS, parseModelParam, modelParamText, basePlaceholder, pleAfterNativeChange,
+    versionDiffers, cacheSummaryLine, freeCommitLine, type StrataParamSpec,
+    type FreeCommitReading, STRATA_CACHE_ADMISSION, admissionPlaceholder, cacheFlagsLine,
+    engineAdmissionLine, ENGINE_BACKEND_HELP, ENGINE_BACKEND_OWN_FOLDER, engineBackendOptions,
+    strataWindowHint, draftingSelectValue, draftingFromSelect, draftingHelp, DRAFTING_AUTO_LABEL,
+    STRATA_DRAFTING_CHOICES, pictureReaderSelectValue, PICTURE_READER_OPTIONS, pictureReaderHelp,
+    engineDraftingLine, SSD_TIER_LABEL, SSD_TIER_HINT, ssdTierExtraArgsNote,
+    LOOP_ADAPTER_LABEL, LOOP_ADAPTER_HELP, LOOP_PASSES_LABEL, LOOP_PASSES_HELP, loopExtraArgsNote,
+  } from '$lib/utils/strataFields';
 
   export let open: boolean = false;
 
   const dispatch = createEventDispatcher();
 
-  type ProviderType = 'ollama' | 'openai_compatible' | 'anthropic' | 'zai' | 'deepseek' | 'llamacpp_server' | 'local_whisper' | 'dpc_agent' | 'gemini' | 'github_models' | 'gigachat';
+  // Provider cards fold to their header (alias, badges, type and model). Open cards are kept by
+  // index for this sitting, so typing a new alias does not fold the card, and remembered by alias
+  // in this browser; storage that throws only loses the memory.
+  const EXPANDED_KEY = 'dpc.providersEditor.expanded';
+  function readStoredExpanded(): Set<string> {
+    try {
+      const raw = JSON.parse(localStorage.getItem(EXPANDED_KEY) || '[]');
+      return new Set(Array.isArray(raw) ? raw.filter((a) => typeof a === 'string') : []);
+    } catch {
+      return new Set();
+    }
+  }
+  const storedExpanded: Set<string> = readStoredExpanded();
+  let expanded: Record<number, boolean> = {};
+  function writeStoredExpanded(): void {
+    try {
+      localStorage.setItem(EXPANDED_KEY, JSON.stringify([...storedExpanded]));
+    } catch {
+      // Not remembered; the cards still fold and unfold.
+    }
+  }
+  function isExpanded(i: number, alias: string, open: Record<number, boolean>): boolean {
+    return open[i] ?? storedExpanded.has(alias);
+  }
+  function setExpanded(i: number, alias: string, value: boolean): void {
+    expanded = { ...expanded, [i]: value };
+    if (value) storedExpanded.add(alias);
+    else storedExpanded.delete(alias);
+    writeStoredExpanded();
+  }
+  function setAllExpanded(providers: { alias: string }[], value: boolean): void {
+    const next: Record<number, boolean> = {};
+    providers.forEach((p, i) => {
+      next[i] = value;
+      if (value) storedExpanded.add(p.alias);
+      else storedExpanded.delete(p.alias);
+    });
+    expanded = next;
+    writeStoredExpanded();
+  }
+
+  type ProviderType = 'ollama' | 'openai_compatible' | 'anthropic' | 'zai' | 'deepseek' | 'neuraldeep' | 'llamacpp_server' | 'strata' | 'local_whisper' | 'dpc_agent' | 'gemini' | 'gigachat' | 'remote_peer';
 
   type Provider = {
     alias: string;
@@ -23,7 +107,7 @@
     api_key_env?: string;    // Environment variable (cloud providers)
     context_window?: number; // Optional override
     temperature?: number;    // Model creativity (0.0-2.0, default 0.7)
-    max_tokens?: number;     // Max output tokens (zai/anthropic)
+    max_tokens?: number;     // Max output tokens (zai/deepseek/neuraldeep/anthropic/llamacpp_server/strata)
     top_p?: number;          // Nucleus sampling (zai, ollama)
     // Whether the model reasons before answering. Unset is not the same as
     // false: unset lets the capability decide, false says no to a model that
@@ -49,6 +133,7 @@
     n_ubatch?: number;       // micro-batch; unset = the build's 512
     n_batch?: number;        // logical batch, the micro-batch's ceiling
     cache_reuse?: number;    // KV-shift reuse chunk; unset = the build's 0 (off)
+    image_max_tokens?: number; // image-token cap (--image-max-tokens); unset = the server's own (~4096)
     // The rest of the supervisor's DEFAULTS. They were reachable only by hand-
     // editing providers.json, which is how a measured MTP experiment came to be
     // set on the wrong field: `spec_draft_n_max` had no control, so "n=4" landed
@@ -63,10 +148,40 @@
     kv_unified?: boolean;       // unset = true; only meaningful above one slot
     cache_ram_mib?: number;     // host RAM prompt cache, not VRAM
     vram_overhead_mib?: number; // what a loaded context costs beyond weights and KV
-    slot_save_path?: string;    // where slot state is persisted
+    slot_save_path?: string;    // both engines: the folder of KV snapshots (a conversation's engine state, kept at a stop)
+    kv_snapshot_ttl_s?: number; // both engines: seconds a KV snapshot is kept; unset = 86400 (24 h)
+    kv_snapshot_max_gib?: number; // both engines: GiB the snapshots may take; unset = 32
     jinja?: boolean;            // unset = true
     start_timeout_s?: number;   // unset = 300
     extra_args?: string[];      // raw flags appended last, one token per entry
+    // strata specific (ADR-044 point 7): DPC starts Strata's launcher from a
+    // base run config and these fields override it; unset keeps the base value.
+    strata_install_dir?: string;
+    strata_base_config?: string;
+    strata_engine_backend?: string; // Strata's --backend word; empty = Strata picks by the card
+    strata_loop_adapter?: string;   // --loop-adapter, a .safetensors looped-adapter checkpoint; needs an own engine build
+    strata_loop_passes?: number;    // --loop-passes, 2..8; unset = the engine default (2)
+    native_gguf?: string;        // --native, the first shard
+    ple_gguf?: string;           // --ple-gguf, suggested from the first shard
+    pack_dir?: string;           // --pack
+    mtp_dir?: string;            // --mtp
+    expert_profile?: string;     // --expert-profile
+    control_vector_file?: string; // file of --control-vector-scaled <file>:<scale>
+    conversation_cache_mib?: number;   // no default: a dated measurement
+    conversation_cache_slots?: number;
+    // The cache's admission rules: unset writes Strata's default, explicitly.
+    conversation_cache_min_free_mib?: number; // --conversation-cache-min-free-mib, physical RAM floor
+    conversation_cache_min_tokens?: number;   // --conversation-cache-min-tokens
+    conversation_cache_park_gain?: number;    // --conversation-cache-park-gain
+    conversation_spill_mib?: number;          // the SSD tier's cap, MiB; unset or 0 = off
+    max_context?: number;        // the SERVER window, not context_window
+    resident_budget_gib?: number; // --resident-budget-gib, host RAM pinned for experts
+    vram_reserve_mib?: number;   // --vram-reserve-mib, VRAM left for other programs
+    vision?: boolean;            // unset = the base config decides
+    control_vector?: boolean;    // unset = the base config decides
+    drafting?: 'mtp' | 'dflash2'; // Strata's drafter; unset = auto, Strata decides (never stored as "auto")
+    vision_elastic?: boolean;    // the vision block's `elastic`: true = reader starts with the first picture; unset = auto
+    model_params?: Record<string, unknown>; // Strata /config keys (runconfig.py EDITABLE)
     // Local Whisper specific (v0.13.1+)
     device?: string;         // 'cuda', 'cpu', or 'auto'
     compile_model?: boolean; // torch.compile optimization
@@ -190,6 +305,26 @@
     }
   }
 
+  /** The KV snapshots folder of a llama-server alias: a folder dialog, like Strata's. */
+  async function pickKvSnapshotsFolder(i: number) {
+    if (!editedConfig || !canBrowse) return;
+    const p = editedConfig.providers[i];
+    try {
+      const { open: openDialog } = await import('@tauri-apps/plugin-dialog');
+      const picked = await openDialog({
+        multiple: false,
+        directory: true,
+        defaultPath: p.slot_save_path || undefined,
+        title: STRATA_PICK.slot_save_path.title,
+      });
+      if (typeof picked !== 'string' || !picked) return;
+      p.slot_save_path = picked;
+      editedConfig = editedConfig;
+    } catch (err) {
+      console.error('[ProvidersEditor] KV snapshots folder dialog failed:', err);
+    }
+  }
+
   /** Fill a model path from a file dialog, starting where the current value points. */
   async function pickModelPath(i: number, field: 'gguf_path' | 'mmproj') {
     if (!editedConfig || !canBrowse) return;
@@ -221,6 +356,623 @@
     }
   }
 
+  // --- strata (ADR-044 point 7) ---------------------------------------------
+
+  type StrataPathKey = 'strata_install_dir' | 'strata_base_config' | 'native_gguf' | 'ple_gguf'
+    | 'pack_dir' | 'mtp_dir' | 'expert_profile' | 'mmproj' | 'control_vector_file' | 'slot_save_path'
+    | 'strata_loop_adapter';
+
+  const STRATA_PICK: Record<StrataPathKey, { title: string; directory?: boolean; ext?: string[] }> = {
+    strata_install_dir: { title: 'Select the Strata folder (serve/server.py, .venv)', directory: true },
+    strata_base_config: { title: 'Select a Strata run config (strata-<model>.json)', ext: ['json'] },
+    strata_loop_adapter: { title: 'Select the looped adapter (.safetensors)', ext: ['safetensors'] },
+    native_gguf: { title: 'Select the first model shard (…-00001-of-0000N.gguf)', ext: ['gguf'] },
+    ple_gguf: { title: 'Select the PLE shard (--ple-gguf)', ext: ['gguf'] },
+    pack_dir: { title: 'Select the expert pack folder (--pack)', directory: true },
+    mtp_dir: { title: 'Select the MTP folder (--mtp)', directory: true },
+    expert_profile: { title: 'Select the expert profile (--expert-profile)', ext: ['bin'] },
+    mmproj: { title: 'Select the vision projector (mmproj)', ext: ['gguf'] },
+    control_vector_file: { title: 'Select the control vector (.gguf)', ext: ['gguf'] },
+    slot_save_path: { title: 'Select the KV snapshots folder (slot_save_path)', directory: true },
+  };
+
+  // The model files, each overriding the base config's value (empty = keep it).
+  const STRATA_FILE_FIELDS: { key: StrataPathKey; label: string; hint: string }[] = [
+    { key: 'native_gguf', label: 'Model, first shard (--native)',
+      hint: 'The first shard of the model, …-00001-of-0000N.gguf. For a two-shard set, picking it fills the PLE shard below with the second shard (editable). For more shards the PLE field stays empty and the engine finds the table itself.' },
+    { key: 'ple_gguf', label: 'PLE shard (--ple-gguf)',
+      hint: 'The shard holding the per-layer embeddings. Empty keeps the base config\'s, except when the first shard above is changed: then the old model\'s PLE shard is not used and the engine finds the table in the new model.' },
+    { key: 'pack_dir', label: 'Expert pack folder (--pack)',
+      hint: 'The packed experts the engine streams from disk, with the tokenizer inside. Empty keeps the base config\'s.' },
+    { key: 'mtp_dir', label: 'MTP folder (--mtp)',
+      hint: 'The multi-token-prediction head for speculative decoding. Empty keeps the base config\'s.' },
+    { key: 'expert_profile', label: 'Expert profile (--expert-profile)',
+      hint: 'Which experts the engine keeps resident, from a profiling run. Empty keeps the base config\'s.' },
+  ];
+
+  /** Set a strata path field; the first shard also refreshes the suggested PLE shard. */
+  function setStrataPath(i: number, key: StrataPathKey, raw: string) {
+    if (!editedConfig) return;
+    const p = editedConfig.providers[i] as any;
+    const value = raw.trim();
+    if (key === 'native_gguf') {
+      const ple = pleAfterNativeChange(p.ple_gguf, p.native_gguf, value);
+      if (ple) p.ple_gguf = ple; else delete p.ple_gguf;
+    }
+    if (value === '') delete p[key]; else p[key] = value;
+    editedConfig = editedConfig;
+    if (key === 'strata_install_dir' || key === 'strata_base_config') inspectStrataBase(i);
+  }
+
+  /** The engine backend select: a value from the backend's list, or empty for Strata's own pick. */
+  function setStrataEngineBackend(i: number, value: string) {
+    if (!editedConfig) return;
+    const p = editedConfig.providers[i] as any;
+    if (value === '') delete p.strata_engine_backend; else p.strata_engine_backend = value;
+    editedConfig = editedConfig;
+  }
+
+  async function pickStrataPath(i: number, key: StrataPathKey) {
+    if (!editedConfig || !canBrowse) return;
+    const p = editedConfig.providers[i] as any;
+    const spec = STRATA_PICK[key];
+    const current: string = p[key] || strataInspect[i]?.values?.[key] || p.strata_install_dir || '';
+    const startIn = current ? (spec.directory ? current : current.replace(/[\\/][^\\/]*$/, '')) : undefined;
+    try {
+      const { open: openDialog } = await import('@tauri-apps/plugin-dialog');
+      const picked = await openDialog({
+        multiple: false,
+        directory: !!spec.directory,
+        defaultPath: startIn,
+        title: spec.title,
+        filters: spec.directory ? undefined : [
+          { name: spec.ext?.join(', ') ?? 'File', extensions: spec.ext ?? ['*'] },
+          { name: 'All files', extensions: ['*'] },
+        ],
+      });
+      if (typeof picked !== 'string' || !picked) return;
+      setStrataPath(i, key, picked);
+    } catch (err) {
+      console.error('[ProvidersEditor] strata dialog failed:', err);
+    }
+  }
+
+  // What each edited strata alias's base config would start with, by form index.
+  type StrataInspect = {
+    loading: boolean; error: string; path?: string; model_name?: string;
+    values?: Record<string, any>; model_params?: Record<string, unknown>;
+    control_vector_scale?: string | null; suggested_ple_gguf?: string | null; missing_files?: string[];
+  };
+  let strataInspect: Record<number, StrataInspect> = {};
+  const autoInspected = new Set<number>();
+
+  async function inspectStrataBase(i: number) {
+    const p = editedConfig?.providers[i];
+    if (!p || p.type !== 'strata') return;
+    if (!p.strata_base_config) {
+      strataInspect[i] = { loading: false, error: '' };
+      return;
+    }
+    strataInspect[i] = { ...(strataInspect[i] ?? {}), loading: true, error: '' };
+    try {
+      const r = await sendCommand('strata_inspect_base_config', {
+        path: p.strata_base_config, install_dir: p.strata_install_dir || '',
+      });
+      if (r?.status === 'success') {
+        strataInspect[i] = { loading: false, error: '', ...r };
+        // The served model name defaults to the base config's, so a new alias saves.
+        if (editedConfig && !editedConfig.providers[i].model && r.model_name) {
+          editedConfig.providers[i].model = r.model_name;
+          editedConfig = editedConfig;
+        }
+      } else {
+        strataInspect[i] = { loading: false, error: r?.message || 'Could not read the base config' };
+      }
+    } catch (error) {
+      strataInspect[i] = { loading: false, error: `Error: ${error}` };
+    }
+  }
+
+  $: if (open && editMode && editedConfig) {
+    editedConfig.providers.forEach((p, i) => {
+      if (p.type === 'strata' && !autoInspected.has(i)) {
+        autoInspected.add(i);
+        inspectStrataBase(i);
+      }
+    });
+  }
+  $: if (!editMode) autoInspected.clear();
+
+  function strataBase(inspect: typeof strataInspect, i: number, key: string): unknown {
+    return inspect[i]?.values?.[key];
+  }
+
+  /** Tri-state for vision / control_vector: '' leaves the base config's choice. */
+  function strataTriValue(v: boolean | undefined): string {
+    return v === undefined ? '' : v ? 'true' : 'false';
+  }
+
+  /** The drafter dropdown: auto stores nothing, so the key is left out of the alias. */
+  function setStrataDrafting(i: number, raw: string) {
+    if (!editedConfig) return;
+    const p = editedConfig.providers[i];
+    const choice = draftingFromSelect(raw);
+    if (choice === undefined) delete p.drafting; else p.drafting = choice;
+    editedConfig = editedConfig;
+  }
+
+  /** The picture reader dropdown: auto ('') leaves the key out, true / false write the boolean. */
+  function setStrataPictureReader(i: number, raw: string) {
+    setBool(i, 'vision_elastic', raw === 'auto' ? '' : raw);
+  }
+
+  let strataParamErrors: Record<string, string> = {};
+
+  function setStrataParam(i: number, spec: StrataParamSpec, raw: string) {
+    if (!editedConfig) return;
+    const p = editedConfig.providers[i];
+    const parsed = parseModelParam(spec, raw);
+    const errKey = `${i}:${spec.key}`;
+    if ('error' in parsed) {
+      strataParamErrors[errKey] = parsed.error;
+      return;
+    }
+    delete strataParamErrors[errKey];
+    strataParamErrors = strataParamErrors;
+    const params = { ...(p.model_params ?? {}) };
+    if (parsed.value === undefined) delete params[spec.key];
+    else params[spec.key] = parsed.value;
+    if (Object.keys(params).length) p.model_params = params; else delete p.model_params;
+    editedConfig = editedConfig;
+  }
+
+  // Keys of STRATA_MODEL_PARAMS that also have a typed alias field in the Strata section. The
+  // typed field wins over the model_params copy, so the list below leaves the copy out: a key
+  // offered twice shows one of the two values as if it were in force.
+  const TYPED_FIELD_PARAMS = new Set(['vram_reserve_mib']);
+  const STRATA_PARAMS_LISTED = STRATA_MODEL_PARAMS.filter((spec) => !TYPED_FIELD_PARAMS.has(spec.key));
+
+  /** The VRAM reserve field: an older alias may still carry the model_params copy, which the
+   *  typed value replaces, so a typed value drops it rather than leave it to come back. */
+  function setStrataVramReserve(i: number, raw: string) {
+    setNum(i, 'vram_reserve_mib', raw);
+    const p = editedConfig?.providers[i];
+    if (!editedConfig || !p?.model_params || !('vram_reserve_mib' in p.model_params)) return;
+    const params = { ...p.model_params };
+    delete params.vram_reserve_mib;
+    if (Object.keys(params).length) p.model_params = params; else delete p.model_params;
+    editedConfig = editedConfig;
+  }
+
+  /** What the empty VRAM reserve field resolves to at the next start: the alias's older
+   *  model_params value if it has one, else the base config's, else Strata's own 700. */
+  function strataVramReservePlaceholder(inspect: typeof strataInspect, i: number): string {
+    const older = editedConfig?.providers[i]?.model_params?.vram_reserve_mib;
+    if (older !== undefined && older !== null && older !== '') {
+      return `${modelParamText(older)} (older model_params value, replaced by one typed here)`;
+    }
+    return basePlaceholder(strataBase(inspect, i, 'vram_reserve_mib'), 'engine default 700');
+  }
+
+  // The local engines' state (local_engine_status): the card holder and each
+  // strata alias's supervisor. Read only; loading it never starts an engine.
+  let engineStatus: {
+    card_holder: any; strata: any[]; free_commit: FreeCommitReading | null; engine_backends: string[];
+    pins: Record<string, EnginePins> | null; model_files_dir: string;
+    swap_when_idle: boolean; swap_wait_s: number;
+    card_holders: CardHolderRow[]; card_queue: CardQueueRow[];
+    last_background_skip: Record<string, BackgroundSkipRow>;
+    kv_snapshots: Record<string, KvSnapshotsRow>;
+  } | null = null;
+  let engineStatusError = '';
+  let engineStatusLoading = false;
+  let engineActionBusy = '';
+
+  async function loadEngineStatus() {
+    engineStatusLoading = true;
+    try {
+      const r = await sendCommand('local_engine_status', {});
+      if (r?.status === 'success') {
+        engineStatus = {
+          card_holder: r.card_holder ?? null, strata: r.strata ?? [], free_commit: r.free_commit ?? null,
+          engine_backends: r.engine_backends ?? [], pins: r.pins ?? null,
+          model_files_dir: r.model_files_dir ?? '',
+          swap_when_idle: r.swap_when_idle ?? false, swap_wait_s: r.swap_wait_s ?? 300,
+          card_holders: r.card_holders ?? [], card_queue: r.card_queue ?? [],
+          last_background_skip: r.last_background_skip ?? {},
+          kv_snapshots: r.kv_snapshots ?? {},
+        };
+        engineStatusError = '';
+      } else {
+        engineStatusError = r?.message || 'Could not read the local engines';
+      }
+    } catch (error) {
+      engineStatusError = `Error: ${error}`;
+    } finally {
+      engineStatusLoading = false;
+    }
+  }
+
+  // The idle swap of local engines (ADR-044, amendment 2026-11-02): both settings come
+  // from local_engine_status and a change goes to set_local_engine_swap, which answers
+  // a refusal as an error shown inline; the status is read again either way.
+  let swapBusy = false;
+
+  async function setLocalEngineSwap(enabled: boolean, waitText: string | number) {
+    const wait = parseSwapWait(waitText);
+    if (wait === null) {
+      engineStatusError = SWAP_WAIT_REFUSAL;
+      await loadEngineStatus();
+      return;
+    }
+    swapBusy = true;
+    try {
+      const r = await sendCommand('set_local_engine_swap', { enabled, wait_s: wait });
+      if (r?.status !== 'success') engineStatusError = r?.message || 'Could not set the idle swap';
+    } catch (error) {
+      engineStatusError = `Error: ${error}`;
+    } finally {
+      swapBusy = false;
+      await loadEngineStatus();
+    }
+  }
+
+  // The model files folder: the resolved path comes from local_engine_status, a
+  // choice goes to set_model_files_dir (which checks and creates it) and the status
+  // is read again. An empty path resets to the default, ~/.dpc/models.
+  let modelFilesDirBusy = false;
+
+  async function setModelFilesDir(path: string) {
+    modelFilesDirBusy = true;
+    try {
+      const r = await sendCommand('set_model_files_dir', { path });
+      if (r?.status !== 'success') engineStatusError = r?.message || 'Could not set the model files folder';
+    } catch (error) {
+      engineStatusError = `Error: ${error}`;
+    } finally {
+      modelFilesDirBusy = false;
+      await Promise.all([loadEngineStatus(), loadModelFiles()]);
+    }
+  }
+
+  // The GGUFs in that folder (list_model_files), for the "From the model files
+  // folder" selects of the Add Provider and Edit forms. Read only; it creates nothing.
+  let modelFiles: ModelFileRow[] = [];
+  let modelRunConfigs: string[] = [];   // absolute paths of strata-*.json in <folder>/strata/run-configs
+  let modelFilesError = '';
+  let modelFilesLoading = false;
+
+  async function loadModelFiles() {
+    modelFilesLoading = true;
+    try {
+      const r = await sendCommand('list_model_files', {});
+      if (r?.status === 'success') {
+        modelFiles = r.model_files ?? [];
+        modelRunConfigs = r.run_configs ?? [];
+        modelFilesError = '';
+      } else {
+        modelFilesError = r?.message || 'Could not list the model files folder';
+      }
+    } catch (error) {
+      modelFilesError = `Error: ${error}`;
+    } finally {
+      modelFilesLoading = false;
+    }
+  }
+
+  // Read the folder (and, in Add Provider, the status that carries its path) when a
+  // form that picks a local model opens, so a user with no local alias yet sees it.
+  let modelFilesLoadedForForm = false;
+  $: wantsModelFiles = open && (
+    (selectedTab === 'add' && (newProvider.type === 'llamacpp_server' || newProvider.type === 'strata'))
+    || (editMode && !!editedConfig?.providers?.some((p) => p.type === 'llamacpp_server'))
+  );
+  $: if (wantsModelFiles && !modelFilesLoadedForForm) {
+    modelFilesLoadedForForm = true;
+    loadModelFiles();
+    if (!engineStatus && !engineStatusLoading) loadEngineStatus();
+  }
+  $: if (!wantsModelFiles) modelFilesLoadedForForm = false;
+
+  // A model chosen from the list fills the GGUF path; the one projector in its
+  // folder, if exactly one, fills mmproj (see mmprojAfterChoosing).
+  function chooseNewModelFile(path: string) {
+    if (!path) return;
+    newProvider.model = path;
+    newProvider.mmproj = mmprojAfterChoosing(modelFiles, path, newProvider.mmproj);
+    newProvider = newProvider;
+  }
+
+  function chooseEditedModelFile(i: number, path: string) {
+    if (!editedConfig || !path) return;
+    const provider = editedConfig.providers[i];
+    provider.gguf_path = path;
+    provider.mmproj = mmprojAfterChoosing(modelFiles, path, provider.mmproj);
+    editedConfig = editedConfig;
+  }
+
+  // --- Add Provider, type strata: the run config, the install, the cache suggestion ---
+
+  // list_strata_models: Strata's own model_table (families -> sizes). `on_this_pc` is
+  // Strata's advice and gates nothing in this form.
+  let strataFamilies: StrataModelFamily[] = [];
+  let strataModelsError = '';
+  let strataModelsLoading = false;
+
+  async function loadStrataModels() {
+    if (strataModelsLoading) return;
+    strataModelsLoading = true;
+    try {
+      const r = await sendCommand('list_strata_models', {});
+      if (r?.status === 'success') {
+        strataFamilies = r.families ?? [];
+        strataModelsError = '';
+      } else {
+        strataModelsError = r?.message || r?.error || 'Could not read the list of Strata models';
+      }
+    } catch (error) {
+      strataModelsError = `Error: ${error}`;
+    } finally {
+      strataModelsLoading = false;
+    }
+  }
+
+  let strataModelsLoadedForForm = false;
+  $: wantsStrataModels = open && selectedTab === 'add' && newProvider.type === 'strata';
+  $: if (wantsStrataModels && !strataModelsLoadedForForm) {
+    strataModelsLoadedForForm = true;
+    loadStrataModels();
+  }
+  $: if (!wantsStrataModels) strataModelsLoadedForForm = false;
+
+  // The run configs of the model files folder, for the Add form's select.
+  $: newRunConfigs = runConfigOptions(modelRunConfigs);
+
+  // While the cache budget in the Add form holds a suggestion rather than a typed value:
+  // the time it was made. The "suggested from free commit memory" mark shows while set.
+  let newCacheSuggestedAt: Date | null = null;
+  // The suggestion was held up to the floor of 1024: free commit may not fit the model.
+  let newCacheMayNotFit = false;
+
+  /** Prefill the empty cache budget (or replace an earlier suggestion, never a typed value)
+   *  from the free commit memory read now. No size known or no reading: nothing. */
+  async function offerCacheSuggestion(ramNeededGb: number | null | undefined) {
+    if (ramNeededGb == null) return;
+    const typedByHand = () => newProvider.conversation_cache_mib != null && !newCacheSuggestedAt;
+    if (typedByHand()) return;
+    await loadEngineStatus();
+    if (typedByHand()) return;
+    const free = freeCommitMibOf(engineStatus?.free_commit);
+    const suggested = suggestedConversationCacheMib(free, ramNeededGb);
+    if (suggested == null) return;
+    newProvider.conversation_cache_mib = suggested;
+    newCacheSuggestedAt = new Date();
+    newCacheMayNotFit = cacheSuggestionMayNotFit(free, ramNeededGb);
+    newProvider = newProvider;
+  }
+
+  function setNewCacheMib(raw: string) {
+    const n = parseInt(raw);
+    newProvider.conversation_cache_mib = raw === '' || isNaN(n) ? undefined : n;
+    newCacheSuggestedAt = null;
+    newCacheMayNotFit = false;
+    newProvider = newProvider;
+  }
+
+  // While the resident budget in the Add form holds a suggestion rather than a typed value:
+  // the time it was made. The reading behind it, or behind no suggestion, stays until it is typed over.
+  let newResidentSuggestedAt: Date | null = null;
+  let newResidentSuggestion: ResidentSuggestion | null = null;
+  // The chosen run config's --resident-budget-gib: undefined until read, null when it names none.
+  let newStrataBaseResident: unknown = undefined;
+
+  /** Prefill the empty resident budget (or replace an earlier suggestion, never a typed value)
+   *  when this size needs more RAM than is free now. A base config naming a budget keeps its own. */
+  async function offerResidentSuggestion(path: string, size: StrataModelSize | null) {
+    const typedByHand = () => newProvider.resident_budget_gib != null && !newResidentSuggestedAt;
+    if (typedByHand()) return;
+    await loadEngineStatus();
+    if (typedByHand() || newProvider.strata_base_config !== path) return;
+    const suggestion = newStrataBaseResident === null
+      ? suggestedResidentBudget(engineStatus?.free_commit, size)
+      : null;
+    newResidentSuggestion = suggestion;
+    newProvider.resident_budget_gib = suggestion?.gib ?? undefined;
+    newResidentSuggestedAt = suggestion?.gib != null ? new Date() : null;
+    newProvider = newProvider;
+  }
+
+  function setNewResidentGib(raw: string) {
+    const n = parseFloat(raw);
+    newProvider.resident_budget_gib = raw === '' || isNaN(n) ? undefined : n;
+    newResidentSuggestedAt = null;
+    newResidentSuggestion = null;
+    newProvider = newProvider;
+  }
+
+  // A run config chosen from the select, typed, browsed for, or just installed fills the
+  // new alias's strata_base_config; the size it is named for (or the one just asked for)
+  // sizes the cache and resident budget suggestions.
+  function chooseNewStrataConfig(path: string, fallbackSize?: StrataModelSize | null) {
+    const value = path.trim();
+    newProvider.strata_base_config = value || undefined;
+    newProvider = newProvider;
+    newStrataMaxContext = undefined;
+    newStrataBaseResident = undefined;
+    if (!value) return;
+    const size = sizeForRunConfig(strataFamilies, value) ?? fallbackSize ?? null;
+    fillModelNameFromRunConfig(value);
+    const baseRead = readNewStrataWindow(value);
+    baseRead.then(() => offerResidentSuggestion(value, size));
+    offerCacheSuggestion(size?.ram_needed_gb ?? null);
+  }
+
+  // The Model name the new alias is served under defaults to the run config's model_name
+  // (strata_inspect_base_config, as the Edit form reads it), so Add enables without typing.
+  // It fills an empty field or one still holding an earlier fill of this kind, never a typed value.
+  let newModelFilledFromConfig: string | null = null;
+
+  async function fillModelNameFromRunConfig(path: string) {
+    const mayFill = () => !newProvider.model || newProvider.model === newModelFilledFromConfig;
+    if (!mayFill()) return;
+    try {
+      const r = await sendCommand('strata_inspect_base_config', { path, install_dir: '' });
+      if (r?.status !== 'success' || !r.model_name) return;
+      if (newProvider.strata_base_config !== path || !mayFill()) return;   // moved on while reading
+      newProvider.model = r.model_name;
+      newModelFilledFromConfig = r.model_name;
+      newProvider = newProvider;
+    } catch (error) {
+      console.error('[ProvidersEditor] reading the run config failed:', error);
+    }
+  }
+
+  // The chosen run config's --max-context for the note under Context Window: undefined
+  // until read, null when it names none.
+  let newStrataMaxContext: unknown = undefined;
+
+  async function readNewStrataWindow(path: string) {
+    try {
+      const r = await sendCommand('strata_inspect_base_config', { path, install_dir: '' });
+      if (r?.status !== 'success' || newProvider.strata_base_config !== path) return;
+      newStrataMaxContext = r.values?.max_context ?? null;
+      newStrataBaseResident = r.values?.resident_budget_gib ?? null;
+    } catch (error) {
+      console.error('[ProvidersEditor] reading the run config failed:', error);
+    }
+  }
+
+  async function pickNewStrataConfig() {
+    if (!canBrowse) return;
+    try {
+      const { open: openDialog } = await import('@tauri-apps/plugin-dialog');
+      const current = newProvider.strata_base_config || '';
+      const picked = await openDialog({
+        multiple: false,
+        directory: false,
+        defaultPath: current ? current.replace(/[\\/][^\\/]*$/, '') : (engineStatus?.model_files_dir || undefined),
+        title: 'Select a Strata run config (strata-<model>.json)',
+        filters: [{ name: 'json', extensions: ['json'] }, { name: 'All files', extensions: ['*'] }],
+      });
+      if (typeof picked !== 'string' || !picked) return;
+      chooseNewStrataConfig(picked);
+    } catch (err) {
+      console.error('[ProvidersEditor] strata run config dialog failed:', err);
+    }
+  }
+
+  let strataInstallBusy = false;
+  let strataInstallError = '';
+  let strataInstallNote = '';
+  // The size last asked for, for a run config that names no listed size.
+  let strataInstallSize: StrataModelSize | null = null;
+
+  /** Ask for a Strata model: the backend raises the consent dialog and the install starts
+   *  at the owner's yes. `ggufDir` takes the owner's own catalog files in place. */
+  async function installNewStrataModel(family: StrataModelFamily, size: StrataModelSize, ggufDir?: string) {
+    strataInstallBusy = true;
+    strataInstallError = '';
+    strataInstallNote = '';
+    strataInstallSize = size;
+    try {
+      const params: Record<string, unknown> = { family: family.family, model: size.model, images: size.images ?? true };
+      if (ggufDir) params.gguf_dir = ggufDir;
+      const r = await sendCommand('install_strata_model', params);
+      if (r?.status !== 'success') {
+        strataInstallError = r?.message || r?.error || 'Could not start the install';
+      } else if (r.run_config) {
+        strataInstallNote = r.message || 'Already installed.';
+        await useInstalledStrataConfig(r.run_config);
+      } else {
+        strataInstallNote = r.asked
+          ? 'Waiting for your answer in the download dialog.'
+          : 'Nothing was started: no download dialog was raised.';
+        offerCacheSuggestion(size.ram_needed_gb);
+      }
+    } catch (error) {
+      strataInstallError = `Error: ${error}`;
+    } finally {
+      strataInstallBusy = false;
+    }
+  }
+
+  async function installNewStrataModelFromMyFiles(family: StrataModelFamily, size: StrataModelSize) {
+    if (!canBrowse) return;
+    try {
+      const { open: openDialog } = await import('@tauri-apps/plugin-dialog');
+      const picked = await openDialog({
+        multiple: false,
+        directory: true,
+        defaultPath: engineStatus?.model_files_dir || undefined,
+        title: `Select the folder holding the files of ${family.title || family.family} ${size.model}`,
+      });
+      if (typeof picked !== 'string' || !picked) return;   // cancelled
+      await installNewStrataModel(family, size, picked);
+    } catch (err) {
+      strataInstallError = `Error: ${err}`;
+    }
+  }
+
+  // An install ended (model_download_completed for 'strata-model', carrying run_config)
+  // while this form is open for strata: read the folder again and take the new run config.
+  async function useInstalledStrataConfig(runConfig: string) {
+    await loadModelFiles();
+    chooseNewStrataConfig(runConfig, strataInstallSize);
+    loadStrataModels();   // refreshes the "installed" marks
+  }
+
+  async function pickModelFilesDir() {
+    if (!canBrowse) return;
+    try {
+      const { open: openDialog } = await import('@tauri-apps/plugin-dialog');
+      const picked = await openDialog({
+        multiple: false,
+        directory: true,
+        defaultPath: engineStatus?.model_files_dir || undefined,
+        title: 'Select the model files folder',
+      });
+      if (typeof picked !== 'string' || !picked) return;   // cancelled
+      await setModelFilesDir(picked);
+    } catch (err) {
+      console.error('[ProvidersEditor] model files folder dialog failed:', err);
+    }
+  }
+
+  // Both local engines share one card, so the status loads for either type.
+  $: hasLocalEngine = !!config?.providers?.some((p) => p.type === 'strata' || p.type === 'llamacpp_server');
+  let engineStatusLoadedForOpen = false;
+  $: if (open && hasLocalEngine && !engineStatusLoadedForOpen) {
+    engineStatusLoadedForOpen = true;
+    loadEngineStatus();
+  }
+  $: if (!open) engineStatusLoadedForOpen = false;
+
+  // The status is an argument, not read from the closure: this component is in
+  // legacy mode, where a template call is untracked and re-runs only when its
+  // arguments change — the row stayed at its first, empty read while the card
+  // holder beside it updated.
+  function strataRow(status: typeof engineStatus, alias: string): any | null {
+    return status?.strata?.find((r) => r.alias === alias) ?? null;
+  }
+
+  async function engineAction(command: 'stop_local_engine' | 'strata_reset_failure', alias: string) {
+    engineActionBusy = `${command}:${alias}`;
+    try {
+      const r = await sendCommand(command, { alias });
+      if (r?.status !== 'success') engineStatusError = r?.message || `${command} failed`;
+    } catch (error) {
+      engineStatusError = `Error: ${error}`;
+    } finally {
+      engineActionBusy = '';
+      await loadEngineStatus();
+    }
+  }
+
+  // Save-time draft confirmation (Mike, 2026-09-28: Save used to drop a
+  // filled-but-not-added new-provider draft silently)
+  let showDraftConfirm: boolean = false;
+  let draftConfirmReason: string = '';
+
   // Model info query state
   let showModelInfo: boolean = false;
   let modelInfoData: any = null;
@@ -232,6 +984,61 @@
   // Uses the shared peerProviders store from coreService for proper reactivity
   let remotePeerLoading: string = '';  // peer_id being fetched
   let remotePeerError: string = '';
+
+  // The models a NeuralDeep key can use (query_provider_models), per form:
+  // 'new' for the Add form, 'edit-<i>' for a provider being edited. The key is
+  // resolved by the backend and never comes back here.
+  type ModelList = { loading: boolean; error: string; models: ProviderModel[] | null };
+  const KEY_IN_ENV_FIELD_HINT = 'This looks like a key, not a variable name — use the API Key field';
+  let modelLists: Record<string, ModelList> = {};
+  const autoLoadedModelLists = new Set<string>();
+
+  async function loadProviderModels(listKey: string, p: Provider, savedAlias?: string) {
+    // A key in the variable-name field is never sent as a name (see apiKeyEnv.ts).
+    if (looksLikeKey(p.api_key_env) && !p.api_key) {
+      modelLists[listKey] = { loading: false, error: KEY_IN_ENV_FIELD_HINT, models: null };
+      return;
+    }
+    modelLists[listKey] = { loading: true, error: '', models: modelLists[listKey]?.models ?? null };
+    try {
+      const result = await sendCommand('query_provider_models', {
+        provider_type: p.type,
+        provider_alias: savedAlias || undefined,
+        base_url: p.base_url || undefined,
+        api_key_env: envNameOrUndefined(p.api_key_env),
+        api_key: p.api_key || undefined,
+      });
+      if (result && result.status === 'success') {
+        modelLists[listKey] = { loading: false, error: '', models: result.models ?? [] };
+      } else {
+        modelLists[listKey] = { loading: false, error: result?.message || 'Could not load the model list', models: null };
+      }
+    } catch (error) {
+      modelLists[listKey] = { loading: false, error: `Error: ${error}`, models: null };
+    }
+  }
+
+  // Auto-load once when a form shows a NeuralDeep provider; Load models re-reads.
+  $: if (open && selectedTab === 'add') {
+    if (newProvider.type === 'neuraldeep' && !autoLoadedModelLists.has('new')) {
+      autoLoadedModelLists.add('new');
+      loadProviderModels('new', { ...newProvider, base_url: 'https://api.neuraldeep.ru/v1' });
+    } else if (newProvider.type !== 'neuraldeep') {
+      autoLoadedModelLists.delete('new');
+    }
+  }
+  $: if (open && editMode && editedConfig) {
+    editedConfig.providers.forEach((p, i) => {
+      const listKey = `edit-${i}`;
+      if (p.type === 'neuraldeep' && !autoLoadedModelLists.has(listKey)) {
+        autoLoadedModelLists.add(listKey);
+        loadProviderModels(listKey, p, originalAliases.get(i));
+      }
+    });
+  }
+  $: if (!editMode) {
+    for (const k of [...autoLoadedModelLists]) if (k.startsWith('edit-')) autoLoadedModelLists.delete(k);
+  }
 
   // Context window presets
   const CONTEXT_WINDOW_PRESETS = [
@@ -291,8 +1098,8 @@
   // it moved to the OpenAI-shaped platform API — same 1.0-while-thinking rule the
   // coding endpoint had.
   function temperatureDefaultLabel(type: ProviderType): string {
-    if (type === 'ollama') return 'Model default (not sent)';
-    if (type === 'deepseek' || type === 'zai' || type === 'llamacpp_server') return 'Provider default (1.0)';
+    if (type === 'ollama' || type === 'neuraldeep') return 'Model default (not sent)';
+    if (type === 'deepseek' || type === 'zai' || type === 'llamacpp_server' || type === 'strata') return 'Provider default (1.0)';
     return 'Default (0.7)';
   }
 
@@ -305,13 +1112,9 @@
     return p.type === 'deepseek' && p.thinking?.enabled !== false;
   }
 
-  // Selecting "Custom..." must show the manual input even while temperature is
-  // still unset — tracked per provider index, reset on entering edit mode.
-  let customTempMode: Record<number, boolean> = {};
-
-  function tempSelectValue(i: number): string | number {
-    const t = editedConfig?.providers[i]?.temperature;
-    if (customTempMode[i] || (t !== undefined && !TEMPERATURE_PRESETS.some(p => p.value === t))) return 'custom';
+  function tempSelectValue(cfg: typeof editedConfig, i: number): string | number {
+    const t = cfg?.providers[i]?.temperature;
+    if (t != null && !TEMPERATURE_PRESETS.some(p => p.value === t)) return 'custom';
     return t ?? '';
   }
 
@@ -320,13 +1123,13 @@
   // Saying no explicitly is what a checkbox cannot express, and it is the
   // case that matters — a model that spends its whole budget reasoning
   // answers with nothing at all.
-  function thinkSelectValue(i: number): string {
-    const t = editedConfig?.providers[i]?.think;
+  function thinkSelectValue(cfg: typeof editedConfig, i: number): string {
+    const t = cfg?.providers[i]?.think;
     return t === undefined ? '' : t ? 'on' : 'off';
   }
 
-  function getSamplingParam(i: number, key: string): number | '' {
-    const v = (editedConfig?.providers[i] as any)?.[key];
+  function getSamplingParam(cfg: typeof editedConfig, i: number, key: string): number | '' {
+    const v = (cfg?.providers[i] as any)?.[key];
     return v ?? '';
   }
 
@@ -351,6 +1154,28 @@
     think: false, // Reasoning is opt-in on a new provider — see the form's help text
   };
 
+  // Whether the alias field was typed by hand — while false, it is kept in
+  // sync with suggestProviderAlias(); clearing it resumes the suggestion.
+  let aliasTouched = false;
+
+  $: existingProviderAliases = editedConfig?.providers.map((p) => p.alias) ?? [];
+
+  // Before the validation below: a reactive statement does not re-run for an
+  // assignment made by a later one in the same tick, so a model picked from a
+  // list (one change, no further keystroke) left the check on the empty alias.
+  $: if (!aliasTouched) {
+    const suggested = suggestProviderAlias(
+      newProvider.model, newProvider.type, existingProviderAliases,
+      newProvider.type === 'remote_peer' ? peerDisplayName($nodeStatus?.peer_info, newProvider.peer_id) : undefined,
+    );
+    if (newProvider.alias !== suggested) newProvider.alias = suggested;
+  }
+  $: addProviderValidation = validateProviderDraftForAdd(newProvider, existingProviderAliases);
+
+  function onAliasInput() {
+    aliasTouched = newProvider.alias.trim() !== '';
+  }
+
   let effortWords: Record<string, { words: string[]; default: string | null }> = {};
 
   const FLEET_EFFORTS = ['low', 'medium', 'high', 'max'];
@@ -358,8 +1183,8 @@
   /** The words this alias may be given: the model's own when they were read
    *  from it, the fleet scale otherwise. A stored value the model does not
    *  know stays on the list so opening the form cannot silently clear it. */
-  function effortOptions(alias: string, current?: string) {
-    const known = effortWords[alias]?.words;
+  function effortOptions(allWords: typeof effortWords, alias: string, current?: string) {
+    const known = allWords[alias]?.words;
     const base = known ?? FLEET_EFFORTS;
     const words = current && current !== 'off' && !base.includes(current)
       ? [...base, current]
@@ -368,8 +1193,29 @@
       value: w,
       label:
         w.charAt(0).toUpperCase() + w.slice(1) +
-        (known && w === effortWords[alias]?.default ? ' — default for this model' : '') +
+        (known && w === allWords[alias]?.default ? ' — default for this model' : '') +
         (known && !known.includes(w) ? ' — not in this model' : ''),
+    }));
+  }
+
+  // The words a Strata chat template takes. The backend reads them from a GGUF
+  // (`effort_words`, keyed by gguf_path), which a Strata alias has none of, so
+  // this mirrors `TEMPLATE_EFFORTS` in llamacpp_server_provider.py; a test pins
+  // the two equal. `high` and `max` reach the engine as `xhigh`, so they are not
+  // offered as separate rungs.
+  const STRATA_EFFORTS = ['low', 'medium', 'xhigh'];
+
+  /** The Strata list. A stored value outside it (an old `high`) stays on the
+   *  list so opening the form cannot silently clear it. */
+  function strataEffortOptions(current?: string) {
+    const words = current && current !== 'off' && !STRATA_EFFORTS.includes(current)
+      ? [...STRATA_EFFORTS, current]
+      : STRATA_EFFORTS;
+    return words.map((w) => ({
+      value: w,
+      label: w + (STRATA_EFFORTS.includes(w) ? ''
+        : w === 'high' || w === 'max' ? ' — sent to the engine as xhigh'
+        : ' — not a word of the template, refused on save'),
     }));
   }
 
@@ -405,13 +1251,73 @@
     resetNewProviderForm();
   }
 
-  // Save changes
+  // Save changes — gated on the new-provider draft first (see showDraftConfirm)
   async function saveChanges() {
     if (!editedConfig) return;
+
+    if (isProviderDraftFilled(newProvider)) {
+      draftConfirmReason = '';
+      showDraftConfirm = true;
+      return;
+    }
+
+    await doSave();
+  }
+
+  /** "Add '<alias>' and save" — reuses addNewProvider()'s own logic, then saves. */
+  async function confirmAddDraftAndSave() {
+    if (!editedConfig) return;
+    const existingAliases = editedConfig.providers.map((p) => p.alias);
+    const validation = validateProviderDraftForAdd(newProvider, existingAliases);
+    if (!validation.valid) {
+      draftConfirmReason = validation.reason ?? 'The new provider cannot be added as filled in.';
+      return;
+    }
+    showDraftConfirm = false;
+    draftConfirmReason = '';
+    addNewProvider();
+    await doSave();
+  }
+
+  /** "Discard the draft and save" */
+  async function confirmDiscardDraftAndSave() {
+    showDraftConfirm = false;
+    draftConfirmReason = '';
+    resetNewProviderForm();
+    await doSave();
+  }
+
+  function cancelDraftConfirm() {
+    showDraftConfirm = false;
+    draftConfirmReason = '';
+  }
+
+  async function doSave() {
+    if (!editedConfig) return;
+
+    const keyInEnvField = editedConfig.providers.find((p) => looksLikeKey(p.api_key_env));
+    if (keyInEnvField) {
+      saveMessage = `${keyInEnvField.alias}: ${KEY_IN_ENV_FIELD_HINT}`;
+      saveMessageType = 'error';
+      return;
+    }
 
     isSaving = true;
     saveMessage = '';
     saveMessageType = '';
+
+    // An emptied number input binds to null; absent is what "unset" means to the backend.
+    for (const p of editedConfig.providers) {
+      if (p.temperature === null) delete p.temperature;
+      if (p.context_window === null) delete p.context_window;
+      if (p.max_tokens === null) delete p.max_tokens;
+      // A Strata alias saved before the pin carries the hand-raised tested version; the backend
+      // ignores both keys, so the save drops them rather than keep a number nothing reads.
+      if (p.type === 'strata') {
+        delete (p as Record<string, unknown>).tested_version;
+        delete (p as Record<string, unknown>).tested_version_date;
+      }
+    }
 
     try {
       const result = await sendCommand('save_providers_config', {
@@ -487,42 +1393,100 @@
   // Get the config to display (edited or original)
   $: displayConfig = editedConfig || config;
 
-  // --- Account balance (pay-per-use providers, e.g. DeepSeek) — Phase 2b ---
-  const LOW_BALANCE_USD = 3;       // early-warning threshold
-  const CRITICAL_BALANCE_USD = 1;  // urgent threshold
+  // --- Account balances (pay-per-use / subscription vendor providers) ---
+  // 2026-09-28: was a single card for one hard-picked alias with a literal
+  // '$' and USD-only thresholds; now one row per account (DeepSeek,
+  // NeuralDeep, ... — whichever wallets/keys are configured), each showing
+  // its own currency, quota line, blocked-model line, and any provider-side
+  // error in place of a bare "insufficient".
   let balanceLoading = false;
 
-  async function refreshBalance() {
+  $: payPerUseAliases = (displayConfig?.providers ?? [])
+    .filter((p) => p.type === 'deepseek' || p.type === 'neuraldeep')
+    .map((p) => p.alias);
+  $: hasPayPerUseProvider = payPerUseAliases.length > 0;
+
+  async function refreshBalances() {
     balanceLoading = true;
     try {
-      await getProviderBalance();
+      await getProviderBalances();
     } finally {
       balanceLoading = false;
     }
   }
 
-  $: hasPayPerUseProvider = !!displayConfig?.providers?.some((p) => p.type === 'deepseek');
-  $: balResult = $providerBalance;
-  $: balanceUnsupported = !!balResult && balResult.status === 'unsupported';
-  $: balanceError = balResult && balResult.status === 'error' ? (balResult.message || 'error') : '';
-  $: balanceInfo = balResult && balResult.status === 'success' && balResult.balance && Array.isArray(balResult.balance.balance_infos)
-    ? balResult.balance.balance_infos[0] : null;
-  $: balanceAlias = (balResult && balResult.alias) || '';
-  $: balanceCurrency = balanceInfo ? (balanceInfo.currency || 'USD') : 'USD';
-  $: balanceTotal = balanceInfo ? balanceInfo.total_balance : null;
-  $: balanceAvailable = balResult && balResult.balance ? balResult.balance.is_available !== false : true;
-  $: balanceNum = balanceTotal !== null && balanceTotal !== undefined ? parseFloat(balanceTotal) : NaN;
-  $: balanceLevel = (!balanceAvailable || (!isNaN(balanceNum) && balanceNum < CRITICAL_BALANCE_USD)) ? 'critical'
-    : (!isNaN(balanceNum) && balanceNum < LOW_BALANCE_USD) ? 'low'
-    : 'ok';
+  function aliasModel(cfg: typeof displayConfig, alias: string): string | undefined {
+    return (cfg?.providers ?? []).find((p) => p.alias === alias)?.model;
+  }
+
+  // Rows to render: the accounts store when it has something (populated by
+  // the same background poll the Sidebar reads), else this editor's own
+  // aliases with nothing checked yet — so opening the tab before the first
+  // poll still shows every configured account, just unchecked.
+  $: accountRows = $providerAccounts.length > 0
+    ? $providerAccounts
+    : payPerUseAliases.map((alias): AccountRow => ({
+        account: alias, label: alias, aliases: [alias], result: { status: 'unsupported' },
+      }));
+
+  function rowQuotaLine(row: AccountRow): string {
+    return row.result?.status === 'success' ? formatQuotaLine(row.result.balance) : '';
+  }
+  function rowQuotaLineTitle(row: AccountRow): string {
+    return row.result?.status === 'success' ? formatQuotaLineTitle(row.result.balance) : '';
+  }
+  function rowQuotaWarn(row: AccountRow): boolean {
+    return row.result?.status === 'success' ? quotaHasWarning(row.result.balance) : false;
+  }
+  function rowBlockedModelLine(row: AccountRow, cfg: typeof displayConfig): string {
+    if (row.result?.status !== 'success') return '';
+    // A multi-alias account (e.g. one NeuralDeep key serving several
+    // aliases) is checked against each alias's own configured model in turn;
+    // the first that matches is shown.
+    for (const alias of row.aliases) {
+      const line = blockedModelLine(row.result.balance?.quota, aliasModel(cfg, alias));
+      if (line) return line;
+    }
+    return '';
+  }
+  function rowErrorText(row: AccountRow): string {
+    return balanceErrorText(row.result);
+  }
+  function rowUnsupported(row: AccountRow): boolean {
+    return row.result?.status === 'unsupported';
+  }
+  function rowLevel(row: AccountRow): 'ok' | 'low' | 'critical' | 'neutral' {
+    return accountLevel(row.result?.balance);
+  }
+  function rowCurrency(row: AccountRow): string {
+    return row.result?.balance?.balance_infos?.[0]?.currency || '';
+  }
+  function rowTotal(row: AccountRow): string | null {
+    const total = row.result?.balance?.balance_infos?.[0]?.total_balance;
+    return total !== undefined ? total : null;
+  }
+  function rowLabel(row: AccountRow): string {
+    return row.label || providerTypeLabel(row.provider_type);
+  }
 
   // Delete provider
   async function deleteProvider(index: number) {
     if (!editedConfig) return;
     const provider = editedConfig.providers[index];
-    const confirmed = await confirmAsync(`Delete provider '${provider.alias}'?`, { kind: 'warning' });
+    // Name the agents that use the alias: the list as it is now, the store's copy when it cannot be had.
+    let agents: any[] = get(agentsList) as any[];
+    try {
+      const fresh = await sendCommand('list_agents', {});
+      if (fresh?.status === 'success' && Array.isArray(fresh.agents)) agents = fresh.agents;
+    } catch (e) {
+      // The store's copy stands.
+    }
+    const confirmed = await confirmAsync(deleteProviderPrompt(provider.alias, agents), { kind: 'warning' });
     if (confirmed) {
       editedConfig.providers.splice(index, 1);
+      expanded = {}; // indexes moved; the cards fall back to what is remembered by alias
+      storedExpanded.delete(provider.alias);
+      writeStoredExpanded();
       // If deleted provider was default, reset default
       if (editedConfig.default_provider === provider.alias) {
         editedConfig.default_provider = editedConfig.providers[0]?.alias || '';
@@ -547,6 +1511,17 @@
       }
       editedConfig = editedConfig; // Trigger reactivity
     }
+  }
+
+  // No <select bind:value> inside the providers {#each}: Svelte 5.56 legacy mode
+  // (not 5.43) adds every name the loop references, the row index i among them,
+  // to the invalidation of each editedConfig mutation in this script, where i
+  // does not exist (ReferenceError on "Set as Vision Default"). Selects there use
+  // value= + on:change through this helper; providersEditorCompiles.test.ts guards it.
+  function setProviderField(i: number, key: string, value: string) {
+    if (!editedConfig) return;
+    (editedConfig.providers[i] as any)[key] = value;
+    editedConfig = editedConfig; // Trigger reactivity
   }
 
   // Set default provider
@@ -641,7 +1616,6 @@
   function startEditing() {
     if (!config) return;
     editMode = true;
-    customTempMode = {};
     editedConfig = JSON.parse(JSON.stringify(config));
     if (!editedConfig) return; // Guard against null
     // Track original aliases
@@ -678,7 +1652,29 @@
       peer_id: '',  // For dpc_agent remote inference
       think: false, // Reasoning is opt-in on a new provider — see the form's help text
     };
+    aliasTouched = false;
+    newCacheSuggestedAt = null;
+    newCacheMayNotFit = false;
+    newResidentSuggestedAt = null;
+    newResidentSuggestion = null;
+    newStrataBaseResident = undefined;
+    newModelFilledFromConfig = null;
+    newStrataMaxContext = undefined;
+    strataInstallError = '';
+    strataInstallNote = '';
+    strataInstallSize = null;
   }
+
+  // An install of a Strata model ends (model_download_completed with run_config): when this
+  // Add form is open for strata, take the run config it wrote. The store is read through
+  // a subscription, not `$modelDownloadCompleted`: the download panel clears it right after
+  // it handles the event, and a subscriber is told at the set, before the clear.
+  const stopWatchingStrataInstall = modelDownloadCompleted.subscribe((done) => {
+    if (!done || done.model_name !== STRATA_MODEL_DOWNLOAD || !done.run_config) return;
+    if (!(open && selectedTab === 'add' && newProvider.type === 'strata')) return;
+    useInstalledStrataConfig(done.run_config);
+  });
+  onDestroy(stopWatchingStrataInstall);
 
   // Add new provider
   function addNewProvider() {
@@ -715,17 +1711,31 @@
       provider.model = newProvider.model || 'deepseek-v4-flash';
       provider.base_url = 'https://api.deepseek.com';
       provider.context_window = 1000000;
+    } else if (newProvider.type === 'neuraldeep') {
+      provider.api_key_env = 'NEURALDEEP_API_KEY';
+      provider.model = newProvider.model || 'qwen3.8-27b';
+      provider.base_url = 'https://api.neuraldeep.ru/v1';
+      provider.context_window = 262144;
     } else if (newProvider.type === 'llamacpp_server') {
       // The form's single Model field carries the GGUF path — that is the one
       // thing this type cannot default. Everything else has a measured default
       // in the supervisor (n_ctx 262144, -ngl 999, MTP draft 3, --jinja).
       provider.gguf_path = newProvider.model || '';
+      if (newProvider.mmproj) provider.mmproj = newProvider.mmproj;
       provider.context_window = 262144;
       // The card's thinking-mode sampling, prefilled so the alias is honest
       // from birth; the backend logs an advisory when these are missing.
       provider.temperature = 1.0;
       provider.top_p = 0.95;
       provider.top_k = 20;
+    } else if (newProvider.type === 'strata') {
+      // Nothing to default: the base config is the one chosen or installed in this
+      // form (or later in Edit), and the cache budget is a measurement or the form's
+      // marked suggestion, never a default (ADR-044 point 7). Save refuses the alias
+      // until both are set; an empty install dir is DPC's own install.
+      if (newProvider.strata_base_config) provider.strata_base_config = newProvider.strata_base_config;
+      if (newProvider.conversation_cache_mib != null) provider.conversation_cache_mib = newProvider.conversation_cache_mib;
+      if (newProvider.resident_budget_gib != null) provider.resident_budget_gib = newProvider.resident_budget_gib;
     } else if (newProvider.type === 'local_whisper') {
       provider.device = 'auto';
       provider.compile_model = true;
@@ -742,18 +1752,28 @@
     } else if (newProvider.type === 'gemini') {
       provider.api_key_env = 'GEMINI_API_KEY';
       provider.context_window = 1000000;
-    } else if (newProvider.type === 'github_models') {
-      provider.api_key_env = 'GITHUB_TOKEN';
-      provider.context_window = 128000;
     } else if (newProvider.type === 'gigachat') {
       provider.api_key_env = 'GIGACHAT_CREDENTIALS';
       provider.scope = 'GIGACHAT_API_PERS';
       provider.verify_ssl = true;
       provider.context_window = 128000;
+    } else if (newProvider.type === 'remote_peer') {
+      // Both come from the two pickers: peer_id from the connected peers, `provider`
+      // and `model` from the row the peer offered. No timeout: the provider's own
+      // default (1200 s) is the host's budget plus overhead.
+      provider.peer_id = newProvider.peer_id ?? '';
+      provider.provider = newProvider.provider || undefined;
+      if (newProvider.model) provider.model = newProvider.model;
+      else delete provider.model;
     }
 
     // Carry over user-entered optional settings (override type defaults where set)
-    if (newProvider.api_key_env) provider.api_key_env = newProvider.api_key_env;
+    const envName = envNameOrUndefined(newProvider.api_key_env);
+    if (envName) provider.api_key_env = envName;
+    // The same plaintext alternative the edit form offers for these types.
+    if (newProvider.api_key && ['zai', 'deepseek', 'neuraldeep'].includes(newProvider.type)) {
+      provider.api_key = newProvider.api_key;
+    }
     if (newProvider.context_window !== undefined) provider.context_window = newProvider.context_window;
     if (newProvider.temperature !== undefined) provider.temperature = newProvider.temperature;
     if (newProvider.max_tokens !== undefined) provider.max_tokens = newProvider.max_tokens;
@@ -762,6 +1782,7 @@
 
     editedConfig.providers.push(provider);
     editedConfig = editedConfig; // Trigger reactivity
+    setExpanded(editedConfig.providers.length - 1, provider.alias, true); // a new card opens
 
     // Reset form and switch to list tab
     resetNewProviderForm();
@@ -858,14 +1879,14 @@
   }
 
   // Get providers for a remote peer (uses shared store)
-  function getRemotePeerProviders(peerId: string | undefined): any[] {
+  function getRemotePeerProviders(byPeer: Map<string, any[]>, peerId: string | undefined): any[] {
     if (!peerId) return [];
-    return $peerProviders.get(peerId) || [];
+    return byPeer.get(peerId) || [];
   }
 
   // Get unique models from remote peer providers
-  function getRemotePeerModels(peerId: string | undefined): string[] {
-    const providers = getRemotePeerProviders(peerId);
+  function getRemotePeerModels(byPeer: Map<string, any[]>, peerId: string | undefined): string[] {
+    const providers = getRemotePeerProviders(byPeer, peerId);
     const models = new Set<string>();
     providers.forEach((p: any) => {
       if (p.model) {
@@ -876,13 +1897,562 @@
   }
 
   // Check if peer providers are loading
-  function isRemotePeerLoading(peerId: string | undefined): boolean {
+  function isRemotePeerLoading(loading: string, peerId: string | undefined): boolean {
     if (!peerId) return false;
-    return remotePeerLoading === peerId;
+    return loading === peerId;
+  }
+
+  // The remote_peer form: what a peer offers, asked once per pick and again on the
+  // button. Keyed by peer id; the rows themselves live in the shared peerProviders
+  // store, so the dpc_agent block above and this one read one list.
+  let remotePeerFetches: Record<string, { loading: boolean; error: string }> = {};
+
+  async function loadRemotePeerModels(peerId: string) {
+    if (!peerId) return;
+    remotePeerFetches[peerId] = { loading: true, error: '' };
+    try {
+      const result = await sendCommand('query_remote_providers', { peer_id: peerId });
+      if (result === false) {
+        remotePeerFetches[peerId] = { loading: false, error: 'Backend not connected. Please check the service is running.' };
+      } else if (result && result.status === 'success') {
+        // The answer carries the rows even when it came from the cache, which sends
+        // no peer_providers_updated event; the store is written here as well.
+        if (Array.isArray(result.providers)) {
+          peerProviders.update((map) => new Map(map).set(peerId, result.providers));
+        }
+        remotePeerFetches[peerId] = { loading: false, error: '' };
+      } else {
+        remotePeerFetches[peerId] = { loading: false, error: result?.message || 'Failed to fetch providers' };
+      }
+    } catch (error) {
+      remotePeerFetches[peerId] = { loading: false, error: `Error: ${error}` };
+    }
+  }
+
+  // Picking a peer in the Add form: its models are not the previous peer's, so the
+  // model and the alias suggestion start again.
+  function pickNewRemotePeer(peerId: string) {
+    newProvider.peer_id = peerId;
+    newProvider.provider = undefined;
+    newProvider.model = '';
+    newProvider = newProvider;
+    if (peerId) loadRemotePeerModels(peerId);
+  }
+
+  function pickNewRemoteModel(choice: PeerModelChoice | null) {
+    if (!choice) {
+      newProvider.provider = undefined;
+      newProvider.model = '';
+    } else {
+      const f = remotePeerFields(newProvider.peer_id ?? '', choice);
+      newProvider.provider = f.provider;
+      newProvider.model = f.model ?? '';
+    }
+    newProvider = newProvider;
+  }
+
+  function pickEditedRemotePeer(i: number, peerId: string) {
+    if (!editedConfig) return;
+    const p = editedConfig.providers[i];
+    p.peer_id = peerId;
+    p.provider = undefined;
+    p.model = undefined;
+    editedConfig = editedConfig;
+    if (peerId) loadRemotePeerModels(peerId);
+  }
+
+  function pickEditedRemoteModel(i: number, choice: PeerModelChoice | null) {
+    if (!editedConfig) return;
+    const p = editedConfig.providers[i];
+    if (!choice) {
+      p.provider = undefined;
+      p.model = undefined;
+    } else {
+      const f = remotePeerFields(p.peer_id ?? '', choice);
+      p.provider = f.provider;
+      p.model = f.model;
+    }
+    editedConfig = editedConfig;
+  }
+
+  // An alias opened for editing asks its peer once, like the NeuralDeep list does.
+  $: if (open && editMode && editedConfig) {
+    editedConfig.providers.forEach((p, i) => {
+      const key = `edit-peer-${i}`;
+      if (p.type === 'remote_peer' && p.peer_id && !autoLoadedModelLists.has(key)) {
+        autoLoadedModelLists.add(key);
+        loadRemotePeerModels(p.peer_id);
+      }
+    });
   }
 </script>
 
 <svelte:window on:keydown={handleKeydown} />
+
+<!-- The two pickers of a remote_peer alias: a peer from the connected ones, then a
+     model from what that peer offers. The same markup serves the Add form and an
+     alias being edited; the callers say where a pick is written. -->
+{#snippet remotePeerPickers(
+  idPrefix: string,
+  peerId: string,
+  providerAlias: string,
+  onPeer: (id: string) => void,
+  onModel: (choice: PeerModelChoice | null) => void,
+)}
+  {@const peers = peerChoices($nodeStatus?.peer_info, peerId)}
+  {@const choices = peerModelChoices($peerProviders.get(peerId))}
+  {@const fetchState = remotePeerFetches[peerId]}
+  {@const picker = remotePeerModelState(peers, peerId, fetchState, choices)}
+  <div class="form-group">
+    <label for="{idPrefix}-peer">Peer</label>
+    <select
+      id="{idPrefix}-peer"
+      value={peerId}
+      on:change={(e) => onPeer(e.currentTarget.value)}
+      disabled={peers.length === 0}
+    >
+      <option value="">{peers.length ? 'Pick a connected peer' : 'No peer connected'}</option>
+      {#each peers as peer}
+        <option value={peer.node_id}>{peer.label}</option>
+      {/each}
+    </select>
+  </div>
+  <div class="form-group">
+    <label for="{idPrefix}-model">Model</label>
+    <div class="input-with-button model-picker">
+      <select
+        id="{idPrefix}-model"
+        value={providerAlias}
+        on:change={(e) => onModel(choices.find((c) => c.alias === e.currentTarget.value) ?? null)}
+        disabled={!choices.length}
+      >
+        <option value="">{picker.kind === 'loading' ? 'Loading…' : choices.length ? 'Pick a model the peer offers' : 'Nothing to pick'}</option>
+        {#if providerAlias && !choices.some((c) => c.alias === providerAlias)}
+          <option value={providerAlias}>{providerAlias} ({NOT_AVAILABLE_NOW})</option>
+        {/if}
+        {#each choices as c}
+          <option value={c.alias}>{c.label}</option>
+        {/each}
+      </select>
+      <button
+        type="button"
+        class="btn-fetch"
+        on:click={() => loadRemotePeerModels(peerId)}
+        disabled={!peerId || fetchState?.loading || picker.kind === 'peer-offline'}
+        title="Ask the peer what it offers again"
+      >{fetchState?.loading ? '⏳' : 'Refresh'}</button>
+    </div>
+    {#if picker.text}
+      <p class="help-text" class:warn={picker.kind !== 'loading' && picker.kind !== 'no-peer-picked'}>{picker.text}</p>
+    {:else}
+      <p class="help-text">What this peer offers this node. The alias on the peer is saved as the provider, its model as the model.</p>
+    {/if}
+  </div>
+{/snippet}
+
+<!-- The read-only state of one strata alias (local_engine_status). -->
+{#snippet strataStatus(alias: string)}
+  {@const row = strataRow(engineStatus, alias)}
+  <div class="strata-status">
+    <div class="strata-status-head">
+      <strong>Engine status</strong>
+      <button type="button" class="btn-fetch" on:click={loadEngineStatus} disabled={engineStatusLoading}
+        title="Read the launcher's state again; never starts it">{engineStatusLoading ? '⏳' : 'Refresh'}</button>
+    </div>
+    {#if engineStatusError}
+      <p class="help-text warn">{engineStatusError}</p>
+    {/if}
+    {#if !row}
+      <p class="help-text">Not loaded yet — save the alias, then Refresh.</p>
+    {:else}
+      <p>
+        <strong>State:</strong>
+        <span class="strata-state strata-state-{row.state}">{row.state}</span>
+        {#if row.port}<span class="help-text"> on :{row.port}</span>{/if}
+      </p>
+      <p>
+        <strong>Engine version:</strong> {row.engine_version ?? 'not read yet'}
+        {#if row.pin}
+          {#if runsRetainedPin(row)}
+            <span class="help-text" title="The pin is not downloaded yet, or failed its first start">
+              the retained pin {row.running_pin}, not the pin Strata {row.pin.release_tag} (engine {row.pin.engine_version})
+            </span>
+          {:else if versionDiffers(row.engine_version, row.pin.engine_version)}
+            <span class="strata-badge-warn" title="Starting anyway; this install is not the one DPC was tested against">
+              not the pin: Strata {row.pin.release_tag} (engine {row.pin.engine_version})
+            </span>
+          {:else}
+            <span class="help-text">the pin: Strata {row.pin.release_tag} (engine {row.pin.engine_version})</span>
+          {/if}
+        {/if}
+      </p>
+      {#if row.failure}
+        <p class="help-text warn">
+          <strong>Stopped, not restarted until reset:</strong> {row.failure.reason}
+          {#if row.failure.at}<br />at {new Date(row.failure.at * 1000).toLocaleString()}{/if}
+        </p>
+        <button type="button" class="btn-fetch" disabled={!!engineActionBusy}
+          on:click={() => engineAction('strata_reset_failure', alias)}
+          title="DPC never restarts Strata after an engine death; this lets the next call start it">Reset</button>
+      {:else if engineStatus?.pins?.strata?.rolled_back_to}
+        <p class="help-text warn">
+          Running the retained pin {engineStatus.pins.strata.rolled_back_to.to}: {engineStatus.pins.strata.rolled_back_to.from}
+          failed its first start.
+        </p>
+        <button type="button" class="btn-fetch" disabled={!!engineActionBusy}
+          on:click={() => engineAction('strata_reset_failure', alias)}
+          title="The next call starts the new pin again instead of the retained one">Reset</button>
+      {/if}
+      {#if row.vram_released === false}
+        <p class="help-text warn">
+          The last stop did not give the card back: free VRAM {row.last_stop_vram?.after_mib ?? '?'} MiB against
+          {row.last_stop_vram?.before_mib ?? '?'} MiB before the start — a strata.exe may have outlived the launcher.
+        </p>
+      {/if}
+      {#if row.metrics}
+        <p><strong>Server window:</strong> {row.metrics.max_context?.toLocaleString?.() ?? '—'} tokens ·
+          <strong>Images:</strong> {row.metrics.images ? 'on' : 'off'} ·
+          <strong>Free VRAM:</strong> {row.metrics.vram_free_mib != null ? `${row.metrics.vram_free_mib.toLocaleString()} MiB` : '—'}</p>
+        <p><strong>Conversation cache:</strong> {cacheSummaryLine(row.metrics.conversation_cache)}</p>
+        <p><strong>Drafter, as the engine chose it:</strong> {engineDraftingLine(row.metrics.drafter, row.metrics.drafting_note)}</p>
+        <p><strong>Admission, as the engine reports it:</strong> {engineAdmissionLine(row.metrics.cache_admission)}</p>
+      {:else if row.metrics_error}
+        <p class="help-text warn">/metrics unreadable: {row.metrics_error}</p>
+      {/if}
+      {#if row.start_cache_flags}
+        <p><strong>Cache flags in the start config:</strong> {cacheFlagsLine(row.start_cache_flags)}</p>
+      {/if}
+      {#if row.start_config}
+        <p class="help-text">Start config used: <code>{row.start_config}</code></p>
+      {/if}
+    {/if}
+  </div>
+{/snippet}
+
+<!-- What both engines say under the KV snapshots folder, and the two alias fields beside it. -->
+{#snippet kvSnapshotExtras(i: number, folder: string | undefined, ttl: number | undefined, maxGib: number | undefined)}
+  <p class="help-text">
+    {KV_SNAPSHOTS_HELP}
+    <span class="kv-hint" title={KV_SNAPSHOTS_DISK_HINT}>Disk speed matters (hover).</span>
+    A change of folder restarts the engine.
+  </p>
+  {#if isUncPath(folder)}
+    <p class="help-text warn">{KV_SNAPSHOTS_UNC_WARNING}</p>
+  {/if}
+  <div class="form-group">
+    <label for="kv-ttl-{i}">KV snapshot lifetime, s (kv_snapshot_ttl_s)</label>
+    <input id="kv-ttl-{i}" type="number" min="1" step="1" value={ttl ?? ''}
+      on:change={(e) => setNum(i, 'kv_snapshot_ttl_s', e.currentTarget.value)}
+      placeholder={ttlPlaceholder()} />
+  </div>
+  <div class="form-group">
+    <label for="kv-max-gib-{i}">KV snapshots, most disk, GiB (kv_snapshot_max_gib)</label>
+    <input id="kv-max-gib-{i}" type="number" min="0.1" step="any" value={maxGib ?? ''}
+      on:change={(e) => setNum(i, 'kv_snapshot_max_gib', e.currentTarget.value, true)}
+      placeholder={String(KV_SNAPSHOT_DEFAULT_MAX_GIB)} />
+    <p class="help-text">Oldest are deleted first. Neither field restarts the engine; empty = the default.</p>
+  </div>
+{/snippet}
+
+<!-- The model files folder: shown in the Local engines block and in Add Provider. -->
+{#snippet modelFilesFolderRow()}
+  <div class="form-group">
+    <label for="model-files-dir">Model files folder</label>
+    <div class="path-row">
+      <input id="model-files-dir" type="text" readonly value={engineStatus?.model_files_dir ?? ''}
+        placeholder="not loaded yet — Refresh" />
+      {#if canBrowse}
+        <button type="button" class="btn btn-browse" disabled={modelFilesDirBusy} on:click={pickModelFilesDir}
+          title="Pick the folder where the local engines keep their model files">Browse…</button>
+      {/if}
+      <button type="button" class="btn btn-browse" disabled={modelFilesDirBusy || !engineStatus}
+        on:click={() => setModelFilesDir('')}
+        title="Back to the default, ~/.dpc/models">Default</button>
+    </div>
+    <p class="help-text">
+      Where DPC keeps the local engines' model files. Default: <code>~/.dpc/models</code>. Changing it
+      moves nothing: files already in another folder stay where they are.
+    </p>
+  </div>
+{/snippet}
+
+<!-- "From the model files folder": the folder's GGUFs that are not projectors, grouped by
+     subfolder (list_model_files). Choosing one fills the GGUF path through `choose`. -->
+{#snippet modelFilePicker(id: string, current: string, choose: (path: string) => void)}
+  {@const groups = groupModelFiles(modelFiles)}
+  <div class="model-file-picker">
+    <label for={id}>From the model files folder</label>
+    <select
+      {id}
+      value={groups.some((g) => g.rows.some((r) => r.path === current)) ? current : ''}
+      on:change={(e) => choose(e.currentTarget.value)}
+      disabled={!groups.length}
+    >
+      <option value="">{modelFilesLoading ? 'Loading…' : groups.length ? 'Pick a model file' : 'No GGUF files in the folder'}</option>
+      {#each groups as group}
+        <optgroup label={group.label}>
+          {#each group.rows as r}
+            <option value={r.path}>{modelFileLabel(r)}</option>
+          {/each}
+        </optgroup>
+      {/each}
+    </select>
+    {#if modelFilesError}
+      <p class="help-text warn">{modelFilesError}</p>
+    {:else}
+      <p class="help-text">
+        The GGUF files in the model files folder, one subfolder level deep. A path typed or
+        browsed for still works.
+      </p>
+    {/if}
+  </div>
+{/snippet}
+
+<!-- The vision projectors found in the chosen model's own folder (header architecture
+     "clip", not the file name). Shown only when there is at least one. -->
+{#snippet projectorPicker(id: string, modelPath: string, current: string, choose: (path: string) => void)}
+  {@const beside = projectorsBeside(modelFiles, modelPath)}
+  {#if beside.length}
+    <div class="model-file-picker">
+      <label for={id}>Vision projector found beside it</label>
+      <select {id} value={beside.some((r) => r.path === current) ? current : ''}
+        on:change={(e) => choose(e.currentTarget.value)}>
+        <option value="">none (text only)</option>
+        {#each beside as r}
+          <option value={r.path}>{modelFileLabel(r)}</option>
+        {/each}
+      </select>
+      <p class="help-text">
+        {beside.length === 1 ? 'The one projector in this folder is taken for you.' : 'Several projectors are in this folder: choose one.'}
+      </p>
+    </div>
+  {/if}
+{/snippet}
+
+<!-- Add Provider, type strata: the run config of the new alias. "From the model files
+     folder" lists the folder's strata-*.json (list_model_files); a path can be typed or browsed
+     for as in Edit. Either way it fills strata_base_config. -->
+{#snippet strataRunConfigFields()}
+  <div class="form-group">
+    <label for="new-strata-base">Base config</label>
+    <div class="path-row">
+      <input
+        id="new-strata-base"
+        type="text"
+        value={newProvider.strata_base_config ?? ''}
+        on:change={(e) => chooseNewStrataConfig(e.currentTarget.value)}
+        placeholder="strata-<model>.json (absolute)"
+        autocomplete="off"
+      />
+      {#if canBrowse}
+        <button type="button" class="btn btn-browse" on:click={pickNewStrataConfig}
+          title="Pick a Strata run config">Browse…</button>
+      {/if}
+    </div>
+    <div class="model-file-picker">
+      <label for="new-strata-run-config">From the model files folder</label>
+      <select
+        id="new-strata-run-config"
+        value={newRunConfigs.some((o) => o.path === newProvider.strata_base_config) ? newProvider.strata_base_config : ''}
+        on:change={(e) => chooseNewStrataConfig(e.currentTarget.value)}
+        disabled={!newRunConfigs.length}
+      >
+        <option value="">{modelFilesLoading ? 'Loading…' : newRunConfigs.length ? 'Pick a run config' : 'No run configs in the folder'}</option>
+        {#each newRunConfigs as o (o.path)}
+          <option value={o.path}>{o.label}</option>
+        {/each}
+      </select>
+      <p class="help-text">
+        The run configs Strata's setup wrote under <code>strata/run-configs</code> in the model files
+        folder. Install a model below to get one.
+      </p>
+    </div>
+  </div>
+{/snippet}
+
+<!-- Add Provider, type strata: the Strata models that can be installed (list_strata_models),
+     Strata's own table. Its words for this PC are advice only; nothing here is disabled by them. -->
+{#snippet strataInstallBlock()}
+  <div class="form-group strata-install">
+    <h4 class="strata-subhead">Install a Strata model</h4>
+    {#if strataModelsLoading}
+      <p class="help-text">Reading Strata's model list…</p>
+    {:else if strataModelsError}
+      <p class="help-text warn">{strataModelsError}</p>
+    {:else if !strataFamilies.length}
+      <p class="help-text">Strata offers no model to install.</p>
+    {/if}
+    {#each strataFamilies as family (family.family)}
+      <div class="strata-family">
+        <strong>{family.title || family.family}</strong>
+        {#if family.about}<span class="help-text"> {family.about}</span>{/if}
+        {#each family.sizes ?? [] as size (size.model)}
+          <div class="strata-size">
+            <span class="strata-size-name" title={size.about ?? ''}>{size.model}</span>
+            <span class="help-text">{strataSizeLine(size)}</span>
+            {#if size.installed}
+              <span class="strata-installed">installed</span>
+            {:else}
+              <button type="button" class="btn btn-browse" disabled={strataInstallBusy}
+                on:click={() => installNewStrataModel(family, size)}
+                title="Ask to download this model with Strata's own setup">Install</button>
+              <button type="button" class="btn btn-browse" disabled={strataInstallBusy || !canBrowse}
+                on:click={() => installNewStrataModelFromMyFiles(family, size)}
+                title={canBrowse ? 'Take the exact catalog files from a folder of yours, where they are' : 'Needs the desktop app to pick a folder'}>Use my files…</button>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/each}
+    {#if strataInstallError}
+      <p class="help-text warn">{strataInstallError}</p>
+    {:else if strataInstallNote}
+      <p class="help-text success">{strataInstallNote}</p>
+    {/if}
+    <button type="button" class="btn btn-browse" disabled={strataModelsLoading}
+      on:click={loadStrataModels} title="Read Strata's model list again">Refresh</button>
+    <p class="help-text">
+      {STRATA_ESTIMATE_LABEL} is Strata's own verdict for this PC. It is advice: it blocks nothing here.
+      Install asks for your consent first; Use my files… takes the model's files from a folder of yours
+      where they are.
+    </p>
+  </div>
+{/snippet}
+
+<!-- Add Provider, type strata: the cache budget. Empty until a size or run config is chosen;
+     then a suggestion from free commit memory, marked until it is typed over. -->
+{#snippet strataCacheBudgetField()}
+  <div class="form-group">
+    <label for="new-strata-cc-mib">Cache budget, MiB (--conversation-cache-mib)</label>
+    <input
+      id="new-strata-cc-mib"
+      type="number"
+      min="1"
+      step="1024"
+      value={newProvider.conversation_cache_mib ?? ''}
+      on:input={(e) => setNewCacheMib(e.currentTarget.value)}
+      placeholder="required, no default"
+    />
+    {#if newCacheSuggestedAt && newProvider.conversation_cache_mib != null}
+      <p class="help-text">{suggestionMarkText(newCacheSuggestedAt)}</p>
+      {#if newCacheMayNotFit}
+        <p class="help-text warn">Free commit memory is short for this model: the rule came out below 1,024 MiB and was raised to it. The model may not fit while other programs run.</p>
+      {/if}
+    {/if}
+    <p class="help-text">
+      Host RAM the launcher parks whole conversations in. There is no default: measure it on this
+      machine (see the provider's form after adding).
+    </p>
+  </div>
+{/snippet}
+
+<!-- Add Provider, type strata: the resident budget. Empty unless the chosen size needs more RAM
+     than is free now; then a suggestion, marked until it is typed over. Nothing else is derived. -->
+{#snippet strataResidentBudgetField()}
+  <div class="form-group">
+    <label for="new-strata-resident-gib">Resident budget, GiB (--resident-budget-gib)</label>
+    <input
+      id="new-strata-resident-gib"
+      type="number"
+      min="0.5"
+      step="1"
+      value={newProvider.resident_budget_gib ?? ''}
+      on:input={(e) => setNewResidentGib(e.currentTarget.value)}
+      placeholder={basePlaceholder(newStrataBaseResident, 'not in the base config')}
+    />
+    {#if residentBudgetError(newProvider.resident_budget_gib)}
+      <p class="help-text warn">{residentBudgetError(newProvider.resident_budget_gib)}</p>
+    {/if}
+    {#if newResidentSuggestedAt && newProvider.resident_budget_gib != null}
+      <p class="help-text">{residentSuggestionMarkText(newResidentSuggestedAt)}</p>
+    {/if}
+    {#if newResidentSuggestion}
+      <p class="help-text warn">{residentSuggestionWhy(newResidentSuggestion)}</p>
+    {/if}
+    <p class="help-text">
+      Host RAM the engine keeps experts in; the rest are read from the model files. Empty keeps the
+      base config's value. --vram-reserve-mib and --kv-resident are other settings you may tune for a
+      low-RAM start; this form derives no value for them.
+    </p>
+  </div>
+{/snippet}
+
+<!-- The state of the one card both local engines share (local_engine_status). -->
+{#snippet cardStatus()}
+  {@const holder = engineStatus?.card_holder}
+  <div class="strata-status">
+    <div class="strata-status-head">
+      <strong>Local engines</strong>
+      <button type="button" class="btn-fetch" on:click={loadEngineStatus} disabled={engineStatusLoading}
+        title="Read the launcher's state again; never starts it">{engineStatusLoading ? '⏳' : 'Refresh'}</button>
+    </div>
+    {#if engineStatusError}
+      <p class="help-text warn">{engineStatusError}</p>
+    {/if}
+    {@render modelFilesFolderRow()}
+    <div class="form-group">
+      <label for="swap-when-idle">
+        <input id="swap-when-idle" type="checkbox" checked={engineStatus?.swap_when_idle ?? false}
+          disabled={swapBusy || !engineStatus}
+          on:change={(e) => setLocalEngineSwap(e.currentTarget.checked, engineStatus?.swap_wait_s ?? 300)} />
+        Swap local models when the card holder is idle
+      </label>
+      <label for="swap-wait-s">Wait for a busy holder, s</label>
+      <input id="swap-wait-s" type="number" min="0" step="1" value={engineStatus?.swap_wait_s ?? ''}
+        disabled={swapBusy || !engineStatus}
+        on:change={async (e) => {
+          const field = e.currentTarget;
+          await setLocalEngineSwap(engineStatus?.swap_when_idle ?? false, field.value);
+          field.value = String(engineStatus?.swap_wait_s ?? '');   // a refused entry does not stay typed
+        }} />
+      <p class="help-text">
+        Starting a local model stops the other engine that holds the card, if it is idle or finishes
+        within this many seconds (0 = do not wait). A stopped Strata drops its parked conversations.
+        A peer's request never stops anything. Off: you stop the holder yourself with Stop engine.
+      </p>
+    </div>
+    <p>
+      <strong>Card holder:</strong>
+      {#if !engineStatus}
+        not loaded yet — Refresh
+      {:else if holder}
+        {holder.alias} ({holder.engine}, {holder.state})
+        <button type="button" class="btn-fetch" disabled={!!engineActionBusy}
+          on:click={() => engineAction('stop_local_engine', holder.alias)}
+          title="Drain and stop this engine's child to free the card; its next call starts it again">
+          {engineActionBusy === `stop_local_engine:${holder.alias}` ? 'Stopping…' : 'Stop engine'}
+        </button>
+      {:else}
+        {noLocalEngineText(engineStatus?.card_holders)}
+      {/if}
+    </p>
+    {#each otherCardHolderLines(engineStatus?.card_holders) as line}
+      <p class="help-text">{line}</p>
+    {/each}
+    {#if engineStatus?.card_queue?.length}
+      <p class="help-text"><strong>Waiting for the card, in order:</strong></p>
+      {#each cardQueueLines(engineStatus?.card_queue) as line}
+        <p class="help-text">{line}</p>
+      {/each}
+    {:else if engineStatus?.card_queue}
+      <p class="help-text"><strong>Waiting for the card:</strong> nobody (as of the last Refresh)</p>
+    {/if}
+    {#each backgroundSkipLines(engineStatus?.last_background_skip) as line}
+      <p class="help-text">{line}</p>
+    {/each}
+    {#each enginePinLines(engineStatus?.pins) as line}
+      <p class="help-text" class:warn={line.warn}>{line.text}</p>
+    {/each}
+    {#if engineStatus?.free_commit}
+      <p class="help-text">{freeCommitLine(engineStatus.free_commit)}</p>
+    {/if}
+    {#each kvSnapshotBlocks(engineStatus?.kv_snapshots, Date.now() / 1000) as block (block.alias)}
+      {#each block.lines as line, n}
+        <p class="help-text" class:warn={line.warn}>{#if n === 0}<strong>{block.alias}</strong> — {/if}{line.text}</p>
+      {/each}
+    {/each}
+  </div>
+{/snippet}
 
 {#if open && displayConfig}
   <!-- svelte-ignore a11y-no-static-element-interactions -->
@@ -925,32 +2495,53 @@
 
       <div class="modal-body">
         {#if selectedTab === 'list'}
-          <!-- Account balance (pay-per-use providers, e.g. DeepSeek) — Phase 2b -->
+          <!-- Account balances (one row per DeepSeek/NeuralDeep/... account) -->
           {#if hasPayPerUseProvider}
-            <div class="balance-card balance-{balanceLevel}">
+            <div class="balance-accounts">
               <div class="balance-row">
-                <span class="balance-label">
-                  Account balance{balanceAlias ? ` (${balanceAlias})` : ''}
-                </span>
-                <button class="btn btn-edit" on:click={refreshBalance} disabled={balanceLoading}>
-                  {balanceLoading ? 'Checking…' : 'Check balance'}
+                <span class="balance-label">Account balances</span>
+                <button class="btn btn-edit" on:click={refreshBalances} disabled={balanceLoading}>
+                  {balanceLoading ? 'Checking…' : 'Check balances'}
                 </button>
               </div>
-              {#if balanceError}
-                <div class="balance-value balance-err">⚠ {balanceError}</div>
-              {:else if balanceUnsupported}
-                <div class="balance-value balance-muted">No balance-capable provider</div>
-              {:else if balanceTotal !== null && balanceTotal !== undefined}
-                <div class="balance-value">
-                  {balanceCurrency} {balanceTotal}
-                  {#if balanceLevel === 'critical'}<span class="balance-flag">⚠ critical (&lt; ${CRITICAL_BALANCE_USD})</span>
-                  {:else if balanceLevel === 'low'}<span class="balance-flag">low (&lt; ${LOW_BALANCE_USD})</span>{/if}
-                  {#if !balanceAvailable}<span class="balance-flag">— insufficient</span>{/if}
+              {#each accountRows as row (row.account)}
+                <div class="balance-card balance-{rowLevel(row)}">
+                  <div class="balance-row">
+                    <span class="balance-label">
+                      {rowLabel(row)}
+                      {#if row.aliases.length > 0}<span class="balance-muted"> — {row.aliases.join(', ')}</span>{/if}
+                    </span>
+                  </div>
+                  {#if rowErrorText(row)}
+                    <div class="balance-value balance-err">⚠ {rowErrorText(row)}</div>
+                  {:else if rowUnsupported(row)}
+                    <div class="balance-value balance-muted">Not checked yet — click “Check balances”.</div>
+                  {:else if rowTotal(row) !== null}
+                    <div class="balance-value">
+                      {rowCurrency(row)} {rowTotal(row)}
+                      {#if rowLevel(row) === 'critical'}<span class="balance-flag">⚠ critical</span>
+                      {:else if rowLevel(row) === 'low'}<span class="balance-flag">low</span>{/if}
+                    </div>
+                  {:else}
+                    <div class="balance-value balance-muted">No wallet reported.</div>
+                  {/if}
+                  {#if rowQuotaLine(row)}
+                    <div
+                      class="balance-value balance-muted quota-line"
+                      class:quota-line-warn={rowQuotaWarn(row)}
+                      title={rowQuotaLineTitle(row)}
+                    >{rowQuotaLine(row)}</div>
+                  {/if}
+                  {#if rowBlockedModelLine(row, displayConfig)}
+                    <div class="balance-value balance-flag">{rowBlockedModelLine(row, displayConfig)}</div>
+                  {/if}
                 </div>
-              {:else}
-                <div class="balance-value balance-muted">Not checked yet — click “Check balance”.</div>
-              {/if}
+              {/each}
             </div>
+          {/if}
+
+          {#if displayConfig.providers.some((p) => p.type === 'strata' || p.type === 'llamacpp_server')}
+            {@render cardStatus()}
           {/if}
 
           <!-- Provider Cards -->
@@ -962,23 +2553,40 @@
                 extraction prompt carries the whole transcript.
               </p>
             {/if}
+            <div class="fold-all">
+              <button type="button" class="btn-fold" on:click={() => setAllExpanded(displayConfig.providers, true)}>Expand all</button>
+              <button type="button" class="btn-fold" on:click={() => setAllExpanded(displayConfig.providers, false)}>Collapse all</button>
+            </div>
             {#each displayConfig.providers as provider, i (i)}
-              <div class="provider-card" class:default={provider.alias === displayConfig.default_provider}>
+              {@const cardOpen = isExpanded(i, provider.alias, expanded)}
+              <div class="provider-card" class:default={provider.alias === displayConfig.default_provider} class:collapsed={!cardOpen}>
                 <div class="provider-header">
-                  <h3>
-                    {provider.alias}
+                  <button
+                    type="button"
+                    class="provider-toggle"
+                    aria-expanded={cardOpen}
+                    title={cardOpen ? 'Collapse' : 'Expand'}
+                    on:click={() => setExpanded(i, provider.alias, !cardOpen)}
+                  >
+                    <span class="chevron" aria-hidden="true">{cardOpen ? '▾' : '▸'}</span>
+                  </button>
+                  <h3 class="provider-title">
+                    <button type="button" class="provider-title-button" on:click={() => setExpanded(i, provider.alias, !cardOpen)}>{provider.alias}</button>
                     {#if provider.alias === displayConfig.default_provider}<span class="default-badge">⭐ Text Default</span>{/if}
                     {#if provider.alias === displayConfig.vision_provider}<span class="default-badge vision-badge">👁️ Vision Default</span>{/if}
                     {#if provider.alias === displayConfig.voice_provider}<span class="default-badge voice-badge">🎤 Voice Default</span>{/if}
                     {#if provider.alias === displayConfig.agent_provider}<span class="default-badge agent-badge">🤖 Agent Default</span>{/if}
                     {#if provider.alias === displayConfig.knowledge_provider}<span class="default-badge">🧠 Knowledge Extraction</span>{/if}
+                    <span class="provider-summary">{provider.model ? `${provider.type} · ${provider.model}` : provider.type}</span>
                   </h3>
                   {#if editMode}
                     <button class="btn-delete" on:click={() => deleteProvider(i)}>Delete</button>
                   {/if}
                 </div>
 
-                {#if editMode && editedConfig}
+                {#if !cardOpen}
+                  <!-- Folded: the header alone. -->
+                {:else if editMode && editedConfig}
                   <!-- Edit Form -->
                   <div class="provider-form">
                     <div class="form-group">
@@ -997,22 +2605,35 @@
 
                     <div class="form-group">
                       <label for="type-{i}">Type</label>
-                      <select id="type-{i}" bind:value={editedConfig.providers[i].type}>
+                      <select id="type-{i}" value={editedConfig.providers[i].type} on:change={(e) => setProviderField(i, 'type', e.currentTarget.value)}>
                         <option value="ollama">Ollama</option>
                         <option value="openai_compatible">OpenAI Compatible</option>
                         <option value="anthropic">Anthropic</option>
                         <option value="zai">Z.AI</option>
                         <option value="deepseek">DeepSeek</option>
+                        <option value="neuraldeep">NeuralDeep</option>
                         <option value="llamacpp_server">llama-server (local, DPC pin)</option>
+                        <option value="strata">Strata (local, DPC-supervised)</option>
                         <option value="local_whisper">Local Whisper</option>
                         <option value="dpc_agent">DPC Agent</option>
+                        <option value="remote_peer">{REMOTE_PEER_TYPE_LABEL}</option>
                         <option value="gemini">Google Gemini</option>
-                        <option value="github_models">GitHub Models</option>
+                        {#if (editedConfig.providers[i].type as string) === 'github_models'}
+                          <option value="github_models" disabled>GitHub Models (retired 2026-07-30; remove this alias)</option>
+                        {/if}
                         <option value="gigachat">GigaChat (Sberbank)</option>
                       </select>
                     </div>
 
-                    {#if editedConfig.providers[i].type !== 'dpc_agent'}
+                    {#if editedConfig.providers[i].type === 'remote_peer'}
+                      {@render remotePeerPickers(
+                        `peer-edit-${i}`,
+                        editedConfig.providers[i].peer_id ?? '',
+                        editedConfig.providers[i].provider ?? '',
+                        (id) => pickEditedRemotePeer(i, id),
+                        (choice) => pickEditedRemoteModel(i, choice),
+                      )}
+                    {:else if editedConfig.providers[i].type !== 'dpc_agent'}
                       <div class="form-group">
                         <label for="model-{i}">Model</label>
                         <input
@@ -1020,7 +2641,43 @@
                           type="text"
                           bind:value={editedConfig.providers[i].model}
                           placeholder="llama3.1:8b"
+                          autocomplete="off"
                         />
+                        {#if editedConfig.providers[i].type === 'neuraldeep'}
+                          {@const list = modelLists[`edit-${i}`]}
+                          <div class="input-with-button model-picker">
+                            <select
+                              aria-label="Models available to this key"
+                              value={list?.models?.some((m) => m.id === editedConfig?.providers[i].model) ? editedConfig.providers[i].model : ''}
+                              on:change={(e) => {
+                                const v = e.currentTarget.value;
+                                if (editedConfig && v) { editedConfig.providers[i].model = v; editedConfig = editedConfig; }
+                              }}
+                              disabled={!list?.models?.length}
+                            >
+                              <option value="">{list?.loading ? 'Loading…' : list?.models?.length ? 'Pick a model this key can use' : 'No list loaded'}</option>
+                              {#each groupModels(list?.models) as group}
+                                <optgroup label={group.label}>
+                                  {#each group.models as m}
+                                    <option value={m.id}>{modelOptionLabel(m)}</option>
+                                  {/each}
+                                </optgroup>
+                              {/each}
+                            </select>
+                            <button
+                              type="button"
+                              class="btn-fetch"
+                              on:click={() => editedConfig && loadProviderModels(`edit-${i}`, editedConfig.providers[i], originalAliases.get(i))}
+                              disabled={list?.loading}
+                              title="Ask NeuralDeep which models this key can use"
+                            >{list?.loading ? '⏳' : 'Load models'}</button>
+                          </div>
+                          {#if list?.error}
+                            <p class="help-text warn">{list.error}</p>
+                          {:else}
+                            <p class="help-text">From GET /models with this provider's key. A model missing from the list can still be typed above.</p>
+                          {/if}
+                        {/if}
                       </div>
                     {:else if editedConfig.providers[i].type === 'dpc_agent'}
                       <div class="form-info">
@@ -1041,18 +2698,18 @@
                           <button
                             class="btn-fetch"
                             on:click={() => fetchRemotePeerProviders(editedConfig!.providers[i].peer_id || '')}
-                            disabled={!editedConfig.providers[i].peer_id || isRemotePeerLoading(editedConfig.providers[i].peer_id)}
+                            disabled={!editedConfig.providers[i].peer_id || isRemotePeerLoading(remotePeerLoading, editedConfig.providers[i].peer_id)}
                             title="Fetch available providers from this peer"
                           >
-                            {isRemotePeerLoading(editedConfig.providers[i].peer_id) ? '⏳' : '🔍'}
+                            {isRemotePeerLoading(remotePeerLoading, editedConfig.providers[i].peer_id) ? '⏳' : '🔍'}
                           </button>
                         </div>
                         <p class="help-text">If set, agent uses this peer's models instead of local</p>
                         {#if remotePeerError && remotePeerLoading === editedConfig.providers[i].peer_id}
                           <p class="help-text warn">{remotePeerError}</p>
                         {/if}
-                        {#if editedConfig.providers[i].peer_id && getRemotePeerProviders(editedConfig.providers[i].peer_id).length > 0}
-                          <p class="help-text success">✓ Found {getRemotePeerProviders(editedConfig.providers[i].peer_id).length} providers</p>
+                        {#if editedConfig.providers[i].peer_id && getRemotePeerProviders($peerProviders, editedConfig.providers[i].peer_id).length > 0}
+                          <p class="help-text success">✓ Found {getRemotePeerProviders($peerProviders, editedConfig.providers[i].peer_id).length} providers</p>
                         {/if}
                       </div>
 
@@ -1060,13 +2717,14 @@
                         <!-- Remote Model Selection -->
                         <div class="form-group">
                           <label for="remote-model-{i}">Remote Model</label>
-                          {#if getRemotePeerModels(editedConfig.providers[i].peer_id).length > 0}
+                          {#if getRemotePeerModels($peerProviders, editedConfig.providers[i].peer_id).length > 0}
                             <select
                               id="remote-model-{i}"
-                              bind:value={editedConfig.providers[i].remote_model}
+                              value={editedConfig.providers[i].remote_model ?? ''}
+                              on:change={(e) => setProviderField(i, 'remote_model', e.currentTarget.value)}
                             >
                               <option value="">Any available model</option>
-                              {#each getRemotePeerModels(editedConfig.providers[i].peer_id) as model}
+                              {#each getRemotePeerModels($peerProviders, editedConfig.providers[i].peer_id) as model}
                                 <option value={model}>{model}</option>
                               {/each}
                             </select>
@@ -1085,13 +2743,14 @@
                         <!-- Remote Provider Selection -->
                         <div class="form-group">
                           <label for="remote-provider-{i}">Remote Provider</label>
-                          {#if getRemotePeerProviders(editedConfig.providers[i].peer_id).length > 0}
+                          {#if getRemotePeerProviders($peerProviders, editedConfig.providers[i].peer_id).length > 0}
                             <select
                               id="remote-provider-{i}"
-                              bind:value={editedConfig.providers[i].remote_provider}
+                              value={editedConfig.providers[i].remote_provider ?? ''}
+                              on:change={(e) => setProviderField(i, 'remote_provider', e.currentTarget.value)}
                             >
                               <option value="">Any available provider</option>
-                              {#each getRemotePeerProviders(editedConfig.providers[i].peer_id) as prov}
+                              {#each getRemotePeerProviders($peerProviders, editedConfig.providers[i].peer_id) as prov}
                                 <option value={prov.alias}>{prov.alias} ({prov.type})</option>
                               {/each}
                             </select>
@@ -1134,6 +2793,9 @@
                           placeholder="http://127.0.0.1:11434"
                         />
                         <p class="help-text">No API key needed for Ollama</p>
+                        {#if voiceMemoryNote($nodeStatus)}
+                          <p class="help-text">{voiceMemoryNote($nodeStatus)} Without it, token counts for Ollama models are estimated from characters.</p>
+                        {/if}
                       </div>
                     {/if}
 
@@ -1161,6 +2823,8 @@
                           (ADR-040): first call fetch-verifies the pinned binary, then serves —
                           no host, no key.
                         </p>
+                        {@render modelFilePicker(`gguf-file-${i}`, editedConfig.providers[i].gguf_path ?? '',
+                          (path) => chooseEditedModelFile(i, path))}
                       </div>
 
                       <div class="form-group">
@@ -1183,8 +2847,38 @@
                         </div>
                         <p class="help-text">
                           The vision projector file passed to llama-server as --mmproj. With it
-                          the server serves images (and video) at full context; without it the
-                          alias is text-only. Needs KV headroom — q4_0 leaves it, q8_0 does not.
+                          the server accepts images; without it the alias is text-only. The
+                          projector's own VRAM is not counted by the admission arithmetic (see
+                          VRAM overhead below), so leave room for it.
+                        </p>
+                        {@render projectorPicker(`mmproj-file-${i}`, editedConfig.providers[i].gguf_path ?? '',
+                          editedConfig.providers[i].mmproj ?? '',
+                          (path) => { if (editedConfig) { editedConfig.providers[i].mmproj = path || undefined; editedConfig = editedConfig; } })}
+                      </div>
+
+                      <div class="form-group">
+                        <label for="image-max-tokens-{i}">Image token cap (optional)</label>
+                        <input
+                          id="image-max-tokens-{i}"
+                          type="number"
+                          min="1"
+                          step="256"
+                          value={editedConfig.providers[i].image_max_tokens ?? ''}
+                          placeholder="server default (about 4096)"
+                          on:input={(e) => {
+                            if (!editedConfig) return;
+                            const raw = (e.currentTarget as HTMLInputElement).value;
+                            const n = parseInt(raw, 10);
+                            editedConfig.providers[i].image_max_tokens = raw === '' || isNaN(n) ? undefined : n;
+                          }}
+                        />
+                        <p class="help-text">
+                          The most tokens one image may take (--image-max-tokens). Empty keeps the
+                          server's own limit, about 4096 image tokens; larger pages arrive
+                          downsized. A higher cap reads small print better, but each image takes
+                          longer and uses more VRAM. It only matters when an mmproj is set above.
+                          To measure it, send the same page at two caps and compare the time per
+                          page and the child's VRAM. Changing it restarts the server child.
                         </p>
                       </div>
 
@@ -1206,12 +2900,14 @@
                         />
                         <p class="help-text">
                           How many KV cells llama-server allocates (-c). Unset = 262 144. This is
-                          <strong>one pool shared by every slot</strong>, not a per-conversation
-                          limit — «Context Window» below is what a single conversation may occupy,
-                          and nothing derives one from the other. Two agents of one group carried
-                          137 616 + 139 819 tokens here and did not fit the default pool: the
-                          parked conversation could not be laid back down and was re-read from
-                          zero. Costs VRAM — measured ≈18 KiB per cell with q4_0 KV on this card.
+                          <strong>one pool shared by every slot</strong> (with Unified KV pool on,
+                          the default), not a per-conversation limit — «Context Window» below is
+                          what a single conversation may occupy, and nothing derives one from the
+                          other. If the conversations running at once add up to more than the
+                          pool, the one that is parked loses its cache and is re-read from zero.
+                          Costs VRAM in proportion to the pool: per cell it depends on the
+                          model's attention layers, head width and the KV type, so measure it —
+                          load, read the child's VRAM, change n_ctx, load again, subtract.
                         </p>
                       </div>
 
@@ -1232,12 +2928,12 @@
                           }}
                         />
                         <p class="help-text">
-                          How many tokens the server reads at once inside a prompt (-ub). The gain
-                          needs depth: on one card and one build (RTX PRO 4500, b10472, a 27B at
-                          Q4_K_M) 1024 beat the default 512 by 5.6 % at a 60 000-token prefill and
-                          2048 added 2.8 %, while below ~8 000 tokens it changed nothing. Those are
-                          our numbers, not yours — and it costs VRAM (683 MiB for that step here),
-                          so measure on your own install before raising it.
+                          How many tokens the server reads at once inside a prompt (-ub). A
+                          larger step can speed up reading a long prompt, but it does little
+                          for short ones, and it costs VRAM for the bigger compute buffers. The
+                          gain depends on card, build and model, so measure on your own install
+                          before raising it: send the same long prompt at each value and compare
+                          the child's <code>prompt processing</code> rate and its VRAM.
                         </p>
                       </div>
 
@@ -1260,8 +2956,8 @@
                         <p class="help-text">
                           The logical batch (-b) the micro-batch is cut from, so it is the ceiling
                           on the field above: a micro-batch larger than this is silently clamped.
-                          We measured no effect from changing it on its own — it is here so that
-                          raising the micro-batch past 2048 is possible rather than quietly ignored.
+                          On its own it rarely changes speed — it is here so that raising the
+                          micro-batch past this value is possible rather than quietly ignored.
                         </p>
                       </div>
 
@@ -1286,9 +2982,11 @@
                           cache when a cached prompt diverges in the middle (--cache-reuse). Off by
                           default, and with it off one changed line early in a prompt costs a
                           re-read of everything behind it — which matters if your prompt rebuilds
-                          anything ahead of the conversation. We have not measured a value on this
-                          fleet yet; start around 256 and watch how much of each prompt the server
-                          reports as already present.
+                          anything ahead of the conversation. <strong>The child ignores it</strong>
+                          when an mmproj is loaded, and on models whose KV memory cannot shift
+                          (hybrid and recurrent architectures refuse it even without a
+                          projector). Check the child's start log for
+                          <code>will be disabled</code> before counting on it.
                         </p>
                       </div>
 
@@ -1316,60 +3014,42 @@
                                depends on the model's attention layers and head width, so a
                                number baked into a label would be right for one model only.
 
-                               What the argument parser accepts is NOT what the attention
-                               kernels implement. Measured 2026-08-22 on b10472 + this card:
-                               iq4_nl parsed fine and dropped prefill from ~1200-2500 tok/s to
-                               66 and falling, GPU at 2 % and CPU at 50 % — the CUDA build
-                               carries set_rows/get_rows/dequantize for it while every one of
-                               its 301 attention instantiations is flash_attn_ext_f16<…>.
-                               «Unverified» was itself a guess, and it was wrong for four of
-                               the nine. Decided 2026-08-22 by decoding the 48
-                               flash_attn_ext_vec instantiations in ggml-cuda.dll: the template
-                               arguments are Itanium-mangled enum values (L9ggml_type<N>E), so
-                               the type names never appear as text and searching for them
-                               returns nothing for every type, compiled or not. Decoded, the
-                               compiled K/V pairs are exactly BF16, F16, Q4_0 and Q8_0, twelve
-                               each. F32, Q4_1, Q5_0, Q5_1 and IQ4_NL have none.
-
-                               The asymmetry is the point: absence of a kernel is decisive —
-                               that type WILL fall to the CPU — while presence says only that
-                               the path exists, not that it is fast here. So four options now
-                               carry the iq4_nl warning, and the ones that compile say what
-                               was and was not measured. -->
-                          <option value="">Auto (q8_0 → q4_0 by free VRAM)</option>
+                               Which ones have a CUDA attention kernel was decided by decoding
+                               the flash_attn_ext_vec instantiations in ggml-cuda.dll — the
+                               type arguments are Itanium-mangled enum values
+                               (L9ggml_type<N>E), so searching for type names finds nothing.
+                               b10472 (2026-08-22) and b11146 (2026-09-28) both carry exactly
+                               F16, Q4_0, Q8_0 and BF16, twelve instantiations each. Absence is
+                               decisive (the type falls to the CPU); presence says only that
+                               the path exists, not that it is fast. -->
+                          <option value="">Auto (q8_0, else q4_0 — by the card's VRAM arithmetic)</option>
                           <option value="f32">f32 — 32 bit — NO CUDA ATTENTION KERNEL, falls back to CPU</option>
-                          <option value="f16">f16 — 16 bit, kernel present (needs headroom, check the card)</option>
-                          <option value="bf16">bf16 — 16 bit, kernel present (speed unmeasured here)</option>
-                          <option value="q8_0">q8_0 — 8.5 bit, kernel present (speed unmeasured here)</option>
+                          <option value="f16">f16 — 16 bit, kernel present (on a full card the OS may page it to system RAM)</option>
+                          <option value="bf16">bf16 — 16 bit, kernel present</option>
+                          <option value="q8_0">q8_0 — 8.5 bit, kernel present</option>
                           <option value="q5_1">q5_1 — 6 bit — NO CUDA ATTENTION KERNEL, falls back to CPU</option>
                           <option value="q5_0">q5_0 — 5.5 bit — NO CUDA ATTENTION KERNEL, falls back to CPU</option>
                           <option value="q4_1">q4_1 — 5 bit — NO CUDA ATTENTION KERNEL, falls back to CPU</option>
                           <option value="iq4_nl">iq4_nl — 4.5 bit — NO CUDA ATTENTION KERNEL, falls back to CPU</option>
-                          <option value="q4_0">q4_0 — 4.5 bit — kernel present, and what this fleet runs</option>
+                          <option value="q4_0">q4_0 — 4.5 bit — kernel present, the smallest one that has it</option>
                         </select>
                         <p class="help-text">
-                          Auto never picks f16: on a full card Windows pages it into system RAM
+                          Auto tries q8_0, then q4_0, admitting a rung when weights + KV +
+                          VRAM overhead fit the card's physical VRAM less a 2048 MiB desktop
+                          reserve; free VRAM only decides whether a remembered fit is reused.
+                          It never picks f16: on a full card Windows pages it into system RAM
                           and prefill collapses instead of failing. An explicit choice is loaded
                           as configured, with a warning in the log when the arithmetic says it
-                          does not fit.
+                          does not fit — that check sizes only f16, bf16, q8_0 and q4_0, and
+                          reads only the K type.
                           <br />
                           Cost scales with bits per element, so q8_0 is roughly twice q4_0 and
-                          f16 roughly four times. <strong>Memory is not the only cost.</strong>
-                          The argument parser accepts all nine; this CUDA build implements
-                          attention for four. A type it does not cover moves attention onto the
-                          CPU — the model still answers, and prefill collapses by more than an
-                          order of magnitude, worsening with depth. Measured here on 2026-08-22:
-                          <code>iq4_nl</code> costs exactly what <code>q4_0</code> costs in VRAM
-                          and took prefill from ~1200–2500 tok/s to 66 and falling.
-                          <br />
-                          <strong>The four marked «no kernel» are not a guess.</strong> The
-                          compiled attention instantiations in <code>ggml-cuda.dll</code> were
-                          decoded on 2026-08-22 and cover exactly bf16, f16, q4_0 and q8_0.
-                          Choosing f32, q4_1, q5_0, q5_1 or iq4_nl buys the collapse above, on
-                          purpose. <strong>Presence of a kernel is not a measurement:</strong>
-                          only q4_0 has been run here — it is what this fleet uses. For any
-                          other, change one, send a long prompt, and read the child's
-                          <code>prompt processing</code> rate before trusting it.
+                          f16 roughly four times. <strong>Memory is not the only cost:</strong>
+                          the parser accepts all nine, but the CUDA builds we checked have
+                          attention kernels for four; the five marked «no kernel» move attention
+                          onto the CPU and prefill falls by an order of magnitude. A kernel is not a measurement:
+                          after changing the type, send a long prompt and read the child's
+                          <code>prompt processing</code> rate.
                         </p>
                       </div>
 
@@ -1392,15 +3072,15 @@
                             }
                             editedConfig = editedConfig;
                           }}
-                          placeholder="auto — 4 slots here"
+                          placeholder="auto — the build decides"
                         />
                         <p class="help-text">
                           Empty sends nothing, and the build's own default for <code>-np</code>
-                          is <code>-1</code>, meaning auto — not a fixed number. On this fleet
-                          auto has resolved to <strong>4</strong> unified slots; the child prints
-                          <code>n_slots = 4</code> in its startup line, so the figure is one you
-                          can check rather than one this form promises. An explicit value is
-                          always sent — set 1 to serialize every request through one slot.
+                          is <code>-1</code>, meaning auto — not a fixed number. The count auto
+                          picks depends on the build, so read it from the child's own log
+                          (<code>n_slots = …</code>); DPC's start line does not print it.
+                          An explicit value is always sent — set 1 to serialize every request
+                          through one slot.
                         </p>
                       </div>
 
@@ -1422,7 +3102,7 @@
                         >
                           <option value="">Not set — the model decides</option>
                           <option value="off">Off</option>
-                          {#each effortOptions(editedConfig.providers[i].alias, editedConfig.providers[i].reasoning_effort) as w}
+                          {#each effortOptions(effortWords, editedConfig.providers[i].alias, editedConfig.providers[i].reasoning_effort) as w}
                             <option value={w.value}>{w.label}</option>
                           {/each}
                         </select>
@@ -1466,9 +3146,27 @@
                           placeholder="e.g. 10000"
                         />
                         <p class="help-text">
-                          Caps thinking per request. Without it the template's own default
-                          effort (xhigh) is unbounded — on deep context it can spend the whole
+                          Caps thinking per request. Without it a model whose template defaults
+                          to a high effort is unbounded — on deep context it can spend the whole
                           window thinking and answer nothing.
+                        </p>
+                      </div>
+
+                      <div class="form-group">
+                        <label for="llama-max-tokens-{i}">Max output tokens (max_tokens)</label>
+                        <input
+                          id="llama-max-tokens-{i}"
+                          type="number"
+                          min="1"
+                          value={editedConfig.providers[i].max_tokens ?? ''}
+                          on:input={(e) => setNum(i, 'max_tokens', (e.target as HTMLInputElement).value)}
+                          placeholder="default 8192"
+                        />
+                        <p class="help-text">
+                          The output window each request carries: thinking and answer share it.
+                          Empty uses 8192. The reasoning budget above is capped at
+                          max_tokens − 2048, so the answer always keeps that much room. Not a
+                          flag the child is started with — changing it does not reload the model.
                         </p>
                       </div>
 
@@ -1498,51 +3196,30 @@
                                  the menu still matches the binary. -->
                             <option value="">default (draft-mtp)</option>
                             <option value="none">none — plain decoding</option>
-                            <option value="draft-mtp">draft-mtp — head inside the GGUF, measured here</option>
-                            <option value="draft-dflash">draft-dflash — this is DFlash2; loads on this pin, but kills image requests beside an mmproj</option>
-                            <option value="draft-eagle3">draft-eagle3 — needs a drafter file (unverified here)</option>
-                            <option value="draft-simple">draft-simple — needs a drafter file (unverified here)</option>
-                            <option value="draft-dspark">draft-dspark — needs a drafter file (unverified here)</option>
-                            <option value="ngram-simple">ngram-simple — no drafter file (unverified here)</option>
-                            <option value="ngram-cache">ngram-cache — no drafter file (unverified here)</option>
-                            <option value="ngram-map-k">ngram-map-k — no drafter file (unverified here)</option>
-                            <option value="ngram-map-k4v">ngram-map-k4v — no drafter file (unverified here)</option>
-                            <option value="ngram-mod">ngram-mod — no drafter file (unverified here)</option>
+                            <option value="draft-mtp">draft-mtp — head inside the GGUF, needs a model that ships one</option>
+                            <option value="draft-dflash">draft-dflash — this is DFlash2; may not work beside an mmproj</option>
+                            <option value="draft-eagle3">draft-eagle3 — needs a drafter file</option>
+                            <option value="draft-simple">draft-simple — needs a drafter file</option>
+                            <option value="draft-dspark">draft-dspark — needs a drafter file</option>
+                            <option value="ngram-simple">ngram-simple — no drafter file</option>
+                            <option value="ngram-cache">ngram-cache — no drafter file</option>
+                            <option value="ngram-map-k">ngram-map-k — no drafter file</option>
+                            <option value="ngram-map-k4v">ngram-map-k4v — no drafter file</option>
+                            <option value="ngram-mod">ngram-mod — no drafter file</option>
                           </select>
                           <p class="help-text">
-                            <code>draft-mtp</code> needs nothing else: the head ships inside the
-                            GGUF, and it is the one value measured on this fleet — depth 3
-                            accepts 0.686 of its drafts against depth 4's 0.578. Everything
-                            beginning <code>draft-</code> other than that needs a separate
-                            drafter file, named through <code>--spec-draft-model</code> in Extra
-                            flags below — and a drafter beside an mmproj kills every request
-                            carrying an image on this build.
+                            <code>draft-mtp</code> needs nothing else when the model ships the
+                            head inside its GGUF. Everything beginning <code>draft-</code> other
+                            than that needs a separate drafter file, named through
+                            <code>--spec-draft-model</code> in Extra flags below. A drafter beside
+                            an mmproj has been seen to break requests that carry an image on some
+                            builds, so try an image request before relying on it.
                             <br />
-                            <strong><code>draft-dflash</code> is DFlash2 — upstream never put
-                            the 2 in the value name — and it loads on this pin.</strong> On
-                            b10472 and b10566 the child died with
-                            <code>expected 81, got 58</code> before serving anything: the
-                            drafter declares 81 tensors and those builds made 58, the missing
-                            ones being what PR&nbsp;27342 adds. That PR merged upstream on
-                            2026-08-27. Measured here on 2026-09-10, CPU-only on a spare port so
-                            the live child was not disturbed: the target plus
-                            <code>--spec-draft-model</code> pointing at the DFlash2 GGUF reaches
-                            <code>model loaded</code> and <code>listening on</code>, and the
-                            tensor-count refusal is gone.
-                            <br />
-                            <strong>What has not changed is the reason not to switch this alias
-                            to it.</strong> A drafter beside an
-                            <code>mmproj</code> kills every request carrying an image on this
-                            build — measured on b10684, and nothing in the range to b10809
-                            touches it. So <code>draft-dflash</code> belongs on a text-only
-                            alias, it needs its own drafter file named through
-                            <code>--spec-draft-model</code> in Extra flags below, and its speed
-                            against <code>draft-mtp</code> is <strong>unmeasured</strong>: it
-                            has been loaded here, never benchmarked. Everything
-                            else here is accepted by the parser and
-                            <strong>unverified on this build</strong>: the parser's list is not
-                            evidence that the path works, which is the same trap the KV menu
-                            above documents.
+                            <code>draft-dflash</code> is DFlash2 (upstream never put the 2 in the
+                            value name); prefer a text-only alias for it. The parser accepting a
+                            value is not evidence that the path works — the same trap the KV menu
+                            above documents. Compare speeds by the child's
+                            <code>mean len</code> on your own prompts.
                           </p>
                         </div>
 
@@ -1575,8 +3252,8 @@
                             placeholder="default 999 (all)"
                           />
                           <p class="help-text">
-                            999 puts every context fully on the card, which was measured worth
-                            +11.3 % of prefill here. Lower it only for a card that cannot hold
+                            999 puts every layer on the card, which is normally the fastest
+                            setting for prefill. Lower it only for a card that cannot hold
                             the whole model — a partial split disables fused kernels on the
                             layers that land on the CPU side.
                           </p>
@@ -1596,14 +3273,11 @@
                           <p class="help-text">
                             Passed as <code>--flash-attn on|off</code>. The binary's own default
                             is <code>auto</code>, not off, which is what leaving this empty
-                            gives you — the label said «off» until 2026-08-22 and was wrong.
-                            Until the same day the flag was also sent <em>bare</em>, and the pin
-                            refuses it that way: <code>unknown value for --flash-attn</code>,
-                            and the child died on argv before loading a backend. Its kernels
-                            exist only for some KV types; with a type they do not cover,
-                            attention falls back to the CPU and prefill collapses. Change one
-                            thing at a time and read the child's
-                            <code>prompt processing</code> rate afterwards.
+                            gives you. With a quantised KV type (q8_0, q4_0) auto resolves to on,
+                            and «off» makes the server refuse to start. Its kernels exist only
+                            for some KV types; with a type they do not cover, attention falls
+                            back to the CPU and prefill collapses. Change one thing at a time and
+                            read the child's <code>prompt processing</code> rate afterwards.
                           </p>
                         </div>
 
@@ -1624,9 +3298,7 @@
                             <code>--no-kv-unified</code>, always — the binary's own default is
                             conditional («enabled if number of slots is auto»), so saying
                             nothing means one thing with <code>-np</code> set and the opposite
-                            without it. Until 2026-08-22 this was emitted only above two slots,
-                            which left an alias asking for a unified pool beside an explicit
-                            <code>-np</code> quietly running a split one.
+                            without it.
                           </p>
                         </div>
 
@@ -1641,10 +3313,10 @@
                             placeholder="default 32 (the build's)"
                           />
                           <p class="help-text">
-                            A checkpoint snapshots the recurrent state and costs ~585–700 MiB
-                            here, so the count decides how many parked conversations fit rather
-                            than whether resuming works at all. Four checkpoints put a 150K state
-                            near 5 GB.
+                            A checkpoint snapshots the recurrent state, and its size grows with
+                            depth (the child's log prints each one's size). So the count decides
+                            how many parked conversations fit rather than whether resuming works
+                            at all.
                           </p>
                         </div>
 
@@ -1672,7 +3344,7 @@
                             min="0"
                             value={editedConfig.providers[i].cache_ram_mib ?? ''}
                             on:input={(e) => setNum(i, 'cache_ram_mib', (e.target as HTMLInputElement).value)}
-                            placeholder="e.g. 24576"
+                            placeholder="empty = the build's 8192"
                           />
                           <p class="help-text">
                             System RAM, <strong>not</strong> VRAM — it holds whole conversations
@@ -1698,10 +3370,11 @@
                             the CUDA context. The admission arithmetic adds it before deciding
                             whether a KV rung fits, so a wrong figure either refuses a
                             configuration that would have run or admits one that does not.
-                            Empty uses 4608 MiB, measured on qwen3.8-27B at 262 144 — every
-                            term in that sum belongs to that model, so a different one should
-                            carry its own. Measure it the same way: load, read the process's
-                            VRAM, subtract weights and KV. The start line prints which figure
+                            Empty uses a default measured on one model at the default pool —
+                            every term in that sum depends on the model, so a different one
+                            should carry its own. The arithmetic counts only the GGUF path's weights, so
+                            an mmproj and its buffers are not in it — add them here. Measure it:
+                            load, read the process's VRAM, subtract weights and KV. The start line prints which figure
                             was used and whether it came from here. It is not a flag the child is
                             started with, so a running server keeps the figure it began
                             with until it next starts.
@@ -1709,19 +3382,22 @@
                         </div>
 
                         <div class="form-group">
-                          <label for="slot-save-{i}">Slot save path</label>
-                          <input
-                            id="slot-save-{i}"
-                            type="text"
-                            value={editedConfig.providers[i].slot_save_path ?? ''}
-                            on:input={(e) => setStr(i, 'slot_save_path', (e.target as HTMLInputElement).value)}
-                            placeholder="empty = slot state is not persisted"
-                          />
-                          <p class="help-text">
-                            Directory the child writes slot state into
-                            (<code>--slot-save-path</code>). Empty means state lives only for as
-                            long as the process does.
-                          </p>
+                          <label for="slot-save-{i}">{KV_SNAPSHOTS_FOLDER_LABEL}</label>
+                          <div class="path-row">
+                            <input
+                              id="slot-save-{i}"
+                              type="text"
+                              value={editedConfig.providers[i].slot_save_path ?? ''}
+                              on:change={(e) => setStr(i, 'slot_save_path', e.currentTarget.value.trim())}
+                              placeholder="off — empty"
+                            />
+                            {#if canBrowse}
+                              <button type="button" class="btn btn-browse" on:click={() => pickKvSnapshotsFolder(i)}
+                                title="Pick the KV snapshots folder">Browse…</button>
+                            {/if}
+                          </div>
+                          {@render kvSnapshotExtras(i, editedConfig.providers[i].slot_save_path,
+                            editedConfig.providers[i].kv_snapshot_ttl_s, editedConfig.providers[i].kv_snapshot_max_gib)}
                         </div>
 
                         <div class="form-group">
@@ -1766,10 +3442,8 @@
                             Uses the template baked into the GGUF. Off falls back to the
                             server's built-in formatting, which for most modern models is the
                             wrong one — turn it off only if the model ships no template. Sent as
-                            <code>--jinja</code> or <code>--no-jinja</code>: the binary ships
-                            jinja <em>enabled</em>, so until 2026-08-22 «off» emitted nothing at
-                            all and left it on — the one thing this control existed to do was
-                            the one thing it could not do.
+                            <code>--jinja</code> or <code>--no-jinja</code>, always: the binary
+                            ships jinja <em>enabled</em>, so silence would mean on.
                           </p>
                         </div>
 
@@ -1788,7 +3462,8 @@
                             giving up with the child's last log lines attached. A very large
                             model on a cold disk can need more than 300 s.
                             <br />
-                            The one field here that does <strong>not</strong> restart the child:
+                            One of two fields here (with VRAM overhead) that do <strong>not</strong>
+                            restart the child:
                             it is not part of the command line, so a save that changes nothing
                             else keeps the running model loaded. The new value is still recorded
                             and applies to the next start — you simply do not pay a re-load to
@@ -1810,7 +3485,494 @@
                             per line — a flag and its value are separate lines, which is what
                             keeps a path containing spaces in one piece. Anything the child
                             rejects makes it exit before becoming healthy, and the supervisor
-                            reports that with the child's own last lines.
+                            reports that with the child's own last lines. They come after every field
+                            above, so a flag that also has its own field reaches the child twice (both
+                            copies are in the args); which copy it honours is not measured. Leave this
+                            empty and use the field instead of repeating a flag here.
+                          </p>
+                        </div>
+                      </details>
+                    {/if}
+
+                    {#if editedConfig.providers[i].type === 'strata'}
+                      {@const sp = editedConfig.providers[i]}
+                      {@const insp = strataInspect[i]}
+                      {#if originalAliases.get(i)}
+                        {@render strataStatus(originalAliases.get(i) ?? '')}
+                      {/if}
+
+                      <div class="form-group">
+                        <label for="strata-install-{i}">Strata folder</label>
+                        <div class="path-row">
+                          <input
+                            id="strata-install-{i}"
+                            type="text"
+                            value={sp.strata_install_dir ?? ''}
+                            on:change={(e) => setStrataPath(i, 'strata_install_dir', e.currentTarget.value)}
+                            placeholder="Optional: your own Strata clone (serve/server.py, .venv); empty = DPC's install"
+                          />
+                          {#if canBrowse}
+                            <button type="button" class="btn btn-browse" on:click={() => pickStrataPath(i, 'strata_install_dir')}
+                              title="Pick the Strata folder">Browse…</button>
+                          {/if}
+                        </div>
+                        <p class="help-text">
+                          Optional. Empty: DPC fetches the Strata release it is pinned to into
+                          <code>~/.dpc/bin/strata/</code> on the first start and runs its launcher; the base
+                          config below must then be an absolute path. Set: that checkout wins — it installs and
+                          updates through its own START-HERE.bat / UPDATE.bat, and DPC runs the venv's python
+                          with <code>serve/server.py --engine strata</code> from it. Either way DPC writes its
+                          own start config under <code>~/.dpc/strata/</code>, never into the Strata folder.
+                        </p>
+                      </div>
+
+                      <div class="form-group">
+                        <label for="strata-base-{i}">Base config</label>
+                        <div class="path-row">
+                          <input
+                            id="strata-base-{i}"
+                            type="text"
+                            value={sp.strata_base_config ?? ''}
+                            on:change={(e) => setStrataPath(i, 'strata_base_config', e.currentTarget.value)}
+                            placeholder="strata-<model>.json (absolute; relative only to a set Strata folder)"
+                          />
+                          {#if canBrowse}
+                            <button type="button" class="btn btn-browse" on:click={() => pickStrataPath(i, 'strata_base_config')}
+                              title="Pick a Strata run config">Browse…</button>
+                          {/if}
+                        </div>
+                        {#if insp?.loading}
+                          <p class="help-text">Reading the base config…</p>
+                        {:else if insp?.error}
+                          <p class="help-text warn">{insp.error}</p>
+                        {:else if insp?.path}
+                          <p class="help-text success">
+                            Read {insp.path}{insp.model_name ? ` — model ${insp.model_name}` : ''}. Its values show
+                            as placeholders below; a field left empty keeps them.
+                          </p>
+                          {#if insp.missing_files?.length}
+                            <p class="help-text warn">The base config names files that are not on disk: {insp.missing_files.join(', ')}</p>
+                          {/if}
+                        {/if}
+                        <p class="help-text">
+                          An existing Strata run config, the template of every start: the engine, tokenizer and
+                          flags come from it, and the fields below override it. Strata's own page edits that file
+                          for its own starts; DPC only reads it.
+                        </p>
+                      </div>
+
+                      <div class="form-group">
+                        <label for="strata-engine-backend-{i}">Engine backend</label>
+                        <select id="strata-engine-backend-{i}" value={sp.strata_engine_backend ?? ''}
+                          disabled={!!sp.strata_install_dir}
+                          on:change={(e) => setStrataEngineBackend(i, e.currentTarget.value)}>
+                          {#each engineBackendOptions(engineStatus?.engine_backends, sp.strata_engine_backend) as o}
+                            <option value={o.value}>{o.label}</option>
+                          {/each}
+                        </select>
+                        {#if sp.strata_install_dir}
+                          <p class="help-text">{ENGINE_BACKEND_OWN_FOLDER}</p>
+                        {:else}
+                          <p class="help-text">{ENGINE_BACKEND_HELP}</p>
+                        {/if}
+                      </div>
+
+                      <div class="form-group">
+                        <label for="strata-loop-adapter-{i}">{LOOP_ADAPTER_LABEL}</label>
+                        <div class="path-row">
+                          <input
+                            id="strata-loop-adapter-{i}"
+                            type="text"
+                            value={sp.strata_loop_adapter ?? ''}
+                            on:change={(e) => setStrataPath(i, 'strata_loop_adapter', e.currentTarget.value)}
+                            placeholder="looped-adapter.safetensors (empty = none)"
+                          />
+                          {#if canBrowse}
+                            <button type="button" class="btn btn-browse" on:click={() => pickStrataPath(i, 'strata_loop_adapter')}
+                              title="Pick the looped adapter">Browse…</button>
+                          {/if}
+                        </div>
+                        <p class="help-text">{LOOP_ADAPTER_HELP}</p>
+                      </div>
+
+                      <div class="form-group">
+                        <label for="strata-loop-passes-{i}">{LOOP_PASSES_LABEL}</label>
+                        <input
+                          id="strata-loop-passes-{i}"
+                          type="number"
+                          min="2"
+                          max="8"
+                          step="1"
+                          value={sp.strata_loop_passes ?? ''}
+                          disabled={!sp.strata_loop_adapter && sp.strata_loop_passes == null}
+                          on:input={(e) => setNum(i, 'strata_loop_passes', e.currentTarget.value)}
+                          placeholder="default 2"
+                        />
+                        <p class="help-text">{LOOP_PASSES_HELP}</p>
+                        {#if loopExtraArgsNote(sp.extra_args)}
+                          <p class="help-text warn">{loopExtraArgsNote(sp.extra_args)}</p>
+                        {/if}
+                      </div>
+
+                      <h4 class="strata-subhead">Model files (paths chosen directly)</h4>
+                      {#each STRATA_FILE_FIELDS as f}
+                        <div class="form-group">
+                          <label for="strata-{f.key}-{i}">{f.label}</label>
+                          <div class="path-row">
+                            <input
+                              id="strata-{f.key}-{i}"
+                              type="text"
+                              value={(sp as any)[f.key] ?? ''}
+                              on:change={(e) => setStrataPath(i, f.key, e.currentTarget.value)}
+                              placeholder={basePlaceholder(strataBase(strataInspect, i, f.key), 'not in the base config')}
+                            />
+                            {#if canBrowse}
+                              <button type="button" class="btn btn-browse" on:click={() => pickStrataPath(i, f.key)}
+                                title="Pick from disk">Browse…</button>
+                            {/if}
+                          </div>
+                          <p class="help-text">{f.hint}</p>
+                        </div>
+                      {/each}
+
+                      <div class="form-group">
+                        <label for="strata-vision-{i}">Vision</label>
+                        <select id="strata-vision-{i}" value={strataTriValue(sp.vision)}
+                          on:change={(e) => setBool(i, 'vision', e.currentTarget.value)}>
+                          <option value="">Base config ({strataBase(strataInspect, i, 'vision') === undefined ? '?' : strataBase(strataInspect, i, 'vision') ? 'on' : 'off'})</option>
+                          <option value="true">On</option>
+                          <option value="false">Off</option>
+                        </select>
+                        <div class="path-row">
+                          <input
+                            id="strata-mmproj-{i}"
+                            type="text"
+                            value={sp.mmproj ?? ''}
+                            on:change={(e) => setStrataPath(i, 'mmproj', e.currentTarget.value)}
+                            placeholder={basePlaceholder(strataBase(strataInspect, i, 'mmproj'), 'mmproj .gguf (vision projector)')}
+                            aria-label="mmproj (vision projector)"
+                          />
+                          {#if canBrowse}
+                            <button type="button" class="btn btn-browse" on:click={() => pickStrataPath(i, 'mmproj')}
+                              title="Pick the projector file">Browse…</button>
+                          {/if}
+                        </div>
+                        <p class="help-text">
+                          The projector goes into the base config's "vision" block, which also names
+                          strata-vision.exe; without that block vision cannot be turned on here. Whether this
+                          alias takes images is read from the running launcher, not from this field.
+                        </p>
+                      </div>
+
+                      <div class="form-group">
+                        <label for="strata-reader-{i}">Picture reader</label>
+                        <select id="strata-reader-{i}" value={pictureReaderSelectValue(sp.vision_elastic)}
+                          on:change={(e) => setStrataPictureReader(i, e.currentTarget.value)}>
+                          {#each PICTURE_READER_OPTIONS as o}
+                            <option value={o.value}>{o.label}</option>
+                          {/each}
+                        </select>
+                        <p class="help-text">{pictureReaderHelp(strataBase(strataInspect, i, 'vision_elastic'))}</p>
+                      </div>
+
+                      <div class="form-group">
+                        <label for="strata-cvec-{i}">Control vector</label>
+                        <select id="strata-cvec-{i}" value={strataTriValue(sp.control_vector)}
+                          on:change={(e) => setBool(i, 'control_vector', e.currentTarget.value)}>
+                          <option value="">Base config ({strataBase(strataInspect, i, 'control_vector') === undefined ? '?' : strataBase(strataInspect, i, 'control_vector') ? 'on' : 'off'})</option>
+                          <option value="true">On</option>
+                          <option value="false">Off (drops every --control-vector / --cvec flag)</option>
+                        </select>
+                        <div class="path-row">
+                          <input
+                            id="strata-cvec-file-{i}"
+                            type="text"
+                            value={sp.control_vector_file ?? ''}
+                            on:change={(e) => setStrataPath(i, 'control_vector_file', e.currentTarget.value)}
+                            placeholder={basePlaceholder(strataBase(strataInspect, i, 'control_vector_file'), 'control vector .gguf')}
+                            aria-label="Control vector file"
+                          />
+                          {#if canBrowse}
+                            <button type="button" class="btn btn-browse" on:click={() => pickStrataPath(i, 'control_vector_file')}
+                              title="Pick the control vector">Browse…</button>
+                          {/if}
+                        </div>
+                        <p class="help-text">
+                          Replaces only the file of <code>--control-vector-scaled &lt;file&gt;:&lt;scale&gt;</code>;
+                          the scale{insp?.control_vector_scale ? ` (${insp.control_vector_scale})` : ''}, layer range and
+                          mode stay the base config's. Strata applies it in project mode (removes the direction),
+                          llama.cpp only adds — the same vector gives different output on the two engines.
+                        </p>
+                      </div>
+
+                      <h4 class="strata-subhead">Conversation cache and windows</h4>
+                      <div class="form-group strata-pair">
+                        <div>
+                          <label for="strata-cc-mib-{i}">Cache budget, MiB (--conversation-cache-mib)</label>
+                          <input
+                            id="strata-cc-mib-{i}"
+                            type="number"
+                            min="1"
+                            step="1024"
+                            value={sp.conversation_cache_mib ?? ''}
+                            on:input={(e) => setNum(i, 'conversation_cache_mib', e.currentTarget.value)}
+                            placeholder={strataBase(strataInspect, i, 'conversation_cache_mib') != null
+                              ? `required — the base config's ${strataBase(strataInspect, i, 'conversation_cache_mib')} is not used` : 'required, no default'}
+                          />
+                        </div>
+                        <div>
+                          <label for="strata-cc-slots-{i}">Conversations (--conversation-cache-slots)</label>
+                          <input
+                            id="strata-cc-slots-{i}"
+                            type="number"
+                            min="1"
+                            step="1"
+                            value={sp.conversation_cache_slots ?? ''}
+                            on:input={(e) => setNum(i, 'conversation_cache_slots', e.currentTarget.value)}
+                            placeholder={basePlaceholder(strataBase(strataInspect, i, 'conversation_cache_slots'), 'engine default')}
+                          />
+                        </div>
+                      </div>
+                      {#if sp.conversation_cache_mib == null}
+                        <p class="help-text warn">Required: the provider refuses to start without a budget.</p>
+                      {/if}
+                      <p class="help-text">
+                        Host RAM the launcher parks whole conversations in, so a returning one is restored instead
+                        of re-read. The budget is bounded by the <strong>Windows commit limit (RAM + page
+                        file)</strong>, not by RAM alone: Strata takes most of it right after load and can exit with
+                        an NTSTATUS code and no message when a park pushes past it. More conversations need a
+                        larger page file. The pair here is <strong>a measurement on this machine</strong>, not a
+                        default — there is none.
+                        Re-measure after changing the page file, the model or the server window.
+                        <br />Now: {freeCommitLine(engineStatus ? engineStatus.free_commit : undefined)}.
+                      </p>
+
+                      <div class="form-group strata-pair">
+                        {#each STRATA_CACHE_ADMISSION as spec (spec.key)}
+                          <div>
+                            <label for="strata-{spec.key}-{i}">{spec.label} ({spec.flag})</label>
+                            <input
+                              id="strata-{spec.key}-{i}"
+                              type="number"
+                              min="0"
+                              max={spec.max}
+                              step="1"
+                              value={sp[spec.key] ?? ''}
+                              on:input={(e) => setNum(i, spec.key, e.currentTarget.value)}
+                              placeholder={admissionPlaceholder(spec, strataBase(strataInspect, i, spec.key))}
+                            />
+                            <p class="help-text">{spec.help} Strata default {spec.strataDefault}.</p>
+                          </div>
+                        {/each}
+                      </div>
+                      <p class="help-text">
+                        Which conversations the cache admits. Every start writes all three into its start config —
+                        Strata's default when a field is empty — so the value the engine parks by is always named
+                        here and in the start log line.
+                      </p>
+
+                      <div class="form-group strata-pair">
+                        <div>
+                          <label for="strata-resident-gib-{i}">Resident budget, GiB (--resident-budget-gib)</label>
+                          <input
+                            id="strata-resident-gib-{i}"
+                            type="number"
+                            min="0.5"
+                            step="1"
+                            value={sp.resident_budget_gib ?? ''}
+                            on:input={(e) => setNum(i, 'resident_budget_gib', e.currentTarget.value, true)}
+                            placeholder={basePlaceholder(strataBase(strataInspect, i, 'resident_budget_gib'), 'not in the base config')}
+                          />
+                          {#if residentBudgetError(sp.resident_budget_gib)}
+                            <p class="help-text warn">{residentBudgetError(sp.resident_budget_gib)}</p>
+                          {/if}
+                          <p class="help-text">Host RAM the engine may pin for the experts the card does not hold.</p>
+                        </div>
+                        <div>
+                          <label for="strata-vram-reserve-{i}">VRAM reserve, MiB (--vram-reserve-mib)</label>
+                          <input
+                            id="strata-vram-reserve-{i}"
+                            type="number"
+                            min="0"
+                            step="256"
+                            value={sp.vram_reserve_mib ?? ''}
+                            on:input={(e) => setStrataVramReserve(i, e.currentTarget.value)}
+                            placeholder={strataVramReservePlaceholder(strataInspect, i)}
+                          />
+                          <p class="help-text">
+                            VRAM left free for the desktop and other programs. Empty: the placeholder is the value
+                            the next start sends.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div class="form-group">
+                        <label for="strata-spill-mib-{i}">{SSD_TIER_LABEL}</label>
+                        <input
+                          id="strata-spill-mib-{i}"
+                          type="number"
+                          min="0"
+                          step="1024"
+                          value={sp.conversation_spill_mib ?? ''}
+                          on:input={(e) => setNum(i, 'conversation_spill_mib', e.currentTarget.value)}
+                          placeholder="0 = off"
+                        />
+                        {#if ssdTierExtraArgsNote(sp.extra_args)}
+                          <p class="help-text warn">{ssdTierExtraArgsNote(sp.extra_args)}</p>
+                        {/if}
+                        <p class="help-text">{SSD_TIER_HINT}</p>
+                      </div>
+
+                      <div class="form-group">
+                        <label for="strata-maxctx-{i}">Server window, tokens (--max-context)</label>
+                        <input
+                          id="strata-maxctx-{i}"
+                          type="number"
+                          min="4096"
+                          step="4096"
+                          value={sp.max_context ?? ''}
+                          on:input={(e) => setNum(i, 'max_context', e.currentTarget.value)}
+                          placeholder={basePlaceholder(strataBase(strataInspect, i, 'max_context'), 'engine default')}
+                        />
+                        <p class="help-text">
+                          The most the <strong>server</strong> holds for one conversation. The agent's window is
+                          «Context Window» below, a separate field nothing derives from this one.
+                        </p>
+                      </div>
+
+                      <div class="form-group">
+                        <label for="strata-slot-save-{i}">{KV_SNAPSHOTS_FOLDER_LABEL}</label>
+                        <div class="path-row">
+                          <input
+                            id="strata-slot-save-{i}"
+                            type="text"
+                            value={sp.slot_save_path ?? ''}
+                            on:change={(e) => setStrataPath(i, 'slot_save_path', e.currentTarget.value)}
+                            placeholder={basePlaceholder(strataBase(strataInspect, i, 'slot_save_path'), 'off — empty')}
+                          />
+                          {#if canBrowse}
+                            <button type="button" class="btn btn-browse" on:click={() => pickStrataPath(i, 'slot_save_path')}
+                              title="Pick the KV snapshots folder">Browse…</button>
+                          {/if}
+                        </div>
+                        {@render kvSnapshotExtras(i, sp.slot_save_path,
+                          sp.kv_snapshot_ttl_s, sp.kv_snapshot_max_gib)}
+                      </div>
+
+                      <div class="form-group">
+                        <label for="strata-reasoning-effort-{i}">Reasoning effort (optional)</label>
+                        <select
+                          id="strata-reasoning-effort-{i}"
+                          value={sp.reasoning_effort ?? ''}
+                          on:change={(e) => setStr(i, 'reasoning_effort', e.currentTarget.value)}
+                        >
+                          <option value="">Not set — the chat template's default is sent</option>
+                          <option value="off">Off</option>
+                          {#each strataEffortOptions(sp.reasoning_effort) as w}
+                            <option value={w.value}>{w.label}</option>
+                          {/each}
+                        </select>
+                        <p class="help-text">
+                          The level this alias asks for when neither the chat nor the agent named one. Unset
+                          still sends a word: Strata would fill a request without one from its own shared
+                          settings, so DPC sends the chat template's default rung (<code>xhigh</code> when the
+                          template names none). The list is the words of Strata's chat template. A word the
+                          template refuses is refused on save.
+                        </p>
+                      </div>
+
+                      <div class="form-group">
+                        <label for="strata-max-tokens-{i}">Max output tokens (max_tokens)</label>
+                        <input
+                          id="strata-max-tokens-{i}"
+                          type="number"
+                          min="1"
+                          value={sp.max_tokens ?? ''}
+                          on:input={(e) => setNum(i, 'max_tokens', e.currentTarget.value)}
+                          placeholder="default 8192"
+                        />
+                        <p class="help-text">
+                          The output window each request carries: thinking and answer share it. Empty sends
+                          8192. Only a plain or image call can name its own ceiling; chat streams and agent rounds
+                          always use this one. Not a flag Strata is started with — changing it does not restart
+                          the engine.
+                        </p>
+                      </div>
+
+                      <details class="supervisor-flags">
+                        <summary>Model parameters (Strata's own settings page)</summary>
+                        <p class="help-text">
+                          The keys Strata's page edits, written into DPC's start config and used from the next start.
+                          Empty leaves the base config's value, or Strata's default when it has none. DPC's own
+                          requests always carry a temperature (Temperature below, 1.0 when unset), so
+                          <code>sampling.temperature</code> only reaches requests that send none, such as those from
+                          Strata's own page.
+                        </p>
+                        {#each STRATA_PARAMS_LISTED as spec}
+                          {@const current = sp.model_params?.[spec.key]}
+                          {@const fromBase = insp?.model_params?.[spec.key]}
+                          <div class="form-group">
+                            <label for="strata-param-{spec.key}-{i}"><code>{spec.key}</code></label>
+                            {#if spec.kind === 'bool' || spec.kind === 'enum'}
+                              <select
+                                id="strata-param-{spec.key}-{i}"
+                                value={modelParamText(current)}
+                                on:change={(e) => setStrataParam(i, spec, e.currentTarget.value)}
+                              >
+                                <option value="">{basePlaceholder(fromBase, 'Strata default')}</option>
+                                {#each (spec.kind === 'bool' ? ['true', 'false'] : spec.choices ?? []) as choice}
+                                  <option value={choice}>{choice}</option>
+                                {/each}
+                              </select>
+                            {:else}
+                              <input
+                                id="strata-param-{spec.key}-{i}"
+                                type={spec.kind === 'names' ? 'text' : 'number'}
+                                min={spec.min}
+                                max={spec.max}
+                                step={spec.step}
+                                value={modelParamText(current)}
+                                on:input={(e) => setStrataParam(i, spec, e.currentTarget.value)}
+                                placeholder={basePlaceholder(fromBase, 'Strata default')}
+                              />
+                            {/if}
+                            {#if strataParamErrors[`${i}:${spec.key}`]}
+                              <p class="help-text warn">{strataParamErrors[`${i}:${spec.key}`]}</p>
+                            {/if}
+                            <p class="help-text">{spec.help}</p>
+                          </div>
+                          {#if spec.key === 'mtp'}
+                            <div class="form-group">
+                              <label for="strata-drafting-{i}">Drafter (<code>drafting</code>)</label>
+                              <select id="strata-drafting-{i}" value={draftingSelectValue(sp.drafting)}
+                                on:change={(e) => setStrataDrafting(i, e.currentTarget.value)}>
+                                {#each STRATA_DRAFTING_CHOICES as choice}
+                                  <option value={choice}>{choice === 'auto' ? DRAFTING_AUTO_LABEL : choice}</option>
+                                {/each}
+                              </select>
+                              <p class="help-text">{draftingHelp(strataBase(strataInspect, i, 'drafting'))}</p>
+                            </div>
+                          {/if}
+                        {/each}
+                      </details>
+
+                      <details class="supervisor-flags">
+                        <summary>Extra flags</summary>
+                        <div class="form-group">
+                          <label for="strata-extra-{i}">Extra engine flags (one token per line)</label>
+                          <textarea
+                            id="strata-extra-{i}"
+                            rows="4"
+                            value={(sp.extra_args ?? []).join('\n')}
+                            on:input={(e) => setExtraArgs(i, e.currentTarget.value)}
+                            placeholder={'--spec\n4'}
+                          ></textarea>
+                          <p class="help-text warn">
+                            Appended to the start config's engine "args" last, verbatim and unchecked; every flag
+                            without a field here goes this way. One token per line. They come after every field
+                            above, so a flag that also has its own field reaches the engine twice (both copies
+                            are in the args); which copy the engine honours is not measured. Leave this empty
+                            and use the field instead of repeating a flag here.
                           </p>
                         </div>
                       </details>
@@ -1855,8 +4017,13 @@
                             type="text"
                             bind:value={editedConfig.providers[i].api_key_env}
                             placeholder="OPENAI_API_KEY"
+                            autocomplete="off"
                           />
-                          <p class="help-text">Set this environment variable before starting the service</p>
+                          {#if looksLikeKey(editedConfig.providers[i].api_key_env)}
+                            <p class="help-text warn">{KEY_IN_ENV_FIELD_HINT}</p>
+                          {:else}
+                            <p class="help-text">Set this environment variable before starting the service</p>
+                          {/if}
                         {:else if editedConfig.providers[i].api_key !== undefined}
                           <form on:submit|preventDefault>
                             <input
@@ -1879,8 +4046,13 @@
                           type="text"
                           bind:value={editedConfig.providers[i].api_key_env}
                           placeholder="ANTHROPIC_API_KEY"
+                          autocomplete="off"
                         />
-                        <p class="help-text">Set this environment variable before starting the service</p>
+                        {#if looksLikeKey(editedConfig.providers[i].api_key_env)}
+                          <p class="help-text warn">{KEY_IN_ENV_FIELD_HINT}</p>
+                        {:else}
+                          <p class="help-text">Set this environment variable before starting the service</p>
+                        {/if}
                       </div>
                     {/if}
 
@@ -1915,7 +4087,24 @@
                       </div>
                     {/if}
 
-                    {#if editedConfig.providers[i].type === 'zai' || editedConfig.providers[i].type === 'deepseek'}
+                    {#if editedConfig.providers[i].type === 'neuraldeep'}
+                      <div class="form-group">
+                        <label for="base-url-{i}">Base URL</label>
+                        <input
+                          id="base-url-{i}"
+                          type="text"
+                          bind:value={editedConfig.providers[i].base_url}
+                          placeholder="https://api.neuraldeep.ru/v1"
+                        />
+                        <p class="help-text">
+                          NeuralDeep OpenAI-compatible gateway, billed in roubles. Prompts leave
+                          this machine for the vendor's servers. Thinking off switches the model
+                          to its -noreason variant where one exists.
+                        </p>
+                      </div>
+                    {/if}
+
+                    {#if editedConfig.providers[i].type === 'zai' || editedConfig.providers[i].type === 'deepseek' || editedConfig.providers[i].type === 'neuraldeep'}
                       <div class="form-group">
                         <label for="api-key-env-{i}">API Key Environment Variable</label>
                         <input
@@ -1923,8 +4112,26 @@
                           type="text"
                           bind:value={editedConfig.providers[i].api_key_env}
                           placeholder="ZAI_API_KEY"
+                          autocomplete="off"
                         />
-                        <p class="help-text">Recommended: Store API key in environment variable</p>
+                        {#if looksLikeKey(editedConfig.providers[i].api_key_env)}
+                          <p class="help-text warn">
+                            {KEY_IN_ENV_FIELD_HINT}
+                            <button
+                              type="button"
+                              class="btn-fetch"
+                              on:click={() => {
+                                const p = editedConfig?.providers[i];
+                                if (!p) return;
+                                p.api_key = (p.api_key_env || '').trim();
+                                p.api_key_env = '';
+                                editedConfig = editedConfig;
+                              }}
+                            >Move it there</button>
+                          </p>
+                        {:else}
+                          <p class="help-text">Recommended: Store API key in environment variable</p>
+                        {/if}
                       </div>
 
                       <div class="form-group">
@@ -1970,7 +4177,7 @@
                         </label>
                       </div>
 
-                      {#if editedConfig.providers[i].thinking?.enabled}
+                      {#if editedConfig.providers[i].thinking?.enabled && editedConfig.providers[i].type !== 'neuraldeep'}
                         <div class="form-group">
                           <label for="zai-thinking-budget-{i}">Thinking Budget (tokens)</label>
                           <input
@@ -2009,7 +4216,7 @@
                     {#if editedConfig.providers[i].type === 'local_whisper'}
                       <div class="form-group">
                         <label for="device-{i}">Device</label>
-                        <select id="device-{i}" bind:value={editedConfig.providers[i].device}>
+                        <select id="device-{i}" value={editedConfig.providers[i].device ?? 'auto'} on:change={(e) => setProviderField(i, 'device', e.currentTarget.value)}>
                           <option value="auto">Auto (detect best available)</option>
                           <option value="mlx">MLX (Apple Silicon - M1/M2/M3/M4)</option>
                           <option value="cuda">CUDA (NVIDIA GPU)</option>
@@ -2082,7 +4289,7 @@
 
                       <div class="form-group">
                         <label for="task-{i}">Task</label>
-                        <select id="task-{i}" bind:value={editedConfig.providers[i].task}>
+                        <select id="task-{i}" value={editedConfig.providers[i].task ?? 'transcribe'} on:change={(e) => setProviderField(i, 'task', e.currentTarget.value)}>
                           <option value="transcribe">Transcribe (same language)</option>
                           <option value="translate">Translate (to English)</option>
                         </select>
@@ -2104,7 +4311,7 @@
                     {#if editedConfig.providers[i].type === 'gigachat'}
                       <div class="form-group">
                         <label for="gigachat-scope-{i}">Scope</label>
-                        <select id="gigachat-scope-{i}" bind:value={editedConfig.providers[i].scope}>
+                        <select id="gigachat-scope-{i}" value={editedConfig.providers[i].scope ?? 'GIGACHAT_API_PERS'} on:change={(e) => setProviderField(i, 'scope', e.currentTarget.value)}>
                           <option value="GIGACHAT_API_PERS">Personal / Free (GIGACHAT_API_PERS)</option>
                           <option value="GIGACHAT_API_B2B">Business (GIGACHAT_API_B2B)</option>
                           <option value="GIGACHAT_API_CORP">Corporate (GIGACHAT_API_CORP)</option>
@@ -2163,27 +4370,35 @@
                         placeholder="Or enter exact value (tokens)"
                         class="custom-context-input"
                       />
+                      {#if editedConfig.providers[i].type === 'strata'}
+                        <p class="help-text">
+                          The agent's window, not the server's (that is --max-context above). For a Strata alias
+                          set it to the conversation size parking was measured at, so a conversation that fits
+                          here also fits the cache budget.
+                        </p>
+                        {#if !editedConfig.providers[i].context_window}
+                          <p class="help-text">{strataWindowHint(editedConfig.providers[i].max_context ?? strataBase(strataInspect, i, 'max_context'))}</p>
+                        {/if}
+                      {/if}
                     </div>
 
-                    <!-- Temperature Setting -->
+                    <!-- Temperature Setting: a remote_peer alias runs at the host's settings -->
+                    {#if editedConfig.providers[i].type !== 'remote_peer'}
                     <div class="form-group">
                       <label for="temperature-{i}">Temperature (optional)</label>
                       <select
                         id="temperature-select-{i}"
-                        value={tempSelectValue(i)}
+                        value={tempSelectValue(editedConfig, i)}
                         on:change={(e) => {
                           if (!editedConfig) return;
                           const val = (e.target as HTMLSelectElement).value;
                           if (val === 'custom') {
-                            customTempMode[i] = true;
+                            // No-op: the number input below is always visible now.
                           } else if (val === '') {
                             editedConfig.providers[i].temperature = undefined;
-                            customTempMode[i] = false;
                           } else {
                             editedConfig.providers[i].temperature = parseFloat(val);
-                            customTempMode[i] = false;
                           }
-                          customTempMode = customTempMode;
                           editedConfig = editedConfig;
                         }}
                       >
@@ -2199,33 +4414,25 @@
                         <p class="help-text">Controls creativity: 0.2 = deterministic, 1.5 = creative</p>
                       {/if}
 
-                      {#if tempSelectValue(i) === 'custom'}
-                        <input
-                          id="temperature-custom-{i}"
-                          type="number"
-                          value={editedConfig.providers[i].temperature ?? ''}
-                          on:input={(e) => {
-                            if (!editedConfig) return;
-                            const raw = (e.target as HTMLInputElement).value;
-                            const n = parseFloat(raw);
-                            editedConfig.providers[i].temperature = raw === '' || isNaN(n) ? undefined : n;
-                            editedConfig = editedConfig;
-                          }}
-                          placeholder="0.0 - 2.0"
-                          min="0"
-                          max="2"
-                          step="0.1"
-                          class="custom-context-input"
-                        />
-                      {/if}
+                      <input
+                        id="temperature-custom-{i}"
+                        type="number"
+                        bind:value={editedConfig.providers[i].temperature}
+                        placeholder="Or enter exact value (0.0 - 2.0)"
+                        min="0"
+                        max="2"
+                        step="0.1"
+                        class="custom-context-input"
+                      />
                     </div>
+                    {/if}
 
                     {#if editedConfig.providers[i].type === 'ollama'}
                       <div class="form-group">
                         <label for="think-{i}">Thinking</label>
                         <select
                           id="think-{i}"
-                          value={thinkSelectValue(i)}
+                          value={thinkSelectValue(editedConfig, i)}
                           on:change={(e) => {
                             if (!editedConfig) return;
                             const val = (e.target as HTMLSelectElement).value;
@@ -2265,7 +4472,7 @@
                                 step={param.step}
                                 min={param.min}
                                 max={param.max}
-                                value={getSamplingParam(i, param.key)}
+                                value={getSamplingParam(editedConfig, i, param.key)}
                                 placeholder={param.hint}
                                 on:input={(e) => setSamplingParam(i, param.key, (e.target as HTMLInputElement).value, param.isInt)}
                               />
@@ -2358,6 +4565,30 @@
                       <p><strong>Lazy Loading:</strong> {provider.lazy_loading !== false ? 'Enabled' : 'Disabled'}</p>
                     {/if}
 
+                    {#if provider.type === 'strata'}
+                      <p><strong>Strata folder:</strong> {provider.strata_install_dir || '—'}</p>
+                      <p><strong>Base config:</strong> {provider.strata_base_config || '—'}</p>
+                      {#if provider.strata_loop_adapter}
+                        <p><strong>Looped adapter:</strong> {provider.strata_loop_adapter}{provider.strata_loop_passes != null ? ` (${provider.strata_loop_passes} passes)` : ' (2 passes, engine default)'}</p>
+                      {/if}
+                      <p><strong>Conversation cache:</strong>
+                        {provider.conversation_cache_mib != null ? `${provider.conversation_cache_mib.toLocaleString()} MiB` : 'not set (required)'}
+                        {provider.conversation_cache_slots != null ? ` / ${provider.conversation_cache_slots} conversations` : ''}</p>
+                      <p><strong>Cache admission:</strong>
+                        {STRATA_CACHE_ADMISSION.map((s) => `${s.label} ${(provider[s.key] ?? s.strataDefault).toLocaleString()}${provider[s.key] == null ? ' (Strata default)' : ''}`).join(' · ')}</p>
+                      {#if provider.max_context}
+                        <p><strong>Server window:</strong> {provider.max_context.toLocaleString()} tokens</p>
+                      {/if}
+                      {@render strataStatus(provider.alias)}
+                    {/if}
+
+                    {#if provider.type === 'remote_peer'}
+                      <p><strong>Peer:</strong> {agentHostDisplay(provider.peer_id, $nodeStatus?.peer_info).label}</p>
+                      {#if provider.provider}
+                        <p><strong>Provider on the peer:</strong> {provider.provider}</p>
+                      {/if}
+                    {/if}
+
                     {#if provider.type === 'dpc_agent' && provider.peer_id}
                       <p><strong>Remote Peer ID:</strong> {provider.peer_id}</p>
                       {#if provider.remote_model}
@@ -2409,8 +4640,12 @@
                 id="new-alias"
                 type="text"
                 bind:value={newProvider.alias}
+                on:input={onAliasInput}
                 placeholder="my_provider"
               />
+              {#if newProvider.alias && !addProviderValidation.valid && addProviderValidation.reason && /alias/i.test(addProviderValidation.reason)}
+                <p class="error-text">{addProviderValidation.reason}</p>
+              {/if}
             </div>
 
             <div class="form-group">
@@ -2421,16 +4656,33 @@
                 <option value="anthropic">Anthropic</option>
                 <option value="zai">Z.AI</option>
                 <option value="deepseek">DeepSeek</option>
+                <option value="neuraldeep">NeuralDeep</option>
                 <option value="llamacpp_server">llama-server (local, DPC pin)</option>
+                <option value="strata">Strata (local, DPC-supervised)</option>
                 <option value="local_whisper">Local Whisper</option>
                 <option value="dpc_agent">DPC Agent</option>
+                <option value="remote_peer">{REMOTE_PEER_TYPE_LABEL}</option>
                 <option value="gemini">Google Gemini</option>
-                <option value="github_models">GitHub Models</option>
                 <option value="gigachat">GigaChat (Sberbank)</option>
               </select>
             </div>
 
-            {#if newProvider.type !== 'dpc_agent'}
+            {#if newProvider.type === 'llamacpp_server' || newProvider.type === 'strata'}
+              {@render modelFilesFolderRow()}
+              {#if engineStatusError}
+                <p class="help-text warn">{engineStatusError}</p>
+              {/if}
+            {/if}
+
+            {#if newProvider.type === 'remote_peer'}
+              {@render remotePeerPickers(
+                'new-remote',
+                newProvider.peer_id ?? '',
+                newProvider.provider ?? '',
+                pickNewRemotePeer,
+                pickNewRemoteModel,
+              )}
+            {:else if newProvider.type !== 'dpc_agent'}
               <div class="form-group">
                 <label for="new-model">{newProvider.type === 'llamacpp_server' ? 'GGUF path' : 'Model'}</label>
                 <input
@@ -2440,26 +4692,79 @@
                   placeholder={
                     newProvider.type === 'ollama' ? 'llama3.1:8b' :
                     newProvider.type === 'llamacpp_server' ? 'Absolute path to the .gguf model file' :
+                    newProvider.type === 'strata' ? 'qwen3.8-flash-next-iq3_xxs' :
                     newProvider.type === 'openai_compatible' ? 'gpt-4o' :
                     newProvider.type === 'local_whisper' ? 'openai/whisper-large-v3' :
                     newProvider.type === 'zai' ? 'glm-4.7' :
                     newProvider.type === 'deepseek' ? 'deepseek-v4-flash' :
+                    newProvider.type === 'neuraldeep' ? 'qwen3.8-27b' :
                     newProvider.type === 'gemini' ? 'gemini-2.0-flash' :
-                    newProvider.type === 'github_models' ? 'gpt-4o' :
                     newProvider.type === 'gigachat' ? 'GigaChat-2-Pro' :
                     'claude-3-5-sonnet-20240620'
                   }
+                  autocomplete="off"
                 />
+                {#if newProvider.type === 'neuraldeep'}
+                  {@const list = modelLists['new']}
+                  <div class="input-with-button model-picker">
+                    <select
+                      aria-label="Models available to this key"
+                      value={list?.models?.some((m) => m.id === newProvider.model) ? newProvider.model : ''}
+                      on:change={(e) => {
+                        const v = e.currentTarget.value;
+                        if (v) newProvider.model = v;
+                      }}
+                      disabled={!list?.models?.length}
+                    >
+                      <option value="">{list?.loading ? 'Loading…' : list?.models?.length ? 'Pick a model this key can use' : 'No list loaded'}</option>
+                      {#each groupModels(list?.models) as group}
+                        <optgroup label={group.label}>
+                          {#each group.models as m}
+                            <option value={m.id}>{modelOptionLabel(m)}</option>
+                          {/each}
+                        </optgroup>
+                      {/each}
+                    </select>
+                    <button
+                      type="button"
+                      class="btn-fetch"
+                      on:click={() => loadProviderModels('new', { ...newProvider, base_url: 'https://api.neuraldeep.ru/v1' })}
+                      disabled={list?.loading}
+                      title="Ask NeuralDeep which models this key can use"
+                    >{list?.loading ? '⏳' : 'Load models'}</button>
+                  </div>
+                  {#if list?.error}
+                    <p class="help-text warn">{list.error}</p>
+                  {:else}
+                    <p class="help-text">From GET /models with the key typed below, else the one in the named variable (default NEURALDEEP_API_KEY). A model missing from the list can still be typed above.</p>
+                  {/if}
+                {/if}
                 {#if newProvider.type === 'llamacpp_server'}
                   <p class="help-text">
                     Absolute path to the model file — DPC starts its own llama-server on it
                     (no host, no key). The Ollama blob can be named here directly.
                   </p>
+                  {@render modelFilePicker('new-model-file', newProvider.model ?? '', chooseNewModelFile)}
+                  {@render projectorPicker('new-mmproj', newProvider.model ?? '', newProvider.mmproj ?? '',
+                    (path) => { newProvider.mmproj = path || undefined; newProvider = newProvider; })}
+                {/if}
+                {#if newProvider.type === 'strata'}
+                  <p class="help-text">
+                    The model name requests are sent under, e.g. the base config's model_name. After
+                    adding, fill the base config and the conversation-cache budget (below, or later in the
+                    provider's form): Save refuses a strata alias without them, and there is no default
+                    budget (ADR-044). The Strata folder is optional: empty runs DPC's own install of the
+                    pinned release.
+                  </p>
+                  {@render strataRunConfigFields()}
+                  {@render strataInstallBlock()}
+                  {@render strataCacheBudgetField()}
+                  {@render strataResidentBudgetField()}
                 {/if}
               </div>
             {/if}
 
-            {#if newProvider.type === 'anthropic' || newProvider.type === 'zai' || newProvider.type === 'deepseek' || newProvider.type === 'gemini' || newProvider.type === 'github_models' || newProvider.type === 'gigachat'}
+            {#if newProvider.type === 'anthropic' || newProvider.type === 'zai' || newProvider.type === 'deepseek' || newProvider.type === 'neuraldeep' || newProvider.type === 'gemini' || newProvider.type === 'gigachat'}
               <div class="form-group">
                 <label for="new-api-key-env">API Key Environment Variable</label>
                 <input
@@ -2469,13 +4774,44 @@
                   placeholder={
                     newProvider.type === 'zai' ? 'ZAI_API_KEY' :
                     newProvider.type === 'deepseek' ? 'DEEPSEEK_API_KEY' :
+                    newProvider.type === 'neuraldeep' ? 'NEURALDEEP_API_KEY' :
                     newProvider.type === 'anthropic' ? 'ANTHROPIC_API_KEY' :
                     newProvider.type === 'gemini' ? 'GEMINI_API_KEY' :
-                    newProvider.type === 'github_models' ? 'GITHUB_TOKEN' :
                     'GIGACHAT_CREDENTIALS'
                   }
+                  autocomplete="off"
                 />
+                {#if looksLikeKey(newProvider.api_key_env)}
+                  <p class="help-text warn">
+                    {KEY_IN_ENV_FIELD_HINT}
+                    {#if newProvider.type === 'zai' || newProvider.type === 'deepseek' || newProvider.type === 'neuraldeep'}
+                      <button
+                        type="button"
+                        class="btn-fetch"
+                        on:click={() => { newProvider.api_key = (newProvider.api_key_env || '').trim(); newProvider.api_key_env = ''; }}
+                      >Move it there</button>
+                    {/if}
+                  </p>
+                {:else}
+                  <p class="help-text">The name of a variable set before the service starts, not the key itself.</p>
+                {/if}
               </div>
+
+              {#if newProvider.type === 'zai' || newProvider.type === 'deepseek' || newProvider.type === 'neuraldeep'}
+                <div class="form-group">
+                  <label for="new-api-key">API Key (plaintext, alternative)</label>
+                  <form on:submit|preventDefault>
+                    <input
+                      id="new-api-key"
+                      type="password"
+                      bind:value={newProvider.api_key}
+                      placeholder="Leave blank to use the environment variable"
+                      autocomplete="off"
+                    />
+                  </form>
+                  <p class="help-text warn">⚠️ Not recommended: Stores key in config file</p>
+                </div>
+              {/if}
             {/if}
 
             {#if newProvider.type !== 'dpc_agent' && newProvider.type !== 'local_whisper'}
@@ -2500,6 +4836,9 @@
                   placeholder="Or enter exact value (tokens)"
                   class="custom-context-input"
                 />
+                {#if newProvider.type === 'strata' && !newProvider.context_window}
+                  <p class="help-text">{strataWindowHint(newStrataMaxContext)}</p>
+                {/if}
               </div>
             {/if}
 
@@ -2573,7 +4912,7 @@
               </div>
             {/if}
 
-            {#if newProvider.type !== 'dpc_agent' && newProvider.type !== 'local_whisper'}
+            {#if newProvider.type !== 'dpc_agent' && newProvider.type !== 'local_whisper' && newProvider.type !== 'remote_peer'}
               <div class="form-group">
                 <label for="new-temperature">Temperature (optional)</label>
                 <!-- The placeholder used to read 0.7 for every provider type, and an
@@ -2604,14 +4943,14 @@
                 <p>API key env var: GEMINI_API_KEY</p>
                 <p>Get a free key at Google AI Studio (aistudio.google.com)</p>
                 <p>All Gemini models support vision natively (1M token context)</p>
-              {:else if newProvider.type === 'github_models'}
-                <p>API key env var: GITHUB_TOKEN (needs models:read permission)</p>
-                <p>Endpoint: https://models.inference.ai.azure.com (auto-configured)</p>
-                <p>Free tier: 15 RPM / 150 RPD for low-complexity models</p>
               {:else if newProvider.type === 'gigachat'}
                 <p>API key env var: GIGACHAT_CREDENTIALS (from developers.sber.ru/studio)</p>
                 <p>Scope defaults to GIGACHAT_API_PERS (personal/free tier)</p>
                 <p>Install Russian CA cert before use (see edit mode for command)</p>
+              {:else if newProvider.type === 'remote_peer'}
+                <p>Runs on another node's model, at that node's settings.</p>
+                <p>The peer's firewall decides whether it serves this node (Inference Sharing on its side).</p>
+                <p>Not offered onward: a Remote Peer alias is never shared with other peers.</p>
               {:else if newProvider.type === 'dpc_agent'}
                 <p>Embedded autonomous AI agent for task automation</p>
                 <p>Uses your configured default AI provider</p>
@@ -2623,7 +4962,7 @@
             <button
               class="btn btn-primary"
               on:click={addNewProvider}
-              disabled={!newProvider.alias || (newProvider.type !== 'dpc_agent' && !newProvider.model)}
+              disabled={!addProviderValidation.valid}
             >
               Add Provider
             </button>
@@ -2634,6 +4973,39 @@
       {#if saveMessage}
         <div class="save-message {saveMessageType}">{saveMessage}</div>
       {/if}
+    </div>
+  </div>
+{/if}
+
+<!-- New-provider draft confirmation (Save pressed with a filled but not-added draft) -->
+{#if showDraftConfirm}
+  <!-- svelte-ignore a11y-no-static-element-interactions -->
+  <div class="modal-overlay" role="presentation">
+    <div class="modal draft-confirm-modal" role="dialog" aria-labelledby="draft-confirm-title" tabindex="-1">
+      <div class="modal-header">
+        <h2 id="draft-confirm-title">Unsaved new provider</h2>
+        <button class="close-btn" on:click={cancelDraftConfirm} aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <p>
+          {#if newProvider.alias}
+            You filled in a new provider ("{newProvider.alias}") but never clicked "Add Provider".
+          {:else}
+            You filled in part of a new provider but never clicked "Add Provider".
+          {/if}
+          Saving now would discard it. What should happen to it?
+        </p>
+        {#if draftConfirmReason}
+          <p class="error-text">{draftConfirmReason}</p>
+        {/if}
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-save" on:click={confirmAddDraftAndSave}>
+          Add "{newProvider.alias || '(unnamed)'}" and save
+        </button>
+        <button class="btn btn-cancel" on:click={confirmDiscardDraftAndSave}>Discard the draft and save</button>
+        <button class="btn btn-cancel" on:click={cancelDraftConfirm}>Cancel</button>
+      </div>
     </div>
   </div>
 {/if}
@@ -2770,6 +5142,8 @@
   }
   .balance-label { font-weight: 600; color: #fff; }
   .balance-value { margin-top: 0.4rem; font-size: 1.05rem; color: #fff; font-variant-numeric: tabular-nums; }
+  .balance-value.quota-line { font-size: 0.85rem; margin-top: 0.2rem; }
+  .balance-value.quota-line.quota-line-warn { color: #856404; font-weight: 600; }
   .balance-flag { margin-left: 0.5rem; font-size: 0.85rem; color: #bbb; }
   .balance-muted { color: #aaa; font-size: 0.9rem; }
   .balance-err { color: #ef9a9a; }
@@ -2778,6 +5152,11 @@
   .balance-low .balance-value { color: #ffc107; }
   .balance-critical { border-left: 4px solid #e53935; }
   .balance-critical .balance-value { color: #ff6b6b; }
+  /* A subscription wallet is a reference price, never debited — no level of
+     its own; its row is judged by the quota instead (see accountLevel). */
+  .balance-neutral { border-left: 4px solid #6c7086; }
+  .balance-accounts { margin-bottom: 1rem; }
+  .balance-accounts > .balance-row { margin-bottom: 0.5rem; }
   .modal-overlay {
     position: fixed;
     top: 0;
@@ -2793,6 +5172,8 @@
 
   .modal {
     background: #1e1e1e;
+    /* A dark card on a light page: text without its own colour inherits black. */
+    color: #e0e0e0;
     border-radius: 8px;
     width: 90%;
     max-width: 800px;
@@ -2925,6 +5306,19 @@
     flex: 1;
   }
 
+  .modal-footer {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 20px;
+    border-top: 1px solid #333;
+    justify-content: flex-end;
+  }
+
+  .draft-confirm-modal {
+    max-width: 500px;
+  }
+
   .providers-list {
     display: flex;
     flex-direction: column;
@@ -2953,6 +5347,56 @@
     margin: 0;
     color: #fff;
     font-size: 1.1rem;
+  }
+
+  .provider-card.collapsed .provider-header {
+    margin-bottom: 0;
+  }
+
+  .provider-header .provider-title {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .provider-toggle,
+  .provider-title-button {
+    background: none;
+    border: none;
+    color: inherit;
+    font: inherit;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  .provider-toggle {
+    width: 1.6em;
+    flex: none;
+    color: #aaa;
+  }
+
+  .provider-summary {
+    margin-left: 10px;
+    color: #9aa6ae;
+    font-size: 0.85rem;
+    font-weight: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .fold-all {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .btn-fold {
+    background: #333;
+    color: #ddd;
+    border: 1px solid #444;
+    border-radius: 4px;
+    padding: 4px 10px;
+    cursor: pointer;
+    font-size: 0.85rem;
   }
 
   .default-badge {
@@ -3054,9 +5498,21 @@
     font-size: 0.9rem;
   }
 
+  /* WebKitGTK (Linux) paints its light GTK menulist over an author background
+     unless the control drops native appearance; the light text then sits on a
+     near-white box. Own the whole control and draw the arrow ourselves.
+     background-color, not the shorthand, so the arrow image survives. */
   .form-group select {
     cursor: pointer;
     min-height: 36px;
+    color-scheme: dark;
+    -webkit-appearance: none;
+    appearance: none;
+    background-color: #2a2a2a;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%23aaa'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 8px center;
+    padding-right: 24px;
   }
 
   .form-group select option {
@@ -3074,6 +5530,60 @@
   /* A path field and its Browse button on one line. The input keeps the
      .form-group styling above; only the layout changes, and min-width: 0 stops
      a long absolute path from pushing the button off the card. */
+  .strata-status {
+    border: 1px solid #444;
+    border-radius: 6px;
+    padding: 8px 12px;
+    margin-bottom: 12px;
+    font-size: 0.9em;
+  }
+  .strata-status p {
+    margin: 4px 0;
+  }
+  .strata-status-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .strata-state {
+    font-weight: 600;
+  }
+  .strata-state-running {
+    color: #4caf50;
+  }
+  .strata-state-failed {
+    color: #f44336;
+  }
+  .strata-state-starting,
+  .strata-state-draining {
+    color: #ff9800;
+  }
+  .strata-badge-warn {
+    background: #5a3d00;
+    color: #ffcc80;
+    border-radius: 4px;
+    padding: 1px 6px;
+    margin-left: 6px;
+    font-size: 0.85em;
+  }
+  .strata-subhead {
+    margin: 16px 0 8px;
+    font-size: 0.95em;
+  }
+  .strata-pair {
+    display: flex;
+    gap: 12px;
+  }
+  .strata-pair > div {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .strata-family { margin: 0.5rem 0; }
+  .strata-size { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0.25rem 0 0.25rem 1rem; }
+  .strata-size-name { font-family: monospace; }
+  .strata-installed { font-weight: 600; }
   .path-row {
     display: flex;
     gap: 6px;
@@ -3165,6 +5675,11 @@
     color: #999;
   }
 
+  .kv-hint {
+    text-decoration: underline dotted;
+    cursor: help;
+  }
+
   .help-text.warn {
     color: #ffc107;
   }
@@ -3195,6 +5710,15 @@
 
   .input-with-button input {
     flex: 1;
+  }
+
+  .model-picker {
+    margin-top: 6px;
+  }
+
+  .model-picker select {
+    flex: 1;
+    min-width: 0;
   }
 
   .btn-fetch {

@@ -1,19 +1,18 @@
 # dpc_client_core/providers/deepseek_provider.py
 
 import os
-import json
 import asyncio
 import time
 import logging
-from types import SimpleNamespace
 from typing import Dict, Any, Optional, List, Union
 
 from openai import AsyncOpenAI
 
-from .base import (AIProvider, REASONING_OFF, anthropic_to_openai_messages,
-                   configured_reasoning_default,
+from .base import (AIProvider, REASONING_OFF, anthropic_to_openai_messages, tool_use_of,
+                   configured_reasoning_default, first_finish_reason,
                    image_base64, network_client_bounds,
-                   normalize_reasoning_effort, positive_ceiling)
+                   normalize_reasoning_effort, positive_ceiling, with_stop)
+from .loop_clients import LoopClients, client_property
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +56,11 @@ class DeepSeekProvider(AIProvider):
     """
 
     RETRY_LABEL = "DeepSeek"
+    # The unit of this vendor's price table and of its daily ceiling.
+    BILLING_CURRENCY = "USD"
+
+    # One client per event loop; `provider.client = x` pins one for all (loop_clients.py).
+    client = client_property()
 
     def __init__(self, alias: str, config: Dict[str, Any]):
         super().__init__(alias, config)
@@ -70,8 +74,10 @@ class DeepSeekProvider(AIProvider):
             raise ValueError(f"API key not found for DeepSeek provider '{self.alias}'")
 
         base_url = config.get("base_url", DEEPSEEK_DEFAULT_BASE_URL)
-        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url,
-                                  **network_client_bounds(config, default_retries=0))
+        bounds = network_client_bounds(config, default_retries=0)
+        self._clients = LoopClients(
+            lambda: AsyncOpenAI(api_key=api_key, base_url=base_url, **bounds))
+        self._clients.get()
         # Kept for the REST balance endpoint (/user/balance); the openai SDK doesn't cover it.
         self._api_key = api_key
         self._base_url = base_url
@@ -107,8 +113,16 @@ class DeepSeekProvider(AIProvider):
         self._cot_cache: Dict[str, str] = {}
 
     def supports_vision(self) -> bool:
-        """DeepSeek V4 text/reasoning models are not multimodal."""
-        return False
+        """True for the Flash model, by any of its names; Pro stays text-only.
+
+        The vendor's vision guide (api-docs.deepseek.com/guides/vision, read
+        2026-10-26) names `deepseek-flash` as the model that accepts images,
+        and its quick start serves the legacy `deepseek-v4-flash` and
+        `deepseek-v4-flash-vision-exp` from that same model; Pro is not named
+        for images. A live call that day read "DPC 47" off a PNG through
+        `deepseek-v4-flash`. Pro answers no until it has been tested (Mike's
+        call, 2026-10-26)."""
+        return "flash" in str(self.model or "").lower()
 
     def supports_thinking(self) -> bool:
         return True
@@ -226,6 +240,8 @@ class DeepSeekProvider(AIProvider):
         tool_calls: int = 0,
         effort: Any = "server-default",
         served_effort: Optional[str] = None,
+        finish_reason: Optional[str] = None,
+        max_tokens: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Keep the accounting and write the one line the burn history is made of.
 
@@ -238,6 +254,9 @@ class DeepSeekProvider(AIProvider):
             return {}
         # The rung, for whoever writes the row: the label below is prose.
         usage["served_effort"] = served_effort
+        # Why it stopped and the ceiling it ran under: `length` is how a cut reply is told from a
+        # finished one, on the row and in the agent loop.
+        with_stop(usage, finish_reason, max_tokens)
         self._last_usage = usage
         logger.info(
             "DeepSeek usage: alias=%s conv=%s prompt=%d (hit=%d/miss=%d), "
@@ -274,18 +293,20 @@ class DeepSeekProvider(AIProvider):
 
     # --- retry helpers (DeepSeek is pay-per-token; no 1313 Fair-Usage penalty) ---
 
-    @staticmethod
-    def _is_retryable(error: Exception) -> bool:
+    @classmethod
+    def _is_retryable(cls, error: Exception) -> bool:
+        # Status first: a carried status code is decisive (the base class's
+        # table), so a deterministic 4xx whose body happens to quote one of
+        # the phrases below is never retried. Phrases are consulted only when
+        # no status code is available at all.
+        if cls._error_status_code(error) is not None:
+            return super()._is_retryable(error)
         err_str = str(error).lower()
-        return any(indicator in err_str for indicator in [
-            "429", "500", "502", "503",
-            "bad gateway", "service unavailable", "internal server error",
-            "timed out", "timeout", "connection reset", "connection error",
-            "overloaded", "rate limit", "internal network failure",
-            "high traffic", "high concurrency", "high frequency",
-        ]) or isinstance(error, (ConnectionError, OSError)) or type(error).__name__ in (
-            "APIConnectionError", "APITimeoutError", "InternalServerError",
-        )
+        if any(p in err_str for p in (
+            "internal network failure", "high traffic", "high concurrency", "high frequency",
+        )):
+            return True
+        return super()._is_retryable(error)
 
     @staticmethod
     def _normalize_effort(value: Optional[str]) -> Optional[str]:
@@ -426,7 +447,7 @@ class DeepSeekProvider(AIProvider):
         async def _call():
             # The caller's effort, not the alias ceiling. This read used to be
             # missing: `_build_extra_body()` took no argument here while the tools
-            # path passed one, so sleep, knowledge extraction and Local AI Chat
+            # path passed one, so sleep, knowledge extraction and the default AI Chat
             # could only ever run at the alias default — max on both DeepSeek
             # aliases at the time it was measured. The label at the bottom of this
             # function always read the caller's wish correctly, which is why the
@@ -449,6 +470,8 @@ class DeepSeekProvider(AIProvider):
                 conversation_id=kwargs.get("conversation_id"),
                 effort=self._effort_label(kwargs.get("reasoning_effort"), extra_body),
                 served_effort=self._served_effort(extra_body),
+                finish_reason=first_finish_reason(resp),
+                max_tokens=params["max_tokens"],
             )
             return msg.content or ""
 
@@ -467,6 +490,8 @@ class DeepSeekProvider(AIProvider):
         on_chunk: callable,
         conversation_id: str = None,
         reasoning_effort: str = None,
+        *,
+        on_reasoning: Optional[callable] = None,
     ) -> str:
         """Streaming text generation. Calls on_chunk(text, conversation_id) per token.
 
@@ -493,8 +518,12 @@ class DeepSeekProvider(AIProvider):
 
             full_text = ""
             thinking_text = ""
+            finish_reason = None
+            self._last_usage = None  # a retry starts clean: the late stamp below is for this stream's own
             stream = await self.client.chat.completions.create(**params)
             async for chunk in stream:
+                # Before the usage: both can arrive on one chunk, or the word one chunk earlier.
+                finish_reason = first_finish_reason(chunk) or finish_reason
                 chunk_usage = getattr(chunk, "usage", None)
                 if chunk_usage is not None:
                     self._record_usage(
@@ -503,6 +532,8 @@ class DeepSeekProvider(AIProvider):
                         conversation_id=conversation_id,
                         effort=self._effort_label(None, extra_body),
                         served_effort=self._served_effort(extra_body),
+                        finish_reason=finish_reason,
+                        max_tokens=params["max_tokens"],
                     )
                 if not chunk.choices:
                     continue
@@ -510,6 +541,8 @@ class DeepSeekProvider(AIProvider):
                 reasoning = getattr(delta, "reasoning_content", None)
                 if reasoning:
                     thinking_text += reasoning
+                    if on_reasoning:
+                        await on_reasoning(reasoning, conversation_id)
                 text = getattr(delta, "content", None)
                 if text:
                     full_text += text
@@ -518,6 +551,8 @@ class DeepSeekProvider(AIProvider):
             if thinking_text:
                 self._last_thinking = thinking_text
                 logger.info("DeepSeek streaming thinking: %d chars", len(thinking_text))
+            if self._last_usage is not None:  # the word that came after the usage chunk
+                with_stop(self._last_usage, finish_reason, params["max_tokens"])
             return full_text
 
         try:
@@ -575,11 +610,22 @@ class DeepSeekProvider(AIProvider):
         on_chunk: Optional[callable] = None,
         conversation_id: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        tool_choice: str = "auto",
+        *,
+        on_reasoning: Optional[callable] = None,
     ) -> Dict[str, Any]:
         """
         Native tool calling. Returns {content, tool_calls_raw, thinking, usage}
         where tool_calls_raw items expose .id/.name/.input (Anthropic tool_use shape)
         as consumed by llm_adapter._chat_native_tools.
+
+        `tool_choice="none"` asks for an answer and no call while the request
+        keeps its tools, so the cached prefix holds; the post-guard retry sends
+        it. Without the parameter the adapter flattened that retry into one
+        prompt, and the model wrote its call as DSML text (2026-10-25). The
+        vendor documents none/auto/required/named and refuses the last two in
+        thinking mode with 400 (api-docs.deepseek.com/api/create-chat-completion,
+        read 2026-10-25); the agent loop sends only "none".
         """
         self._last_thinking = None
         self._last_usage = None
@@ -609,7 +655,7 @@ class DeepSeekProvider(AIProvider):
                 "max_tokens": self.max_tokens,
                 "messages": openai_messages,
                 "tools": openai_tools,
-                "tool_choice": "auto",
+                "tool_choice": tool_choice,
                 "extra_body": extra_body,
                 **self._sampling_params(reasoning_effort=reasoning_effort),
             }
@@ -623,13 +669,7 @@ class DeepSeekProvider(AIProvider):
 
             tool_calls_raw = []
             for tc in (msg.tool_calls or []):
-                try:
-                    input_data = json.loads(tc.function.arguments) if tc.function.arguments else {}
-                except (json.JSONDecodeError, TypeError):
-                    input_data = {}
-                tool_calls_raw.append(
-                    SimpleNamespace(id=tc.id, name=tc.function.name, input=input_data)
-                )
+                tool_calls_raw.append(tool_use_of(tc))
 
             # Cache this round's reasoning_content keyed by tool_call id so the NEXT
             # round replays the real CoT (see the injection above). Bounded to avoid
@@ -640,6 +680,8 @@ class DeepSeekProvider(AIProvider):
                 if len(self._cot_cache) > 1000:
                     self._cot_cache.clear()
 
+            if on_reasoning and thinking:
+                await on_reasoning(thinking, conversation_id)
             if on_chunk and content:
                 await on_chunk(content, conversation_id)
 
@@ -650,6 +692,8 @@ class DeepSeekProvider(AIProvider):
                 tool_calls=len(tool_calls_raw),
                 effort=self._effort_label(reasoning_effort, extra_body),
                 served_effort=self._served_effort(extra_body),
+                finish_reason=first_finish_reason(resp),
+                max_tokens=params["max_tokens"],
             )
             return {
                 "content": content,
@@ -669,9 +713,24 @@ class DeepSeekProvider(AIProvider):
             ) from e
 
     async def generate_with_vision(self, prompt: str, images: List[Dict[str, Any]], **kwargs) -> str:
-        """OpenAI-format vision. DeepSeek V4 text models are not multimodal — kept
-        for interface completeness; supports_vision() returns False so the manager
-        will not route vision here."""
+        """OpenAI-format vision: one user message, the prompt and then each image
+        as an `image_url` data URL. The vendor takes images in user messages
+        only — one in a system or assistant message is a 400 — as JPEG, PNG,
+        GIF or WebP, at most 1024 tokens each (api-docs.deepseek.com/guides/vision,
+        read 2026-10-26).
+
+        Thinking and effort go on the wire as on the text paths, and the call
+        leaves its usage and the rung it ran on in `get_last_usage()`: written
+        when no model of this vendor could see, this path sent neither and
+        recorded nothing. A model that cannot see is refused here, before the
+        call, rather than sent the picture to fail or be ignored."""
+        if not self.supports_vision():
+            raise ValueError(
+                f"DeepSeek provider '{self.alias}' (model: {self.model}) has no vision path"
+            )
+        self._last_thinking = None
+        self._last_usage = None
+        effort = kwargs.get("reasoning_effort")
         content: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
         for img in images:
             mime_type = img.get("mime_type", "image/png")
@@ -683,13 +742,27 @@ class DeepSeekProvider(AIProvider):
             })
 
         async def _call():
-            resp = await self.client.chat.completions.create(
-                model=self.model,
-                max_tokens=kwargs.get("max_tokens", self.max_tokens),
-                messages=[{"role": "user", "content": content}],
-                temperature=self._effective_temperature(kwargs.get("temperature")),
+            extra_body = self._build_extra_body(effort)
+            params: Dict[str, Any] = {
+                "model": self.model,
+                "max_tokens": kwargs.get("max_tokens") or self.max_tokens,
+                "messages": [{"role": "user", "content": content}],
+                "extra_body": extra_body,
+                **self._sampling_params(kwargs.get("temperature"), reasoning_effort=effort),
+            }
+            resp = await self.client.chat.completions.create(**params)
+            msg = resp.choices[0].message
+            self._last_thinking = getattr(msg, "reasoning_content", None)
+            self._record_usage(
+                getattr(resp, "usage", None),
+                path="vision",
+                conversation_id=kwargs.get("conversation_id"),
+                effort=self._effort_label(effort, extra_body),
+                served_effort=self._served_effort(extra_body),
+                finish_reason=first_finish_reason(resp),
+                max_tokens=params["max_tokens"],
             )
-            return resp.choices[0].message.content or ""
+            return msg.content or ""
 
         try:
             return await _call()

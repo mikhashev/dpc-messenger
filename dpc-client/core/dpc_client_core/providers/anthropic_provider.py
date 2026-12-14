@@ -4,11 +4,16 @@ import os
 import logging
 from typing import Dict, Any, Optional, List
 
-from anthropic import AsyncAnthropic
+from anthropic import AsyncAnthropic, Timeout as AnthropicTimeout
 
 from .base import AIProvider, ANTHROPIC_THINKING_MODELS, image_base64, network_client_bounds
+from .loop_clients import LoopClients, client_property
 
 logger = logging.getLogger(__name__)
+
+# `stop_reason` in the OpenAI vocabulary a usage's `finish_reason` is in (`gateway.Completion`).
+# The rest of the vendor's words have no equal there and stay unreported.
+_FINISH_REASONS = {"end_turn": "stop", "stop_sequence": "stop", "max_tokens": "length", "tool_use": "tool_calls"}
 
 
 class AnthropicProvider(AIProvider):
@@ -31,6 +36,9 @@ class AnthropicProvider(AIProvider):
 
     DECLARED_OUTPUT_INCLUDES_THINKING = "includes"
 
+    # One client per event loop; `provider.client = x` pins one for all (loop_clients.py).
+    client = client_property()
+
     def __init__(self, alias: str, config: Dict[str, Any]):
         super().__init__(alias, config)
         api_key_env = config.get("api_key_env")
@@ -39,7 +47,9 @@ class AnthropicProvider(AIProvider):
         if not api_key:
             raise ValueError(f"API key environment variable not set for Anthropic provider '{self.alias}'")
 
-        self.client = AsyncAnthropic(api_key=api_key, **network_client_bounds(config))
+        bounds = network_client_bounds(config, timeout_cls=AnthropicTimeout)
+        self._clients = LoopClients(lambda: AsyncAnthropic(api_key=api_key, **bounds))
+        self._clients.get()
 
         # Read max_tokens from config (optional, defaults to 4096  if not specified)
         # Set to None or omit from config to use model's maximum
@@ -83,6 +93,9 @@ class AnthropicProvider(AIProvider):
         }
         if thinking:
             usage["thinking_source"] = "engine"
+        finish_reason = _FINISH_REASONS.get(getattr(message, "stop_reason", None))
+        if finish_reason:
+            usage["finish_reason"] = finish_reason
         return usage
 
     def _log_usage(self, message: Any, path: str) -> Dict[str, Any]:
@@ -129,12 +142,13 @@ class AnthropicProvider(AIProvider):
             # When thinking is enabled, max_tokens must be > budget_tokens
             effective_max_tokens = self.max_tokens if self.max_tokens else 4096
 
-            # Build API parameters
+            # Build API parameters.
+            # `anthropic>=2` removed `temperature` from `AsyncMessages.create()`,
+            # so configured `temperature` does not apply to Anthropic API calls.
             api_params = {
                 "model": self.model,
                 "max_tokens": effective_max_tokens,
                 "messages": [{"role": "user", "content": prompt}],
-                "temperature": kwargs.get("temperature", self.temperature),
             }
 
             # Add extended thinking if enabled and supported
@@ -218,10 +232,11 @@ class AnthropicProvider(AIProvider):
         content.append({"type": "text", "text": prompt})
 
         try:
+            # `anthropic>=2` removed `temperature` from `AsyncMessages.create()`,
+            # so configured `temperature` does not apply to Anthropic API calls.
             response = await self.client.messages.create(
                 model=self.model,
                 messages=[{"role": "user", "content": content}],
-                temperature=kwargs.get("temperature", self.temperature),
                 max_tokens=kwargs.get("max_tokens", self.max_tokens or 4096)
             )
             self._log_usage(response, "vision")

@@ -3,7 +3,7 @@ Token Count Manager - Token Counting and Context Window Validation
 
 Manages token counting and context window overflow prevention:
 - Accurate tokenization for all AI providers (OpenAI, Anthropic, Ollama)
-- HuggingFace transformers for Ollama models
+- HuggingFace tokenizers (tokenizer.json) for Ollama models
 - tiktoken for OpenAI/Anthropic models
 - Character estimation fallback
 - Pre-query validation with response buffer
@@ -92,7 +92,7 @@ class TokenCountManager:
 
         Uses appropriate tokenizer based on model:
         - tiktoken for OpenAI/Anthropic (accurate BPE)
-        - HuggingFace transformers for Ollama (accurate model-specific)
+        - HuggingFace tokenizers for Ollama (accurate model-specific)
         - Character estimation fallback (4 chars ≈ 1 token)
 
         Args:
@@ -122,7 +122,8 @@ class TokenCountManager:
             tokenizer = self._get_tokenizer_for_ollama(model)
             if tokenizer:
                 try:
-                    tokens = tokenizer.encode(text, add_special_tokens=False)
+                    encoding = tokenizer.encode(text, add_special_tokens=False)
+                    tokens = encoding.ids if hasattr(encoding, "ids") else encoding
                     count = len(tokens)
                     logger.debug("Accurate token count for %s: %d tokens", model, count)
                     return count
@@ -246,11 +247,12 @@ class TokenCountManager:
                 if repo in self._hf_tokenizer_cache or repo in self._tokenizer_failures:
                     continue
                 try:
-                    from transformers import AutoTokenizer
-
-                    self._hf_tokenizer_cache[repo] = AutoTokenizer.from_pretrained(
+                    self._hf_tokenizer_cache[repo] = self._load_tokenizer(
                         repo, local_files_only=True
                     )
+                except ImportError:
+                    self._note_transformers_missing()
+                    return
                 except Exception:
                     tokenizer = self._fetch_tokenizer(repo, "startup")
                     if tokenizer is None:
@@ -259,6 +261,19 @@ class TokenCountManager:
                         self._hf_tokenizer_cache[repo] = tokenizer
 
         await asyncio.get_running_loop().run_in_executor(None, _load)
+
+    @staticmethod
+    def _load_tokenizer(hf_model: str, *, local_files_only: bool):
+        """Load a fast `tokenizer.json` via `tokenizers` + `huggingface_hub` without importing torch."""
+        from huggingface_hub import hf_hub_download
+        from tokenizers import Tokenizer
+
+        path = hf_hub_download(
+            repo_id=hf_model,
+            filename="tokenizer.json",
+            local_files_only=local_files_only,
+        )
+        return Tokenizer.from_file(path)
 
     def _fetch_tokenizer(self, hf_model: str, model: str):
         """Download a tokenizer, but only where the wait harms nobody.
@@ -295,21 +310,33 @@ class TokenCountManager:
             return None
 
         try:
-            from transformers import AutoTokenizer
-
             logger.info("Fetching tokenizer %s for %s (a few MB, once)", hf_model, model)
-            tokenizer = AutoTokenizer.from_pretrained(hf_model)
+            tokenizer = self._load_tokenizer(hf_model, local_files_only=False)
             logger.info(
                 "Tokenizer %s cached — token counts for %s are exact from here on",
                 hf_model, model,
             )
             return tokenizer
+        except ImportError:
+            self._note_transformers_missing()
+            return None
         except Exception as exc:
             logger.warning(
                 "Tokenizer %s could not be fetched (%s) — counting characters for %s",
                 hf_model, exc, model,
             )
             return None
+
+    def _note_transformers_missing(self) -> None:
+        """Say once that Ollama token counts fall back to characters, and why."""
+        if getattr(self, "_transformers_missing_noted", False):
+            return
+        self._transformers_missing_noted = True
+        logger.warning(
+            "tokenizers/huggingface_hub is not installed (the voice-memory extra), so token "
+            "counts for Ollama models are estimated from characters. From "
+            "dpc-client/core run: uv sync --extra voice-memory --inexact"
+        )
 
     def _get_tokenizer_for_ollama(self, model: str) -> Optional[Any]:
         """Get HuggingFace tokenizer for Ollama model.
@@ -328,8 +355,6 @@ class TokenCountManager:
             return self._tokenizer_cache[model]
 
         try:
-            from transformers import AutoTokenizer
-
             model_family = model.split(":")[0].lower()
 
             for family, hf_model in self.OLLAMA_TOKENIZER_MAP.items():
@@ -343,12 +368,15 @@ class TokenCountManager:
                         logger.info("Reusing cached tokenizer for %s: %s", model, hf_model)
                         return tokenizer
 
-                    # The cache first, always: from_pretrained() is synchronous
+                    # The cache first, always: hf_hub_download() is synchronous
                     # and a download on the event loop would stop Telegram, the
                     # WebSocket and P2P until the HTTP request finishes.
                     try:
                         logger.info("Loading tokenizer for %s: %s (local cache)", model, hf_model)
-                        tokenizer = AutoTokenizer.from_pretrained(hf_model, local_files_only=True)
+                        tokenizer = self._load_tokenizer(hf_model, local_files_only=True)
+                    except ImportError:
+                        self._note_transformers_missing()
+                        return None
                     except Exception:
                         tokenizer = self._fetch_tokenizer(hf_model, model)
                         if tokenizer is None:
@@ -363,7 +391,7 @@ class TokenCountManager:
             return None
 
         except ImportError:
-            logger.warning("transformers library not available - using character estimation")
+            self._note_transformers_missing()
             return None
         except Exception as e:
             logger.warning("Failed to load tokenizer for %s: %s", model, e)

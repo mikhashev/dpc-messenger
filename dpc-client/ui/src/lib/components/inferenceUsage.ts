@@ -4,10 +4,11 @@
 // folds the same rows three ways and `CoreService.get_inference_usage` answers
 // with them (ADR-041 D3; board entry THE-LEDGER-COUNTS-EVERY-SHARED-CALL-AND-
 // NEITHER-SIDE-CAN-SEE-IT-IN-THE-UI). Nothing here re-derives money: a group's
-// `cost_usd` and its per-currency `tariff` amounts are shown exactly as the rows
-// carry them, and the two states that are not an amount — a tariff over counts
-// nobody could price, and a call with no tariff at all — are counted, never
-// summed in as zero. No DOM in this file; it is what the tests exercise.
+// per-currency `cost` and `tariff` amounts are shown exactly as the rows carry
+// them, two currencies are never added, and the states that are not an amount —
+// a call nobody priced, a tariff over counts nobody could price, and a call with
+// no tariff at all — are counted, never summed in as zero. No DOM in this file;
+// it is what the tests exercise.
 
 // --- The response as `usage_by_role` writes it ---------------------------
 
@@ -17,6 +18,9 @@ export interface WireTariff {
   rows: number;
 }
 
+/** The same shape for the node's own cost (`_fold_cost`). */
+export type WireAmount = WireTariff;
+
 /** One group of `_new_role_entry`, plus the fields its role sets on it. */
 export interface WireGroup {
   row_count?: number;
@@ -25,8 +29,17 @@ export interface WireGroup {
   thinking_tokens?: number;
   duration_s?: number;
   counts_source?: { ours?: number; engine?: number };
+  thinking_source?: { engine?: number; estimated?: number; none?: number };
   peer_proved?: { true?: number; false?: number; none?: number };
-  cost_usd?: number;
+  /** What the calls cost this node, per currency (`node_ledger._fold_cost`).
+   *  Excludes `list_price_reference` rows — see `cost_reference`. */
+  cost?: Record<string, WireAmount>;
+  /** The list price of calls a subscription or free key covered, per
+   *  currency — quoted, not spent (`node_ledger.NOT_DEBITED_BASIS`). Never
+   *  folded into `cost`. */
+  cost_reference?: Record<string, WireAmount>;
+  /** Calls priced at zero in no currency — a local card's. */
+  cost_free?: number;
   unpriced?: number;
   tariff?: Record<string, WireTariff>;
   tariff_unpriceable?: number;
@@ -72,6 +85,12 @@ export interface Owed {
   rows: number;
 }
 
+export interface ThinkingSourceCounts {
+  engine: number;
+  estimated: number;
+  none: number;
+}
+
 export interface UsageRow {
   /** The key the backend grouped by; unique inside its list. */
   key: string;
@@ -86,10 +105,16 @@ export interface UsageRow {
   promptTokens: number;
   completionTokens: number;
   thinkingTokens: number;
+  thinkingSource: ThinkingSourceCounts;
   durationS: number;
-  /** This node's own dollars on these rows — zero on a consumed row by
-   *  construction: the money stayed with the node that ran the call. */
-  costUsd: number;
+  /** This node's own spend on these rows, per currency — empty on a consumed
+   *  row by construction: the money stayed with the node that ran the call. */
+  spent: Owed[];
+  /** The list price of calls in this row a subscription or free key covered —
+   *  quoted, never charged, and never added into `spent`. */
+  reference: Owed[];
+  /** Calls that cost this node nothing, in no currency (a local card). */
+  free: number;
   unpriced: number;
   owed: Owed[];
   unpriceable: number;
@@ -194,6 +219,22 @@ export function formatTokens(count: number): string {
   return String(whole).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
 }
 
+/** Label for a row's thinking token count, marking estimated or mixed counts. */
+export function formatThinkingLabel(row: Pick<UsageRow, 'thinkingTokens' | 'thinkingSource'>): string {
+  const base = `${formatTokens(row.thinkingTokens)} thinking`;
+  const { engine, estimated } = row.thinkingSource;
+  if (estimated <= 0) return base;
+  return engine > 0 ? `${base} (mixed est.)` : `${base} (est.)`;
+}
+
+/** Tooltip explaining how a row's thinking tokens were counted. */
+export function thinkingTitle(row: Pick<UsageRow, 'thinkingSource'>): string {
+  const { engine, estimated } = row.thinkingSource;
+  if (estimated > 0) return `${engine} engine-counted, ${estimated} estimated (chars/4)`;
+  if (engine > 0 && estimated === 0) return 'Counted by the engine';
+  return '';
+}
+
 /** An amount of money as its own size asks: cents where there are cents, four
  *  places where a call costs less than one, and never a 0.00 that hides a
  *  charge — a tariff of $0.6 per 1M tokens makes amounts this small. */
@@ -213,6 +254,23 @@ export function formatOwed(owed: readonly Owed[]): string {
   return owed.map((o) => `${formatAmount(o.amount)} ${o.currency}`).join(' + ');
 }
 
+/** What this node spent, per currency as `formatOwed` writes it; 'free' where
+ *  every priced call cost nothing in no currency, and a dash where nothing was
+ *  priced at all. */
+export function formatSpent(spent: readonly Owed[], free: number): string {
+  if (spent.length > 0) return formatOwed(spent);
+  return free > 0 ? 'free' : '—';
+}
+
+/** The reference line beside a spend figure: "list price 0.0082 RUB · not
+ *  charged", plural where more than one currency was quoted. Blank where the
+ *  group carries no reference amount, so a caller can render it only when
+ *  non-empty. */
+export function formatReference(reference: readonly Owed[]): string {
+  if (reference.length === 0) return '';
+  return `list price ${formatOwed(reference)} · not charged`;
+}
+
 export function formatDuration(seconds: number): string {
   const value = Number(seconds) || 0;
   if (value < 60) return `${value.toFixed(1)} s`;
@@ -228,8 +286,8 @@ function number(value: unknown): number {
   return typeof value === 'number' && isFinite(value) ? value : 0;
 }
 
-function owedOf(group: WireGroup): Owed[] {
-  return Object.entries(group.tariff ?? {})
+function amountsOf(amounts: Record<string, WireAmount> | undefined): Owed[] {
+  return Object.entries(amounts ?? {})
     .map(([currency, value]) => ({
       currency,
       amount: number(value?.amount),
@@ -242,18 +300,24 @@ function owedOf(group: WireGroup): Owed[] {
  *
  *  Nothing about a far end or a tariff is said on an own row: there is no node
  *  to prove (`usage_row` writes `none`), and no tariff applies to a call a node
- *  makes for itself — an own row is priced by `cost_usd`, so 'gift' there would
+ *  makes for itself — an own row is priced by its `cost`, so 'gift' there would
  *  deny real spend. 'recounted' says who counted the tokens, true of any row.
+ *  A group can be partly gift: when only some of its rows were untariffed, the
+ *  badge names the count instead of claiming the whole group.
  */
 export function badgesOf(group: WireGroup, role: UsageRole): Badge[] {
   const badges: Badge[] = [];
   const rows = number(group.row_count);
   const recounted = number(group.counts_source?.ours);
   if (recounted > 0) badges.push({ kind: 'quota', text: `${recounted} recounted` });
+  const estimatedThinking = number(group.thinking_source?.estimated);
+  if (estimatedThinking > 0) badges.push({ kind: 'quota', text: `${estimatedThinking} est. thinking` });
   if (role !== 'own') {
     const unpriceable = number(group.tariff_unpriceable);
     if (unpriceable > 0) badges.push({ kind: 'missing', text: `${unpriceable} unpriceable` });
-    if (rows > 0 && number(group.untariffed) === rows) badges.push({ kind: 'gift', text: 'gift' });
+    const untariffed = number(group.untariffed);
+    if (rows > 0 && untariffed === rows) badges.push({ kind: 'gift', text: 'gift' });
+    else if (untariffed > 0 && untariffed < rows) badges.push({ kind: 'gift', text: `${untariffed} gift` });
     const unproved = number(group.peer_proved?.false);
     if (unproved > 0) badges.push({ kind: 'missing', text: `${unproved} unproved` });
     const unknown = number(group.peer_proved?.none);
@@ -278,10 +342,17 @@ function rowOf(
     promptTokens: number(group.prompt_tokens),
     completionTokens: number(group.completion_tokens),
     thinkingTokens: number(group.thinking_tokens),
+    thinkingSource: {
+      engine: number(group.thinking_source?.engine),
+      estimated: number(group.thinking_source?.estimated),
+      none: number(group.thinking_source?.none),
+    },
     durationS: number(group.duration_s),
-    costUsd: number(group.cost_usd),
+    spent: amountsOf(group.cost),
+    reference: amountsOf(group.cost_reference),
+    free: number(group.cost_free),
     unpriced: number(group.unpriced),
-    owed: owedOf(group),
+    owed: amountsOf(group.tariff),
     unpriceable: number(group.tariff_unpriceable),
     badges: badgesOf(group, role),
     parts,

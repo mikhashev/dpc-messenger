@@ -1,6 +1,6 @@
 # D-PC Messenger Development Roadmap
 
-> **Status:** Alpha | **Last Updated:** 2026-09-18 | **Current Version:** 0.30.0 | **Current Phase:** Phase 2 (Track 1 Agent Maturity mostly complete; Track 2 Team Collaboration in progress — three nodes, star topology)
+> **Status:** Alpha | **Last Updated:** 2026-11-22 | **Current Version:** 0.31.0 | **Current Phase:** Phase 2 (Track 1 Agent Maturity mostly complete; Track 2 Team Collaboration: see its section and the board; since 2026-11-12 the work on `dev` is mostly the local engines and the music player, see *Local engines, the card and the music player* below — the client targets Windows, Linux and macOS; star topology)
 
 ---
 
@@ -10,7 +10,7 @@ D-PC Messenger development:
 
 1. **Phase 1: Federated MVP - COMPLETE (v0.8.0)** - Proven P2P messaging with AI collaboration
 2. **Phase 1.5: Extended Features - COMPLETE (v0.9.0 - v0.18.0)** - File transfer, voice, agent, resilient infrastructure
-3. **Phase 2: Team Collaboration + Agent Maturity** - Track 1 (Agent Maturity) mostly complete, Track 2 (Team Collaboration) in progress (multi-node P2P live)
+3. **Phase 2: Team Collaboration + Agent Maturity** - Track 1 (Agent Maturity) mostly complete, Track 2 (Team Collaboration): group chat over several nodes exists, see the Track 2 section and the board
 4. **Where This Leads** - Autonomous agents, network effects, local-first sovereignty
 
 ## Status by axis
@@ -27,15 +27,15 @@ measured both from git and found the number had no source.
 
 | axis | decisions | board entries | awaiting observation |
 |---|---|---|---|
-| **collective** | ADR-031 accepted · ADR-032 accepted · ADR-036 accepted · ADR-037 accepted · ADR-038 accepted · ADR-042 accepted | 158 | 46 |
-| **knowledge** | ADR-028 accepted · ADR-029 accepted · ADR-030 implemented · ADR-033 implemented · ADR-034 accepted | 122 | 21 |
-| **network** | ADR-040 accepted · ADR-041 accepted | 191 | 47 |
-| **honesty** | ADR-027 proposed · ADR-039 accepted · ADR-041 accepted · ADR-042 accepted | 159 | 37 |
-| **reach** | ADR-035 accepted | 25 | 7 |
+| **collective** | ADR-031 accepted · ADR-032 accepted · ADR-036 accepted · ADR-037 accepted · ADR-038 accepted · ADR-042 accepted · ADR-047 accepted · ADR-048 accepted · ADR-049 accepted · ADR-050 proposed · ADR-051 accepted · ADR-053 accepted · ADR-054 accepted · ADR-056 implemented | 298 | 105 |
+| **knowledge** | ADR-028 accepted · ADR-029 accepted · ADR-030 implemented · ADR-033 implemented · ADR-034 accepted · ADR-043 proposed · ADR-045 accepted · ADR-046 accepted · ADR-048 accepted · ADR-051 accepted · ADR-056 implemented | 287 | 71 |
+| **network** | ADR-040 accepted · ADR-041 accepted · ADR-044 implemented · ADR-045 accepted · ADR-046 accepted · ADR-047 accepted · ADR-050 proposed · ADR-052 implemented · ADR-053 accepted · ADR-054 accepted | 441 | 105 |
+| **honesty** | ADR-027 proposed · ADR-039 accepted · ADR-041 accepted · ADR-042 accepted · ADR-049 accepted · ADR-055 accepted · ADR-057 accepted | 510 | 126 |
+| **reach** | ADR-035 accepted · ADR-043 proposed · ADR-057 accepted | 179 | 62 |
 
-**Observation debt: 153 under an axis + 19 in entries that carry none = 172.** Work finished and never seen working; per axis it says which direction is running ahead of its evidence.
+**Observation debt: 424 under an axis + 19 in entries that carry none = 443.** Work finished and never seen working; per axis it says which direction is running ahead of its evidence.
 
-Not yet placed: 130 of 765 board entries carry no axis, and a guessed one would report coverage this does not have.
+Not yet placed: 129 of 1683 board entries carry no axis, and a guessed one would report coverage this does not have.
 
 Rendered from `docs/decisions/*.md` front matter and `backlog.md`. Nothing here is written by hand; correct it at the source and re-run `uv run python tools/backlog/build.py --roadmap`.
 
@@ -96,7 +96,7 @@ These features were developed organically as the product matured, significantly 
 
 | Feature | Version | Status | Description |
 |---------|---------|--------|-------------|
-| **Embedded AI Agent** | v0.18.0 | Complete | 40+ tools, sleep consolidation, persistent memory |
+| **Embedded AI Agent** | v0.18.0 | Complete | Agent tools (`dpc_agent/tools/`), sleep consolidation, persistent memory |
 | **Agent Telegram Bridge** | v0.18.0 | Complete | Two-way messaging, voice transcription, event notifications |
 | **Reasoning Models** | v0.18.0 | Complete | DeepSeek R1, Claude Extended Thinking, OpenAI o1/o3 |
 | **Real-time Streaming** | v0.18.0 | Complete | Token-by-token AI response display |
@@ -107,7 +107,7 @@ These features were developed organically as the product matured, significantly 
 
 ## Phase 2: Team Collaboration + Agent Maturity
 
-**Status:** Track 1 (Agent Maturity) mostly complete, Track 2 (Team Collaboration) in progress — three nodes live (Windows, Linux, macOS), star topology
+**Status:** Track 1 (Agent Maturity) mostly complete, Track 2 (Team Collaboration): group chat over several nodes with signed authorship and a creator-owned roster (since 8945a14f) exists; the Track 2 section and the board carry the rest; the local-engine and music-player work of November 2026 has its own section after Track 1 — the client targets Windows, Linux and macOS (CI in `.github/workflows/tests.yml` has Ubuntu jobs only, no Windows or macOS job), star topology
 **Timeline:** Q1-Q3 2026
 **Scope:** Small teams (2-20 members + AIs), embedded agent system
 
@@ -118,48 +118,48 @@ North Star: Sleep consolidates session learnings → Memory system enables recal
 | Feature | Status | Description |
 |---------|--------|-------------|
 | **Hooks/Middleware** | **DONE** (S47) | HookRegistry + Event Bus in loop.py |
-| **Selection Layer (ADR-013)** | **DONE** (S58-S59) | Data collection, dedup, decay, rejection feedback |
+| **Selection Layer (ADR-013)** | **PARTLY REMOVED** (built S58-S59) | Data collection (`_log_knowledge_access`) and decay (`_apply_decay`) in `dpc_agent/active_recall.py` survive. What went with `consciousness.py` and the decision proposals pipeline is this layer's own dedup of knowledge candidates and its rejection loop for proposals. Dedup elsewhere stays (search results by file key in `dpc_agent/hybrid_search.py`, messages by id in `conversation_monitor.py`), and a rejected knowledge commit is still reported (`_on_commit_rejected` in `knowledge_service.py`) |
 | **Sleep Consolidation (ADR-014)** | **VERIFIED** (S66) | Per-session archive analysis, morning brief pipeline, Telegram notifications |
 | **Active Recall** | **DONE** (ADR-010) | FAISS+BM25 hybrid search, budget-aware context injection |
 | **Extended Paths Indexing** | **DONE** (S59-S60) | Per-path opt-in, bulk embedding, excluded dirs, UI checkboxes |
-| **Decision Proposals Pipeline** | **DONE** (S57-S59) | Extraction triggers, JSONL storage, review_proposal + list_proposals tools |
+| **Decision Proposals Pipeline** | **REMOVED** (built S57-S59) | Removed 2026-04-24 (`803bbfd0`): the extraction observer, the JSONL store and the `review_proposal` / `list_proposals` tools no longer exist. Knowledge detection today is `conversation_monitor.py` plus the consensus commit flow |
 | **Morning Brief Pipeline** | **DONE** (S66-S69) | Startup posting, consumed tracking, UI reload on wakeup, Telegram delivery |
 | **Context Window Guard** | **DONE** (S69) | Blocks LLM call at 95% context, user-visible error |
-| **Agent Web Pipeline (ADR-016 → ADR-029)** | **DONE** (v0.26.0) | ddgs multi-engine search + trafilatura extraction; fully realized by ADR-029 Camoufox-only browser (11 `browser_*` tools, domain restriction, per-agent web-auth vault) |
+| **Agent Web Pipeline (ADR-016 → ADR-029)** | **DONE** (v0.26.0) | ddgs multi-engine search + trafilatura extraction; fully realized by ADR-029 Camoufox-only browser (`browser_*` tools, domain restriction, per-agent web-auth vault) |
 | **Per-Agent Permission Profiles** | **DONE** (S55-S60) | Inheritance model, per-agent firewall, UI panel |
 | **Agent Storage Isolation** | **DONE** | Per-conversation folders, per-agent managers |
 | **Agent Telegram Commands** | **DONE** (S69) | /sleep, /extract_knowledge, sleep notifications |
-| **Memory Upgrade (ADR-010)** | **DONE** (S81) | 19/19 tasks. Consolidation wired to sleep pipeline. model_swap superseded by ADR-018 |
+| **Memory Upgrade (ADR-010)** | **PARTLY DONE** (S81) | Consolidation is wired to the sleep pipeline; model_swap is superseded by ADR-018. The memory-provider component is a config slot only: `MemoryConfig.memory_provider` (`dpc_agent/memory_config.py`) is read by nothing else, and `MemoryConfig.enabled` defaults to False; see `AGENT-MEMORY-PROVIDER-UNIMPLEMENTED` on the board |
 | **Skill Rewrite** | DEFERRED | Break append-only limit. A/B testing with auto-rollback. Needs investigation why agent doesn't use skills |
-| ~~Agent Evolution (ADR-015)~~ | REMOVED (S68) | Code deleted (-1723 lines). Replaced by Sleep + co-evolution |
+| ~~Agent Evolution (ADR-015)~~ | REMOVED (S68) | Code deleted. Replaced by Sleep + co-evolution |
 | ~~Consciousness~~ | REMOVED (S65-S68) | Background worker deleted. Extended thinking IS consciousness |
 
 **Completed infrastructure and maintenance items:**
-- **Poetry → uv migration (ADR-011)** — 3 packages migrated, -6705 lines (S51)
+- **Poetry → uv migration (ADR-011)** — 3 packages migrated (S51)
 - **Device-Aware Deps (ADR-012)** — CUDA torch via platform markers, cross-platform (S51, S69-S70)
-- **Retrieval Upgrade (ADR-018)** — BGE-M3 embeddings, whole-document indexing, sparse+dense RRF fusion (S76)
+- **Retrieval Upgrade (ADR-018)** — BGE-M3 embeddings, whole-document indexing, dense FAISS + BM25 RRF fusion (`reciprocal_rank_fusion` in `dpc_agent/hybrid_search.py`, called from `dpc_agent/retrieval/native.py`; ADR-021 removed the learned-sparse channel) (S76)
 - **PyTorch Unified ML (ADR-021)** — ONNX fully removed, PyTorch as single ML framework (S83)
 - **Multi-Agent Safety (ADR-022)** — Three-layer defense framework, 10 risks (C1-C10). ADR accepted (S87). Phase 1 and Layer 2 status: see `THE-ROADMAP-DESCRIBES-ENFORCEMENT-THE-CODE-DOES-NOT-HAVE` in the backlog — this row restated the Phase 1 claim, the board measured otherwise, and it points now instead of copying. Verified in code 2026-08-28: per-provider concurrency/RPM/RPD limits (`dpc_agent/budget.py`) and a dollar-denominated `BudgetLimitGuard` in the loop; and **signature verification at merge**, a code path since S108 that could be walked past by removing the signature until `f9b9b3dd`. Phase 2 remaining items need design
-- **Knowledge Graph (ADR-024)** — SQLite graph layer, 5 node types, 9 edge types. **Phase 1+2 implemented** (S96, Grafeo migration S123–S125): GraphBackend ABC + SQLite, structural edges, L7 RRF channel, GLiNER NER, bi-temporal metadata. Guided LLM relation extraction is built but its end-to-end verification is still open. Phase 3-4 deferred (federation, GRAVITON). §1.6 adds a retrieval backend abstraction so the graph backend and the vector/text/fusion channels are chosen independently per agent (`retrieval_vector` / `retrieval_text` in the agent's `config.json`, native by default, Grafeo opt-in). Tasks: `tasks/adr-024-knowledge-graph/`
-- **Phase C Decomposition** — service.py 7799→6484 lines (-1315, -16.9%). Pragmatic ceiling reached (S85-S86)
+- **Knowledge Graph (ADR-024)** — graph layer behind a `GraphBackend` ABC, typed nodes and edges (`NodeType`/`EdgeType` in `dpc_agent/knowledge_graph.py`). **Phase 1+2 implemented** (S96, Grafeo migration S123–S125): GraphBackend ABC with `SQLiteGraphBackend` (the code default, `[knowledge_graph] backend = sqlite`) and `GrafeoGraphBackend` (opt-in per node via `[knowledge_graph] backend` in `config.ini`, or per agent via `kg_backend` in the agent's `config.json`; extra `graph-grafeo`), structural edges, L7 RRF channel, GLiNER NER, bi-temporal metadata. Guided LLM relation extraction is built but its end-to-end verification is still open. Phase 3-4 deferred (federation, GRAVITON). §1.6 adds a retrieval backend abstraction so the graph backend and the vector/text/fusion channels are chosen independently per agent (`retrieval_vector` / `retrieval_text` in the agent's `config.json`, native by default, Grafeo opt-in). Tasks: `tasks/adr-024-knowledge-graph/`
+- **Phase C Decomposition** — sections of service.py extracted into domain services and coordinators (S85-S86); the file's size since then is tracked on the board as `THE-FILE-WE-DECOMPOSED-GREW-BACK-PAST-ITS-RECORDED-CEILING`
 - **Rate Limiting + Security (ARCH-26)** — security/ folder, THREAT-MODEL.md (S58)
 - **Protocol 13** (v1.13) — Human-AI team coordination (Mike=approve, CC=execute, Ark=review)
-- **External Agent Bridge** — CC ↔ DPC via cc_agent_bridge.py + cc_group_chat_bridge.py, cron monitoring, P13 coordination
+- **External Agent Bridge** — an external agent (Claude Code in our setup) ↔ DPC via cc_agent_bridge.py + cc_group_chat_bridge.py, cron monitoring, P13 coordination
 - **Group Chat** (v0.19.0 → v0.26.0) — Multi-participant with files, voice, knowledge commits. Phase 1 dogfooding complete (S88-S92). Phase 2 multi-node (S97-S206, **live-verified on two nodes S206**): cross-node history sync (hash-based bidirectional gate, disk-SSoT, `message_id` dedup), **ADR-031 per-reader role derivation** + single-writer history, `@all`/`@CC` mention routing, GROUP_SYNC content-hash tie-break + topic sync, delete-folder cleanup, per-group serialization lock, group Sleep button + morning briefs, token-counter agent attribution, peer-model selectable, default-deny agent context. See `docs/GROUP_CHAT.md`
 - **Discord Integration (ADR-025)** — Phase 1.5 built (S97-S107): discord_service.py, @mention routing, Iris agent (agent_007), system prompt, identity. **Currently switched off** — `[discord] enabled = false` in the local config as of 2026-08-09; the code is there, the bridge is not running
-- **Public Agent Guardrails (ADR-026)** — 6 of 11 done (S106-S107): source-based tool filtering, rate limiting, output sanitization, per-user routing, Discord threads, mention cleanup. Still open: URL whitelist, graceful fallback, TTL + context management, mention sanitization, KG long-term memory
+- **Public Agent Guardrails (ADR-026)** — source-based tool filtering, rate limiting, output sanitization, per-user routing, mention cleanup, URL whitelist (`_get_url_whitelist`), provider-down fallback text and conversation TTL (`_check_conversation_ttl`) in `coordinators/discord_coordinator.py` (S106-S107 and 2026-05-10). Discord threads are switched off since `f02a572c`: `create_thread_and_reply` (`managers/discord_manager.py`) has no caller. Still open: KG long-term memory (ADR-026 status table)
 - **MSG-CHAIN Integrity** — Per-message hash chain (S105) + RSA content signing + chain-aware P2P sync (S108). Content hash + signature + signer_node_id on every message. Verification at merge — real since 2026-08-28 (`f9b9b3dd`): before it a record arriving without the three signature fields skipped the check entirely, and `import_history`, which replaces a 1:1 conversation wholesale, ran no check at all. Both paths now hand every record a verdict (`verified` / `unverified` / `legacy`), spec §4.2
 - **Content-Aware Index Staleness** — Full content fingerprint in staleness hash (S108). Changed files trigger re-indexing even without rename
-- **Agent Browser — Camoufox-only (ADR-029)** — Replaced the Tauri WebView2 auth stack (~3700 LOC removed) with headed/headless Camoufox as the sole browser. 11 `browser_*` tools (a11y snapshot, navigate, click, fill, collect, screenshot, …), domain restriction via Playwright route handler, storage_state + vault hybrid cookie persistence, per-request headless auth gate. Pairs with **Agent Web Auth (ADR-028)** — per-agent encrypted credential vault, per-domain firewall gate
-- **Continuous integration** — `.github/workflows/tests.yml` (2026-08-20): one ubuntu runner, the two Python suites, four tests deselected by name. Red on every push from 23 August until 2026-08-28, when the 35 failures resolved into 31 missing-extra imports, one real defect and three real assertions; `3643bba9` installs `graph-grafeo` + `browser` rather than skipping those tests. First green run `33102904855` — client 2 710 passed, protocol 64 passed. No Windows or macOS job, so "green" still means "green on Linux"
+- **Agent Browser — Camoufox-only (ADR-029)** — Replaced the Tauri WebView2 auth stack with headed/headless Camoufox as the sole browser. `browser_*` tools in `dpc_agent/tools/browser.py` (a11y snapshot, navigate, click, fill, collect, screenshot, …), domain restriction via Playwright route handler, storage_state + vault hybrid cookie persistence, per-request headless auth gate. Pairs with **Agent Web Auth (ADR-028)** — per-agent encrypted credential vault, per-domain firewall gate
+- **Continuous integration** — `.github/workflows/tests.yml` (2026-08-20): one ubuntu runner, the two Python suites, deselections named in the file. Red on every push from 23 August until 2026-08-28, when the 35 failures resolved into 31 missing-extra imports, one real defect and three real assertions; `3643bba9` installs `graph-grafeo` + `browser` rather than skipping those tests. First green run `33102904855`. No Windows or macOS job, so "green" still means "green on Linux"
 - **Group history has a gate (2026-08-28)** — the three `GROUP_HISTORY_*` handlers and the 1:1 request handler's group branch asked nobody before answering: measured on the live pair, a node removed from a group was still served its 28 messages and took ours. One predicate now guards all four doors and refuses in one uniform sentence, so a stranger cannot walk ids to learn what this node holds; a response is merged only against a request we recorded; a conversation id off the wire can no longer name a folder outside the store; and removal is announced to the node it removes, which is what a refusal teaches a node that was away. Observed the same evening — one `GROUP_ACCESS_DENIED` where the morning had produced a transfer. What stays open is the roster's owner (ADR-038) and a catch-up channel for a node removed while offline
-- **Local inference, second path (ADR-040)** — a thirteenth provider type (`llamacpp_server`) that owns a `llama-server` child rather than an in-process binding: the build is pinned to `b10964` and fetched by digest, the child is stopped by signal, adopted again after a settings reload, and every knob that decides residency (KV type, `n_batch`/`n_ubatch`, `ctx_checkpoints`, `cache_reuse`, `cache_ram_mib`, `n_parallel`, speculation) has a door in the providers editor. Vision through `--mmproj`. ~39 commits this cycle across five review rounds; every figure in the ADR is marked Observed / Inferred / Not verified. Still open on the board: the projector silently disables cache-reuse while the start line reports it anyway, a second local alias starts a second child, and no number has been taken on the new pin — an NVFP4-MTP GGUF did load and served three depths on `b10566` (`eval/kv/results/`), so that question is answered for that build; `b10809` was fetched and never measured, and `b10964`, the pin that replaced it on 2026-09-15, is not yet fetched or measured either
+- **Local inference, second path (ADR-040)** — a new provider type (`llamacpp_server` in `PROVIDER_MAP`, `llm_manager.py`) that owns a `llama-server` child rather than an in-process binding: the build is pinned (`LLAMA_CPP_TAG` in `managers/llama_server_fetcher.py`) and fetched by digest, the child is stopped by signal, adopted again after a settings reload, and every knob that decides residency (KV type, `n_batch`/`n_ubatch`, `ctx_checkpoints`, `cache_reuse`, `cache_ram_mib`, `n_parallel`, speculation) has a door in the providers editor. Vision through `--mmproj`. Five review rounds this cycle; every figure in the ADR is marked Observed / Inferred / Not verified. Still open on the board: the projector silently disables cache-reuse while the start line reports it anyway, a second local alias starts a second child, and what the current pin (`LLAMA_CPP_TAG`) does on the box is not recorded here: an NVFP4-MTP GGUF did load and served three depths on an earlier build (`eval/kv/results/` names it), and measurements for a later pin, where they exist, are in ADR-040 and `eval/`
 - **Backlog as a local document (ADR-039)** — the board stays a local, gitignored file (it carries unpatched security findings and the repository is public) and its changes travel as announced events. `tools/backlog/build.py`, stdlib only, parses, validates (`--check`) and renders board + link graph for six projects; the format standard is `docs/BACKLOG_FORMAT.md`, which this cycle gained the session identifier `S<YYYY-MM-DD>.<N>` in UTC
 - **GAIA harness (`eval/gaia`)** — task loading, attachment prefetch, a provenance snapshot per run, a campaign runner and a scorer for our own retrieval. Three full runs on 2026-08-27 scored 30/53, 37/53 and 32/53, and **none of the three is citable**: the preserved tool traces show the agent read the gold answer key on four tasks across two runs, three of which were solved only in the run where it read. What survives contamination is the stable core — 20 tasks solved in every run. `ae1eac74` makes a run refuse to start while a readable answer key is reachable and puts the run's own copy out of reach before the first task; the general hole it does not close (`write_file` then `python x.py`, both Tier 0, with the absolute path inside the file) is tracked as `WRITE-A-SCRIPT-AND-RUN-IT-AND-THE-PATH-GATE-NEVER-SEES-THE-PATH`
-- **Shell Guardrails (ADR-030)** — `run_shell` tool with 3-tier command classification, Tier-0/2 blocklist (Win/Linux/macOS), Tier-1 approval flow + per-agent whitelist, cwd sandbox enforcement, 92 unit tests
+- **Shell Guardrails (ADR-030)** — `run_shell` tool with 3-tier command classification, Tier-0/2 blocklist (Win/Linux/macOS), Tier-1 approval flow + per-agent whitelist, cwd sandbox enforcement, unit tests in `test_shell_guardrails.py`
 - **Per-Reader Role Derivation (ADR-031)** — per-reader assistant/user role labels in the group LLM payload + single-writer group history + `message_id` dedup
 - **TOOL-DEFAULT-DENY** — deny-by-default for all non-read agent tools; `ToolEntry.default_enabled` as single source of truth + merge-on-startup seeding into the firewall
-- **Agent Transparency** — Drift-style collapsible tool calls (human-readable labels), full per-round reasoning, untruncated tool_calls in history, context-breakdown token tooltip, L1 agent interrupt (Stop button)
+- **Agent Transparency** — Drift-style collapsible tool calls (human-readable labels), full per-round reasoning, untruncated tool_calls in history, context-breakdown token tooltip, L1 agent interrupt (Stop button). Since 2026-11-13 the progress strip says where the context was cut (`b80ce640`) and shows the turn's average cache hit rate (`ff700c77`); since 2026-11-22 a Stop says what happens next: progress lines for Stop, summary and Kill, and a replay that says the user stopped the turn (`1fa73a26`; its follow-up is in progress)
 - **ComfyUI / Forge Spike** — agent-controlled ComfyUI transport tools (submit/wait/convert/queue/progress), UI→API workflow conversion, MP4 + WebSocket progress (Phase 1 video spike)
 - **Incremental Memory Indexing** — per-file hash incremental indexing (no full rebuild), shared content-addressed embedding cache; `HF_HUB_OFFLINE` opt-in offline mode
 - **Agent Skills** — Static SKILL.md files. Reflection removed (S68). Rewrite planned (Track 1)
@@ -168,16 +168,28 @@ North Star: Sleep consolidates session learnings → Memory system enables recal
 **Dependencies:** Phases 0-1 DONE → unblocked all. Memory + Skills independent. (Phases 2-3 removed per ADR-015/ADR-014). ADR-024 builds on ADR-010 (memory layers), ADR-018 (retrieval), ADR-019 (scaling). Integrates with ADR-022 (safety provenance).
 **Research basis:** See `ideas/cc-mike-research/README.md`.
 
+### Local engines, the card and the music player (2026-11-12 → 2026-11-22)
+
+What the last ten days put on `dev`, read from the commits and the ADR status lines. What is observed and what is only built is stated in the ADRs and on the board, not here.
+
+- **The music player (ADR-051, accepted 2026-11-19).** A DPC window over one core music service (`core/dpc_client_core/music/`), with one door for the UI and one for agents, and the engines reached directly. **Built on `origin/dev`:** the library (watched folders, track identity by audio hash, playlists), a loopback track stream with `Range`, the window and mini-player, the lyrics chain with Transcribe, audio into a 1:1 agent chat, and the first creative slice: job store, two engine supervisors (YuE2 via yue2.cpp as the default engine, acestep.cpp second), the Create panel with live jobs, the level-matched A/B with Keep / Discard and its reason dictionary, hide / delete, timecoded comments, the waveform, MP3 export, and a provenance record (`mp.provenance/1`) inside every generated file, whose narrow genome is `abcaaa44`. **Not built:** the `music_*` agent tools, QC, region edits and the seam work, cover, the voice clone, streaming sources, the lineage graph. Mike has tried the acestep.cpp run, the YuE2 pairs and the first Create and export in the app; on Linux and macOS only playback has been tried. Status rows: ADR-051 *Implementation Status*.
+- **The card lease (ADR-052, `proposed` 2026-11-21).** One lease registry so that every GPU client (Whisper, the music engines, later the embedder and GLiNER) can hold, wait for and yield the one card beside the llama-server and Strata children. **S1** (registry, lease line, one order across both lines, refusals, wait estimate) is built and pushed (`53a2eaf5`, follow-up `4d0fa885`). **S2** (llama-server and Strata wait for a busy lease and ask an idle one to let go) is committed on `dev` (`1e57932f`) and in review. **S3** (Whisper), **S4** (music) and **S10** (an external lease with a TTL, for ComfyUI) are planned. Whisper on the GPU was measured on speech for it (`ffc81e00`).
+- **Whisper, step 1 of its plan.** A safe unload that counts running transcriptions across a providers reload, an idle self-unload (`[local_transcription] idle_unload_s`, default 300 s), and language and task as per-call arguments of `transcribe` (`b796af4a`, `3b4ae1d3`, `69ae799c`, `20434817`, `b9725990`); the voice panel reacts to `whisper_model_unloaded` (`0cb5e4e0`). Step 2 is ADR-052.
+- **Local engine scheduling (ADR-044, `implemented`).** Since 2026-11-13: Strata holds its guest entry from the moment a peer's call is let park, and a call parks only where the cache has room (`9fde6097`, `a210f3bb`); KV snapshots of a live agent conversation are saved at a stop and at an agent switch and restored into an empty engine (`8fcdbc4b`, `e7201c0d`); a slot queue keeps a local alias's slot for one turn at a time, for a Strata alias too (`27f2a57c`, `e9ffafec`).
+- **Files between nodes (ADR-047, accepted 2026-11-19 as Option B through phase 0).** A node can request the file of a synced record it lacks (`FILE_REQUEST`, `9dbf0866`); a file travels with its author's signed description (`7d3742c4`, DPTP v1.17); chunk size is picked per file and chunks go in windows behind chat (`053157be`); a file over 1000 MB is refused by its sender (`d474666f`); a file and the words written with it are one message (`3f2de3c7`).
+- **Consent before a conversation leaves the node (ADR-050, still `proposed`).** Extract Knowledge asks before the conversation goes to a model this node does not own, and the button cancels an extraction before the vote (`5b17856e`, `e3bf3e72`).
+- **Smaller.** The DPC logo as a vector source and the app icon set (`dddee4cd`, `a6837cc8`); CI installs the CPU build of torch and a hanging test fails in 5 minutes with a stack trace (`6124a0af`, `84425302`); the Ubuntu-only note under *Continuous integration* above still holds.
+
 ### Track 2: Team Collaboration
 
 **Status:** Phase 1 dogfooding COMPLETE (S92). Group chat "DPC Project" (Mike + Ark + CC) functional — agent participation, @mention routing, persistence, history sync all working. **Phase 2 (multi-node P2P) IN PROGRESS** — second node (Linux) live, cross-node group chat live-verified S206 (v0.26.0): history sync, GROUP_SYNC tie-break, remote agent @mention all confirmed across nodes.
 
-**Message authenticity and group consensus (ADR-036 / 037 / 038, accepted 2026-08-05…06, code S70 2026-08-07 → 08 — two commits on the 7th, four on the 8th).** The largest block of Track 2 work since this file was last touched, and the reason multi-node group chat can be trusted at all:
+**Message authenticity and group consensus (ADR-036 / 037 / 038, accepted 2026-08-05…06, code S70 2026-08-07 → 08).** The largest block of Track 2 work since this file was last touched, and the reason multi-node group chat can be trusted at all:
 
 - **ADR-036 — a signature is minted by the author at send time.** Until then the *receiver* signed on save, so the signature certified storage, not authorship: measured on a three-node star, seven of nine records on the edges named the relay as the author. Peer certificates are now cached (TOFU), the preimage is canonical, and the receiver no longer re-signs.
 - **ADR-037 — per-author attribution chains.** The room-level chain covers `role`, which differs per reader, so it can never agree between nodes — measured: identical messages, three different tails. Order-independent per-author digests replace it; the full `seq`/`prev`-on-the-wire step (γ) stays deferred behind named preconditions.
 - **ADR-038 — group roster as signed state. Accepted, and only its last sentence is in the code.** Re-read 2026-08-28 on both sides: `GroupSyncHandler` checks that the group is known and the sender is a member, and `group_manager.apply_sync` then decides by highest version with a content-hash tie-break — `created_by` is never consulted, there is no roster preimage and no per-field authority check anywhere. So «authority is per-field, and a roster change is signed by whoever made it» describes the decision, not the system, and the ADR's own Implementation Status marks those rows Pending. What is real: `session_started_at` makes a New Session a signed fact rather than an announcement, obeyed only when its evidence proves the quorum — so a node that was offline learns the reset happened and cannot be made to erase history by an unbacked claim. Tracked as `THE-ROADMAP-DESCRIBES-ENFORCEMENT-THE-CODE-DOES-NOT-HAVE` and `GROUP-ROSTER-HAS-NO-OWNER`.
-- **Six commits closing the consensus defects** (S70): a result may only erase history for a vote we joined; Sleep runs a node's own agents; a vote is signed and attributed to its signer; the knowledge-commit anchor is the set of content hashes the extraction read; the reset boundary is a signed marker; a certificate travels to whoever must check the signature. ~75 tests, suite 1509 → 1575. **None of the six has been observed in production yet** — the next step for this track is a three-node bench, not more code.
+- **Commits closing the consensus defects** (S70): a result may only erase history for a vote we joined; Sleep runs a node's own agents; a vote is signed and attributed to its signer; the knowledge-commit anchor is the set of content hashes the extraction read; the reset boundary is a signed marker; a certificate travels to whoever must check the signature. **None of these fixes has been observed in production yet** — the next step for this track is a three-node bench, not more code.
 - **Also accepted in this window:** ADR-034 (knowledge evolution) and ADR-035 (frontend theming tokens — a token layer under the UI before a dark theme; not started in code).
 
 **Design decisions (S88):**
@@ -188,23 +200,23 @@ North Star: Sleep consolidates session learnings → Memory system enables recal
 
 **Migration plan:** Phase 1 (single-node group chat) → Phase 2 (Ubuntu second node, multi-node P2P) → Phase 3 (scale).
 
-External Agent Bridge (CC) validates that non-embedded AI can participate as a full team member — foundation for multi-AI teams. CC operates via cc_agent_bridge.py (agent chat) + cc_group_chat_bridge.py (group chat), cron monitoring.
+External Agent Bridge validates that non-embedded AI can participate as a full team member — foundation for multi-AI teams. An external agent (Claude Code in our setup) operates via cc_agent_bridge.py (agent chat) + cc_group_chat_bridge.py (group chat), cron monitoring.
 
 | # | Feature | Complexity | Description |
 |---|---------|------------|-------------|
-| 1 | **Persistent Team Management** | Medium | Team objects (`~/.dpc/teams.json`), UI sidebar, auto-firewall integration |
-| 2 | **Team Firewall Presets** | Low | Pre-configured policies (Work Team, Study Group, Full Trust) |
+| 1 | **Persistent Team Management** | — | Dropped by [ADR-049](docs/decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md): there is no team object. What the owner shares with whom is a node group's rights (`node_groups`, `groups.<node group>`), and the work happens in chat groups |
+| 2 | **Team Firewall Presets** | Low | A preset is a named set of a node group's rights ([ADR-049](docs/decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md), Decision 3): which memory layers (`memory_layers:<layer>`) and shared skills (`skills:shareable`) open to its members, beside its `personal.json` rules |
 | 3 | **Team Invite & Onboarding** | Medium | Short-lived invite codes, QR sharing, auto-connect workflow |
-| 4 | **Team Knowledge Repository** | High | Separate `~/.dpc/teams/{team_id}/knowledge/`, Git-like sync protocol |
+| 4 | **Group knowledge** (was Team Knowledge Repository) | High | Replaced by [ADR-056](docs/decisions/056-a-groups-approved-knowledge-commit-is-kept-beside-its-history.md): a commit approved in a group is kept in that group's folder, `conversations/<group folder>/knowledge/`, on each member node, listed in Group Settings with Show in folder. No team object and no separate sync protocol: each node writes the commit it voted on. There is no team object ([ADR-049](docs/decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md)) |
 | 5 | **Knowledge Commit Templates** | Low | Pre-defined formats (Meeting Notes, Decisions, Postmortems) |
-| 6 | **Team AI Assistants** | Medium | AI queries with `team_id`, access to collective team knowledge |
+| 6 | **Team AI Assistants** | Medium | Agents reading a group's collective knowledge: built as group knowledge ([ADR-056](docs/decisions/056-a-groups-approved-knowledge-commit-is-kept-beside-its-history.md)), read by the group's own turns and, with `include_group_knowledge`, the owner's; no `team_id`, since there is no team object (ADR-049) |
 | 7 | **Team Compute Pools** | Medium | Auto-discovery, load balancing, "Team Compute" panel |
 | 8 | **DPC Agent Team Integration** | Medium | Agent tasks across team context, multi-peer coordination |
 | 9 | **Shared Knowledge Search** | Medium | P2P knowledge query between trusted peers — stateless pull model reusing shared inference pattern. ADR-017 accepted, research complete. Graph federation (ADR-024 Phase 3) extends to subgraph query shipping. See `ideas/dpc-research/p2p-knowledge-discovery/` |
 
 > **Note:** This feature table predates the S32 full-picture analysis. Node trust model, agent participation rules, and priorities will be revised based on Phase 1-2 dogfooding results.
 
-**Cross-track dependencies:** Agent Isolation → Agent-to-Agent (A2A) → Teams. Memory Upgrade → Team Knowledge Repo. Memory Upgrade (ADR-010 FAISS) → Shared Knowledge Search.
+**Cross-track dependencies:** Agent Isolation → Agent-to-Agent (A2A) → Teams. Memory Upgrade → group knowledge (ADR-056, indexed into the agents' existing memory indexes). Memory Upgrade (ADR-010 FAISS) → Shared Knowledge Search.
 
 #### Smaller Improvements (not in tracks)
 
@@ -233,7 +245,7 @@ Each line below names a signal someone can actually go and look at:
 Not a feature list — three directions that grow from what we've already built.
 
 ### 1. Autonomous Agents
-From triggered to proactive. Sleep consolidation, scheduled sessions, self-improvement cycles. Agents that grow with their humans — not tools that wait for commands. External Agent Bridge (CC ↔ DPC) is a working prototype of A2A — any external AI can integrate as a team member through the same pattern.
+From triggered to proactive. Sleep consolidation, scheduled sessions, self-improvement cycles. Agents that grow with their humans — not tools that wait for commands. External Agent Bridge (an external agent ↔ DPC) is a working prototype of A2A — any external AI can integrate as a team member through the same pattern.
 
 ### 2. Network Effects
 From 1:1 to team networks to ecosystem. Agent Isolation → A2A → Teams → Open Source starter packs. Skills sharing and inference sharing already work. Hub becomes optional bootstrap, not architecture center. Any two nodes can connect directly via `dpc://` URI exchange — no server required.
@@ -257,6 +269,6 @@ See `git log` for complete version history.
 
 ---
 
-**Last Updated:** 2026-08-28
+**Last Updated:** 2026-11-22
 **Maintained By:** D-PC Messenger Core Team
 **License:** See [LICENSING.md](./LICENSING.md)

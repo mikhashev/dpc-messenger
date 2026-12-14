@@ -8,6 +8,10 @@ only ``payload["gossip_message"]`` (the shape DPTP §3.10 states), so the sixth
 tier delivered through anti-entropy alone. These tests push a frame built by
 each real sender path through ``GossipMessageHandler.handle`` and require it
 to reach ``GossipManager.handle_gossip_message`` on the far side.
+
+A transitional accept-with-warning for a flat frame lived here from 2026-09-14
+to 2026-09-23: origin signing (20ffb357) made it moot, since a pre-fix sender's
+frame is unsigned too and refused on that ground regardless of shape.
 """
 
 import logging
@@ -19,11 +23,11 @@ from dpc_client_core.managers import gossip_manager as gm
 from dpc_client_core.managers.gossip_manager import GossipManager
 from dpc_client_core.message_handlers.gossip_handler import GossipMessageHandler
 from dpc_client_core.models.gossip_message import GossipMessage
+from tests.test_gossip_signed_source import Identity, signed
 
-ALICE = "dpc-node-alice123"
-BOB = "dpc-node-bob456"
-CHARLIE = "dpc-node-charlie789"
-DAVE = "dpc-node-dave000"
+# Real keys: a receiver refuses a frame whose source did not sign it.
+IDENTITIES = {i.node_id: i for i in (Identity() for _ in range(4))}
+ALICE, BOB, CHARLIE, DAVE = IDENTITIES
 
 
 def capturing_peer(node_id: str) -> Mock:
@@ -42,6 +46,8 @@ def node(node_id: str, connected_peers=()) -> GossipManager:
     manager = GossipManager(p2p, node_id)
     # Encryption is covered by test_gossip_encryption.py; here the payload is opaque.
     manager._encrypt_payload = AsyncMock(return_value="opaque-blob")
+    identity = IDENTITIES[node_id]
+    manager._origin_identity = lambda: (identity.signer, identity.cert_pem)
     return manager
 
 
@@ -79,7 +85,7 @@ async def test_fan_out_frame_reaches_the_receivers_manager():
     assert received.id == msg_id
     assert received.destination == BOB
     assert charlie.stats["messages_received"] == 1
-    assert charlie.stats["flat_frames_accepted"] == 0
+    assert not [k for k, v in charlie.stats.items() if k.endswith("_frames_refused") and v]
 
 
 @pytest.mark.asyncio
@@ -109,7 +115,7 @@ async def test_second_hop_forward_frame_reaches_the_next_manager():
     assert received.id == msg_id
     assert received.hops == 2
     assert received.already_forwarded == [ALICE, CHARLIE]
-    assert dave.stats["flat_frames_accepted"] == 0
+    assert not [k for k, v in dave.stats.items() if k.endswith("_frames_refused") and v]
 
 
 @pytest.mark.asyncio
@@ -127,10 +133,10 @@ async def test_anti_entropy_resend_still_reaches_the_receiver(monkeypatch):
     spy = Mock(wraps=real_frame)
     monkeypatch.setattr(gm, "gossip_message_frame", spy)
 
-    msg = GossipMessage.create(
+    msg = signed(GossipMessage.create(
         source=ALICE, destination=BOB, payload={"encrypted": "opaque-blob"},
         max_hops=5, ttl=86400, priority="normal", vector_clock={ALICE: 1},
-    )
+    ), by=IDENTITIES[ALICE])
     alice.messages[msg.id] = msg
 
     await alice.handle_gossip_sync(peer_id=CHARLIE, peer_clock_dict={}, peer_message_ids=[])
@@ -142,29 +148,25 @@ async def test_anti_entropy_resend_still_reaches_the_receiver(monkeypatch):
 
     charlie.handle_gossip_message.assert_awaited_once()
     assert charlie.handle_gossip_message.await_args.args[0].id == msg.id
-    assert charlie.stats["flat_frames_accepted"] == 0
+    assert not [k for k, v in charlie.stats.items() if k.endswith("_frames_refused") and v]
 
 
 @pytest.mark.asyncio
-async def test_flat_frame_from_an_older_node_is_accepted_with_a_counted_warning(caplog):
-    """(d) A pre-fix peer still fans out flat; for one release it is read, not lost."""
+async def test_flat_frame_is_refused_with_the_old_missing_field_warning(caplog):
+    """(d) A flat frame - even signed - never reaches the manager; the old wording holds."""
     charlie = node(CHARLIE)
     handler = receiving_handler(charlie)
-    msg = GossipMessage.create(
+    msg = signed(GossipMessage.create(
         source=ALICE, destination=BOB, payload={"encrypted": "opaque-blob"},
         max_hops=5, ttl=86400, priority="normal", vector_clock={ALICE: 1},
-    )
+    ), by=IDENTITIES[ALICE])
 
     with caplog.at_level(logging.WARNING, logger="dpc_client_core.message_handlers"):
         await handler.handle(ALICE, msg.to_dict())  # flat: message keys at the top
 
-    charlie.handle_gossip_message.assert_awaited_once()
-    assert charlie.handle_gossip_message.await_args.args[0].id == msg.id
-    assert charlie.stats["flat_frames_accepted"] == 1
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 1
-    assert "flat" in warnings[0].getMessage()
-    assert ALICE[:20] in warnings[0].getMessage()
+    charlie.handle_gossip_message.assert_not_awaited()
+    assert not [k for k, v in charlie.stats.items() if k.endswith("_frames_refused") and v]
+    assert any("missing 'gossip_message'" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -178,5 +180,5 @@ async def test_frame_with_neither_shape_is_dropped_with_the_old_warning(caplog):
         await handler.handle(ALICE, {"vector_clock": {}, "message_ids": []})
 
     charlie.handle_gossip_message.assert_not_awaited()
-    assert charlie.stats["flat_frames_accepted"] == 0
+    assert not [k for k, v in charlie.stats.items() if k.endswith("_frames_refused") and v]
     assert any("missing 'gossip_message'" in r.getMessage() for r in caplog.records)

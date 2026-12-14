@@ -1,5 +1,6 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
+  import { logAction } from '$lib/utils/actionLog';
 
   // Props
   let { proposal = null, open = $bindable(false) }: { proposal: any | null; open: boolean } = $props();
@@ -11,7 +12,8 @@
   // v0.20.0: Compute participant count for dynamic text
   let participantCount = $derived(proposal?.participants?.length || 2);
 
-  function handleVote(vote: boolean) {
+  function handleVote(vote: boolean, event?: Event) {
+    logAction('vote', `${proposal?.proposal_id ?? 'new_session'}:${vote ? 'approve' : 'reject'}`, event);
     dispatch('vote', {
       proposal_id: proposal?.proposal_id,
       vote,
@@ -76,10 +78,10 @@
       </div>
 
       <div class="modal-footer">
-        <button class="btn-reject" onclick={() => handleVote(false)}>
+        <button class="btn-reject" onclick={(e) => handleVote(false, e)}>
           ❌ Reject
         </button>
-        <button class="btn-approve" onclick={() => handleVote(true)}>
+        <button class="btn-approve" onclick={(e) => handleVote(true, e)}>
           ✅ Approve
         </button>
       </div>

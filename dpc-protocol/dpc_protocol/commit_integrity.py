@@ -21,7 +21,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 
-from .crypto import DPC_HOME_DIR
+from .crypto import is_valid_node_id
+from .paths import dpc_home, resolve_module_home
+
+_INITIAL_DPC_HOME = dpc_home()
+DPC_HOME_DIR = _INITIAL_DPC_HOME
 
 logger = logging.getLogger(__name__)
 
@@ -205,11 +209,38 @@ class CommitSigner:
         return signature_b64
 
     @staticmethod
+    def _verify_with_key(public_key, commit_hash: str, signature_b64: str) -> None:
+        """The one RSA-PSS check sign_commit's output is read with; raises on failure."""
+        public_key.verify(
+            base64.b64decode(signature_b64),
+            commit_hash.encode('utf-8'),
+            padding.PSS(
+                mgf=padding.MGF1(hashes.SHA256()),
+                salt_length=padding.PSS.MAX_LENGTH
+            ),
+            hashes.SHA256()
+        )
+
+    @staticmethod
+    def verify_with_public_key(public_key, commit_hash: str, signature_b64: str) -> bool:
+        """Verify against a key the caller already holds, with no disk lookup.
+
+        For a signature whose certificate travelled with the record: the caller
+        binds that certificate to the claimed node_id, this checks the bytes.
+        """
+        try:
+            CommitSigner._verify_with_key(public_key, commit_hash, signature_b64)
+            return True
+        except Exception:  # noqa: BLE001 - bad base64, wrong key type, InvalidSignature
+            return False
+
+    @staticmethod
     def verify_signature(
         node_id: str,
         commit_hash: str,
         signature_b64: str,
-        peers_dir: Optional[Path] = None
+        peers_dir: Optional[Path] = None,
+        log_success: bool = True
     ) -> Optional[bool]:
         """
         Verify signature from a peer.
@@ -219,21 +250,33 @@ class CommitSigner:
             commit_hash: SHA256 hash as hex string
             signature_b64: Base64-encoded signature
             peers_dir: Directory containing peer certificates (default: ~/.dpc/peers)
+            log_success: False silences the DEBUG line for a valid signature; a
+                bulk caller (the start-up integrity check) counts results itself.
 
         Returns:
             True  — signature is cryptographically valid
             False — signature is invalid (possible tampering)
             None  — peer certificate not cached locally; cannot verify
+
+        A `node_id` that is not one `generate_node_id` could have written is
+        False before any file is looked at: the id is the certificate's file
+        name, and a peer that chose `dpc-node-<victim>/../dpc-node-<attacker>`
+        or an upper-case copy of its own id would have its own certificate
+        loaded and come back verified under a name that is not its own.
         """
+        if not is_valid_node_id(node_id):
+            logger.warning("Signature claims a malformed node id %r; refused", str(node_id)[:80])
+            return False
+        home = resolve_module_home(DPC_HOME_DIR, _INITIAL_DPC_HOME)
         if peers_dir is None:
-            peers_dir = DPC_HOME_DIR / "peers"
+            peers_dir = home / "peers"
 
         # Load peer's public key from certificate.
         # For our own node_id the cert lives at ~/.dpc/node.crt (not in peers/).
         cert_path = peers_dir / f"{node_id}.crt"
 
         if not cert_path.exists():
-            own_cert_path = DPC_HOME_DIR / "node.crt"
+            own_cert_path = home / "node.crt"
             if own_cert_path.exists():
                 # Only use own cert when verifying our own node's signature.
                 # Using it for a *peer* would always fail (different key pair) and
@@ -258,21 +301,10 @@ class CommitSigner:
                 cert = x509.load_pem_x509_certificate(f.read())
                 public_key = cert.public_key()
 
-            # Decode signature
-            signature_bytes = base64.b64decode(signature_b64)
+            CommitSigner._verify_with_key(public_key, commit_hash, signature_b64)
 
-            # Verify
-            public_key.verify(
-                signature_bytes,
-                commit_hash.encode('utf-8'),
-                padding.PSS(
-                    mgf=padding.MGF1(hashes.SHA256()),
-                    salt_length=padding.PSS.MAX_LENGTH
-                ),
-                hashes.SHA256()
-            )
-
-            logger.debug(f"Signature verified for {node_id}")
+            if log_success:
+                logger.debug("Signature verified for %s over %s", node_id, str(commit_hash)[:16])
             return True
 
         except InvalidSignature:
@@ -329,11 +361,35 @@ def parse_markdown_with_frontmatter(markdown_path: Path) -> Tuple[Dict[str, Any]
     frontmatter = {}
     current_key = None
     current_list = None
+    # A top-level `key:` with nothing after it: the writer puts signatures,
+    # participants, approved_by and group as a block under such a line. Its
+    # first indented line says whether the block is a mapping or a list; a
+    # top-level line in its place means the value was empty (`parent_commit: `).
+    pending = None
 
     for line in frontmatter_text.split('\n'):
         line = line.rstrip()
 
         if not line or line.startswith('#'):
+            continue
+
+        if pending is not None:
+            if line.startswith(' '):
+                stripped = line.strip()
+                frontmatter[pending] = [] if stripped == '[]' or stripped.startswith('- ') else {}
+                current_key = pending
+                current_list = frontmatter[pending] if isinstance(frontmatter[pending], list) else None
+                pending = None
+                if stripped in ('[]', '{}'):
+                    continue
+            else:
+                frontmatter[pending] = ''
+                pending = None
+
+        if not line.startswith(' ') and line.endswith(':') and ': ' not in line:
+            pending = line[:-1].strip()
+            current_key = None
+            current_list = None
             continue
 
         # List item
@@ -342,8 +398,10 @@ def parse_markdown_with_frontmatter(markdown_path: Path) -> Tuple[Dict[str, Any]
                 current_list.append(line[4:].strip())
             continue
 
-        # Key-value pair
-        if ': ' in line:
+        # Key-value pair. Top level only: an indented `key: value` belongs to a
+        # nested block (ADR-056's `group`, whose `version` is the roster's) and
+        # must not overwrite the top-level key of the same name.
+        if ': ' in line and not line.startswith(' '):
             key, value = line.split(': ', 1)
             key = key.strip()
 
@@ -372,9 +430,13 @@ def parse_markdown_with_frontmatter(markdown_path: Path) -> Tuple[Dict[str, Any]
                     except ValueError:
                         frontmatter[key] = value
                 else:
-                    # Remove quotes if present
-                    if value.startswith('"') and value.endswith('"'):
-                        value = value[1:-1]
+                    # A double-quoted value is the writer's _quoted (JSON escapes are
+                    # YAML's): decode it, so a topic holding a quote reads back whole.
+                    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+                        try:
+                            value = json.loads(value)
+                        except json.JSONDecodeError:
+                            value = value[1:-1]
                     frontmatter[key] = value
 
                 current_key = key
@@ -389,6 +451,9 @@ def parse_markdown_with_frontmatter(markdown_path: Path) -> Tuple[Dict[str, Any]
                 if v.startswith('"') and v.endswith('"'):
                     v = v[1:-1]
                 frontmatter[current_key][k] = v
+
+    if pending is not None:
+        frontmatter[pending] = ''
 
     return frontmatter, markdown_content
 
@@ -409,10 +474,14 @@ def compute_content_hash(content: str) -> str:
 
 def verify_markdown_integrity(
     markdown_path: Path,
-    knowledge_dir: Optional[Path] = None
+    knowledge_dir: Optional[Path] = None,
+    log_success: bool = True
 ) -> Dict[str, Any]:
     """
     Verify markdown file integrity.
+
+    `log_success=False` keeps the per-signature DEBUG line out of the log; the
+    caller reads `signatures_valid` (signer -> True/False/None) and reports totals.
 
     Performs comprehensive integrity checks:
     1. Content hash (16-char SHA256) matches actual markdown body
@@ -437,7 +506,7 @@ def verify_markdown_integrity(
         }
     """
     if knowledge_dir is None:
-        knowledge_dir = DPC_HOME_DIR / "knowledge"
+        knowledge_dir = resolve_module_home(DPC_HOME_DIR, _INITIAL_DPC_HOME) / "knowledge"
 
     result = {
         'valid': True,
@@ -540,7 +609,8 @@ def verify_markdown_integrity(
 
         if signatures and commit_hash:
             for node_id, signature in signatures.items():
-                is_valid = CommitSigner.verify_signature(node_id, commit_hash, signature)
+                is_valid = CommitSigner.verify_signature(
+                    node_id, commit_hash, signature, log_success=log_success)
                 result['signatures_valid'][node_id] = is_valid
 
                 if is_valid is None:

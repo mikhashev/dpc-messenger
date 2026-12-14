@@ -3,11 +3,43 @@
 
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
-  import { sendCommand } from '$lib/coreService';
+  import { sendCommand, blockedNodeIds, firewallRulesUpdated, getMusicCapabilities } from '$lib/coreService';
+  import { unblockPeer } from '$lib/services/blockedPeers';
+  import type { CachedPeerRow } from '$lib/utils/cachedPeers';
   import AgentPermissionsPanel from './AgentPermissionsPanel.svelte';
   import InferenceSharingEditor from './InferenceSharingEditor.svelte';
   import type { ComputeRules } from './inferenceSharing';
+  import {
+    MUSIC_STEP_CHOICES,
+    adapterChoices,
+    linesToList,
+    musicRulesForForm,
+    peerWaitProblem,
+    toggleListed,
+    type MusicRules,
+  } from './musicSharing';
+  import type { MusicCapabilities } from '$lib/utils/musicCreate';
   import { confirmAsync } from '$lib/utils/dialog';
+  import { logAction } from '$lib/utils/actionLog';
+  import { PROVED_CONNECTION_ALLOW_VALUES, provedConnectionEntry, setProvedConnectionRule } from '$lib/fileTransferPermission';
+  import { rememberedEntryLine, withCurrentRemembered, type RememberedEntry } from '$lib/extractionConsent';
+  import {
+    NODE_OWN_NODE_GROUP_HINT,
+    copyWithoutOwnNodeGroup,
+    nodeOwnNodeGroup,
+    ownNodeGroupClearedNotice,
+    withNodeOwnNodeGroup,
+    withoutRemovedOwnNodeGroup,
+  } from '$lib/utils/ownNodeGroup';
+  import {
+    FIREWALL_WINDOW,
+    centredRect,
+    clampRect,
+    parseWindowState,
+    resizeRect,
+    saveWindowState,
+    type WindowRect,
+  } from '$lib/utils/windowGeometry';
 
   export let open: boolean = false;
 
@@ -32,6 +64,8 @@
       send_to_nodes?: string[];
       send_to_groups?: string[];
     };
+    // ADR-054: which music steps a peer may run on this node's engines. Absent = off.
+    music?: MusicRules;
     dpc_agent?: {
       _comment?: string;
       enabled: boolean;
@@ -49,6 +83,12 @@
       history?: {
         preserve_on_reset: boolean;
         max_archived_sessions: number;
+        archive_include_groups?: boolean;
+      };
+      // ADR-056: true when absent; the owner's turns read the agent's groups' knowledge.
+      memory?: {
+        include_group_knowledge?: boolean;
+        [key: string]: unknown;
       };
     };
     agent_profiles?: Record<string, {
@@ -67,10 +107,17 @@
       history?: {
         preserve_on_reset: boolean;
         max_archived_sessions: number;
+        archive_include_groups?: boolean;
+      };
+      // ADR-056: true when absent; the owner's turns read the agent's groups' knowledge.
+      memory?: {
+        include_group_knowledge?: boolean;
+        [key: string]: unknown;
       };
     }>;
     file_transfer?: {
       _comment?: string;
+      proved_connection?: Record<string, any>;
       groups?: Record<string, any>;
       nodes?: Record<string, any>;
     };
@@ -87,6 +134,10 @@
       events: Record<string, boolean>;
     };
     nodes?: Record<string, Record<string, string>>;
+    // Node ids refused at the door; owned by block_peer / unblock_peer, not by Save.
+    blocked_nodes?: string[];
+    // Extract Knowledge targets the owner chose "Don't ask again" for (backend CONSENT_TARGET_FIELDS).
+    knowledge_extraction?: { send_without_asking?: RememberedEntry[] };
     groups?: Record<string, Record<string, string>>;
     ai_scopes?: Record<string, Record<string, string>>;
     device_sharing?: Record<string, Record<string, string>>;
@@ -127,7 +178,7 @@
   }
 
   let rules: FirewallRules | null = null;
-  let selectedTab: 'hub' | 'groups' | 'file-groups' | 'ai-scopes' | 'device-sharing' | 'compute' | 'file-transfer' | 'image-transfer' | 'notifications' | 'dpc-agent' | 'agent-profiles' | 'peers' = 'hub';
+  let selectedTab: 'hub' | 'groups' | 'file-groups' | 'ai-scopes' | 'device-sharing' | 'compute' | 'file-transfer' | 'image-transfer' | 'notifications' | 'dpc-agent' | 'agent-profiles' | 'peers' | 'blocked' | 'knowledge-extraction' = 'hub';
   let editMode: boolean = false;
   let editedRules: FirewallRules | null = null;
   let isSaving: boolean = false;
@@ -141,6 +192,8 @@
   // Node Groups tab
   let addingGroupInline: boolean = false;
   let newGroupNameInput: string = '';
+  // Shown when deleting a group cleared the node's own node group (ADR-048 Amendment 2).
+  let ownNodeGroupNotice: string = '';
   let addingNodeToGroupName: string | null = null;
   let newNodeIdInput: string = '';
   // File Groups tab
@@ -179,6 +232,89 @@
   let transcriptionAllowedModelsText: string = '';
   let transcriptionSendToNodesText: string = '';
   let transcriptionSendToGroupsText: string = '';
+
+  // Music sharing (ADR-054): the same textarea pattern, plus this node's adapter names from the
+  // music capability report (null until it is read, or when the core cannot answer).
+  let musicAllowNodesText: string = '';
+  let musicAllowGroupsText: string = '';
+  let musicAdaptersText: string = '';
+  let musicCaps: MusicCapabilities | null = null;
+
+  // Blocked tab: names for the blocked ids come from the known-peers cache, the same
+  // `list_cached_peers` the sidebar reads. The list itself is the `blockedNodeIds` store.
+  let blockedNames: Record<string, string> = {};
+  let blockedNamesLoaded: boolean = false;
+  let unblockingId: string | null = null;
+  let unblockError: string = '';
+
+  $: if (open && (selectedTab === 'blocked' || selectedTab === 'knowledge-extraction') && !blockedNamesLoaded) {
+    loadBlockedNames();
+  }
+  $: if (!open) {
+    blockedNamesLoaded = false;
+    unblockError = '';
+  }
+
+  async function loadBlockedNames() {
+    blockedNamesLoaded = true;
+    try {
+      const result = await sendCommand('list_cached_peers', {});
+      if (result?.status === 'success' && Array.isArray(result.peers)) {
+        const names: Record<string, string> = {};
+        for (const row of result.peers as CachedPeerRow[]) {
+          const name = (row.display_name ?? '').trim();
+          if (name) names[row.node_id] = name;
+        }
+        blockedNames = names;
+      }
+    } catch (error) {
+      console.error('Error loading cached peers for the Blocked tab:', error);
+    }
+  }
+
+  // Knowledge Extraction tab: a remembered yes is removed in the edit session and goes with
+  // Save. Save sends the list on disk minus these, so a yes remembered meanwhile survives.
+  let removedRemembered: RememberedEntry[] = [];
+
+  function removeRemembered(index: number) {
+    const list = editedRules?.knowledge_extraction?.send_without_asking;
+    if (!editedRules || !list) return;
+    const [gone] = list.splice(index, 1);
+    if (gone) removedRemembered = [...removedRemembered, gone];
+    editedRules = editedRules; // trigger reactivity
+  }
+
+  // Unblock acts at once through unblock_peer; it is not part of Save. The backend
+  // answers with a firewall_rules_updated broadcast that updates the store, and the
+  // local copies are trimmed too so a later Save does not write the id back.
+  async function unblock(nodeId: string) {
+    unblockingId = nodeId;
+    unblockError = '';
+    try {
+      const result = await unblockPeer(nodeId, sendCommand);
+      if (result?.status === 'success') {
+        if (rules?.blocked_nodes) rules.blocked_nodes = rules.blocked_nodes.filter(id => id !== nodeId);
+        if (editedRules?.blocked_nodes) editedRules.blocked_nodes = editedRules.blocked_nodes.filter(id => id !== nodeId);
+        rules = rules;
+      } else {
+        unblockError = result?.message || 'Unblock failed';
+      }
+    } catch (error) {
+      unblockError = `Unblock failed: ${error}`;
+    }
+    unblockingId = null;
+  }
+
+  // A block or unblock rewrites the rules file (it deletes the rules that name the
+  // node), so the copy shown here is read again unless the user is mid-edit. The guard
+  // keeps the store's first value, which arrives before any change, from asking.
+  let seenRulesEvent = false;
+  $: onRulesEvent($firewallRulesUpdated);
+
+  function onRulesEvent(event: unknown) {
+    if (!seenRulesEvent) { seenRulesEvent = true; return; }
+    if (event && open && rules && !editMode) loadRules();
+  }
 
   // Load rules when modal opens
   $: if (open && !rules) {
@@ -236,6 +372,26 @@
     transcriptionSendToGroupsText = (editedRules.transcription.send_to_groups ?? []).join('\n');
   }
 
+  // Sync music string variables with arrays when entering edit mode
+  $: if (editMode && editedRules?.music) {
+    musicAllowNodesText = editedRules.music.allow_nodes.join('\n');
+    musicAllowGroupsText = editedRules.music.allow_groups.join('\n');
+    musicAdaptersText = editedRules.music.adapters.join('\n');
+  }
+
+  // A rules file without `music` shows as off; editing it starts from the defaults.
+  $: musicView = musicRulesForForm(displayRules?.music);
+  $: musicAdapters = adapterChoices(musicCaps, musicView.adapters);
+
+  async function loadMusicCaps() {
+    try {
+      const answer = await getMusicCapabilities();
+      musicCaps = answer.ok ? (answer.data.capabilities ?? null) : null;
+    } catch {
+      musicCaps = null;
+    }
+  }
+
   async function loadRules() {
     try {
       const result = await sendCommand('get_firewall_rules', {});
@@ -253,6 +409,8 @@
   function startEditing() {
     if (!rules) return;
     editMode = true;
+    removedRemembered = [];
+    ownNodeGroupNotice = '';
     // Deep copy the rules for editing
     editedRules = JSON.parse(JSON.stringify(rules));
 
@@ -264,14 +422,21 @@
       editedRules.transcription.send_to_groups ??= [];
     }
 
+    // An absent `music` section starts from its defaults (off); a present one keeps every key.
+    if (editedRules) {
+      editedRules.music = musicRulesForForm(editedRules.music);
+    }
+    loadMusicCaps();
+
     // Initialize agent_profiles if missing (Phase 4)
     if (editedRules && !editedRules.agent_profiles) {
       editedRules.agent_profiles = {
         default: {
           enabled: true,
-          personal_context_access: true,
-          device_context_access: true,
-          human_knowledge_access: true,
+          // The backend's defaults for a file without these keys: default-deny.
+          personal_context_access: false,
+          device_context_access: false,
+          human_knowledge_access: false,
           tools: {
             read_file: true,
             write_file: false,
@@ -289,6 +454,8 @@
   function cancelEditing() {
     editMode = false;
     editedRules = null;
+    removedRemembered = [];
+    ownNodeGroupNotice = '';
     saveMessage = '';
     saveMessageType = '';
     saveErrors = [];
@@ -303,9 +470,23 @@
     saveMessageType = '';
     saveErrors = [];
 
+    // The block list changes through block_peer / unblock_peer; Save must carry the
+    // current list, not the copy this edit session started from.
+    editedRules.blocked_nodes = [...$blockedNodeIds];
+
     try {
+      // The remembered Extract Knowledge list is written by the question too, so
+      // it is read again here and only this session's removals are applied.
+      const payload = await withCurrentRemembered(editedRules, removedRemembered, sendCommand);
+      if (!payload) {
+        saveMessage = 'Could not read the current rules before saving, so nothing was saved. Try again.';
+        saveMessageType = 'error';
+        return;
+      }
+      editedRules = payload;
+
       const result = await sendCommand('save_firewall_rules', {
-        rules_dict: editedRules
+        rules_dict: payload
       });
 
       if (result.status === 'success') {
@@ -318,6 +499,8 @@
         // Exit edit mode immediately (so close button works correctly)
         editMode = false;
         editedRules = null;
+        removedRemembered = [];
+        ownNodeGroupNotice = '';
 
         // Clear success message after short delay
         setTimeout(() => {
@@ -349,6 +532,7 @@
     editMode = false;
     editedRules = null;
     rules = null;
+    ownNodeGroupNotice = '';
     dispatch('close');
   }
 
@@ -364,6 +548,8 @@
 
   // Get the rules to display (edited or original)
   $: displayRules = editMode && editedRules ? editedRules : rules;
+  // File Transfer tab: the direct-connection entry, or the default while the file has none
+  $: proved = provedConnectionEntry(displayRules);
 
   // Helper functions for editing
   function addNodeGroup() {
@@ -400,7 +586,20 @@
   function removeNodeGroup(groupName: string) {
     if (!editedRules || !editedRules.node_groups) return;
     delete editedRules.node_groups[groupName];
-    editedRules = editedRules;  // Trigger Svelte reactivity
+    // A save must not name a missing group: own_node_group values naming it are cleared.
+    const after = withoutRemovedOwnNodeGroup(editedRules, groupName);
+    editedRules = after.rules;  // Trigger Svelte reactivity
+    const names = after.agents.map((id) => agents.find((a) => a.agent_id === id)?.name || id);
+    if (after.cleared || names.length) {
+      ownNodeGroupNotice = ownNodeGroupClearedNotice(groupName, after.cleared, names);
+    }
+  }
+
+  // "These are my own nodes": one group, or none ("").
+  function chooseNodeOwnNodeGroup(groupName: string) {
+    if (!editedRules) return;
+    editedRules = withNodeOwnNodeGroup(editedRules, groupName);
+    ownNodeGroupNotice = '';
   }
 
   function addNodeToGroup(groupName: string) {
@@ -587,9 +786,9 @@
     // Create new profile with default settings (copy from dpc_agent defaults)
     const defaultSettings = editedRules.dpc_agent || {
       enabled: true,
-      personal_context_access: true,
-      device_context_access: true,
-      human_knowledge_access: true,
+      personal_context_access: false,
+      device_context_access: false,
+      human_knowledge_access: false,
       tools: {
         read_file: true,
         write_file: false,
@@ -600,9 +799,9 @@
 
     editedRules.agent_profiles[profileName] = {
       enabled: true,
-      personal_context_access: defaultSettings.personal_context_access,
-      device_context_access: defaultSettings.device_context_access,
-      human_knowledge_access: defaultSettings.human_knowledge_access ?? true,
+      personal_context_access: defaultSettings.personal_context_access ?? false,
+      device_context_access: defaultSettings.device_context_access ?? false,
+      human_knowledge_access: defaultSettings.human_knowledge_access ?? false,
       tools: { ...(defaultSettings.tools || {}) },
       sandbox_extensions: {
         read_only: [],
@@ -696,15 +895,15 @@
       editedRules.agent_profiles = {};
     }
 
-    // Deep copy from dpc_agent
-    editedRules.agent_profiles[selectedAgentId] = JSON.parse(
-      JSON.stringify(editedRules.dpc_agent || {
+    // Deep copy from dpc_agent, without the node's own node group: the agent keeps taking it.
+    editedRules.agent_profiles[selectedAgentId] = copyWithoutOwnNodeGroup(
+      editedRules.dpc_agent || {
         enabled: true,
-        personal_context_access: true,
-        device_context_access: true,
-        human_knowledge_access: true,
+        personal_context_access: false,
+        device_context_access: false,
+        human_knowledge_access: false,
         tools: { read_file: true, write_file: false, list_dir: true, update_scratchpad: true, browse_page: true, search_web: true },
-      })
+      }
     );
     editedRules = editedRules;  // Trigger reactivity
   }
@@ -971,17 +1170,88 @@
     newFileTransferNodeIdInput = '';
   }
 
+  function setProvedRule(key: string, value: any) {
+    setProvedConnectionRule(editedRules, key, value);
+    editedRules = editedRules;  // Trigger Svelte reactivity
+  }
+
   function removeFileTransferNode(nodeId: string) {
     if (!editedRules?.file_transfer?.nodes) return;
     delete editedRules.file_transfer.nodes[nodeId];
     editedRules = editedRules;  // Trigger Svelte reactivity
   }
+
+  // The window: it opens centred with the stylesheet's box, and once the person has
+  // pulled its corner only the size is remembered, not the place. Until then the box
+  // stays null and the stylesheet alone says where the window is.
+  const limits = FIREWALL_WINDOW.limits;
+  let box: WindowRect | null = null;
+  let placed = false;
+  let gesture: { px: number; py: number; start: WindowRect } | null = null;
+  let modalEl: HTMLDivElement;
+
+  const viewport = () => ({ width: window.innerWidth, height: window.innerHeight });
+  function storage(): Storage | null {
+    try {
+      return window.localStorage;
+    } catch {
+      return null;
+    }
+  }
+
+  // Each opening takes the remembered size, centred in the viewport as it is now;
+  // nothing remembered leaves the stylesheet's box exactly as it was.
+  $: if (open && rules) {
+    if (!placed) {
+      const stored = parseWindowState(storage()?.getItem(FIREWALL_WINDOW.key));
+      box = stored ? centredRect(clampRect(stored.rect, viewport(), false, limits), viewport()) : null;
+      placed = true;
+    }
+  } else {
+    placed = false;
+  }
+
+  function beginResize(e: PointerEvent) {
+    if (e.button !== 0) return;
+    const r = modalEl.getBoundingClientRect();
+    box = { x: r.left, y: r.top, width: r.width, height: r.height };
+    gesture = { px: e.clientX, py: e.clientY, start: box };
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    e.preventDefault();
+  }
+
+  function moveResize(e: PointerEvent) {
+    if (!gesture) return;
+    box = resizeRect(gesture.start, e.clientX - gesture.px, e.clientY - gesture.py, viewport(), limits);
+  }
+
+  function endResize(e: PointerEvent) {
+    if (!gesture) return;
+    gesture = null;
+    const el = e.currentTarget as HTMLElement;
+    if (el.hasPointerCapture?.(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    if (box) saveWindowState(storage(), { rect: box, minimised: false }, FIREWALL_WINDOW);
+  }
+
+  function refit() {
+    if (open && box) box = clampRect(box, viewport(), false, limits);
+  }
 </script>
+
+<svelte:window on:resize={refit} />
 
 {#if open && rules}
   <!-- svelte-ignore a11y-no-static-element-interactions -->
   <div class="modal-overlay" on:keydown={handleKeydown} role="presentation">
-    <div class="modal" role="dialog" aria-labelledby="firewall-dialog-title" tabindex="-1">
+    <div
+      class="modal"
+      class:sized={box !== null}
+      role="dialog"
+      aria-labelledby="firewall-dialog-title"
+      tabindex="-1"
+      bind:this={modalEl}
+      style={box ? `left: ${box.x}px; top: ${box.y}px; width: ${box.width}px; height: ${box.height}px` : ''}
+    >
       <div class="modal-header">
         <h2 id="firewall-dialog-title">Firewall Access Control</h2>
         <div class="header-actions">
@@ -1080,6 +1350,20 @@
         >
           Peer Permissions
         </button>
+        <button
+          class="tab"
+          class:active={selectedTab === 'blocked'}
+          on:click={() => selectedTab = 'blocked'}
+        >
+          Blocked
+        </button>
+        <button
+          class="tab"
+          class:active={selectedTab === 'knowledge-extraction'}
+          on:click={() => selectedTab = 'knowledge-extraction'}
+        >
+          Knowledge Extraction
+        </button>
       </div>
 
       <div class="modal-body">
@@ -1142,6 +1426,23 @@
               {/if}
             {/if}
 
+            <!-- ADR-048 Amendment 2: the node's own node group, dpc_agent.memory.own_node_group. -->
+            <div class="own-node-group-choice">
+              <label>
+                <input
+                  type="radio"
+                  name="node-own-node-group"
+                  checked={!nodeOwnNodeGroup(displayRules)}
+                  disabled={!editMode}
+                  on:change={() => chooseNodeOwnNodeGroup('')}
+                />
+                <span>None of these are my own nodes</span>
+              </label>
+              {#if ownNodeGroupNotice}
+                <p class="own-node-group-notice">{ownNodeGroupNotice}</p>
+              {/if}
+            </div>
+
             <div class="groups-list">
               {#if displayRules?.node_groups}
                 {#each Object.entries(displayRules.node_groups) as [groupName, nodeList]}
@@ -1152,6 +1453,21 @@
                         <button class="btn-icon" class:hidden={!editMode} on:click={() => removeNodeGroup(groupName)}>
                           🗑️
                         </button>
+                      </div>
+                      <div class="own-node-group-choice">
+                        <label>
+                          <input
+                            type="radio"
+                            name="node-own-node-group"
+                            checked={nodeOwnNodeGroup(displayRules) === groupName}
+                            disabled={!editMode}
+                            on:change={() => chooseNodeOwnNodeGroup(groupName)}
+                          />
+                          <span>These are my own nodes</span>
+                        </label>
+                        {#if nodeOwnNodeGroup(displayRules) === groupName}
+                          <p class="help-text-small">{NODE_OWN_NODE_GROUP_HINT}</p>
+                        {/if}
                       </div>
 
                       <div class="node-list">
@@ -1467,6 +1783,202 @@
             {/if}
           </div>
 
+          <!-- (8) Music Sharing: block eight of the same tab (ADR-054). An absent
+               `music` section reads as off; editing writes it with the defaults. -->
+          <div class="section subsection">
+            <h4>8. Music Sharing (remote music engines)</h4>
+            <p class="help-text">Allow peers to run music steps on this node's engines. The lists below are the consent: no question is asked per call. A blocked node is refused whatever they say.</p>
+
+            <div class="compute-settings">
+              <div class="setting-item">
+                <label>
+                  {#if editMode && editedRules && editedRules.music}
+                    <input id="music-enabled" name="music-enabled" type="checkbox" bind:checked={editedRules.music.enabled} />
+                  {:else}
+                    <input id="music-enabled-display" name="music-enabled-display" type="checkbox" checked={musicView.enabled} disabled />
+                  {/if}
+                  <strong>Enable Music Sharing</strong>
+                </label>
+              </div>
+
+              {#if musicView.enabled}
+                <div class="subsection">
+                  <h4>Allowed Nodes</h4>
+                  {#if editMode && editedRules && editedRules.music}
+                    <textarea
+                      id="music-allow-nodes"
+                      name="music-allow-nodes"
+                      class="edit-textarea"
+                      rows="3"
+                      placeholder="Enter node IDs (one per line)"
+                      bind:value={musicAllowNodesText}
+                      on:blur={() => {
+                        if (editedRules?.music) {
+                          editedRules.music.allow_nodes = linesToList(musicAllowNodesText);
+                          musicAllowNodesText = editedRules.music.allow_nodes.join('\n');
+                        }
+                      }}
+                    ></textarea>
+                  {:else}
+                    <div class="tags">
+                      {#each musicView.allow_nodes as nodeId}
+                        <span class="tag">{nodeId}</span>
+                      {:else}
+                        <span class="empty-small">No specific nodes allowed</span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+
+                <div class="subsection">
+                  <h4>Allowed Groups</h4>
+                  {#if editMode && editedRules && editedRules.music}
+                    <textarea
+                      id="music-allow-groups"
+                      name="music-allow-groups"
+                      class="edit-textarea"
+                      rows="3"
+                      placeholder="Enter group names (one per line)"
+                      bind:value={musicAllowGroupsText}
+                      on:blur={() => {
+                        if (editedRules?.music) {
+                          editedRules.music.allow_groups = linesToList(musicAllowGroupsText);
+                          musicAllowGroupsText = editedRules.music.allow_groups.join('\n');
+                        }
+                      }}
+                    ></textarea>
+                  {:else}
+                    <div class="tags">
+                      {#each musicView.allow_groups as groupName}
+                        <span class="tag">{groupName}</span>
+                      {:else}
+                        <span class="empty-small">No groups allowed</span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+
+                <div class="subsection">
+                  <h4>Shared Steps</h4>
+                  <p class="help-text">Empty means none. Only <code>yue2.synth</code> runs on another node in this version; the others are reported to peers but cannot be called yet.</p>
+                  {#each MUSIC_STEP_CHOICES as step (step.name)}
+                    <div class="setting-item">
+                      <label>
+                        <input
+                          id={`music-step-${step.name}`}
+                          name={`music-step-${step.name}`}
+                          type="checkbox"
+                          checked={musicView.steps.includes(step.name)}
+                          disabled={!(editMode && editedRules && editedRules.music)}
+                          on:change={(e) => {
+                            if (editedRules?.music) {
+                              editedRules.music.steps = toggleListed(editedRules.music.steps, step.name, e.currentTarget.checked);
+                            }
+                          }}
+                        />
+                        <code>{step.name}</code> - {step.meaning}{step.remote ? ' (runs on another node now)' : ' (not callable yet)'}
+                      </label>
+                    </div>
+                  {/each}
+                </div>
+
+                <div class="subsection">
+                  <h4>Shared Adapters</h4>
+                  <p class="help-text">YuE2 adapters a peer may use. Empty means none. Voice adapters are for local listening only and stay unshared until ticked here.</p>
+                  {#if musicAdapters.reported}
+                    <h5>Instrumental adapter</h5>
+                    {#each musicAdapters.instrumental as adapter (adapter.name)}
+                      <div class="setting-item">
+                        <label>
+                          <input
+                            id={`music-adapter-${adapter.name}`}
+                            name={`music-adapter-${adapter.name}`}
+                            type="checkbox"
+                            checked={adapter.listed}
+                            disabled={!(editMode && editedRules && editedRules.music)}
+                            on:change={(e) => {
+                              if (editedRules?.music) {
+                                editedRules.music.adapters = toggleListed(editedRules.music.adapters, adapter.name, e.currentTarget.checked);
+                              }
+                            }}
+                          />
+                          {adapter.name}
+                        </label>
+                      </div>
+                    {:else}
+                      <span class="empty-small">This node has no instrumental adapter</span>
+                    {/each}
+                    <h5>Voice adapters (for local listening only)</h5>
+                    {#each musicAdapters.voice as adapter (adapter.name)}
+                      <div class="setting-item">
+                        <label>
+                          <input
+                            id={`music-adapter-${adapter.name}`}
+                            name={`music-adapter-${adapter.name}`}
+                            type="checkbox"
+                            checked={adapter.listed}
+                            disabled={!(editMode && editedRules && editedRules.music)}
+                            on:change={(e) => {
+                              if (editedRules?.music) {
+                                editedRules.music.adapters = toggleListed(editedRules.music.adapters, adapter.name, e.currentTarget.checked);
+                              }
+                            }}
+                          />
+                          {adapter.name}
+                        </label>
+                      </div>
+                    {:else}
+                      <span class="empty-small">This node has no voice adapters</span>
+                    {/each}
+                  {:else if editMode && editedRules && editedRules.music}
+                    <textarea
+                      id="music-adapters"
+                      name="music-adapters"
+                      class="edit-textarea"
+                      rows="3"
+                      placeholder="Enter adapter names (one per line); this node's adapter list is not available"
+                      bind:value={musicAdaptersText}
+                      on:blur={() => {
+                        if (editedRules?.music) {
+                          editedRules.music.adapters = linesToList(musicAdaptersText);
+                          musicAdaptersText = editedRules.music.adapters.join('\n');
+                        }
+                      }}
+                    ></textarea>
+                  {:else}
+                    <div class="tags">
+                      {#each musicView.adapters as name}
+                        <span class="tag">{name}</span>
+                      {:else}
+                        <span class="empty-small">No adapters shared</span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+
+                <div class="subsection">
+                  <h4>Longest Call</h4>
+                  <p class="help-text">Seconds one admitted call may run on this node's engines (default 1800).</p>
+                  {#if editMode && editedRules && editedRules.music}
+                    <input
+                      id="music-peer-wait-s"
+                      name="music-peer-wait-s"
+                      type="number"
+                      min="1"
+                      step="1"
+                      bind:value={editedRules.music.peer_wait_s}
+                    />
+                    {#if peerWaitProblem(editedRules.music.peer_wait_s)}
+                      <p class="help-text" role="alert">{peerWaitProblem(editedRules.music.peer_wait_s)}</p>
+                    {/if}
+                  {:else}
+                    <span>{musicView.peer_wait_s} s</span>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          </div>
+
         {:else if selectedTab === 'ai-scopes'}
           <div class="section">
             <h3>AI Scopes</h3>
@@ -1635,6 +2147,67 @@
           <div class="section">
             <h3>File Transfer Permissions</h3>
             <p class="help-text">Control who can send/receive files with you and set size/type limits.</p>
+
+            <!-- Peers on a direct connection: decides after node and group entries -->
+            <h4>Peers on a Direct Connection</h4>
+            <p class="help-text-small">
+              Direct means the peer proved the key of its node id over TLS, not that you know it, so by default it is asked about on its first offer like anyone else. Choose allow to let such peers send files, screenshots and voice messages under these limits without a question, or deny to refuse them; a node or group entry below wins over this. While it is set to ask, the limits are what "Always allow" writes into the node entry.
+            </p>
+            <div class="peer-card">
+              <div class="group-header">
+                <h5>Direct connection{proved.isDefault ? ' (default)' : ''}</h5>
+              </div>
+              <div class="subsection">
+                <div class="setting-item">
+                  <span><strong>File Transfer Allowed:</strong></span>
+                  {#if editMode && editedRules}
+                    <select value={proved.entry['file_transfer.allow'] || 'deny'} on:change={(e) => setProvedRule('file_transfer.allow', e.currentTarget.value)}>
+                      {#each PROVED_CONNECTION_ALLOW_VALUES as choice}
+                        <option value={choice}>{choice}</option>
+                      {/each}
+                    </select>
+                  {:else}
+                    <span class="value">{proved.entry['file_transfer.allow'] || 'deny'}</span>
+                  {/if}
+                </div>
+                <div class="setting-item">
+                  <span><strong>Max File Size (MB):</strong></span>
+                  {#if editMode && editedRules}
+                    <input
+                      type="number"
+                      min="1"
+                      max="10000"
+                      value={proved.entry['file_transfer.max_size_mb']}
+                      on:input={(e) => setProvedRule('file_transfer.max_size_mb', e.currentTarget.value === '' ? null : Number(e.currentTarget.value))}
+                      placeholder="No limit"
+                    />
+                  {:else}
+                    <span class="value">{proved.entry['file_transfer.max_size_mb'] || 'No limit'} {proved.entry['file_transfer.max_size_mb'] ? 'MB' : ''}</span>
+                  {/if}
+                </div>
+                <div class="setting-item">
+                  <span><strong>Allowed File Types:</strong></span>
+                  {#if editMode && editedRules}
+                    <textarea
+                      class="edit-textarea"
+                      rows="3"
+                      placeholder="Enter MIME types (one per line, e.g., image/*, application/pdf) or * for all"
+                      value={Array.isArray(proved.entry['file_transfer.allowed_mime_types']) ? proved.entry['file_transfer.allowed_mime_types'].join('\n') : '*'}
+                      on:input={(e) => {
+                        const types = e.currentTarget.value.split('\n').map((t) => t.trim()).filter((t) => t.length > 0);
+                        setProvedRule('file_transfer.allowed_mime_types', types.length > 0 ? types : ['*']);
+                      }}
+                    ></textarea>
+                  {:else}
+                    <div class="tags">
+                      {#each (Array.isArray(proved.entry['file_transfer.allowed_mime_types']) ? proved.entry['file_transfer.allowed_mime_types'] : ['*']) as mimeType}
+                        <span class="tag">{mimeType}</span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              </div>
+            </div>
 
             {#if displayRules?.file_transfer}
               <!-- Group Permissions Section -->
@@ -1812,7 +2385,7 @@
 
             {#if !editMode}
               <div class="info-box">
-                <strong>Info:</strong> File transfer permissions control who can send you files and what types/sizes are allowed. Supports per-node and per-group settings with MIME type wildcards (e.g., "image/*", "application/pdf"). Use Edit mode to modify permissions.
+                <strong>Info:</strong> File transfer permissions control who can send you files and what types/sizes are allowed. The first that names the sender decides: its node entry, then its first group with an entry, then the direct-connection entry (ask unless you change it); anyone else is asked on their first offer, and "Always allow" there adds a node entry. MIME type wildcards are supported (e.g., "image/*", "application/pdf"). Use Edit mode to modify permissions.
               </div>
             {/if}
           </div>
@@ -1922,7 +2495,7 @@
                     <strong>Save Screenshots to Disk</strong>
                   </label>
                 </div>
-                <p class="help-text-small">When disabled (default), screenshots are sent/received but not permanently saved. Only thumbnails are kept for display.</p>
+                <p class="help-text-small">Enabled by default. When disabled, screenshots are sent and received but not kept on disk, and the chat may show no preview of them.</p>
               </div>
             {:else}
               <p class="empty">Image transfer settings not configured.</p>
@@ -1930,7 +2503,7 @@
 
             {#if !editMode}
               <div class="info-box" style="margin-top: 1.5rem;">
-                <strong>Info:</strong> Image transfer settings control screenshot/image sharing behavior in P2P chats. Auto-accept threshold determines which images are displayed inline vs. requiring user approval. When "Save Screenshots to Disk" is disabled, images are transmitted but not stored permanently (privacy-conscious default).
+                <strong>Info:</strong> Image transfer settings control screenshot/image sharing behavior in P2P chats. Auto-accept threshold determines which images are displayed inline vs. requiring user approval. When "Save Screenshots to Disk" is disabled, images are transmitted but not stored permanently.
               </div>
             {/if}
           </div>
@@ -1943,9 +2516,10 @@
             <div class="permission-request" style="margin: 1rem 0;">
               <button
                 class="btn btn-edit"
-                on:click={async () => {
+                on:click={async (e) => {
                   const { requestNotificationPermission } = await import('$lib/notificationService');
                   const granted = await requestNotificationPermission();
+                  logAction('request_notification_permission', 'os_notifications', e, granted ? 'granted' : 'denied');
                   if (granted) {
                     alert('Notification permission granted!');
                   } else {
@@ -2031,13 +2605,21 @@
           </div>
 
         {:else if selectedTab === 'dpc-agent'}
+          <!-- Node-wide, not per agent: [agent_chat] cc_display_name (key name is historical) -->
           <div class="section">
-            <h3>DPC Agent Permissions</h3>
-            <p class="help-text">Control what the embedded AI agent can access and which tools it can use.</p>
-
-            <!-- CC Display Name Setting -->
+            <h3>External agents</h3>
+            <p class="help-text">
+              Name an external agent (Claude Code, ZCode or another harness) goes by in this node's
+              1:1 agent chats when its bridge passes no <code>--as</code>, and in groups where this
+              node registered no tag. Setup:
+              <a
+                href="https://github.com/mikhashev/dpc-messenger/blob/main/docs/agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md#which-name-it-answers-to"
+                target="_blank"
+                rel="noopener noreferrer"
+              >External Agent Integration Guide</a>.
+            </p>
             <div style="background: var(--bg-secondary); padding: 1rem; border-radius: 8px; margin-bottom: 1.5rem; display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;">
-              <label for="cc-display-name" style="font-weight: 600; white-space: nowrap;">CC Display Name:</label>
+              <label for="cc-display-name" style="font-weight: 600; white-space: nowrap;">External agent name:</label>
               <input
                 id="cc-display-name"
                 type="text"
@@ -2047,11 +2629,15 @@
                 on:change={saveCcDisplayName}
                 on:keydown={(e) => { if (e.key === 'Enter') saveCcDisplayName(); }}
               />
-              <span style="color: var(--text-secondary); font-size: 0.85rem;">Name shown for Claude Code messages in agent chat</span>
               {#if ccDisplayNameSaved}
                 <span style="color: var(--success-color, #4caf50); font-size: 0.85rem;">Saved</span>
               {/if}
             </div>
+          </div>
+
+          <div class="section">
+            <h3>DPC Agent Permissions</h3>
+            <p class="help-text">Control what the embedded AI agent can access and which tools it can use.</p>
 
             <!-- Agent Selector -->
             <div class="profile-selector" style="display: flex; gap: 1rem; align-items: center; margin-bottom: 1.5rem; flex-wrap: wrap; background: var(--bg-secondary); padding: 1rem; border-radius: 8px;">
@@ -2097,6 +2683,8 @@
               onResetToGlobal={selectedAgentId !== 'default' && !agentUsesInheritedSettings ? resetAgentToGlobal : undefined}
               archiveInfo={selectedAgentId !== 'default' ? archiveInfo : null}
               conversationId={selectedAgentId !== 'default' ? selectedAgentId : ''}
+              nodeGroups={(editMode ? editedRules : rules)?.node_groups ?? null}
+              globalMemory={selectedAgentId === 'default' ? null : ((editMode ? editedRules : rules)?.dpc_agent?.memory ?? null)}
             />
           </div>
         {:else if selectedTab === 'peers'}
@@ -2248,12 +2836,81 @@
               <p class="empty">No group permissions defined.</p>
             {/if}
           </div>
+
+        {:else if selectedTab === 'blocked'}
+          <div class="section">
+            <h3>Blocked</h3>
+            <p class="help-text">
+              Blocked nodes cannot connect. Unblock lets a node connect again; it does not put the
+              node back into groups or firewall rules, which blocking deleted. Unblock takes effect at
+              once and is not part of Save.
+            </p>
+            {#if unblockError}
+              <div class="save-message error">{unblockError}</div>
+            {/if}
+            {#if $blockedNodeIds.length > 0}
+              <div class="node-list">
+                {#each $blockedNodeIds as nodeId (nodeId)}
+                  <div class="node-item">
+                    <span>
+                      {#if blockedNames[nodeId]}<strong>{blockedNames[nodeId]}</strong>{/if}
+                      <code title={nodeId}>{nodeId}</code>
+                    </span>
+                    <button class="btn-small" disabled={unblockingId === nodeId} on:click={() => unblock(nodeId)}>
+                      {unblockingId === nodeId ? 'Unblocking...' : 'Unblock'}
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <p class="empty">No blocked nodes.</p>
+            {/if}
+          </div>
+
+        {:else if selectedTab === 'knowledge-extraction'}
+          <div class="section">
+            <h3>Knowledge Extraction</h3>
+            <p class="help-text">
+              Extract Knowledge asks before a conversation goes to a model that is not proven to run on
+              this machine. These are the models you chose "Don't ask again" for. A yes holds only
+              while the model's address, kind and place stay as they were; if any changes, the question
+              comes back. A yes for a peer holds for that model name on that peer. Remove a line in
+              edit mode, then Save.
+            </p>
+            {#if (displayRules?.knowledge_extraction?.send_without_asking ?? []).length > 0}
+              <div class="node-list">
+                {#each displayRules?.knowledge_extraction?.send_without_asking ?? [] as entry, index}
+                  {@const line = rememberedEntryLine(entry, entry.compute_host ? blockedNames[entry.compute_host] : null)}
+                  <div class="node-item">
+                    <span>
+                      <strong>{line.name}</strong>
+                      <code>{line.where}</code>
+                    </span>
+                    {#if editMode}
+                      <button class="btn-small" on:click={() => removeRemembered(index)}>Remove</button>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <p class="empty">Nothing is remembered: every model that is not on this machine asks.</p>
+            {/if}
+          </div>
         {/if}
       </div>
 
       <div class="modal-footer">
         <button class="btn btn-close" on:click={close}>Close</button>
       </div>
+      <div
+        class="resize-handle"
+        role="presentation"
+        title="Drag to resize"
+        on:pointerdown={beginResize}
+        on:pointermove={moveResize}
+        on:pointerup={endResize}
+        on:pointercancel={endResize}
+      ></div>
     </div>
   </div>
 {/if}
@@ -2274,6 +2931,7 @@
   }
 
   .modal {
+    position: relative;
     background: white;
     border-radius: 8px;
     width: 95%;
@@ -2282,6 +2940,14 @@
     display: flex;
     flex-direction: column;
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+  }
+
+  /* A box the person sized sits on the overlay (fixed, so left/top are viewport
+     coordinates) with its caps lifted; the resize gesture keeps it in view. */
+  .modal.sized {
+    position: absolute;
+    max-width: none;
+    max-height: none;
   }
 
   .modal-header {
@@ -2311,14 +2977,18 @@
     color: #333;
   }
 
+  /* The tabs outgrew one line at the default width and the last ones hung outside the window, so the row wraps. */
   .tabs {
     display: flex;
+    flex-wrap: wrap;
+    flex-shrink: 0;
     border-bottom: 2px solid #e0e0e0;
     background: #f9f9f9;
   }
 
   .tab {
-    flex: 1;
+    flex: 1 1 auto;
+    white-space: nowrap;
     padding: 0.75rem 1rem;
     border: none;
     background: none;
@@ -2342,6 +3012,18 @@
     padding: 1.5rem;
     overflow-y: auto;
     flex: 1;
+  }
+
+  .resize-handle {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 18px;
+    height: 18px;
+    cursor: nwse-resize;
+    touch-action: none;
+    background: linear-gradient(135deg, transparent 0 50%, #999 50% 56%, transparent 56% 70%, #999 70% 76%, transparent 76%);
+    border-bottom-right-radius: 8px;
   }
 
   .section {
@@ -2432,6 +3114,26 @@
   .group-header h4 {
     margin: 0;
     color: #333;
+  }
+
+  .own-node-group-choice {
+    margin-bottom: 0.75rem;
+  }
+
+  .own-node-group-choice label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    cursor: pointer;
+  }
+
+  .own-node-group-notice {
+    margin: 0.4rem 0 0;
+    padding: 0.5rem 0.75rem;
+    border-left: 4px solid #e0a800;
+    background: #fff8e1;
+    color: #6b4f00;
+    font-size: 0.85rem;
   }
 
   .node-list {

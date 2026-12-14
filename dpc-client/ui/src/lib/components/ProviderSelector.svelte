@@ -2,7 +2,10 @@
 <!-- Displays compute host, text provider, vision provider, and voice provider dropdowns for AI chats -->
 
 <script lang="ts">
-  import { menuSummary, priceLine, settingsLines, type MenuRow } from './peerMenu';
+  import { menuSummary, priceLine, settingsLines, vendorLine, type MenuRow } from './peerMenu';
+  import { visionFollowingText } from './agentVisionModel';
+  import { agentHostDisplay } from './agentComputeHost';
+  import { providerOptionText } from '$lib/utils/providerPlace';
 
   // Provider type definition: one row of PROVIDERS_RESPONSE (DPTP §3.5), which
   // since `ec686608` carries `tariff` and `settings` beside the capabilities.
@@ -52,7 +55,15 @@
     defaultProviders = null,
 
     // For agent chats with remote compute host: the LLM provider alias used by the agent
-    agentLlmProvider = ""
+    agentLlmProvider = "",
+
+    // An agent chat shows no model controls (see agentVisionModel.ts for where an
+    // image goes: the agent's model if it sees, else the global vision_provider).
+    isAgentChat = false,
+
+    // The agent chat's own `compute_host` (peer node_id; empty = this node). For
+    // an agent chat this, not the page-global selectedComputeHost, is the host.
+    agentComputeHost = "",
   }: {
     selectedComputeHost?: string;
     selectedTextProvider?: string;
@@ -66,14 +77,21 @@
     nodeStatus?: { peer_info?: PeerInfo[] } | null;
     defaultProviders?: DefaultProviders | null;
     agentLlmProvider?: string;
+    isAgentChat?: boolean;
+    agentComputeHost?: string;
   } = $props();
+
+  // The host the requests go to: an agent chat's stored compute_host, otherwise
+  // the dropdown's value.
+  const hostDisplay = $derived(() => agentHostDisplay(agentComputeHost, nodeStatus?.peer_info));
+  const effectiveComputeHost = $derived(() => isAgentChat ? hostDisplay().host : selectedComputeHost);
 
   // Merged provider lists (Phase 2: combines local + remote providers)
   // Phase 2.3: Add uniqueId to track provider source for remote vision routing
   const mergedProviders = $derived(() => {
     const local = (providersList || []).map(p => {
-      // Special display for dpc_agent: show underlying provider
-      let displayText = `${p.alias} (${p.model}) - local`;
+      // Labelled by where the model runs, not by which node calls it.
+      let displayText = providerOptionText(p, 'local');
       if (p.alias === 'dpc_agent') {
         if (agentLlmProvider) {
           // Show the actual LLM provider configured for this agent (local or remote)
@@ -91,15 +109,16 @@
       };
     });
 
-    if (selectedComputeHost === "local") {
+    const host = effectiveComputeHost();
+    if (host === "local") {
       return local;
     }
 
-    const remote = (peerProviders.get(selectedComputeHost) || []).map(p => ({
+    const remote = (peerProviders.get(host) || []).map(p => ({
       ...p,
       source: 'remote' as const,
-      displayText: `${p.alias} (${p.model}) - remote`,
-      uniqueId: `remote:${selectedComputeHost}:${p.alias}`  // Include node_id for routing
+      displayText: providerOptionText(p, 'remote'),
+      uniqueId: `remote:${host}:${p.alias}`  // Include node_id for routing
     }));
 
     return [...local, ...remote];
@@ -145,7 +164,7 @@
         selectedTextProvider = `local:${defaultProviders.default_provider}`;
       }
       if (!selectedVisionProvider) {
-        selectedVisionProvider = `local:${defaultProviders.vision_provider}`;
+        selectedVisionProvider = visionFollowingText(selectedTextProvider, mergedVisionProviders(), defaultProviders.vision_provider || '');
       }
       if (!selectedVoiceProvider && defaultProviders.voice_provider) {
         selectedVoiceProvider = `local:${defaultProviders.voice_provider}`;
@@ -154,7 +173,11 @@
   });
 </script>
 
-{#if isAIChat && providersList.length > 0}
+{#if isAIChat && isAgentChat}
+  <!-- An agent chat shows no model controls: the model, its level, host, Vision and
+       Voice are the agent's own, set in Agent Configuration (Mike, 2026-11-25: no
+       AI Host / Text / Vision / Voice selectors, and no read-only line either). -->
+{:else if isAIChat && providersList.length > 0}
   <!-- One flex item in the chat header, so the peer panel stacks under the
        dropdowns instead of competing with them for the row. -->
   <div class="provider-selector-block">
@@ -185,7 +208,12 @@
         <select
           id="text-provider-header"
           bind:value={selectedTextProvider}
-          onchange={(e) => onTextProviderChange?.((e.currentTarget as HTMLSelectElement).value)}
+          onchange={(e) => {
+            const chosen = (e.currentTarget as HTMLSelectElement).value;
+            // A text model that reads images takes them too; else the global default.
+            selectedVisionProvider = visionFollowingText(chosen, mergedVisionProviders(), defaultProviders?.vision_provider || '');
+            onTextProviderChange?.(chosen);
+          }}
         >
           {#each mergedTextProviders() as provider}
             <option value={provider.uniqueId}>
@@ -229,7 +257,13 @@
     {#if selectedPeerRow()}
       {@const row = selectedPeerRow()!}
       {@const price = priceLine(row.tariff)}
+      {@const vendor = vendorLine(row)}
       <div class="peer-menu">
+        <!-- Outside the collapse: where the prompt goes is not a detail
+             (Mike's call, 2026-09-28 — the peer door serves vendor aliases). -->
+        {#if vendor}
+          <p class="peer-menu-vendor">{vendor}</p>
+        {/if}
         <button
           type="button"
           class="peer-menu-summary"
@@ -329,6 +363,13 @@
     border-radius: 4px;
     background: #fafafa;
     font-size: 0.8rem;
+  }
+
+  .peer-menu-vendor {
+    margin: 0;
+    padding: 0.3rem 0.6rem 0;
+    color: #8d6e00;
+    font-weight: 600;
   }
 
   .peer-menu-summary {

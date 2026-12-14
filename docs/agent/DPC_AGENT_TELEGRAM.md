@@ -187,12 +187,21 @@ uv run python run_service.py
 | `telegram_enabled` | bool | Yes | Enable Telegram linking for this agent |
 | `telegram_chat_id` | string | Yes | Your Telegram chat ID (number) |
 | `telegram_linked_at` | string | Yes | ISO timestamp of when linking was created |
+| `telegram_burst_quiet_seconds` | number | No | How long the chat must stay quiet before messages you sent in a row reach the agent as one request (0 to 300, default 20; 0 sends each message at once). Set in the Telegram configuration dialog as "Join messages sent within (seconds)"; a changed value applies when the dialog is saved |
+| `telegram_owner_user_id` | string | No | Your own Telegram user id, digits only (the number @userinfobot shows). Your messages to the bot in a private chat with it count as yours and get the agent's memory (Active Recall and `memory_search`); in a group chat, and from anyone else, they do not. Empty: no Telegram turn gets the memory. Set in the dialog as "Your Telegram user ID (owner)"; Unlink clears it |
 
 ### Using the Telegram Bot
 
 #### Sending Messages to Agent
 
 Simply send any text message to the bot. The agent will process it and respond.
+
+Messages you send in a row are gathered into one request (a **burst**): the agent
+waits until the chat has been quiet for the agent's pause (20 seconds by default,
+set per agent in the Telegram configuration dialog) and answers them together, or
+at most three pauses after your first message if you never stop. A photo is always
+its own request. With the pause set to 0 each message goes at once, and only
+messages that arrive while the agent is busy are still sent together when it is free.
 
 **Examples:**
 - "What's the weather forecast?"
@@ -267,6 +276,21 @@ await send_user_message(
 
 - Uses main DPC Telegram bot (same bot for P2P + agents)
 - Only chat IDs in `allowed_chat_ids` can interact with agents
+- A chat ID says where a message was written, not who wrote it: anyone in an allowed
+  group writes under that group's ID. So the agent's memory answers a Telegram turn only
+  when every message in it came from `telegram_owner_user_id` in a private chat with the
+  bot; with no owner ID set, no Telegram turn gets it
+- The same goes for the inline buttons (knowledge vote, shell approval, queue approval):
+  they count only when `telegram_owner_user_id` presses them, in any allowed chat; with
+  no owner ID set, only a private chat with the presser counts, never a group. Anyone
+  else gets an alert and the message stays as it was (Mike's call, 2026-11-08)
+- With unified conversation on, only the owner's own turns (from `telegram_owner_user_id`
+  in a private chat) join the agent's conversation with the owner; any other Telegram turn
+  runs in that chat's own `telegram-<chat_id>` conversation and never sees the owner's
+  history. With no owner ID set, every Telegram turn goes there, the owner's too
+- A reply CC or a CC chain sends to Telegram goes to the chat the waking message came from
+  (recorded on it as `telegram_chat_id`), never to the first allowed chat; with no chat
+  recorded nothing is sent (Mike's call, 2026-11-08)
 - Each agent must have explicit `telegram_enabled = true`
 - Agent can only send to its linked `telegram_chat_id`
 - Messages are sent over Telegram's encrypted connection

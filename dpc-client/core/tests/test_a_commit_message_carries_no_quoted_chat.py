@@ -55,11 +55,47 @@ class TestWhatIsRefused:
         assert refusals == []
 
     def test_git_s_own_commentary_is_not_the_message(self):
-        """Everything below the scissors is stripped before the message is stored."""
-        refusals, _ = hook.check(
-            GOOD + "\n# Please enter the commit message\n# на русском\n"
-        )
+        """Git's own template (a trailing block of `#` lines) is not stored, in any language."""
+        template = ("\n# Please enter the commit message\n# на русском\n#\n"
+                    "# #12 is not a reference here\n# On branch dev\n")
+        refusals, _ = hook.check(GOOD + template)
         assert refusals == []
+        assert hook.chat_numbers(GOOD + template) == []
+
+    def test_a_hash_line_git_would_store_is_checked(self):
+        """With -m or -F git keeps a `#` line; only a block shaped like its template is dropped."""
+        refusals, _ = hook.check("fix: thing\n# на русском\n")
+        assert len(refusals) == 1
+        assert len(hook.chat_numbers("#112: do the thing\n")) == 1
+        assert len(hook.chat_numbers("fix: thing\n\n#112 discussion in the body\n")) == 1
+
+
+class TestABareChatNumberIsRefused:
+    """GitHub links `#N` to issue N of the public repository; ours are team chat numbers."""
+
+    def test_a_bare_chat_number_is_refused_in_subject_and_body(self):
+        assert len(hook.chat_numbers("fix: Zcode review #109\n\nMike, team chat #47.\n")) == 2
+
+    def test_team_chat_n_and_a_named_issue_pass(self):
+        text = ("fix: thing (team chat 109)\n\nFixes #12. See issue #7 and PR #8, pull request #9.\n"
+                "Closes #3; resolved #4.\n")
+        assert hook.chat_numbers(text) == []
+
+    def test_a_named_reference_with_a_colon_or_a_plural_passes(self):
+        assert hook.chat_numbers("fix: x\n\nFixes: #12\nCloses: #13\nSee issues #7 and PRs #8.\n") == []
+
+    def test_a_keyword_earlier_in_the_line_does_not_cover_a_later_number(self):
+        assert len(hook.chat_numbers("fix: issue tracker, see #12\n")) == 1
+
+    def test_a_hash_inside_a_word_an_entity_or_a_url_passes(self):
+        assert hook.chat_numbers("fix: C# 7, &#38; and https://x.org/a#12 and a##3\n") == []
+
+    def test_the_hook_exits_nonzero_on_a_bare_number(self, tmp_path):
+        message = tmp_path / "MSG"
+        message.write_text("fix: thing\n\nZcode's review, #440.\n", encoding="utf-8")
+        assert hook.main(["commit-msg", str(message)]) == 1
+        message.write_text("fix: thing\n\nZcode's review, team chat 440.\n", encoding="utf-8")
+        assert hook.main(["commit-msg", str(message)]) == 0
 
 
 class TestWhatOnlyWarns:

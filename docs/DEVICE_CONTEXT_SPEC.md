@@ -28,6 +28,10 @@ Device context enables:
 **On Windows:** `C:\Users\<username>\.dpc\device_context.json`
 **On Linux/Mac:** `/home/<username>/.dpc/device_context.json`
 
+## When It Is Refreshed
+
+Every client start collects the device context again, in the background, so the start does not wait for the probes. Until the new collection lands, everything that reads the device context (the AI prompt, peers' `REQUEST_DEVICE_CONTEXT`, the agent's `get_dpc_context`) gets the previous `device_context.json`; on a first run there is none until the first collection lands. The file is replaced in one step (a temp file and `os.replace`), so a reader never sees half of it. A collection that fails, or that the backend's stop overtakes, writes nothing and leaves the previous file in place.
+
 ---
 
 ## Schema Structure
@@ -75,6 +79,15 @@ Structured hardware specifications:
       "cuda_version": "12.2",       // NVIDIA only
       "compute_capability": "8.6"   // NVIDIA only
     },
+    "display": {                    // Linux only
+      "cards": [
+        {"card": "card0", "driver": "i915", "vendor": "intel",
+         "pci_vendor_id": "0x8086", "pci_device_id": "0x0162", "drives_display": true},
+        {"card": "card1", "driver": "nvidia", "vendor": "nvidia",
+         "pci_vendor_id": "0x10de", "pci_device_id": "0x2504", "drives_display": false}
+      ],
+      "nvidia_display_active": [false]  // nvidia-smi display_active per GPU; absent without nvidia-smi
+    },
     "storage": {
       "free_gb": 850.5,             // Exact measurement
       "total_gb": 2000.0,
@@ -89,6 +102,8 @@ Structured hardware specifications:
 **Privacy Tiers:**
 - **RAM Tiers:** 8GB, 16GB, 32GB, 64GB, 128GB, 256GB
 - **Storage Tiers:** <100GB, 100GB+, 500GB+, 1TB+, 5TB+
+
+**Display (Linux only):** `hardware.display` lists every DRM card under `/sys/class/drm` with its kernel driver, PCI ids and whether one of its connectors is connected (`drives_display`); it is present only when some card drives a display, and absent on Windows and macOS. The desktop shell reads it before it creates the window and renders the UI on the CPU when the display is on an Intel GPU while an NVIDIA GPU is present, or on an Intel GPU of generation 7.5 or older ([QUICK_START.md](../QUICK_START.md#linux)).
 
 ### Software Section
 
@@ -420,7 +435,7 @@ Device context is stored separately from `personal.json` and referenced via `met
 
 ## AI Prompt Integration
 
-When device context is included in AI prompts, it appears in a separate `<DEVICE_CONTEXT>` block with special instructions as a preamble:
+When device context is included in AI prompts, it appears in a separate `<DEVICE_CONTEXT>` block with special instructions as a preamble. This is the AI-chat path (the chat's context checkbox). Embedded agents never receive this block: since 2026-09-18 they read the file through the `get_dpc_context` tool when their Device Context Access switch allows.
 
 ```xml
 <DEVICE_CONTEXT source="local">
@@ -512,6 +527,33 @@ Device context sharing is controlled via `~/.dpc/privacy_rules.json`:
 
 ---
 
+## Collection Sources and Privacy
+
+*Moved from `CLAUDE.md` on 2026-11-15.*
+
+**Where the hardware fields come from:**
+- **NVIDIA GPUs**: full details via nvidia-smi (Windows/Linux/macOS)
+- **AMD GPUs**: rocm-smi (Linux)
+- **Apple GPUs**: Metal detection (macOS)
+- **Intel GPUs**: lspci parsing (Linux)
+
+**Privacy features:**
+- Both exact RAM (e.g. 23.95GB) and a privacy tier (32GB) are stored
+- Tool versions rounded to major.minor
+- No serial numbers, MAC addresses, or hostnames
+- A separate file, so it is easy to exclude from sharing
+- The firewall controls what gets shared
+
+**What it enables** (through `special_instructions`):
+- GPU-aware: "Your RTX 3060 (12GB VRAM) can run llama3:13b comfortably"
+- Driver-aware: "CUDA 12.8 detected - use PyTorch 2.5+ for compatibility"
+- Resource-aware: "You have 24GB RAM - can run 2 models simultaneously"
+- Platform-specific: "Windows 10 detected - use WSL2 for better Linux compatibility"
+- Inference-sharing: "Alice has RTX 4090 (24GB) - offload training to her GPU"
+- Privacy-aware: "Sharing only OS version and dev tools, hardware specs require explicit allow rules"
+
+---
+
 ## Version History
 
 ### v1.1 (2025-11-18)
@@ -575,6 +617,6 @@ See [device_context_example.json](../dpc-client/device_context_example.json) for
 ## Related Documentation
 
 - [Configuration Guide](CONFIGURATION.md) - Device collection settings
-- [Quick Start Guide](QUICK_START.md) - First-time setup
-- [CLAUDE.md](../CLAUDE.md) - Architecture overview
+- [Quick Start Guide](../QUICK_START.md) - First-time setup
+- [ARCHITECTURE.md](ARCHITECTURE.md) - Architecture overview
 - [PCM Specification](https://github.com/personal-context-manager) - Personal Context Model

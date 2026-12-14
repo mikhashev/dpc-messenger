@@ -8,6 +8,9 @@ use tauri::Manager;
 // Audio recording module (Linux workaround for getUserMedia)
 mod audio_recorder;
 
+// Linux: render the webview on the CPU when the display adapter calls for it
+mod webview_rendering;
+
 // File metadata helper for dynamic timeout calculation (v0.11.2+)
 #[tauri::command]
 fn get_file_metadata(path: String) -> Result<FileMetadata, String> {
@@ -50,6 +53,9 @@ struct FileMetadata {
 }
 
 fn main() {
+    // Before any thread and before the webview exists; nothing off Linux.
+    webview_rendering::apply();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())

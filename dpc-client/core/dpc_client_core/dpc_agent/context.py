@@ -19,10 +19,14 @@ Assembles LLM context from:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import pathlib
-from typing import Any, Dict, List, Optional, Tuple
+import re
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from typing import Any
 from .utils import (
@@ -30,19 +34,63 @@ from .utils import (
 )
 from .memory import Memory
 from .tool_ledger import is_outcome
+from ..providers.base import ModelNotCachedError
+from ..managers.llama_server_supervisor import (
+    TakenOutOfTheCardQueue,
+    a_card_borrow,
+    current_card_hold,
+    waiting_for_the_card_at_most,
+)
 
 log = logging.getLogger(__name__)
 
 FAISS_TOP_K = 10
 BM25_TOP_K = 10
+# How far a channel is searched past its quota to fill it with rows the turn may see:
+# ten rows of a closed group above the one of its own would otherwise empty the pool
+# (Zcode's review of ADR-056, 2026-12-09).
+VISIBLE_FETCH_CAP = 400
+
+
+def search_visible(search, k: int, visible=None, cap: int = VISIBLE_FETCH_CAP) -> list:
+    """`search(n)` -> [(meta, score)], kept to the rows `visible(meta)` admits, searched
+    again four times wider while fewer than `k` are kept and the channel had more to
+    give. Without `visible`, one search of `k`."""
+    results = search(k)
+    if visible is None:
+        return results
+    fetched = k
+    kept = [r for r in results if visible(r[0])]
+    while len(kept) < k and len(results) >= fetched and fetched < cap:
+        fetched = min(fetched * 4, cap)
+        results = search(fetched)
+        kept = [r for r in results if visible(r[0])]
+    return kept[:k]
 GRAPH_MAX_HOPS = 1
+
+# How long a turn waits for Active Recall before it goes on without hints. The loop
+# serves everyone else meanwhile; a run past the bound finishes in its worker and its
+# result is dropped. 120 s, the embedding child's own query limit: a cold bge-m3 child
+# took 9.5-9.8 s live on 2026-12-10 and one turn lost its hints at 10 s; waiting a
+# minute or more for them beats going without (Mike's call, 2026-12-10).
+_RECALL_WAIT_SEC = 120.0
+# Daemon workers, so a run that outlives its turn never holds the process exit; one
+# run per agent at a time, so a stuck run cannot pile more behind it.
+_RECALL_WORKERS = 2
+_recall_pool: Any = None
+_recall_running: set = set()
 
 _kg_cache: dict = {}
 
 
 def _get_knowledge_graph(agent_root: pathlib.Path):
-    """Cached KnowledgeGraph singleton per agent_root."""
-    key = str(agent_root)
+    """Cached KnowledgeGraph per agent_root and per thread.
+
+    Per thread because recall expands the graph in a worker thread, and a SQLite
+    connection is bound to the thread that opened it. Grafeo keeps one handle per
+    file (`_grafeo_instance_cache`), so every thread still reads the same store.
+    """
+    key = (str(agent_root), threading.get_ident())
     if key not in _kg_cache:
         try:
             from .knowledge_graph import KnowledgeGraph
@@ -101,11 +149,20 @@ def _build_user_content(task: Dict[str, Any]) -> Any:
     return parts
 
 
-def _deferred_tasks_digest(agent_root: pathlib.Path, *, limit: int = 5) -> Optional[List[Dict[str, Any]]]:
+# The prompt a turn with L5 closed reads in place of memory/system_prompt.md (ADR-049
+# Decision 7, the name by the review's consensus, 2026-12-09).
+SHARED_SYSTEM_PROMPT_FILE = "system_prompt.shared.md"
+
+
+def _deferred_tasks_digest(agent_root: pathlib.Path, *, limit: int = 5,
+                           only_conversation: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
     """Pending wake-ups this agent has queued for itself, newest deadline first.
 
     Reads the same file the task queue persists to, so a restart does not make
-    the agent forget what it is waiting on.
+    the agent forget what it is waiting on. `only_conversation`, on a turn that is not
+    the owner's, keeps the wake-ups that answer in that chat: the queue is one of the
+    stores that mix every chat (`state/`), and a 1:1 reminder reached a group's prompt
+    (Anti #69, Zcode #71).
     """
     try:
         path = agent_root / "state" / "task_queue.json"
@@ -119,6 +176,8 @@ def _deferred_tasks_digest(agent_root: pathlib.Path, *, limit: int = 5) -> Optio
     pending = [
         t for t in (data.get("tasks") or [])
         if isinstance(t, dict) and t.get("status") == "pending"
+        and (only_conversation is None
+             or (t.get("data") or {}).get("_reply_conversation_id") == only_conversation)
     ]
     if not pending:
         return None
@@ -138,18 +197,331 @@ def _deferred_tasks_digest(agent_root: pathlib.Path, *, limit: int = 5) -> Optio
     return digest
 
 
+def context_usage_ratio(session_state: Optional[Dict[str, Any]]) -> float:
+    """How full the window is, for sizing Active Recall; unmeasured reads the history floor.
+
+    `context_usage_percent` is None until a prompt has been measured in this chat
+    (a group's first turn after a restart). History alone is a lower bound on the
+    prompt, so it stands in rather than a 0 that would size recall for an empty window.
+    """
+    state = session_state or {}
+    measured = state.get("context_usage_percent")
+    if measured is None:
+        measured = state.get("history_usage_percent") or 0
+    return float(measured) / 100.0
+
+
+def _recall_queries(
+    task: Dict[str, Any],
+    conversation_history: Optional[List[Dict[str, Any]]],
+    session_state: Optional[Dict[str, Any]],
+    memory_system_enabled: bool,
+    active_recall_enabled: bool,
+) -> Optional[Tuple[str, str]]:
+    """Q1 and Q2 for this turn, or None when the turn gets no recall.
+
+    Everything that can refuse recall is asked here, before an index is opened or a
+    query encoded. The skip mode is one of them: it depends on the context usage
+    ratio alone, never on what a search would find.
+    """
+    # conversation_history excludes current message (see agent.py:207 prior_history),
+    # so the task's own text is the primary query — fixes off-by-one (S79).
+    _CONTEXT_MSGS = 10
+    _human_text = task_query(task)
+    _context_text = ""
+    if conversation_history or _human_text:
+        _recent = (conversation_history or [])[-_CONTEXT_MSGS:]
+        _context_parts = [_h["content"] for _h in _recent
+                          if _h.get("role") in ("user", "assistant") and _h.get("content")]
+        _context_text = " ".join(_context_parts)
+    if not (_human_text or _context_text):
+        return None
+    if not (memory_system_enabled and active_recall_enabled):
+        return None
+    from .active_recall import should_inject
+    ratio = context_usage_ratio(session_state)
+    if should_inject(ratio) == "skip":
+        log.debug("Active Recall skipped before any search: context %.0f%% full (mode=skip)",
+                  ratio * 100)
+        return None
+    return _human_text, _context_text
+
+
+def _row_predicate(open_layers: Optional[frozenset],
+                   open_groups: Optional[frozenset]) -> Callable[[Dict], bool]:
+    """The turn's row filter for the recall channels: active_recall.may_see_row."""
+    from .active_recall import may_see_row
+    return lambda meta: may_see_row(meta, open_layers, open_groups)
+
+
+def _recall_candidates(
+    agent_root: pathlib.Path,
+    human_text: str,
+    context_text: str,
+    embedding_provider: Optional[Any],
+    visible: Optional[Callable[[Dict], bool]] = None,
+) -> list:
+    """Search every channel for this turn's queries and fuse them. Writes no record.
+
+    `visible(meta)`, when given, is the turn's row predicate (active_recall.may_see_row
+    bound to its open layers and groups): each channel fills its quota with rows it
+    admits, and the graph is seeded from those only.
+
+    Each channel fails alone: a vector failure (the model not cached included) keeps
+    BM25, a graph failure keeps both. What was injected is recorded by
+    get_recall_block, which the caller runs only on a result it got in time.
+    """
+    from .retrieval import make_backend_for_agent
+    import numpy as _np
+
+    spent = dict.fromkeys(("open", "load", "encode", "search", "bm25", "graph", "fuse"), 0.0)
+    began = time.perf_counter()
+
+    @contextlib.contextmanager
+    def _timed(step):
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            spent[step] += time.perf_counter() - t0
+
+    try:
+        with _timed("open"):
+            backend = make_backend_for_agent(agent_root)
+    except Exception:
+        log.warning("Active Recall failed: the retrieval backend did not open", exc_info=True)
+        return []
+
+    faiss_results: list = []
+    try:
+        with _timed("load"):
+            loaded = backend.vector.load()
+            if loaded and embedding_provider is None:
+                from .memory import get_embedding_provider
+                embedding_provider = get_embedding_provider(local_files_only=True)
+                log.info("Active Recall: created fallback EmbeddingProvider (local_files_only)")
+            dims = None
+            if loaded:
+                dims = (embedding_provider.known_dimensions()
+                        if hasattr(embedding_provider, "known_dimensions") else None)
+                if dims is None:
+                    dims = embedding_provider.dimensions
+            stale = loaded and backend.vector.needs_rebuild(
+                embedding_provider.model_name,
+                max_tokens=int(embedding_provider.max_tokens),
+                dimensions=dims,
+            )
+        if stale:
+            log.info("Active Recall: vector index needs rebuild "
+                     "(model, window or width changed), skipping search")
+        elif loaded:
+            q1_results: list = []
+            q2_results: list = []
+            # Q1 and Q2 as one turn: with the model in a model child no bulk request of an
+            # index pass slips in between them (ADR-055 S4); a no-op otherwise.
+            from .memory import EmbeddingProvider
+            with (embedding_provider.query_turn() if isinstance(embedding_provider, EmbeddingProvider)
+                  else contextlib.nullcontext()):
+                if human_text:
+                    with _timed("encode"):
+                        q1_vec = _np.array(embedding_provider.embed(human_text), dtype=_np.float32)
+                    with _timed("search"):
+                        q1_results = search_visible(
+                            lambda n: backend.vector.search(q1_vec, n), FAISS_TOP_K, visible)
+                if context_text:
+                    with _timed("encode"):
+                        q2_vec = _np.array(embedding_provider.embed(context_text), dtype=_np.float32)
+                    with _timed("search"):
+                        q2_results = search_visible(
+                            lambda n: backend.vector.search(q2_vec, n), FAISS_TOP_K, visible)
+            faiss_results = q1_results + q2_results
+            log.debug("Active Recall vector: %d results (Q1=%d + Q2=%d) — %s",
+                      len(faiss_results), len(q1_results), len(q2_results),
+                      [m.get("source_file", "?") for m, _ in faiss_results])
+    except ModelNotCachedError as e:
+        # What the user sees: nothing of it — the text and graph channels still answer.
+        faiss_results = []
+        log.info("Active Recall vector channel skipped: embedding model %s not cached",
+                 e.model_name)
+    except Exception:
+        faiss_results = []
+        log.warning("Active Recall vector channel failed; the other channels go on",
+                    exc_info=True)
+
+    keyword_results: list = []
+    try:
+        with _timed("bm25"):
+            if backend.text.load():
+                keyword_results = search_visible(
+                    lambda n: backend.text.search(human_text or context_text, n),
+                    BM25_TOP_K, visible)
+                log.debug("Active Recall text: %d results — %s", len(keyword_results),
+                          [m.get("source_file", "?") for m, _ in keyword_results])
+    except Exception:
+        keyword_results = []
+        log.warning("Active Recall text channel failed; the other channels go on",
+                    exc_info=True)
+
+    graph_results: list = []
+    try:
+        with _timed("graph"):
+            seed_files = list({m.get("source_file", "") for m, _ in faiss_results + keyword_results
+                               if m.get("source_file")})
+            kg = _get_knowledge_graph(agent_root) if seed_files else None
+            if kg:
+                graph_results = kg.graph_expand(seed_files, max_hops=GRAPH_MAX_HOPS)
+        if graph_results:
+            # Named like the other two channels, so "does a graph result carry a key
+            # and an address" can be read here rather than waited for in a slot.
+            log.debug("Active Recall Graph L7: %d results from %d seeds — %s",
+                      len(graph_results), len(seed_files),
+                      [(m.get("source_file", "?"), bool(m.get("source_path")))
+                       for m, _ in graph_results])
+    except Exception:
+        # An absent graph is silent (the opener returns None); a broken one is not.
+        graph_results = []
+        log.warning("Active Recall Graph L7 failed; the vector and text channels go on",
+                    exc_info=True)
+
+    results: list = []
+    try:
+        with _timed("fuse"):
+            results = backend.fuser.fuse(faiss_results, keyword_results,
+                                         graph_results=graph_results)
+    except Exception:
+        log.warning("Active Recall failed: fusion", exc_info=True)
+
+    log.info("Active Recall timings: open=%.3fs load=%.3fs encode=%.3fs search=%.3fs "
+             "bm25=%.3fs graph=%.3fs fuse=%.3fs total=%.3fs "
+             "(vector=%d text=%d graph=%d fused=%d)",
+             spent["open"], spent["load"], spent["encode"], spent["search"],
+             spent["bm25"], spent["graph"], spent["fuse"], time.perf_counter() - began,
+             len(faiss_results), len(keyword_results), len(graph_results), len(results))
+    return results
+
+
+async def recall_off_loop(
+    agent_root: pathlib.Path,
+    task: Dict[str, Any],
+    conversation_history: Optional[List[Dict[str, Any]]],
+    session_state: Optional[Dict[str, Any]],
+    embedding_provider: Optional[Any],
+    memory_system_enabled: bool = True,
+    active_recall_enabled: bool = True,
+    visible: Optional[Callable[[Dict], bool]] = None,
+) -> list:
+    """This turn's fused Active Recall candidates, searched in a worker thread.
+
+    The event loop serves everyone else while indexes load and queries are encoded.
+    The turn waits at most `_RECALL_WAIT_SEC`; past it the turn gets [] and the run
+    finishes in its worker with its result dropped. Nothing is recorded here: the
+    injection log and the offer map are written by get_recall_block, which only the
+    caller runs, on what this returned in time. [] also means no recall this turn.
+    """
+    queries = _recall_queries(task, conversation_history, session_state,
+                              memory_system_enabled, active_recall_enabled)
+    if queries is None:
+        return []
+    key = str(agent_root)
+    if key in _recall_running:
+        log.info("Active Recall skipped: the previous run for %s is still going",
+                 pathlib.Path(agent_root).name)
+        return []
+    global _recall_pool
+    if _recall_pool is None:
+        from .loop import _DaemonToolPool
+        _recall_pool = _DaemonToolPool(workers=_RECALL_WORKERS, name_prefix="dpc_active_recall")
+
+    started = threading.Event()
+    late = threading.Event()
+
+    def _run() -> list:
+        started.set()
+        try:
+            results = _recall_candidates(agent_root, queries[0], queries[1], embedding_provider,
+                                         visible=visible)
+        finally:
+            _recall_running.discard(key)
+        if late.is_set():
+            log.info("Active Recall: late result for %s dropped (%d candidates)",
+                     pathlib.Path(agent_root).name, len(results))
+        return results
+
+    _recall_running.add(key)
+    try:
+        return await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(_recall_pool, _run),
+            timeout=_RECALL_WAIT_SEC)
+    except asyncio.TimeoutError:
+        late.set()
+        log.info("Active Recall: no hints this turn, retrieval passed the %.1f s bound; "
+                 "it finishes off the loop and its result is dropped", _RECALL_WAIT_SEC)
+        return []
+    except Exception:
+        log.warning("Active Recall failed", exc_info=True)
+        return []
+    finally:
+        # A run cancelled while still queued never starts, so it cannot clear itself.
+        if not started.is_set():
+            _recall_running.discard(key)
+
+
+def _build_budget(
+    agent_root: pathlib.Path,
+    billing_model: Optional[str],
+    provider_facts: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Whose engine answers, what kind of model, who pays per token — and the configured billing, if any.
+
+    `billing` appears only when the agent's config sets `billing_model`; nothing
+    known is printed as "unknown", never as "subscription".
+    """
+    facts = dict(provider_facts or {})
+    budget: Dict[str, Any] = {
+        "provider_alias": facts.get("provider_alias", "unknown"),
+        "route": facts.get("route", "unknown"),
+    }
+    if facts.get("served_by"):
+        budget["served_by"] = facts["served_by"]
+    budget["provider_kind"] = facts.get("provider_kind", "unknown")
+    budget["tokens_paid_by"] = facts.get("tokens_paid_by", "unknown")
+
+    state_path = agent_root / "state" / "state.json"
+    state_data = json.loads(read_text(state_path)) if state_path.exists() else {}
+    if billing_model == "pay_per_use":
+        spent = float(state_data.get("spent_usd", 0))
+        total = float(state_data.get("budget_usd", 0))
+        budget.update({
+            "billing": "pay_per_use",
+            "spent_usd": spent,
+            "total_usd": total,
+            "remaining_usd": max(0.0, total - spent),
+        })
+    else:
+        if billing_model:
+            budget["billing"] = billing_model
+        if "tokens_used_total" in state_data:
+            budget["agent_lifetime_tokens"] = int(state_data.get("tokens_used_total", 0))
+    return budget
+
+
+# Beside a turn-start context figure in the runtime section: it is never the current one.
+STALE_TURN_START_NOTE = ("measured before this turn; after each tool round a live context line follows "
+                         "when the window is known")
+
+
 def _build_runtime_section(
     agent_root: pathlib.Path,
     task: Dict[str, Any],
     session_state: Optional[Dict[str, Any]] = None,
-    billing_model: str = "subscription",
+    billing_model: Optional[str] = None,
+    provider_facts: Optional[Dict[str, Any]] = None,
+    owner_turn: bool = True,
 ) -> str:
     """Build the runtime context section.
 
-    billing_model is the authoritative source of truth for which budget shape
-    to emit — passed down from AgentConfig so a fresh state.json (empty dict)
-    is correctly classified for pay_per_use agents before the first task has
-    written spent_usd.
+    billing_model is the agent's configured `billing_model`, None when the config
+    does not set it. provider_facts is `provider_facts.provider_facts_for(...)`.
     """
     task_info = {"id": task.get("id"), "type": task.get("type")}
     chat_ctx = task.get("chat_context")
@@ -159,6 +531,9 @@ def _build_runtime_section(
         task_info["chat_id"] = chat_ctx.get("chat_id", "")
         task_info["description"] = chat_ctx.get("description", "")
         task_info["participants"] = chat_ctx.get("participants", [])
+        # The rest of the group's block, as the builder made it (service._group_chat_context).
+        for key, value in chat_ctx.items():
+            task_info.setdefault(key, value)
     runtime_data = {
         "utc_now": utc_now_iso(),
         "agent_root": str(agent_root),
@@ -169,30 +544,13 @@ def _build_runtime_section(
     # agent cannot tell that deferring is possible at all — schedule_task was
     # enabled for a month and used once — and cannot see that the check it is
     # about to schedule is already queued.
-    deferred = _deferred_tasks_digest(agent_root)
+    deferred = _deferred_tasks_digest(
+        agent_root, only_conversation=None if owner_turn else str(task.get("id") or ""))
     if deferred:
         runtime_data["deferred_tasks"] = deferred
 
-    # Budget info from agent state. Shape depends on billing model:
-    #   subscription → {"billing": "subscription", "tokens_used_total": N}
-    #   pay_per_use  → {"billing": "pay_per_use", "spent_usd", "total_usd", "remaining_usd"}
     try:
-        state_path = agent_root / "state" / "state.json"
-        state_data = json.loads(read_text(state_path)) if state_path.exists() else {}
-        if billing_model == "subscription":
-            runtime_data["budget"] = {
-                "billing": "subscription",
-                "tokens_used_total": int(state_data.get("tokens_used_total", 0)),
-            }
-        else:
-            spent = float(state_data.get("spent_usd", 0))
-            total = float(state_data.get("budget_usd", 0))
-            runtime_data["budget"] = {
-                "billing": "pay_per_use",
-                "spent_usd": spent,
-                "total_usd": total,
-                "remaining_usd": max(0.0, total - spent),
-            }
+        runtime_data["budget"] = _build_budget(agent_root, billing_model, provider_facts)
     except Exception:
         log.debug("Failed to read budget info", exc_info=True)
 
@@ -200,8 +558,9 @@ def _build_runtime_section(
     if session_state:
         token_limit = session_state.get("tokens_limit") or 204800
         history_tokens = session_state.get("history_tokens", 0)
-        tokens_after_last_response = session_state.get("tokens_after_last_response", 0)
-        tokens_after_last_response_at = session_state.get("tokens_after_last_response_at")
+        # 0 is what the monitor holds when nothing was measured in this chat; a
+        # real prompt is never 0 tokens, so it is printed as null (unknown).
+        tokens_after_last_response = session_state.get("tokens_after_last_response") or None
         runtime_data["session"] = {
             "messages_count": session_state.get("messages_count", 0),
             "tokens_limit": token_limit,
@@ -213,9 +572,20 @@ def _build_runtime_section(
             # request this is a lower bound on actual usage. Pair with *_at timestamp for
             # freshness. Matches "Context size: X%" in dpc-client.log.
             "tokens_after_last_response": tokens_after_last_response,
-            "tokens_after_last_response_at": tokens_after_last_response_at,
-            "context_usage_percent": session_state.get("context_usage_percent", 0),
+            "tokens_after_last_response_at": (
+                session_state.get("tokens_after_last_response_at")
+                if tokens_after_last_response else None),
+            "context_usage_percent": (
+                session_state.get("context_usage_percent")
+                if tokens_after_last_response else None),
         }
+        if tokens_after_last_response:
+            # This section is built once, at turn start, and the figure above was measured
+            # after the previous response, possibly days ago in an idle chat. It is said in
+            # words so the model does not plan a long turn on it; the loop adds the live
+            # figure after each tool round (loop.context_budget_line).
+            runtime_data["session"]["measured_before_this_turn"] = True
+            runtime_data["session"]["note"] = STALE_TURN_START_NOTE
         breakdown = session_state.get("context_breakdown")
         if breakdown:
             runtime_data["session"]["context_breakdown"] = breakdown
@@ -224,7 +594,13 @@ def _build_runtime_section(
 
 
 def _build_memory_sections(memory: Memory) -> List[str]:
-    """Build scratchpad, identity, dialogue summary, morning brief sections."""
+    """Build the scratchpad, identity and dialogue summary sections.
+
+    The morning brief is not here: it changes once and is gone, so in this block it
+    changed the system prefix for one turn and again on the next. It rides in the
+    first turn's tail instead (_pending_morning_brief, ADR-014 amendment 2026-11-10).
+    That tail is recorded and replayed with it, so it stays in that message.
+    """
     sections = []
 
     scratchpad_raw = memory.load_scratchpad()
@@ -240,35 +616,6 @@ def _build_memory_sections(memory: Memory) -> List[str]:
         )
     sections.append(scratchpad_section)
 
-    # Morning brief injection (ADR-014 Sleep Consolidation)
-    try:
-        import json as _json
-        _conv_dir = memory.agent_root.parent.parent / "conversations" / memory.agent_root.name
-        _brief_path = _conv_dir / "morning_brief.json"
-        if _brief_path.exists():
-            _brief = _json.loads(_brief_path.read_text(encoding="utf-8"))
-            if not _brief.get("consumed", False):
-                _summary = _brief.get("summary", "")
-                _decisions = _brief.get("key_decisions", [])
-                _unresolved = _brief.get("unresolved", [])
-                _parts = ["## Morning Brief (Sleep Consolidation)\n"]
-                if _summary:
-                    _parts.append(_summary)
-                if _decisions:
-                    _parts.append("\n**Key decisions:**")
-                    for _d in _decisions[:5]:
-                        _parts.append(f"- {_d.get('decision', '')} ({_d.get('session', '')})")
-                if _unresolved:
-                    _parts.append("\n**Unresolved:**")
-                    for _u in _unresolved[:5]:
-                        _parts.append(f"- {_u.get('topic', '')}")
-                sections.append("\n".join(_parts))
-                _brief["consumed"] = True
-                _brief_path.write_text(_json.dumps(_brief, ensure_ascii=False, indent=2), encoding="utf-8")
-                log.info("Morning brief injected into agent context and marked consumed")
-    except Exception as _e:
-        log.debug("Morning brief injection skipped: %s", _e)
-
     identity_raw = memory.load_identity()
     sections.append("## Identity\n\n" + clip_text(identity_raw, 80000))
 
@@ -278,6 +625,59 @@ def _build_memory_sections(memory: Memory) -> List[str]:
         sections.append("## Dialogue Summary\n\n" + clip_text(summary_text, 20000))
 
     return sections
+
+
+_MORNING_BRIEF_HEADING = "## Morning Brief (Sleep Consolidation)"
+
+
+def _morning_brief_path(memory: Memory) -> pathlib.Path:
+    conv_dir = memory.agent_root.parent.parent / "conversations" / memory.agent_root.name
+    return conv_dir / "morning_brief.json"
+
+
+def _pending_morning_brief(memory: Memory) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """The 1:1 agent's morning brief that no turn and no chat post has used yet.
+
+    Returns (the section as the model reads it, the brief as stored) or None. Reads
+    only; _mark_morning_brief_consumed is called by whoever sent the request that
+    carried the section, once the model has answered it (see run_llm_loop).
+    """
+    try:
+        path = _morning_brief_path(memory)
+        if not path.exists():
+            return None
+        brief = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(brief, dict) or brief.get("consumed", False):
+            return None
+        parts = [_MORNING_BRIEF_HEADING + "\n"]
+        if brief.get("summary"):
+            parts.append(brief["summary"])
+        decisions = brief.get("key_decisions", [])
+        if decisions:
+            parts.append("\n**Key decisions:**")
+            for d in decisions[:5]:
+                parts.append(f"- {d.get('decision', '')} ({d.get('session', '')})")
+        unresolved = brief.get("unresolved", [])
+        if unresolved:
+            parts.append("\n**Unresolved:**")
+            for u in unresolved[:5]:
+                parts.append(f"- {u.get('topic', '')}")
+        return "\n".join(parts), brief
+    except Exception as e:
+        log.debug("Morning brief read skipped: %s", e)
+        return None
+
+
+def _mark_morning_brief_consumed(memory: Memory, brief: Dict[str, Any]) -> None:
+    """Record that a request carrying the brief was answered: it is not offered again."""
+    try:
+        brief["consumed"] = True
+        _morning_brief_path(memory).write_text(
+            json.dumps(brief, ensure_ascii=False, indent=2), encoding="utf-8")
+        log.info("Morning brief answered in the first turn's tail and marked consumed")
+    except Exception:
+        # Not marked: the next turn offers it again, which is the lesser loss.
+        log.warning("Morning brief could not be marked consumed", exc_info=True)
 
 
 def _build_recent_sections(memory: Memory, task_id: str = "") -> List[str]:
@@ -308,12 +708,53 @@ def _build_recent_sections(memory: Memory, task_id: str = "") -> List[str]:
     return sections
 
 
-def _build_skills_section(skill_store: Optional[Any]) -> str:
-    """Build the Available Skills section for the system prompt semi-stable block."""
-    if skill_store is None:
+def _skill_marker(
+    skill: Dict[str, Any],
+    allowed_tools: Optional[set],
+    all_tools: Optional[Dict[str, bool]],
+) -> str:
+    """Why a skill cannot be followed as written here, or "" if nothing stops it.
+
+    Reads the same allowed/all tool sets as the capabilities section. allowed_tools
+    None means no firewall, so only retired names can be caught.
+    """
+    retired = list(skill.get("retired_tools") or [])
+    notes = []
+    if allowed_tools is not None:
+        missing = [t for t in skill.get("required_tools") or []
+                   if t not in allowed_tools and t not in retired]
+        unknown = [t for t in missing if all_tools is not None and t not in all_tools]
+        disabled = [t for t in missing if t not in unknown]
+        if disabled:
+            notes.append(f"needs {', '.join(disabled)} — disabled by firewall")
+        if unknown:
+            notes.append(f"needs {', '.join(unknown)} — no such tool")
+    if retired:
+        noun = "tool" if len(retired) == 1 else "tools"
+        notes.append(f"references retired {noun} {', '.join(retired)}")
+    return f" ({'; '.join(notes)})" if notes else ""
+
+
+def _build_skills_section(
+    skill_store: Optional[Any],
+    allowed_tools: Optional[set] = None,
+    all_tools: Optional[Dict[str, bool]] = None,
+    visibility: Optional[str] = None,
+) -> str:
+    """Build the Available Skills section for the system prompt semi-stable block.
+
+    A skill whose tools this agent cannot call is still listed, with the reason. The
+    turn's visibility (ADR-049 Decision 6) narrows the list: "none" lists nothing,
+    "shareable" only the skills marked `sharing.shareable: true`; None or "all" lists
+    every skill.
+    """
+    if skill_store is None or visibility == "none":
         return ""
     try:
         skills = skill_store.list_skills()
+        if visibility == "shareable":
+            shareable = {s.get("name") for s in skill_store.list_shareable_skills()}
+            skills = [s for s in skills if s.get("name") in shareable]
         if not skills:
             return ""
         lines = [
@@ -327,7 +768,8 @@ def _build_skills_section(skill_store: Optional[Any]) -> str:
             desc = s.get("description", "").replace("\n", " ").strip()
             if len(desc) > 160:
                 desc = desc[:160].rsplit(" ", 1)[0] + "..."
-            lines.append(f"- **{s['name']}**: {desc}")
+            marker = _skill_marker(s, allowed_tools, all_tools)
+            lines.append(f"- **{s['name']}**{marker}: {desc}")
         return "\n".join(lines)
     except Exception:
         log.debug("Failed to build skills section", exc_info=True)
@@ -340,11 +782,18 @@ def _build_capabilities_section(
     all_tools: Optional[Dict[str, bool]] = None,
     sandbox_read_only: Optional[List[str]] = None,
     sandbox_read_write: Optional[List[str]] = None,
+    owner_only_withheld: Optional[set] = None,
 ) -> str:
     """Build the capabilities section from firewall data.
 
+    `owner_only_withheld`, on a turn that is not the owner's, names the owner_only
+    tools: they are listed as owner-only, not as disabled by the firewall, since no
+    setting enables them on such a turn.
+
     Enabled tools are already visible to the agent via tool schemas passed to the LLM.
-    This section adds: sandbox paths, extended access, and disabled tools (transparency).
+    This section adds: the sandbox root, where the extended paths are listed, and
+    disabled tools (transparency). sandbox_read_only/read_write are accepted and not
+    rendered here any more — see _build_sandbox_paths_section.
 
     Args:
         agent_root: Agent storage root (real path)
@@ -353,22 +802,17 @@ def _build_capabilities_section(
         sandbox_read_only: Extended sandbox read-only paths
         sandbox_read_write: Extended sandbox read-write paths
     """
+    # The extended paths themselves are not listed here: this text sits in the cached
+    # system block ahead of all history, and a path added in the firewall would cold-
+    # prefill every agent on the profile. They travel in the turn context instead
+    # (_build_sandbox_paths_section); the tools enforce them either way.
     lines = [
         "## Your Tools & Capabilities",
         "",
         f"Sandbox: `{agent_root}`",
+        "Extended access outside the sandbox (configured in firewall) is listed under "
+        "\"## Extended access\" in the turn context of the latest message.",
     ]
-
-    # Extended sandbox paths
-    if sandbox_read_only or sandbox_read_write:
-        lines.append("")
-        lines.append("**Extended access (configured in firewall):**")
-        for p in (sandbox_read_only or []):
-            lines.append(f"  - `{p}` (read-only)")
-        for p in (sandbox_read_write or []):
-            lines.append(f"  - `{p}` (read-write)")
-    else:
-        lines.append("No extended sandbox paths configured. Ask Mike to add paths to firewall if needed.")
 
     if all_tools is None:
         lines.append("")
@@ -376,7 +820,10 @@ def _build_capabilities_section(
         return "\n".join(lines)
 
     allowed = allowed_tools or set()
-    disabled = [t for t, v in all_tools.items() if isinstance(v, bool) and t not in allowed]
+    withheld = set(owner_only_withheld or ())
+    owner_only = [t for t, v in all_tools.items() if isinstance(v, bool) and t in withheld]
+    disabled = [t for t, v in all_tools.items()
+                if isinstance(v, bool) and t not in allowed and t not in withheld]
 
     lines.append("")
     lines.append(f"You have **{len(allowed)} enabled tools** (see tool schemas for details).")
@@ -386,7 +833,75 @@ def _build_capabilities_section(
         lines.append(f"**Disabled by firewall ({len(disabled)} tools):** {', '.join(disabled)}")
         lines.append("These exist but are blocked. Ask Mike to enable in privacy_rules.json if needed.")
 
+    if owner_only:
+        lines.append("")
+        lines.append(f"**Owner-only, not available in this turn ({len(owner_only)} tools):** "
+                     f"{', '.join(owner_only)}")
+        lines.append("These run only on the owner's own turns, and this turn is not the owner's. "
+                     "No setting enables them here.")
+
     return "\n".join(lines)
+
+
+def _build_sandbox_paths_section(
+    sandbox_read_only: Optional[List[str]] = None,
+    sandbox_read_write: Optional[List[str]] = None,
+) -> str:
+    """The extended sandbox paths, for the per-turn tail. Volatile: Mike adds a
+    path and every agent on the profile would lose its prefix if this stood in
+    the system block."""
+    lines = ["## Extended access"]
+    if sandbox_read_only or sandbox_read_write:
+        for p in (sandbox_read_only or []):
+            lines.append(f"  - `{p}` (read-only)")
+        for p in (sandbox_read_write or []):
+            lines.append(f"  - `{p}` (read-write)")
+    else:
+        lines.append("No extended sandbox paths configured. Ask Mike to add paths to firewall if needed.")
+    return "\n".join(lines)
+
+
+# The extended-access section on a turn that may not see EXT (ADR-048): no path names.
+EXTENDED_ACCESS_CLOSED = ("## Extended access\n"
+                          "Extended paths are not open on this turn: it is not the owner's.")
+
+_RECALL_BLOCK_RE = re.compile(
+    r"Active Recall\n(?:--- ACTIVE RECALL ---\n.*?--- END RECALL ---\n"
+    r"|--- RECALL HINTS: .*? ---\n)(?:\n\n)?", re.S)
+# [group] is how a group knowledge row's source_layer prints (ADR-056); either case.
+_HINT_KEY_RE = re.compile(r"\[(?:EXT|L\d+|(?i:group))\]\s+(\S+)")
+_MORNING_BRIEF_RE = re.compile(
+    r"\n\n" + re.escape(_MORNING_BRIEF_HEADING) + r"\n.*?(?=\n" + re.escape("</turn_context>") + r"$)",
+    re.S)
+_EXTENDED_LIST_RE = re.compile(
+    r"## Extended access\n(?:  - `[^`\n]*` \((?:read-only|read-write)\)(?:\n|$))+")
+
+
+def strip_closed_layers(tail: str, open_layers: frozenset,
+                        open_groups: Optional[frozenset] = None) -> str:
+    """A replayed tail without the recall blocks that name a closed layer or a group
+    this turn may not read (ADR-056), without extended path names when EXT is closed,
+    and without the morning brief (L5 memory, the last section of the tail) when L5 is
+    closed."""
+    from .active_recall import may_see_row
+
+    def _closed(key: str) -> bool:
+        # The recall filter's own predicate: with every layer open a non-group key
+        # is never cut, so an owner's tail stays byte for byte (its KV prefix).
+        return not may_see_row({"source_file": key}, open_layers, open_groups)
+
+    def _recall(match: "re.Match") -> str:
+        keys = _HINT_KEY_RE.findall(match.group(0))
+        closed = any(_closed(k.rstrip(",:")) for k in keys)
+        return "" if closed else match.group(0)
+
+    out = _RECALL_BLOCK_RE.sub(_recall, tail)
+    if "L5" not in open_layers:
+        out = _MORNING_BRIEF_RE.sub("", out)
+    if "EXT" not in open_layers:
+        out = _EXTENDED_LIST_RE.sub(
+            lambda m: EXTENDED_ACCESS_CLOSED + ("\n" if m.group(0).endswith("\n") else ""), out)
+    return out
 
 
 def derive_history_role(
@@ -429,10 +944,50 @@ def derive_history_role(
     return "user"
 
 
+# The kind half of the marker: who wrote the line. "external agent" comes only
+# from the record's stored `author_kind` — decided once at arrival against the
+# group's `ext:` registrations (GroupTextHandler), never re-derived at render
+# time, so a tag removed later does not relabel old lines. Everything else is
+# the record's own `sender_type`, and a record that carries none says only
+# which node wrote it.
+_KIND_WORDS_BY_SENDER_TYPE = {"human": "human", "agent": "agent"}
+
+# The verdict half: whether the record was checked, in the words the chat row
+# and the glossary already use (ui messageVerdict.ts; `local_wake_sender` for
+# this node's own). A word this build does not know is shown as itself: hiding
+# it would turn an unknown verdict into a clean one.
+_VERDICT_WORDS = {
+    "verified": "signature verified",
+    "unverified": "awaiting certificate",
+    "legacy": "unsigned, older format",
+    "own": "written on this node",
+}
+
+
+def _author_kind_word(record: Dict[str, Any]) -> str:
+    kind = _KIND_WORDS_BY_SENDER_TYPE.get(record.get("sender_type"), "node")
+    if record.get("author_kind") == "external agent":
+        return "external agent"
+    return kind
+
+
+def _verdict_word(record: Dict[str, Any]) -> str:
+    verdict = record.get("verification") or "legacy"
+    return _VERDICT_WORDS.get(verdict, verdict)
+
+
 def history_prefix(record: Dict[str, Any]) -> str:
-    """`[#idx | HH:MM:SS | sender] ` — the marker every history line carries, and
-    since (F) the marker the current message carries too. One function so the two
-    renderings cannot drift apart: a byte of difference here is a cold prefill."""
+    """`[#idx | HH:MM:SS | sender | kind | verdict] ` — the marker every history
+    line carries, and since (F) the marker the current message carries too. One
+    function so the two renderings cannot drift apart: a byte of difference
+    here is a cold prefill.
+
+    The last two parts are the two facts a name alone never carried
+    (A-HISTORY-LINE-DOES-NOT-SAY-WHETHER-ITS-AUTHOR-CAN-DECIDE): who wrote the
+    line — human, agent, external agent, node — and whether it was checked, the
+    signature verdict's own words. Two separate parts, never one. Empty leading
+    parts are skipped as they always were; the kind and the verdict never are,
+    because a line without them is a line that hides its author's nature."""
     msg_index = record.get("msg_index", "")
     timestamp = record.get("timestamp", "") or ""
     sender = record.get("sender_name", "") or ""
@@ -442,7 +997,228 @@ def history_prefix(record: Dict[str, Any]) -> str:
         prefix_parts.append(ts_display)
     if sender:
         prefix_parts.append(sender)
+    prefix_parts.append(_author_kind_word(record))
+    prefix_parts.append(_verdict_word(record))
     return f"[{' | '.join(p for p in prefix_parts if p)}] "
+
+
+# How much of a failed turn's notice goes back into the prompt.
+FAILED_TURN_REPLAY_CHARS = 200
+
+# What a group reads in place of a failed turn's error. A group record carries
+# no `turn_end`, so nothing caps it: the error, signed and posted, would reach
+# every member's disk and every agent's prompt whole. The error itself stays on
+# the owner's node (task_results, an error toast).
+FAILED_TURN_NOTICE = "⚠️ No answer this time: the run failed. Its owner was shown the error."
+
+
+# What a turn the user stopped says of itself on the turns after it. The summary the
+# loop asks for after a Stop is written as an ordinary answer, so the record alone would
+# not tell the agent that its user ended the turn. Rendered from `turn_end` and the
+# text, nothing else, so the same record renders the same bytes every time.
+USER_STOPPED_MARK = "[The user pressed Stop and ended this turn early.]"
+USER_KILLED_MARK = "[The user pressed Stop, then Kill: this turn was ended at once, with no summary.]"
+# How every notice of a stopped turn opens: the loop's own "⚠️ Stopped by user after N
+# rounds." and the group post's "⚠️ Stopped by <who> — summary of where it stopped:"
+# (loop.py `group_stop_post_text`). Text that opens so says the Stop itself.
+STOPPED_TEXT_OPENING = "⚠️ Stopped by"
+COPIED_STOP_NOTICE_FALLBACK = (
+    "No answer this time: the model's reply began with a stop notice and was withheld."
+)
+
+
+def _with_the_stop_mark(record: Dict[str, Any], body: str) -> str:
+    """Replay stopped/killed turns with the stop mark and any trailing body (without the opening `⚠️ Stopped by` line)."""
+    turn_end = record.get("turn_end")
+    stripped = body.lstrip()
+    if turn_end == "killed":
+        if stripped.startswith(STOPPED_TEXT_OPENING):
+            _, _, tail = stripped.partition("\n")
+            rest = tail.strip()
+            return f"{USER_KILLED_MARK}\n{rest}" if rest else USER_KILLED_MARK
+        return USER_KILLED_MARK
+    if turn_end == "stopped":
+        if not body.strip():
+            return USER_STOPPED_MARK
+        if stripped.startswith(STOPPED_TEXT_OPENING):
+            _, _, tail = stripped.partition("\n")
+            rest = tail.strip()
+            return f"{USER_STOPPED_MARK}\n{rest}" if rest else USER_STOPPED_MARK
+        return f"{USER_STOPPED_MARK}\n{body}"
+    if (
+        turn_end is None
+        and (record.get("role") == "assistant" or record.get("sender_type") == "agent")
+        and stripped.startswith(STOPPED_TEXT_OPENING)
+    ):
+        first_line, _, tail = stripped.partition("\n")
+        rest = tail.strip()
+        mark = USER_KILLED_MARK if "killed" in first_line.lower() else USER_STOPPED_MARK
+        return f"{mark}\n{rest}" if rest else mark
+    return body
+
+
+def history_body(record: Dict[str, Any]) -> str:
+    """The text a history record is replayed with — a function of the record
+    alone, so the same record renders the same bytes on every later turn."""
+    content = record.get("content", "") or ""
+    if record.get("turn_end") == "failed":
+        lines = content.strip().splitlines()
+        return lines[0][:FAILED_TURN_REPLAY_CHARS] if lines else ""
+    body = _with_the_stop_mark(record, content)
+    markers = image_attachment_markers(record) + file_attachment_markers(record)
+    if markers:
+        body = (body + "\n\n" if body else "") + "\n".join(markers)
+    return body
+
+
+_MARKER_NAME_CHARS = 80
+_CONVERSATION_FILE = re.compile(r"conversations[\\/]([^\\/]+)[\\/]files[\\/](.+)$")
+
+
+def _marker_text(value: Any) -> str:
+    """A name from a record as one short, bracket-free run of text. A peer picks
+    the filename of a group image, and it is read by the model as part of the
+    prompt, so a newline or a closing bracket must not end the marker early."""
+    text = re.sub(r"[\x00-\x1f\x7f\[\]]", " ", str(value))
+    return " ".join(text.split())[:_MARKER_NAME_CHARS]
+
+
+def image_attachment_markers(record: Dict[str, Any]) -> List[str]:
+    """One line per image attached to a history record, for the model to read.
+
+    Only the picture's turn carries the picture (the vision input); every later
+    turn replays the record's text, which for "what is this?" says nothing of
+    an image. The marker names the file, its size in pixels when known, and where
+    it is kept, as a path under the DPC home, so the machine's user name never
+    travels in the prompt. The agent passes that path to describe_image as written
+    (`ToolContext.sandbox_or_chat_file`, Mike's call, 2026-12-11): composing an
+    absolute path from it went wrong twice in one turn. It opens only in the
+    `files/` of the agent's own chats (`reads_own_chat_files`) and the turn's
+    audience still decides, so the marker says so instead of promising it.
+    A record whose image was not kept on disk says so. The thumbnail and the
+    bytes never go in. A function of the record alone, like `history_body`.
+    """
+    out: List[str] = []
+    for att in record.get("attachments") or []:
+        if not isinstance(att, dict) or att.get("type") != "image":
+            continue
+        name = _marker_text(att.get("filename") or "image")
+        dims = att.get("dimensions")
+        size = ""
+        if isinstance(dims, dict) and dims.get("width") and dims.get("height"):
+            size = f", {_marker_text(dims['width'])}x{_marker_text(dims['height'])}"
+        file_path = att.get("file_path")
+        if not file_path:
+            out.append(f"[image: {name}{size}; not kept on disk, it was visible in that turn only]")
+            continue
+        where = _kept_at(file_path, name)
+        out.append(f"[image: {name}{size}; kept at {where} under the DPC home"
+                   f"{_how_to_open(where, 'describe_image')}]")
+    return out
+
+
+def _how_to_open(where: str, tool: str) -> str:
+    """The tail of a kept-at marker: how `tool` opens what `_kept_at` printed.
+
+    A `conversations/...` path is passed as written (ToolContext.sandbox_or_chat_file);
+    the bare-name fallback names no path a tool takes, so it keeps the older wording.
+    """
+    if where.startswith("conversations/"):
+        return (f"; pass this path to {tool} as written, not as an absolute path; it opens "
+                "where this turn may read your own chats' files")
+    return (f" (the folder above agents/ in your sandbox path); {tool} can open it "
+            "where your read access reaches that folder")
+
+
+# The longest name one path segment can have (NTFS, ext4, APFS): a kept-at path
+# is cut only past it, never at the display length of `_MARKER_NAME_CHARS`.
+_PATH_SEGMENT_CHARS = 255
+# What a kept-at path cannot carry and stay one bracketed line: control characters
+# (C0, DEL, C1, among them every line break `str.splitlines` knows) and the
+# marker's own brackets.
+_PATH_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f  \[\]]")
+_NOT_EXACT = (" (not exact: the name on disk is longer or holds characters this line "
+              "cannot carry; list that folder to find it)")
+
+
+def _path_segment(part: str) -> Tuple[str, bool]:
+    """One segment of a kept-at path, verbatim, and whether it had to be changed.
+
+    Not `_marker_text`: that one collapses runs of spaces and cuts at 80
+    characters for display, and a path changed that way names no file (a song
+    called "a   b.mp3" was printed "a b.mp3", and the agent that followed it
+    got "file not found"). Here only what could end the marker or start a line
+    of its own is replaced, with "?", and the segment is cut only past the
+    filesystem's own limit; either change is reported, so the marker can say
+    the path is not exact instead of printing a wrong one as if it were right.
+    """
+    safe = _PATH_UNSAFE.sub("?", part)
+    cut = safe[:_PATH_SEGMENT_CHARS]
+    return cut, cut != part
+
+
+def _kept_at(file_path: Any, name: str) -> str:
+    """Where an attachment is kept, as a path under the DPC home, never the absolute one.
+
+    The path is the one on disk, character for character (`_path_segment`), so
+    a file tool opens it as printed; when it cannot be, the marker says so.
+    """
+    found = _CONVERSATION_FILE.search(str(file_path))
+    if found:
+        parts = [found.group(1)] + re.split(r"[\\/]", found.group(2))
+        segments = [_path_segment(part) for part in parts]
+        path = "conversations/{}/files/{}".format(
+            segments[0][0], "/".join(text for text, _ in segments[1:]))
+        return path + (_NOT_EXACT if any(changed for _, changed in segments) else "")
+    base, changed = _path_segment(re.split(r"[\\/]", str(file_path))[-1] or name)
+    return f"this chat's files folder, as {base}" + (_NOT_EXACT if changed else "")
+
+
+# The attachment types `file_attachment_markers` names, and the word each is named with.
+_FILE_MARKER_KINDS = {"file": "file", "voice": "voice message"}
+
+
+def file_attachment_markers(record: Dict[str, Any]) -> List[str]:
+    """One line per file or voice message attached to a history record.
+
+    The sibling of `image_attachment_markers` for what a model cannot see: an
+    mp3, a PDF or a voice note sent into a chat reached the agent as the record's
+    text alone ("Sent file: x.mp3 (4.69 MB)"), with nothing saying where the
+    bytes are. The marker names the file, its MIME type, its size, and where it
+    is kept under the DPC home, in the same words the image marker uses, so the
+    agent can open it with a file tool (read_file, read_document,
+    transcribe_audio_file) on a later turn. Images keep their own marker: they also
+    went in as vision input, and describe_image is their tool. Nothing of the
+    file's content goes in. A function of the record alone, like `history_body`.
+    """
+    out: List[str] = []
+    for att in record.get("attachments") or []:
+        if not isinstance(att, dict):
+            continue
+        kind = _FILE_MARKER_KINDS.get(att.get("type"))
+        if not kind:
+            continue
+        name = _marker_text(att.get("filename") or kind)
+        details = [_marker_text(att.get("mime_type") or "application/octet-stream")]
+        size_mb = att.get("size_mb")
+        if isinstance(size_mb, (int, float)) and not isinstance(size_mb, bool):
+            details.append(f"{size_mb} MB")
+        voice_metadata = att.get("voice_metadata")
+        duration = voice_metadata.get("duration_seconds") if isinstance(voice_metadata, dict) else None
+        if duration is None:
+            # A kept audio file's own length (keep_agent_chat_attachment); 0 is unmeasured.
+            duration = att.get("duration_seconds") or None
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+            details.append(f"{duration:g} s")
+        described = f"{name}, {', '.join(details)}"
+        file_path = att.get("file_path")
+        if not file_path:
+            out.append(f"[{kind}: {described}; not kept on disk on this node]")
+            continue
+        where = _kept_at(file_path, name)
+        out.append(f"[{kind}: {described}; kept at {where} under the DPC home"
+                   f"{_how_to_open(where, 'a file tool')}]")
+    return out
 
 
 def build_llm_messages(
@@ -459,11 +1235,22 @@ def build_llm_messages(
     sandbox_read_only: Optional[List[str]] = None,
     sandbox_read_write: Optional[List[str]] = None,
     embedding_provider: Optional[Any] = None,
-    billing_model: str = "subscription",
+    billing_model: Optional[str] = None,
+    provider_facts: Optional[Dict[str, Any]] = None,
     reader_identity: Optional[Dict[str, str]] = None,
     extended_read_enabled: bool = True,
     shared_knowledge_enabled: bool = True,
     sent_annotations: Optional[Dict[str, str]] = None,
+    extended_path_allowed: Optional[Callable[[str], bool]] = None,
+    memory_system_enabled: bool = True,
+    active_recall_enabled: bool = True,
+    max_recall_results: int = 3,
+    recall_results: Optional[list] = None,
+    open_layers: Optional[frozenset] = None,
+    owner_only_withheld: Optional[set] = None,
+    open_groups: Optional[frozenset] = None,
+    skill_visibility: Optional[str] = None,
+    previous_answer_note: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Build the full LLM message context for a task.
@@ -473,7 +1260,10 @@ def build_llm_messages(
         memory: Memory instance for scratchpad/identity/logs
         task: Task dict with id, type, text, etc.
         system_prompt: Optional custom system prompt
-        dpc_context: Optional DPC context (personal, device)
+        dpc_context: Ignored. Kept so old callers do not break: since
+            2026-09-18 personal/device context is read through the
+            get_dpc_context tool, never pasted into a tail that is replayed
+            byte-for-byte every later turn.
         session_state: Optional session state from ConversationMonitor
                       (tokens_used, tokens_limit, usage_percent, etc.)
         conversation_history: Optional list of previous message dicts from
@@ -494,17 +1284,45 @@ def build_llm_messages(
                                hint asks the gate here — and with it shut an L6
                                document is dropped rather than quoted, because the
                                index holds 500 characters of it.
+        extended_path_allowed: read_file's per-path grant check, asked now. An
+                               external document whose path it refuses gets no hint
+                               at all; None skips the check.
+        memory_system_enabled: The agent's `memory.enabled`. Off means no recall
+                               work at all this turn.
+        active_recall_enabled: The agent's `memory.active_recall`: the hints alone.
+        max_recall_results: The agent's `memory.max_recall_results`, the hint count.
+        recall_results: This turn's fused recall candidates, already searched by the
+                        caller off the event loop (recall_off_loop); [] means none.
+                        None searches here, inline, on the calling thread.
+        open_layers: The memory layers this turn may see (agent.open_layers, ADR-048).
+                     Without L5 the memory sections (Scratchpad, Identity, Dialogue
+                     Summary), the knowledge index and the morning brief stay out and
+                     the brief is not consumed; without EXT no extended path is
+                     named; recall rows and replayed hint tails of closed layers are
+                     dropped. None is every layer (callers before the marks).
+        open_groups: The groups whose knowledge this turn may see (ADR-056 Decision 4,
+                     DpcAgent.open_groups). Group knowledge rows and replayed hint tails
+                     of any other group are dropped; None shows no group row.
+        owner_only_withheld: On a turn that is not the owner's, the owner_only tools,
+                     named in the capabilities section as owner-only and not available
+                     in this turn rather than as disabled by the firewall. None on the
+                     owner's turns.
         sent_annotations: message id -> the turn-context tail that was appended to
                           that user message when it was the current one. Replayed
                           byte-identically behind the message so the prompt stays a
                           pure append of the previous prompt (see sent_annotations.py).
+        previous_answer_note: The line about this agent's previous answer in this chat
+                          (`unbacked_claim.unbacked_claim_note`), first in this turn's
+                          tail; replayed with that tail like the rest of it.
 
     Returns:
         (messages, cap_info) tuple:
             - messages: List of message dicts ready for LLM
             - cap_info: Dict with token trimming metadata; carries `turn_context`,
               the tail appended to the current user message, for the caller to
-              record against the message id.
+              record against the message id, and `morning_brief`, the brief as
+              stored, only when this prompt carries it: the caller marks it
+              consumed once the request has been answered.
     """
     # --- Load memory ---
     memory.ensure_files()
@@ -513,7 +1331,14 @@ def build_llm_messages(
     MAX_SYSTEM_PROMPT_BYTES = 100_000
     if system_prompt is None:
         custom_prompt_path = agent_root / "memory" / "system_prompt.md"
-        if custom_prompt_path.exists():
+        # It is L5 (ADR-048 Decision 1 names it), so a turn with L5 closed does not read
+        # it: Warren's own was read whole in a group with another node (Zcode #71). Such a
+        # turn reads memory/system_prompt.shared.md instead, when there is one, and the
+        # default prompt otherwise (ADR-049 Decision 7); the two are alternatives, never
+        # joined.
+        if open_layers is not None and "L5" not in open_layers:
+            custom_prompt_path = agent_root / "memory" / SHARED_SYSTEM_PROMPT_FILE
+        if custom_prompt_path is not None and custom_prompt_path.exists():
             try:
                 size = custom_prompt_path.stat().st_size
                 if size > MAX_SYSTEM_PROMPT_BYTES:
@@ -533,11 +1358,19 @@ def build_llm_messages(
 
     # Semi-stable content: identity, scratchpad, knowledge, capabilities, skills
     semi_stable_parts = []
-    semi_stable_parts.extend(_build_memory_sections(memory))
+    l5_open = open_layers is None or "L5" in open_layers
+    ext_open = open_layers is None or "EXT" in open_layers
+    morning_brief = None
+    if l5_open:
+        semi_stable_parts.extend(_build_memory_sections(memory))
+        # The brief is L5 memory (ADR-048), so it is read only when L5 is open, and a
+        # closed turn leaves it unconsumed. It never joins the system block: it goes
+        # at the end of this turn's tail, below.
+        morning_brief = _pending_morning_brief(memory)
 
     # Knowledge base index
     kb_index_path = memory.knowledge_index_path()
-    if kb_index_path.exists():
+    if l5_open and kb_index_path.exists():
         kb_index = read_text(kb_index_path)
         if kb_index.strip():
             semi_stable_parts.append("## Knowledge base\n\n" + clip_text(kb_index, 50000))
@@ -546,112 +1379,56 @@ def build_llm_messages(
     # current user message below: it changes with every query, and anything that
     # changes every turn must stand behind the history, not in front of it.
     # Q1 = current user message (from task), Q2 = recent context window.
+    # A caller with a loop to keep free searches off it and passes the result in
+    # (DpcAgent.process via recall_off_loop); None searches here, inline.
     recall_text: Optional[str] = None
-    # conversation_history excludes current message (see agent.py:207 prior_history),
-    # so the task's own text is the primary query — fixes off-by-one (S79).
-    _CONTEXT_MSGS = 10
-    _human_text = task_query(task)
-    if conversation_history or _human_text:
-        _recent = (conversation_history or [])[-_CONTEXT_MSGS:]
-        _context_parts = [_h["content"] for _h in _recent
-                          if _h.get("role") in ("user", "assistant") and _h.get("content")]
-        _context_text = " ".join(_context_parts)
-
-        _query_text = _human_text or _context_text
-        if _query_text:
-            try:
-                from .active_recall import get_recall_block
-                from .retrieval import make_backend_for_agent
-                from .memory import EmbeddingProvider
-                import numpy as _np
-
-                _backend = make_backend_for_agent(agent_root)
-
-                _faiss_results = []
-                _q1_results = []
-                _q2_results = []
-                if _backend.vector.load():
-                    if embedding_provider is None:
-                        from .memory import get_embedding_provider
-                        embedding_provider = get_embedding_provider(local_files_only=True)
-                        log.info("Active Recall: created fallback EmbeddingProvider (local_files_only)")
-                    if _backend.vector.needs_rebuild(embedding_provider.model_name):
-                        log.info("Active Recall: vector index needs rebuild (model changed), skipping search")
-                    else:
-                        if _human_text:
-                            _q1_vec = _np.array(embedding_provider.embed(_human_text), dtype=_np.float32)
-                            _q1_results = _backend.vector.search(_q1_vec, FAISS_TOP_K)
-                        if _context_text:
-                            _q2_vec = _np.array(embedding_provider.embed(_context_text), dtype=_np.float32)
-                            _q2_results = _backend.vector.search(_q2_vec, FAISS_TOP_K)
-                        _faiss_results = _q1_results + _q2_results
-                    log.debug("Active Recall vector: %d results (Q1=%d + Q2=%d) — %s",
-                              len(_faiss_results), len(_q1_results), len(_q2_results),
-                              [m.get("source_file", "?") for m, _ in _faiss_results])
-
-                _keyword_results = []
-                _sparse_query = _human_text or _context_text
-                if _backend.text.load():
-                    _bm25_results = _backend.text.search(_sparse_query, BM25_TOP_K)
-                    _keyword_results.extend(_bm25_results)
-                    log.debug("Active Recall text: %d results — %s", len(_bm25_results),
-                              [m.get("source_file", "?") for m, _ in _bm25_results])
-
-                _graph_results = []
-                try:
-                    from .knowledge_graph import KnowledgeGraph
-                    _kg = _get_knowledge_graph(agent_root)
-                    _seed_files = list({m.get("source_file", "") for m, _ in _faiss_results + _keyword_results if m.get("source_file")})
-                    if _seed_files and _kg:
-                        _graph_results = _kg.graph_expand(_seed_files, max_hops=GRAPH_MAX_HOPS)
-                        if _graph_results:
-                            # Named like the other two channels. Counting them told us
-                            # the channel ran and nothing about what it produced, so
-                            # "does a graph result carry a key and an address" could
-                            # only be answered by waiting for one to win a slot —
-                            # which, at the lowest layer weight, it kept not doing.
-                            log.debug(
-                                "Active Recall Graph L7: %d results from %d seeds — %s",
-                                len(_graph_results), len(_seed_files),
-                                [(m.get("source_file", "?"), bool(m.get("source_path")))
-                                 for m, _ in _graph_results],
-                            )
-                except Exception:
-                    log.debug("Active Recall Graph L7: unavailable (cold start or no graph DB)")
-
-                _results = _backend.fuser.fuse(_faiss_results, _keyword_results, graph_results=_graph_results)
-                _ctx_ratio = (session_state or {}).get("context_usage_percent", 0) / 100.0
-                _recall = get_recall_block(
-                    _results, context_usage_ratio=_ctx_ratio, agent_root=agent_root,
-                    extended_read_enabled=extended_read_enabled,
-                    shared_knowledge_enabled=shared_knowledge_enabled,
-                    # The identity tools.jsonl writes for the same turn — join key,
-                    # not decoration.
-                    task_id=str(task.get("id") or ""),
-                )
-                if _recall:
-                    # Reported by the code that made the choice, not reconstructed
-                    # here: the count is what went in rather than what was considered,
-                    # the order and scores are post-decay, and the mode is the one that
-                    # was acted on instead of a second reading of the threshold.
-                    log.info("Active Recall injected %d of %d candidates (mode=%s): %s",
-                             len(_recall.injected), len(_results), _recall.mode,
-                             _recall.summary())
-                    recall_text = _recall.text
-                else:
-                    log.debug("Active Recall: no results matched query")
-            except Exception:
-                log.warning("Active Recall failed", exc_info=True)
+    if recall_results is None:
+        _queries = _recall_queries(task, conversation_history, session_state,
+                                   memory_system_enabled, active_recall_enabled)
+        recall_results = (_recall_candidates(
+            agent_root, _queries[0], _queries[1], embedding_provider,
+            visible=_row_predicate(open_layers, open_groups)) if _queries else [])
+    if recall_results:
+        try:
+            from .active_recall import get_recall_block
+            _recall = get_recall_block(
+                recall_results, context_usage_ratio=context_usage_ratio(session_state),
+                agent_root=agent_root,
+                max_results=max_recall_results,
+                extended_read_enabled=extended_read_enabled,
+                shared_knowledge_enabled=shared_knowledge_enabled,
+                extended_path_allowed=extended_path_allowed,
+                open_layers=open_layers,
+                open_groups=open_groups,
+                # The identity tools.jsonl writes for the same turn — join key,
+                # not decoration.
+                task_id=str(task.get("id") or ""),
+            )
+            if _recall:
+                # Reported by the code that made the choice, not reconstructed
+                # here: the count is what went in rather than what was considered,
+                # the order and scores are post-decay, and the mode is the one that
+                # was acted on instead of a second reading of the threshold.
+                log.info("Active Recall injected %d of %d candidates (mode=%s): %s",
+                         len(_recall.injected), len(recall_results), _recall.mode,
+                         _recall.summary())
+                recall_text = _recall.text
+            else:
+                log.debug("Active Recall: no results matched query")
+        except Exception:
+            log.warning("Active Recall failed", exc_info=True)
 
     # Tools & capabilities (generated from firewall — transparency)
     capabilities_section = _build_capabilities_section(
         agent_root, allowed_tools, all_tools, sandbox_read_only, sandbox_read_write,
+        owner_only_withheld=owner_only_withheld,
     )
     if capabilities_section:
         semi_stable_parts.append(capabilities_section)
 
     # Available skills (skill router — Read phase of Memento-Skills loop)
-    skills_section = _build_skills_section(skill_store)
+    skills_section = _build_skills_section(skill_store, allowed_tools, all_tools,
+                                           visibility=skill_visibility)
     if skills_section:
         semi_stable_parts.append(skills_section)
 
@@ -664,17 +1441,21 @@ def build_llm_messages(
     # the first byte of this block (measured: lcp 20150 of 111797, f_keep 0.18, on
     # an agent's own next turn — the previous conversation was in the cache whole).
     turn_parts: List[str] = []
+    if previous_answer_note:
+        turn_parts.append(previous_answer_note)
     if recall_text:
         turn_parts.append(recall_text)
     turn_parts.append(
-        _build_runtime_section(agent_root, task, session_state, billing_model=billing_model))
+        _build_runtime_section(agent_root, task, session_state, billing_model=billing_model,
+                               provider_facts=provider_facts,
+                               owner_turn=open_layers is None
+                               or frozenset({"L5", "L6", "EXT"}) <= open_layers))
+    turn_parts.append(_build_sandbox_paths_section(sandbox_read_only, sandbox_read_write)
+                      if ext_open else EXTENDED_ACCESS_CLOSED)
     turn_parts.extend(_build_recent_sections(memory, task_id=task.get("id", "")))
-
-    # DPC context (personal, device)
-    if dpc_context:
-        dpc_context_text = _build_dpc_context_section(dpc_context)
-        if dpc_context_text:
-            turn_parts.append(dpc_context_text)
+    # Last, so that strip_closed_layers can cut it from a replayed tail as one piece.
+    if morning_brief:
+        turn_parts.append(morning_brief[0])
 
     # Context breakdown for UI tooltip (token estimates per component)
     def _section_name(text: str) -> str:
@@ -709,12 +1490,21 @@ def build_llm_messages(
     # that once carried a turn-context tail gets the same tail back, byte for byte:
     # the tail is what the engine saw, and only that shape is a prefix of this prompt.
     _annotations = sent_annotations or {}
+    if open_layers is not None:
+        # A tail sent on an earlier turn may name a layer this turn may not see
+        # (D3): it goes without that part, at the cost of one cold prefill. With every
+        # layer open only a group this turn may not read is cut (ADR-056: the owner's
+        # 1:1 after include_group_knowledge was cleared); otherwise the tail is unchanged.
+        _annotations = {k: strip_closed_layers(v, open_layers, open_groups)
+                        for k, v in _annotations.items()}
     _replayed = 0
     if conversation_history:
         is_group = str(task.get("id") or "").startswith("group-")
         for hist_msg in conversation_history:
             content = hist_msg.get("content", "")
-            if not content:
+            # An answer that is only a posted file (chat_post_file) has no text and is
+            # replayed as its marker; any other record with no text stays out, as before.
+            if not content and not file_attachment_markers(hist_msg):
                 continue
             if reader_identity is not None:
                 role = derive_history_role(hist_msg, reader_identity, is_group)
@@ -724,7 +1514,7 @@ def build_llm_messages(
                 role = hist_msg.get("role", "")
                 if role not in ("user", "assistant"):
                     continue
-            content = history_prefix(hist_msg) + content
+            content = history_prefix(hist_msg) + history_body(hist_msg)
             if role == "user":
                 tail = _annotations.get(str(hist_msg.get("id") or ""))
                 if tail:
@@ -747,8 +1537,10 @@ def build_llm_messages(
         # "[sender]: text" while the history keeps "text", so rendering the task
         # text here would differ from the same message rendered as history next
         # turn — found by Johnny running the shipped code, 2026-08-19.
+        # With its image markers: the record comes back as history next turn
+        # with them, and this turn would otherwise break the prefix on them.
         body = trigger_record.get("content")
-        body = body if isinstance(body, str) and body.strip() else None
+        body = history_body(trigger_record) if isinstance(body, str) and body.strip() else None
         if isinstance(user_content, str):
             user_content = history_prefix(trigger_record) + (body or user_content)
         elif isinstance(user_content, list):
@@ -774,16 +1566,30 @@ def build_llm_messages(
         name = _section_name(_p)
         if "ACTIVE RECALL" in _p or "RECALL HINTS" in _p:
             import re as _re
-            _files = _re.findall(r'\[(?:EXT|L\d+)\]\s*(\S+?)[:,]', _p)
+            _files = _re.findall(r'\[(?:EXT|L\d+|(?i:group))\]\s*(\S+?)[:,]', _p)
             if _files:
                 name = f"Active Recall ({', '.join(_files)})"
         _context_breakdown.append({"name": name, "tokens": estimate_tokens(_p)})
 
+    # What is recorded for replay (cap_info "turn_context", sent_annotations) is the
+    # tail exactly as sent, the brief included: the message is replayed byte for byte
+    # (ADR-040 F2), so the model keeps the brief for the session. A later turn with L5
+    # closed cuts it from the replay (strip_closed_layers). The system block is untouched.
     turn_context = format_turn_context(turn_parts)
+    if morning_brief and not (turn_parts and turn_parts[-1] == morning_brief[0]):
+        morning_brief = None
     messages.append({"role": "user", "content": append_turn_context(user_content, turn_context)})
     cap_info["context_breakdown"] = _context_breakdown
     cap_info["turn_context"] = turn_context
     cap_info["replayed_tails"] = _replayed
+    # The brief as stored, when this prompt carries it: building the prompt does not
+    # consume it. The caller marks it (_mark_morning_brief_consumed) once the first
+    # request that carries it has been answered; a turn stopped, refused or killed
+    # before that leaves it unconsumed and the next turn offers it again.
+    # The tail of that turn is recorded after the answer too (agent.py), so a turn that
+    # never got one leaves no replayable brief behind for the next offer to double.
+    if morning_brief:
+        cap_info["morning_brief"] = morning_brief[1]
 
     return messages, cap_info
 
@@ -799,8 +1605,12 @@ TURN_CONTEXT_NOTE = (
     "Each user message may end with a block between " + TURN_CONTEXT_OPEN + " and "
     + TURN_CONTEXT_CLOSE + ". The runtime appends it, not the user: recall hints, "
     "runtime state (clock, budget, session counters) and recent activity as they were "
-    "when that message was sent. In earlier messages the block describes that moment, "
-    "not now; the block on the latest message is current."
+    "when that message was sent. The morning brief after a sleep cycle normally arrives as "
+    "a chat message; only if that post did not happen does it ride at the end of the block "
+    "of the first message after the sleep, and stay in that message for the rest of the "
+    "session (a turn with layer L5 closed replays it without the brief). In earlier "
+    "messages the block describes that moment, not now; the block on the latest message "
+    "is current."
 )
 
 
@@ -872,21 +1682,6 @@ def _prune_turn_parts_to_cap(
             estimated = _total(parts)
     info["estimated_tokens_after"] = estimated
     return parts, info
-
-
-def _build_dpc_context_section(dpc_context: Dict[str, Any]) -> str:
-    """Build DPC personal/device context section."""
-    parts = []
-
-    if dpc_context.get("personal"):
-        parts.append(f"<PERSONAL_CONTEXT>\n{dpc_context['personal']}\n</PERSONAL_CONTEXT>")
-
-    if dpc_context.get("device"):
-        parts.append(f"<DEVICE_CONTEXT>\n{dpc_context['device']}\n</DEVICE_CONTEXT>")
-
-    if parts:
-        return "## DPC Context\n\n" + "\n\n".join(parts)
-    return ""
 
 
 # There is deliberately no «How to Use Tools» section in the prompt below, and the
@@ -1004,10 +1799,10 @@ Available skills are listed below. Choose the one whose description best matches
 
 Your runtime context includes session metrics:
 - `history_tokens` — conversation messages only (matches UI counter)
-- `tokens_after_last_response` — full context size measured AFTER your previous response (system + memory + tools + history)
+- `tokens_after_last_response` — full context size measured AFTER your previous response (system + memory + tools + history). `null` means not measured in this chat yet (e.g. the first turn after a restart) — it does NOT mean empty; read `history_usage_percent` as the floor
 - `tokens_after_last_response_at` — ISO 8601 timestamp of when `tokens_after_last_response` was measured
-- `context_usage_percent` — how full your context window is (based on `tokens_after_last_response`)
-- `context_breakdown` — per-section composition of your previous request's context: section name + estimated tokens (system prompt, scratchpad, identity, knowledge index, skills, tool capabilities, Active Recall with its file list). Token values are rough estimates — read the proportions, not the absolutes.
+- `context_usage_percent` — how full your context window is (based on `tokens_after_last_response`); `null` when that is `null`
+- `context_breakdown` — per-section composition of your previous request in this chat: section name + estimated tokens (system prompt, scratchpad, identity, knowledge index, skills, tool capabilities, Active Recall with its file list). Token values are rough estimates — read the proportions, not the absolutes.
 
 **Thresholds:**
 - >65%: Start wrapping up open threads, save important insights
@@ -1028,6 +1823,16 @@ higher (this turn's user message + tool results are not yet included). Treat
 the value as a lower bound on current usage. Use `tokens_after_last_response_at`
 to judge how recent the measurement is — if many tool rounds passed since,
 the live number may be noticeably above this lower bound.
+
+Your runtime `budget` says who runs and pays for your model calls:
+- `provider_alias` — the model endpoint you run on; `route` — `local` (this node's engine) or `peer` (another node's, named in `served_by`)
+- `provider_kind` — `self_hosted` (a model on the serving node's own hardware), `vendor` (a paid API) or `unknown`
+- `tokens_paid_by` — per token only: `nobody` (a self-hosted model and no tariff to pay; power and card time still cost), `this_node` (this node's API key, or a peer's tariff above zero, which the caller pays), `peer` (a vendor model the peer serves as a gift) or `unknown`. On a peer route this is read from the tariff the peer last quoted, not from a receipt
+- `agent_lifetime_tokens` — tokens YOU have used across all your chats and tasks since your state began; not this chat, not this node
+- `billing` and the `*_usd` fields appear only when your configuration sets a billing model
+
+In a group, `task.participants` names each agent's node: `[agent on this node]` is on the same node as you, `[agent on peer X]` runs on peer X's node; `external agent` is a session outside DPC posting through the bridge, on this node or on a peer.
+In a group, `task.chat_name` is the group's name and `task.description` its topic as its members wrote it, in full; `created_by` and `created_at` say who made the group and when, `session_started_at` is when the group last agreed to start over (absent: its history was never reset), `reasoning_effort` is the group's own setting for the model call (absent: none), `is_discord_bridge` marks a group mirrored from Discord, and `persist_history` / `live_history_boundary` say whether this node keeps the group's history and from which moment.
 
 ## Constraints
 
@@ -1051,12 +1856,89 @@ If you want user confirmation — ask and STOP. Do not answer your own question 
 # Tool History Compaction (for long conversations)
 # ---------------------------------------------------------------------------
 
+# Tools whose call only reads, so repeating it returns the data again (the
+# current state of it, which may differ from what the cut result held). A cut
+# result of any other tool is reachable by its address alone (ADR-045 dec. 2).
+REPEATABLE_TOOLS = frozenset({
+    "read_file", "read_document", "list_dir", "search_files", "search_in_file",
+    "git_status", "git_diff", "git_log",
+})
+
+_ARG_VALUE_CHARS = 80
+_ARGS_CHARS = 240
+
+
+def _call_of(messages: list, round_start: int, tool_call_id: Any) -> Tuple[str, Any]:
+    """(name, arguments) of the call a tool result answers, read from the call itself."""
+    for tc in messages[round_start].get("tool_calls") or []:
+        if tc.get("id") == tool_call_id:
+            fn = tc.get("function") or {}
+            return str(fn.get("name") or "tool"), fn.get("arguments")
+    return "tool", None
+
+
+def _compact_args(arguments: Any) -> str:
+    """The call's arguments in one bounded line: key=value, values JSON, long ones shortened."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (json.JSONDecodeError, TypeError):
+            pass
+    if not isinstance(arguments, dict):
+        text = "" if arguments is None else json.dumps(arguments, ensure_ascii=False, default=str)
+        return text if len(text) <= _ARGS_CHARS else text[:_ARGS_CHARS] + "…"
+    parts = []
+    for key, value in arguments.items():
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+        if len(text) > _ARG_VALUE_CHARS:
+            text = text[:_ARG_VALUE_CHARS] + f"…({len(text)} chars)"
+        parts.append(f"{key}={text}")
+    line = ", ".join(parts)
+    return line if len(line) <= _ARGS_CHARS else line[:_ARGS_CHARS] + "…"
+
+
+def cut_placeholder(tool: str, arguments: Any, chars: int, address: Optional[str],
+                    head: str = "") -> str:
+    """What stands in the context for an evicted tool result.
+
+    A pure function of its inputs, so a cut renders the same bytes every time
+    and the prompt prefix after it stays stable. `address` is relative to the
+    agent's root, the path read_file resolves; without one (a failed write)
+    the first characters of the result are all that is left, and it says so.
+    """
+    call = f"{tool}({_compact_args(arguments)})"
+    if not address:
+        return (f"[Cut from context: {call} returned {chars:,} chars; no stored copy. "
+                f"First {len(head)} chars follow.]\n{head}")
+    again = (
+        "Re-running the same call also returns the data (as it is now)."
+        if tool in REPEATABLE_TOOLS else
+        "Read the address to get it back; do not re-run the call for it."
+    )
+    return (f"[Cut from context: {call} returned {chars:,} chars. "
+            f"Full output: {address} (read_file reads it). {again}]")
+
+
+def tool_output_of(msg: Dict[str, Any]) -> str:
+    """A tool message's text without the context line the loop put at its end (`_context_line`,
+    loop.context_budget_line): what a cut measures, summarises or heads its placeholder with."""
+    content = str(msg.get("content") or "")
+    line = msg.get("_context_line")
+    suffix = f"\n\n{line}" if line else ""
+    if suffix and content.endswith(suffix):
+        return content[:-len(suffix)]
+    return content
+
+
 def compact_tool_history(messages: list, keep_recent: int = 6) -> list:
     """
     Compress old tool call/result message pairs into compact summaries.
 
-    Keeps the last `keep_recent` tool-call rounds intact.
-    Older rounds get their tool results truncated to short summaries.
+    Keeps the last `keep_recent` tool-call rounds intact. In older rounds a tool
+    result longer than _KEEP_ASIS_CHARS becomes a `cut_placeholder` naming the
+    call, its size and the address of the full output the loop stored at the
+    call; a shorter one is kept verbatim, since the placeholder would save
+    little and cost a re-read. Either way it is marked and never cut again.
     """
     tool_round_starts = []
     for i, msg in enumerate(messages):
@@ -1074,6 +1956,10 @@ def compact_tool_history(messages: list, keep_recent: int = 6) -> list:
             result.append(msg)
             continue
 
+        if msg.get("_compacted"):  # cut once, never again: re-applying changes nothing
+            result.append(msg)
+            continue
+
         if msg.get("role") == "tool" and i > 0:
             parent_round = None
             for rs in reversed(tool_round_starts):
@@ -1082,17 +1968,27 @@ def compact_tool_history(messages: list, keep_recent: int = 6) -> list:
                     break
             if parent_round is not None and parent_round in rounds_to_compact:
                 content = str(msg.get("content") or "")
-                # Compact tool result
-                summary = content[:200] if len(content) > 200 else content
-                result.append({**msg, "content": summary})
+                output = tool_output_of(msg)
+                if len(output) > _KEEP_ASIS_CHARS:  # the placeholder takes an old context line with it
+                    tool, arguments = _call_of(messages, parent_round, msg.get("tool_call_id"))
+                    content = cut_placeholder(
+                        tool, arguments, int(msg.get("_output_chars") or len(output)),
+                        msg.get("_output_at"), head=output[:200],
+                    )
+                result.append({**msg, "content": content, "_compacted": True})
                 continue
 
         if i in rounds_to_compact and msg.get("role") == "assistant":
             # Compact assistant message
             content = msg.get("content") or ""
             if len(content) > 200:
-                content = content[:200] + "..."
-            result.append({**msg, "content": content})
+                content = content[:200] + f"… [shortened by a context cut from {len(content):,} chars]"
+            compacted = {**msg, "content": content, "_compacted": True}
+            # A round whose result has been cut to 200 characters keeps no notes:
+            # the reasoning is the largest thing on the turn, and reasoning about
+            # evidence that is no longer there is worse than none.
+            compacted.pop("thinking", None)
+            result.append(compacted)
             continue
 
         result.append(msg)
@@ -1119,12 +2015,47 @@ _COMPACT_RESULT_PROMPT = (
 )
 
 
+class PartialCompaction(RuntimeError):
+    """A summary call failed part-way; ``result`` keeps the summaries already bought.
+
+    Messages not summarised are left exactly as they were (unmarked), so the
+    caller's deterministic fallback treats only those and a later batch does not
+    ask the model for a summary that already exists.
+    """
+
+    def __init__(self, cause: BaseException, result: List[Dict[str, Any]]):
+        super().__init__(str(cause) or type(cause).__name__)
+        self.cause = cause
+        self.result = result
+
+
+def _turn_stopped(
+    stop_event: Optional[asyncio.Event] = None,
+    kill_event: Optional[asyncio.Event] = None,
+) -> bool:
+    """Whether Stop/Kill ended this turn or took its card hold out of line."""
+    hold = current_card_hold()
+    if hold is not None and hold.taken_out:
+        return True
+    for ev in (stop_event, kill_event):
+        if ev is not None:
+            try:
+                if ev.is_set():
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 async def compact_tool_history_llm(
     messages: List[Dict[str, Any]],
     llm_manager: Any,
     provider_alias: Optional[str],
     keep_recent: int = 6,
     timeout_s: float = 180.0,
+    *,
+    stop_event: Optional[asyncio.Event] = None,
+    kill_event: Optional[asyncio.Event] = None,
 ) -> List[Dict[str, Any]]:
     """Incremental structured compaction of old tool results via a (thinking-disabled)
     model.
@@ -1135,9 +2066,11 @@ async def compact_tool_history_llm(
     (one result), which is what makes it fast — a single batch summary of the whole old
     history can exceed the model's own context window (see ADR-033 Validation bench-2).
 
-    Raises on model failure (error, timeout, or empty summary) so the caller can apply
-    the strategy fallback ladder. Never swallows — a silent failure would leave the
-    context uncompacted and overflow the window.
+    Raises ``PartialCompaction`` on model failure (error, timeout, or empty summary) so
+    the caller can apply the strategy fallback ladder. Never swallows — a silent failure
+    would leave the context uncompacted and overflow the window. The exception carries
+    the list with every summary already paid for; after the first failure the model is
+    not called again in this pass and the rest are left untouched for the fallback.
     """
     tool_round_starts = [
         i for i, m in enumerate(messages)
@@ -1147,34 +2080,94 @@ async def compact_tool_history_llm(
         return messages
 
     rounds_to_compact = set(tool_round_starts[:-keep_recent])
-    result: List[Dict[str, Any]] = []
+    if _turn_stopped(stop_event, kill_event):
+        hold = current_card_hold()
+        if hold is not None and hold.borrow is not None:
+            hold.taken_out = True
+        raise TakenOutOfTheCardQueue("stopped by user before compaction", "", "")
 
-    for i, msg in enumerate(messages):
-        if msg.get("role") == "tool" and not msg.get("_compacted"):
-            parent_round = None
-            for rs in reversed(tool_round_starts):
-                if rs < i:
-                    parent_round = rs
-                    break
-            if parent_round in rounds_to_compact:
-                content = str(msg.get("content") or "")
-                if len(content) > _KEEP_ASIS_CHARS:
-                    prompt = _COMPACT_RESULT_PROMPT.format(body=content)
-                    summary = await asyncio.wait_for(
-                        llm_manager.query(prompt, provider_alias=provider_alias),
-                        timeout=timeout_s,
-                    )
-                    summary = (summary or "").strip()
-                    if not summary:
-                        raise RuntimeError("compaction model returned an empty summary")
-                    result.append({**msg, "content": summary, "_compacted": True})
-                    continue
-                # Small result: keep verbatim, but mark so we don't re-check it.
-                result.append({**msg, "_compacted": True})
+    result: List[Dict[str, Any]] = []
+    failure: Optional[BaseException] = None
+    # Rounds holding a large result nobody bought a summary for (the call that failed, or
+    # the ones skipped after it): never marked, so the next batch buys them.
+    unfinished: set = set()
+    failed_at = len(messages)  # the index of the result whose summary failed
+
+    with a_card_borrow(), waiting_for_the_card_at_most(
+        timeout_s, "the compaction model's timeout",
+    ):
+        for i, msg in enumerate(messages):
+            if i in rounds_to_compact and msg.get("role") == "assistant" and not msg.get("_compacted"):
+                # Marked below, once the round's results are known: its notes go with its
+                # results, and a round that still holds a raw large result is not cut.
+                result.append(msg)
                 continue
 
-        result.append(msg)
+            if msg.get("role") == "tool" and not msg.get("_compacted"):
+                parent_round = None
+                for rs in reversed(tool_round_starts):
+                    if rs < i:
+                        parent_round = rs
+                        break
+                if parent_round in rounds_to_compact:
+                    content = tool_output_of(msg)  # a summary of the output, not of an old context line
+                    if len(content) > _KEEP_ASIS_CHARS:
+                        if _turn_stopped(stop_event, kill_event):
+                            hold = current_card_hold()
+                            if hold is not None and hold.borrow is not None:
+                                hold.taken_out = True
+                            raise TakenOutOfTheCardQueue("stopped by user during compaction", "", "")
+                        if failure is not None:  # no more paid calls after a failure, and no marks
+                            unfinished.add(parent_round)
+                            result.append(msg)
+                            continue
+                        try:
+                            prompt = _COMPACT_RESULT_PROMPT.format(body=content)
+                            summary = await asyncio.wait_for(
+                                llm_manager.query(prompt, provider_alias=provider_alias),
+                                timeout=timeout_s,
+                            )
+                            summary = (summary or "").strip()
+                            if not summary:
+                                raise RuntimeError("compaction model returned an empty summary")
+                        except TakenOutOfTheCardQueue:
+                            raise
+                        except Exception as e:
+                            failure, failed_at = e, i
+                            unfinished.add(parent_round)
+                            result.append(msg)
+                            continue
+                        if msg.get("_output_at"):  # ADR-045: a summary is a cut too
+                            summary += f"\n[Full output: {msg['_output_at']} (read_file reads it).]"
+                        result.append({**msg, "content": summary, "_compacted": True})
+                        continue
+                    if failure is not None:  # nothing is marked once a call has failed
+                        result.append(msg)
+                        continue
+                    # Small result: keep verbatim, but mark so we don't re-check it.
+                    result.append({**msg, "_compacted": True})
+                    continue
 
+            result.append(msg)
+
+    # A round is marked cut when it lies wholly before the first failure and its results are
+    # all summaries or small: what a failed pass did not buy it does not mark, so the next
+    # batch buys it.
+    for start in rounds_to_compact:
+        if start >= failed_at or start in unfinished:
+            continue
+        parent = result[start]
+        if parent.get("role") == "assistant" and not parent.get("_compacted"):
+            # Same rule as the deterministic compactor: once this round's results
+            # are summaries, its notes go with them. The notes stay on the recent
+            # tail, which is where they are read. The mark is what `uncut_rounds`
+            # counts, so a round is cut once and the boundary stays put after it.
+            aged = {k: v for k, v in parent.items() if k != "thinking"}
+            aged["_compacted"] = True
+            result[start] = aged
+
+    if failure is not None:
+        raise PartialCompaction(failure, result)
     return result
 
 
@@ -1206,6 +2199,182 @@ class CompactionState:
         self.max_fails = 3
         self.compacting = False   # True while usage sits above release
         self.fail_streak = 0
+        self.skip_logged = False  # a "cut skipped" line was written since the last real cut
+        # The last cut this run made, for the UI's progress strip (None before the first):
+        # {"round", "reason": "rounds" | "pressure" | "summary", "freed_tokens", "kept_rounds"}.
+        self.last_context_cut: Optional[Dict[str, Any]] = None
+
+
+# A cut rewrites the prompt from its boundary on, and a local engine re-reads
+# everything after the first changed message. So a cut fires rarely and deep:
+# below the pressure line (compaction on only) once at least CUT_MIN_BATCH rounds can go at once,
+# at or above it down to EMERGENCY_KEEP rounds, and with compaction off also when
+# OFF_ROUND_BOUND rounds have piled up uncut. Between cuts the prefix is stable.
+CUT_MIN_BATCH = 6
+EMERGENCY_KEEP = 2
+OFF_ROUND_BOUND = 24
+# A cut costs one prefix-cache miss from its boundary whatever it frees, so a planned
+# cut whose replaceable results add up to fewer tokens than this is not worth it and is
+# skipped (never at pressure). Live 2026-10-22: a cut of one 4,092-char result (~1k
+# tokens) left the prompt at 80.4k and re-read ~17k tokens; the cuts that paid for
+# themselves freed 8-11k. 4k sits between: four times the empty one, a third of the
+# smallest useful one. Absolute, not a share of the window: the re-read the cut causes
+# does not shrink with the window.
+CUT_MIN_FREED_TOKENS = 4000
+
+
+def uncut_rounds(messages: List[Dict[str, Any]]) -> int:
+    """Tool rounds no compactor has cut yet — what the cut rule counts."""
+    return sum(
+        1 for m in messages
+        if m.get("role") == "assistant" and m.get("tool_calls") and not m.get("_compacted")
+    )
+
+
+_EVICTED_LOGGED = 10
+
+
+def _evictable(messages: List[Dict[str, Any]], keep_recent: int):
+    """(parent_index, message) for each tool result a cut keeping `keep_recent`
+    rounds would replace: older than the kept rounds, not already cut, longer than
+    _KEEP_ASIS_CHARS. The one definition both the log line and the size guard use."""
+    starts = [i for i, m in enumerate(messages)
+              if m.get("role") == "assistant" and m.get("tool_calls")]
+    if len(starts) <= keep_recent:
+        return
+    cut = set(starts[:-keep_recent])
+    starts_set = set(starts)
+    parent = None
+    for i, msg in enumerate(messages):
+        if i in starts_set:
+            parent = i
+            continue
+        if (msg.get("role") != "tool" or parent not in cut or msg.get("_compacted")
+                or len(tool_output_of(msg)) <= _KEEP_ASIS_CHARS):
+            continue
+        yield parent, msg
+
+
+def freeable_tokens(messages: List[Dict[str, Any]], keep_recent: int) -> int:
+    """Tokens in the tool results a cut keeping `keep_recent` rounds would replace
+    (the same chars/4 estimate the rest of the module uses)."""
+    return sum(estimate_tokens(str(m.get("content") or ""))
+               for _, m in _evictable(messages, keep_recent))
+
+
+def estimate_messages_tokens(messages: List[Dict[str, Any]]) -> int:
+    """What these messages add to a prompt, by the same chars/4 estimate: each message's
+    text (a block list counts its text blocks) and the name and arguments of its calls.
+    Used to project the next request from the last measured one (loop.py), so it is a
+    sum over what was appended, never an estimate of a whole prompt."""
+    total = 0
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, list):
+            total += sum(estimate_tokens(str(b.get("text", ""))) for b in content
+                         if isinstance(b, dict) and b.get("type") == "text")
+        elif content:
+            total += estimate_tokens(str(content))
+        for call in m.get("tool_calls") or ():
+            fn = call.get("function") or {}
+            total += estimate_tokens(f"{fn.get('name', '')}{fn.get('arguments', '')}")
+    return total
+
+
+def text_of_messages(messages: List[Dict[str, Any]]) -> str:
+    """The text these messages put in a prompt, for an engine to count: each message's role
+    and text (a block list contributes its text blocks) and the name and arguments of its
+    calls. The same things `estimate_messages_tokens` sums, as one string; images and
+    anything else that is not text are left out here as there."""
+    parts: List[str] = []
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, list):
+            content = "\n".join(str(b.get("text", "")) for b in content
+                                if isinstance(b, dict) and b.get("type") == "text")
+        parts.append(f"{m.get('role', '')}: {content or ''}")
+        for call in m.get("tool_calls") or ():
+            fn = call.get("function") or {}
+            parts.append(f"{fn.get('name', '')}{fn.get('arguments', '')}")
+    return "\n".join(parts)
+
+
+# What an agent turn keeps free for the model's answer: the larger of 5 % of the window and
+# CONTEXT_ROUND_RESERVE_TOKENS, which is itself capped at 20 % of the window. The pre-turn check
+# (agent.py) refuses below it, the live strip shows it, and on a local engine ContextLimitGuard
+# stops at the window less this much.
+CONTEXT_ROUND_RESERVE_TOKENS = 16384
+
+
+def context_reserve_of(window: int) -> int:
+    return max(int(window * 0.05), min(CONTEXT_ROUND_RESERVE_TOKENS, int(window * 0.2)))
+
+
+def evicted_calls(messages: List[Dict[str, Any]], keep_recent: int) -> str:
+    """The results a cut keeping `keep_recent` rounds replaces, for the log line:
+    `tool:chars@address`, at most _EVICTED_LOGGED of them, then a count."""
+    entries = []
+    for parent, msg in _evictable(messages, keep_recent):
+        tool, _ = _call_of(messages, parent, msg.get("tool_call_id"))
+        chars = int(msg.get("_output_chars") or len(str(msg.get("content") or "")))
+        entries.append(f"{tool}:{chars}@{msg.get('_output_at') or 'unstored'}")
+    if not entries:
+        return "none"
+    shown = " ".join(entries[:_EVICTED_LOGGED])
+    more = len(entries) - _EVICTED_LOGGED
+    return shown + (f" +{more} more" if more > 0 else "")
+
+
+def plan_cut(
+    messages: List[Dict[str, Any]],
+    state: CompactionState,
+    ratio: float,
+    *,
+    entered: bool,
+    summariser: bool,
+) -> Optional[int]:
+    """How many recent rounds to keep if a cut fires this round, else None.
+
+    `entered` is the round the hysteresis switched on; `summariser` says the
+    on path (an LLM compactor) runs, which has no round bound of its own.
+    """
+    uncut = uncut_rounds(messages)
+    if state.compacting and ratio >= UNDER_PRESSURE:
+        # The tail alone may hold the window above release, so keeping the usual
+        # six would cut one round every round; cut deeper and wait for a batch.
+        return EMERGENCY_KEEP if uncut > state.keep_recent else None
+    if uncut <= state.keep_recent:
+        return None
+    if state.compacting and (entered or uncut - state.keep_recent >= CUT_MIN_BATCH):
+        return state.keep_recent
+    if not summariser and uncut >= OFF_ROUND_BOUND:
+        return state.keep_recent
+    return None
+
+
+def _note_cut(
+    state: CompactionState,
+    before: List[Dict[str, Any]],
+    after: List[Dict[str, Any]],
+    *,
+    round_idx: int,
+    reason: str,
+    kept: int,
+) -> List[Dict[str, Any]]:
+    """Record a cut that happened on `state.last_context_cut` and return `after`.
+    Freed tokens are the chars/4 estimate of the list before minus after; a pass
+    that freed nothing (every old result short enough to keep) records nothing,
+    so the strip never says "−0.0K"."""
+    if after is not before:
+        freed = estimate_messages_tokens(before) - estimate_messages_tokens(after)
+        if freed > 0:
+            state.last_context_cut = {
+                "round": round_idx,
+                "reason": reason,
+                "freed_tokens": freed,
+                "kept_rounds": kept,
+            }
+    return after
 
 
 async def apply_compaction(
@@ -1216,46 +2385,98 @@ async def apply_compaction(
     llm_manager: Any,
     notify: Optional[Any] = None,
     round_idx: int = 0,
+    stop_event: Optional[asyncio.Event] = None,
+    kill_event: Optional[asyncio.Event] = None,
 ) -> List[Dict[str, Any]]:
     """Decide whether/how to compact this round and return the (maybe) compacted list.
 
-    Toggle off (or no llm_manager) → the pre-existing round-count prefix truncation,
-    unchanged. Toggle on → window-adaptive trigger with hysteresis; on LLM failure,
-    degrade the *strategy* (keep more verbatim: 12 → 18) and ``notify`` the user,
-    with a circuit breaker after ``max_fails`` consecutive failures. The model is
-    never swapped. Mutates ``state`` (compacting / fail_streak).
+    Both settings share one cut rule (`plan_cut`): between cuts the list comes
+    back unchanged. The trigger differs: on, the agent's `compaction_threshold`
+    with hysteresis; off, only the pressure line, because `compaction_threshold`
+    is the summariser's setting and a deterministic cut at 50% of the window
+    throws away rounds there is still room for. Toggle off (or no llm_manager) →
+    deterministic truncation. Toggle on → the summariser; on
+    its failure, degrade the *strategy* (keep more verbatim: 12 → 18) and
+    ``notify`` the user, with a circuit breaker after ``max_fails`` consecutive
+    failures. The model is never swapped. Mutates ``state``.
     """
-    if not state.enabled or llm_manager is None:
-        if round_idx > 8:
-            return compact_tool_history(messages, keep_recent=6)
-        return messages
-
+    summariser = state.enabled and llm_manager is not None
     ratio = (last_prompt_tokens / state.window) if state.window else 0.0
-    if not state.compacting and ratio >= state.threshold:
+    # Off has no deadband: it is under pressure or it is not, and below the line
+    # only the round bound cuts.
+    enter, release = (
+        (state.threshold, state.release) if summariser
+        else (UNDER_PRESSURE, UNDER_PRESSURE)
+    )
+    entered = False
+    if not state.compacting and ratio >= enter:
         state.compacting = True
-    elif state.compacting and ratio < state.release:
+        entered = True
+    elif state.compacting and ratio < release:
         state.compacting = False
 
-    if not state.compacting:
+    keep_after = plan_cut(messages, state, ratio, entered=entered, summariser=summariser)
+    if keep_after is None:
         return messages
+    # The size guard: a planned cut that would replace almost nothing is skipped, not
+    # postponed by any state change, so the uncut rounds keep piling up and the same
+    # test runs on the larger batch next round. The pressure path is never held back
+    # (the window is the thing failing there); the compaction-off round bound is, since
+    # its cut costs the same cache miss.
+    if not (state.compacting and ratio >= UNDER_PRESSURE):
+        freed = freeable_tokens(messages, keep_after)
+        if freed < CUT_MIN_FREED_TOKENS:
+            # INFO once per skipped stretch, DEBUG for the rounds that repeat it.
+            (log.debug if state.skip_logged else log.info)(
+                "context cut skipped: round=%d would free ~%d tokens (< %d)",
+                round_idx, freed, CUT_MIN_FREED_TOKENS,
+            )
+            state.skip_logged = True
+            return messages
+    state.skip_logged = False
+    log.info(
+        "context cut: round=%d usage=%.1f%% uncut_rounds=%d keep=%d summariser=%s evicted=%s",
+        round_idx, ratio * 100, uncut_rounds(messages), keep_after, summariser,
+        evicted_calls(messages, keep_after),
+    )
+    # A deterministic cut's reason: the pressure line, else the compaction-off round bound.
+    det_reason = "pressure" if ratio >= UNDER_PRESSURE else "rounds"
+    if not summariser:
+        return _note_cut(state, messages, compact_tool_history(messages, keep_recent=keep_after),
+                         round_idx=round_idx, reason=det_reason, kept=keep_after)
 
     # ADR-033 observability: one line each time compaction runs, so a live agent's
     # compaction behaviour is visible in the log (grep "ADR-033 compaction").
     log.debug(
         "ADR-033 compaction: round=%d usage=%.1f%% (>= %.0f%%), window=%d, provider=%s, keep_recent=%d",
         round_idx, ratio * 100, state.threshold * 100, state.window,
-        state.provider or "default", state.keep_recent,
+        state.provider or "default", keep_after,
     )
 
     if state.fail_streak < state.max_fails:
+        if _turn_stopped(stop_event, kill_event):
+            log.info("ADR-033 compaction skipped: turn stopped by user (round=%d)", round_idx)
+            return messages
         try:
             out = await compact_tool_history_llm(
-                messages, llm_manager, state.provider, keep_recent=state.keep_recent,
+                messages, llm_manager, state.provider, keep_recent=keep_after,
+                stop_event=stop_event, kill_event=kill_event,
             )
             state.fail_streak = 0
             log.debug("ADR-033 compaction: done (round=%d, usage was %.1f%%)", round_idx, ratio * 100)
-            return out
+            return _note_cut(state, messages, out,
+                             round_idx=round_idx, reason="summary", kept=keep_after)
+        except TakenOutOfTheCardQueue:
+            log.info("ADR-033 compaction stopped by user (round=%d)", round_idx)
+            return messages
         except Exception as e:
+            # Summaries already bought stay in the transcript (marked, so the
+            # next batch skips them); the ladder below treats only the rest.
+            before_the_cut = messages
+            summarised = isinstance(e, PartialCompaction)
+            if summarised:
+                messages = e.result
+                e = e.cause
             # Strategy fallback ladder (not a model switch): keep MORE verbatim as a
             # data-integrity step, and notify the user.
             state.fail_streak += 1
@@ -1282,7 +2503,10 @@ async def apply_compaction(
                 )
             else:
                 keep = {1: 12, 2: 18}.get(state.fail_streak, state.keep_recent)
-            return compact_tool_history(messages, keep_recent=keep)
+            return _note_cut(state, before_the_cut, compact_tool_history(messages, keep_recent=keep),
+                             round_idx=round_idx,
+                             reason="summary" if summarised else det_reason, kept=keep)
 
     # Circuit broken: stop calling the model; keep context bounded deterministically.
-    return compact_tool_history(messages, keep_recent=state.keep_recent)
+    return _note_cut(state, messages, compact_tool_history(messages, keep_recent=keep_after),
+                     round_idx=round_idx, reason=det_reason, kept=keep_after)

@@ -18,6 +18,7 @@ same list, so a key that is not carried is a failing test rather than a silence.
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -29,6 +30,8 @@ AGENT_CONFIG_KEYS = (
     "sleep_provider_alias",
     "snapshot_summarize_provider",
     "compaction_provider",
+    # Who transcribes the person's voice for this agent; runs on this node.
+    "voice_provider_alias",
 )
 
 PROVIDERS_ROLE_KEYS = (
@@ -230,7 +233,12 @@ def _rename_registry(home: Path, old: str, new: str) -> Tuple[int, List[str]]:
 # the old alias, and the next load refuses two keys that disagree; a tariff
 # left under the old name would price nothing and warn on every load.
 _FIREWALL_LISTS = ("serving_local", "serving_vendor")
-_FIREWALL_KEYED_BY_ALIAS = ("vendor_quotas", "serving_tariff")
+_FIREWALL_KEYED_BY_ALIAS = (
+    "vendor_quotas", "serving_tariff", "tariff_currency",
+    # ADR-041 D5, amendment 2026-09-29: the guest ceiling on a subscription
+    # vendor key, keyed by alias like vendor_quotas above.
+    "vendor_request_quotas", "vendor_token_quotas", "vendor_owner_reserve",
+)
 
 
 def _scan_firewall(home: Path) -> List[Tuple[str, str]]:
@@ -375,9 +383,104 @@ def rename_references(old: str, new: str, home: Path) -> Dict[str, Any]:
     return result
 
 
-def unresolved_references(known_aliases, home: Path) -> List[str]:
-    """References naming an alias that `known_aliases` does not contain — an agent cut off from its provider."""
+# An agent whose config.json names a `compute_host` sends every model call to that
+# peer (dpc_agent/llm_adapter.py), so its `provider_alias` is a row of the PEER's
+# providers.json and this node's file is the wrong place to look for it. Sleep,
+# snapshot summarising and compaction run a local alias here and send any other to
+# the same peer (llm_adapter._PinnedAgentQueries), so none of the four keys of a
+# pinned agent can name an alias missing from here; an unpinned agent's are checked.
+PEER_RESOLVED_AGENT_KEYS = (
+    "provider_alias",
+    "sleep_provider_alias",
+    "snapshot_summarize_provider",
+    "compaction_provider",
+)
+
+
+def _is_pinned_to_a_peer(config: Any) -> bool:
+    host = config.get("compute_host") if isinstance(config, dict) else None
+    return isinstance(host, str) and bool(host.strip())
+
+
+def _peer_resolved_places(home: Path) -> set:
+    """Labels of the references that a peer, not this node, has to resolve."""
+    pinned = set()
+    configured = set()
+    labels = set()
+    for agent_id, path in _agent_configs(home):
+        configured.add(agent_id)
+        if _is_pinned_to_a_peer(_read_json(path)):
+            pinned.add(agent_id)
+            labels.update(f"agents/{agent_id}/config.json:{key}"
+                          for key in PEER_RESOLVED_AGENT_KEYS)
+    # The registry mirrors config.json, which is what the agent runs from; its own
+    # copy of compute_host speaks only for an agent that has no config.json.
+    registry = _read_json(home / "agents" / "_registry.json")
+    entries = registry.get("agents") if isinstance(registry, dict) else None
+    for agent_id, entry in (entries or {}).items():
+        if agent_id in pinned or (agent_id not in configured and _is_pinned_to_a_peer(entry)):
+            labels.add(f"agents/_registry.json:{agent_id}.provider_alias")
+    return labels
+
+
+def _unresolved_places(known_aliases, home: Path) -> List[Tuple[str, str]]:
+    """(label, alias) of every reference naming an alias `known_aliases` lacks, minus the peer-resolved ones."""
     known = set(known_aliases or ())
-    return [f"{where} → '{value}'"
+    on_a_peer = _peer_resolved_places(home)
+    return [(where, value)
             for place in PLACES if place.in_unresolved
-            for where, value in place.scan(home) if value and value not in known]
+            for where, value in place.scan(home)
+            if value and value not in known and where not in on_a_peer]
+
+
+def unresolved_references(known_aliases, home: Path) -> List[str]:
+    """References naming an alias that `known_aliases` does not contain — an agent cut off from its provider.
+
+    A reference that a peer resolves (any model key of an agent pinned to a
+    `compute_host`) is not cut off from anything and is left out.
+    """
+    return [f"{where} → '{value}'"
+            for where, value in _unresolved_places(known_aliases, home)]
+
+
+# What the agents list says about an agent's model keys, under the words the
+# configuration dialog prints for its selects (Main, Sleep, Snapshot, Compaction,
+# Voice).
+AGENT_ROLE_NAMES = {
+    "provider_alias": "main",
+    "sleep_provider_alias": "sleep",
+    "snapshot_summarize_provider": "snapshot",
+    "compaction_provider": "compaction",
+    "voice_provider_alias": "voice",
+}
+
+_AGENT_LABEL = re.compile(r"^agents/(?P<agent>[^/]+)/config\.json:(?P<key>\w+)$")
+
+
+def unresolved_agent_roles(known_aliases, home: Path) -> Dict[str, List[str]]:
+    """agent_id -> role names whose alias `known_aliases` lacks; the same check as `unresolved_references`.
+
+    An agent pinned to a `compute_host` has none: its aliases are the peer's.
+    """
+    found: Dict[str, List[str]] = {}
+    for where, _value in _unresolved_places(known_aliases, home):
+        match = _AGENT_LABEL.match(where)
+        if match and match["key"] in AGENT_ROLE_NAMES:
+            found.setdefault(match["agent"], []).append(AGENT_ROLE_NAMES[match["key"]])
+    return found
+
+
+def agent_alias_roles(home: Path) -> Dict[str, Dict[str, str]]:
+    """agent_id -> {role name: alias} for every agent that runs its models here.
+
+    The roles an agent names, whether or not they resolve, so a screen can say
+    which agents a provider is about to leave. A pinned agent is left out: the
+    alias it names is a row of the peer's providers.json.
+    """
+    on_a_peer = _peer_resolved_places(home)
+    found: Dict[str, Dict[str, str]] = {}
+    for where, value in _scan_agent_configs(home):
+        match = _AGENT_LABEL.match(where)
+        if match and match["key"] in AGENT_ROLE_NAMES and where not in on_a_peer:
+            found.setdefault(match["agent"], {})[AGENT_ROLE_NAMES[match["key"]]] = value
+    return found

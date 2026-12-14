@@ -1,0 +1,32 @@
+// What the toast says for a model_download_failed event.
+// An event with `extra` is not a failure: an optional extra is not installed,
+// so the owner gets a notice with the command that adds it.
+import type { ModelDownloadFailedEvent } from '$lib/types';
+
+export interface ModelDownloadFailedToast {
+    message: string;
+    type: 'info' | 'error';
+    // Set for the notice: the toast copies it on click.
+    command: string | null;
+}
+
+export const OFF_BY_EXTRA: Record<string, string> = {
+    'voice-memory': 'Agent memory search and local voice transcription are off',
+    'graph-ner': 'Graph entity extraction (GLiNER) is off',
+};
+
+export function modelDownloadFailedToast(payload: ModelDownloadFailedEvent): ModelDownloadFailedToast {
+    const off = payload.extra ? OFF_BY_EXTRA[payload.extra] : undefined;
+    if (!payload.extra || !payload.command || !off) {
+        return {
+            message: `❌ ${payload.model_name} download failed: ${payload.error}`,
+            type: 'error',
+            command: null,
+        };
+    }
+    return {
+        message: `${off}: the ${payload.extra} extra is not installed. To add it, from dpc-client/core run: ${payload.command} (click to copy the command)`,
+        type: 'info',
+        command: payload.command,
+    };
+}

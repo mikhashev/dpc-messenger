@@ -123,14 +123,29 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence,
 from aiohttp import web
 from dpc_protocol.protocol import PeerRefused
 
+from .action_ledger import ActionLedger, default_action_ledger, format_action_line
 from .dpc_agent.llm_adapter import DpcLlmAdapter
-from .dpc_agent.pricing import compute_cost_usd, get_billing_model
-from .firewall import ServingLists
+from .dpc_agent.pricing import get_billing_model, price_call, vendor_ceiling_currency
+from .firewall import TRANSCRIPTION_ONLY_PROVIDER_TYPES, ServingLists
+from .guest_vendor_quota import guest_vendor_quota_refusal
 from .llm_manager import accepts_reasoning_effort, entry_point_for, flatten_messages
+from .managers.llama_server_supervisor import (
+    CardQueueRefusal,
+    InsufficientHostResourcesError,
+    card_held_for,
+    card_queue_refusal_in,
+    in_the_slot_queue,
+    insufficient_host_resources_in,
+    note_caller_call,
+    runs_on_a_local_engine,
+    swap_policy,
+)
 from .node_ledger import (
+    ENGINE_FIELDS,
     TARIFF_FIELDS,
     NodeLedger,
     default_ledger,
+    response_counts,
     stated_output_includes_thinking,
     stated_thinking_source,
     usage_row,
@@ -145,6 +160,7 @@ from .providers.base import (
     normalize_reasoning_effort,
     reasoning_word_for,
 )
+from .utils.image_utils import exceeds_byte_cap
 
 if TYPE_CHECKING:
     from .service import CoreService
@@ -311,6 +327,25 @@ def stated_context_window(row: Dict[str, Any]) -> Optional[int]:
 # than a blank card.
 EMPTY_MENU_ID = "<alias>"
 
+# Where the settings block suggests its file goes, and what starts the client
+# with it. One name for both, so the note cannot send the reader to a file the
+# launch line does not read.
+CLAUDE_CODE_SETTINGS_FILE = "~/.claude/dpc-settings.json"
+
+# The three values the settings block carries beside the door's own address,
+# key and model. Variable names and values are the owner's working
+# configuration (Mike, 2026-09-21), not read off that client's documentation:
+# a local model answers slowly, so the client's own timeout has to outlast it
+# (3000000 ms = 50 minutes); a door on loopback wants no telemetry or update
+# traffic going out beside it; and the token reminder counts against a window
+# this door states itself under CLAUDE_CODE_MAX_CONTEXT_TOKENS, so it would be
+# a second, worse answer to a question already answered.
+CLAUDE_CODE_FIXED_ENV = {
+    "API_TIMEOUT_MS": "3000000",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "CLAUDE_CODE_TOTAL_TOKENS_REMINDER": "off",
+}
+
 
 def default_menu_id(entries: Sequence[Dict[str, Any]]) -> Optional[str]:
     """Which entry a client is configured for when nobody has chosen: this
@@ -373,7 +408,15 @@ def client_config_lines(
     syntax; the curl line names no alias and holds its key inside double
     quotes already.
 
-    The Claude Code block exports `CLAUDE_CODE_MAX_CONTEXT_TOKENS` when the
+    Claude Code gets two blocks, because the owner launches it from a file:
+    the `export` lines, and the settings JSON `claude --settings <file>`
+    reads, which is also the only one of the two a Windows or PowerShell
+    prompt can use at all. The JSON has nowhere to put a comment, so the
+    menu note and the launch line ride in that row's `note`, beside the body
+    the Copy button hands over rather than inside it — `note` is on that row
+    alone, and a client that has none renders as it always did.
+
+    The Claude Code blocks state `CLAUDE_CODE_MAX_CONTEXT_TOKENS` when the
     chosen entry states a window, and no such line at all when it does not:
     that binary, given a model name it does not know, announces it keeps the
     session within 200k — a guess, and below this node's own 215040 — so a
@@ -407,6 +450,35 @@ def client_config_lines(
         claude_code.append(
             f"export CLAUDE_CODE_MAX_CONTEXT_TOKENS={shlex.quote(str(window))}"
         )
+    # The same door, the same key and the same model, as the file that client
+    # is launched with: `export` is POSIX shell only, so the block above is
+    # unpastable on Windows `cmd` and PowerShell, while a settings file is read
+    # the same on all three. Nothing here is quoted for a shell — JSON quotes
+    # its own values, and `shlex.quote` would write apostrophes into an alias
+    # that carries a space. The window is the one `window` above already read.
+    settings_env = {
+        "ANTHROPIC_AUTH_TOKEN": key,
+        "ANTHROPIC_BASE_URL": base,
+        "API_TIMEOUT_MS": CLAUDE_CODE_FIXED_ENV["API_TIMEOUT_MS"],
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":
+            CLAUDE_CODE_FIXED_ENV["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"],
+        # One model on all three tiers: that client sends its background and
+        # subagent calls to the small and the large tier, and a tier left
+        # unpinned names a model this door does not serve.
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": chosen_id,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": chosen_id,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": chosen_id,
+        "CLAUDE_CODE_TOTAL_TOKENS_REMINDER":
+            CLAUDE_CODE_FIXED_ENV["CLAUDE_CODE_TOTAL_TOKENS_REMINDER"],
+    }
+    if window is not None:
+        settings_env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(window)
+    settings_note = (
+        f"The model on all three tier pins is {note}."
+        f" JSON carries no comment, so this line stands outside the block:"
+        f" save the body as {CLAUDE_CODE_SETTINGS_FILE} and start the client"
+        f" with `claude --settings {CLAUDE_CODE_SETTINGS_FILE}`."
+    )
     blocks = [
         f'    "title": "DPC {entry.get("label") or entry["id"]}",\n'
         f'    "provider": "openai",\n'
@@ -426,24 +498,13 @@ def client_config_lines(
             f"       # {note}"
         )},
         {"client": "claude_code", "text": "\n".join(claude_code)},
+        {"client": "claude_code_settings",
+         "text": json.dumps({"env": settings_env}, indent=2),
+         "note": settings_note},
         {"client": "curl", "text": (
             f'curl {base}/v1/models -H "Authorization: Bearer {key}"'
         )},
     ]
-
-
-def vendor_alias_is_priced(alias: str, model: Optional[str]) -> bool:
-    """Whether a call on this vendor alias would be written down with a price.
-
-    A daily ceiling is enforced by summing the `cost_usd` of the rows already
-    written (`NodeLedger.spent_today`), and `compute_cost_usd` answers 0.0 —
-    never an error — for an alias no rate table knows. So an unpriced vendor
-    alias is served against a ceiling that reads $0.00 for ever: the meter is
-    not slow, it is absent (Ark's review of `11b1de5c`, 2026-09-14). The
-    question is asked of the same function that fills the row, so the door and
-    the ledger cannot disagree about which aliases have a rate.
-    """
-    return get_billing_model(alias, model) == "pay_per_use"
 
 
 # A model name under this prefix is a peer's alias, `remote:<node_id>:<alias>`
@@ -480,6 +541,11 @@ UNSERVED_ROUTES = {
         "same prompt as one user turn to POST /v1/chat/completions, which this gateway serves; "
         "GET /v1/models lists the aliases it answers for"
     ),
+    "/v1/responses": (
+        "/v1/responses is not served: the OpenAI Responses API has no route here. A client that defaults "
+        "to it (Codex, for one) has to be set to Chat Completions and send to POST "
+        "/v1/chat/completions, which this gateway serves; GET /v1/models lists the aliases it answers for"
+    ),
     COMPLETE_PATH: (
         "/v1/complete is not served: the legacy Anthropic Text Completions form has no route "
         "here. Send the same prompt as one user message to POST /v1/messages, which this gateway "
@@ -491,11 +557,15 @@ UNSERVED_ROUTES = {
 class GatewayError(Exception):
     """A request refused or failed; `status` is what the shape layer answers with."""
 
-    def __init__(self, status: int, message: str, code: str = ""):
+    def __init__(self, status: int, message: str, code: str = "", retry_after_sec: Optional[float] = None):
         super().__init__(message)
         self.status = status
         self.message = message
         self.code = code
+        # Seconds until the refusal clears — a vendor window reset or UTC
+        # midnight (ADR-041 D5, amendment 2026-09-29). Set only where known;
+        # `_guard` turns it into a `Retry-After` header.
+        self.retry_after_sec = retry_after_sec
 
 
 class GatewayConfigError(ValueError):
@@ -508,9 +578,12 @@ class Completion:
 
     `alias` is the name the client asked for and both shapes echo — on the
     peer route the `remote:` form, while the row carries the alias as the
-    peer names it. `cost_usd` is always None on the peer route: this node did
-    not run the call and does not price it, and the host's own cost is not on
-    the wire (D3, amendment).
+    peer names it. `cost_amount` is always None on the peer route: this node
+    did not run the call and does not price it, and the host's own cost is not
+    on the wire (D3, amendment). `cost_currency` is its unit, None with it.
+    A picture resized or converted on its way to the model (`image_notes` of
+    `LLMManager.query`) is not reported here: neither wire shape has a field
+    for it and the wire formats are not changed, so the note stays in the log.
     """
     request_id: str
     alias: str
@@ -524,7 +597,8 @@ class Completion:
     started_at: datetime
     duration_s: float
     billing: str
-    cost_usd: Optional[float]
+    cost_amount: Optional[float]
+    cost_currency: Optional[str] = None
     # What the provider said it stopped on, in its own OpenAI vocabulary, or
     # None when it said nothing; each shape converts on its way to the wire.
     finish_reason: Optional[str] = None
@@ -533,6 +607,15 @@ class Completion:
     # The calls the model made, as the Anthropic `tool_use` blocks the door
     # returns them in; the OpenAI form converts on its way out.
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)
+    # The reasoning text `thinking_tokens` counts, or None where there is none.
+    thinking: Optional[str] = None
+    # How much of `prompt_tokens` the engine or vendor served from its cache, the
+    # ledger row's `cached_tokens`; None where nobody measured it (the peer wire
+    # carries none), and then the shapes print no field rather than a zero.
+    cached_tokens: Optional[int] = None
+    # The sentence that tells the client a call was cut at the output limit, already at the end
+    # of `text`. A stream that wrote the text before it knew writes this alone, after a blank line.
+    cut_note: str = ""
 
 
 def _finish_reason(reported: Optional[str], tool_calls: List[Dict[str, Any]]) -> Optional[str]:
@@ -542,6 +625,100 @@ def _finish_reason(reported: Optional[str], tool_calls: List[Dict[str, Any]]) ->
     if tool_calls and reported in (None, "stop"):
         return "tool_calls"
     return reported
+
+
+# A provider's word for a reply that reached its output limit, as `dpc_agent/loop.py` reads it.
+_OUTPUT_LIMIT_WORDS = frozenset({"length", "max_tokens"})
+# What a call the output ended inside had written is kept for the person to open; this many files stay.
+UNEXECUTED_KEPT = 20
+
+
+def _unexecuted_dir() -> Path:
+    """Beside the ledger, under the same home rule (`node_ledger.ledger_dir`)."""
+    from dpc_protocol.paths import dpc_home
+    return dpc_home() / "gateway" / "unexecuted"
+
+
+def _keep_unexecuted(request_id: str, written: List[Tuple[str, str]]) -> Optional[str]:
+    """What cut calls had written, in one file named for the request; its address, or None when
+    it could not be kept: the note then has no address and the turn still ends the same way."""
+    stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(request_id or "")) or uuid.uuid4().hex
+    body = "\n\n".join(f"--- tool call `{name or 'unnamed'}` ---\n{arguments}" for name, arguments in written)
+    folder = _unexecuted_dir()
+    path = folder / f"{stem}.txt"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(dir=folder, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(body)
+            os.replace(temp_name, path)
+        except BaseException:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+            raise
+    except OSError as e:
+        logger.warning("Gateway request %s: what its cut call had written was not kept: %s", request_id, e)
+        return None
+    try:
+        older = sorted((p for p in folder.glob("*.txt") if p != path),
+                       key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+        for stale in older[UNEXECUTED_KEPT - 1:]:
+            stale.unlink()
+    except OSError as e:
+        logger.warning("Gateway: the folder of unexecuted calls was not trimmed: %s", e)
+    return str(path.resolve())
+
+
+def _without_the_cut_call(
+    request_id: str, finish_reason: Any, text: str, tool_calls: List[Dict[str, Any]],
+    unreadable: Dict[int, str], ceiling: Any,
+) -> Tuple[str, List[Dict[str, Any]], str]:
+    """`(text, calls, note)` for a reply the output limit ended. A call whose arguments did not
+    parse, and a last call with none (`{}` is what a closed object and a cut one both say), never
+    reach the client: it would run them on nothing. A call finished before the next began stays.
+    The note says what happened, once, for the client to show; nothing else about the reply changes.
+    The model of this is `loop._take_out_cut_calls` and `_cut_call_request`."""
+    if not (isinstance(finish_reason, str) and finish_reason.lower() in _OUTPUT_LIMIT_WORDS):
+        return text, tool_calls, ""
+    whole: List[Dict[str, Any]] = []
+    cut: List[Tuple[int, Dict[str, Any]]] = []
+    for position, call in enumerate(tool_calls):
+        if position in unreadable or (position == len(tool_calls) - 1 and not call.get("input")):
+            cut.append((position, call))
+        else:
+            whole.append(call)
+    if not cut:
+        return text, tool_calls, ""
+    written = [(call.get("name") or "", unreadable[position]) for position, call in cut
+               if unreadable.get(position)]
+    kept_at = _keep_unexecuted(request_id, written) if written else None
+    called = ", ".join(f"`{n}`" for n in dict.fromkeys(call.get("name") or "unnamed" for _, call in cut))
+    stopped_at = (f"the output limit of {ceiling} tokens"
+                  if isinstance(ceiling, int) and not isinstance(ceiling, bool) and ceiling > 0
+                  else "the output limit")
+    note = f"Your call of {called} was cut at {stopped_at}, inside its arguments, so it was not executed."
+    if kept_at:
+        note += f" What it had written is kept at `{kept_at}`."
+    note += " Make the call again with less in it, in smaller parts if it is long."
+    return (f"{text}\n\n{note}" if text else note), whole, note
+
+
+def _reasoning_text(value: Any, answer: Any) -> Optional[str]:
+    """Reasoning as the door hands it over: non-empty text or nothing, because on
+    the peer route the wire can carry anything and a client's parser is next; and
+    nothing where it is the answer, which a provider that got no answer returns."""
+    if not isinstance(value, str) or not value:
+        return None
+    return None if isinstance(answer, str) and value.strip() == answer.strip() else value
+
+
+def _wire_finish_reason(value: Any) -> Optional[str]:
+    """The host's `finish_reason` for this node's row: a string or None, since
+    `usage_row` refuses anything else and the wire can carry anything."""
+    return value if isinstance(value, str) else None
 
 
 def parse_remote_name(name: str) -> Optional[Tuple[str, str]]:
@@ -567,7 +744,7 @@ def parse_remote_name(name: str) -> Optional[Tuple[str, str]]:
 # it among `LOCAL_PROVIDER_TYPES`, so such an alias may legitimately stand in
 # `compute.serving_local` and be offered to a peer for transcription — it is
 # simply not a chat model, on either half of this door's menu.
-TRANSCRIPTION_ONLY_PROVIDER_TYPES = frozenset({"local_whisper"})
+# The set itself, TRANSCRIPTION_ONLY_PROVIDER_TYPES, lives in firewall.py.
 
 
 def serves_chat(provider_type: Optional[str]) -> bool:
@@ -764,16 +941,15 @@ class Gateway:
     def local_context_window(self, alias: str) -> Optional[int]:
         """What one conversation may occupy on one of this node's aliases.
 
-        `lookup_context_window(provider.model)`, the same resolution a
-        `PROVIDERS_RESPONSE` row is built from, so the menu row, the
-        `/v1/models` row and the peer's row cannot state three numbers. None
-        for an alias no provider answers for and for a model nothing knows.
+        `alias_context_window`, the same resolution a `PROVIDERS_RESPONSE` row is
+        built from, so the menu row, the `/v1/models` row and the peer's row
+        cannot state three numbers. None for an alias no provider answers for
+        and for a window nobody knows.
         """
         llm_manager = getattr(self._core, "llm_manager", None)
-        provider = (getattr(llm_manager, "providers", None) or {}).get(alias)
-        if provider is None:
+        if alias not in (getattr(llm_manager, "providers", None) or {}):
             return None
-        return llm_manager.lookup_context_window(provider.model)
+        return llm_manager.alias_context_window(alias)
 
     def max_image_bytes(self) -> int:
         """The most one image may weigh, decoded — `[vision] max_image_size_mb`.
@@ -806,6 +982,7 @@ class Gateway:
         reasoning_effort: Optional[str] = None,
         effort_field: str = "reasoning_effort",
         on_chunk: Optional[Callable[..., Any]] = None,
+        on_reasoning: Optional[Callable[..., Any]] = None,
         request_id: Optional[str] = None,
     ) -> Completion:
         """One call on one alias. `messages` is the conversation un-flattened,
@@ -836,7 +1013,11 @@ class Gateway:
         only where the alias named no words of its own. What passes travels
         unchanged: to the provider on the local route, to the host on the peer
         route, which caps it and returns what it served. `effort_field` is what
-        the client called the field, so a refusal names it back."""
+        the client called the field, so a refusal names it back.
+
+        `on_reasoning` is handed the reasoning as the provider has it, on the
+        local route. On the peer route it is not called, because a chunk carries
+        text alone: the reasoning is `Completion.thinking`, off the final frame."""
         # The route first: `compute.enabled` is about what this node gives, so
         # it stands in front of this node's own aliases and not in front of a
         # peer's, which the peer's own flag guards.
@@ -856,10 +1037,12 @@ class Gateway:
         owner = lists.owner_of(alias)
         if owner is None:
             # Never the default provider: an alias outside the lists is not served (D5).
+            dropped = " (it is listed, but its provider is absent from providers.json)" if any(
+                a == alias for _, a in lists.absent) else ""
             raise GatewayError(
                 404,
                 f"model '{alias}' is not served: it is in neither compute.serving_local nor "
-                "compute.serving_vendor in privacy_rules.json",
+                f"compute.serving_vendor in privacy_rules.json{dropped}",
                 "model_not_found",
             )
         providers = getattr(self._core.llm_manager, "providers", None) or {}
@@ -901,50 +1084,117 @@ class Gateway:
         ledger = self._ledger or default_ledger()
         caller = self.caller
         if owner == "vendor":
-            self._refuse_an_unpriced_vendor_alias(alias, providers[alias])
-            quota = lists.quotas[alias]
-            spent = ledger.spent_today(alias, caller=caller, caller_kind=CALLER_KIND)
-            if spent >= quota:
+            currency = self._refuse_an_unpriced_vendor_alias(alias, providers[alias])
+            await self._refuse_vendor_daily_capacity_exhausted(alias, providers[alias])
+            money_quota = lists.quotas[alias]
+            spent = ledger.spent_today(alias, caller=caller, caller_kind=CALLER_KIND, currency=currency)
+            if spent >= money_quota:
                 raise GatewayError(
                     429,
-                    f"model '{alias}' is refused: {caller} has spent ${spent:.4f} of its ${quota:.2f} daily "
-                    "ceiling (compute.vendor_quotas); it is served again after midnight UTC",
+                    f"model '{alias}' is refused: {caller} has spent {spent:.4f} {currency} of its "
+                    f"{money_quota:.2f} {currency} daily ceiling (compute.vendor_quotas); it is served "
+                    "again after midnight UTC",
                     "insufficient_quota",
                 )
-            # Money bounds a vendor alias, not the card: no queue.
+            # Money bounds a vendor alias, not the card: no queue. The bound is
+            # loose: `spent` is summed from rows `_call` appends after a call
+            # returns, so requests this caller has running at once all pass on
+            # the same figure and together overrun the ceiling by as many as run
+            # in parallel. Nothing here bounds that today; the caller is this
+            # node's own loopback client, and the peer door has the same gap
+            # (A-VENDOR-KEY-HAS-NO-PARALLEL-CAP-SO-GUESTS-CAN-EXHAUST-THE-VENDORS-LIMIT-AND-OVERRUN-THE-CEILING).
             return await self._call(alias, owner, prompt, ledger, caller, request_id,
                                     messages=messages, system=system, tools=tools, on_chunk=on_chunk,
+                                    on_reasoning=on_reasoning,
                                     images=images, reasoning_effort=reasoning_effort)
 
-        timeout = float(self._core.settings.get_remote_inference_timeout())
-        try:
-            await asyncio.wait_for(self._inference_lock.acquire(), timeout=timeout)
-        except asyncio.TimeoutError:
-            raise GatewayError(
-                503,
-                f"the card is busy: model '{alias}' did not become free within {timeout:.0f}s "
-                "([connection] remote_inference_timeout)",
-                "card_busy",
-            )
-        try:
-            return await self._call(alias, owner, prompt, ledger, caller, request_id,
-                                    messages=messages, system=system, tools=tools, on_chunk=on_chunk,
-                                    images=images, reasoning_effort=reasoning_effort)
-        finally:
-            self._inference_lock.release()
+        # The call stands on its local alias from acceptance until it is answered, and a served
+        # one leaves the client's window behind it (ADR-044, the card queue, rules 1 and 6). Its
+        # order is the card queue, then the semaphore, then the call (rule 8), so a client does
+        # not wait for the card while it sits on the semaphore a peer's next call needs. Peers
+        # never wait in that queue, so nothing on the semaphore waits for anything behind it.
+        local_alias = alias if runs_on_a_local_engine(providers[alias]) else None
+        async with card_held_for(local_alias, "accepted_request", caller=caller):
+            if local_alias is not None and swap_policy()[0]:
+                await self._wait_for_the_card(alias, providers[alias])
+            if local_alias is not None:
+                # Its place in the slot queue after the card and before the semaphore (ADR-044,
+                # amendment 2026-11-17, the slot queue, point 8); held until its hold ends.
+                await self._wait_for_the_slot(alias, providers[alias])
+            timeout = float(self._core.settings.get_remote_inference_timeout())
+            try:
+                await asyncio.wait_for(self._inference_lock.acquire(), timeout=timeout)
+            except asyncio.TimeoutError:
+                raise GatewayError(
+                    503,
+                    f"the card is busy: model '{alias}' did not become free within {timeout:.0f}s "
+                    "([connection] remote_inference_timeout)",
+                    "card_busy",
+                )
+            try:
+                completion = await self._call(alias, owner, prompt, ledger, caller, request_id,
+                                              messages=messages, system=system, tools=tools, on_chunk=on_chunk,
+                                              on_reasoning=on_reasoning,
+                                              images=images, reasoning_effort=reasoning_effort)
+                if local_alias is not None:
+                    note_caller_call(local_alias, caller)
+                return completion
+            finally:
+                self._inference_lock.release()
 
-    def _refuse_an_unpriced_vendor_alias(self, alias: str, provider: Any) -> None:
-        """A vendor alias this node cannot price is refused, not served free.
+    async def _wait_for_the_card(self, alias: str, provider: Any) -> None:
+        """The alias on the card and this call through its queue, before the semaphore (rule 8).
+        A start that fails here says what it says inside `_call`; a refusal of the queue is the
+        503 of a state that ends by itself (rule 15), not an upstream failure."""
+        try:
+            await provider.supervisor.ensure_running()
+        except InsufficientHostResourcesError as e:
+            raise self._insufficient_host_resources(alias, e)
+        except CardQueueRefusal as e:
+            raise self._provider_unavailable(alias, e)
+        except Exception as e:
+            logger.warning("Gateway start of '%s' failed: %s", alias, e)
+            raise GatewayError(502, f"provider '{alias}' failed: {e}", "upstream_error")
 
-        The ceiling is money, and money is counted from the rows; an alias no
-        rate table knows writes $0.00 on every row, so its ceiling can never
-        be reached and `vendor_quotas` guards nothing. `unrated`, not the spent
-        ceiling's word: waiting adds no rate, so this is a 503 the owner clears
-        and not a 429 the client retries.
+    async def _wait_for_the_slot(self, alias: str, provider: Any) -> None:
+        """This call's place in the slot queue, by its hold: it waits behind another conversation's
+        turn within its card deadline, and the slot's refusal is the card queue's 503."""
+        try:
+            async with in_the_slot_queue(provider):
+                pass
+        except CardQueueRefusal as e:
+            raise self._provider_unavailable(alias, e)
+
+    @staticmethod
+    def _provider_unavailable(alias: str, refusal: CardQueueRefusal) -> GatewayError:
+        return GatewayError(503, f"model '{alias}' is refused: {refusal}", "provider_unavailable")
+
+    @staticmethod
+    def _insufficient_host_resources(alias: str, refusal: InsufficientHostResourcesError) -> GatewayError:
+        logger.warning("Gateway start of '%s' refused by host pre-start resource threshold: %s", alias, refusal)
+        return GatewayError(
+            503,
+            f"model '{alias}' cannot start right now: this host does not currently have enough free resources "
+            "(host owner threshold setting; retrying will not resolve it)",
+            "insufficient_host_resources",
+        )
+
+    def _refuse_an_unpriced_vendor_alias(self, alias: str, provider: Any) -> str:
+        """The currency a vendor alias's ceiling is counted in; an alias this
+        node cannot price is refused, not served free.
+
+        The ceiling is money, and money is counted from the rows' amounts in
+        its currency; an alias whose rows carry none can never reach it,
+        and `vendor_quotas` would guard nothing (Ark's review of `11b1de5c`,
+        2026-09-14). The currency comes from the provider
+        (`pricing.vendor_ceiling_currency`). `unrated`, not the spent
+        ceiling's word: waiting adds no rate, so this is a 503 the owner
+        clears and not a 429 the client retries.
         """
         model = getattr(provider, "model", None)
-        if vendor_alias_is_priced(alias, model):
-            return
+        currency = vendor_ceiling_currency(alias, provider)
+        if currency is not None:
+            return currency
         logger.warning(
             "Vendor alias '%s' (model %s) has no rate in this node's pricing tables, so its "
             "spend cannot be counted against compute.vendor_quotas; it is refused rather than "
@@ -955,9 +1205,48 @@ class Gateway:
             f"model '{alias}' is refused: it is a vendor alias in compute.serving_vendor, and "
             f"this node has no rate for it (model {model!r}), so what it spends cannot be "
             "counted against its daily ceiling in compute.vendor_quotas — an unpriced alias is "
-            "refused rather than served against a ceiling that would read $0.00 for ever",
+            "refused rather than served against a ceiling that would read zero for ever",
             "unrated",
         )
+
+    async def _refuse_vendor_daily_capacity_exhausted(self, alias: str, provider: Any) -> None:
+        """The vendor's own daily money gate (ADR-041 D5, amendment
+        2026-09-29): on a subscription key, `compute.vendor_quotas`'s money
+        ceiling never trips (its rows are `list_price_reference`), but the
+        vendor's own wallet can still be exhausted for the day, and that binds
+        the owner's own gateway call too. Reads the provider's cached
+        `get_balance()` — no extra HTTP request. A provider with no
+        `get_balance`, or one that cannot read it right now, is not refused
+        here: this is the vendor's stop, not this node's, and an unread state
+        is not evidence of it.
+        """
+        get_balance = getattr(provider, "get_balance", None)
+        if get_balance is None:
+            return
+        try:
+            balance = await get_balance()
+        except Exception:
+            logger.error(
+                "Gateway: get_balance() failed for '%s'; the vendor daily-capacity gate cannot "
+                "be read", alias, exc_info=True,
+            )
+            return
+        refusal = guest_vendor_quota_refusal(
+            alias=alias,
+            caller=self.caller,
+            billing_mode=(balance or {}).get("billing_mode"),
+            quota=(balance or {}).get("quota"),
+            ledger=self._ledger or default_ledger(),
+            account_id_of={},
+            request_quotas={},
+            token_quotas={},
+            owner_reserve={},
+            is_owner_caller=True,
+        )
+        if refusal is not None:
+            raise GatewayError(
+                429, refusal["message"], refusal["code"], refusal.get("retry_after_sec"),
+            )
 
     def _refuse_images_the_alias_cannot_take(
         self, alias: str, provider: Any, images: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]],
@@ -1061,11 +1350,28 @@ class Gateway:
         images: Optional[List[Dict[str, Any]]] = None,
         reasoning_effort: Optional[str] = None,
         on_chunk: Optional[Callable[..., Any]] = None,
+        on_reasoning: Optional[Callable[..., Any]] = None,
     ) -> Completion:
         # Clocked after any wait: the price depends on the hour the call is made (D3).
         started_at = datetime.now(timezone.utc)
         clock = time.monotonic()
         effort_kwargs = {"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}
+        # What came back, for the row of a call that does not finish. The reasoning is
+        # read here whether or not this form hands it to its client: it was paid for.
+        seen_text: List[str] = []
+        seen_reasoning: List[str] = []
+        stream_kwargs: Dict[str, Any] = {}
+        if on_chunk is not None:
+            async def chunk_seen(text: str, conversation_id: Any = None) -> None:
+                seen_text.append(text or "")
+                await on_chunk(text, conversation_id)
+
+            async def reasoning_seen(text: str, conversation_id: Any = None) -> None:
+                seen_reasoning.append(text)
+                if on_reasoning is not None:
+                    await on_reasoning(text, conversation_id)
+
+            stream_kwargs = {"on_chunk": chunk_seen, "on_reasoning": reasoning_seen}
         try:
             if images and not tools:
                 # Without tools an image takes `query`, the door with the
@@ -1082,22 +1388,76 @@ class Gateway:
                 )
             else:
                 result = await self._core.llm_manager.query_messages(
-                    messages, system=system, tools=tools or None, on_chunk=on_chunk,
+                    messages, system=system, tools=tools or None,
                     provider_alias=alias, return_metadata=True, reasoning_effort=reasoning_effort,
+                    **stream_kwargs,
                 )
+        except asyncio.CancelledError:
+            # A vendor had the prompt whatever came back; a local call with nothing
+            # back spent no money, and nothing is known of it.
+            if owner == "vendor" or seen_text or seen_reasoning:
+                try:
+                    estimate = await self._core.llm_manager.estimated_usage(
+                        alias, prompt, "".join(seen_text), "".join(seen_reasoning),
+                    )
+                    estimate["served_effort"] = normalize_reasoning_effort(reasoning_effort)
+                    self._write_local_row(alias, ledger, caller, request_id, estimate, started_at,
+                                          time.monotonic() - clock)
+                except Exception:
+                    logger.error("Usage row for an ended gateway call on '%s' was not built", alias, exc_info=True)
+            raise
         except Exception as e:
             logger.warning("Gateway call on '%s' failed: %s", alias, e)
+            host_res = insufficient_host_resources_in(e)
+            if host_res is not None:
+                raise self._insufficient_host_resources(alias, host_res)
+            refusal = card_queue_refusal_in(e)
+            if refusal is not None:
+                # The child went away while the client sat on the semaphore (rule 15).
+                raise self._provider_unavailable(alias, refusal)
             raise GatewayError(502, f"provider '{alias}' failed: {e}", "upstream_error")
         duration_s = time.monotonic() - clock
 
+        request_id, billing, price = self._write_local_row(alias, ledger, caller, request_id, result,
+                                                           started_at, duration_s)
+        tool_calls = [call for call in result.get("tool_calls") or [] if isinstance(call, dict)]
+        # After the row: what the model made is what was measured, the note is the door's.
+        text, tool_calls, cut_note = _without_the_cut_call(
+            request_id, result.get("finish_reason"), result.get("response") or "", tool_calls,
+            result.get("unreadable_arguments") or {}, result.get("max_tokens"),
+        )
+        return Completion(
+            request_id=request_id, alias=alias, owner=owner, route="local", model=result.get("model"),
+            text=text, cut_note=cut_note,
+            prompt_tokens=result.get("prompt_tokens"), completion_tokens=result.get("response_tokens"),
+            thinking_tokens=result.get("thinking_tokens"),
+            started_at=started_at, duration_s=duration_s, billing=billing,
+            cost_amount=price["cost_amount"], cost_currency=price["cost_currency"],
+            finish_reason=_finish_reason(result.get("finish_reason"), tool_calls),
+            output_includes_thinking=result.get("output_includes_thinking", "unknown"),
+            tool_calls=tool_calls,
+            thinking=_reasoning_text(result.get("thinking"), result.get("response")),
+            # The number the row above took from the same dict.
+            cached_tokens=result.get("cached_tokens"),
+        )
+
+    def _write_local_row(
+        self, alias: str, ledger: NodeLedger, caller: str, request_id: Optional[str],
+        result: Dict[str, Any], started_at: datetime, duration_s: float,
+    ) -> Tuple[str, str, Dict[str, Any]]:
+        """One usage row for one call on this node's own alias, and `(id, billing, price)`."""
         model = result.get("model")
         prompt_tokens = result.get("prompt_tokens")
         completion_tokens = result.get("response_tokens")
-        tool_calls = [call for call in result.get("tool_calls") or [] if isinstance(call, dict)]
-        billing = get_billing_model(alias, model)
-        cost_usd = compute_cost_usd(
-            alias, prompt_tokens or 0, completion_tokens or 0, model=model, at=started_at,
+        # The provider's own price where it gave one (`llm_manager.reported_cost`
+        # copies it into `result`), otherwise the provider type's.
+        provider = (getattr(self._core.llm_manager, "providers", None) or {}).get(alias)
+        price = price_call(
+            provider_type=(getattr(provider, "config", None) or {}).get("type"),
+            alias=alias, model=model, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+            reported=result, at=started_at,
         )
+        billing = price.pop("billing")
         request_id = request_id or str(uuid.uuid4())
         try:
             row = usage_row(
@@ -1124,23 +1484,20 @@ class Gateway:
                 started_at=started_at,
                 duration_s=duration_s,
                 billing=billing,
-                cost_usd=cost_usd,
+                **price,
+                # The engine's word on the call, as `llm_manager` read it from
+                # the provider's usage (`reported_engine`).
+                **{name: result.get(name) for name in ENGINE_FIELDS},
+                # `query` returns no `tool_calls` key and leaves that column
+                # null; `query_messages` always returns the list it parsed.
+                **response_counts(result.get("response"), result.get("tool_calls")),
             )
         except Exception:
             # The answer exists and is returned; the missing row is findable by id.
             logger.error("Usage row for gateway request %s was not built", request_id, exc_info=True)
         else:
             ledger.append(row)
-        return Completion(
-            request_id=request_id, alias=alias, owner=owner, route="local", model=model,
-            text=result.get("response") or "",
-            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
-            thinking_tokens=result.get("thinking_tokens"),
-            started_at=started_at, duration_s=duration_s, billing=billing, cost_usd=cost_usd,
-            finish_reason=_finish_reason(result.get("finish_reason"), tool_calls),
-            output_includes_thinking=result.get("output_includes_thinking", "unknown"),
-            tool_calls=tool_calls,
-        )
+        return request_id, billing, price
 
     async def _complete_via_peer(
         self,
@@ -1323,10 +1680,25 @@ class Gateway:
                 # auto-retrying client in a loop nobody here can end.
                 "unrated": 503,
                 "misconfigured": 503,
+                # The host's local engine cannot take a peer now - loading, not
+                # running, or its cache held by the owner (ADR-044 point 9).
+                # A 503 the client may retry later; this route never retries it.
+                "provider_unavailable": 503,
+                # The host's engine is loading its model (DPTP v1.9): the same
+                # 503 and, like it, no `Retry-After` - the host does not know
+                # when the load ends. A guest agent waits it out; this route
+                # does not.
+                "provider_loading": 503,
+                # Host RAM, Windows commit, or primed CPU cores fell below the
+                # host owner's `[local_engines]` pre-start threshold; do not retry.
+                "insufficient_host_resources": 503,
             }.get(e.code)
             if status is None:
                 raise GatewayError(502, f"peer {peer_id} refused: {e}", "peer_refused")
-            raise GatewayError(status, f"peer {peer_id} refused: {e}", e.code)
+            raise GatewayError(
+                status, f"peer {peer_id} refused: {e}", e.code,
+                getattr(e, "retry_after_sec", None),
+            )
         except RuntimeError as e:
             # A refusal from a host that predates the code, or from any other
             # caller in this tree that still raises the bare error.
@@ -1351,13 +1723,16 @@ class Gateway:
             # Counted here over the visible text, which the host had already
             # separated from its thinking; the label is this node's to set.
             output_includes_thinking = "excludes"
-        # The host's billing model travels on the wire when it counted; absent,
-        # it is this node's table for the model the host named. The host's own
-        # cost does not travel and is not copied: this node ran nothing and
-        # prices nothing, so the row's cost stays null (D3). What it owes is the
-        # owner's tariff, copied as one group or not at all.
-        billing = result.get("billing") or get_billing_model(remote_alias, model)
-        cost_usd = None
+        # The host's billing model travels on the wire when it counted; absent
+        # — a host older than the field — it is this node's table, asked with
+        # the provider type the host's menu row names, so a typed alias is not
+        # classified by its name. The host's own cost does not travel and is
+        # not copied: this node ran nothing and prices nothing, so the row's
+        # cost stays null (D3). What it owes is the owner's tariff, copied as
+        # one group or not at all.
+        billing = result.get("billing") or get_billing_model(
+            remote_alias, model, provider_type=row.get("type"),
+        )
         tariff = {name: result.get(name) for name in TARIFF_FIELDS}
         if any(tariff[name] is None for name in TARIFF_FIELDS[:4]):
             tariff = {}
@@ -1401,21 +1776,32 @@ class Gateway:
                 started_at=started_at,
                 duration_s=duration_s,
                 billing=billing,
-                cost_usd=cost_usd,
                 **tariff,
+                # The host's provider's stop word, the one engine field the wire
+                # carries; a non-string is dropped, not left to void the row.
+                finish_reason=_wire_finish_reason(result.get("finish_reason")),
+                # What reached this node; a host older than DPTP v1.7 sends no
+                # `tool_calls`, and that column stays null.
+                **response_counts(result.get("response"), result.get("tool_calls")),
             )
         except Exception:
             logger.error("Usage row for gateway request %r via peer %s was not built", request_id, peer_id, exc_info=True)
         else:
             (self._ledger or default_ledger()).append(row)
+        # The host's wire carries no mark and no ceiling: a cut call reaches here as `{}`.
+        shown_text, tool_calls, cut_note = _without_the_cut_call(
+            request_id, result.get("finish_reason"), text, tool_calls, {}, None,
+        )
         return Completion(
-            request_id=request_id, alias=name, owner=peer_id, route="peer", model=model, text=text,
+            request_id=request_id, alias=name, owner=peer_id, route="peer", model=model, text=shown_text,
+            cut_note=cut_note,
             prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
             thinking_tokens=result.get("thinking_tokens"),
-            started_at=started_at, duration_s=duration_s, billing=billing, cost_usd=cost_usd,
+            started_at=started_at, duration_s=duration_s, billing=billing, cost_amount=None,
             output_includes_thinking=output_includes_thinking,
             finish_reason=_finish_reason(result.get("finish_reason"), tool_calls),
             tool_calls=tool_calls,
+            thinking=_reasoning_text(result.get("thinking"), text),
         )
 
     def _count_here(self, prompt: str, text: str, model: str) -> Tuple[int, int]:
@@ -1433,9 +1819,10 @@ class Gateway:
 # --- the OpenAI shape ------------------------------------------------------------
 
 
-def _error(status: int, message: str, code: str = "") -> web.Response:
+def _error(status: int, message: str, code: str = "", retry_after_sec: Optional[float] = None) -> web.Response:
     body = {"error": {"message": message, "type": _ERROR_TYPES.get(status, "server_error"), "code": code or None}}
-    return web.json_response(body, status=status)
+    headers = {"Retry-After": str(int(retry_after_sec))} if retry_after_sec is not None else None
+    return web.json_response(body, status=status, headers=headers)
 
 
 def _output_tokens(completion: Completion) -> Tuple[int, Optional[int]]:
@@ -1450,15 +1837,31 @@ def _output_tokens(completion: Completion) -> Tuple[int, Optional[int]]:
     return count, thinking
 
 
+def _cached(completion: Completion) -> Optional[int]:
+    """The cache hit as a whole count inside the prompt, or None: a hit larger
+    than its prompt is not a split a client could subtract."""
+    hit = completion.cached_tokens
+    if isinstance(hit, bool) or not isinstance(hit, int) or hit < 0:
+        return None
+    if hit > (completion.prompt_tokens or 0):
+        return None
+    return hit
+
+
 def _usage(completion: Completion) -> Dict[str, Any]:
     prompt = completion.prompt_tokens or 0
     output, reasoning = _output_tokens(completion)
-    return {
+    usage: Dict[str, Any] = {
         "prompt_tokens": prompt,
         "completion_tokens": output,
         "total_tokens": prompt + output,
         "completion_tokens_details": {"reasoning_tokens": reasoning or 0},
     }
+    # Inside `prompt_tokens`, as OpenAI defines it; absent when not measured.
+    hit = _cached(completion)
+    if hit is not None:
+        usage["prompt_tokens_details"] = {"cached_tokens": hit}
+    return usage
 
 
 def _openai_finish_reason(completion: Completion) -> str:
@@ -1485,6 +1888,8 @@ def _chat_completion_json(completion: Completion) -> Dict[str, Any]:
         # `null` content beside the calls when the model said nothing, as OpenAI writes it.
         message["content"] = completion.text or None
         message["tool_calls"] = _openai_tool_calls(completion)
+    if completion.thinking:
+        message["reasoning_content"] = completion.thinking
     return {
         "id": f"chatcmpl-{completion.request_id}",
         "object": "chat.completion",
@@ -1523,11 +1928,20 @@ class _EventStream:
     """An SSE response opened on its first write, so that everything the
     gateway refuses before the first byte — an alias outside the lists, a
     spent quota, a busy card — is still an HTTP status, and only a failure
-    after the first byte has to be said inside the stream."""
+    after the first byte has to be said inside the stream.
+
+    A write into a connection that is gone never raises. It runs inside the
+    provider's stream, or in the frame handler on the peer route, and there
+    `ClientConnectionResetError`, an `OSError`, reads as the engine's failure
+    and is retried (ADR-041 D4, amendment 2026-11-04). It cancels the handler
+    instead, the same thing `handler_cancellation` does when `connection_lost`
+    arrives a loop turn later: the call ends and its holds are let go."""
 
     def __init__(self, request: web.Request):
         self._request = request
         self.response: Optional[web.StreamResponse] = None
+        self._handler = asyncio.current_task()
+        self._client_left = False
 
     @property
     def opened(self) -> bool:
@@ -1541,13 +1955,24 @@ class _EventStream:
             await self.response.prepare(self._request)
         return self.response
 
+    def _the_client_left(self) -> None:
+        self._client_left = True
+        self._handler.cancel()
+
     async def write(self, data: bytes) -> None:
-        await (await self._open()).write(data)
+        if self._client_left:
+            return
+        try:
+            await (await self._open()).write(data)
+        except ConnectionError:
+            self._the_client_left()
 
     async def close(self) -> web.StreamResponse:
-        response = await self._open()
-        await response.write_eof()
-        return response
+        try:
+            await (await self._open()).write_eof()
+        except ConnectionError:
+            self._the_client_left()
+        return self.response
 
 
 # The whole scale this node knows, said in one place because every refusal
@@ -1686,7 +2111,7 @@ def _image_for_the_door(data: Any, mime_type: Any, *, what: str, max_bytes: int)
         raw = base64.b64decode(data, validate=True)
     except (binascii.Error, ValueError) as e:
         raise GatewayError(400, f"{what} is not base64: {e}", "invalid_request_error")
-    if len(raw) > max_bytes:
+    if exceeds_byte_cap(len(raw), max_bytes):
         raise GatewayError(
             413,
             f"{what} is {len(raw) / (1024 * 1024):.2f} MB, past the "
@@ -2023,6 +2448,46 @@ def _peer_row_extras(row: Dict[str, Any]) -> Dict[str, Any]:
     return extras
 
 
+def _request_remote(request: web.Request) -> str:
+    peername = getattr(getattr(request, "transport", None), "get_extra_info", lambda _k: None)("peername")
+    if isinstance(peername, (tuple, list)) and len(peername) >= 2:
+        return f"{peername[0]}:{peername[1]}"
+    return str(getattr(request, "remote", None) or "unknown")
+
+
+def _record_gateway_http_refusal(
+    request: web.Request,
+    status: int,
+    code: str,
+    *,
+    request_id: Optional[str] = None,
+    action_ledger: Optional[ActionLedger] = None,
+) -> None:
+    remote = _request_remote(request)
+    ua = " ".join(str(request.headers.get("User-Agent") or "").split())[:120]
+    if status in (400, 401, 403):
+        outcome = "denied"
+    elif status == 429:
+        outcome = "rate_limited"
+    else:
+        outcome = "error"
+    meta: Dict[str, Any] = {"status_code": status, "remote": remote}
+    if ua:
+        meta["user_agent"] = ua
+    row = (action_ledger or default_action_ledger()).record(
+        who=f"http:{remote}",
+        surface="http_gateway",
+        action=f"{request.method} {request.path}",
+        target=request.path,
+        correlation_id=request_id,
+        outcome=outcome,
+        reason=f"{status} {code}",
+        meta=meta,
+    )
+    if row is not None:
+        logger.log(logging.ERROR if status >= 500 else logging.WARNING, "%s", format_action_line(row))
+
+
 def _log_refusal(request: web.Request, e: GatewayError, request_id: Optional[str] = None) -> None:
     """One line per refusal, so the next one is diagnosable from this machine.
 
@@ -2031,16 +2496,20 @@ def _log_refusal(request: web.Request, e: GatewayError, request_id: Optional[str
     already words — and never the key, the prompt, a message or the system
     prompt, because this is a diagnostic line and not a transcript.
     """
+    remote = _request_remote(request)
     logger.log(
         logging.ERROR if e.status >= 500 else logging.WARNING,
-        "gateway refused %s %s: %s %s: %s%s",
+        "gateway refused %s %s: %s %s: %s%s [remote=%s]",
         request.method, request.path, e.status, e.code or "no_code", e.message,
         f" [request_id={request_id}]" if request_id else "",
+        remote,
     )
+    if 400 <= e.status <= 403 or e.status == 429:
+        _record_gateway_http_refusal(request, e.status, e.code or "no_code", request_id=request_id)
 
 
 class GatewayServer:
-    """The OpenAI-compatible HTTP surface over one `Gateway`."""
+    """The OpenAI- and Anthropic-compatible HTTP surface over one `Gateway`."""
 
     def __init__(
         self,
@@ -2057,9 +2526,10 @@ class GatewayServer:
                 f"[gateway] host is {host!r}; the gateway listens on {GATEWAY_HOST} only and the "
                 "value is not configurable (ADR-041 D1)"
             )
+        from dpc_protocol.paths import dpc_home
         self.host = host
         self.port = port
-        self.key_path = Path(key_path) if key_path is not None else Path.home() / ".dpc" / GATEWAY_KEY_NAME
+        self.key_path = Path(key_path) if key_path is not None else dpc_home() / GATEWAY_KEY_NAME
         self.gateway = Gateway(core_service, ledger=ledger, inference_lock=inference_lock)
         self._key = ""
         self._runner: Optional[web.AppRunner] = None
@@ -2089,9 +2559,13 @@ class GatewayServer:
         except FileNotFoundError:
             key = ""
         if key:
+            from .secret_redaction import register_runtime_secret
+            register_runtime_secret(key)
             return key
         key = new_gateway_key()
         write_gateway_key(self.key_path, key)
+        from .secret_redaction import register_runtime_secret
+        register_runtime_secret(key)
         logger.info(
             "Gateway key written to %s; rotate it with the rotate_gateway_key command",
             self.key_path,
@@ -2104,6 +2578,8 @@ class GatewayServer:
         request with no restart. Returned once, in clear, to be pasted."""
         key = rotate_gateway_key(self.key_path)
         self._key = key
+        from .secret_redaction import register_runtime_secret
+        register_runtime_secret(key)
         return key
 
     @property
@@ -2139,7 +2615,11 @@ class GatewayServer:
         # sentence rather than a 405 that says nothing about this door.
         for path in UNSERVED_ROUTES:
             app.router.add_route("*", path, self._unserved)
-        runner = web.AppRunner(app, access_log=None)
+        # `handler_cancellation`: a client's connection closing cancels its
+        # handler, so a generation nobody will read stops where it stands, in the
+        # reasoning or inside a call that writes only at its end (ADR-041 D4,
+        # amendment 2026-11-04). Off by default in aiohttp.
+        runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
         await runner.setup()
         site = web.TCPSite(runner, self.host, self.port)
         try:
@@ -2158,7 +2638,7 @@ class GatewayServer:
         runner, self._runner, self._site = self._runner, None, None
         if runner is not None:
             await runner.cleanup()
-            logger.info("OpenAI-compatible gateway stopped")
+            logger.info("OpenAI- and Anthropic-compatible gateway stopped")
 
     def _accepted_hosts(self) -> Tuple[str, ...]:
         return tuple(f"{name}:{self.port}" for name in HOST_NAMES)
@@ -2187,10 +2667,12 @@ class GatewayServer:
         error = _anthropic_error if request.path.startswith(ANTHROPIC_PATHS) else _error
         host = request.headers.get("Host", "")
         if host not in self._accepted_hosts():
+            _record_gateway_http_refusal(request, 400, "invalid_host")
             accepted = " or ".join(self._accepted_hosts())
             return error(400, f"Host {host!r} is not this gateway: it answers to {accepted} only", "invalid_host")
         presented = self._presented_key(request)
         if not presented or not secrets.compare_digest(presented, self._key):
+            _record_gateway_http_refusal(request, 401, "invalid_api_key")
             return error(
                 401,
                 "no gateway key, or the wrong one: send 'x-api-key: <key>' or 'Authorization: Bearer <key>' "
@@ -2199,9 +2681,14 @@ class GatewayServer:
             )
         try:
             return await handler(request)
+        except asyncio.CancelledError:
+            # The client's connection closed, or this listener is stopping.
+            logger.info("gateway %s %s ended before its answer: the client left or the listener "
+                        "is stopping, and the call ended with it", request.method, request.path)
+            raise
         except GatewayError as e:
             _log_refusal(request, e)
-            return error(e.status, e.message, e.code)
+            return error(e.status, e.message, e.code, e.retry_after_sec)
         except GatewayConfigError as e:
             # Its own arm because it is a `ValueError` and not a `GatewayError`,
             # and through the same helper so it leaves the same line.
@@ -2287,27 +2774,48 @@ class GatewayServer:
         one chunk, since the door hands it back parsed. Every event carries the
         id minted here, which is also the id the call runs under on either
         route — the shape's contract is one id per response, and the ledger
-        rows of both nodes join the client on it."""
+        rows of both nodes join the client on it.
+
+        Reasoning travels as `reasoning_content` deltas, the field DeepSeek,
+        llama-server and the Strata launcher stream: as the provider makes it on
+        a provider's stream, in one delta in front of the text on a path that
+        answers whole. Raw, on purpose (ADR-041 D4, amendment 2026-11-04). Only
+        a peer that sent chunks puts it behind the text, because the reasoning
+        rides the frame that ends them."""
         request_id = str(uuid.uuid4())
         created = int(time.time())
         stream = _EventStream(request)
+        wrote_role = False
         wrote_text = False
+        wrote_reasoning = False
 
         async def emit(delta: Optional[Dict[str, Any]], finish_reason: Optional[str] = None,
                        usage: Optional[Dict[str, Any]] = None) -> None:
             await stream.write(_sse_data(_chunk_json(request_id, created, alias, delta, finish_reason, usage)))
 
+        def with_role_once(delta: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal wrote_role
+            if wrote_role:
+                return delta
+            wrote_role = True
+            return {"role": "assistant", **delta}
+
         async def on_chunk(text: str, _conversation_id: Any = None) -> None:
             nonlocal wrote_text
             if not text:
                 return
-            delta = {"content": text} if wrote_text else {"role": "assistant", "content": text}
             wrote_text = True
-            await emit(delta)
+            await emit(with_role_once({"content": text}))
+
+        async def on_reasoning(text: str, _conversation_id: Any = None) -> None:
+            nonlocal wrote_reasoning
+            wrote_reasoning = True
+            await emit(with_role_once({"reasoning_content": text}))
 
         try:
             completion = await self.gateway.complete(
                 alias, prompt, messages=messages, system=system, tools=tools, on_chunk=on_chunk,
+                on_reasoning=on_reasoning,
                 images=images, reasoning_effort=reasoning_effort, request_id=request_id,
             )
         except GatewayError as e:
@@ -2317,23 +2825,31 @@ class GatewayServer:
             # OpenAI has no error event; its clients surface an `error` object on a data line.
             await stream.write(_sse_data({"error": {
                 "message": e.message, "type": _ERROR_TYPES.get(e.status, "server_error"), "code": e.code or None,
+                "retry_after_sec": e.retry_after_sec,
             }}))
             await stream.write(b"data: [DONE]\n\n")
             return await stream.close()
 
+        # Whatever no callback carried. On the local route text already written with
+        # no reasoning delta means the reasoning was in that text, as `<think>` tags.
+        if completion.thinking and not wrote_reasoning and (not wrote_text or completion.route == "peer"):
+            await emit(with_role_once({"reasoning_content": completion.thinking}))
         finish_reason = _openai_finish_reason(completion)
         inline_usage = None if include_usage else _usage(completion)
         finished = False
+        if wrote_text and completion.cut_note:
+            # `completion.text` ends in the note, and the client has the rest of it already.
+            await emit(with_role_once({"content": f"\n\n{completion.cut_note}"}))
         if not wrote_text and completion.text:
             if completion.tool_calls:
-                await emit({"role": "assistant", "content": completion.text})
+                await emit(with_role_once({"content": completion.text}))
             else:
-                await emit({"role": "assistant", "content": completion.text}, finish_reason, inline_usage)
+                await emit(with_role_once({"content": completion.text}), finish_reason, inline_usage)
                 finished = True
             wrote_text = True
         if completion.tool_calls:
             calls = [dict(call, index=index) for index, call in enumerate(_openai_tool_calls(completion))]
-            await emit({"tool_calls": calls} if wrote_text else {"role": "assistant", "tool_calls": calls})
+            await emit(with_role_once({"tool_calls": calls}))
         if not finished:
             await emit({}, finish_reason, inline_usage)
         if include_usage:
@@ -2383,9 +2899,13 @@ class GatewayServer:
         block per call with its whole input in one `input_json_delta` (the door
         hands the call back parsed), `message_delta` with the counts, `message_stop`.
         A head written before the door has counted says `input_tokens: 0`; the
-        cumulative usage on `message_delta` carries the count. Thinking is not
-        streamed. `message_start` carries the id minted here whether it leaves
-        before the answer or after it, and that is the id the call runs under."""
+        cumulative usage on `message_delta` carries the count. `message_start`
+        carries the id minted here whether it leaves before the answer or after
+        it, and that is the id the call runs under.
+
+        Thinking is not handed over on this form, as text or as a block: a real
+        block carries a signature this door cannot make (ADR-041 D4, amendment
+        2026-11-04). Its count travels on `message_delta`."""
         minted = str(uuid.uuid4())
         stream = _EventStream(request)
         text_block_open = False
@@ -2395,7 +2915,7 @@ class GatewayServer:
             if not text:
                 return
             if not stream.opened:
-                await stream.write(_sse_event(_message_head(minted, alias, input_tokens=0)))
+                await stream.write(_sse_event(_message_head(minted, alias, input_usage={"input_tokens": 0})))
                 await stream.write(_sse_event(_content_block_start(0)))
                 text_block_open = True
             await stream.write(_sse_event(_text_delta(0, text)))
@@ -2418,12 +2938,15 @@ class GatewayServer:
         index = 0
         if not stream.opened:
             await stream.write(_sse_event(
-                _message_head(minted, alias, input_tokens=completion.prompt_tokens or 0)))
+                _message_head(minted, alias, input_usage=_anthropic_input(completion))))
             if completion.text or not completion.tool_calls:
                 # A text block even when empty, as the non-stream shape has one.
                 await stream.write(_sse_event(_content_block_start(0)))
                 await stream.write(_sse_event(_text_delta(0, completion.text)))
                 text_block_open = True
+        elif text_block_open and completion.cut_note:
+            # The block is open with the text the client has; the note goes after it, once.
+            await stream.write(_sse_event(_text_delta(0, f"\n\n{completion.cut_note}")))
         if text_block_open:
             await stream.write(_sse_event(_content_block_stop(0)))
             index = 1
@@ -2446,12 +2969,16 @@ class GatewayServer:
 # --- the Anthropic Messages shape ------------------------------------------------
 
 
-def _anthropic_error(status: int, message: str, code: str = "") -> web.Response:
+def _anthropic_error(
+    status: int, message: str, code: str = "", retry_after_sec: Optional[float] = None,
+) -> web.Response:
     """The same refusal `_error` renders, in the Anthropic envelope; `code` is
     accepted so the guard can call either renderer alike, and is not sent —
-    the envelope has no field for it."""
+    the envelope has no field for it. `retry_after_sec` becomes the same
+    `Retry-After` header regardless of envelope."""
     body = {"type": "error", "error": {"type": _ANTHROPIC_ERROR_TYPES.get(status, "api_error"), "message": message}}
-    return web.json_response(body, status=status)
+    headers = {"Retry-After": str(int(retry_after_sec))} if retry_after_sec is not None else None
+    return web.json_response(body, status=status, headers=headers)
 
 
 # The provider's OpenAI word in the Anthropic vocabulary. An unmapped word
@@ -2482,8 +3009,19 @@ def _anthropic_output(completion: Completion) -> Dict[str, Any]:
     return usage
 
 
+def _anthropic_input(completion: Completion) -> Dict[str, Any]:
+    """Anthropic's `input_tokens` is the prompt read fresh, beside
+    `cache_read_input_tokens`; a client sums them, so with a measured hit the
+    prompt is split and never repeated. Unmeasured: the whole prompt, no field."""
+    prompt = completion.prompt_tokens or 0
+    hit = _cached(completion)
+    if hit is None:
+        return {"input_tokens": prompt}
+    return {"input_tokens": prompt - hit, "cache_read_input_tokens": hit}
+
+
 def _anthropic_usage(completion: Completion) -> Dict[str, Any]:
-    return {"input_tokens": completion.prompt_tokens or 0, **_anthropic_output(completion)}
+    return {**_anthropic_input(completion), **_anthropic_output(completion)}
 
 
 def _message_content(completion: Completion) -> List[Dict[str, Any]]:
@@ -2516,11 +3054,11 @@ def _message_json(completion: Completion) -> Dict[str, Any]:
 # The stream events, in the order the wire wants them.
 
 
-def _message_head(request_id: str, alias: str, *, input_tokens: int) -> Dict[str, Any]:
+def _message_head(request_id: str, alias: str, *, input_usage: Dict[str, Any]) -> Dict[str, Any]:
     return {"type": "message_start", "message": {
         "id": f"msg_{request_id}", "type": "message", "role": "assistant", "model": alias,
         "content": [], "stop_reason": None, "stop_sequence": None,
-        "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+        "usage": {**input_usage, "output_tokens": 0},
     }}
 
 

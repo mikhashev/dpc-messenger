@@ -63,12 +63,16 @@ class TestPromptIsAPureAppend:
         conv = "agent_001"
         # The dispatcher's form, not a tidy one: the group path hands the agent
         # "[sender]: text" while the history keeps "text" (service.py, group_handler).
+        # `sender_type`, because the trigger record is the stored record: the
+        # same message rendered as history next turn must carry what it carries
+        # here, or the kind part of the marker breaks the prefix on it.
         rec1 = {"id": "u1", "msg_index": 1, "timestamp": "2026-08-19T10:00:00+00:00",
-                "sender_name": "Mike", "content": "hello"}
+                "sender_name": "Mike", "content": "hello", "sender_type": "human"}
 
         # turn 1: no history, the trigger record is known
         m1, cap1 = _build(agent_root, conv, "[Mike]: hello", None, trigger_record=rec1)
-        assert m1[-1]["content"].startswith("[#1 | 10:00:00 | Mike] hello\n\n")
+        assert m1[-1]["content"].startswith(
+            "[#1 | 10:00:00 | Mike | human | unsigned, older format] hello\n\n")
         tail1 = cap1["turn_context"]
         assert tail1.startswith("\n\n" + TURN_CONTEXT_OPEN) and tail1.endswith(TURN_CONTEXT_CLOSE)
         assert "10:00:00" in tail1  # the runtime block carries the first clock
@@ -101,7 +105,7 @@ class TestPromptIsAPureAppend:
         comes back bare, so the prefix breaks exactly where the tail was."""
         conv = "agent_001"
         rec1 = {"id": "u1", "msg_index": 1, "timestamp": "2026-08-19T10:00:00+00:00",
-                "sender_name": "Mike"}
+                "sender_name": "Mike", "sender_type": "human"}
         m1, _ = _build(agent_root, conv, "hello", None, trigger_record=rec1)
         history = [{"id": "u1", "role": "user", "content": "hello", "sender_type": "human",
                     "sender_name": "Mike", "msg_index": 1, "timestamp": rec1["timestamp"]}]
@@ -126,7 +130,9 @@ class TestWhatTheModelIsShown:
                "sender_name": "Mike"}
         m, cap = _build(agent_root, "agent_001", "what is up", None, trigger_record=rec)
         content = m[-1]["content"]
-        assert content.startswith("[#1 | 10:00:00 | Mike] what is up\n\n" + TURN_CONTEXT_OPEN)
+        assert content.startswith(
+            "[#1 | 10:00:00 | Mike | node | unsigned, older format] what is up\n\n"
+            + TURN_CONTEXT_OPEN)
         assert content.count(TURN_CONTEXT_OPEN) == 1 and content.endswith(TURN_CONTEXT_CLOSE)
         assert "## Runtime context" in cap["turn_context"]
 

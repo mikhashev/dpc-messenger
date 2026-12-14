@@ -22,7 +22,7 @@ import json
 import logging
 import socket
 import time
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 from dataclasses import dataclass
 
 from .routing import DHTNode, RoutingTable
@@ -87,7 +87,8 @@ class DHTManager:
         node_id: str,
         ip: str,
         port: int,
-        config: Optional[DHTConfig] = None
+        config: Optional[DHTConfig] = None,
+        is_blocked: Optional[Callable[[str], bool]] = None
     ):
         """
         Initialize DHT manager.
@@ -97,6 +98,7 @@ class DHTManager:
             ip: Local IP address for DHT announcements
             port: UDP port for DHT RPCs
             config: DHT configuration (optional)
+            is_blocked: node id -> in `blocked_nodes`; see DHTRPCHandler
         """
         self.node_id = node_id
         self.ip = ip
@@ -114,7 +116,7 @@ class DHTManager:
             timeout=self.config.rpc_timeout,
             max_retries=self.config.rpc_retries
         )
-        self.rpc_handler = DHTRPCHandler(self.routing_table, rpc_config)
+        self.rpc_handler = DHTRPCHandler(self.routing_table, rpc_config, is_blocked)
 
         # Background tasks
         self._maintenance_task: Optional[asyncio.Task] = None
@@ -155,6 +157,10 @@ class DHTManager:
         self._maintenance_task = asyncio.create_task(self._maintenance_loop())
 
         logger.info("DHT manager started on %s:%d", host, bind_port)
+
+    def forget(self, node_id: str) -> None:
+        """Drop a node from the table and any value stored under its id (Block)."""
+        self.rpc_handler.forget(node_id)
 
     async def stop(self):
         """Stop DHT manager and background tasks."""
@@ -208,31 +214,36 @@ class DHTManager:
         self_seeds = []
 
         # Step 1: Contact all seed nodes
+        blocked_before = self.rpc_handler.blocked_answers
         ping_tasks = [
             self._ping_node(ip, port)
             for ip, port in seed_nodes
         ]
 
-        try:
-            results = await asyncio.wait_for(
-                asyncio.gather(*ping_tasks, return_exceptions=True),
-                timeout=self.config.bootstrap_timeout
+        # A shared deadline, not a wait_for around a gather: on timeout wait_for
+        # cancels the whole gather and discards the PONGs that had already arrived,
+        # so one dead seed (~15 s of retries) failed a bootstrap that a live seed
+        # had answered in milliseconds. Diagnosis: CC_linux, 2026-09-30.
+        results, timed_out = await self._gather_within(
+            ping_tasks, self.config.bootstrap_timeout
+        )
+        if timed_out:
+            logger.warning(
+                "Bootstrap PING phase: deadline of %.1fs reached, keeping the answers "
+                "that had arrived", self.config.bootstrap_timeout
             )
 
-            # Three outcomes, not two: a seed can answer and be added, answer and
-            # turn out to be this node, or not answer. Counting the middle one as
-            # silence is what produced «no responsive seed nodes» over a seed that
-            # had replied, and sent the reader after a network fault.
-            for (ip, port), result in zip(seed_nodes, results):
-                if not result or isinstance(result, Exception):
-                    continue
-                if result.get("node_id") == self.node_id:
-                    self_seeds.append((ip, port))
-                else:
-                    responsive_seeds += 1
-
-        except asyncio.TimeoutError:
-            logger.warning("Bootstrap PING phase timed out after %.1fs", self.config.bootstrap_timeout)
+        # Three outcomes, not two: a seed can answer and be added, answer and
+        # turn out to be this node, or not answer. Counting the middle one as
+        # silence is what produced «no responsive seed nodes» over a seed that
+        # had replied, and sent the reader after a network fault.
+        for (ip, port), result in zip(seed_nodes, results):
+            if not result or isinstance(result, BaseException):
+                continue
+            if result.get("node_id") == self.node_id:
+                self_seeds.append((ip, port))
+            else:
+                responsive_seeds += 1
 
         if responsive_seeds == 0:
             if self_seeds:
@@ -241,6 +252,12 @@ class DHTManager:
                     "itself (%s). A seed has to be a node somewhere else.",
                     len(self_seeds), len(seed_nodes),
                     ", ".join(f"{ip}:{port}" for ip, port in self_seeds),
+                )
+            elif self.rpc_handler.blocked_answers > blocked_before:
+                logger.info(
+                    "DHT cannot bootstrap: %d seed(s) answered and are blocked "
+                    "(blocked_nodes); a seed has to be a node you have not blocked.",
+                    self.rpc_handler.blocked_answers - blocked_before,
                 )
             else:
                 logger.error("Bootstrap failed: no responsive seed nodes")
@@ -269,6 +286,42 @@ class DHTManager:
         )
 
         return True
+
+    @staticmethod
+    async def _gather_within(coros, timeout: float):
+        """
+        Run coroutines concurrently under one shared deadline.
+
+        Unlike ``wait_for(gather(...))``, answers that arrived before the deadline
+        are kept. Returns ``(results, timed_out)``: ``results`` is in input order,
+        with ``None`` for a coroutine still pending at the deadline and the
+        exception object for one that raised. Pending tasks are cancelled and
+        awaited, so none is left to be destroyed while pending.
+        """
+        tasks = [asyncio.ensure_future(c) for c in coros]
+        if not tasks:
+            return [], False
+        try:
+            _, pending = await asyncio.wait(tasks, timeout=timeout)
+        except asyncio.CancelledError:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        results = []
+        for t in tasks:
+            if t in pending:
+                results.append(None)
+            elif t.cancelled():
+                results.append(None)
+            else:
+                exc = t.exception()
+                results.append(exc if exc is not None else t.result())
+        return results, bool(pending)
 
     async def _retry_bootstrap(self):
         """
@@ -333,6 +386,7 @@ class DHTManager:
         start_time = time.time()
 
         # Initialize with k closest from local table
+        self.rpc_handler.purge_blocked()
         shortlist = self.routing_table.find_closest_nodes(target_id, self.config.k)
 
         if not shortlist:
@@ -368,14 +422,11 @@ class DHTManager:
                 queried.add(node.node_id)
 
             # Wait for responses
-            try:
-                results = await asyncio.wait_for(
-                    asyncio.gather(*lookup_tasks, return_exceptions=True),
-                    timeout=self.config.lookup_timeout
-                )
-            except asyncio.TimeoutError:
+            results, timed_out = await self._gather_within(
+                lookup_tasks, self.config.lookup_timeout
+            )
+            if timed_out:
                 logger.debug("Lookup timed out after %.1fs", self.config.lookup_timeout)
-                break
 
             # Process results
             new_nodes_found = False
@@ -388,6 +439,9 @@ class DHTManager:
                         if node.node_id not in {n.node_id for n in shortlist}:
                             shortlist.append(node)
                             new_nodes_found = True
+
+            if timed_out:
+                break
 
             # Re-sort shortlist by distance to target
             from .distance import xor_distance
@@ -526,6 +580,9 @@ class DHTManager:
             (ip, port) tuple if found, None otherwise
         """
         logger.debug("Searching for peer %s", target_node_id[:20])
+
+        if self.rpc_handler._blocked(target_node_id):
+            return None
 
         # Perform iterative lookup
         closest = await self.find_node(target_node_id)
@@ -755,6 +812,9 @@ class DHTManager:
         """
         logger.debug("Searching for full endpoint: %s", target_node_id[:20])
 
+        if self.rpc_handler._blocked(target_node_id):
+            return None
+
         # Perform iterative lookup
         closest = await self.find_node(target_node_id)
 
@@ -925,6 +985,7 @@ class DHTManager:
         Get all known peers from routing table.
 
         Returns:
-            List of DHTNode objects
+            List of DHTNode objects, a blocked id never among them
         """
+        self.rpc_handler.purge_blocked()
         return self.routing_table.get_all_nodes()

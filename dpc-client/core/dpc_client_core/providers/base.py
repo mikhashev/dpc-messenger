@@ -5,6 +5,8 @@ import itertools
 import json
 import math
 import logging
+import re
+from types import SimpleNamespace
 from typing import Dict, Any, Optional, List, Tuple
 
 logger = logging.getLogger(__name__)
@@ -12,12 +14,48 @@ logger = logging.getLogger(__name__)
 # --- Custom Exceptions ---
 
 class ModelNotCachedError(Exception):
-    """Raised when a model is not found in local cache and needs to be downloaded."""
-    def __init__(self, model_name: str, cache_path: str, download_size_gb: float = 3.0):
+    """Raised when a model is not found in local cache and needs to be downloaded.
+
+    One class for every model this app may fetch — Whisper and the embedding
+    model both raise it, so there is one catcher shape and one consent dialog
+    for either, per the 2026-09-24 owner decision. `size_bytes`/`size_source`
+    replace the old hardcoded `download_size_gb=3.0`: a caller now gets a
+    measured or API-derived number, or an honest `None` ("size unknown") —
+    see `providers/model_sizes.py`. `download_size_gb` is kept and derived
+    from `size_bytes` for the two or three older catchers that still read it.
+    """
+    def __init__(
+        self,
+        model_name: str,
+        cache_path: str,
+        revision: Optional[str] = None,
+        size_bytes: Optional[int] = None,
+        size_source: Optional[str] = None,
+        download_size_gb: Optional[float] = None,
+    ):
         self.model_name = model_name
         self.cache_path = cache_path
-        self.download_size_gb = download_size_gb
+        self.revision = revision
+        self.size_bytes = size_bytes
+        self.size_source = size_source
+        self.download_size_gb = (
+            download_size_gb if download_size_gb is not None
+            else (round(size_bytes / (1024 ** 3), 2) if size_bytes else None)
+        )
         super().__init__(f"Model '{model_name}' not found in cache: {cache_path}")
+
+class EngineCountError(RuntimeError):
+    """A local engine could not be asked for an exact token count or window.
+
+    Raised instead of falling back to a character ratio: a caller that sizes a
+    prompt against the engine's window must not proceed on a guess. `kind` says
+    which question failed: `window` (no window known), `count` (a count could
+    not be had) or `fit` (the prompt does not fit with one finding)."""
+
+    def __init__(self, message: str, kind: str = "count"):
+        super().__init__(message)
+        self.kind = kind
+
 
 class ProviderRetryCancelled(Exception):
     """The interface abandoned a call that was waiting out a backoff.
@@ -167,6 +205,32 @@ def positive_ceiling(value: Any) -> Optional[int]:
     """
     number = numeric_setting(value)
     return int(number) if number is not None and number > 0 else None
+
+
+# A vendor's `finish_reason` in the OpenAI vocabulary a usage's is in (`gateway.Completion`). A word
+# with no equal there (a filter, a vendor error) stays unreported, as with the Anthropic and Gemini maps.
+_FINISH_REASONS = {"stop": "stop", "length": "length", "max_tokens": "length",
+                   "tool_calls": "tool_calls", "function_call": "tool_calls"}
+
+
+def first_finish_reason(response: Any) -> Optional[str]:
+    """`choices[0].finish_reason` of a response or of one stream chunk; the usage-only chunk has no
+    choices and says None."""
+    choices = getattr(response, "choices", None)
+    return getattr(choices[0], "finish_reason", None) if choices else None
+
+
+def with_stop(usage: Dict[str, Any], finish_reason: Any, max_tokens: Any = None) -> Dict[str, Any]:
+    """`usage`, in place, with why the call stopped and the ceiling its request carried: the pair the
+    agent loop reads to tell a reply cut at the output limit, and a usage row keeps. Each call site
+    passes the number its request carries as `max_tokens`; a request with none passes none."""
+    word = _FINISH_REASONS.get(finish_reason.strip().lower()) if isinstance(finish_reason, str) else None
+    if word:
+        usage["finish_reason"] = word
+    ceiling = positive_ceiling(max_tokens)
+    if ceiling is not None:
+        usage["max_tokens"] = ceiling
+    return usage
 
 
 def configured_reasoning_default(provider: Any) -> Optional[str]:
@@ -468,6 +532,7 @@ def anthropic_to_openai_messages(
     reasoning_echo: bool = False,
     *,
     provider: Any = None,
+    preserve_reasoning: bool = False,
 ) -> List[Dict[str, Any]]:
     """The Anthropic Messages conversation as OpenAI chat messages: the one
     converter behind DeepSeek, Z.AI and llama-server, and, reshaped onto its
@@ -480,7 +545,12 @@ def anthropic_to_openai_messages(
     tool calls — and the rest of the turn follows as one `role: user` message.
 
     `reasoning_echo` pads `reasoning_content` onto replayed tool-call turns
-    (DeepSeek thinking mode). `provider`, when given, is asked
+    (DeepSeek thinking mode). `preserve_reasoning` sends the real thing instead:
+    the `thinking` the agent loop kept on that turn, when it kept one, so the
+    server's template can render the round's own notes back to the model. The two
+    are separate because padding satisfies an API rule and preserving changes what
+    the model is shown; only a provider whose template renders prior-turn reasoning
+    asks for it. `provider`, when given, is asked
     `supports_vision()` at the first image, and a no refuses rather than
     sending the turn with the picture gone. Without it nobody is asked:
     `flatten_messages` renders text and sends no picture anywhere.
@@ -521,6 +591,12 @@ def anthropic_to_openai_messages(
     for position, m in enumerate(messages):
         role = m.get("role")
         content = m.get("content")
+        if role == "system":
+            # The system part is `system` above. One that arrives inside the
+            # turns is a note at its place in the history, sent as user text:
+            # passed through, a template that wants the system first refuses it
+            # or renders a second head; as a block list it was dropped.
+            role = "user"
 
         if isinstance(content, str):
             out.append({"role": role, "content": content})
@@ -559,6 +635,12 @@ def anthropic_to_openai_messages(
                     # thinking blocks on replay, so thinking_text is normally
                     # empty -> pad with a single space (V4 Pro rejects "").
                     msg["reasoning_content"] = thinking_text or " "
+                if preserve_reasoning:
+                    # Real notes beat a pad: a blank one would render as an empty
+                    # <think></think> and move the cached prefix for nothing.
+                    kept = str(m.get("thinking") or "").strip()
+                    if kept:
+                        msg["reasoning_content"] = kept
             out.append(msg)
             continue
 
@@ -609,6 +691,19 @@ def anthropic_to_openai_messages(
     return out
 
 
+def image_pixel_limit_of(provider: Any) -> Optional[int]:
+    """`provider.image_pixel_limit()` where it answers with a positive whole
+    number, else None: a provider without the method, a stand-in, or an answer
+    that is not a number all mean the limit is unknown, and unknown never
+    downscales."""
+    getter = getattr(provider, "image_pixel_limit", None)
+    try:
+        value = getter() if callable(getter) else None
+    except Exception:
+        return None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
 def image_blocks_in_turns(messages: Any) -> int:
     """How many `image` blocks the Anthropic-shaped turns hold: those standing
     in a turn, and those a tool returned inside its `tool_result`.
@@ -632,6 +727,52 @@ def image_blocks_in_turns(messages: Any) -> int:
     return count
 
 
+def tool_use_of(tc: Any) -> SimpleNamespace:
+    """An OpenAI-shape call in the `tool_use` shape the adapter reads. Arguments that do not parse
+    stand in `unreadable_arguments`: a call cut at the output limit arrives as half a JSON string,
+    and `input` {} alone ran the tool on nothing."""
+    raw = tc.function.arguments
+    if isinstance(raw, dict):
+        return SimpleNamespace(id=tc.id, name=tc.function.name, input=raw)
+    try:
+        arguments = json.loads(raw) if raw else {}
+    except (json.JSONDecodeError, TypeError):
+        return SimpleNamespace(id=tc.id, name=tc.function.name, input={}, unreadable_arguments=str(raw))
+    return SimpleNamespace(id=tc.id, name=tc.function.name, input=arguments)
+
+
+def with_tool_call_blocks(content: str, tool_calls: Any) -> str:
+    """`content` with each tool call appended as a ```tool_call block.
+
+    For a plain path, which sent no tools and returns text alone: a server with
+    a chat template (llama-server `--jinja`) parses the model's own call into
+    `tool_calls` even then, and the text that held it comes back empty. The
+    block is the format the agent's text path teaches and parses
+    (`llm_adapter._format_tools_for_prompt`), so a caller that put its tools in
+    the prompt — a guest of any version among them — reads the call it would
+    have read had the template not taken it. Takes SDK objects or dicts; an
+    argument string that is not a JSON object becomes `{}`, as on the tools path.
+    """
+    blocks = []
+    for call in tool_calls or []:
+        fn = call.get("function") if isinstance(call, dict) else getattr(call, "function", None)
+        if isinstance(fn, dict):
+            name, raw = fn.get("name"), fn.get("arguments")
+        else:
+            name, raw = getattr(fn, "name", None), getattr(fn, "arguments", None)
+        try:
+            args = json.loads(raw) if isinstance(raw, str) and raw.strip() else raw
+        except json.JSONDecodeError:
+            args = None
+        if not isinstance(args, dict):
+            args = {}
+        blocks.append("```tool_call\n" + json.dumps(
+            {"name": name or "", "arguments": args}, ensure_ascii=False) + "\n```")
+    if not blocks:
+        return content
+    return "\n".join(([content] if content.strip() else []) + blocks)
+
+
 # --- Shared network bounds ---
 
 # The openai and anthropic SDKs default to read=600 with two automatic retries;
@@ -647,7 +788,8 @@ NETWORK_MAX_RETRIES = 1
 
 
 def network_client_bounds(config: Dict[str, Any],
-                          default_retries: int = NETWORK_MAX_RETRIES) -> Dict[str, Any]:
+                          default_retries: int = NETWORK_MAX_RETRIES,
+                          timeout_cls: Any = None) -> Dict[str, Any]:
     """Client kwargs — `timeout` and `max_retries` — for an SDK backed by httpx.
 
     Overridable per provider via `timeout_seconds`, `connect_timeout_seconds`,
@@ -657,8 +799,16 @@ def network_client_bounds(config: Dict[str, Any],
 
     `default_retries=0` is for a provider that retries in its own code: two
     layers multiply, and the one with backoff is the one worth keeping.
+
+    `timeout_cls` lets an SDK backed by another HTTP library (e.g.,
+    `anthropic.Timeout` -> `httpx2.Timeout` in `anthropic>=1.0.0`) construct its
+    native timeout object; defaults to `httpx.Timeout` when omitted.
     """
-    import httpx
+    if timeout_cls is None:
+        import httpx
+        cls = httpx.Timeout
+    else:
+        cls = timeout_cls
 
     def _positive(value, fallback):
         try:
@@ -673,7 +823,7 @@ def network_client_bounds(config: Dict[str, Any],
         retries = default_retries
 
     return {
-        "timeout": httpx.Timeout(
+        "timeout": cls(
             connect=_positive(config.get("connect_timeout_seconds"), NETWORK_CONNECT_TIMEOUT),
             read=_positive(config.get("timeout_seconds"), NETWORK_READ_TIMEOUT),
             write=_positive(config.get("write_timeout_seconds"), NETWORK_WRITE_TIMEOUT),
@@ -699,6 +849,8 @@ class AIProvider:
     # documentation, quoting the URL and the sentence in its docstring; where
     # the documentation does not settle it the answer stays `unknown`.
     DECLARED_OUTPUT_INCLUDES_THINKING: str = "unknown"
+    # See `billing_currency`; None for a provider with no per-call price.
+    BILLING_CURRENCY: Optional[str] = None
     # Wall-clock budget for `_retry_with_backoff`, overridden per instance from
     # config by the providers that retry.
     max_retry_seconds: float = 600
@@ -715,6 +867,38 @@ class AIProvider:
         A provider with something to say about a particular failure says it here
         rather than by owning a copy of the loop.
         """
+
+    _RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+    _RETRYABLE_EXC_TYPES = ("APIConnectionError", "APITimeoutError", "InternalServerError")
+    _RETRYABLE_TEXT_PHRASES = (
+        "bad gateway", "service unavailable", "internal server error",
+        "timed out", "timeout", "connection reset", "connection error",
+        "overloaded", "rate limit",
+    )
+
+    @staticmethod
+    def _error_status_code(error: Exception) -> Optional[int]:
+        code = getattr(error, "status_code", None)
+        if isinstance(code, int):
+            return code
+        response = getattr(error, "response", None)
+        code = getattr(response, "status_code", None) if response is not None else None
+        return code if isinstance(code, int) else None
+
+    @classmethod
+    def _is_retryable(cls, error: Exception) -> bool:
+        code = cls._error_status_code(error)
+        if code is not None:
+            return code in cls._RETRYABLE_HTTP_STATUS
+        if isinstance(error, (ConnectionError, OSError)) or type(error).__name__ in cls._RETRYABLE_EXC_TYPES:
+            return True
+        err_str = str(error).lower()
+        if any(phrase in err_str for phrase in cls._RETRYABLE_TEXT_PHRASES):
+            return True
+        if re.search(r'\b(429|500|502|503|504)\b', err_str) and \
+                any(word in err_str for word in ("status", "error code", "http")):
+            return True
+        return False
 
     async def _retry_with_backoff(self, fn, last_error: Exception):
         """Retry `fn` on a growing delay until the wall-clock budget is spent.
@@ -837,6 +1021,37 @@ class AIProvider:
         """Returns True if this provider supports vision API (multimodal queries)."""
         return False
 
+    def server_window(self) -> Optional[int]:
+        """The window of the engine behind this alias, in tokens, or None when this
+        provider has no engine of its own to ask. `LLMManager.alias_context_window`
+        reads it for an alias whose config names no `context_window`."""
+        return None
+
+    def counts_on_its_engine(self) -> bool:
+        """True when `engine_token_count` and `engine_context_window` answer from a
+        local engine; every other provider counts with `TokenCountManager`."""
+        return False
+
+    async def engine_token_count(self, text: str, *, as_prompt: bool = False) -> int:
+        """Tokens of `text` as the engine behind this alias counts them; raises
+        `EngineCountError` when it cannot be asked. `as_prompt` asks for the whole
+        request carrying `text` as one user turn, chat template included, where
+        the engine can say so."""
+        raise NotImplementedError
+
+    async def engine_context_window(self) -> int:
+        """The window the engine itself reports for one request, in tokens; raises
+        `EngineCountError` when it cannot be asked."""
+        raise NotImplementedError
+
+    def image_pixel_limit(self) -> Optional[int]:
+        """The most pixels (width x height) one image may carry to this model, or None.
+
+        None means unknown, and an unknown limit never downscales: the picture
+        goes as it is, under the byte cap alone. An instance is one model, so a
+        provider answers for the model it was built for."""
+        return None
+
     async def generate_with_vision(self, prompt: str, images: List[Dict[str, Any]], **kwargs) -> str:
         """
         Generates a response from the AI model with image inputs (vision API).
@@ -949,8 +1164,23 @@ class AIProvider:
         stored.setdefault("output_includes_thinking", self.DECLARED_OUTPUT_INCLUDES_THINKING)
         self._last_usage = stored
 
+    def billing_currency(self) -> Optional[str]:
+        """The ISO 4217 code this vendor bills in, or None for a provider that
+        bills nothing per call. A class that knows says so in `BILLING_CURRENCY`;
+        otherwise a `currency` in the alias's providers.json entry answers. It is
+        the unit of the alias's daily ceiling in `compute.vendor_quotas`."""
+        return self.BILLING_CURRENCY or (self.config or {}).get("currency") or None
+
     def supports_balance(self) -> bool:
         """Returns True if this provider can report account balance (pay-per-use APIs)."""
+        return False
+
+    def reports_billing_mode(self) -> bool:
+        """True when `get_balance()`'s result carries a `billing_mode`
+        (subscription vs wallet). Every provider has a `get_balance` (the
+        base one raises `NotImplementedError`), so that alone does not mean
+        this; DeepSeek overrides `get_balance()` but its balance carries no
+        `billing_mode`. Default False; override per provider."""
         return False
 
     async def get_balance(self) -> Dict[str, Any]:

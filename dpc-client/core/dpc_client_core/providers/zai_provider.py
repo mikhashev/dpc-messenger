@@ -2,17 +2,16 @@
 
 import os
 import re
-import json
 import asyncio
 import time
 import logging
-from types import SimpleNamespace
 from typing import Dict, Any, Optional, List, Union
 
 from openai import AsyncOpenAI
 
-from .base import (AIProvider, REASONING_OFF, anthropic_to_openai_messages, image_base64,
-                   network_client_bounds)
+from .base import (AIProvider, REASONING_OFF, anthropic_to_openai_messages, first_finish_reason, image_base64,
+                   tool_use_of, network_client_bounds, with_stop)
+from .loop_clients import LoopClients, client_property
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +50,14 @@ _SUBSCRIPTION_BASE_URLS = (
 # version number followed by `v` — and a hard list goes stale one release later
 # while a text model never accidentally grows a `v`.
 _ZAI_VISION_RE = re.compile(r"glm-\d+(?:\.\d+)?v\b|glm-ocr", re.I)
+# The Fair-Usage code, matched as a code (word boundaries on both sides) —
+# not a bare substring, which a 429 body quoting "13130 tokens" or similar
+# would also contain, stopping a legitimate retry over an unrelated number.
+_ZAI_FAIR_USAGE_1313_RE = re.compile(r"(?<!\d)1313(?!\d)")
+
+
+def _is_fair_usage_1313(error: Exception) -> bool:
+    return bool(_ZAI_FAIR_USAGE_1313_RE.search(str(error).lower()))
 
 
 def _is_subscription_url(base_url: str) -> bool:
@@ -91,6 +98,11 @@ class ZaiProvider(AIProvider):
     """
 
     RETRY_LABEL = "Z.AI"
+    # The unit of this vendor's price table and of its daily ceiling.
+    BILLING_CURRENCY = "USD"
+
+    # One client per event loop; `provider.client = x` pins one for all (loop_clients.py).
+    client = client_property()
 
     def __init__(self, alias: str, config: Dict[str, Any]):
         super().__init__(alias, config)
@@ -120,8 +132,10 @@ class ZaiProvider(AIProvider):
                 f"{ZAI_DEFAULT_BASE_URL}"
             )
 
-        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url,
-                                  **network_client_bounds(config, default_retries=0))
+        bounds = network_client_bounds(config, default_retries=0)
+        self._clients = LoopClients(
+            lambda: AsyncOpenAI(api_key=api_key, base_url=base_url, **bounds))
+        self._clients.get()
         self.base_url = base_url
 
         self.max_tokens = config.get("max_tokens", 8192)
@@ -163,29 +177,29 @@ class ZaiProvider(AIProvider):
 
     # --- retry helpers ---
 
-    @staticmethod
-    def _is_retryable(error: Exception) -> bool:
+    @classmethod
+    def _is_retryable(cls, error: Exception) -> bool:
         err_str = str(error).lower()
-        # 1313 is the Coding Plan's Fair-Usage code. On the prepaid platform API it
-        # should be unreachable, so seeing it does not mean "retry later" — it means
-        # this call reached the subscription, which is the thing this provider exists
-        # to stop. Kept non-retryable, and shouted about at the call sites, because a
-        # retry would spend a second violation on the same mistake.
-        if "1313" in err_str:
+        # 1313 is the Coding Plan's Fair-Usage code; unreachable on the prepaid
+        # platform API, so seeing it means "stop", not "retry later" —
+        # checked before anything else, status code included.
+        if _is_fair_usage_1313(error):
             return False
-        return any(indicator in err_str for indicator in [
-            "429", "500", "502", "503",
-            "bad gateway", "service unavailable", "internal server error",
-            "timed out", "timeout", "connection reset", "connection error",
-            "overloaded", "rate limit", "internal network failure",
-            "high traffic", "high concurrency", "high frequency",
-        ]) or isinstance(error, (ConnectionError, OSError)) or type(error).__name__ in (
-            "APIConnectionError", "APITimeoutError", "InternalServerError",
-        )
+        # Status next: a carried status code is decisive (the base class's
+        # table), so a deterministic 4xx whose body happens to quote one of
+        # the phrases below is never retried. Phrases are consulted only
+        # when no status code is available at all.
+        if cls._error_status_code(error) is not None:
+            return super()._is_retryable(error)
+        if any(p in err_str for p in (
+            "internal network failure", "high traffic", "high concurrency", "high frequency",
+        )):
+            return True
+        return super()._is_retryable(error)
 
     def _on_non_retryable(self, error: Exception) -> None:
         """A 1313 from here is a canary, not a hiccup — say so at ERROR."""
-        if "1313" in str(error).lower():
+        if _is_fair_usage_1313(error):
             logger.error(
                 "Z.AI provider '%s' received Fair-Usage 1313 from %s. That code belongs "
                 "to the GLM Coding Plan subscription, which this product may not use — "
@@ -226,26 +240,29 @@ class ZaiProvider(AIProvider):
             return self._temperature_explicit
         return 1.0
 
-    def _usage_from(self, resp) -> Dict[str, Any]:
+    def _usage_from(self, resp, max_tokens: Optional[int] = None) -> Dict[str, Any]:
         """Normalise the SDK's usage object into the shape the cost meter reads.
 
         Every path calls this, not only the tool path. This is a prepaid provider:
         a call whose tokens are not recorded is money the burn digest, the alert
         thresholds and the runway cannot see — the exact hole this project already
         paid for once on the DeepSeek plain path.
+
+        `max_tokens` is the ceiling the request carried; the stop word is read off the response's
+        first choice. A stream stamps both itself, once the last chunk is in.
         """
         u = getattr(resp, "usage", None)
         if u is None:
             return {}
         details = getattr(u, "prompt_tokens_details", None)
         cached = getattr(details, "cached_tokens", 0) if details else 0
-        return {
+        return with_stop({
             "prompt_tokens": getattr(u, "prompt_tokens", 0) or 0,
             "completion_tokens": getattr(u, "completion_tokens", 0) or 0,
             "total_tokens": getattr(u, "total_tokens", 0) or 0,
             "cache_read_input_tokens": cached or 0,
             "output_includes_thinking": self.DECLARED_OUTPUT_INCLUDES_THINKING,
-        }
+        }, first_finish_reason(resp), max_tokens)
 
     def _log_usage(
         self, usage: Dict[str, Any], path: str, tool_calls: int = 0,
@@ -270,6 +287,7 @@ class ZaiProvider(AIProvider):
     async def generate_response(self, prompt: str, **kwargs) -> str:
         """Non-streaming text generation."""
         self._last_thinking = None
+        self._last_usage = None  # a call that reports nothing must not read the last one's stop
 
         async def _call():
             params: Dict[str, Any] = {
@@ -286,7 +304,7 @@ class ZaiProvider(AIProvider):
             resp = await self.client.chat.completions.create(**params)
             msg = resp.choices[0].message
             self._last_thinking = getattr(msg, "reasoning_content", None)
-            self._log_usage(self._usage_from(resp), path="plain",
+            self._log_usage(self._usage_from(resp, params["max_tokens"]), path="plain",
                             served_effort=self._served_effort(extra))
             return msg.content or ""
 
@@ -306,9 +324,12 @@ class ZaiProvider(AIProvider):
         on_chunk: callable,
         conversation_id: str = None,
         reasoning_effort: str = None,
+        *,
+        on_reasoning: Optional[callable] = None,
     ) -> str:
         """Streaming text generation. Calls on_chunk(text, conversation_id) per token."""
         self._last_thinking = None
+        self._last_usage = None  # a call that reports nothing must not read the last one's stop
 
         async def _call():
             params: Dict[str, Any] = {
@@ -332,8 +353,11 @@ class ZaiProvider(AIProvider):
             full_text = ""
             thinking_text = ""
             usage: Dict[str, Any] = {}
+            finish_reason = None
             stream = await self.client.chat.completions.create(**params)
             async for chunk in stream:
+                # The word and the usage can share a chunk or come apart in either order.
+                finish_reason = first_finish_reason(chunk) or finish_reason
                 chunk_usage = self._usage_from(chunk)
                 if chunk_usage:
                     usage = chunk_usage
@@ -343,6 +367,8 @@ class ZaiProvider(AIProvider):
                 reasoning = getattr(delta, "reasoning_content", None)
                 if reasoning:
                     thinking_text += reasoning
+                    if on_reasoning:
+                        await on_reasoning(reasoning, conversation_id)
                 text = getattr(delta, "content", None)
                 if text:
                     full_text += text
@@ -351,6 +377,8 @@ class ZaiProvider(AIProvider):
             if thinking_text:
                 self._last_thinking = thinking_text
                 logger.info("Z.AI streaming thinking: %d chars", len(thinking_text))
+            if usage:
+                with_stop(usage, finish_reason, params["max_tokens"])
             self._log_usage(usage, path="plain-stream", served_effort=self._served_effort(extra))
             return full_text
 
@@ -412,6 +440,8 @@ class ZaiProvider(AIProvider):
         system: Union[str, List[Dict[str, Any]]] = "",
         on_chunk: Optional[callable] = None,
         conversation_id: Optional[str] = None,
+        *,
+        on_reasoning: Optional[callable] = None,
     ) -> Dict[str, Any]:
         """
         Native tool calling. Returns {content, tool_calls_raw, thinking, usage}
@@ -419,6 +449,7 @@ class ZaiProvider(AIProvider):
         as consumed by llm_adapter._chat_native_tools.
         """
         self._last_thinking = None
+        self._last_usage = None  # a call that reports nothing must not read the last one's stop
         openai_messages = self._anthropic_to_openai_messages(system, messages, provider=self)
         openai_tools = self._anthropic_to_openai_tools(tools)
 
@@ -446,18 +477,14 @@ class ZaiProvider(AIProvider):
 
             tool_calls_raw = []
             for tc in (msg.tool_calls or []):
-                try:
-                    input_data = json.loads(tc.function.arguments) if tc.function.arguments else {}
-                except (json.JSONDecodeError, TypeError):
-                    input_data = {}
-                tool_calls_raw.append(
-                    SimpleNamespace(id=tc.id, name=tc.function.name, input=input_data)
-                )
+                tool_calls_raw.append(tool_use_of(tc))
 
+            if on_reasoning and thinking:
+                await on_reasoning(thinking, conversation_id)
             if on_chunk and content:
                 await on_chunk(content, conversation_id)
 
-            usage = self._usage_from(resp)
+            usage = self._usage_from(resp, params["max_tokens"])
             self._log_usage(usage, path="tools", tool_calls=len(tool_calls_raw),
                             served_effort=self._served_effort(extra))
             return {
@@ -490,14 +517,17 @@ class ZaiProvider(AIProvider):
                 },
             })
 
+        self._last_usage = None
+
         async def _call():
+            max_tokens = kwargs.get("max_tokens", self.max_tokens)
             resp = await self.client.chat.completions.create(
                 model=self.model,
-                max_tokens=kwargs.get("max_tokens", self.max_tokens),
+                max_tokens=max_tokens,
                 messages=[{"role": "user", "content": content}],
                 temperature=self._effective_temperature(kwargs.get("temperature")),
             )
-            self._log_usage(self._usage_from(resp), path="vision", served_effort=None)
+            self._log_usage(self._usage_from(resp, max_tokens), path="vision", served_effort=None)
             return resp.choices[0].message.content or ""
 
         try:

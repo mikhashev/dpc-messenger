@@ -230,8 +230,25 @@ def _run_cli(bridge, monkeypatch, capsys, *argv):
     return capsys.readouterr().out
 
 
+def _without_tokens_line(out: str) -> str:
+    """The output with its one [TOKENS] line taken out. Every read prints it since
+    2026-11-13 (Mike: the counter in every mode); here no backend is running, so it
+    says why it is unknown, and the path in that reason is the fixture's."""
+    lines = out.split("\n")
+    tokens = [i for i, line in enumerate(lines) if line.startswith("[TOKENS] ")]
+    assert len(tokens) == 1, out
+    assert lines[tokens[0]].startswith("[TOKENS] unknown (backend not reached"), out
+    del lines[tokens[0]]
+    # The [ROOM] line too (ADR-049 Amendment 1): with no backend it says to treat the room as
+    # one with another person's node.
+    rooms = [i for i, line in enumerate(lines) if line.startswith("[ROOM] ")]
+    assert len(rooms) == 1 and "treat it as a room with another person's node" in lines[rooms[0]], out
+    del lines[rooms[0]]
+    return "\n".join(lines)
+
+
 def test_mentions_output_names_the_registered_tag_and_keeps_the_parsed_line(bridge, monkeypatch, capsys):
-    out = _run_cli(bridge, monkeypatch, capsys, "--group", GROUP, "--mentions")
+    out = _without_tokens_line(_run_cli(bridge, monkeypatch, capsys, "--group", GROUP, "--mentions"))
     assert out == "[CC Group Bridge] 0 messages (last 10)\n\nNo mentions of @CC_mike found.\n"
 
     gdir = bridge._find_group_dir(GROUP)
@@ -240,7 +257,7 @@ def test_mentions_output_names_the_registered_tag_and_keeps_the_parsed_line(brid
         {"sender_name": "Mike", "content": "@CC_mike глянь", "timestamp": "2026-09-04T10:00:01"},
     ]}
     (gdir / "history.json").write_text(json.dumps(history), encoding="utf-8")
-    out = _run_cli(bridge, monkeypatch, capsys, "--group", GROUP, "--mentions")
+    out = _without_tokens_line(_run_cli(bridge, monkeypatch, capsys, "--group", GROUP, "--mentions"))
     assert out == ("[CC Group Bridge] 2 messages (last 10)\n\n"
                    "=== 1 mention(s) of @CC_mike ===\n"
                    "  [2] 10:00:01 Mike: @CC_mike глянь\n")
@@ -260,3 +277,14 @@ def test_help_names_no_cc_outside_the_historical_identifiers(bridge):
     scrubbed = re.sub(r"cc_display_name|cc_group_chat_bridge\.py|cc_group_mention", "", text)
     assert re.search(r"\bcc\b", scrubbed, re.IGNORECASE) is None, scrubbed
     assert "Claude Code" not in text
+
+
+def test_a_cc_display_name_holding_a_percent_sign_reads_as_typed(bridge):
+    """This bridge reads config.ini on its own parser, and it deliberately imports
+    nothing from dpc_client_core — so its parser carries the one part of the shared
+    reader it needs: interpolation=None. The backend writes the name without
+    doubling; a name with a percent sign reads as typed, not raised on."""
+    _set_node(bridge, NOBODY)
+    (bridge.DPC_HOME / "config.ini").write_text(
+        "[agent_chat]\ncc_display_name = Fa%ble\n", encoding="utf-8")
+    assert bridge._resolve_identity(GROUP, None) == "Fa%ble"

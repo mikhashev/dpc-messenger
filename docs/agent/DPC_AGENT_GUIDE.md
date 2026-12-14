@@ -6,7 +6,7 @@ This guide explains how to configure, test, and use the embedded autonomous AI a
 
 The embedded agent is a self-modifying AI agent adapted from the [Ouroboros project](https://github.com/razzant/ouroboros), integrated directly into DPC Messenger's codebase. It provides:
 
-- **Tools**: File operations, web fetch & search, browser automation (Camoufox), shell commands (guarded), memory & knowledge, git, ComfyUI, session archives, task scheduling, skill execution
+- **Tools**: File operations, web fetch & search, browser automation (Camoufox), shell commands (guarded), memory & knowledge, git, ComfyUI, music, session archives, task scheduling, skill execution
 - **Sleep Consolidation**: Analyzes past sessions, prepares morning briefs (ADR-014)
 - **Persistent Memory**: Scratchpad, identity, and knowledge base
 - **Self-Modification**: Can modify files within its sandbox (`~/.dpc/agents/{id}/`)
@@ -150,6 +150,10 @@ result = await service.list_agents()
 
 
 4. Click **Save** (creates custom profile for agent)
+
+While the node's "Enable DPC Agent" switch (`dpc_agent.enabled` in `privacy_rules.json`) is
+off, the panel shows no tools and no paths for any agent and says why: it shows what runs, and
+nothing runs.
 
 **Via Backend API:**
 ```python
@@ -382,9 +386,9 @@ The agent registry tracks all created agents in `~/.dpc/agents/_registry.json`:
 | `update_scratchpad` | Update working memory | ✅ |
 | `update_identity` | Update self-understanding | ✅ |
 | `get_dpc_context` | Get DPC personal/device context | ⛔ opt-in |
-| `chat_history` | Read the current conversation history | ✅ |
+| `chat_history` | Read the current conversation history; `include_tool_calls` adds your own past tool calls (name, args, short output, round; cut and stated) | ✅ |
 
-> `get_dpc_context` has `default_enabled=True` on its registration, but the firewall removes it from an agent's allowed set unless `personal_context_access` is granted (default-deny since S204). Net default: **disabled**. Same pattern: `import_skill_from_agent` requires `accept_peer_skills`.
+> `get_dpc_context` has `default_enabled=True` on its registration, but the firewall removes it from an agent's allowed set unless `personal_context_access` or `device_context_access` is granted (both default-deny since S204). Net default: **disabled**. The tool then checks the switch for the type asked, so an agent with only Device access gets device context and a refusal for personal. Since 2026-09-18 this tool is the only way an agent sees either context: nothing is injected into its prompt, whatever the chat's context checkbox says. Personal comes back without `knowledge` and `commit_history`, which are counted; a path to read them is named only when the agent's own `read_file` gates would open it. Same pattern: `import_skill_from_agent` requires `accept_peer_skills`.
 
 ### Web Fetch Tools
 
@@ -401,18 +405,22 @@ The agent registry tracks all created agents in `~/.dpc/agents/_registry.json`:
 
 Interactive headed/headless browser driven via Camoufox + Playwright. Disabled by default (least privilege) — enable per agent in the firewall.
 
+`uv sync --extra browser` installs the camoufox package and no browser. While the Camoufox browser binary is not on disk, or is a version the package does not support, every tool that would open a browser — `browse_page` included — answers with a refusal instead of downloading it inside the call, and the app asks the owner through the model-download dialog. The download is pinned to release `v152.0.4-beta.28` (`camoufox_binary.PINNED_RELEASE_TAG`; the size per platform is `_PINNED_ASSET_SIZES` beside it), runs in the background with `model_download_progress` events and INFO lines in `dpc-client.log`, and the backend logs the installed version, the pin and the package's supported range at start. The zip is checked against the SHA-256 recorded beside the pin (`_PINNED_ASSET_SHA256`), the uBlock Origin add-on the package puts into every browser is pinned too (`UBLOCK_ORIGIN_VERSION`, counted in the consent size), and both are extracted into a staging folder beside the install and swapped in only once checked, so a failed download leaves the old browser in place. `uv run camoufox fetch` in `dpc-client/core` fetches by hand, but the package's newest release rather than the pin, into the same folder: it replaces the pinned browser, the tools accept it while the package supports it, and the start line is the only place the difference shows (`installed … pinned …`). The manual path is not supported.
+
 | Tool | Description | Default |
 |------|-------------|---------|
 | `browser_snapshot` | Accessibility-tree snapshot of the page with element refs | ⛔ opt-in |
 | `browser_navigate` | Navigate the stateful session to a URL | ⛔ opt-in |
 | `browser_scroll` | Scroll the page / a scrollable container (real wheel events) | ⛔ opt-in |
-| `browser_click` | Click an element by ref or selector | ⛔ opt-in |
+| `browser_click` | Click an element by ref or selector. A window the OS is not painting (minimised or off-screen) starves Playwright's actionability wait, so the frame rate is read first and the click is then delivered as a DOM event, which the answer says; a click that times out anyway comes back with three probes — main thread, frame rate, JS click | ⛔ opt-in |
 | `browser_fill` | Fill an input field | ⛔ opt-in |
+| `browser_select` | Choose one option of a native `<select>` by value, visible label or 0-based index (what `browser_click` and `browser_fill` cannot do); fires the page's own `input`/`change` handlers, reports a URL change, does not submit the form, and sets a secret select without echoing its option | ⛔ opt-in |
 | `browser_wait_for` | Wait for an element/condition | ⛔ opt-in |
 | `browser_extract` | Extract structured content from the page | ⛔ opt-in |
 | `browser_screenshot` | Capture a screenshot | ⛔ opt-in |
 | `browser_switch_tab` | Switch between open tabs | ⛔ opt-in |
-| `browser_collect` | Collect items from infinite-scroll / paginated lists | ⛔ opt-in |
+| `browser_collect` | Collect items from infinite-scroll / paginated lists, one line per item with its link, handed back in `offset`/`limit` windows | ⛔ opt-in |
+| `browser_download` | Click a download link and save the file into the agent's sandbox (`downloads/` by default): sanitized filename, size cap, sha256, signature check against the extension, and one provenance line per file in `downloads.jsonl`. A download nobody asked for — a hand click in the visible window, a page that redirects — is kept in `downloads/unclaimed/` with its own ledger line instead of dying with the browser context | ⛔ opt-in |
 | `browser_close` | Close the browser session | ⛔ opt-in |
 
 ### Shell Tool (ADR-030)
@@ -420,6 +428,8 @@ Interactive headed/headless browser driven via Camoufox + Playwright. Disabled b
 | Tool | Description | Default |
 |------|-------------|---------|
 | `run_shell` | Run a shell command with 3-tier safety guardrails (Tier-0/2 blocklist, Tier-1 user approval + per-agent whitelist, cwd sandbox). Restricted to 1:1 chats by default. | ⛔ opt-in |
+
+> **No console, no keyboard.** A command runs on a hidden console of its own (Windows) or in a session with no controlling terminal (Linux, macOS), with stdin closed, and its output is captured. A pager (`| more`, `less`) or a prompt therefore waits until the timeout kills the command and its descendants. The result of such a kill says so, gives the captured stdout/stderr sizes and their last lines, adds a sentence when the output ends at a pager prompt, and names where the full captured output is stored (`state/tool_results/<turn>/r<round>-<position>.stdout.txt`, read with `read_file`).
 
 ### Web Auth Tools (ADR-028, ADR-029 Task 7)
 
@@ -500,20 +510,44 @@ Agent-controlled image/video generation via a ComfyUI backend. Opt-in.
 
 | Tool | Description | Default |
 |------|-------------|---------|
-| `comfyui_submit` | Submit a workflow (filename + prompt) to the ComfyUI queue | ⛔ opt-in |
+| `comfyui_submit` | Submit a workflow (filename + prompt), or a batch of graphs in one call, to DPC's card queue for ComfyUI | ⛔ opt-in |
 | `comfyui_check` | Check a submitted job's status | ⛔ opt-in |
 | `comfyui_wait` | Wait for a job to finish (agent-controlled timeout) | ⛔ opt-in |
-| `comfyui_queue_status` | Read the ComfyUI queue status | ⛔ opt-in |
-| `comfyui_progress` | Stream job progress via WebSocket | ⛔ opt-in |
-| `comfyui_convert` | Convert a UI-format workflow to API format | ⛔ opt-in |
+| `comfyui_capabilities` | What this node's ComfyUI can do: its state and queue (DPC's jobs and those not queued through DPC marked), version, node types and one class's inputs and outputs, model files, saved workflows, cloud nodes present, limits (took in `comfyui_queue_status`, ADR-057 S2a) | ⛔ opt-in |
+| `comfyui_progress` | One WebSocket snapshot of progress: step, executing node, s/it and ETA | ⛔ opt-in |
+| `comfyui_convert` | Convert an animated WEBP output to MP4 with ffmpeg (fallback when the workflow has no SaveVideo) | ⛔ opt-in |
+| `comfyui_diagnose` | After a failed job: status, failed node, exception and traceback, optional server log tail | ⛔ opt-in |
+
+How to make an image or video with these, step by step: **[DPC_AGENT_COMFYUI.md](./DPC_AGENT_COMFYUI.md)**.
+
+### Music Tools (ADR-051)
+
+Songs and edits through the Music Player's engines. Opt-in; most calls ask the owner first.
+
+| Tool | Description | Default |
+|------|-------------|---------|
+| `music_capabilities` | Engines, whether each is installed, their limits and job parameters | ⛔ opt-in |
+| `music_propose_job` | Propose one music job (from text, edit, similar, cover, from lyrics) for the owner to approve | ⛔ opt-in |
+| `music_check` | One look at a job: state, what holds the card, takes | ⛔ opt-in |
+| `music_wait` | Wait for a job to finish | ⛔ opt-in |
+| `music_cancel_job` | Cancel a job this agent proposed | ⛔ opt-in |
+| `music_list_takes` | A job's takes: length, loudness, QA verdict, file; the source track's loudness and each take's difference in LU | ⛔ opt-in |
+| `music_list_library` | Tracks and playlists of the library | ⛔ opt-in |
+| `music_get_lyrics` | Lyrics stored or found locally for a track | ⛔ opt-in |
+| `music_describe_track` | Describe a track or take with the audio model | ⛔ opt-in |
+| `music_playlist_add` | Add tracks or a take to a playlist | ⛔ opt-in |
+| `music_inspect_track` | What the spectrogram shows of a track or take, in numbers: clipped places, top-end cut, silences, loudness (no GPU) | ⛔ opt-in |
+| `music_get_lineage` | Which take was made from which: parents and children of a track or take | ⛔ opt-in |
+
+How to make and review a song with these, step by step: **[DPC_AGENT_MUSIC.md](./DPC_AGENT_MUSIC.md)**.
 
 ### Session Archive Tools
 
 | Tool | Description | Default |
 |------|-------------|---------|
-| `read_session_archive` | Read an archived session summary | ✅ |
-| `read_session_detail` | Read a specific archived session's full detail | ✅ |
-| `search_session_archives` | Search across archived sessions | ✅ |
+| `read_session_archive` | Read an archived session summary; `include_tool_calls` counts tool calls per name | ✅ |
+| `read_session_detail` | Read a specific archived session's full detail; `include_tool_calls` adds each message's tool calls, bounded | ✅ |
+| `search_session_archives` | Search across archived sessions; scope `tool_calls` (or `all`) matches tool names and arguments | ✅ |
 
 ### Audio Tools
 
@@ -551,6 +585,7 @@ these as artifacts anywhere they appear.
 | `execute_skill` | Load a skill strategy by name (Memento-Skills router) | ✅ |
 | `list_my_skills` | List the agent's own skills | ✅ |
 | `list_my_tools` | List the tools available to this agent | ✅ |
+| `card_status` | GPU card in one read-only call: free/total VRAM, card holders, card queue (no chat ids), GPU compute processes; None without NVIDIA (30 s cache; each reading carries read_at and age_s, vram_note says free is no proof a load fits, process_name is the file name only) | ✅ |
 | `list_local_agents` | List other agents on this node | ✅ |
 | `list_agent_skills` | List another agent's skills | ✅ |
 | `import_skill_from_agent` | Import a skill from another agent (firewall-gated) | ⛔ opt-in |
@@ -570,7 +605,10 @@ All agent data is stored in `~/.dpc/agents/{agent_id}/`:
 │   ├── memory/
 │   │   ├── scratchpad.md         # Working memory
 │   │   ├── identity.md           # Self-understanding
-│   │   └── dialogue_summary.md   # Conversation summaries
+│   │   ├── dialogue_summary.md   # Conversation summaries
+│   │   ├── system_prompt.md      # Optional own prompt; read only where L5 is open (ADR-048)
+│   │   └── system_prompt.shared.md  # Optional prompt for turns with L5 closed (ADR-049)
+│   ├── chats/<conversation_id>/   # A chat's own folder; the only one a group with another node opens (ADR-049)
 │   ├── knowledge/                 # Knowledge base
 │   │   ├── _index.md             # Topic index
 │   │   └── [topic].md            # Topic files
@@ -579,7 +617,6 @@ All agent data is stored in `~/.dpc/agents/{agent_id}/`:
 │   │   ├── skill-creator/SKILL.md
 │   │   ├── code-analysis/SKILL.md
 │   │   ├── knowledge-extraction/SKILL.md
-│   │   ├── p2p-research/SKILL.md
 │   │   ├── web-research/SKILL.md
 │   │   └── pending_improvements.jsonl  # Shadow-mode queue
 │   ├── logs/
@@ -647,6 +684,38 @@ Tools can be enabled/disabled per agent via profiles:
 
 
 3. Default tool allowlist (lowest priority)
+
+### Who asked: the owner card (ADR-053)
+
+The switches above say which tools an agent has. Who asked for the turn says whether a
+consequential call runs at once or waits for you:
+
+- **You asked** (the desktop, your own Telegram chat, an external agent or harness on this
+  node, this node's own agents, or a node in the agent's `own_node_group`): tools run as the
+  switches say.
+- **Anyone else asked** (a friend's node in a group, a peer's agent, a Telegram stranger, a
+  post whose signature did not verify): every call of a tool marked
+  `owner_approval_for_others` shows you a card first. It names who asked (name, node id,
+  human or agent, "not verified", and "via Ark" when an own agent relayed it), the chat,
+  the tool and what exactly (the resolved path, the command and its directory). No answer
+  in 60 s refuses the call, and the agent says you are not in focus. With no desktop client
+  attached and no Telegram origin, the call is refused at once.
+
+Marked tools: `run_shell` (every tier), `write_file`, `repo_delete`, every git write,
+`schedule_task`, `send_user_message`, the browser actions and the web fetchers
+(`browse_page`, `fetch_json`, `check_url`, `search_web`), `list_auth_domains`, the music
+tools, the ComfyUI tools, `chat_post_file`, `execute_skill`, `import_skill_from_agent`,
+`register_task_type`, `unregister_task_type`, `describe_image` and `transcribe_audio_file`.
+A tool that spends the GPU card says so on its card. A tool with its own card (a Tier 1
+command, a `check_back`, a music job) shows that one card, with who asked on it.
+
+Bounds: one card waits per chat and two across the whole process; a call past either is
+refused at once. A path the room may not open (ADR-048) is refused before any card. The
+asker survives a scheduled wake, and an approval is for one call only.
+
+The room still decides what the agent may say: in a group with a friend's node in it the
+agent does not quote its private memory, and does not write its scratchpad or identity,
+even when you are the one who asked.
 
 ### Basic Tool Control
 
@@ -967,6 +1036,18 @@ Notification Bot: Sending update to Telegram...
 
 3. Check tool logs: `~/.dpc/agents/{agent_id}/logs/tools.jsonl`
 
+### A Tool Call Shows Up as Text
+
+A model sometimes writes a tool call into its text instead of making one. The loop does not take that for an answer: it asks once more, saying the call was not executed, once since the last tool ran and at most three times in a turn; each retry is a round and counts as one. The text of the call is kept in the agent's `state/tool_results/<turn_id>/` from the first attempt, and words the model wrote in front of it stay in the answer. If the model still writes a call, the turn ends with `⚠️ Not done`, naming the tool and where its text is. If a tool of that name ran earlier in the turn, the note says so instead of calling it never executed: look at its result before asking again. A call refused beside others that ran is not retried: the agent is told in the next round. On Strata the refused names are in `dpc-client.log` as well as in the launcher's log. After a guard stop up to three model calls can run, none counted as a round, each with its usage row; ContextLimitGuard skips them. A written call handed over as one chunk (the tools path) reaches neither the screen nor the stored raw output; a reply streamed in pieces (the text path, a peer's relay) shows it on the screen while it streams, and its tag form is taken out of what is stored. An invented `<tool_response>` that opens a line outside code never reaches the chat, and prose that opens a line with the tag loses what follows it; a mention in mid-sentence stays, so an invented result opened in mid-line would be posted.
+
+### A Turn Ends With `⚠️ No answer`
+
+A model sometimes writes reasoning and no text. The round is sent again as it was, up to three times in a row; a tool that runs gives those retries back, and a turn allows 12 such rounds in all, under `max_rounds` and the other guards. If the model still writes nothing, the turn ends with this note instead of in silence, stored with `turn_end` `guard`, so it wakes nobody and stays out of knowledge. The reasoning is not posted. Why the model did this is not known; `dpc-client.log` names the diagnosis on each such round.
+
+### A Reply Stopped At The Output Limit
+
+A reply cut at its output limit (`finish_reason` `length`, Ollama's `done_reason`, Anthropic's and Gemini's words for it) does not end the turn. The agent is told, as a note in the turn, that it was cut at N tokens and that it may go on or finish; its words are kept, and the next reply is joined to them character by character with no mark in the text; a reply that begins again from the top, for at least 200 characters and half of the shorter piece, leaves one copy, and a tail written again of at least 32 characters is taken once. That can happen twice since the last tool ran and six times in a turn; each one is a round and counts as one. An answer that went on ends with `⚠️ Continued`, because the join is the model's work and nothing can check it. When the continues are spent, the text so far ends with `⚠️ Cut off` and `turn_end` `guard`, so it wakes nobody and stays out of knowledge; the same note stands under a finalising call's answer that was cut, which nothing continues. A reply cut before any text is told it spent the limit on reasoning instead of being sent again blind, once since the last tool ran and twice in a turn, a bound of its own that spends none of the continues above: policy numbers, since nobody has yet seen a model recover after that message. What follows it stands as a paragraph of its own; a cut inside a written call says so in its retry. The same word also means a full context window: under the ceiling, or with none in the usage, prompt and reply at 95% of the window end the turn with that named and no further call. Under the ceiling with room left it is called the engine's stop, and goes on. A native call cut in its arguments never runs: arguments that do not parse never reach the tool on any provider, the agent is told, and they are kept in `state/tool_results/<turn_id>/`. The live text shows the pieces one after another, a piece the model wrote again included, until the turn's answer stands in for it. Llama-server, Strata, Ollama, Anthropic, Gemini, DeepSeek, NeuralDeep, Z.AI, an OpenAI-compatible alias, GigaChat and a host that reports the word say when a reply was cut: a vendor's `max_tokens` is read as `length`, and a word with no equal there (a filter, a vendor error) is left out. DeepSeek, NeuralDeep and Z.AI also put the request's `max_tokens` in the usage, on every path they have; an OpenAI-compatible alias and GigaChat read no token counts from a reply, so their usage holds the word alone and the ceiling is absent (the request names none), and the counts stay the adapter's own. A `remote:` alias carries the host's word on the wire and not its ceiling, and the peer-provider class itself records no usage; a door client now sees `length` (`max_tokens` on the Anthropic shape) for a vendor reply cut at the ceiling where it saw `stop`.
+
 ### Budget Exceeded
 
 
@@ -1151,7 +1232,9 @@ See **[DPC Agent Skills Guide](DPC_AGENT_SKILLS.md)** for full documentation inc
 ## Related
 
 - **[DPC_AGENT_SKILLS.md](./DPC_AGENT_SKILLS.md)** — Memento-Skills system: teach the agent multi-step strategies, skill reflection loop, custom skills
+- **[DPC_AGENT_COMFYUI.md](./DPC_AGENT_COMFYUI.md)** — make an image or video through ComfyUI, step by step
+- **[DPC_AGENT_MUSIC.md](./DPC_AGENT_MUSIC.md)** — propose, follow and review a music job, step by step
 - **[DPC_AGENT_TELEGRAM.md](./DPC_AGENT_TELEGRAM.md)** — link an agent to a Telegram chat (per-agent linking or legacy `[dpc_agent_telegram]`)
-- **[CC_INTEGRATION_GUIDE.md](./CC_INTEGRATION_GUIDE.md)** — connect an external agent such as Claude Code as a second participant in the same agent chat
+- **[EXTERNAL_HARNESS_INTEGRATION_GUIDE.md](./EXTERNAL_HARNESS_INTEGRATION_GUIDE.md)** — connect an external agent such as Claude Code as a second participant in the same agent chat
 - **[../CONFIGURATION.md](../CONFIGURATION.md)** — full client configuration reference
 - **[../../QUICK_START.md](../../QUICK_START.md)** — user-facing quick start (install + first agent creation via UI)

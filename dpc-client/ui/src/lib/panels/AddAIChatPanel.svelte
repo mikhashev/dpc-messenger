@@ -15,8 +15,11 @@
     createAgent,
     listAgentProfiles,
     sendCommand,
+    deleteConversation,
   } from '$lib/coreService';
   import { confirmAsync } from '$lib/utils/dialog';
+  import { resolveNewChatTarget, defaultAgentLlmAlias } from '$lib/utils/newChatTarget';
+  import { DEFAULT_CHAT_INSTRUCTION_SET } from '$lib/utils/aiChatStore';
 
   // ---------------------------------------------------------------------------
   // Types
@@ -63,7 +66,7 @@
   let showAddAIChatDialog = $state(false);
   let isAgentMode = $state(false);
   let selectedProviderForNewChat = $state('');
-  let selectedInstructionSetForNewChat = $state('general');
+  let selectedInstructionSetForNewChat = $state(DEFAULT_CHAT_INSTRUCTION_SET);
   let selectedProfileForNewAgent = $state('default');
   let newAgentName = $state('');
   let selectedAgentLLMProvider = $state('');
@@ -94,7 +97,7 @@
 
     isAgentMode = false;
     selectedProviderForNewChat = $availableProviders.default_provider;
-    selectedInstructionSetForNewChat = availableInstructionSets?.default || 'general';
+    selectedInstructionSetForNewChat = DEFAULT_CHAT_INSTRUCTION_SET;
     selectedProfileForNewAgent = 'default';
     showAddAIChatDialog = true;
   }
@@ -118,8 +121,10 @@
 
     isAgentMode = true;
     selectedProviderForNewChat = 'dpc_agent';
-    selectedInstructionSetForNewChat = availableInstructionSets?.default || 'general';
+    selectedInstructionSetForNewChat = DEFAULT_CHAT_INSTRUCTION_SET;
     selectedProfileForNewAgent = 'default';
+    // The host survives a finished dialog; a peer's model is not the local one.
+    if (selectedDialogComputeHost !== 'local') onHostChange(selectedDialogComputeHost);
     showAddAIChatDialog = true;
   }
 
@@ -127,17 +132,36 @@
   // Handlers
   // ---------------------------------------------------------------------------
 
+  function providersOfHost(host: string): any[] {
+    return host === 'local'
+      ? ($availableProviders?.providers ?? [])
+      : ($peerProviders.get(host) ?? []);
+  }
+
+  // The agent's LLM select lists the host's models; one left over from another
+  // host is not in the list, and Create would send it.
+  function onHostChange(host: string) {
+    selectedAgentLLMProvider = defaultAgentLlmAlias(providersOfHost(host));
+  }
+
   async function confirmAddAIChat() {
     if (!selectedProviderForNewChat) return;
 
-    const dialogProviders = selectedDialogComputeHost === 'local'
-      ? $availableProviders.providers
-      : ($peerProviders.get(selectedDialogComputeHost) ?? []);
-    const provider = dialogProviders.find((p: any) => p.alias === selectedProviderForNewChat);
-    if (!provider) {
-      alert(`Provider '${selectedProviderForNewChat}' not found.`);
+    const peer = $nodeStatus?.peer_info?.find((p: any) => p.node_id === selectedDialogComputeHost);
+    const target = resolveNewChatTarget({
+      chatProvider: selectedProviderForNewChat,
+      llmAlias: selectedAgentLLMProvider,
+      host: selectedDialogComputeHost,
+      hostLabel: peer?.name || undefined,
+      localProviders: $availableProviders?.providers ?? [],
+      hostProviders: providersOfHost(selectedDialogComputeHost),
+      defaultProvider: $availableProviders?.default_provider,
+    });
+    if (!target.ok) {
+      alert(target.message);
       return;
     }
+    const provider = target.provider;
 
     let chatName: string;
     if (selectedProviderForNewChat === 'dpc_agent') {
@@ -150,19 +174,13 @@
 
     if (selectedProviderForNewChat === 'dpc_agent') {
       try {
-        const llmProviderAlias = selectedAgentLLMProvider || $availableProviders?.default_provider || 'dpc_agent';
-        const llmProviderList = selectedDialogComputeHost === 'local'
-          ? $availableProviders.providers
-          : ($peerProviders.get(selectedDialogComputeHost) ?? []);
-        const llmProviderInfo = llmProviderList.find((p: any) => p.alias === llmProviderAlias);
         const result = await createAgent(
           chatName,
-          llmProviderAlias,
+          target.agentLlmAlias,
           selectedProfileForNewAgent,
           'general',
           50.0, 200,
-          selectedDialogComputeHost !== 'local' ? selectedDialogComputeHost : undefined,
-          llmProviderInfo?.context_window,
+          target.computeHost,
           selectedRetrievalVector,
           selectedRetrievalText,
         );
@@ -172,26 +190,42 @@
           onSetAgentChatToAgentId(chatId, chatId);
           onAgentToast(`Agent "${chatName}" created successfully`, 'info');
         } else {
+          // No chat without its agent: an `ai_` placeholder routed to dpc_agent
+          // would have two writers and a record the sidebar lists for ever.
           console.warn('[DPC Agent] Failed to create agent storage:', result?.message);
-          onAgentToast(`Warning: Agent chat created but storage failed: ${result?.message}`, 'warning');
+          onAgentToast(`Agent was not created: ${result?.message}`, 'error');
+          return;
         }
       } catch (e) {
         console.warn('[DPC Agent] Error creating agent storage:', e);
+        onAgentToast(`Agent was not created: ${e}`, 'error');
+        return;
       }
     }
 
+    const chatMeta: AIChatMeta = {
+      name: chatName,
+      provider: selectedProviderForNewChat,
+      compute_host: selectedDialogComputeHost !== 'local' ? selectedDialogComputeHost : undefined,
+      instruction_set_name: selectedProviderForNewChat === 'dpc_agent' ? 'general' : selectedInstructionSetForNewChat,
+      profile_name: selectedProviderForNewChat === 'dpc_agent' ? selectedProfileForNewAgent : undefined,
+      llm_provider: selectedProviderForNewChat === 'dpc_agent' ? selectedAgentLLMProvider : undefined,
+    };
     aiChats.update(chats => {
       const newMap = new Map(chats);
-      newMap.set(chatId, {
-        name: chatName,
-        provider: selectedProviderForNewChat,
-        compute_host: selectedDialogComputeHost !== 'local' ? selectedDialogComputeHost : undefined,
-        instruction_set_name: selectedProviderForNewChat === 'dpc_agent' ? 'general' : selectedInstructionSetForNewChat,
-        profile_name: selectedProviderForNewChat === 'dpc_agent' ? selectedProfileForNewAgent : undefined,
-        llm_provider: selectedProviderForNewChat === 'dpc_agent' ? selectedAgentLLMProvider : undefined,
-      });
+      newMap.set(chatId, chatMeta);
       return newMap;
     });
+
+    // The chat's record lives in ~/.dpc, so it is in the sidebar after a
+    // restart before anything has been said in it. An agent chat's is the
+    // agent's own config.
+    if (chatId.startsWith('ai_') && selectedProviderForNewChat !== 'dpc_agent') {
+      const sent = sendCommand('save_ai_chat', { conversation_id: chatId, record: chatMeta });
+      if (sent && typeof sent === 'object') {
+        sent.catch((error: unknown) => console.error('[AI Chats] Failed to save the new chat:', error));
+      }
+    }
 
     chatProviders.update(map => {
       const newMap = new Map(map);
@@ -222,7 +256,7 @@
 
   export async function handleDeleteAIChat(chatId: string, _ask?: any) {
     if (chatId === 'local_ai') {
-      await confirmAsync('Cannot delete the default Local AI chat.', { kind: 'info' });
+      await confirmAsync('Cannot delete the default AI Chat.', { kind: 'info' });
       return;
     }
 
@@ -267,18 +301,21 @@
       return newMap;
     });
 
-    if (chatId.startsWith('telegram-')) {
+    if (chatId.startsWith('ai_')) {
+      // The sidebar is listed from ~/.dpc now, so a chat removed only here
+      // would be back at the next start. The backend removes its folder —
+      // history, archive, record and files.
       try {
-        const savedTelegramChats = localStorage.getItem('dpc-telegram-chats');
-        if (savedTelegramChats) {
-          const telegramChats = JSON.parse(savedTelegramChats);
-          delete telegramChats[chatId];
-          localStorage.setItem('dpc-telegram-chats', JSON.stringify(telegramChats));
+        const result = await deleteConversation(chatId);
+        if (result?.status === 'error') {
+          console.error('Failed to delete AI chat in the backend:', result.message);
         }
       } catch (error) {
-        console.error('[Telegram] Failed to update dpc-telegram-chats:', error);
+        console.error('Error deleting AI chat in the backend:', error);
       }
+    }
 
+    if (chatId.startsWith('telegram-')) {
       telegramLinkedChats.update(links => {
         const newMap = new Map(links);
         newMap.delete(chatId);
@@ -408,7 +445,7 @@
       {#if $nodeStatus?.peer_info && $nodeStatus.peer_info.length > 0}
         <div class="dialog-provider-selector">
           <label for="new-chat-ai-host">AI Host:</label>
-          <select id="new-chat-ai-host" bind:value={selectedDialogComputeHost}>
+          <select id="new-chat-ai-host" bind:value={selectedDialogComputeHost} onchange={(e) => onHostChange(e.currentTarget.value)}>
             <option value="local">Local</option>
             {#each $nodeStatus.peer_info as peer}
               <option value={peer.node_id}>
@@ -421,9 +458,9 @@
 
       {#if !isAgentMode}
         <div class="dialog-provider-selector">
-          <label for="new-chat-provider">Chat Type:</label>
+          <label for="new-chat-provider">Model:</label>
           <select id="new-chat-provider" bind:value={selectedProviderForNewChat}>
-            {#each (selectedDialogComputeHost === 'local' ? $availableProviders.providers : ($peerProviders.get(selectedDialogComputeHost) ?? [])) as provider}
+            {#each providersOfHost(selectedDialogComputeHost) as provider}
               <option value={provider.alias}>
                 {#if provider.alias === 'dpc_agent'}
                   DPC Agent (Autonomous AI with tools)
@@ -437,7 +474,7 @@
             {#if selectedProviderForNewChat === 'dpc_agent'}
               Agents are autonomous AI assistants with tool access (file system, web search, etc.)
             {:else}
-              Standard AI chat using the selected provider
+              Standard AI chat with the selected model
             {/if}
           </p>
         </div>
@@ -452,7 +489,7 @@
         <div class="dialog-provider-selector">
           <label for="new-chat-llm-provider">AI Model (LLM):</label>
           <select id="new-chat-llm-provider" bind:value={selectedAgentLLMProvider}>
-            {#each (selectedDialogComputeHost === 'local' ? $availableProviders.providers : ($peerProviders.get(selectedDialogComputeHost) ?? [])) as provider}
+            {#each providersOfHost(selectedDialogComputeHost) as provider}
               {#if provider.alias !== 'dpc_agent'}
                 <option value={provider.alias}>
                   {provider.alias} - {provider.model}

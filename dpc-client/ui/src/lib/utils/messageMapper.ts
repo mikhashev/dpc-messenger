@@ -6,6 +6,11 @@
  * HistorySyncPanel (group sync), +page.svelte (1:1 reloads).
  */
 
+import { normalizeAttachments } from './telegramLiveMessage';
+import type { SpeedSummary, TurnEnd } from '$lib/types';
+import { stopNotesOf, type StopNote } from './stopNotes';
+import { unbackedClaimOf, type UnbackedClaim } from './unbackedClaim';
+
 export interface MappedMessage {
     id: string;
     sender: string;
@@ -20,6 +25,13 @@ export interface MappedMessage {
     mentions?: any[];
     isAgent?: boolean;
     agentOwner?: string | null;
+    turnEnd?: TurnEnd;
+    speed_summary?: SpeedSummary;
+    stop_notes?: StopNote[];
+    unbacked_claim?: UnbackedClaim;
+    /** The record's signature verdict (group records, DPC #111), carried so the
+     *  row can say what verdictNote tells it to; absent on records without one. */
+    verification?: string;
 }
 
 export interface SenderIdentityOptions {
@@ -27,12 +39,16 @@ export interface SenderIdentityOptions {
     agentSelfId: string;
     agentSelfName?: string;
     selfNodeId?: string;
+    /** The peer's display name, for a record of theirs stored under "You" */
+    peerName?: string;
 }
 
 interface LocalCachedFields {
     thinking?: string;
     streamingRaw?: string;
     tool_calls?: any[];
+    speed_summary?: SpeedSummary;
+    stop_notes?: StopNote[];
 }
 
 interface MapOptions {
@@ -48,6 +64,34 @@ interface MapOptions {
      * the closest thing to a true time an undated record has.
      */
     previousTimestamp?: number;
+}
+
+/**
+ * True when a record of a person's chat (one-to-one or group) came from another node.
+ */
+export function isForeignNodeRecord(
+    chatId: string,
+    senderNodeId: string | null | undefined,
+    selfNodeId: string | null | undefined,
+): boolean {
+    // Only a person's chat (one-to-one or group) names its records by node id;
+    // an AI or agent chat may carry a non-node id such as 'user' on its own
+    // user record, which must stay "You".
+    const personsChat = chatId.startsWith('dpc-node-') || chatId.startsWith('group-');
+    return personsChat && !!senderNodeId && senderNodeId !== selfNodeId;
+}
+
+/**
+ * The name a record from ANOTHER node is drawn under. "You" is a word of the
+ * node that stored the record (an outgoing one-to-one record is stored as
+ * "You"), so once the record has crossed to a peer in a history restore it
+ * would label the peer's own words "You". For a foreign record a stored "You"
+ * (any case, padded or not) is no name: `fallback` stands in, as it does for an
+ * empty one.
+ */
+export function foreignRecordName(storedName: string | null | undefined, fallback: string): string {
+    const name = (storedName || '').trim();
+    return !name || name.toLowerCase() === 'you' ? fallback : (storedName as string);
 }
 
 /**
@@ -73,14 +117,46 @@ export function resolveSenderIdentity(
             isAgent: true,
         };
     }
+    // A scheduled task's prompt carries this node's id, and no person wrote it:
+    // drawn as "You" it would read as the owner's own question.
+    if (msg.task_type) {
+        return {
+            sender: msg.sender_node_id || 'unknown',
+            senderName: msg.sender_name || msg.task_type,
+            isAgent: false,
+        };
+    }
     if (!msg.sender_node_id || msg.sender_node_id === opts.selfNodeId) {
         return { sender: 'user', senderName: msg.sender_name || 'You', isAgent: false };
     }
     return {
         sender: msg.sender_node_id,
-        senderName: msg.sender_name || msg.sender_node_id,
+        senderName: foreignRecordName(msg.sender_name, opts.peerName || msg.sender_node_id),
         isAgent: msg.sender_type === 'agent' || !!msg.is_agent,
     };
+}
+
+/**
+ * Whether a stored record is this node's person's own message, so the chat
+ * draws it as "You" on the right. A group record names the person with
+ * `sender_type: 'human'` (the group render's default) and this node's id, or
+ * no id. A one-to-one record (`dpc-node-` chat) carries no `sender_type`
+ * (that render does not send it): there this node's id and no agent mark is
+ * enough, whatever the role. A record restored from the peer carries the
+ * peer's role, `assistant` for its note of a file this node sent, and was
+ * drawn as an incoming message on its own sender (Mike #357, 2026-12-13).
+ */
+export function isLocalHumanRecord(msg: any, selfNodeId: string, chatId: string): boolean {
+    if (msg.sender_type === 'human' && (!msg.sender_node_id || msg.sender_node_id === selfNodeId)) {
+        return true;
+    }
+    return chatId.startsWith('dpc-node-')
+        && !!selfNodeId
+        && msg.sender_node_id === selfNodeId
+        && (msg.sender_type === undefined || msg.sender_type === null || msg.sender_type === 'human')
+        && !msg.agent_owner
+        && !msg.is_agent
+        && !msg.isAgent;
 }
 
 export interface DedupedMessages<T> {
@@ -129,6 +205,15 @@ export function formatDedupeDrop(droppedCount: number, conflictCount: number): s
         : `${droppedCount} duplicate id(s)`;
 }
 
+const TURN_END_VALUES: readonly TurnEnd[] = ['stopped', 'killed', 'failed', 'refused', 'guard'];
+
+/** A record's `turn_end` when it is one of the closed values, else undefined —
+ *  an answer, or a value this UI does not know, renders as an answer. Shared by
+ *  the live response and the reload so the two render one record alike. */
+export function turnEndOf(value: unknown): TurnEnd | undefined {
+    return TURN_END_VALUES.includes(value as TurnEnd) ? (value as TurnEnd) : undefined;
+}
+
 export function mapBackendMessage(msg: any, opts: MapOptions = {}): MappedMessage {
     // An undated record borrows the time of the one before it. Deriving it from
     // the clock instead put it later than every real message in an old history,
@@ -149,7 +234,7 @@ export function mapBackendMessage(msg: any, opts: MapOptions = {}): MappedMessag
         senderName: resolved?.senderName || opts.fallbackSenderName || msg.sender_name || '',
         text: msg.content || msg.text || '',
         timestamp: ts,
-        attachments: msg.attachments || [],
+        attachments: normalizeAttachments(msg.attachments),
         msg_index: msg.msg_index || 0,
         tool_calls: msg.tool_calls || opts.local?.tool_calls || [],
         thinking: msg.thinking ?? opts.local?.thinking,
@@ -159,5 +244,20 @@ export function mapBackendMessage(msg: any, opts: MapOptions = {}): MappedMessag
             ? resolved.isAgent
             : (msg.sender_type === 'agent' || !!msg.agent_owner || msg.is_agent || msg.role === 'assistant' || false),
         agentOwner: msg.agent_owner || null,
+        turnEnd: turnEndOf(msg.turn_end),
+        speed_summary: speedSummaryOf(msg.speed_summary) ?? opts.local?.speed_summary,
+        stop_notes: stopNotesOf(msg.stop_notes) ?? opts.local?.stop_notes,
+        unbacked_claim: unbackedClaimOf(msg.unbacked_claim),
+        verification: typeof msg.verification === 'string' && msg.verification ? msg.verification : undefined,
     };
+}
+
+/** A record's finished-turn strip (history `speed_summary`, written by the
+ *  backend beside `tool_calls`) when it is an object, else undefined — an old
+ *  record has none and renders no strip. Shared by the live response and the
+ *  reload. */
+export function speedSummaryOf(value: unknown): SpeedSummary | undefined {
+    return value && typeof value === 'object' && !Array.isArray(value)
+        ? (value as SpeedSummary)
+        : undefined;
 }

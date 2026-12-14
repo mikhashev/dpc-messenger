@@ -1,5 +1,5 @@
 /**
- * The payload the Agent Models Configuration dialog sends.
+ * The payload the "Agent <name> Configuration" dialog sends.
  *
  * Extracted from Sidebar.svelte because the difference between "the user chose
  * Default (global)" and "the caller did not mention this field" lives here, and
@@ -23,10 +23,19 @@ export type AgentModelConfigState = {
   retrievalVector: 'native' | 'grafeo';
   retrievalText: 'native' | 'grafeo';
   reasoningEffort: string;
+  /** The agent's own Voice (transcription) model; '' = the global voice provider. */
+  voiceProvider?: string;
+  /**
+   * The Main LLM the dialog opened with. When the selection is still that, the
+   * payload says nothing about it (`null`): the backend re-resolves a named
+   * alias to a host from the peers it can see, and an alias whose peer is offline
+   * resolves to none, which would clear the agent's `compute_host`.
+   */
+  loadedProviderAlias?: string;
 };
 
 export type AgentModelConfigPayload = {
-  provider_alias: string;
+  provider_alias: string | null;
   sleep_provider_alias: string;
   snapshot_summarize_provider: string;
   snapshot_summarize_threshold: number | null;
@@ -36,13 +45,17 @@ export type AgentModelConfigPayload = {
   retrieval_vector: 'native' | 'grafeo';
   retrieval_text: 'native' | 'grafeo';
   reasoning_effort: string;
+  voice_provider_alias?: string;
 };
 
 export function buildAgentModelConfigPayload(
   state: AgentModelConfigState,
 ): AgentModelConfigPayload {
   return {
-    provider_alias: state.providerAlias,
+    provider_alias:
+      state.loadedProviderAlias !== undefined && state.providerAlias === state.loadedProviderAlias
+        ? null
+        : state.providerAlias,
     // The three below carry the empty string through on purpose — see the note
     // above. The numeric fields keep `null` for "unset", where there is no
     // "clear to default" to express: both have a documented default value.
@@ -59,5 +72,7 @@ export function buildAgentModelConfigPayload(
     // Carries '' through like the provider fields above: the empty option
     // clears the agent's own level rather than leaving it untouched.
     reasoning_effort: state.reasoningEffort,
+    // '' carries through like the provider fields above; absent = not this call's business.
+    ...(state.voiceProvider !== undefined ? { voice_provider_alias: state.voiceProvider } : {}),
   };
 }

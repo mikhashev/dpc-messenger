@@ -13,13 +13,61 @@ import hashlib
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Set
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from dpc_protocol.pcm_core import PersonalContext, KnowledgeEntry, KnowledgeSource
 
 from . import knowledge_routing
 from . import conversation_paths
+from . import rejected_records
+from .managers import kv_snapshots
+from .managers.llama_server_supervisor import BackgroundCallSkipped, a_background_call, card_queue_refusal_in
 from .p2p_manager import peer_proof
+from .resource_snapshot import async_log_operation_resources
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Replace a file in one step, so a crash leaves the old file or the new one.
+
+    A temp file in the same folder and `os.replace`. Windows refuses the replace
+    while a reader holds the target, so it is retried briefly before giving up.
+    """
+    import os
+    import tempfile
+    import time
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        for attempt in range(20):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+# Conversations whose history is kept in their folder unless the person turns
+# it off. `ai_` joined on 2026-10-19: until then an AI chat's only copy was the
+# WebView's localStorage, outside ~/.dpc (Mike's call: the backend owns chat
+# histories). `local_ai` stays out — it was never stored anywhere, and making
+# the built-in scratch chat permanent is a separate decision.
+PERSISTED_BY_DEFAULT_PREFIXES = ("group-", "agent_", "discord-", "ai_")
+
+# Why an agent's turn ended without an answer, on the assistant record that
+# closes it (Mike's call, 2026-10-27). Closed: the loop sets one of these in the
+# branch that knows why it exits, and a record without the field is an answer.
+# Such a record stays in the history and is replayed, so the prompt never holds
+# two user turns in a row, but it is no material for knowledge or sleep. Outside
+# chain_hash and the signed preimage: the bytes of an answer stay what they were.
+TURN_END_VALUES = frozenset({"stopped", "killed", "failed", "refused", "guard"})
 
 
 def chain_hash_for(message: Dict[str, Any], prev_hash: str) -> str:
@@ -47,11 +95,32 @@ def rechain(messages: List[Dict[str, Any]]) -> None:
         prev_hash = m["chain_hash"]
 
 
+def _names_a_file_here(path: Any) -> bool:
+    """Whether `path` names anything on this disk (a file or a folder)."""
+    try:
+        return Path(path).exists()
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _plain_file_name(name: Any) -> bool:
+    """Whether `name` is one path component: no folder, no drive, not `.` or `..`."""
+    if not isinstance(name, str) or name.strip(". ") == "":
+        return False
+    try:
+        candidate = Path(name)
+    except (TypeError, ValueError):
+        return False
+    return (candidate.name == name and not candidate.drive and not candidate.anchor
+            and "/" not in name and "\\" not in name)
+
+
 def attachment_matches(att: Dict[str, Any], filename: Optional[str],
                        size_bytes: Optional[int], file_hash: Optional[str]) -> bool:
     """Same file: same name, then the hash when both sides have a real one,
-    else the size. A sender's own record carries neither hash nor transfer id
-    — only what it pasted — so the size is what it can be matched on."""
+    else the size. A sender's own record carries no transfer id, and no hash
+    until its file has been hashed (`note_attachment_hash`) or when it was
+    written before that existed, so then the size is what it is matched on."""
     if not filename or att.get("filename") != filename:
         return False
     mine = att.get("hash")
@@ -60,14 +129,117 @@ def attachment_matches(att: Dict[str, Any], filename: Optional[str],
     return att.get("size_bytes") == size_bytes
 
 
-def merge_received_attachment(target: Dict[str, Any], source: Dict[str, Any]) -> Dict[str, Any]:
+def note_attachment_hash(history: List[Dict[str, Any]], message_id: str, filename: str,
+                         size_bytes: Optional[int], file_hash: Optional[str],
+                         file_description: Optional[Dict[str, Any]] = None) -> bool:
+    """Write the file's content hash on the attachment of record `message_id`.
+
+    For the sender's own record of a file it sent (`send_group_file`), written
+    before the file was hashed: the hash is noted once it is known, so a node
+    that later requests the file (FILE_REQUEST) checks the bytes it gets
+    against the hash and not only against the name and size.
+
+    Safe for integrity: no attachment field is inside the signed preimage
+    (`message_content_hash`, specs/dptp_v1.md §4.1) or the local `chain_hash`
+    (`chain_hash_for`), so patching it after the record was signed and chained
+    leaves both verifying, as `attach_received_file` already relies on. It
+    follows that the attachment hash is not signed by the author either: like
+    the filename and size beside it, a node takes it from whoever synced the
+    record to it.
+
+    The attachment is the one of that name and size; a hash it already carries
+    is never replaced. Returns True when the hash was written.
+
+    With `file_description` (the author's signed description, ADR-047 phase 1,
+    for this same hash) it is written beside the hash, unless the attachment
+    already holds one: the author's record then re-serves it to whoever asks
+    for the file. Unsigned by the record as the hash is, but signed by itself.
+    True also when only the description was written, beside a hash already there.
+    """
+    if not file_hash or file_hash == "none":
+        return False
+    if file_description and file_description.get("hash") != file_hash:
+        file_description = None
+    for record in history:
+        if record.get("id") != message_id:
+            continue
+        for att in record.get("attachments") or ():
+            if not isinstance(att, dict) or att.get("filename") != filename:
+                continue
+            if size_bytes is not None and att.get("size_bytes") != size_bytes:
+                continue
+            current = att.get("hash")
+            if current and current != "none":
+                if current != file_hash:
+                    logger.warning("Record %s already names another hash for %s; kept",
+                                   message_id, filename)
+                    return False
+                if file_description and not att.get("file_description"):
+                    att["file_description"] = dict(file_description)
+                    return True
+                return False
+            att["hash"] = file_hash
+            if file_description and not att.get("file_description"):
+                att["file_description"] = dict(file_description)
+            return True
+    return False
+
+
+def description_fits_record(description: Any, record: Optional[Dict[str, Any]]) -> bool:
+    """Whether an author's file description is the one of `record` (ADR-047 phase 1).
+
+    Its author is the record's author and its `message_id` the record's id, so
+    a description is never filed under another message. A one-to-one record
+    keeps an id of each side's own, so a one-to-one description fits no
+    record but the author's here: the receiver writes it on its own note of
+    the transfer, never by a merge (`ConversationMonitor._keeps_file_description`
+    compares the author alone there).
+    """
+    if not isinstance(description, dict) or not isinstance(record, dict):
+        return False
+    if description.get("sender_node_id") != record.get("sender_node_id"):
+        return False
+    return description.get("message_id") == record.get("id")
+
+
+def without_file_verdicts(record: Dict[str, Any]) -> Dict[str, Any]:
+    """`record` with no `file_verdict` on its attachments; the record itself when none has one.
+
+    The verdict on an author's file description (ADR-047 phase 1) is this
+    node's own, computed on use: one that arrives with a record is whatever
+    the exporting node wrote, and is never trusted. A copy, so the arriving
+    dict is not changed under its caller.
+    """
+    attachments = record.get("attachments")
+    if not isinstance(attachments, list) or not any(
+            isinstance(att, dict) and "file_verdict" in att for att in attachments):
+        return record
+    return dict(record, attachments=[
+        {k: v for k, v in att.items() if k != "file_verdict"} if isinstance(att, dict) else att
+        for att in attachments])
+
+
+def merge_received_attachment(target: Dict[str, Any], source: Dict[str, Any],
+                              record: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Fold what a completed transfer knows into the sender's attachment.
 
     Path, hash, transfer id and status are the transfer's; a thumbnail or
     dimensions the sender's copy already carries are kept.
+
+    The author's signed `file_description` and this node's `file_verdict` on
+    it (ADR-047 phase 1) are folded in only with `record`, the record the
+    attachment belongs to, when the description is that record's author's for
+    that record (`description_fits_record`), was not rejected here, and the
+    attachment holds none yet, or holds one this node has not verified while
+    `source`'s is verified: a description that came with a synced record may be
+    a stranger's junk under the author's name, and keeping it over the one
+    this node checked would have it re-served (found in review by a fresh
+    subagent, 2026-11-20).
     """
+    # `content_verified: False`: a file requested for a record with no content
+    # hash, taken on its name and size alone (managers/file_request.py).
     for key in ("file_path", "hash", "transfer_id", "size_mb", "size_bytes",
-                "status", "mime_type", "voice_metadata"):
+                "status", "mime_type", "voice_metadata", "content_verified"):
         value = source.get(key)
         if value in (None, ""):
             continue
@@ -77,6 +249,17 @@ def merge_received_attachment(target: Dict[str, Any], source: Dict[str, Any]) ->
     for key in ("thumbnail", "dimensions"):
         if not target.get(key) and source.get(key):
             target[key] = source[key]
+    description = source.get("file_description")
+    if (record is not None and description and source.get("file_verdict") != "rejected"
+            and description_fits_record(description, record)):
+        if not target.get("file_description"):
+            target["file_description"] = description
+            target["file_verdict"] = source.get("file_verdict")
+        elif target.get("file_description") == description and source.get("file_verdict"):
+            target["file_verdict"] = source["file_verdict"]
+        elif source.get("file_verdict") == "verified" and target.get("file_verdict") != "verified":
+            target["file_description"] = description
+            target["file_verdict"] = "verified"
     return target
 
 
@@ -90,7 +273,8 @@ def _local_node_id_from_disk() -> Optional[str]:
     earlier test hands the next one the wrong identity.
     """
     try:
-        path = Path.home() / ".dpc" / "node.id"
+        from dpc_protocol.paths import dpc_home
+        path = dpc_home() / "node.id"
         if not path.exists():
             return None
         return path.read_text(encoding="utf-8").strip() or None
@@ -135,8 +319,138 @@ def is_local_file_note(record: Dict[str, Any], local_node_id: Optional[str]) -> 
         and bool(record.get("attachments"))
 
 
+LIVE_HISTORY_BOUNDARY_KEY = "live_history_boundary"
+# How far ahead of our clock a peer's boundary may be before it is ignored.
+BOUNDARY_CLOCK_SKEW = timedelta(minutes=5)
+
+
+def parse_moment(value: Any) -> Optional[datetime]:
+    """An ISO-8601 moment as an aware UTC datetime, or None when it is not one."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def is_before_boundary(record: Dict[str, Any], boundary: Optional[str]) -> bool:
+    """True when the record is dated before the boundary.
+
+    A record with no readable timestamp is inside every window (ADR-037,
+    amendment 2026-09-23): it cannot be placed, and leaving it out would hide it.
+    """
+    limit = parse_moment(boundary)
+    if limit is None:
+        return False
+    moment = parse_moment(record.get("timestamp"))
+    return moment is not None and moment < limit
+
+
+def later_boundary(*boundaries: Optional[str]) -> Optional[str]:
+    """The latest of the given boundaries; absent or unreadable ones are ignored."""
+    best, best_moment = None, None
+    for b in boundaries:
+        moment = parse_moment(b)
+        if moment is not None and (best_moment is None or moment > best_moment):
+            best, best_moment = b, moment
+    return best
+
+
+def same_moment(a: Optional[str], b: Optional[str]) -> bool:
+    """Two boundaries name the same window; None only equals None."""
+    return parse_moment(a) == parse_moment(b)
+
+
+def accepted_peer_boundary(value: Any, conversation_id: str = "",
+                           peer: str = "") -> Optional[str]:
+    """A peer's advertised boundary, or None when it must not be used.
+
+    One later than our clock (with some skew) is ignored: taken at its word it
+    would empty the window and hide every later divergence for good (ADR-038,
+    amendment 2026-09-23, rule 5).
+    """
+    moment = parse_moment(value)
+    if moment is None:
+        if value is not None:
+            logger.debug(
+                "Ignoring unreadable live-history boundary %r from %s for %s",
+                value, str(peer)[:20], conversation_id,
+            )
+        return None
+    if moment > datetime.now(timezone.utc) + BOUNDARY_CLOCK_SKEW:
+        logger.warning(
+            "Ignoring live-history boundary %s from %s for %s: it lies in the future",
+            value, str(peer)[:20], conversation_id,
+        )
+        return None
+    return value
+
+
+def live_history_boundary_of(conversation_id: str) -> Optional[str]:
+    """This node's own boundary for a conversation, read from disk without a monitor."""
+    from dpc_protocol.paths import dpc_home
+    base = dpc_home() / "conversations"
+    try:
+        store_dir = conversation_paths.resolve_store_dir(base, conversation_id)
+    except (OSError, ValueError) as exc:
+        logger.debug("Could not read the boundary of %s: %s", conversation_id, exc)
+        return None
+    return live_history_boundary_in(store_dir)
+
+
+def live_history_boundary_in(store_dir: Path) -> Optional[str]:
+    """The boundary kept in a conversation folder's settings.json, if any."""
+    path = store_dir / "settings.json"
+    try:
+        if not path.exists():
+            return None
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as exc:
+        logger.debug("Could not read the boundary in %s: %s", store_dir, exc)
+        return None
+    value = data.get(LIVE_HISTORY_BOUNDARY_KEY) if isinstance(data, dict) else None
+    return value if parse_moment(value) is not None else None
+
+
+def history_status_for(conversation_id: str, monitor: Any = None,
+                       since: Optional[str] = None) -> Dict[str, Any]:
+    """The GROUP_HISTORY_STATUS payload for one conversation.
+
+    One builder for every sender. The digest covers the window formed by this
+    node's boundary and `since` (the peer's, when known); `digest_since` names
+    that window so the receiver can tell whether the two digests are comparable.
+    """
+    if monitor is not None and hasattr(monitor, "compute_history_hash"):
+        boundary = getattr(monitor, "live_history_boundary", None)
+        window = later_boundary(boundary, since)
+        history_hash = monitor.compute_history_hash()
+        count = len(monitor.message_history)
+        digest = monitor.history_digest(since=window) if window else monitor.history_digest()
+    else:
+        messages = ConversationMonitor.peek_group_messages(conversation_id)
+        boundary = live_history_boundary_of(conversation_id)
+        window = later_boundary(boundary, since)
+        history_hash = ConversationMonitor.history_hash_for(messages)
+        count = len(messages)
+        digest = digest_for(messages, since=window)
+    return {
+        "group_id": conversation_id,
+        "history_hash": history_hash,
+        "message_count": count,
+        "history_digest": digest,
+        LIVE_HISTORY_BOUNDARY_KEY: boundary,
+        "digest_since": window,
+    }
+
+
 def digest_for(messages: List[Dict[str, Any]],
-               local_node_id: Optional[str] = None) -> Dict[str, Any]:
+               local_node_id: Optional[str] = None,
+               since: Optional[str] = None) -> Dict[str, Any]:
     """Per-author counts and digests over a message list.
 
     A free function so a node can advertise what it holds without loading the
@@ -150,11 +464,16 @@ def digest_for(messages: List[Dict[str, Any]],
     `is_local_file_note`. `local_node_id` names this node, and when it is
     omitted the identity file answers — so a caller holding only a list of
     messages filters exactly as a loaded monitor does.
+
+    `since` narrows the digest to a pair's window: records dated before it are
+    left out, records with no timestamp stay in.
     """
     local = local_node_id if local_node_id is not None else _local_node_id_from_disk()
     by_author: Dict[str, List[str]] = {}
     for msg in messages:
         if is_local_file_note(msg, local):
+            continue
+        if since and is_before_boundary(msg, since):
             continue
         author = msg.get("sender_node_id") or ""
         key = msg.get("content_hash") or f"id:{msg.get('id', '')}"
@@ -244,6 +563,54 @@ def _identity(message: Dict[str, Any]):
     )
 
 
+def persisted_by_default(conversation_id: str) -> bool:
+    """Whether a conversation of this id keeps its history unless the person
+    turns it off (`PERSISTED_BY_DEFAULT_PREFIXES`; an `ai_` id only when the UI
+    could have minted it)."""
+    if conversation_id.startswith("ai_"):
+        # Only an id the UI could have minted: one with a hyphen would share
+        # a folder with the chat whose id is its prefix.
+        from .ai_chats import is_ai_chat_id
+        return is_ai_chat_id(conversation_id)
+    return conversation_id.startswith(PERSISTED_BY_DEFAULT_PREFIXES)
+
+
+def _history_is_kept_in(store_dir: Path, conversation_id: str) -> bool:
+    """`persist_history` of the conversation whose folder is `store_dir`, read
+    off its `settings.json` the way `ConversationMonitor.persist_history` reads
+    it, for the keepers that hold no monitor (the repair). A missing or
+    unreadable file answers the default of the id."""
+    default = persisted_by_default(conversation_id)
+    try:
+        data = json.loads((Path(store_dir) / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+    return bool(data.get("persist_history", default)) if isinstance(data, dict) else default
+
+
+def copies_differ(held: Dict[str, Any], arriving: Dict[str, Any]) -> bool:
+    """Whether two records of one id say different things.
+
+    The texts differ (`content`; None is ""), or both copies carry a
+    `content_hash` and the two differ. The hash half is not a false alarm:
+    a re-signed record changes the record's hash and so must be treated as a
+    new record, not an edit (ADR-042, open question 1) — same words under a
+    different hash are two records, and this node keeps the one it holds.
+    One hash alone says nothing: the other copy may predate hashes, and a
+    legacy record held beside a signed arrival of the same words is the same
+    record, not a conflict. Nothing else is compared — the id already
+    matched, and this node cannot judge any other field's right to differ.
+
+    Each side is a record dict (`content`, `content_hash`); on the live path
+    the arriving side is built from the wire payload.
+    """
+    if (held.get("content") or "") != (arriving.get("content") or ""):
+        return True
+    held_hash = held.get("content_hash")
+    arriving_hash = arriving.get("content_hash")
+    return bool(held_hash and arriving_hash and held_hash != arriving_hash)
+
+
 def consolidate_conversation_stores(
     base: Path, conversation_id: str, display_name: Optional[str] = None
 ) -> Dict[str, Any]:
@@ -257,10 +624,15 @@ def consolidate_conversation_stores(
     re-chained locally, payload files are moved only where the canonical store
     has no file of that name, and the emptied folder is renamed rather than
     removed — it held the only copy of 66 messages for thirteen days once.
+    An orphan's record of a known id whose content differs from the canonical
+    copy is not folded in and not dropped silently either: it is kept as a
+    rejected record (reason `conflict`, arrived `repair`) and counted in the
+    summary, and the canonical copy stands.
 
     Returns a summary; `{"merged": 0}` when there was nothing to do.
     """
-    summary = {"merged": 0, "orphans": [], "messages_added": 0, "files_moved": 0}
+    summary = {"merged": 0, "orphans": [], "messages_added": 0, "files_moved": 0,
+               "conflicts": 0}
     canonical, orphans = conversation_paths.split_stores(base, conversation_id, display_name)
     if canonical is None or not orphans:
         return summary
@@ -268,7 +640,12 @@ def consolidate_conversation_stores(
     canonical_history = canonical / "history.json"
     messages = _read_messages(canonical_history)
     seen = {_identity(m) for m in messages}
+    # The id-keyed records already collected — the canonical store's first,
+    # then every orphan's as they fold in — so an orphan's copy of a known id
+    # can be compared with the one that stands.
+    by_id = {m.get("id"): m for m in messages if m.get("id")}
     added = 0
+    conflicts = 0
     files_moved = 0
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
 
@@ -276,8 +653,46 @@ def consolidate_conversation_stores(
         for m in _read_messages(orphan / "history.json"):
             key = _identity(m)
             if key in seen:
+                # A known id with a different content is named, not skipped in
+                # silence: the orphan's copy goes to the rejected-records store
+                # as a conflict arrived `repair`, and the canonical copy
+                # stands. Nothing is deleted for it — the emptied folder is
+                # renamed below, not removed — so both copies stay on disk.
+                held = by_id.get(m.get("id")) if m.get("id") else None
+                if held is not None and copies_differ(held, m):
+                    conflicts += 1
+                    try:
+                        keep_text = _history_is_kept_in(canonical, conversation_id)
+                        rejected_records.get_store().record(
+                            conversation_id=conversation_id,
+                            reason="conflict",
+                            arrived="repair",
+                            transport_node_id=None,
+                            record_id=m.get("id"),
+                            claimed_content_hash=m.get("content_hash"),
+                            computed_content_hash=None,
+                            record_timestamp=m.get("timestamp"),
+                            claimed_sender_node_id=m.get("sender_node_id"),
+                            claimed_sender_name=m.get("sender_name"),
+                            claimed_sender_type=m.get("sender_type"),
+                            claimed_agent_owner=m.get("agent_owner"),
+                            signer_node_id=m.get("signer_node_id"),
+                            signature=m.get("signature"),
+                            preimage_version=m.get("preimage_version"),
+                            text=m.get("content"),
+                            keep_text=keep_text,
+                        )
+                    except Exception as exc:
+                        rejected_records.note_failure(exc)
+                        logger.warning(
+                            "The conflicting record %s of %s could not be kept in the "
+                            "rejected-records store", m.get("id", "?"), conversation_id,
+                            exc_info=True,
+                        )
                 continue
             seen.add(key)
+            if m.get("id"):
+                by_id[m["id"]] = m
             messages.append(m)
             added += 1
         files_moved += conversation_paths.adopt_payload(
@@ -298,10 +713,12 @@ def consolidate_conversation_stores(
     summary["merged"] = len(orphans)
     summary["messages_added"] = added
     summary["files_moved"] = files_moved
+    summary["conflicts"] = conflicts
     logger.warning(
         "Consolidated %d stray folder(s) of %s into %s: %d message(s) recovered, "
-        "%d file(s) moved; the emptied folder(s) were renamed, not deleted",
-        len(orphans), conversation_id, canonical.name, added, files_moved,
+        "%d file(s) moved, %d conflict(s) kept; the emptied folder(s) were renamed, "
+        "not deleted",
+        len(orphans), conversation_id, canonical.name, added, files_moved, conflicts,
     )
     return summary
 
@@ -349,6 +766,51 @@ from dpc_protocol.message_signing import (
 logger = logging.getLogger(__name__)
 
 
+def _redact_archived_session_data(data: Dict[str, Any]) -> None:
+    """Mask secrets in archived message `tool_calls` without touching live `history.json`."""
+    messages = data.get("messages")
+    if not isinstance(messages, list):
+        return
+    from .secret_redaction import extract_secret_literals, redact_secrets_in_text
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        calls = msg.get("tool_calls")
+        if not isinstance(calls, list):
+            continue
+        for tc in calls:
+            if not isinstance(tc, dict):
+                continue
+            raw_input = tc.get("input")
+            extra: list[str] = []
+            if isinstance(raw_input, str):
+                extra = extract_secret_literals(raw_input)
+                tc["input"] = redact_secrets_in_text(raw_input, extra_secrets=extra)
+            raw_output = tc.get("output")
+            if isinstance(raw_output, str):
+                tc["output"] = redact_secrets_in_text(raw_output, extra_secrets=extra)
+
+
+def reject_unsigned_is_on(settings) -> bool:
+    """Whether a record this node cannot check is refused rather than labelled.
+
+    Covers both classes the verdict `legacy` names: no signature fields, and a
+    preimage version this node cannot recompute. Read by both paths that meet
+    them — the history routes through the monitor, the live group path through
+    the handler — so one setting answers both. A settings object without the
+    getter (or whose getter raises) reads off: a double or a partial build
+    keeps the records, as the default does.
+    """
+    getter = getattr(settings, "get_reject_unsigned_history", None)
+    if not callable(getter):
+        return False
+    try:
+        return bool(getter())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @dataclass
 class Message:
     """Represents a chat message"""
@@ -366,9 +828,34 @@ class Message:
     # signs everything with the local key on the way to disk, and a checked
     # signature is replaced by the checker's own.
     signature_fields: Optional[Dict[str, Any]] = None
+    # The verdict reached on those fields by whoever checked them
+    # (verified / unverified / legacy; `legacy` is a check that found nothing
+    # to recompute, still the checker's word and not the author's). Carried
+    # beside the fields so the stored record says what was checked — the live
+    # path used to compute it, broadcast it and drop it. Outside every hash,
+    # like the record key it becomes.
+    verification: Optional[str] = None
     # Inside the signing preimage: an agent's tool calls set after signing
     # produce a record whose hash every peer recomputes differently.
     tool_calls: Optional[List[Dict[str, Any]]] = None
+    # Inside the v3 preimage (specs/dptp_v1.md §4.3): how many cross-node
+    # agent mentions stand behind an agent post. 0 or None for everything else.
+    mention_depth: Optional[int] = None
+    # Outside every hash and never from the wire: this node's own agent turn's
+    # finished strip (add_message `speed_summary`).
+    speed_summary: Optional[Dict[str, Any]] = None
+    # Outside every hash and never from the wire, like `speed_summary`: the Stop lines of
+    # this node's own agent turn (add_message `stop_notes`).
+    stop_notes: Optional[List[Dict[str, Any]]] = None
+    # Outside every hash and never from the wire, like `stop_notes`: this node's own agent
+    # answer reported actions its turn never performed (add_message `unbacked_claim`).
+    unbacked_claim: Optional[Dict[str, Any]] = None
+    # Outside every hash and never from the wire, like `verification`: the
+    # writer's kind as this node decided it at arrival — "external agent" for a
+    # sender registered as an `ext:` agent of the group. Absent for everything
+    # else; the kind is then read off `sender_type` at render time
+    # (add_message `author_kind`).
+    author_kind: Optional[str] = None
 
 
 class ConversationMonitor:
@@ -417,6 +904,11 @@ class ConversationMonitor:
                          has no way to make.
         """
         self.conversation_id = conversation_id
+        # A conversation is saved to a KV snapshot only if a monitor can clear it.
+        try:
+            kv_snapshots.note_clearable(conversation_id)
+        except Exception as e:  # noqa: BLE001 - a monitor never fails to exist on it
+            logger.warning("Monitor %s: not noted as clearable for KV snapshots: %s", conversation_id, e)
         self.display_name = display_name
         self.participants = participants
         self.llm_manager = llm_manager
@@ -461,9 +953,23 @@ class ConversationMonitor:
         self.message_history: List[Dict[str, str]] = []  # List of {"role": "user/assistant", "content": "..."}
         self.message_ids: Set[str] = set()  # Track unique message IDs for deduplication
         self.last_merge_rejected: List[Dict[str, Any]] = []  # what the last merge_history refused
+        # The rows the last merge_history kept in the rejected-records store
+        # (rejected_records), one per refused record; the UI event's payload.
+        self.last_merge_recorded: List[Dict[str, Any]] = []
+        # The rows the last import_history kept the same way (the 1:1 route's
+        # copy of last_merge_recorded, read by ChatHistoryResponseHandler).
+        self.last_import_recorded: List[Dict[str, Any]] = []
+        # How many records the last merge_history kept as conflicts (a known id
+        # with a different content); the rows themselves sit in
+        # last_merge_recorded, never in last_merge_rejected (retry_votes).
+        self.last_merge_conflicts: int = 0
         self._history_dirty: bool = False  # Track unsaved changes
         self._signer = None  # Lazy-loaded CommitSigner for message signing
         self._chain_rebuilt = False  # One-time local repair of a pre-local chain
+        # Set by delete_conversation_folder: an answer still in flight holds this
+        # monitor and must not write the deleted folder back into existence.
+        self.deleted = False
+        self._history_unreadable = False  # set when a torn history.json could not be moved aside
         # Ids of «Received file» notes this node wrote for a peer's transfer,
         # to be dropped when the peer's own record of that file arrives.
         self._local_file_notes: set = set()
@@ -479,6 +985,15 @@ class ConversationMonitor:
         self.last_compute_host: str | None = None  # Track last compute host used
         self.last_model: str | None = None  # Track last model used
         self.last_provider: str | None = None  # Track last provider used
+        # Set by KnowledgeService for one extraction: the target resolved once
+        # (knowledge_routing.extraction_target), so the call goes where the owner
+        # was asked about even if provenance moves meanwhile; and whether a retry
+        # elsewhere must refuse unless it needs no question.
+        self.extraction_target: Optional[Dict[str, Any]] = None
+        self.fallbacks_need_consent: bool = False
+        # The owner's remembered yes entries for this press (set beside the pin);
+        # a retry to one of them needs no question. The monitor never reads the firewall.
+        self.remembered_targets: List[Dict[str, Any]] = []
 
         # Conversation type classification (v0.9.3)
         self.conversation_type: str = "general"  # Detected type: task/technical/decision/general
@@ -551,7 +1066,13 @@ class ConversationMonitor:
                         sender_name=sender_name, message_id=message.message_id,
                         sender_type=sender_type, agent_owner=agent_owner,
                         tool_calls=getattr(message, "tool_calls", None),
-                        signature_fields=getattr(message, "signature_fields", None))
+                        signature_fields=getattr(message, "signature_fields", None),
+                        verification=getattr(message, "verification", None),
+                        mention_depth=getattr(message, "mention_depth", None),
+                        speed_summary=getattr(message, "speed_summary", None),
+                        stop_notes=getattr(message, "stop_notes", None),
+                        unbacked_claim=getattr(message, "unbacked_claim", None),
+                        author_kind=getattr(message, "author_kind", None))
         logger.debug(f"Added message to history: role={role}, text_len={len(message.text)}")
 
         # Only run automatic detection if enabled
@@ -567,10 +1088,18 @@ class ConversationMonitor:
             if self.knowledge_score > self.knowledge_threshold:
                 # Check for consensus signals
                 if self._detect_consensus():
-                    # Generate commit proposal (auto-threshold path)
-                    proposal = await self._generate_commit_proposal(
-                        proposed_by="auto_monitor", initiated_by="auto_monitor"
-                    )
+                    # Held by the same flag as a press, so it neither runs beside
+                    # a press's extraction nor lets one start beside it.
+                    if self._extracting:
+                        return None
+                    self._extracting = True
+                    try:
+                        # Generate commit proposal (auto-threshold path)
+                        proposal = await self._generate_commit_proposal(
+                            proposed_by="auto_monitor", initiated_by="auto_monitor"
+                        )
+                    finally:
+                        self._extracting = False
 
                     # DON'T reset buffer yet - wait for all peers to approve (v0.15.1 fix)
                     # Buffer will be cleared by consensus_manager when proposal is approved
@@ -641,6 +1170,24 @@ class ConversationMonitor:
         finally:
             self._extracting = False
 
+    def _guard_fallback_target(
+        self, compute_host: Optional[str], alias: Optional[str], cause: BaseException,
+        model: Optional[str] = None,
+    ) -> None:
+        """Raise FallbackNeedsConsent when a guarded extraction's retry would leave this machine.
+
+        `model` is what the retry would send, so a refusal names it rather than
+        a default the retry does not ask for.
+        """
+        if not getattr(self, "fallbacks_need_consent", False):
+            return
+        own = getattr(getattr(self, "p2p_manager", None), "own_addresses", None)
+        target = knowledge_routing.extraction_target(
+            getattr(self.llm_manager, "providers", None) or {}, compute_host, alias,
+            model=model, own_addresses=own)
+        if not knowledge_routing.may_send_unasked(target, getattr(self, "remembered_targets", None)):
+            raise knowledge_routing.FallbackNeedsConsent(target, cause)
+
     def _cold_fallback_alias(self) -> Optional[str]:
         """The alias a retry may use here, or None when there is none."""
         configured = ""
@@ -710,6 +1257,11 @@ class ConversationMonitor:
         Returns:
             (compute_host, model, provider) tuple
         """
+        pinned = getattr(self, "extraction_target", None)
+        if pinned:
+            if pinned.get("via_alias"):  # a peer route held by a local alias: the call stays on that alias
+                return (None, pinned.get("model"), pinned["via_alias"])
+            return (pinned.get("compute_host"), pinned.get("model"), pinned.get("provider_alias"))
         chosen = knowledge_routing.chosen_provider(
             getattr(self.llm_manager, "knowledge_provider", None),
             getattr(self.llm_manager, "providers", None) or {})
@@ -834,11 +1386,24 @@ Return ONLY: "yes" or "no"
 Conversation:
 {messages_text}"""
 
+        # The prompt carries the conversation, so it goes to the extraction's own
+        # target, never to the global default; a peer target is not asked here.
+        pinned = getattr(self, "extraction_target", None)
+        if pinned and pinned.get("compute_host") and not pinned.get("via_alias"):
+            logger.info("Monitor %s: extraction runs on a peer — self-reflection not confirmed, "
+                        "classified general", self.conversation_id)
+            return False
+        query_kwargs = ({"provider_alias": pinned.get("via_alias") or pinned.get("provider_alias")}
+                        if pinned else {})
         try:
-            result = await asyncio.wait_for(
-                self.llm_manager.query(prompt=prompt),
-                timeout=10.0  # Don't block extraction if LLM is slow
-            )
+            # A step of a person's extraction, with no hold: unmarked it
+            # could stop a holder and drop parked conversations for a 10 s classification. With
+            # the swap on it neither swaps nor queues (ADR-044, the card queue, rule 10).
+            with a_background_call("self_reflection_confirmation"):
+                result = await asyncio.wait_for(
+                    self.llm_manager.query(prompt=prompt, **query_kwargs),
+                    timeout=10.0  # Don't block extraction if LLM is slow
+                )
             confirmed = result.strip().lower().startswith("yes")
             logger.debug("Monitor %s: Self-reflection LLM confirmation: %s",
                          self.conversation_id, confirmed)
@@ -848,8 +1413,10 @@ Conversation:
                            self.conversation_id)
             return False
         except Exception as e:
-            logger.warning("Monitor %s: Self-reflection LLM confirmation failed (%s) — falling back to general",
-                           self.conversation_id, e)
+            # A skip is no failure and the door has said it: general is the answer.
+            if not isinstance(card_queue_refusal_in(e), BackgroundCallSkipped):
+                logger.warning("Monitor %s: Self-reflection LLM confirmation failed (%s) — falling back to general",
+                               self.conversation_id, e)
             return False
 
     def _get_task_extraction_prompt(self, messages_text: str, cultural_section: str) -> str:
@@ -1190,6 +1757,7 @@ DO NOT include any text before or after the JSON. DO NOT use markdown code block
                     # same transcript as the call that failed.
                     local_retry = self._cold_fallback_alias() if compute_host else None
                     if local_retry:
+                        self._guard_fallback_target(None, local_retry, primary_error)
                         logger.warning("Remote inference failed, retrying on '%s': %s", local_retry, primary_error)
                         fallback_attempted = True
                         try:
@@ -1218,21 +1786,23 @@ DO NOT include any text before or after the JSON. DO NOT use markdown code block
                     # connection — the host now refuses an unproved tier (D2), so
                     # dialling it only spends a round trip on a call that was
                     # always going to be refused, logged as a misleading ERROR.
-                    elif not compute_host and self.conversation_id.startswith("dpc-node-"):
-                        proved, tier = self._check_peer_proof(self.conversation_id)
+                    elif not compute_host and (self.conversation_id.startswith("dpc-node-") or self.last_compute_host):
+                        remote_host = self.last_compute_host or self.conversation_id
+                        proved, tier = self._check_peer_proof(remote_host)
                         if proved is False:
                             logger.info(
                                 "Not retrying peer %s for knowledge extraction — connection "
                                 "is not proved (tier=%s), the host would refuse it: %s",
-                                self.conversation_id, tier, primary_error,
+                                remote_host[:20], tier, primary_error,
                             )
                         else:
+                            self._guard_fallback_target(remote_host, None, primary_error, model=self.last_model)
                             logger.warning("Local inference failed, trying remote inference as fallback: %s", primary_error)
                             fallback_attempted = True
                             try:
                                 result = await self.ai_query_func(
                                     prompt=prompt,
-                                    compute_host=self.conversation_id,  # Try peer compute
+                                    compute_host=remote_host,  # Try peer compute
                                     model=self.last_model,
                                     provider=None
                                 )
@@ -1269,6 +1839,8 @@ DO NOT include any text before or after the JSON. DO NOT use markdown code block
                 # Try parsing the whole response
                 result = json.loads(response.strip())
                 return float(result.get('score', 0.0))
+        except knowledge_routing.FallbackNeedsConsent:
+            raise  # a refusal, not a score of 0.0
         except Exception as e:
             logger.error("Error calculating knowledge score: %s", e, exc_info=True)
             logger.error("  LLM Response preview: %s...", response[:200] if 'response' in locals() and response is not None and isinstance(response, str) else 'N/A')
@@ -1461,333 +2033,338 @@ DO NOT include any text before or after the JSON. DO NOT use markdown code block
         # Both the proposal and the error proposal below must name the same
         # window, or two voters could verify against different ones.
 
-        # Detect conversation type (v0.9.3)
-        self.conversation_type = self._detect_conversation_type()
-        logger.info("Monitor %s: Detected conversation type: %s",
-                   self.conversation_id, self.conversation_type)
+        async with async_log_operation_resources("knowledge_extraction", self.conversation_id):
+            # Detect conversation type (v0.9.3)
+            self.conversation_type = self._detect_conversation_type()
+            logger.info("Monitor %s: Detected conversation type: %s",
+                       self.conversation_id, self.conversation_type)
 
-        # Get cultural perspectives setting
-        cultural_perspectives_enabled = False
-        if self.settings:
-            cultural_perspectives_enabled = self.settings.get_cultural_perspectives_enabled()
+            # Get cultural perspectives setting
+            cultural_perspectives_enabled = False
+            if self.settings:
+                cultural_perspectives_enabled = self.settings.get_cultural_perspectives_enabled()
 
-        # Load participant cultural contexts (only if enabled)
-        cultural_contexts = []
-        if cultural_perspectives_enabled:
-            for participant in self.participants:
-                if 'context' in participant:
-                    context = participant['context']
-                    if hasattr(context, 'cognitive_profile') and context.cognitive_profile:
-                        if context.cognitive_profile.cultural_background:
-                            cultural_contexts.append(context.cognitive_profile.cultural_background)
+            # Load participant cultural contexts (only if enabled)
+            cultural_contexts = []
+            if cultural_perspectives_enabled:
+                for participant in self.participants:
+                    if 'context' in participant:
+                        context = participant['context']
+                        if hasattr(context, 'cognitive_profile') and context.cognitive_profile:
+                            if context.cognitive_profile.cultural_background:
+                                cultural_contexts.append(context.cognitive_profile.cultural_background)
 
-        # Format conversation
-        # Use full_conversation for manual extraction (includes all messages)
-        # Use message_buffer only for automatic incremental extraction
-        messages_to_analyze = self.full_conversation if self.full_conversation else self.message_buffer
-        _anchor_hashes = self.window_content_hashes(messages_to_analyze)
-        messages_text = self._format_messages_for_analysis(messages_to_analyze)
+            # Format conversation
+            # Use full_conversation for manual extraction (includes all messages)
+            # Use message_buffer only for automatic incremental extraction
+            messages_to_analyze = self.full_conversation if self.full_conversation else self.message_buffer
+            _anchor_hashes = self.window_content_hashes(messages_to_analyze)
+            messages_text = self._format_messages_for_analysis(messages_to_analyze)
 
-        # Extract voice transcriptions from message_history (v0.13.2+)
-        # Includes transcribed text for knowledge extraction
-        transcriptions_text = self._extract_transcriptions_from_history()
-        messages_text += transcriptions_text
+            # Extract voice transcriptions from message_history (v0.13.2+)
+            # Includes transcribed text for knowledge extraction
+            transcriptions_text = self._extract_transcriptions_from_history()
+            messages_text += transcriptions_text
 
-        # Build cultural context section (conditional)
-        cultural_section = ""
-        if cultural_perspectives_enabled:
-            cultural_section = f"""
+            # Build cultural context section (conditional)
+            cultural_section = ""
+            if cultural_perspectives_enabled:
+                cultural_section = f"""
 PARTICIPANTS' CULTURAL CONTEXTS:
 {', '.join(cultural_contexts) if cultural_contexts else 'Not specified'}
 """
 
-        # LLM confirmation for self-reflection candidate (keyword pre-filter ran in _detect_conversation_type)
-        if self.conversation_type == "self_reflection_candidate":
-            confirmed = await self._is_self_reflection_conversation(messages_text)
-            self.conversation_type = "self_reflection" if confirmed else "general"
+            # LLM confirmation for self-reflection candidate (keyword pre-filter ran in _detect_conversation_type)
+            if self.conversation_type == "self_reflection_candidate":
+                confirmed = await self._is_self_reflection_conversation(messages_text)
+                self.conversation_type = "self_reflection" if confirmed else "general"
 
-        # Select type-specific prompt builder (v0.9.3)
-        if self.conversation_type == "task":
-            prompt = self._get_task_extraction_prompt(messages_text, cultural_section)
-        elif self.conversation_type == "technical":
-            prompt = self._get_technical_extraction_prompt(messages_text, cultural_section)
-        elif self.conversation_type == "decision":
-            prompt = self._get_decision_extraction_prompt(messages_text, cultural_section)
-        elif self.conversation_type == "self_reflection":
-            prompt = self._get_self_reflection_extraction_prompt(messages_text, cultural_section)
-        else:  # general (fallback)
-            prompt = self._get_general_extraction_prompt(messages_text, cultural_section)
+            # Select type-specific prompt builder (v0.9.3)
+            if self.conversation_type == "task":
+                prompt = self._get_task_extraction_prompt(messages_text, cultural_section)
+            elif self.conversation_type == "technical":
+                prompt = self._get_technical_extraction_prompt(messages_text, cultural_section)
+            elif self.conversation_type == "decision":
+                prompt = self._get_decision_extraction_prompt(messages_text, cultural_section)
+            elif self.conversation_type == "self_reflection":
+                prompt = self._get_self_reflection_extraction_prompt(messages_text, cultural_section)
+            else:  # general (fallback)
+                prompt = self._get_general_extraction_prompt(messages_text, cultural_section)
 
-        try:
-            # Infer inference settings (uses tracked settings if available, otherwise infers from conversation type)
-            compute_host, model, provider = self._infer_inference_settings()
+            try:
+                # Infer inference settings (uses tracked settings if available, otherwise infers from conversation type)
+                compute_host, model, provider = self._infer_inference_settings()
 
-            # Use AI query function if available (supports remote inference), otherwise use llm_manager (local only)
-            inference_result = None  # Save for metadata extraction
-            response = None
-            primary_error = None
-            if self.ai_query_func:
-                try:
-                    inference_result = await self.ai_query_func(
-                        prompt=prompt,
-                        compute_host=compute_host,
-                        model=model,
-                        provider=provider
-                    )
-                    response = inference_result["response"]
-                except Exception as primary_error:
-                    # Try fallback: if primary was remote, try local; if primary was local, try remote
-                    fallback_attempted = False
+                # Use AI query function if available (supports remote inference), otherwise use llm_manager (local only)
+                inference_result = None  # Save for metadata extraction
+                response = None
+                primary_error = None
+                if self.ai_query_func:
+                    try:
+                        inference_result = await self.ai_query_func(
+                            prompt=prompt,
+                            compute_host=compute_host,
+                            model=model,
+                            provider=provider
+                        )
+                        response = inference_result["response"]
+                    except Exception as primary_error:
+                        # Try fallback: if primary was remote, try local; if primary was local, try remote
+                        fallback_attempted = False
 
-                    # Case 1: Remote failed, retry here — on the cold fallback,
-                    # never on the global text default: the retry carries the
-                    # same transcript as the call that failed.
-                    local_retry = self._cold_fallback_alias() if compute_host else None
-                    if local_retry:
-                        logger.warning("Remote inference failed, retrying on '%s': %s", local_retry, primary_error)
-                        fallback_attempted = True
-                        try:
-                            inference_result = await self.ai_query_func(
-                                prompt=prompt,
-                                compute_host=None,  # Force local inference
-                                model=None,
-                                provider=local_retry
-                            )
-                            response = inference_result["response"]
-                            # Same shape as _calculate_knowledge_score's copy of this
-                            # block — a papered-over peer refusal must not go silent
-                            # here either (THE-COLD-FALLBACK-HIDES-A-D2-REFUSAL).
-                            self._note_compute_fallback(
-                                node_id=compute_host,
-                                requested_alias=provider,
-                                reason=str(primary_error),
-                                fallback_alias=local_retry,
-                            )
-                            primary_error = None  # Success! Clear error
-                        except Exception as local_error:
-                            logger.error("Local inference fallback also failed: %s", local_error)
-
-                    # Case 2: Local failed (or wasn't configured), try remote as fallback
-                    # Works for peer conversations (dpc-node-) and group conversations (last_compute_host set).
-                    # Skipped when the target is known not to be on a proved
-                    # connection — see the matching comment in _calculate_knowledge_score.
-                    elif not compute_host and (self.conversation_id.startswith("dpc-node-") or self.last_compute_host):
-                        remote_host = self.last_compute_host or self.conversation_id
-                        proved, tier = self._check_peer_proof(remote_host)
-                        if proved is False:
-                            logger.info(
-                                "Not retrying %s for knowledge extraction — connection is not "
-                                "proved (tier=%s), the host would refuse it: %s",
-                                remote_host[:20], tier, primary_error,
-                            )
-                        else:
-                            logger.warning("Local inference failed, trying remote compute %s as fallback: %s", remote_host[:20], primary_error)
+                        # Case 1: Remote failed, retry here — on the cold fallback,
+                        # never on the global text default: the retry carries the
+                        # same transcript as the call that failed.
+                        local_retry = self._cold_fallback_alias() if compute_host else None
+                        if local_retry:
+                            self._guard_fallback_target(None, local_retry, primary_error)
+                            logger.warning("Remote inference failed, retrying on '%s': %s", local_retry, primary_error)
                             fallback_attempted = True
                             try:
                                 inference_result = await self.ai_query_func(
                                     prompt=prompt,
-                                    compute_host=remote_host,
-                                    model=self.last_model,
-                                    provider=None
+                                    compute_host=None,  # Force local inference
+                                    model=None,
+                                    provider=local_retry
                                 )
                                 response = inference_result["response"]
+                                # Same shape as _calculate_knowledge_score's copy of this
+                                # block — a papered-over peer refusal must not go silent
+                                # here either (THE-COLD-FALLBACK-HIDES-A-D2-REFUSAL).
+                                self._note_compute_fallback(
+                                    node_id=compute_host,
+                                    requested_alias=provider,
+                                    reason=str(primary_error),
+                                    fallback_alias=local_retry,
+                                )
                                 primary_error = None  # Success! Clear error
-                            except Exception as remote_error:
-                                logger.error("Remote inference fallback also failed: %s", remote_error)
+                            except Exception as local_error:
+                                logger.error("Local inference fallback also failed: %s", local_error)
 
-                    # If no fallback attempted or both failed, raise original error
-                    if primary_error:
-                        if not fallback_attempted:
-                            logger.error("Inference failed and no fallback available")
-                        else:
-                            logger.error("Both primary and fallback inference failed")
-                        raise primary_error
-            else:
-                # Fallback to direct llm_manager call (local only)
-                response = await self.llm_manager.query(
-                    prompt=prompt,
-                    provider_alias=provider
-                )
+                        # Case 2: Local failed (or wasn't configured), try remote as fallback
+                        # Works for peer conversations (dpc-node-) and group conversations (last_compute_host set).
+                        # Skipped when the target is known not to be on a proved
+                        # connection — see the matching comment in _calculate_knowledge_score.
+                        elif not compute_host and (self.conversation_id.startswith("dpc-node-") or self.last_compute_host):
+                            remote_host = self.last_compute_host or self.conversation_id
+                            proved, tier = self._check_peer_proof(remote_host)
+                            if proved is False:
+                                logger.info(
+                                    "Not retrying %s for knowledge extraction — connection is not "
+                                    "proved (tier=%s), the host would refuse it: %s",
+                                    remote_host[:20], tier, primary_error,
+                                )
+                            else:
+                                self._guard_fallback_target(remote_host, None, primary_error, model=self.last_model)
+                                logger.warning("Local inference failed, trying remote compute %s as fallback: %s", remote_host[:20], primary_error)
+                                fallback_attempted = True
+                                try:
+                                    inference_result = await self.ai_query_func(
+                                        prompt=prompt,
+                                        compute_host=remote_host,
+                                        model=self.last_model,
+                                        provider=None
+                                    )
+                                    response = inference_result["response"]
+                                    primary_error = None  # Success! Clear error
+                                except Exception as remote_error:
+                                    logger.error("Remote inference fallback also failed: %s", remote_error)
 
-            # Try to extract and parse JSON from response (with repair attempts)
-            import json
-            import re
-
-            # Guard: empty/whitespace-only response means the LLM produced no JSON
-            # to parse at all (commonly: thinking-budget exhausted before text
-            # generation started, see DPC chat S133 [B2]). Skip the parse loop
-            # rather than running repair on an empty string and raising a
-            # confusing "Expecting value" error.
-            if not response or not response.strip():
-                logger.warning(
-                    "LLM returned empty response for %s — skipping proposal generation",
-                    self.conversation_id,
-                )
-                raise ValueError("LLM returned empty response (no JSON to parse)")
-
-            result = None
-            json_str = None
-
-            # Attempt 1: Extract outermost JSON object with balanced-bracket parser.
-            # Handles arbitrary nesting depth — the old regex only handled 2 levels and
-            # would capture an inner fragment (e.g. the bias section) when the LLM wraps
-            # its output in a 3-level structure like {"analysis": {"entries": [...]}}.
-            json_str = self._extract_json_object(response)
-            if json_str:
-                try:
-                    result = json.loads(json_str)
-                except json.JSONDecodeError:
-                    # Attempt 2: Try repairing the extracted JSON
-                    try:
-                        repaired = self._repair_json(json_str)
-                        result = json.loads(repaired)
-                        logger.debug("Successfully repaired malformed JSON")
-                    except json.JSONDecodeError as e:
-                        logger.warning("Failed to repair extracted JSON: %s", e)
-                        result = None
-
-            # Attempt 3: Try parsing whole response
-            if result is None:
-                try:
-                    result = json.loads(response.strip())
-                except json.JSONDecodeError:
-                    # Attempt 4: Try repairing the whole response
-                    try:
-                        repaired = self._repair_json(response.strip())
-                        result = json.loads(repaired)
-                        logger.debug("Successfully repaired malformed response")
-                    except json.JSONDecodeError as e:
-                        # All attempts failed
-                        raise ValueError(f"Failed to extract valid JSON after repair attempts: {e}")
-
-            # Determine extraction model and host from inference result
-            extraction_model_name = model  # From _infer_inference_settings()
-            if not extraction_model_name and inference_result:
-                # Try to extract from inference result dict (has model, provider, compute_host)
-                extraction_model_name = inference_result.get('model')
-
-            extraction_host_name = "local" if not compute_host else compute_host
-
-            # Build knowledge entries
-            if not result.get('entries'):
-                logger.warning(
-                    "Knowledge extraction returned no entries for %s. "
-                    "Result keys: %s | Response preview: %.300s",
-                    self.conversation_id,
-                    list(result.keys()),
-                    response,
-                )
-            entries = []
-            for entry_data in result.get('entries', []):
-                source = KnowledgeSource(
-                    type="ai_summary",
-                    conversation_id=self.conversation_id,
-                    participants=[p['node_id'] for p in self.participants],
-                    confidence_score=entry_data.get('confidence', 1.0),
-                    sources_cited=entry_data.get('sources', []),
-                    cultural_perspectives_considered=result.get('cultural_perspectives', []),
-                    extraction_model=extraction_model_name,
-                    extraction_host=extraction_host_name
-                )
-
-                # Handle cultural context (only if enabled)
-                cultural_context = entry_data.get('cultural_context', 'Universal') if cultural_perspectives_enabled else 'Universal'
-                entry = KnowledgeEntry(
-                    content=entry_data.get('content', ''),
-                    tags=entry_data.get('tags', []),
-                    source=source,
-                    confidence=entry_data.get('confidence', 1.0),
-                    cultural_specific=(cultural_context != 'Universal') if cultural_perspectives_enabled else False,
-                    requires_context=[cultural_context] if (cultural_perspectives_enabled and cultural_context != 'Universal') else [],
-                    # Per-entry alternatives (S34 fix). Fallback to commit-level for backward compat.
-                    alternative_viewpoints=entry_data.get('alternatives', []) or result.get('alternatives', [])
-                )
-                entries.append(entry)
-
-            # Calculate average confidence
-            avg_confidence = sum(e.confidence for e in entries) / len(entries) if entries else 1.0
-
-            # Sanitize alternatives (convert objects to strings if needed)
-            raw_alternatives = result.get('alternatives', [])
-            alternatives = []
-            for alt in raw_alternatives:
-                if isinstance(alt, str):
-                    alternatives.append(alt)
-                elif isinstance(alt, dict):
-                    # Extract string from dict (common AI response pattern)
-                    alternatives.append(alt.get('description') or alt.get('text') or alt.get('content') or str(alt))
+                        # If no fallback attempted or both failed, raise original error
+                        if primary_error:
+                            if not fallback_attempted:
+                                logger.error("Inference failed and no fallback available")
+                            else:
+                                logger.error("Both primary and fallback inference failed")
+                            raise primary_error
                 else:
-                    alternatives.append(str(alt))
+                    # Fallback to direct llm_manager call (local only)
+                    response = await self.llm_manager.query(
+                        prompt=prompt,
+                        provider_alias=provider
+                    )
 
-            # Sanitize devil_advocate (convert object to string if needed)
-            raw_devil_advocate = result.get('devil_advocate')
-            if raw_devil_advocate is None:
-                devil_advocate = None
-            elif isinstance(raw_devil_advocate, str):
-                devil_advocate = raw_devil_advocate
-            elif isinstance(raw_devil_advocate, dict):
-                # Extract string from dict (common AI response pattern)
-                devil_advocate = (raw_devil_advocate.get('critique') or
-                                 raw_devil_advocate.get('analysis') or
-                                 raw_devil_advocate.get('text') or
-                                 raw_devil_advocate.get('content') or
-                                 str(raw_devil_advocate))
-            else:
-                devil_advocate = str(raw_devil_advocate)
+                # Try to extract and parse JSON from response (with repair attempts)
+                import json
+                import re
 
-            # Create proposal (extraction_model_name and extraction_host_name already determined above)
-            proposal = KnowledgeCommitProposal(
-                conversation_id=self.conversation_id,
-                topic=result.get('topic', 'conversation_summary'),
-                summary=result.get('summary', 'Knowledge from group discussion'),
-                entries=entries,
-                participants=[p['node_id'] for p in self.participants],
-                based_on_content_hashes=_anchor_hashes,
-                proposed_by=proposed_by,
-                initiated_by=initiated_by,
-                cultural_perspectives=result.get('cultural_perspectives', []),
-                alternatives=alternatives,
-                flagged_assumptions=result.get('flagged_assumptions', []),
-                devil_advocate=devil_advocate,
-                avg_confidence=avg_confidence,
-                extraction_model=extraction_model_name,
-                extraction_host=extraction_host_name,
-                status='proposed'
-            )
+                # Guard: empty/whitespace-only response means the LLM produced no JSON
+                # to parse at all (commonly: thinking-budget exhausted before text
+                # generation started, see DPC chat S133 [B2]). Skip the parse loop
+                # rather than running repair on an empty string and raising a
+                # confusing "Expecting value" error.
+                if not response or not response.strip():
+                    logger.warning(
+                        "LLM returned empty response for %s — skipping proposal generation",
+                        self.conversation_id,
+                    )
+                    raise ValueError("LLM returned empty response (no JSON to parse)")
 
-            return proposal
+                result = None
+                json_str = None
 
-        except Exception as e:
-            logger.error("Error generating commit proposal: %s", e, exc_info=True)
-            logger.error("  LLM Response preview: %s...", response[:300] if 'response' in locals() and response is not None and isinstance(response, str) else 'N/A')
+                # Attempt 1: Extract outermost JSON object with balanced-bracket parser.
+                # Handles arbitrary nesting depth — the old regex only handled 2 levels and
+                # would capture an inner fragment (e.g. the bias section) when the LLM wraps
+                # its output in a 3-level structure like {"analysis": {"entries": [...]}}.
+                json_str = self._extract_json_object(response)
+                if json_str:
+                    try:
+                        result = json.loads(json_str)
+                    except json.JSONDecodeError:
+                        # Attempt 2: Try repairing the extracted JSON
+                        try:
+                            repaired = self._repair_json(json_str)
+                            result = json.loads(repaired)
+                            logger.debug("Successfully repaired malformed JSON")
+                        except json.JSONDecodeError as e:
+                            logger.warning("Failed to repair extracted JSON: %s", e)
+                            result = None
 
-            # Determine error message based on exception type
-            error_msg = 'Failed to extract knowledge'
-            error_str = str(e).lower()
+                # Attempt 3: Try parsing whole response
+                if result is None:
+                    try:
+                        result = json.loads(response.strip())
+                    except json.JSONDecodeError:
+                        # Attempt 4: Try repairing the whole response
+                        try:
+                            repaired = self._repair_json(response.strip())
+                            result = json.loads(repaired)
+                            logger.debug("Successfully repaired malformed response")
+                        except json.JSONDecodeError as e:
+                            # All attempts failed
+                            raise ValueError(f"Failed to extract valid JSON after repair attempts: {e}")
 
-            if 'access denied' in error_str or 'not authorized' in error_str:
-                error_msg += ' - Remote inference denied and no local provider available'
-            elif 'not connected' in error_str or 'connection' in error_str:
-                error_msg += ' - Service not available (check if Ollama/AI provider is running)'
-            elif 'no providers configured' in error_str or 'provider not found' in error_str:
-                error_msg += ' - No AI provider configured. Add a provider in Settings'
-            elif 'connection refused' in error_str or 'timeout' in error_str:
-                error_msg += ' - AI service not responding (is Ollama running?)'
-            elif 'model not found' in error_str:
-                error_msg += ' - Model not available. Check your AI provider configuration'
-            elif response:
-                error_msg += ' - LLM did not return valid JSON'
-            else:
-                error_msg += f' - {str(e)[:100]}'
+                # Determine extraction model and host from inference result
+                extraction_model_name = model  # From _infer_inference_settings()
+                if not extraction_model_name and inference_result:
+                    # Try to extract from inference result dict (has model, provider, compute_host)
+                    extraction_model_name = inference_result.get('model')
 
-            # Return empty proposal on error
-            return KnowledgeCommitProposal(
-                conversation_id=self.conversation_id,
-                topic='error',
-                summary=error_msg,
-                participants=[p['node_id'] for p in self.participants],
-                based_on_content_hashes=_anchor_hashes,
-            )
+                extraction_host_name = "local" if not compute_host else compute_host
+
+                # Build knowledge entries
+                if not result.get('entries'):
+                    logger.warning(
+                        "Knowledge extraction returned no entries for %s. "
+                        "Result keys: %s | Response preview: %.300s",
+                        self.conversation_id,
+                        list(result.keys()),
+                        response,
+                    )
+                entries = []
+                for entry_data in result.get('entries', []):
+                    source = KnowledgeSource(
+                        type="ai_summary",
+                        conversation_id=self.conversation_id,
+                        participants=[p['node_id'] for p in self.participants],
+                        confidence_score=entry_data.get('confidence', 1.0),
+                        sources_cited=entry_data.get('sources', []),
+                        cultural_perspectives_considered=result.get('cultural_perspectives', []),
+                        extraction_model=extraction_model_name,
+                        extraction_host=extraction_host_name
+                    )
+
+                    # Handle cultural context (only if enabled)
+                    cultural_context = entry_data.get('cultural_context', 'Universal') if cultural_perspectives_enabled else 'Universal'
+                    entry = KnowledgeEntry(
+                        content=entry_data.get('content', ''),
+                        tags=entry_data.get('tags', []),
+                        source=source,
+                        confidence=entry_data.get('confidence', 1.0),
+                        cultural_specific=(cultural_context != 'Universal') if cultural_perspectives_enabled else False,
+                        requires_context=[cultural_context] if (cultural_perspectives_enabled and cultural_context != 'Universal') else [],
+                        # Per-entry alternatives (S34 fix). Fallback to commit-level for backward compat.
+                        alternative_viewpoints=entry_data.get('alternatives', []) or result.get('alternatives', [])
+                    )
+                    entries.append(entry)
+
+                # Calculate average confidence
+                avg_confidence = sum(e.confidence for e in entries) / len(entries) if entries else 1.0
+
+                # Sanitize alternatives (convert objects to strings if needed)
+                raw_alternatives = result.get('alternatives', [])
+                alternatives = []
+                for alt in raw_alternatives:
+                    if isinstance(alt, str):
+                        alternatives.append(alt)
+                    elif isinstance(alt, dict):
+                        # Extract string from dict (common AI response pattern)
+                        alternatives.append(alt.get('description') or alt.get('text') or alt.get('content') or str(alt))
+                    else:
+                        alternatives.append(str(alt))
+
+                # Sanitize devil_advocate (convert object to string if needed)
+                raw_devil_advocate = result.get('devil_advocate')
+                if raw_devil_advocate is None:
+                    devil_advocate = None
+                elif isinstance(raw_devil_advocate, str):
+                    devil_advocate = raw_devil_advocate
+                elif isinstance(raw_devil_advocate, dict):
+                    # Extract string from dict (common AI response pattern)
+                    devil_advocate = (raw_devil_advocate.get('critique') or
+                                     raw_devil_advocate.get('analysis') or
+                                     raw_devil_advocate.get('text') or
+                                     raw_devil_advocate.get('content') or
+                                     str(raw_devil_advocate))
+                else:
+                    devil_advocate = str(raw_devil_advocate)
+
+                # Create proposal (extraction_model_name and extraction_host_name already determined above)
+                proposal = KnowledgeCommitProposal(
+                    conversation_id=self.conversation_id,
+                    topic=result.get('topic', 'conversation_summary'),
+                    summary=result.get('summary', 'Knowledge from group discussion'),
+                    entries=entries,
+                    participants=[p['node_id'] for p in self.participants],
+                    based_on_content_hashes=_anchor_hashes,
+                    proposed_by=proposed_by,
+                    initiated_by=initiated_by,
+                    cultural_perspectives=result.get('cultural_perspectives', []),
+                    alternatives=alternatives,
+                    flagged_assumptions=result.get('flagged_assumptions', []),
+                    devil_advocate=devil_advocate,
+                    avg_confidence=avg_confidence,
+                    extraction_model=extraction_model_name,
+                    extraction_host=extraction_host_name,
+                    status='proposed'
+                )
+
+                return proposal
+
+            except knowledge_routing.FallbackNeedsConsent:
+                raise  # a refusal for KnowledgeService to name, not a failed extraction
+            except Exception as e:
+                logger.error("Error generating commit proposal: %s", e, exc_info=True)
+                logger.error("  LLM Response preview: %s...", response[:300] if 'response' in locals() and response is not None and isinstance(response, str) else 'N/A')
+
+                # Determine error message based on exception type
+                error_msg = 'Failed to extract knowledge'
+                error_str = str(e).lower()
+
+                if 'access denied' in error_str or 'not authorized' in error_str:
+                    error_msg += ' - Remote inference denied and no local provider available'
+                elif 'not connected' in error_str or 'connection' in error_str:
+                    error_msg += ' - Service not available (check if Ollama/AI provider is running)'
+                elif 'no providers configured' in error_str or 'provider not found' in error_str:
+                    error_msg += ' - No AI provider configured. Add a provider in Settings'
+                elif 'connection refused' in error_str or 'timeout' in error_str:
+                    error_msg += ' - AI service not responding (is Ollama running?)'
+                elif 'model not found' in error_str:
+                    error_msg += ' - Model not available. Check your AI provider configuration'
+                elif response:
+                    error_msg += ' - LLM did not return valid JSON'
+                else:
+                    error_msg += f' - {str(e)[:100]}'
+
+                # Return empty proposal on error
+                return KnowledgeCommitProposal(
+                    conversation_id=self.conversation_id,
+                    topic='error',
+                    summary=error_msg,
+                    participants=[p['node_id'] for p in self.participants],
+                    based_on_content_hashes=_anchor_hashes,
+                )
 
     def _format_messages_for_analysis(self, messages: List[Message]) -> str:
         """Format messages as text for LLM analysis
@@ -1825,6 +2402,9 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             for attachment in attachments:
                 if attachment.get("type") == "voice":
                     transcription = attachment.get("transcription")
+                    if isinstance(transcription, str):
+                        # Older Telegram history stored the bare text.
+                        transcription = {"text": transcription}
                     if transcription and transcription.get("text"):
                         # Format: "Voice message from [sender]: [transcription text]"
                         role = msg.get("role", "user")
@@ -1943,7 +2523,17 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                     source: Optional[str] = None, sender_type: Optional[str] = None,
                     agent_owner: Optional[str] = None,
                     tool_calls: Optional[List[Dict[str, Any]]] = None,
-                    signature_fields: Optional[Dict[str, Any]] = None):
+                    signature_fields: Optional[Dict[str, Any]] = None,
+                    mention_depth: Optional[int] = None,
+                    turn_end: Optional[str] = None,
+                    task_type: Optional[str] = None,
+                    message_source: Optional[str] = None,
+                    telegram_chat_id: Optional[str] = None,
+                    speed_summary: Optional[Dict[str, Any]] = None,
+                    stop_notes: Optional[List[Dict[str, Any]]] = None,
+                    verification: Optional[str] = None,
+                    author_kind: Optional[str] = None,
+                    unbacked_claim: Optional[Dict[str, Any]] = None):
         """Add a message to the conversation history
 
         Args:
@@ -1957,11 +2547,51 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             message_id: Optional unique message ID (auto-generated if not provided)
             thinking: Optional extended chain-of-thought from reasoning models (persisted to history.json)
             streaming_raw: Optional full streamed text output (persisted to history.json, for UI restore)
+            turn_end: One of TURN_END_VALUES when the turn ended without an answer;
+                absent on an answer
+            task_type: The scheduled task type ('check_back', 'chat') whose run
+                wrote this prompt; absent on anything a person or a peer sent
+            message_source: The source of the agent turn this record opens or
+                answers (ui, telegram, telegram_owner, ...; is_owner_caller), so
+                the history shows which turns had the owner's memory
+            telegram_chat_id: The Telegram chat a message came from; a reply to
+                the turn goes there and nowhere else
+            speed_summary: The finished turn's strip of an agent answer
+                (`loop.speed_summary_of`), shown again after a reload. Local:
+                set after the hashes and the signature, and never exported
+            stop_notes: The Stop lines of a turn the user stopped, `[{kind, who, ts,
+                text}]` (loop.py STOP_NOTE_KINDS), shown again in the finished
+                message's progress block. Local like `speed_summary`: set after the
+                hashes and the signature, never exported, never kept from a peer
+            unbacked_claim: `{claims, traces}` of an agent answer that reported actions in
+                a turn that made no tool call (loop trace `unbacked_claim`), drawn as a mark
+                under the answer. Local like `stop_notes`
+            verification: The record's signature verdict, as the readers and the
+                UI know the word. An own record (no `signature_fields`) is marked
+                "own" — this node wrote it, so no signature was checked because
+                there was nothing to check. A peer's record takes only the
+                verdict the caller checked (verified / unverified / legacy) and
+                is never stamped "own" here; without one passed, it gets no key
+                at all rather than a guess. An explicit value wins either way.
+            author_kind: The writer's kind as this node decided it at arrival:
+                "external agent" for a post whose sender is registered as an
+                `ext:` agent of the group (the stamp the group paths put on the
+                ConvMessage, and the merge callback's answer). Absent for
+                everything else — the kind is then read off `sender_type` at
+                render time — and never re-derived later, so a tag removed
+                after arrival does not relabel old lines. Outside both hashes
+                like `verification`, and never exported: it is this node's own
+                label, unsigned, and a peer must not be able to plant one in
+                this node's prompt.
 
         Note: This also adds to message_buffer and full_conversation for knowledge extraction.
         thinking and streaming_raw are stored in history.json but excluded from knowledge extraction.
+        A record with turn_end is kept out of both buffers.
         """
         import uuid
+
+        if turn_end is not None and turn_end not in TURN_END_VALUES:
+            raise ValueError(f"turn_end must be one of {sorted(TURN_END_VALUES)}, got {turn_end!r}")
 
         # Generate unique message ID if not provided (v0.20.0)
         if not message_id:
@@ -1999,6 +2629,16 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             message_dict["agent_owner"] = agent_owner
         if tool_calls:
             message_dict["tool_calls"] = tool_calls
+        if mention_depth:
+            message_dict["mention_depth"] = mention_depth
+        if turn_end:
+            message_dict["turn_end"] = turn_end
+        if task_type:
+            message_dict["task_type"] = task_type
+        if message_source:
+            message_dict["message_source"] = message_source
+        if telegram_chat_id:
+            message_dict["telegram_chat_id"] = str(telegram_chat_id)
 
         # Track message ID for deduplication (v0.20.0)
         self.message_ids.add(message_id)
@@ -2037,6 +2677,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 timestamp=timestamp,
                 content=content,
                 tool_calls=tool_calls,
+                mention_depth=mention_depth,
             )
             # The value the preimage actually covers under v2. Stored, because a
             # peer receives this and never the calls themselves (ADR-042).
@@ -2051,7 +2692,43 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 # verifier's recomputation, and be rejected as tampered.
                 message_dict["preimage_version"] = PREIMAGE_VERSION
 
+        # The verdict of the stored record, set after both hashes on purpose:
+        # `chain_hash_for` reads six named fields and `message_content_hash`
+        # named arguments, so this key enters neither wherever it sits — and a
+        # mark inside either would re-hash every record the day it appeared,
+        # breaking the chain on this disk and the signature on every peer's.
+        # Like the verdict the live path broadcasts, it is this node's
+        # judgement of the record, never a fact the author signed; unlike the
+        # broadcast, it survives to the next load. A peer's record keeps only
+        # what the caller checked — guessing "own" here is how a foreign
+        # record would read as this node's.
+        if verification is not None:
+            message_dict["verification"] = verification
+        elif signature_fields is None:
+            message_dict["verification"] = "own"
+
+        # The writer's kind, set after both hashes on purpose, like the verdict
+        # above: `chain_hash_for` reads six named fields and
+        # `message_content_hash` named arguments, so this key enters neither
+        # wherever it sits. Decided once here, at arrival, and never from the
+        # registrations later — and never exported (export_history ships
+        # neither this node's labels nor anything else unsigned).
+        if author_kind is not None:
+            message_dict["author_kind"] = author_kind
+
+        if speed_summary:
+            message_dict["speed_summary"] = dict(speed_summary)
+        if stop_notes:
+            message_dict["stop_notes"] = [dict(n) for n in stop_notes if isinstance(n, dict)]
+        if unbacked_claim:
+            message_dict["unbacked_claim"] = {k: list(v) for k, v in dict(unbacked_claim).items()
+                                              if k in ("claims", "traces")}
+
         self.message_history.append(message_dict)
+
+        if turn_end:
+            # A stop, a failure or a refusal says nothing about the conversation.
+            return
 
         # Also add to knowledge extraction buffers (v0.13.2 fix for voice messages)
         # Map role to sender info (use different variable names to avoid shadowing)
@@ -2077,6 +2754,47 @@ PARTICIPANTS' CULTURAL CONTEXTS:
 
         self.message_buffer.append(message_obj)
         self.full_conversation.append(message_obj)
+
+    def rollback_unsaved_message(
+        self, message_id: str, *, previous_dirty: Optional[bool] = None
+    ) -> bool:
+        """Remove an in-memory message whose history save did not succeed.
+
+        Undoes the in-memory mutations performed by `on_message` / `add_message`
+        for `message_id` (`message_ids`, `message_history`, `message_buffer`,
+        `full_conversation`, and optionally `_history_dirty`) so an in-session
+        retry after storage recovers is not dropped as a duplicate or treated
+        as an already-held record.
+
+        Returns True if any state for `message_id` was removed.
+        """
+        if not message_id:
+            return False
+        removed = False
+        if message_id in self.message_ids:
+            self.message_ids.discard(message_id)
+            removed = True
+        before_hist = len(self.message_history)
+        self.message_history = [
+            m for m in self.message_history if m.get("id") != message_id
+        ]
+        if len(self.message_history) != before_hist:
+            removed = True
+        before_buf = len(self.message_buffer)
+        self.message_buffer = [
+            m for m in self.message_buffer if getattr(m, "message_id", None) != message_id
+        ]
+        if len(self.message_buffer) != before_buf:
+            removed = True
+        before_full = len(self.full_conversation)
+        self.full_conversation = [
+            m for m in self.full_conversation if getattr(m, "message_id", None) != message_id
+        ]
+        if len(self.full_conversation) != before_full:
+            removed = True
+        if removed and previous_dirty is not None:
+            self._history_dirty = previous_dirty
+        return removed
 
     def get_message_history(self) -> List[Dict[str, str]]:
         """Get the full conversation history
@@ -2105,6 +2823,10 @@ PARTICIPANTS' CULTURAL CONTEXTS:
 
         from dpc_protocol.commit_integrity import CommitSigner
 
+        # The file descriptions by this author, kept `unverified` until now,
+        # are checked in the same pass (ADR-047 phase 1).
+        files_changed = self.reverify_file_descriptions(node_id)
+
         changed = 0
         for msg in self.message_history:
             if msg.get("signer_node_id") != node_id:
@@ -2124,17 +2846,54 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 msg["verification"] = verdict
                 changed += 1
 
-        if changed:
+        if changed or files_changed:
             self._history_dirty = True
             self.save_history()
+        if changed:
             logger.info(
                 "Monitor %s: re-verified %d message(s) from %s",
                 self.conversation_id, changed, str(node_id)[:20],
             )
         return changed
 
+    def reverify_file_descriptions(self, node_id: str) -> int:
+        """Re-check the file descriptions this author signed, now that its certificate is here.
+
+        A description that arrived before its author's certificate was kept
+        `unverified`, and nothing looked at it again: one planted by a member
+        under the author's name stayed on the record for good (found in review
+        by a fresh subagent, 2026-11-20). Now one that verifies is marked so,
+        and one that does not is dropped from the attachment. Does not save:
+        `reverify_author` does. Returns how many attachments changed.
+        """
+        from .signing import FILE_REJECTED, FILE_UNVERIFIED, FILE_VERIFIED
+
+        changed = 0
+        for msg in self.message_history:
+            for att in msg.get("attachments") or ():
+                if not isinstance(att, dict):
+                    continue
+                description = att.get("file_description")
+                if not isinstance(description, dict) or description.get("sender_node_id") != node_id:
+                    continue
+                if att.get("file_verdict") == FILE_VERIFIED:
+                    continue
+                verdict = self._file_description_verdict(description)
+                if verdict == FILE_VERIFIED:
+                    att["file_verdict"] = FILE_VERIFIED
+                    changed += 1
+                elif verdict == FILE_REJECTED:
+                    att.pop("file_description", None)
+                    if att.get("file_verdict") == FILE_UNVERIFIED:
+                        att.pop("file_verdict", None)
+                    logger.warning("Monitor %s: dropped a file description of record %s that "
+                                   "does not hold now that %s's certificate is here",
+                                   self.conversation_id, msg.get("id"), str(node_id)[:20])
+                    changed += 1
+        return changed
+
     def clear_before(self, boundary: str) -> int:
-        """Drop messages older than a session boundary, keep the rest.
+        """Archive messages older than a session boundary, keep the rest live.
 
         A reset agreed while this node was away arrives as a fact rather than a
         command (`session_started_at`, ADR-038 Q3), and the node applies it to
@@ -2142,17 +2901,32 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         written *after* the boundary are part of the new session and throwing
         them away would turn a late arrival into a second reset.
 
-        Returns how many were dropped, so the caller can stay quiet when the
-        answer is none.
+        Returns how many left the live history, so the caller can stay quiet
+        when the answer is none. They are archived first; a failed archive
+        cancels the trim, so a wrong marker hides messages but cannot destroy them.
         """
         if not boundary:
             return 0
 
-        kept = [m for m in self.message_history if (m.get("timestamp") or "") >= boundary]
-        dropped = len(self.message_history) - len(kept)
+        # Moments, not strings: a record with no readable timestamp stays live and
+        # `Z` / `+00:00` spellings order by time, as on every other boundary path.
+        kept = [m for m in self.message_history if not is_before_boundary(m, boundary)]
+        cut = [m for m in self.message_history if is_before_boundary(m, boundary)]
+        dropped = len(cut)
         if not dropped:
+            self._advance_live_history_boundary(boundary)
             return 0
 
+        try:
+            archive_path = self._archive_messages(cut, reason="marker")
+        except Exception as e:  # noqa: BLE001 — any failure keeps the history
+            logger.error(
+                "Monitor %s: could not archive the %d message(s) predating %s (%s) — nothing dropped",
+                self.conversation_id, dropped, boundary, e,
+            )
+            return 0
+
+        self._advance_live_history_boundary(boundary)
         self.message_history = kept
         kept_ids = {m.get("id") for m in kept}
         self.full_conversation = [
@@ -2165,10 +2939,142 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         self._history_dirty = True
         self.save_history()
         logger.info(
-            "Monitor %s: dropped %d message(s) predating %s",
+            "Monitor %s: moved %d message(s) predating %s (%s .. %s) to the archive at %s",
             self.conversation_id, dropped, boundary,
+            cut[0].get("timestamp"), cut[-1].get("timestamp"), archive_path or "nowhere: history not persisted",
         )
         return dropped
+
+    @property
+    def live_history_boundary(self) -> Optional[str]:
+        """This node's own boundary: it keeps no live history older than this.
+
+        Stored in the conversation's settings file, not in history.json (which a
+        reset deletes) and not in the group record (which `apply_sync` replaces).
+        """
+        value = self._load_conversation_settings().get(LIVE_HISTORY_BOUNDARY_KEY)
+        return value if parse_moment(value) is not None else None
+
+    def _advance_live_history_boundary(self, moment: str) -> bool:
+        """Move the boundary forward to `moment`; never back. True when it moved.
+
+        Every path that clears this conversation comes through here, so the KV
+        snapshots of it are deleted first, whether or not the boundary moves
+        (ADR-044, KV snapshots amendment, point 7). A clear never fails on it."""
+        try:
+            kv_snapshots.forget_conversation(self.conversation_id)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Monitor %s: KV snapshots of the cleared conversation not forgotten: %s",
+                           self.conversation_id, e)
+        new = parse_moment(moment)
+        if new is None or not self.persist_history:
+            return False
+        # A folder is not created just to hold a boundary: with nothing stored
+        # there is nothing a boundary could keep out.
+        if not self._get_settings_path().parent.exists():
+            return False
+        current = parse_moment(self.live_history_boundary)
+        if current is not None and current >= new:
+            return False
+        settings = self._load_conversation_settings()
+        settings[LIVE_HISTORY_BOUNDARY_KEY] = new.astimezone(timezone.utc).isoformat()
+        if not self._save_conversation_settings(settings):
+            return False
+        logger.info(
+            "Monitor %s: live-history boundary moved to %s",
+            self.conversation_id, settings[LIVE_HISTORY_BOUNDARY_KEY],
+        )
+        return True
+
+    def _archived_keys(self) -> Set[str]:
+        """Ids and content hashes of every record in this conversation's archive."""
+        keys: Set[str] = set()
+        archive_dir = self._get_history_path().parent / "archive"
+        if not archive_dir.exists():
+            return keys
+        for path in archive_dir.rglob("*_session.json"):
+            for msg in _read_messages(path):
+                if msg.get("id"):
+                    keys.add("id:" + str(msg["id"]))
+                if msg.get("content_hash"):
+                    keys.add("hash:" + str(msg["content_hash"]))
+        return keys
+
+    def _archive_older_arrivals(self, records: List[Dict[str, Any]]) -> int:
+        """Archive arrivals older than the boundary, skipping any already archived.
+
+        Without the skip every reconnect that carried older records would write
+        the same ones into a new archive file.
+        """
+        seen = self._archived_keys()
+        fresh = []
+        for msg in records:
+            keys = {k for k in ("id:" + str(msg.get("id") or ""),
+                                "hash:" + str(msg.get("content_hash") or ""))
+                    if not k.endswith(":")}
+            if keys & seen:
+                continue
+            seen |= keys
+            fresh.append(msg)
+        if not fresh:
+            return 0
+        try:
+            self._archive_messages(fresh, reason="before_boundary")
+        except Exception as e:  # noqa: BLE001
+            logger.error(
+                "Monitor %s: could not archive %d record(s) older than the boundary: %s",
+                self.conversation_id, len(fresh), e,
+            )
+            return 0
+        return len(fresh)
+
+    def _archive_messages(self, messages: List[Dict[str, Any]], reason: str) -> Optional[Path]:
+        """Write exactly these messages to archive/ as one session file.
+
+        Unlike `_archive_current_session` this raises instead of logging, so a
+        caller about to delete can refuse to, and it archives the span it is
+        given rather than the whole file. Returns None when this conversation
+        does not persist history — there is nothing on disk to protect.
+        """
+        if not self.persist_history:
+            return None
+
+        import os
+        import tempfile
+
+        path = self._get_history_path()
+        now = datetime.now(timezone.utc)
+        archive_dir = path.parent / "archive" / now.strftime("%Y") / now.strftime("%m")
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        stem = f"{now.strftime('%Y-%m-%dT%H-%M-%S')}_{reason}"
+        archive_path = archive_dir / f"{stem}_session.json"
+        n = 1
+        while archive_path.exists():
+            archive_path = archive_dir / f"{stem}-{n}_session.json"
+            n += 1
+
+        data = {
+            "conversation_id": self.conversation_id,
+            "version": 1,
+            "archived_at": now.isoformat(),
+            "session_reason": reason,
+            "message_count": len(messages),
+            "messages": messages,
+        }
+        fd, tmp = tempfile.mkstemp(dir=archive_dir, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(tmp, archive_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+        self._generate_session_digest(data, archive_path)
+        return archive_path
 
     def window_content_hashes(self, messages: List[Any]) -> List[str]:
         """The `content_hash` of every message an extraction read.
@@ -2257,6 +3163,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             content=record.get("content") or "",
             tool_calls=record.get("tool_calls"),
             tool_calls_digest=record.get("tool_calls_digest"),
+            mention_depth=record.get("mention_depth"),
             version=version,
         )
 
@@ -2318,11 +3225,16 @@ PARTICIPANTS' CULTURAL CONTEXTS:
 
             archive_path = archive_dir / f"{ts}_{reason}_session.json"
 
-            # Read current file content and inject archive metadata
+            # Read current file content, redact secrets on the archived copy,
+            # and inject archive metadata (live history.json stays untouched).
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
+            _redact_archived_session_data(data)
             data["archived_at"] = datetime.now(timezone.utc).isoformat()
             data["session_reason"] = reason
+            group = self._group_at_archive(path.parent)
+            if group is not None:
+                data["group"] = group
 
             with open(archive_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
@@ -2350,6 +3262,32 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         except Exception as e:
             logger.warning(f"Failed to archive session for {self.conversation_id}: {e}")
             return 0
+
+    def _group_at_archive(self, conversation_dir: Path) -> Optional[Dict[str, Any]]:
+        """`group_id`, `members` and `version` of this group as its metadata says now.
+
+        Written into the session archive under `group`, so a later reader knows who
+        witnessed the session (ARCHIVE-GROUP-ACCESS; Mike's call, 2026-11-09, review by
+        Johnny and Zcode). None for a conversation that is not a group, and None with
+        one log line when the group's metadata cannot be read.
+        """
+        if not str(self.conversation_id).startswith("group-"):
+            return None
+        try:
+            with open(conversation_dir / "metadata.json", encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError) as e:
+            logger.warning("Archive of %s records no group: its metadata.json could not be read (%s)",
+                           self.conversation_id, e)
+            return None
+        members = meta.get("members") if isinstance(meta, dict) else None
+        if (not isinstance(meta, dict) or meta.get("group_id") != self.conversation_id
+                or not isinstance(members, list)):
+            logger.warning("Archive of %s records no group: its metadata.json does not describe "
+                           "this group with a member list", self.conversation_id)
+            return None
+        return {"group_id": meta["group_id"], "members": list(members),
+                "version": meta.get("version", 1)}
 
     def _generate_session_digest(self, session_data: Dict[str, Any], archive_path: Path) -> None:
         """Generate an incremental session digest and append to digest.jsonl.
@@ -2382,8 +3320,9 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             tool_durations: Dict[str, list] = {}
             if timestamps and self.conversation_id.startswith("agent_"):
                 try:
+                    from dpc_protocol.paths import dpc_home
                     tools_path = (
-                        Path.home() / ".dpc" / "agents"
+                        dpc_home() / "agents"
                         / self.conversation_id / "logs" / "tools.jsonl"
                     )
                     if tools_path.exists():
@@ -2455,6 +3394,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         """
         # Archive before wiping
         archive_count = self._archive_current_session(reason="reset", max_sessions=max_sessions) if preserve else 0
+        # Without it the next reconnect merges the dropped records straight back.
+        self._advance_live_history_boundary(datetime.now(timezone.utc).isoformat())
 
         self.message_history = []
         self.message_ids = set()
@@ -2480,14 +3421,25 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             except Exception as e:
                 logger.error(f"Failed to delete history file {path}: {e}")
 
+        self._archive_rejected_rows("reset")
         return archive_count
 
-    def _remap_attachment_paths(self, attachments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _remap_attachment_paths(self, attachments: List[Dict[str, Any]],
+                                record: Optional[Dict[str, Any]] = None,
+                                descriptions: bool = True) -> List[Dict[str, Any]]:
         """Remap file paths in attachments from peer's filesystem to local filesystem.
+
+        Also, for an attachment that arrives with a record (`record`), what
+        ADR-047 phase 1 keeps local: `file_verdict` is the sender's verdict, so
+        it is dropped and computed again on use; a `file_description` is kept
+        only when it is the record's (`description_fits_record`, the author
+        alone in a one-to-one chat) and its signature does not fail here.
+        `descriptions=False` leaves both to the caller.
 
         When importing chat history, voice/file attachments may have file_path
         that points to the peer's filesystem (e.g., C:\\Users\\...\\file.webm on Windows).
-        This method checks if the file exists locally and remaps the path.
+        A path is kept only when it is a file inside this conversation's own
+        `files` folder; any other is looked up there by name.
 
         Args:
             attachments: List of attachment dicts (may contain file_path)
@@ -2502,13 +3454,35 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         # Resolved from the bare id, this looked in a folder that did not exist
         # and left every synced screenshot pointing at the sender's disk.
         conv_dir = self._get_conversation_dir()
-        subdirs = (conv_dir / "files" / "screenshots", conv_dir / "files")
+        files_dirs = [conv_dir / "files"]
+        for extra in conversation_paths.store_files_dirs(conv_dir.parent, self.conversation_id):
+            if extra not in files_dirs:
+                files_dirs.append(extra)
+        subdirs = [d for fd in files_dirs for d in (fd / "screenshots", fd)]
 
         remapped = []
         for attachment in attachments:
+            if not isinstance(attachment, dict):
+                remapped.append(attachment)
+                continue
             att = dict(attachment)
+            if descriptions:
+                att.pop("file_verdict", None)
+                if "file_description" in att and not self._keeps_file_description(
+                        att["file_description"], record):
+                    logger.warning("Dropped a file description that is not record %s's",
+                                   (record or {}).get("id"))
+                    att.pop("file_description", None)
             peer_path = att.get("file_path") or ""
-            if peer_path and Path(peer_path).exists():
+            # Ours only inside this conversation's own `files` folder, symlinks
+            # followed (card A-SYNCED-ATTACHMENT-PATH-CAN-MAKE-THIS-NODE-SERVE-
+            # ANY-FILE-ON-ITS-DISK). Existing was the test, so a member's record
+            # naming `~/.dpc/node.key` was kept as this node's file, offered to
+            # whoever asked (FILE_REQUEST) and opened by the UI. A file this
+            # node wrote outside the store (a one-to-one file sent from where it
+            # lay) is found below in the files this node sent (`sent_files`,
+            # option B of the card), never by the path the record carries.
+            if peer_path and conversation_paths.is_file_inside(peer_path, files_dirs):
                 remapped.append(att)  # already ours
                 continue
             names = []
@@ -2516,15 +3490,48 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 names.append(os.path.basename(str(peer_path).replace("\\", "/")))
             if att.get("filename") and att["filename"] not in names:
                 names.append(att["filename"])
+            # Held to the same folders: a `filename` of `../../node.key`, or an
+            # absolute one that discards the folder it is joined to, finds
+            # nothing.
             local = next(
-                (d / n for n in names for d in subdirs if n and (d / n).is_file()), None
+                (d / n for n in names for d in subdirs
+                 if n and conversation_paths.is_file_inside(d / n, files_dirs)),
+                None,
             )
+            sent = self._sent_file_path(att, record) if local is None else None
             if local is not None:
                 att["file_path"] = str(local)
                 logger.debug(f"Remapped attachment path: {peer_path or '<none>'} -> {local}")
+            elif sent is not None:
+                # This node's own record of a file it sent from outside the
+                # chat's folder: the path this node noted when it sent the file
+                # in this chat, while the file is there with its size. The
+                # record's own path is not used, whatever it names.
+                att["file_path"] = str(sent)
+                logger.info("Attachment %s of this node's record %s is the file it sent from %s",
+                            names[0] if names else "?", (record or {}).get("id"), sent)
+            elif peer_path and _names_a_file_here(peer_path):
+                # A file on this disk outside the conversation's files: never
+                # this record's. It is pointed at where the file would land
+                # here, so the record still reads "not on this node" and can be
+                # asked for (FILE_REQUEST). A name that cannot be one, or one
+                # whose place holds something the check above refused (a link
+                # out of the folder), drops the path.
+                name = next((n for n in names if _plain_file_name(n)), "")
+                landing = conv_dir / "files" / name if name else None
+                if landing is not None and not _names_a_file_here(landing):
+                    att["file_path"] = str(landing)
+                else:
+                    att.pop("file_path", None)
+                logger.warning(
+                    "Attachment %s of record %s named a file on this disk outside %s; "
+                    "the path is not kept",
+                    name or "?", (record or {}).get("id"), conv_dir,
+                )
             elif peer_path:
                 # Kept as it came: the UI falls back to the thumbnail, and the
-                # transfer that brings the file may still be on its way.
+                # transfer that brings the file may still be on its way. Being
+                # no file here, it is neither served nor opened.
                 logger.warning(
                     "Attachment %s not found locally under %s; keeping the sender's path",
                     names[0] if names else "?", conv_dir,
@@ -2533,10 +3540,26 @@ PARTICIPANTS' CULTURAL CONTEXTS:
 
         return remapped
 
+    def _sent_file_path(self, attachment: Dict[str, Any],
+                        record: Optional[Dict[str, Any]]) -> Optional[Path]:
+        """Where this node's own file lies, when `record` is this node's and it sent the file here.
+
+        Asked only for a record whose author is this node (`_local_node_id`),
+        and answered from `sent_files` for this conversation alone: a record by
+        anyone else, or naming a file sent in another chat, finds nothing.
+        """
+        from . import sent_files
+
+        me = self._local_node_id()
+        if not me or not isinstance(record, dict) or record.get("sender_node_id") != me:
+            return None
+        return sent_files.sent_file_path(self.conversation_id, attachment)
+
     def export_history(
         self,
         authors: Optional[List[str]] = None,
         content_hashes: Optional[List[str]] = None,
+        since: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Export conversation history for syncing with peer
 
@@ -2557,6 +3580,9 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 whose history lacks messages of a proposal's extraction window
                 asks for those and nothing else. Takes precedence over
                 `authors`; an empty list exports nothing, as above.
+            since: the pair's window. Records dated before it are not
+                exported: the asker would only archive them. `None` exports
+                every date, which is what a peer predating the field gets.
 
         Returns:
             List of message dicts with 'role', 'content', 'timestamp', 'attachments'
@@ -2570,6 +3596,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 if (msg.get("content_hash") or "") not in wanted_hashes:
                     continue
             elif wanted is not None and (msg.get("sender_node_id") or "") not in wanted:
+                continue
+            if since and is_before_boundary(msg, since):
                 continue
             # A note this node wrote about a peer's file is attributed to that
             # peer and signed by us, so every other node refuses it on arrival —
@@ -2591,7 +3619,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             if msg.get("timestamp"):
                 exported_msg["timestamp"] = msg["timestamp"]
             if "attachments" in msg:
-                exported_msg["attachments"] = msg["attachments"]
+                exported_msg["attachments"] = self._exported_attachments(msg["attachments"])
             # msg_index and chain_hash are the integrity pair. Dropping them
             # did more than hide the numbering: the receiver's loader mints a
             # hash for any message that arrives without one and then reports
@@ -2613,7 +3641,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             # them, so a v1 record that has any is unverifiable on the far side
             # either way — the eleven this pair already carries.
             for field in ("sender_node_id", "sender_name", "sender_type", "agent_owner",
-                          "isAgent"):
+                          "isAgent", "mention_depth"):
                 if field in msg:
                     exported_msg[field] = msg[field]
             # Signature fields travel only when they were made over the current
@@ -2645,7 +3673,70 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             )
         return exported
 
-    def import_history(self, messages: List[Dict[str, Any]]):
+    def _file_description_verdict(self, description: Any) -> str:
+        """This node's verdict, now, on a file description held in this conversation."""
+        from .signing import file_conversation_id, file_description_verdict
+
+        group_id = self.conversation_id if str(self.conversation_id).startswith("group-") else None
+        author = description.get("sender_node_id") if isinstance(description, dict) else None
+        conversation = file_conversation_id(
+            group_id=group_id, my_node_id=self._local_node_id(),
+            peer_node_id=None if group_id else self.conversation_id, author=author)
+        return file_description_verdict(description, conversation)
+
+    def _exported_attachments(self, attachments: Any) -> Any:
+        """The attachments as they travel: a `file_description` only when it verifies here,
+        and never a take's `music` block.
+
+        One kept `unverified` (it came before its author's certificate, or with
+        a synced record) may be junk under the author's name; exported, it
+        would spread to every member that syncs from this one (found in review
+        by a fresh subagent, 2026-11-20). A stored `verified` stands: a node id
+        is its key's hash. One found verified here is marked so on the record
+        (a local field, unsaved until the next save), so the next export does
+        not check it again; nothing else on the record changes.
+        """
+        from .signing import FILE_VERIFIED
+
+        if not isinstance(attachments, list):
+            return attachments
+        out = []
+        for att in attachments:
+            if (isinstance(att, dict) and "file_description" in att
+                    and att.get("file_verdict") != FILE_VERIFIED):
+                if self._file_description_verdict(att["file_description"]) == FILE_VERIFIED:
+                    att["file_verdict"] = FILE_VERIFIED
+                else:
+                    att = {k: v for k, v in att.items() if k != "file_description"}
+            if isinstance(att, dict) and "music" in att:
+                # A take's block names this node's music library entry (ADR-051 D50 G); a
+                # peer has no such entry, so its copy plays as a plain audio file.
+                att = {k: v for k, v in att.items() if k != "music"}
+            out.append(att)
+        return out
+
+    def _keeps_file_description(self, description: Any, record: Optional[Dict[str, Any]]) -> bool:
+        """Whether an arriving record's attachment may keep this `file_description`.
+
+        Kept when it is the record's and does not fail here, `unverified`
+        included: it binds nothing until it verifies (`FileRequests.offer_mismatch`),
+        it is not re-served or exported until then, and once the author's
+        certificate is here `reverify_file_descriptions` marks it or drops it.
+        """
+        from .signing import FILE_REJECTED
+
+        if record is None or not isinstance(description, dict):
+            return False
+        group_id = self.conversation_id if str(self.conversation_id).startswith("group-") else None
+        if group_id:
+            if not description_fits_record(description, record):
+                return False
+        elif description.get("sender_node_id") != record.get("sender_node_id"):
+            return False
+        return self._file_description_verdict(description) != FILE_REJECTED
+
+    def import_history(self, messages: List[Dict[str, Any]],
+                       *, transport_node_id: Optional[str] = None):
         """Import conversation history received from peer
 
         Replaces current history with received messages.
@@ -2653,7 +3744,19 @@ PARTICIPANTS' CULTURAL CONTEXTS:
 
         Args:
             messages: List of message dicts from export_history()
+            transport_node_id: The node that handed the batch over, named by
+                the refused records this import keeps (the sender of the
+                answer, as the merge route names it)
+
+        Each record the checks refuse is also kept in the rejected-records
+        store (arrived `sync`) in ONE write, and the rows are left in
+        `last_import_recorded` for the caller to tell the UI. A wholly refused
+        import leaves its rows too. There is no «not news twice» on this route
+        (a merge makes no row for a refused copy of a record this node holds):
+        an import REPLACES the history, so that copy is about to leave it with
+        the rest, and the row is the only trace it was here and was refused.
         """
+        self.last_import_recorded: List[Dict[str, Any]] = []
         if not messages:
             logger.info("No messages to import")
             return
@@ -2665,13 +3768,24 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         # peer cannot empty a conversation by answering with records that fail.
         accepted = []
         refused = 0
+        refused_rows: List[Dict[str, Any]] = []
         for msg in messages:
-            checked, verdict = self._verify_incoming(msg)
+            refusal: Dict[str, Any] = {}
+            checked, verdict = self._verify_incoming(msg, refusal)
             if checked is None:
                 logger.warning("Rejected imported message %s: %s", msg.get("id", "?"), verdict)
                 refused += 1
+                # No «not news twice» here: this route replaces the history,
+                # so a refused copy of a record this node holds is about to
+                # leave it — the row is the only trace that it was here.
+                refused_rows.append(self._rejected_row(msg, refusal, transport_node_id))
                 continue
             accepted.append(checked)
+
+        # Kept before the all-refused return, so an import where nothing
+        # passed still leaves its rows; one record_many, so a batch of N
+        # refusals costs one write of the live file.
+        self.last_import_recorded = self._keep_rejected_many(refused_rows)
 
         if not accepted:
             logger.error(
@@ -2682,6 +3796,22 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         if refused:
             logger.warning("Import refused %d of %d records", refused, len(messages))
 
+        # The replacing path obeys the boundary too, or a node that reset
+        # alone gets its old history back whole on the next reconnect.
+        boundary = self.live_history_boundary
+        if boundary:
+            older = [m for m in accepted if is_before_boundary(m, boundary)]
+            if older:
+                accepted = [m for m in accepted if not is_before_boundary(m, boundary)]
+                archived = self._archive_older_arrivals(older)
+                logger.info(
+                    "Import into %s: %d record(s) older than the boundary %s kept out of "
+                    "the live history (%d newly archived)",
+                    self.conversation_id, len(older), boundary, archived,
+                )
+                if not accepted:
+                    return
+
         # Replace all three message stores (v0.14.0 fix)
         self.message_history = []
         self.message_buffer = []
@@ -2690,15 +3820,20 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         import uuid
 
         for msg in accepted:
-            # 1. Add to message_history preserving all sender metadata
+            # 1. Add to message_history preserving all sender metadata. The
+            # role is the reader's, not the record's (outside the signature):
+            # the peer's note of a file this node sent reads `assistant` there,
+            # and kept as it came this node's own record was drawn as a
+            # peer's (Mike #357, 2026-12-13).
+            msg = dict(msg, role=self._imported_role(msg))
             imported_msg = {
-                "role": msg.get("role", "user"),
+                "role": msg["role"],
                 "content": msg.get("content", "")
             }
             for field in ("sender_name", "sender_node_id", "sender_type", "agent_owner",
                           "timestamp", "id", "isAgent",
                           "content_hash", "signature", "signer_node_id",
-                          "preimage_version", "verification"):
+                          "preimage_version", "verification", "mention_depth"):
                 if field in msg:
                     imported_msg[field] = msg[field]
             # The digest is what v2 signs, so it has to survive an import or the
@@ -2712,7 +3847,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             # msg_index and chain_hash are this node's, not the sender's.
             imported_msg = self._chain_locally(imported_msg)
             if "attachments" in msg:
-                imported_msg["attachments"] = self._remap_attachment_paths(msg["attachments"])
+                imported_msg["attachments"] = self._remap_attachment_paths(msg["attachments"], msg)
             self.message_history.append(imported_msg)
 
             # 2. Also create Message objects for extraction buffers
@@ -2726,6 +3861,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             ) if msg.get("role") == "user" else msg.get("sender_name") or (
                 self.participants[1]["name"] if len(self.participants) > 1 else "Peer"
             )
+
+            sender_name = self._buffer_sender_name(sender_name, sender_node_id)
 
             # Create Message object (same as add_message() does)
             message_obj = Message(
@@ -2755,6 +3892,25 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         # restart in between lost every restored record (41, 2026-09-06).
         self._history_dirty = True
         self.save_history()
+
+    def _imported_role(self, msg: Dict[str, Any]) -> str:
+        """The role an imported one-to-one record takes on this node.
+
+        A record whose author is this node's person is `user` here, whatever
+        role the exporting node gave it: there it was a peer's message, and a
+        received file's note is written `assistant` (`_finalize_download`).
+        Everything else keeps its role, an agent's post among it, and so does
+        every record of a group, whose roles are derived per reader elsewhere.
+        """
+        role = msg.get("role", "user")
+        if str(self.conversation_id).startswith("group-"):
+            return role
+        if msg.get("sender_type") == "agent" or msg.get("agent_owner") or msg.get("isAgent"):
+            return role
+        me = self._local_node_id()
+        if me and msg.get("sender_node_id") == me:
+            return "user"
+        return role
 
     # Phase 7: Peer context cache management methods
     def cache_peer_context(self, node_id: str, context: Any, device_context: dict = None):
@@ -2839,7 +3995,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             Path to ~/.dpc/conversations/{conversation_id}-{slug}/ or
             ~/.dpc/conversations/{conversation_id}/ — created by the caller.
         """
-        base = Path.home() / ".dpc" / "conversations"
+        from dpc_protocol.paths import dpc_home
+        base = dpc_home() / "conversations"
         chosen = conversation_paths.resolve_store_dir(
             base, self.conversation_id, self.display_name
         )
@@ -2861,7 +4018,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         split can also be created by a peer's node on a version that still has
         the old resolver.
         """
-        base = Path.home() / ".dpc" / "conversations"
+        from dpc_protocol.paths import dpc_home
+        base = dpc_home() / "conversations"
         try:
             summary = consolidate_conversation_stores(
                 base, self.conversation_id, self.display_name
@@ -2896,10 +4054,9 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         """Check if this conversation should persist history by default.
 
         Returns:
-            True for groups, agents, and Discord per-user conversations
+            True for groups, agents, Discord per-user conversations and AI chats
         """
-        cid = self.conversation_id
-        return cid.startswith("group-") or cid.startswith("agent_") or cid.startswith("discord-")
+        return persisted_by_default(self.conversation_id)
 
     def _load_conversation_settings(self) -> Dict[str, Any]:
         """Load per-conversation settings from disk.
@@ -2910,7 +4067,10 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         settings_path = self._get_settings_path()
         defaults = {
             "conversation_id": self.conversation_id,
-            "conversation_type": "group" if self._is_group_conversation() else "p2p",
+            "conversation_type": (
+                "ai" if self.conversation_id.startswith("ai_")
+                else "group" if self._is_group_conversation() else "p2p"
+            ),
             "persist_history": self._is_group_conversation(),  # Groups persist by default, P2P don't
             "created_at": datetime.now(timezone.utc).isoformat(),
             "peer_display_name": None
@@ -2994,7 +4154,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         )
         return "sha256:" + hashlib.sha256(data.encode()).hexdigest()[:16]
 
-    def history_digest(self) -> Dict[str, Any]:
+    def history_digest(self, since: Optional[str] = None) -> Dict[str, Any]:
         """What this node holds, in a form two nodes can compare.
 
         Per author, a count and a digest over the sorted `content_hash` values
@@ -3021,7 +4181,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         Notes this node wrote about a peer's files are left out, the same ones
         `export_history` holds back — see `is_local_file_note`.
         """
-        return digest_for(self.message_history, self._local_node_id())
+        return digest_for(self.message_history, self._local_node_id(), since=since)
 
     def authors_that_differ(self, remote_digest: Dict[str, Any]) -> List[str]:
         """Which authors the two sides disagree about; empty means agreement."""
@@ -3058,7 +4218,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
     @staticmethod
     def peek_group_messages(conversation_id: str) -> List[Dict[str, Any]]:
         """A group's stored messages, straight from disk, without a monitor."""
-        base = Path.home() / ".dpc" / "conversations"
+        from dpc_protocol.paths import dpc_home
+        base = dpc_home() / "conversations"
         path = conversation_paths.resolve_store_dir(base, conversation_id) / "history.json"
         if not path.exists():
             return []
@@ -3079,6 +4240,15 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         Returns:
             True if saved successfully (or skipped due to settings), False on error
         """
+        if self._history_unreadable:
+            logger.error("Not saving %s over a history file that could not be read",
+                         self.conversation_id)
+            return False
+        if self.deleted:
+            logger.info("Not saving %s: the conversation was deleted while this was in flight",
+                        self.conversation_id)
+            return True
+
         # Check if history should be persisted for this conversation
         if not self.persist_history:
             logger.debug(f"Skipping history save for {self.conversation_id} (persist_history=False)")
@@ -3104,8 +4274,10 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 "messages": self.message_history
             }
 
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            # Replaced in one step: a crash mid-write used to leave a torn file
+            # that the next load could not parse, and the save after that wrote
+            # an empty history over it.
+            atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False))
 
             self._history_dirty = False
             logger.info(f"Saved {len(self.message_history)} messages to {path}")
@@ -3114,8 +4286,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             last_hash = self.message_history[-1].get("chain_hash", "") if self.message_history else ""
             meta_path = path.parent / ".chain_meta.json"
             try:
-                json.dump({"msg_count": len(self.message_history), "last_chain_hash": last_hash},
-                          open(meta_path, "w", encoding="utf-8"))
+                atomic_write_text(meta_path, json.dumps(
+                    {"msg_count": len(self.message_history), "last_chain_hash": last_hash}))
             except Exception:
                 pass  # non-critical
 
@@ -3143,7 +4315,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         path = self._get_history_path()
 
         # Check for legacy path (migration support)
-        legacy_path = Path.home() / ".dpc" / "groups" / f"{self.conversation_id}_history.json"
+        from dpc_protocol.paths import dpc_home
+        legacy_path = dpc_home() / "groups" / f"{self.conversation_id}_history.json"
         if not path.exists() and legacy_path.exists():
             logger.info(f"Migrating history from legacy path: {legacy_path}")
             try:
@@ -3163,7 +4336,29 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict) or not isinstance(data.get("messages", []), list):
+                raise ValueError("not a history document")
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
+            # Unparseable is not empty. Left in place, the next save would write
+            # this monitor's empty history over it; moved aside, it can still be
+            # repaired by hand.
+            aside = path.with_name(
+                f"{path.name}.corrupt-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}"
+            )
+            try:
+                path.rename(aside)
+                logger.warning("Unreadable history for %s (%s) moved aside to %s; starting empty",
+                               self.conversation_id, e, aside)
+            except OSError as move_error:
+                logger.error("Unreadable history for %s (%s) and could not move it aside: %s; "
+                             "not saving over it", self.conversation_id, e, move_error)
+                self._history_unreadable = True
+            return False
+        except OSError as e:
+            logger.error(f"Failed to read history from {path}: {e}")
+            return False
 
+        try:
             messages = data.get("messages", [])
 
             # Backfill msg_index + verify chain_hash (MSG-CHAIN, S105)
@@ -3254,7 +4449,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             token_stats = data.get("token_stats", {})
             if token_stats:
                 self.current_token_count = token_stats.get("current_token_count", self.current_token_count)
-                self.token_limit = token_stats.get("token_limit", self.token_limit)
+                # An explicit null is unknown too, and `.get`'s default covers only an absent key.
+                self.token_limit = token_stats.get("token_limit", self.token_limit) or 0
                 self._tokens_after_last_response = token_stats.get("tokens_after_last_response", 0)
                 self._tokens_after_last_response_at = token_stats.get("tokens_after_last_response_at")
 
@@ -3275,6 +4471,26 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         except Exception as e:
             logger.error(f"Failed to load history from {path}: {e}")
             return False
+
+    def _buffer_sender_name(self, sender_name: Any, sender_node_id: Any) -> Any:
+        """The name an extraction buffer carries for a record's sender.
+
+        "You" is the exporting node's word for its own person; on the buffers it
+        would credit another node's words to "You". Only the buffer copy is
+        renamed: the stored record keeps the name it was signed under
+        (sender_name is inside the preimage). Used by the import and by the
+        rebuild after a restart, so both credit the same name. A record with no
+        node id (or the legacy "local") is this node's own and keeps its name.
+        """
+        if (str(sender_name).strip().lower() == "you"
+                and sender_node_id and sender_node_id != "local"
+                and sender_node_id != self._local_node_id()):
+            return next(
+                (p.get("name") for p in self.participants
+                 if p.get("node_id") == sender_node_id and p.get("name")),
+                sender_node_id,
+            )
+        return sender_name
 
     def rebuild_extraction_buffers_from_history(self) -> int:
         """Rebuild full_conversation and message_buffer from message_history.
@@ -3297,11 +4513,15 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             msg_id = msg.get("id", "")
             if msg_id and msg_id in existing_ids:
                 continue  # already present
+            if msg.get("turn_end"):
+                continue  # kept out of the buffers, as add_message does
             message_obj = Message(
                 message_id=msg_id or str(_uuid.uuid4()),
                 conversation_id=self.conversation_id,
                 sender_node_id=msg.get("sender_node_id", "local"),
-                sender_name=msg.get("sender_name", msg.get("role", "user").capitalize()),
+                sender_name=self._buffer_sender_name(
+                    msg.get("sender_name", msg.get("role", "user").capitalize()),
+                    msg.get("sender_node_id")),
                 text=msg.get("content", ""),
                 timestamp=msg.get("timestamp", datetime.now(timezone.utc).isoformat()),
             )
@@ -3342,15 +4562,10 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         """Whether a record this node cannot check is refused rather than labelled.
 
         Covers both classes the gate calls `legacy`: no signature fields, and a
-        preimage version this node cannot recompute.
+        preimage version this node cannot recompute. The one reader of the
+        setting, `reject_unsigned_is_on`, which the live group path shares.
         """
-        getter = getattr(self.settings, "get_reject_unsigned_history", None)
-        if not callable(getter):
-            return False
-        try:
-            return bool(getter())
-        except Exception:  # noqa: BLE001
-            return False
+        return reject_unsigned_is_on(self.settings)
 
     def _room_candidates(self) -> tuple:
         """The names this conversation can go by, for recomputing a hash.
@@ -3382,9 +4597,25 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         return _local_node_id_from_disk()
 
     def find_file_record(self, sender_node_id: str, filename: str,
-                         size_bytes: Optional[int], file_hash: Optional[str]
+                         size_bytes: Optional[int], file_hash: Optional[str],
+                         message_id: Optional[str] = None,
                          ) -> Optional[Dict[str, Any]]:
-        """The record already holding this file from this sender, if any."""
+        """The record already holding this file from this sender, if any.
+
+        With `message_id` (a group file's, from its offer), only the record of
+        that id holding this file, whoever it names: in a star the file comes
+        from the relay, and the record is the author's own, signed by them. A
+        record of the same bytes under another id is another message — the
+        same file sent twice — and is left alone.
+        """
+        if message_id:
+            for record in self.message_history:
+                if record.get("id") != message_id:
+                    continue
+                if any(attachment_matches(att, filename, size_bytes, file_hash)
+                       for att in record.get("attachments") or ()):
+                    return record
+            return None
         for record in self.message_history:
             if record.get("sender_node_id") != sender_node_id:
                 continue
@@ -3414,7 +4645,12 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         """
         sender = arriving.get("sender_node_id")
         for i, record in enumerate(self.message_history):
-            if record.get("sender_node_id") != sender or not self._is_local_file_note(record):
+            # Same author, or same id: a note for a file that came through a
+            # relay names the relay, and carries the author's message_id.
+            same_id = bool(arriving.get("id")) and record.get("id") == arriving.get("id")
+            if record.get("sender_node_id") != sender and not same_id:
+                continue
+            if not self._is_local_file_note(record):
                 continue
             if not any(
                 attachment_matches(mine, theirs.get("filename"), theirs.get("size_bytes"),
@@ -3429,7 +4665,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 for theirs in arriving.get("attachments") or ():
                     if attachment_matches(mine, theirs.get("filename"), theirs.get("size_bytes"),
                                           theirs.get("hash")):
-                        merge_received_attachment(theirs, mine)
+                        merge_received_attachment(theirs, mine, record=arriving)
             del self.message_history[i]
             self.message_ids.discard(record.get("id"))
             self._local_file_notes.discard(record.get("id"))
@@ -3449,13 +4685,14 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         for att in record.get("attachments") or ():
             if attachment_matches(att, attachment.get("filename"), attachment.get("size_bytes"),
                                   attachment.get("hash")):
-                merge_received_attachment(att, attachment)
+                merge_received_attachment(att, attachment, record=record)
                 self._history_dirty = True
                 self.save_history()
                 return att
         raise ValueError("record holds no attachment matching the transfer")
 
-    def _verify_incoming(self, message: Dict[str, Any]) -> tuple[Optional[Dict[str, Any]], str]:
+    def _verify_incoming(self, message: Dict[str, Any],
+                         refused: Optional[Dict[str, Any]] = None) -> tuple[Optional[Dict[str, Any]], str]:
         """Decide what an arriving record is before it can enter history.
 
         Returns the record to store and its verdict, or `(None, reason)` to
@@ -3474,7 +4711,19 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         the peer handing over a history did not write it — so a legacy record
         keeps a claimed author with nothing behind it, and `reject_unsigned`
         is what closes that.
+
+        `refused`, when the caller passes a dict, is filled at every refusal
+        site with the machine's word for why (`reason`, one of
+        `rejected_records.REASONS`, and `computed_content_hash` at the
+        hash-mismatch site) so the refusal can be kept as a rejected record.
+        The returned reason strings stay as they were; they have readers.
         """
+        def refuse(reason: str, verdict: str, **extra):
+            if refused is not None:
+                refused["reason"] = reason
+                refused.update(extra)
+            return None, verdict
+
         sig = message.get("signature")
         content_hash = message.get("content_hash")
         signer = message.get("signer_node_id")
@@ -3488,7 +4737,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             # labelled, and `reject_unsigned` turns the label into a refusal
             # once the legacy records are gone.
             if self._reject_unsigned():
-                return None, "unsigned, and reject_unsigned is on"
+                return refuse("unsigned", "unsigned, and reject_unsigned is on")
             return dict(message, verification="legacy"), "legacy"
 
         if message.get("preimage_version") not in (PREIMAGE_VERSION, *LEGACY_PREIMAGE_VERSIONS):
@@ -3498,20 +4747,33 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             # treats it. Versions we still know how to build are recomputed
             # rather than waved through (ADR-042).
             if self._reject_unsigned():
-                return None, "preimage %s cannot be recomputed" % message.get("preimage_version")
+                return refuse("unknown_preimage",
+                              "preimage %s cannot be recomputed" % message.get("preimage_version"))
             return dict(message, verification="legacy"), "legacy"
 
         # The hash is recomputed rather than read: a hash taken from the
         # message it describes attests nothing, and the signature over it
         # inherits that. The room name comes from us, never from the message —
         # otherwise a signed message from another room verifies happily here.
-        if not any(
-            content_hash == self._recompute_hash(message, room)
-            for room in self._room_candidates()
-        ):
-            return None, "content does not match its hash"
+        rooms = self._room_candidates()
+        try:
+            recomputed = [self._recompute_hash(message, room) for room in rooms]
+        except UnicodeEncodeError:
+            # A content utf-8 cannot hold cannot be the content the stated
+            # hash was made over — no honest signer could sign it — so it is
+            # refused as a hash mismatch and kept, not raised: an exception
+            # here used to abort the whole merge and leave every record after
+            # the poisoned one unmerged, on every sync. Only this failure is
+            # caught; anything else the recompute raises is a separate matter.
+            return refuse("content_hash_mismatch", "content does not match its hash")
+        if content_hash not in recomputed:
+            extra = {"computed_content_hash": recomputed[0]} if rooms else {}
+            return refuse("content_hash_mismatch", "content does not match its hash", **extra)
         if signer != message.get("sender_node_id"):
-            return None, f"signed by {str(signer)[:20]} but attributed to {str(message.get('sender_node_id'))[:20]}"
+            return refuse(
+                "signer_mismatch",
+                f"signed by {str(signer)[:20]} but attributed to {str(message.get('sender_node_id'))[:20]}",
+            )
 
         try:
             from dpc_protocol.commit_integrity import CommitSigner
@@ -3520,10 +4782,10 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             # Was DEBUG-and-accept, which turned a failed check into a silent
             # pass — the opposite of what verify_signature does with the same
             # exceptions.
-            return None, f"signature check failed: {e}"
+            return refuse("signature_check_failed", f"signature check failed: {e}")
 
         if result is False:
-            return None, f"invalid signature from {str(signer)[:20]}"
+            return refuse("invalid_signature", f"invalid signature from {str(signer)[:20]}")
         if result is None:
             # Cannot check yet — the peer's certificate is not cached. Kept and
             # flagged rather than rejected: on first contact rejecting would be
@@ -3534,7 +4796,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
     def rebuild_message_ids(self):
         self.message_ids = {m.get("id") for m in self.message_history if m.get("id")}
 
-    def add_message_with_id(self, message: Dict[str, Any]) -> bool:
+    def add_message_with_id(self, message: Dict[str, Any]) -> str:
         """Add a message to history with duplicate detection
 
         Unlike add_message(), this method:
@@ -3546,14 +4808,23 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             message: Message dict with 'id', 'role', 'content', etc.
 
         Returns:
-            True if message was added, False if duplicate
+            "added", "duplicate" or "conflict". A known id whose content
+            differs from the held copy (`copies_differ`) is a "conflict":
+            nothing is added and `message_ids` is untouched, because the held
+            copy stands. The answer is a word to be compared to a word, never
+            used as a bool — "duplicate" is truthy.
         """
         msg_id = message.get("id")
 
         # Check for duplicate
         if msg_id and msg_id in self.message_ids:
+            held = next((m for m in self.message_history if m.get("id") == msg_id), None)
+            if held is not None and copies_differ(held, message):
+                logger.debug("Conflicting copy of message %s kept out: the held "
+                             "copy stands", msg_id)
+                return "conflict"
             logger.debug(f"Skipping duplicate message: {msg_id}")
-            return False
+            return "duplicate"
 
         # Track ID
         if msg_id:
@@ -3563,7 +4834,23 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         # not only in import_history: this is the path group sync takes, and
         # it used to store the foreign path as it came.
         if message.get("attachments") and message.get("sender_node_id") != self._local_node_id():
-            message = dict(message, attachments=self._remap_attachment_paths(message["attachments"]))
+            message = dict(message, attachments=self._remap_attachment_paths(message["attachments"], message))
+        elif message.get("attachments"):
+            # A record claiming this node's id keeps its description as it is,
+            # and a legacy one is stored unchecked: a `file_verdict` on it is
+            # whoever exported it, and a planted `verified` would be taken as
+            # this node's (`file_request._held_description`). The verdict is
+            # local only.
+            message = without_file_verdicts(message)
+            # Its path is checked all the same: the id is whatever the exporter
+            # wrote, and skipping the check for it let any member plant a path
+            # to any file on this disk (card A-SYNCED-ATTACHMENT-PATH-CAN-MAKE-
+            # THIS-NODE-SERVE-ANY-FILE-ON-ITS-DISK). Our own records never come
+            # through here: `add_message` writes them, and a merge skips an id
+            # already held.
+            if isinstance(message.get("attachments"), list):
+                message = dict(message, attachments=self._remap_attachment_paths(
+                    message["attachments"], message, descriptions=False))
 
         # Add to history, re-chained for this node. A foreign index and hash
         # appended verbatim broke the local chain permanently: the loader
@@ -3572,9 +4859,59 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         self.message_history.append(self._chain_locally(message))
         self._history_dirty = True
 
-        return True
+        return "added"
 
-    def merge_history(self, remote_messages: List[Dict[str, Any]]) -> int:
+    def held_copy_conflicts(self, message_id, content, content_hash) -> bool:
+        """Whether the live path's arriving payload conflicts with what is held.
+
+        False when the id is not held (`message_ids`), else the first held
+        record of that id decides through `copies_differ` — no such record on
+        disk, False. The held copy is never changed by the asking; the caller
+        keeps the arriving one out and names it a conflict when this answers
+        True.
+
+        False for this node's own «Received file» note. The note carries the
+        author's message id and other words, and the sender's record of that
+        file is no conflict: a merge drops the note first, by the file
+        (`_drop_local_file_note`), and a live frame carries no file to match
+        by, so here the note only answers "not a conflict" and the frame falls
+        to the dedup, as it did before there was a conflict.
+        """
+        if not message_id or message_id not in self.message_ids:
+            return False
+        held = next((m for m in self.message_history if m.get("id") == message_id), None)
+        if held is None:
+            return False
+        if self._is_local_file_note(held):
+            return False
+        return copies_differ(held, {"content": content, "content_hash": content_hash})
+
+    def holds_identical(self, message_id, record: Dict[str, Any]) -> bool:
+        """Whether this node already holds a record of that id with that content.
+
+        `copies_differ` decides, so "identical" is its word: the texts match,
+        and where both copies carry a `content_hash` the two match. The
+        arriving side is whatever the route hands over — a history record
+        (`content`) or a live payload (`text`) — and the held copy is never
+        changed by the asking. A refusal of a copy this node already holds is
+        not news twice: the record stands in the history beside where the row
+        would sit, so the refusal makes no row and no event, while the
+        refusal itself (log line, counts) stands as before.
+        """
+        if not message_id or message_id not in self.message_ids:
+            return False
+        held = next((m for m in self.message_history if m.get("id") == message_id), None)
+        if held is None:
+            return False
+        content = record.get("content")
+        if content is None:
+            content = record.get("text")
+        return not copies_differ(held, {"content": content,
+                                        "content_hash": record.get("content_hash")})
+
+    def merge_history(self, remote_messages: List[Dict[str, Any]],
+                      *, transport_node_id: Optional[str] = None,
+                      author_kind_of=None) -> int:
         """Merge remote messages with local history
 
         Unlike import_history(), this method:
@@ -3584,19 +4921,53 @@ PARTICIPANTS' CULTURAL CONTEXTS:
 
         Args:
             remote_messages: List of message dicts from peer
+            transport_node_id: The node that handed the batch over (None when
+                the caller cannot name one, as the 1:1 path cannot)
+            author_kind_of: Optional callable(record) -> the writer's kind or
+                None, asked once per accepted record by a caller that knows the
+                group (GroupHistoryResponseHandler passes one reading the
+                group's `ext:` registrations). The monitor knows what a group
+                is not; the answer it stores is the record's `author_kind`,
+                decided at this arrival and never re-derived. Whatever the
+                callback says also overwrites any `author_kind` found on the
+                arriving record: the key never travels, so one found there was
+                planted by a peer.
 
         Returns:
-            Count of new messages added. The records refused are left in
-            `last_merge_rejected` (id, content_hash, sender, verdict), so a
-            caller waiting for a specific record can learn it will never come.
+            Count of new messages added to the live history. The records
+            refused are left in `last_merge_rejected` (id, content_hash, sender,
+            verdict), so a caller waiting for a specific record can learn it
+            will never come. Each refused record is also kept in the
+            rejected-records store (`rejected_records`, arrived `sync`) and its
+            row is left in `last_merge_recorded` for the caller to tell the UI —
+            except a refusal of a copy this node already holds
+            (`holds_identical`), which is not news twice and makes no row. All
+            the batch's rows are kept in ONE write after the loop. A record of
+            a known id whose content differs from the held copy is
+            a conflict, not a refusal: it is kept the same way (reason
+            `conflict`) but never listed in `last_merge_rejected`, which
+            `retry_votes` would ask the peer for again on every sync; its count
+            is left in `last_merge_conflicts`. Records older than this node's
+            live-history boundary go to the archive instead; their count is
+            left in `last_merge_archived`.
         """
         added = 0
         rejected = 0
         legacy = 0
         dropped = 0
+        conflicts = 0
         self.last_merge_rejected: List[Dict[str, Any]] = []
+        self.last_merge_recorded: List[Dict[str, Any]] = []
+        self.last_merge_archived = 0
+        boundary = self.live_history_boundary
+        older: List[Dict[str, Any]] = []
+        # The batch's kept-refusal rows as keyword dicts, in loop order; ONE
+        # record_many after the loop, so a batch of N refusals costs one write
+        # of the live file instead of N rewrites on the event loop.
+        refused_rows: List[Dict[str, Any]] = []
         for msg in remote_messages:
-            checked, verdict = self._verify_incoming(msg)
+            refused: Dict[str, Any] = {}
+            checked, verdict = self._verify_incoming(msg, refused)
             if checked is None:
                 logger.warning("Rejected message %s: %s", msg.get("id", "?"), verdict)
                 rejected += 1
@@ -3607,6 +4978,37 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                     "sender_name": msg.get("sender_name"),
                     "verdict": verdict,
                 })
+                # Not news twice: the id is already held with this very
+                # content, so the refusal adds nothing the history does not
+                # show. The refusal itself stands — log line and count above
+                # are untouched — but no row and no event name it.
+                if not self.holds_identical(msg.get("id"), msg):
+                    refused_rows.append(self._rejected_row(msg, refused, transport_node_id))
+                continue
+            # The strip is the storing node's own and unsigned: a peer's is not kept.
+            checked.pop("speed_summary", None)
+            checked.pop("stop_notes", None)
+            checked.pop("unbacked_claim", None)
+            # So is a `file_verdict`, and it goes before anything reads it: the
+            # merge into our own note below (`_drop_local_file_note`) took a
+            # planted `verified` for a checked one and kept the peer's junk
+            # description over the one this node verified (found in the second
+            # review by a fresh subagent, 2026-11-20).
+            checked = without_file_verdicts(checked)
+            # The writer's kind, asked of the caller's callback here at arrival
+            # and never off the wire: the key never travels (export_history),
+            # so one found on an arriving record was put there by a peer, and
+            # it goes whatever the callback says.
+            kind = author_kind_of(checked) if author_kind_of is not None else None
+            if kind is not None:
+                checked = dict(checked, author_kind=kind)
+            elif "author_kind" in checked:
+                checked = {k: v for k, v in checked.items() if k != "author_kind"}
+            # Verified first, so a record refused by signature is refused on
+            # both routes.
+            if boundary and is_before_boundary(checked, boundary):
+                if not (checked.get("id") and checked["id"] in self.message_ids):
+                    older.append(checked)
                 continue
             # The transfer got here before the sender's record of it, and we
             # wrote a note of our own meanwhile. One file, one record.
@@ -3619,24 +5021,123 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             if checked.get("attachments"):
                 if self._drop_local_file_note(checked):
                     dropped += 1
-            if self.add_message_with_id(checked):
+            answer = self.add_message_with_id(checked)
+            if answer == "added":
                 added += 1
                 if verdict == "legacy":
                     legacy += 1
+            elif answer == "conflict":
+                # Not appended to last_merge_rejected: that list is handed to
+                # retry_votes, which would ask the peer for the record again on
+                # every sync. The row still reaches the UI through
+                # last_merge_recorded, like every refused record's.
+                conflicts += 1
+                refused_rows.append(
+                    self._rejected_row(checked, {"reason": "conflict"}, transport_node_id))
+
+        # The whole batch's rows in one write; the kept entries, in loop order,
+        # are what the caller broadcasts. (`conflict` can never be a
+        # not-news-twice case: it fired precisely because the copies differ.)
+        self.last_merge_recorded = self._keep_rejected_many(refused_rows)
 
         if rejected:
             logger.warning("Merge refused %d of %d records", rejected, len(remote_messages))
+        if conflicts:
+            logger.warning(
+                "Merge kept %d record(s) of a known id with a different content as "
+                "conflicts; the copies held here stand", conflicts,
+            )
         if legacy:
             logger.warning(
                 "Merged %d unsigned record(s) into %s: stored `verification: legacy`, not checked",
                 legacy, self.conversation_id,
             )
+        if older:
+            self.last_merge_archived = self._archive_older_arrivals(older)
+        self.last_merge_conflicts = conflicts
         if added > 0 or dropped > 0:
             self.restore_chronological_order()
             self.save_history()
-            logger.info("Merged %d new messages into conversation history", added)
+        if added or older:
+            logger.info(
+                "Merged %d new message(s) into the live history of %s; %d older than "
+                "the boundary %s went to the archive (%d already there)",
+                added, self.conversation_id, self.last_merge_archived, boundary,
+                len(older) - self.last_merge_archived,
+            )
 
         return added
+
+    def _rejected_row(self, message: Dict[str, Any], refused: Dict[str, Any],
+                      transport_node_id: Optional[str]) -> Dict[str, Any]:
+        """One refused record's keyword arguments for the store.
+
+        The same mapping the live path keeps (`GroupTextHandler.
+        _keep_rejected_record`), arrived `sync`, the text being the record's
+        `content`. The reason is read as `refused.get("reason") or "unnamed"`:
+        a refusal whose dict carries no word is still kept, named `unnamed` —
+        refused, and this build did not say why.
+        """
+        return dict(
+            conversation_id=self.conversation_id,
+            reason=refused.get("reason") or "unnamed",
+            arrived="sync",
+            transport_node_id=transport_node_id,
+            record_id=message.get("id"),
+            claimed_content_hash=message.get("content_hash"),
+            computed_content_hash=refused.get("computed_content_hash"),
+            record_timestamp=message.get("timestamp"),
+            claimed_sender_node_id=message.get("sender_node_id"),
+            claimed_sender_name=message.get("sender_name"),
+            claimed_sender_type=message.get("sender_type"),
+            claimed_agent_owner=message.get("agent_owner"),
+            signer_node_id=message.get("signer_node_id"),
+            signature=message.get("signature"),
+            preimage_version=message.get("preimage_version"),
+            text=message.get("content"),
+            # Text only where the chat keeps history (see `rejected_records`).
+            keep_text=self.persist_history,
+        )
+
+    def _archive_rejected_rows(self, why: str) -> None:
+        """Move this chat's live refused records to the archive, after a clear.
+
+        The red rows leave with the history they stood beside; the chat shows
+        only the "N more are in the archive" line. A text is not kept in the
+        archived copy when the chat keeps no history. A store that fails is
+        noted (`note_failure`) and logged, never raised: a reset must not fail
+        because of the store.
+        """
+        try:
+            moved = rejected_records.get_store().archive_conversation(
+                self.conversation_id, drop_text=not self.persist_history)
+            if moved:
+                logger.info("Moved %d refused record(s) of %s to the archive (%s)",
+                            moved, self.conversation_id, why)
+        except Exception as exc:
+            rejected_records.note_failure(exc)
+            logger.warning("The refused records of %s could not be moved to the archive (%s)",
+                           self.conversation_id, why, exc_info=True)
+
+    def _keep_rejected_many(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Keep a batch of refused records in the store, ONE write for all.
+
+        `rows` are `_rejected_row` keyword dicts; the answer is the kept
+        entries in the rows' order, for the caller to hand the UI. An empty
+        batch writes nothing. A store that fails is logged and swallowed — the
+        refusals stand either way — and an empty list comes back so the caller
+        broadcasts no rows for them.
+        """
+        if not rows:
+            return []
+        try:
+            kept = rejected_records.get_store().record_many(rows)
+        except Exception as exc:
+            rejected_records.note_failure(exc)
+            logger.warning("%d refused record(s) could not be kept in the "
+                           "rejected-records store", len(rows), exc_info=True)
+            return []
+        return [entry for entry, _is_new in kept]
 
     def restore_chronological_order(self) -> bool:
         """Put the history back in time order, re-chaining if anything moved.
@@ -3684,6 +5185,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         """
         # Archive before wiping
         archive_count = self._archive_current_session(reason="new_session", max_sessions=max_sessions) if preserve else 0
+        # Without it the next reconnect merges the dropped records straight back.
+        self._advance_live_history_boundary(datetime.now(timezone.utc).isoformat())
 
         self.message_history = []
         self.message_ids = set()
@@ -3698,6 +5201,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             except Exception as e:
                 logger.error(f"Failed to delete history file {path}: {e}")
 
+        self._archive_rejected_rows("history cleared")
         return archive_count
 
     def delete_conversation_folder(self) -> bool:
@@ -3710,6 +5214,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         """
         import shutil
 
+        self.deleted = True
         conv_dir = self._get_conversation_dir()
         if not conv_dir.exists():
             logger.debug(f"Conversation folder doesn't exist: {conv_dir}")

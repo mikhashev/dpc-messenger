@@ -1,6 +1,6 @@
 [project]
 name = "dpc-client-core"
-version = "0.30.0"
+version = "0.31.0"
 description = ""
 authors = [{name = "Mike Shevchenko", email = "legoogmiha@gmail.com"}]
 readme = "README.md"
@@ -19,18 +19,17 @@ dependencies = [
     "tiktoken>=0.5.1,<0.15",
     "httpx>=0.27.0,<0.28.0",
     "aiortc>=1.6.0,<2.0.0",
-    "certifi>=2024.0.0",
+    "certifi>=2026.10.18",  # floor for a security advisory (Dependabot alert #223)
     "psutil>=5.9.0,<6.0.0",
-    "Pillow>=10.0.0,<11.0.0",
-    "transformers>=4.44.0,<5.0.0",
-    "sentencepiece>=0.2.0,<0.3.0",
-    "torch>=2.7.0,<3.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "torchvision>=0.22.0,<1.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "accelerate>=0.34.0,<1.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "librosa>=0.10.0,<1.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "soundfile>=0.12.0,<1.0.0",
-    "sentence-transformers>=5.4.1; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "faiss-cpu>=1.8; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    # No ceiling, for the reason tiktoken's says: <11 held 10.4.0, which has no
+    # cp314 wheel, so from 2026-10-29 CI's 3.14 could not install the client.
+    # 13.0.0 is the floor because it closes the October 2026 advisories that
+    # every release up to 12.3.0 carries, five of them critical.
+    "Pillow>=13.0.0",
+    # Declared, not inherited: faiss_index.py, indexing_pipeline.py and the
+    # retrieval/ modules import it at top level, and until the machine-learning
+    # stack moved into the voice-memory extra torch and faiss brought it in.
+    "numpy>=2.0,<3.0",
     "python-telegram-bot>=21.0,<22.0",
     "google-genai>=1.0.0",
     "gigachat>=0.2.0",
@@ -43,6 +42,10 @@ dependencies = [
     "aiohttp>=3.14,<4",  # the gateway's HTTP server; declared, not inherited from discord.py (ADR-041 D6)
     "keyring>=24.0",
     "cryptography>=50.0.0",
+    # A floor for a security advisory (Dependabot alerts #164/#165), not a direct
+    # use: anyio arrives through httpx, openai and anthropic.
+    "anyio>=4.14.2",
+    "send2trash>=2.1,<3",
 ]
 
 [project.optional-dependencies]
@@ -63,12 +66,40 @@ pdf = [
     # The last release whose x86_64 macOS wheel still accepts 12.x.
     "pypdfium2>=5.0,<5.12; sys_platform == 'darwin' and platform_machine == 'x86_64'",
 ]
+# The machine-learning stack, off the default install (Mike's call, 2026-10-31).
+# Local Whisper voice transcription (torch, transformers, accelerate, librosa,
+# soundfile, sentencepiece) and agent memory search (sentence-transformers with
+# bge-m3, faiss-cpu). Without it the client starts, chats, and everything else
+# works; those two features say what is missing instead of failing in silence.
+# The CUDA build of torch is the bulk of the default install on Windows and
+# Linux, which is why a machine that never transcribes or searches memory should
+# not carry it.
+#
+# `uv sync --all-extras` installs this on every OS and stays safe because each
+# line carries its own platform marker: torch and what needs it keep the
+# Intel-mac marker (no torch wheel for that platform), the rest are plain
+# wheels. Add a line without its marker and --all-extras breaks on an untested OS.
+voice-memory = [
+    "transformers>=4.44.0,<5.0.0",
+    "tokenizers>=0.19.0,<1.0.0",
+    "huggingface-hub>=0.23.0,<1.0.0",
+    "sentencepiece>=0.2.0,<0.3.0",
+    "torch>=2.7.0,<3.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "accelerate>=0.34.0,<1.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "librosa>=0.10.0,<1.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "soundfile>=0.12.0,<1.0.0",
+    "sentence-transformers>=5.4.1; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "faiss-cpu>=1.8; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+]
 mlx = [
     "mlx>=0.4.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "mlx-whisper>=0.2.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 browser = [
-    "camoufox>=0.4.11",
+    # <0.5: camoufox_binary.py subclasses the 0.4 fetcher and reads its Version;
+    # 0.5 changed both (Mike's call 2026-10-21). See backlog
+    # CAMOUFOX-0-5-CHANGED-THE-API-OUR-BROWSER-PIN-SUBCLASSES.
+    "camoufox>=0.4.11,<0.5",
     # Playwright 1.61 sends isMobile in Juggler setDefaultViewport, which the
     # Camoufox Firefox build rejects — pin <1.61 until a Windows build with the
     # upstream cap (daijro/camoufox#653, commit 195298d0) ships. See backlog
@@ -77,6 +108,18 @@ browser = [
 ]
 graph-ner = [
     "gliner>=0.2.20",
+    # GLiNER runs on torch; naming the extra here keeps torch coming from the
+    # one index [tool.uv.sources] points it at, instead of resolving a second
+    # copy from PyPI.
+    "dpc-client-core[voice-memory]",
+]
+# Grafeo graph store and retrieval backend. Every agent on a machine with
+# `[knowledge_graph] backend = grafeo` keeps its graph here, so the release
+# `uv sync --all-extras` has to keep it. Pinned exactly: upstream moves fast.
+# 0.5.42 ships abi3 wheels for Windows x86_64, Linux x86_64/aarch64 and macOS
+# x86_64/arm64, so no platform marker is needed.
+graph-grafeo = [
+    "grafeo==0.5.42",
 ]
 
 [dependency-groups]
@@ -84,12 +127,14 @@ dev = [
     "pytest>=8.4.2,<9.0.0",
     "pytest-asyncio>=0.23.0,<0.24.0",
     "pytest-cov>=7.0.0",
+    # CI fails a hanging test with a stack trace instead of losing the job to
+    # its time limit (the slot-queue hang of 2026-11-18 burned 30 min per run).
+    "pytest-timeout>=2.3,<3",
 ]
 
 [tool.uv.sources]
 dpc-protocol = { path = "../../dpc-protocol", editable = true }
 torch = { index = "pytorch-cu128", marker = "sys_platform != 'darwin'" }
-torchvision = { index = "pytorch-cu128", marker = "sys_platform != 'darwin'" }
 
 [[tool.uv.index]]
 name = "pytorch-cu128"

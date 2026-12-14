@@ -1,8 +1,26 @@
 <!-- GroupSettingsDialog.svelte - View/edit group settings and manage members -->
+<!--
+  A window the viewer can drag by its header and resize by the corner handle, as
+  the Agent map is; its box is remembered in localStorage (utils/windowGeometry.ts),
+  and the dialog works without it. The content scrolls inside when the box is small.
+-->
 
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
-  import { getConversationSettings, setConversationPersistHistory, updateGroupTopic } from '$lib/coreService';
+  import { getConversationSettings, nodeStatus, setConversationPersistHistory, updateGroupTopic } from '$lib/coreService';
+  import { voiceMemoryNote } from '$lib/utils/voiceMemoryExtra';
+  import GroupKnowledgeList from './GroupKnowledgeList.svelte';
+  import GroupAudienceSelect from './GroupAudienceSelect.svelte';
+  import { logAction } from '$lib/utils/actionLog';
+  import {
+    GROUP_SETTINGS_WINDOW,
+    clampRect,
+    loadWindowState,
+    moveRect,
+    resizeRect,
+    saveWindowState,
+    type WindowRect,
+  } from '$lib/utils/windowGeometry';
 
   export let open: boolean = false;
   export let group: {
@@ -186,6 +204,72 @@
     }
   }
 
+  // Leave / Delete: the parent asks for confirmation, runs the action and
+  // closes this dialog only when it went through.
+  function handleLeaveGroup() {
+    dispatch('leaveGroup', { group_id: group?.group_id });
+  }
+
+  function handleDeleteGroup() {
+    dispatch('deleteGroup', { group_id: group?.group_id });
+  }
+
+  // The window: its box, and the gesture under the pointer.
+  const limits = GROUP_SETTINGS_WINDOW.limits;
+  let rect: WindowRect = { x: 0, y: 0, width: 0, height: 0 };
+  let placed = false;
+  let gesture: { kind: 'move' | 'resize'; px: number; py: number; start: WindowRect } | null = null;
+
+  const viewport = () => ({ width: window.innerWidth, height: window.innerHeight });
+  function storage(): Storage | null {
+    try {
+      return window.localStorage;
+    } catch {
+      return null;
+    }
+  }
+  const remember = () => saveWindowState(storage(), { rect, minimised: false }, GROUP_SETTINGS_WINDOW);
+
+  // Each opening takes the remembered box, fitted to the viewport as it is now;
+  // a change to the group while open leaves the box where the viewer put it.
+  $: if (open && group) {
+    if (!placed) {
+      rect = loadWindowState(storage(), viewport(), GROUP_SETTINGS_WINDOW).rect;
+      placed = true;
+    }
+  } else {
+    placed = false;
+  }
+
+  function beginGesture(e: PointerEvent, kind: 'move' | 'resize') {
+    if (e.button !== 0) return;
+    if (kind === 'move' && (e.target as HTMLElement).closest('button')) return;
+    gesture = { kind, px: e.clientX, py: e.clientY, start: { ...rect } };
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    e.preventDefault();
+  }
+
+  function moveGesture(e: PointerEvent) {
+    if (!gesture) return;
+    const dx = e.clientX - gesture.px;
+    const dy = e.clientY - gesture.py;
+    rect = gesture.kind === 'move'
+      ? moveRect(gesture.start, dx, dy, viewport(), false, limits)
+      : resizeRect(gesture.start, dx, dy, viewport(), limits);
+  }
+
+  function endGesture(e: PointerEvent) {
+    if (!gesture) return;
+    gesture = null;
+    const el = e.currentTarget as HTMLElement;
+    if (el.hasPointerCapture?.(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    remember();
+  }
+
+  function refit() {
+    if (open) rect = clampRect(rect, viewport(), false, limits);
+  }
+
   function handleClose() {
     showAddMember = false;
     agentsDirty = false;
@@ -194,10 +278,26 @@
   }
 </script>
 
+<svelte:window on:resize={refit} />
+
 {#if open && group}
   <div class="modal-overlay" role="presentation">
-    <div class="modal" role="dialog" aria-labelledby="settings-title" tabindex="-1">
-      <div class="modal-header">
+    <div
+      class="modal"
+      role="dialog"
+      aria-labelledby="settings-title"
+      tabindex="-1"
+      style="left: {rect.x}px; top: {rect.y}px; width: {rect.width}px; height: {rect.height}px"
+    >
+      <div
+        class="modal-header"
+        role="presentation"
+        title="Drag to move"
+        on:pointerdown={(e) => beginGesture(e, 'move')}
+        on:pointermove={moveGesture}
+        on:pointerup={endGesture}
+        on:pointercancel={endGesture}
+      >
         <h2 id="settings-title">Group Settings</h2>
         <button class="close-btn" on:click={handleClose} title="Close">&times;</button>
       </div>
@@ -262,6 +362,16 @@
           </div>
         </div>
 
+        <!-- Audience mark (ADR-049 Decision 8): the same control as the chat header -->
+        <div class="section">
+          <div class="section-header">
+            <h3>Audience</h3>
+          </div>
+          <div class="toggle-row">
+            <GroupAudienceSelect groupId={group.group_id} className="audience-select" />
+          </div>
+        </div>
+
         <!-- Voice Transcription -->
         <div class="section">
           <div class="section-header">
@@ -283,6 +393,9 @@
               </span>
             </label>
           </div>
+          {#if voiceMemoryNote($nodeStatus)}
+            <p class="toggle-hint">{voiceMemoryNote($nodeStatus)}</p>
+          {/if}
         </div>
 
         <!-- Members -->
@@ -375,7 +488,7 @@
             it here is what makes <code>@tag</code> reach this machine and not every
             machine running the same name. Setup for a new agent:
             <a
-              href="https://github.com/mikhashev/dpc-messenger/blob/main/docs/agent/CC_INTEGRATION_GUIDE.md"
+              href="https://github.com/mikhashev/dpc-messenger/blob/main/docs/agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md"
               target="_blank"
               rel="noopener noreferrer"
             >External Agent Integration Guide</a>.
@@ -421,7 +534,39 @@
             <button class="btn-save" on:click={saveAgents}>Save</button>
           </div>
         {/if}
+
+        <!-- Group knowledge: the commits this group approved (ADR-056) -->
+        <GroupKnowledgeList groupId={group.group_id} nameOf={getMemberName} />
+
+        <!-- Danger zone: Leave (member) or Delete (creator) -->
+        <div class="section danger-zone">
+          <div class="section-header">
+            <h3>Danger zone</h3>
+          </div>
+          {#if isCreator}
+            <p class="danger-hint">
+              Deleting the group removes its messages and data for every member.
+              Each member keeps a copy of the group knowledge, moved out of the group's folder.
+            </p>
+            <button class="btn-danger" on:click={(e) => { logAction('delete', group?.group_id, e); handleDeleteGroup(); }}>Delete group</button>
+          {:else}
+            <p class="danger-hint">
+              Leaving deletes this group's history and received files from this device only.
+              Other members keep theirs. The group knowledge is kept, moved out of the group's folder.
+            </p>
+            <button class="btn-danger" on:click={(e) => { logAction('leave_group', group?.group_id, e); handleLeaveGroup(); }}>Leave group</button>
+          {/if}
+        </div>
       </div>
+      <div
+        class="resize-handle"
+        role="presentation"
+        title="Drag to resize"
+        on:pointerdown={(e) => beginGesture(e, 'resize')}
+        on:pointermove={moveGesture}
+        on:pointerup={endGesture}
+        on:pointercancel={endGesture}
+      ></div>
     </div>
   </div>
 {/if}
@@ -434,29 +579,31 @@
     width: 100%;
     height: 100%;
     background: rgba(0, 0, 0, 0.6);
-    display: flex;
-    align-items: center;
-    justify-content: center;
     z-index: 1000;
   }
 
   .modal {
+    position: fixed;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
     background: #1e1e2e;
     border: 1px solid #45475a;
     border-radius: 12px;
-    width: 400px;
-    max-width: 90vw;
-    max-height: 80vh;
-    overflow-y: auto;
     box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
   }
 
   .modal-header {
+    flex: 0 0 auto;
     padding: 16px 20px;
     border-bottom: 1px solid #45475a;
     display: flex;
     justify-content: space-between;
     align-items: center;
+    cursor: move;
+    user-select: none;
+    touch-action: none;
   }
 
   .modal-header h2 {
@@ -480,7 +627,22 @@
   }
 
   .modal-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
     padding: 16px 20px;
+  }
+
+  .resize-handle {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 18px;
+    height: 18px;
+    cursor: nwse-resize;
+    touch-action: none;
+    background: linear-gradient(135deg, transparent 0 50%, #6c7086 50% 56%, transparent 56% 70%, #6c7086 70% 76%, transparent 76%);
+    border-bottom-right-radius: 12px;
   }
 
   .section {
@@ -759,6 +921,9 @@
     color: #6c7086;
     font-style: italic;
   }
+  .section > p.toggle-hint {
+    margin: 0.4rem 0 0;
+  }
   .agent-provider-hint {
     font-size: 0.8em;
     color: #888;
@@ -824,6 +989,38 @@
     font-size: 0.75rem;
   }
   .btn-topic-cancel:hover { color: #cdd6f4; border-color: #6c7086; }
+  .danger-zone {
+    margin-top: 20px;
+    padding-top: 12px;
+    border-top: 1px solid #45475a;
+  }
+  .danger-hint {
+    margin: 0 0 8px;
+    font-size: 12px;
+    color: #a6adc8;
+    line-height: 1.45;
+  }
+  .btn-danger {
+    padding: 8px 16px;
+    border: 1px solid #f38ba8;
+    border-radius: 6px;
+    background: transparent;
+    color: #f38ba8;
+    cursor: pointer;
+    font-size: 0.85rem;
+    font-weight: 600;
+  }
+  .btn-danger:hover {
+    background: #f38ba8;
+    color: #1e1e2e;
+  }
+  .toggle-row :global(.audience-select) {
+    background: #1e1e2e;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 4px;
+    padding: 4px 8px;
+  }
   .topic-char-count {
     font-size: 0.7rem;
     color: #6c7086;

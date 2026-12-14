@@ -32,9 +32,16 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from dpc_protocol.paths import dpc_home, resolve_module_home
+
 logger = logging.getLogger(__name__)
 
-DPC_HOME_DIR = Path.home() / ".dpc"
+_INITIAL_DPC_HOME = dpc_home()
+DPC_HOME_DIR = _INITIAL_DPC_HOME
+
+
+def _dpc_home() -> Path:
+    return resolve_module_home(DPC_HOME_DIR, _INITIAL_DPC_HOME)
 
 
 class TelegramService:
@@ -69,6 +76,8 @@ class TelegramService:
         self.telegram_manager = None
         self.telegram_bridge = None
         self._telegram_task: Optional[asyncio.Task] = None
+        # One lock per agent id, made on first use (see _telegram_link_lock).
+        self._telegram_link_locks: Dict[str, asyncio.Lock] = {}
 
         telegram_config = settings.get_telegram_config()
         if telegram_config.get('enabled', False):
@@ -123,6 +132,8 @@ class TelegramService:
         if self.telegram_manager:
             logger.info("Stopping Telegram bot...")
             await self.telegram_manager.stop()
+        if self.telegram_bridge and hasattr(self.telegram_bridge, "flush_denial_collapser"):
+            self.telegram_bridge.flush_denial_collapser()
 
     def get_state(self) -> dict:
         """Agent-readable snapshot of Telegram service state."""
@@ -339,14 +350,15 @@ class TelegramService:
             removed = self.telegram_bridge.remove_conversation_link(telegram_chat_id)
 
             import shutil
-            conversation_folder = Path.home() / ".dpc" / "conversations" / conversation_id
+            home = _dpc_home()
+            conversation_folder = home / "conversations" / conversation_id
             if conversation_folder.exists():
                 shutil.rmtree(conversation_folder)
                 logger.info("Deleted conversation folder: %s", conversation_folder)
             else:
                 logger.debug("Conversation folder not found (already clean): %s", conversation_folder)
 
-            history_file = Path.home() / ".dpc" / "groups" / f"{conversation_id}_history.json"
+            history_file = home / "groups" / f"{conversation_id}_history.json"
             if history_file.exists():
                 history_file.unlink()
                 logger.info("Deleted conversation history file: %s", history_file)
@@ -377,69 +389,78 @@ class TelegramService:
         cooldown_seconds: float = 3.0,
         transcription_enabled: bool = True,
         unified_conversation: bool = False,
+        burst_quiet_seconds: Optional[float] = None,
+        owner_user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Link an agent to Telegram with full configuration."""
+        """Link an agent to Telegram with full configuration.
+
+        Writes only the keys it is given (`AgentRegistry.update_agent` merges), so
+        whatever else the agent's row holds stays.
+        """
         try:
-            from .dpc_agent.utils import AgentRegistry
+            async with self._telegram_link_lock(agent_id):
+                from .dpc_agent.utils import AgentRegistry
 
-            registry = AgentRegistry()
-            agent = registry.get_agent(agent_id)
-            if not agent:
-                return {"status": "error", "message": f"Agent not found: {agent_id}"}
+                registry = AgentRegistry()
+                agent = registry.get_agent(agent_id)
+                if not agent:
+                    return {"status": "error", "message": f"Agent not found: {agent_id}"}
 
-            # Editing a paused link is not resuming it. Linking enables, and on
-            # this screen the same button also saves an edit, so the paused
-            # state is carried across the write and only Enable lifts it.
-            stays_paused = bool(
-                agent.get("telegram_linked_at") or agent.get("telegram_bot_token")
-            ) and not agent.get("telegram_enabled", False)
+                # Editing a paused link is not resuming it. Linking enables, and on
+                # this screen the same button also saves an edit, so the paused
+                # state is carried across the write and only Enable lifts it.
+                stays_paused = bool(
+                    agent.get("telegram_linked_at") or agent.get("telegram_bot_token")
+                ) and not agent.get("telegram_enabled", False)
 
-            try:
-                registry.link_agent_to_telegram(
-                    agent_id=agent_id,
-                    bot_token=bot_token,
-                    chat_ids=chat_ids,
-                    event_filter=event_filter,
-                    max_events_per_minute=max_events_per_minute,
-                    cooldown_seconds=cooldown_seconds,
-                    transcription_enabled=transcription_enabled,
-                    unified_conversation=unified_conversation,
-                )
-            except ValueError as e:
-                return {"status": "error", "message": str(e)}
+                try:
+                    registry.link_agent_to_telegram(
+                        agent_id=agent_id,
+                        bot_token=bot_token,
+                        chat_ids=chat_ids,
+                        event_filter=event_filter,
+                        max_events_per_minute=max_events_per_minute,
+                        cooldown_seconds=cooldown_seconds,
+                        transcription_enabled=transcription_enabled,
+                        unified_conversation=unified_conversation,
+                        burst_quiet_seconds=burst_quiet_seconds,
+                        owner_user_id=owner_user_id,
+                    )
+                except ValueError as e:
+                    return {"status": "error", "message": str(e)}
 
-            if stays_paused:
-                registry.set_agent_telegram_enabled(agent_id, False)
-                await self._stop_agent_telegram_bridge(agent_id)
+                if stays_paused:
+                    registry.set_agent_telegram_enabled(agent_id, False)
+                    await self._stop_agent_telegram_bridge(agent_id)
+                    return {
+                        "status": "success",
+                        "message": (
+                            f"Agent {agent_id} Telegram configuration updated; "
+                            f"the link stays disabled"
+                        ),
+                        "agent_id": agent_id,
+                        "chat_ids": chat_ids,
+                        "telegram_enabled": False,
+                    }
+
+                dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
+                if dpc_agent_provider:
+                    if hasattr(dpc_agent_provider, '_managers') and agent_id in dpc_agent_provider._managers:
+                        await self._restart_agent_telegram_bridge(agent_id)
+                    else:
+                        try:
+                            await dpc_agent_provider._ensure_manager(agent_id=agent_id)
+                            logger.info("Started agent manager and Telegram bridge for %s", agent_id)
+                        except Exception as e:
+                            logger.warning("Could not start agent manager for %s: %s", agent_id, e)
+
                 return {
                     "status": "success",
-                    "message": (
-                        f"Agent {agent_id} Telegram configuration updated; "
-                        f"the link stays disabled"
-                    ),
+                    "message": f"Agent {agent_id} linked to Telegram successfully",
                     "agent_id": agent_id,
                     "chat_ids": chat_ids,
-                    "telegram_enabled": False,
+                    "telegram_enabled": True,
                 }
-
-            dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
-            if dpc_agent_provider:
-                if hasattr(dpc_agent_provider, '_managers') and agent_id in dpc_agent_provider._managers:
-                    await self._restart_agent_telegram_bridge(agent_id)
-                else:
-                    try:
-                        await dpc_agent_provider._ensure_manager(agent_id=agent_id)
-                        logger.info("Started agent manager and Telegram bridge for %s", agent_id)
-                    except Exception as e:
-                        logger.warning("Could not start agent manager for %s: %s", agent_id, e)
-
-            return {
-                "status": "success",
-                "message": f"Agent {agent_id} linked to Telegram successfully",
-                "agent_id": agent_id,
-                "chat_ids": chat_ids,
-                "telegram_enabled": True,
-            }
         except Exception as e:
             logger.error("Failed to link agent to Telegram: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
@@ -503,8 +524,33 @@ class TelegramService:
             logger.debug("_get_telegram_bridge_for_conversation: %s", e)
         return None
 
+    def _telegram_link_lock(self, agent_id: str) -> asyncio.Lock:
+        """The lock that serialises everything starting or stopping this agent's bridge.
+
+        UI commands that touch a link run as tasks and can overlap with themselves
+        (local_api.slow_command). A start builds the bridge and then awaits it, so
+        two overlapping starts would leave one bridge orphaned and polling, and two
+        pollers on one bot token make Telegram answer 409 Conflict. A start that
+        overlaps a stop could leave a bridge running for a link marked disabled.
+        asyncio.Lock wakes waiters in arrival order, so the last press wins.
+        This lock orders the registry writes; the bridge itself is replaced under
+        the manager's _telegram_bridge_lock, which the manager's own start() takes
+        too.
+
+        Not re-entrant: a path that holds it must call only _restart_agent_telegram_bridge
+        and _stop_agent_telegram_bridge, which do not take it, never another path
+        that does.
+        """
+        lock = self._telegram_link_locks.get(agent_id)
+        if lock is None:
+            lock = self._telegram_link_locks[agent_id] = asyncio.Lock()
+        return lock
+
     async def _restart_agent_telegram_bridge(self, agent_id: str) -> None:
-        """Restart Telegram bridge for a running agent with new configuration."""
+        """Restart Telegram bridge for a running agent with new configuration.
+
+        The caller holds _telegram_link_lock(agent_id).
+        """
         dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
         if not dpc_agent_provider or not hasattr(dpc_agent_provider, '_managers'):
             return
@@ -513,13 +559,8 @@ class TelegramService:
 
         agent_manager = dpc_agent_provider._managers[agent_id]
 
-        if hasattr(agent_manager, "_telegram_bridge") and agent_manager._telegram_bridge:
-            try:
-                await agent_manager._telegram_bridge.stop()
-                logger.info("Stopped Telegram bridge for agent %s", agent_id)
-            except Exception as e:
-                logger.error("Error stopping Telegram bridge for agent %s: %s", agent_id, e, exc_info=True)
-
+        # The manager stops the running bridge and builds the new one under its own
+        # lock, which a start() still in progress takes too.
         try:
             await agent_manager._start_telegram_bridge()
             logger.info("Restarted Telegram bridge for agent %s", agent_id)
@@ -527,18 +568,18 @@ class TelegramService:
             logger.error("Error restarting Telegram bridge for agent %s: %s", agent_id, e, exc_info=True)
 
     async def _stop_agent_telegram_bridge(self, agent_id: str) -> None:
-        """Stop this agent's running bridge, if it has one."""
+        """Stop this agent's running bridge, if it has one.
+
+        The caller holds _telegram_link_lock(agent_id).
+        """
         dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
         if not dpc_agent_provider or not hasattr(dpc_agent_provider, "_managers"):
             return
         agent_manager = dpc_agent_provider._managers.get(agent_id)
-        bridge = getattr(agent_manager, "_telegram_bridge", None) if agent_manager else None
-        if bridge is None:
+        if agent_manager is None:
             return
         try:
-            await bridge.stop()
-            agent_manager._telegram_bridge = None
-            logger.info("Stopped Telegram bridge for agent %s", agent_id)
+            await agent_manager._stop_telegram_bridge()
         except Exception as e:
             logger.error(
                 "Error stopping Telegram bridge for agent %s: %s", agent_id, e, exc_info=True
@@ -554,49 +595,50 @@ class TelegramService:
         effect on the next boot and the bot would keep answering until then.
         """
         try:
-            from .dpc_agent.utils import AgentRegistry
+            async with self._telegram_link_lock(agent_id):
+                from .dpc_agent.utils import AgentRegistry
 
-            registry = AgentRegistry()
-            if not registry.get_agent(agent_id):
-                return {"status": "error", "message": f"Agent not found: {agent_id}"}
+                registry = AgentRegistry()
+                if not registry.get_agent(agent_id):
+                    return {"status": "error", "message": f"Agent not found: {agent_id}"}
 
-            try:
-                registry.set_agent_telegram_enabled(agent_id, enabled)
-            except ValueError as e:
-                return {"status": "error", "message": str(e)}
+                try:
+                    registry.set_agent_telegram_enabled(agent_id, enabled)
+                except ValueError as e:
+                    return {"status": "error", "message": str(e)}
 
-            if not enabled:
-                await self._stop_agent_telegram_bridge(agent_id)
-            else:
-                dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
-                if dpc_agent_provider:
-                    if (
-                        hasattr(dpc_agent_provider, "_managers")
-                        and agent_id in dpc_agent_provider._managers
-                    ):
-                        await self._restart_agent_telegram_bridge(agent_id)
-                    else:
-                        try:
-                            await dpc_agent_provider._ensure_manager(agent_id=agent_id)
-                        except Exception as e:
-                            logger.warning(
-                                "Could not start agent manager for %s: %s", agent_id, e
-                            )
+                if not enabled:
+                    await self._stop_agent_telegram_bridge(agent_id)
+                else:
+                    dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
+                    if dpc_agent_provider:
+                        if (
+                            hasattr(dpc_agent_provider, "_managers")
+                            and agent_id in dpc_agent_provider._managers
+                        ):
+                            await self._restart_agent_telegram_bridge(agent_id)
+                        else:
+                            try:
+                                await dpc_agent_provider._ensure_manager(agent_id=agent_id)
+                            except Exception as e:
+                                logger.warning(
+                                    "Could not start agent manager for %s: %s", agent_id, e
+                                )
 
-            logger.info(
-                "Telegram link for agent %s is now %s",
-                agent_id, "enabled" if enabled else "disabled (configuration kept)",
-            )
-            return {
-                "status": "success",
-                "agent_id": agent_id,
-                "telegram_enabled": bool(enabled),
-                "message": (
-                    f"Telegram link enabled for {agent_id}"
-                    if enabled
-                    else f"Telegram link disabled for {agent_id}; its configuration is kept"
-                ),
-            }
+                logger.info(
+                    "Telegram link for agent %s is now %s",
+                    agent_id, "enabled" if enabled else "disabled (configuration kept)",
+                )
+                return {
+                    "status": "success",
+                    "agent_id": agent_id,
+                    "telegram_enabled": bool(enabled),
+                    "message": (
+                        f"Telegram link enabled for {agent_id}"
+                        if enabled
+                        else f"Telegram link disabled for {agent_id}; its configuration is kept"
+                    ),
+                }
         except Exception as e:
             logger.error(
                 "Failed to change the Telegram link state for %s: %s", agent_id, e, exc_info=True
@@ -606,21 +648,22 @@ class TelegramService:
     async def unlink_agent_telegram(self, agent_id: str) -> Dict[str, Any]:
         """Unlink an agent from Telegram (removes all Telegram configuration)."""
         try:
-            from .dpc_agent.utils import AgentRegistry
+            async with self._telegram_link_lock(agent_id):
+                from .dpc_agent.utils import AgentRegistry
 
-            registry = AgentRegistry()
-            agent = registry.get_agent(agent_id)
-            if not agent:
-                return {"status": "error", "message": f"Agent not found: {agent_id}"}
+                registry = AgentRegistry()
+                agent = registry.get_agent(agent_id)
+                if not agent:
+                    return {"status": "error", "message": f"Agent not found: {agent_id}"}
 
-            registry.unlink_agent_from_telegram(agent_id)
+                registry.unlink_agent_from_telegram(agent_id)
 
-            await self._stop_agent_telegram_bridge(agent_id)
+                await self._stop_agent_telegram_bridge(agent_id)
 
-            return {
-                "status": "success",
-                "message": f"Agent {agent_id} unlinked from Telegram",
-            }
+                return {
+                    "status": "success",
+                    "message": f"Agent {agent_id} unlinked from Telegram",
+                }
         except Exception as e:
             logger.error("Failed to unlink agent from Telegram: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
@@ -640,7 +683,8 @@ class TelegramService:
                         and hasattr(dpc_agent_provider, '_managers')
                         and agent_id in dpc_agent_provider._managers
                     ):
-                        await self._restart_agent_telegram_bridge(agent_id)
+                        async with self._telegram_link_lock(agent_id):
+                            await self._restart_agent_telegram_bridge(agent_id)
 
             return result
         except Exception as e:

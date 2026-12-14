@@ -13,6 +13,7 @@ and close() drains.
 import asyncio
 import json
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 
 from dpc_client_core.providers import llamacpp_server_provider
@@ -25,7 +26,9 @@ from dpc_client_core.managers.llama_server_supervisor import (
     LlamaServerSupervisor,
 )
 from dpc_client_core.providers import LlamaServerProvider
-from dpc_client_core.providers.llamacpp_server_provider import _ACTIVE_SUPERVISORS, _flags_of
+from dpc_client_core.providers.llamacpp_server_provider import (
+    REASONING_BUDGET_MESSAGE, _ACTIVE_SUPERVISORS, _flags_of,
+)
 
 GGUF = "D:/models/qwen3.8-27b-Q4_K_M.gguf"
 
@@ -153,6 +156,16 @@ class TestConstruction:
         assert second.supervisor is not first.supervisor
         assert _ACTIVE_SUPERVISORS["local_qwen38"] is second.supervisor
 
+    def test_the_configured_image_token_cap_is_readable_and_unset_is_none(self):
+        assert _provider().image_max_tokens is None
+        assert _provider(image_max_tokens=16384).image_max_tokens == 16384
+
+    def test_changing_the_image_token_cap_is_a_flag_change_and_does_not_adopt(self):
+        first = _provider()
+        first.supervisor.props = {"total_slots": 1}
+        second = _provider(image_max_tokens=8192)
+        assert second.supervisor is not first.supervisor
+
 
 class TestDrainingBeforeReplacement:
     """Mike's rule, 2026-08-22: a settings save applies at once, but the child
@@ -219,9 +232,16 @@ class TestDrainingBeforeReplacement:
             sup.call_slot()
 
     @pytest.mark.asyncio
-    async def test_the_successor_does_not_start_until_the_predecessor_let_go(self):
+    async def test_the_successor_does_not_start_until_the_predecessor_let_go(self, monkeypatch):
         # The card cannot hold two copies of the model, so "drain the old one"
         # is only safe if the new one waits for the card.
+        # `_launch`/`_launch_auto_kv` are faked below, but `ensure_running` looks
+        # for the pin first, and with no consent service bound installs it in a
+        # thread — ~570MB from GitHub on an empty DPC_HOME. Stub it here too.
+        monkeypatch.setattr(
+            "dpc_client_core.managers.llama_server_supervisor.resolve_binary",
+            lambda config: Path("dummy-llama-server"),
+        )
         released = asyncio.Event()
 
         async def _slow_drain():
@@ -297,6 +317,7 @@ class TestTheBudget:
         assert p._build_extra_body("medium") == {
             "chat_template_kwargs": {"reasoning_effort": "medium"},
             "reasoning_budget_tokens": 8000,
+            "reasoning_budget_message": REASONING_BUDGET_MESSAGE,
         }
 
     def test_a_per_request_budget_beats_the_alias_config(self):
@@ -308,11 +329,50 @@ class TestTheBudget:
         # default (xhigh), and that is the strongest path — it must be the
         # capped one, not the exempt one.
         p = _provider(reasoning_budget_tokens=8000)
-        assert p._build_extra_body() == {"reasoning_budget_tokens": 8000}
+        assert p._build_extra_body() == {
+            "reasoning_budget_tokens": 8000,
+            "reasoning_budget_message": REASONING_BUDGET_MESSAGE,
+        }
 
     def test_off_carries_no_budget(self):
         p = _provider(reasoning_budget_tokens=8000)
         assert p._build_extra_body("off") == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+class TestTheBudgetMessage:
+    """reasoning_budget_message: the note the server writes before it forces
+    the end-of-thinking tag. Its own default is empty, so a cut is silent."""
+
+    def test_a_budget_carries_the_message(self):
+        body = _provider(reasoning_budget_tokens=8000)._build_extra_body("medium")
+        assert body["reasoning_budget_message"] == REASONING_BUDGET_MESSAGE
+        assert REASONING_BUDGET_MESSAGE.strip()
+
+    def test_no_budget_no_message(self):
+        assert "reasoning_budget_message" not in _provider()._build_extra_body("medium")
+        assert "reasoning_budget_message" not in _provider(
+            reasoning_budget_tokens=8000
+        )._build_extra_body("off")
+
+    def test_an_alias_message_wins(self):
+        p = _provider(reasoning_budget_tokens=8000, reasoning_budget_message="\n\nEnough.")
+        assert p._build_extra_body()["reasoning_budget_message"] == "\n\nEnough."
+
+    def test_an_empty_string_turns_it_off(self):
+        body = _provider(reasoning_budget_tokens=8000, reasoning_budget_message="")._build_extra_body()
+        assert body == {"reasoning_budget_tokens": 8000}
+
+    @pytest.mark.asyncio
+    async def test_the_message_reaches_the_wire(self):
+        p = _provider()
+        p.supervisor = _FakeSupervisor()
+        client, completions = _fake_client(_chat_resp())
+        async def _ensure():
+            return client
+        p._ensure = _ensure
+
+        await p.generate_response("hello", reasoning_budget_tokens=2048)
+        assert completions.bodies[0]["extra_body"]["reasoning_budget_message"] == REASONING_BUDGET_MESSAGE
 
 
 class TestSamplingAndLabels:
@@ -1001,6 +1061,39 @@ class TestTheReasonTheModelStoppedReachesTheCaller:
         assert usage["max_tokens"] == p.max_tokens
 
     @pytest.mark.asyncio
+    async def test_streaming_reads_it_off_a_last_chunk_that_also_carries_the_usage(self):
+        """Strata's launcher, read live 2026-11-05: finish_reason and usage on one chunk."""
+        p = _provider()
+        p.supervisor = _FakeSupervisor()
+        chunks = [
+            SimpleNamespace(
+                choices=[SimpleNamespace(
+                    delta=SimpleNamespace(reasoning_content=None, content="hi"),
+                    finish_reason=None)],
+                usage=None),
+            SimpleNamespace(
+                choices=[SimpleNamespace(
+                    delta=SimpleNamespace(reasoning_content=None, content=None),
+                    finish_reason="length")],
+                usage=SimpleNamespace(prompt_tokens=9, completion_tokens=2, total_tokens=11)),
+        ]
+
+        class _Stream:
+            def __aiter__(self):
+                async def gen():
+                    for c in chunks:
+                        yield c
+                return gen()
+
+        class _Completions:
+            async def create(self, **params):
+                return _Stream()
+
+        self._wire(p, SimpleNamespace(chat=SimpleNamespace(completions=_Completions())))
+        await p.generate_response_stream("hi")
+        assert p.get_last_usage()["finish_reason"] == "length"
+
+    @pytest.mark.asyncio
     async def test_streaming_carries_it_from_the_chunk_before_the_usage_chunk(self):
         """The terminal usage chunk has no choices, so the reason arrives one
         chunk earlier — reading it off the usage chunk would always be None."""
@@ -1302,7 +1395,6 @@ class TestTheResponseIsTheSourceOfItsOwnTimings:
     def test_a_response_without_timings_is_not_a_source(self):
         assert llamacpp_server_provider._timings_from_response(None) is None
         assert llamacpp_server_provider._timings_from_response({}) is None
-        assert llamacpp_server_provider._timings_from_response({"cache_n": 3}) is None
 
     def test_the_response_wins_over_the_shared_log(self):
         p = self._provider_with_log_timings()

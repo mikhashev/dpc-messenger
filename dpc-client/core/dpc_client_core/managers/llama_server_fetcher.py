@@ -15,26 +15,27 @@ tar.gz assets with known digests, so the fetch streams, hashes while writing,
 and refuses to leave a partial install behind.
 """
 
-import hashlib
-import json
-import logging
-import os
 import platform as _platform
-import shutil
 import sys
-import tarfile
-import tempfile
-import urllib.request
-import zipfile
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-logger = logging.getLogger(__name__)
+from .local_engine_pin_fetcher import (
+    DPC_HOME,
+    install_with_staging_swap,
+    marker_path,
+    read_marker,
+)
 
-LLAMA_CPP_TAG = "b10964"
+LLAMA_CPP_TAG = "b12110"
 LLAMA_CPP_RELEASE_BASE = "https://github.com/ggml-org/llama.cpp/releases/download"
+_INSTALL_LOCK = threading.Lock()
 
-DPC_HOME = Path(os.environ.get("DPC_HOME", Path.home() / ".dpc"))
+# The CUDA family for the Windows asset key, the two Windows asset names and
+# `platform_tag()`'s return all name the same CUDA toolkit version; one
+# constant keeps them from drifting apart on the next bump.
+WIN_CUDA_FAMILY = "win-cuda-13.4-x64"
 
 # One row per asset of the pin. `sha256` comes from the release API `digest`
 # field; `size` is the byte length the progress report is computed against.
@@ -52,42 +53,53 @@ DPC_HOME = Path(os.environ.get("DPC_HOME", Path.home() / ".dpc"))
 # pin: read `nightly-tag.txt` from the newest `vX.Y.Z`, then take that tag's
 # `digest` and `size` from the release API.
 #
-# b10964 is what v0.4.1 named (2026-09-14). Do not follow `releases/latest`: it
+# b12110 is what v0.9.0 named (2026-11-04). Do not follow `releases/latest`: it
 # now returns the versioned release, whose only asset is that text file.
 PLATFORM_ASSETS: Dict[str, List[Dict[str, Any]]] = {
-    "win-cuda-13.3-x64": [
+    WIN_CUDA_FAMILY: [
         {
-            "name": "llama-b10964-bin-win-cuda-13.3-x64.zip",
-            "sha256": "cd63ae76ad78a1540aa0f30f6c6284bab14c146d99a58f70c3f0a38cb9c62351",
-            "size": 149_703_589,
+            "name": f"llama-{LLAMA_CPP_TAG}-bin-{WIN_CUDA_FAMILY}.zip",
+            "sha256": "dc910a969190b5d42e189afd73117f6bbdd8dd8ed6586342c5e0b82cab62c673",
+            "size": 169_175_655,
         },
         {
-            "name": "cudart-llama-bin-win-cuda-13.3-x64.zip",
-            "sha256": "1462a050eb4c684921ba51dcc4cc488a036674c3e73e9945ee705b854808d03e",
-            "size": 390_970_417,
+            "name": f"cudart-llama-bin-{WIN_CUDA_FAMILY}.zip",
+            "sha256": "738f8c251ac22b70c3ae6f83a10cf222725df0395246a2cf58f32bdb85fbe668",
+            "size": 423_535_356,
         },
     ],
     "macos-arm64": [
         {
-            "name": "llama-b10964-bin-macos-arm64.tar.gz",
-            "sha256": "033c845c1df9bf945ff37bb193238b40910b2244be3e1e637b2ceb5878f1a6f5",
-            "size": 11_149_739,
+            "name": f"llama-{LLAMA_CPP_TAG}-bin-macos-arm64.tar.gz",
+            "sha256": "4f5b8de12e0b9516658ca6a5764c6ffb3d7c659c3dd538556b1413c7b4050662",
+            "size": 16_650_691,
         },
     ],
     "ubuntu-x64": [
         {
-            "name": "llama-b10964-bin-ubuntu-x64.tar.gz",
-            "sha256": "9abf88aea48a55d0f80edb1ee20220b186848cca0b4e919d71518cfd7ca67443",
-            "size": 16_825_086,
+            "name": f"llama-{LLAMA_CPP_TAG}-bin-ubuntu-x64.tar.gz",
+            "sha256": "368227edcc229be5f9bed16a2223d79b5e41d0ac2e19bcf5825e82291c060e55",
+            "size": 23_051_958,
         },
     ],
 }
+
+# Bytes the pin occupies once unpacked, per platform: what the consent dialog
+# says it "occupies". Windows: the installed folder's files, DPC's marker files
+# excluded; the others: regular-file member sizes of the sha256-verified
+# tarballs. Re-measure on every pin move.
+INSTALLED_BYTES: Dict[str, int] = {
+    WIN_CUDA_FAMILY: 771_197_549,
+    "macos-arm64": 42_092_502,
+    "ubuntu-x64": 58_199_622,
+}
+INSTALLED_BYTES_MEASURED_ON = "2026-11-06"
 
 
 def platform_tag() -> str:
     """The pin's asset family for this machine."""
     if sys.platform == "win32":
-        return "win-cuda-13.3-x64"
+        return WIN_CUDA_FAMILY
     if sys.platform == "darwin":
         return "macos-arm64" if _platform.machine() == "arm64" else "ubuntu-x64"
     return "ubuntu-x64"
@@ -97,13 +109,17 @@ def server_binary_name() -> str:
     return "llama-server.exe" if sys.platform == "win32" else "llama-server"
 
 
+def pins_dir() -> Path:
+    """The folder every llama.cpp pin lives in: ~/.dpc/bin/llama.cpp/."""
+    from dpc_protocol.paths import resolve_module_home
+    from . import local_engine_pin_fetcher as _base
+    home = resolve_module_home(DPC_HOME, _base._INITIAL_DPC_HOME)
+    return home / "bin" / "llama.cpp"
+
+
 def install_root(tag: str = LLAMA_CPP_TAG, plat: Optional[str] = None) -> Path:
     """Where a fetched pin lives: ~/.dpc/bin/llama.cpp/<tag>/<platform>/."""
-    return DPC_HOME / "bin" / "llama.cpp" / tag / (plat or platform_tag())
-
-
-def _marker_path(root: Path) -> Path:
-    return root / ".dpc-pin.json"
+    return pins_dir() / tag / (plat or platform_tag())
 
 
 def resolve_binary(config: Dict[str, Any]) -> Optional[Path]:
@@ -125,13 +141,9 @@ def resolve_binary(config: Dict[str, Any]) -> Optional[Path]:
         return path
 
     root = install_root()
-    marker = _marker_path(root)
-    if marker.is_file() and (root / server_binary_name()).is_file():
-        try:
-            pinned = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if pinned.get("tag") == LLAMA_CPP_TAG:
+    if marker_path(root).is_file() and (root / server_binary_name()).is_file():
+        pinned = read_marker(root)
+        if pinned and pinned.get("tag") == LLAMA_CPP_TAG:
             return root / server_binary_name()
     return None
 
@@ -153,70 +165,16 @@ def find_cuda_backend(binary_dir: Path) -> Optional[Path]:
     return candidates[0] if candidates else None
 
 
-def _download_asset(
-    asset: Dict[str, Any], dest: Path, progress: Optional[Callable[[int, int], None]]
-) -> None:
-    """Stream one asset to dest.part, hashing as it lands; verify before rename."""
-    url = f"{LLAMA_CPP_RELEASE_BASE}/{LLAMA_CPP_TAG}/{asset['name']}"
-    part = dest.with_suffix(dest.suffix + ".part")
-    digest = hashlib.sha256()
-    received = 0
-    try:
-        with urllib.request.urlopen(url, timeout=60) as resp, open(part, "wb") as out:
-            while True:
-                chunk = resp.read(1 << 20)
-                if not chunk:
-                    break
-                out.write(chunk)
-                digest.update(chunk)
-                received += len(chunk)
-                if progress:
-                    progress(received, asset["size"])
-        actual = digest.hexdigest()
-        if actual != asset["sha256"]:
-            raise ValueError(
-                f"{asset['name']}: sha256 mismatch — expected {asset['sha256']}, got {actual}; "
-                "the download is not the bytes we pinned"
-            )
-        part.replace(dest)
-    finally:
-        part.unlink(missing_ok=True)
-
-
-def _extract(archive: Path, dest: Path) -> None:
-    """Extract with zip-slip / tar-slip refused, not just hoped away."""
-    if archive.suffix == ".zip":
-        with zipfile.ZipFile(archive) as zf:
-            for member in zf.infolist():
-                target = (dest / member.filename).resolve()
-                if not target.is_relative_to(dest.resolve()):
-                    raise ValueError(f"archive member escapes install dir: {member.filename}")
-            zf.extractall(dest)
-    else:
-        with tarfile.open(archive) as tf:
-            tf.extractall(dest, filter="data")
-
-
 def install_pin(progress: Optional[Callable[[int, int], None]] = None) -> Path:
-    """Fetch and install the pinned release; atomic enough to leave no half state."""
-    plat = platform_tag()
-    assets = PLATFORM_ASSETS[plat]
-    root = install_root(plat=plat)
-    if (root / server_binary_name()).is_file() and _marker_path(root).is_file():
-        return root / server_binary_name()
+    """Fetch and install the pinned release; atomic enough to leave no half state, one at a time."""
+    with _INSTALL_LOCK:
+        plat = platform_tag()
+        assets = PLATFORM_ASSETS[plat]
+        root = install_root(plat=plat)
+        if (root / server_binary_name()).is_file() and marker_path(root).is_file():
+            return root / server_binary_name()
 
-    root.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="llama-pin-") as tmp:
-        tmp_dir = Path(tmp)
-        staging = root.with_name(root.name + ".staging")
-        shutil.rmtree(staging, ignore_errors=True)
-        staging.mkdir(parents=True)
-        try:
-            for asset in assets:
-                archive = tmp_dir / asset["name"]
-                logger.info("Fetching %s (%d bytes)", asset["name"], asset["size"])
-                _download_asset(asset, archive, progress)
-                _extract(archive, staging)
+        def _check(staging: Path) -> None:
             if not (staging / server_binary_name()).is_file():
                 # Archives lay out files differently than this pin expects.
                 found = sorted(staging.rglob(server_binary_name()))
@@ -224,17 +182,56 @@ def install_pin(progress: Optional[Callable[[int, int], None]] = None) -> Path:
                     raise ValueError(
                         f"{plat} assets of {LLAMA_CPP_TAG} contain no {server_binary_name()}"
                     )
-            marker = {
+
+        install_with_staging_swap(
+            root,
+            assets,
+            f"{LLAMA_CPP_RELEASE_BASE}/{LLAMA_CPP_TAG}",
+            {
                 "tag": LLAMA_CPP_TAG,
                 "platform": plat,
                 "assets": {a["name"]: a["sha256"] for a in assets},
-            }
-            _marker_path(staging).write_text(json.dumps(marker, indent=2), encoding="utf-8")
-            shutil.rmtree(root, ignore_errors=True)
-            staging.replace(root)
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
-    return root / server_binary_name()
+            },
+            check=_check,
+            progress=progress,
+        )
+        return root / server_binary_name()
+
+
+# --- the pin as a download the owner consents to -----------------------------
+# After the pattern of `camoufox_binary`: `ModelDownloadService` offers and runs
+# it through the `model_download_*` flow; a start only refuses while it is missing.
+
+DOWNLOAD_NAME = "llama.cpp"
+PURPOSE = "Running local GGUF models through DPC's own llama-server (llamacpp_server aliases)"
+CONSEQUENCE_IF_DECLINED = (
+    "llamacpp_server aliases cannot start until it is downloaded; "
+    "other providers are not affected."
+)
+
+
+def is_present() -> bool:
+    """The pin is installed (a configured `binary_path` is not the pin)."""
+    return resolve_binary({}) is not None
+
+
+def size_bytes() -> int:
+    """Exact: the sum of this platform's asset rows."""
+    return sum(int(a["size"]) for a in PLATFORM_ASSETS[platform_tag()])
+
+
+def installed_bytes() -> Optional[int]:
+    """Measured, not exact: see `INSTALLED_BYTES`."""
+    return INSTALLED_BYTES.get(platform_tag())
+
+
+def location() -> str:
+    return str(install_root())
+
+
+def download(on_progress: Optional[Callable[[int, int], None]] = None) -> str:
+    """Install the pin; blocking, run it in a thread. Returns the binary's path."""
+    return str(install_pin(on_progress))
 
 
 def ensure_binary(

@@ -22,6 +22,9 @@ from dpc_client_core.consensus_manager import ConsensusManager
 from dpc_client_core.message_handlers.knowledge_handler import ApplyKnowledgeCommitHandler
 
 SENDER = "dpc-node-relaying-peer"
+US = "dpc-node-us"
+# The retransmit path applies only a commit of a chat both nodes are in.
+GROUP = "group-0a52389f2bb6"
 
 
 def _identity(peers_dir=None):
@@ -58,8 +61,9 @@ def _commit(summary="An RTX 3060 carries 12 GB of VRAM"):
                 source=KnowledgeSource(type="ai_summary"),
             )
         ],
-        participants=["node-a", "node-b"],
-        approved_by=["node-a", "node-b"],
+        conversation_id=GROUP,
+        participants=[US, SENDER],
+        approved_by=[US, SENDER],
         timestamp="2026-08-26T00:00:00+00:00",
     )
     commit.compute_hash()
@@ -83,6 +87,9 @@ class _Applied:
     def __init__(self):
         self.calls = []
 
+    def peer_proposal_roster(self, conversation_id, sender_node_id):
+        return [US, SENDER] if conversation_id == GROUP else None
+
     async def _apply_commit(self, commit, origin="local", judged_here=True):
         self.calls.append((commit, origin))
         return True
@@ -91,10 +98,12 @@ class _Applied:
 def _handler(applied, sent):
     service = SimpleNamespace(
         consensus_manager=applied,
+        # A commit this node voted on; an unjudged one waits for an owner card (ADR-053 point 3).
+        knowledge_service=SimpleNamespace(judged_proposal=lambda proposal_id, conversation_id=None: True),
         pcm_core=SimpleNamespace(load_context=lambda: SimpleNamespace(commit_history=[])),
         pending_certificate_requests=set(),
         p2p_manager=SimpleNamespace(
-            node_id="dpc-node-us",
+            node_id=US,
             peers={SENDER: object()},
             send_message_to_peer=lambda peer, msg: sent.append((peer, msg)),
         ),
@@ -213,7 +222,8 @@ async def test_a_commit_we_could_not_check_is_not_signed_with_our_key(home, monk
 
     # The verdict has to reach the file, not only the dict the writer is handed:
     # the frontmatter renderer writes a fixed list of keys and drops the rest.
-    card = next((home / "knowledge").glob(f"*{commit.commit_id}.md"))
+    # A group commit is written beside the group's history (ADR-056).
+    card = next((home / "conversations" / GROUP / "knowledge").glob(f"*{commit.commit_id}.md"))
     assert "provenance: unverified" in card.read_text(encoding="utf-8")
     assert f"author: {commit.proposed_by}" in card.read_text(encoding="utf-8")
 
@@ -278,7 +288,8 @@ async def test_a_commit_this_node_did_not_judge_is_applied_and_left_unsigned(hom
 
     assert list(commit.signatures) == [signer], "this node signed what it did not judge"
     assert signed == [], "COMMIT_SIGNED went out for an unjudged commit"
-    card = next((home / "knowledge").glob(f"*{commit.commit_id}.md"))
+    # A group commit is written beside the group's history (ADR-056).
+    card = next((home / "conversations" / GROUP / "knowledge").glob(f"*{commit.commit_id}.md"))
     assert "verified_by_this_node: false" in card.read_text(encoding="utf-8").lower()
 
 

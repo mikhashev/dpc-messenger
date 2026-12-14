@@ -105,8 +105,8 @@ class TestTheKvLadder:
         # free-VRAM level it was earned at.
         import dpc_client_core.managers.llama_server_supervisor as mod
 
-        monkeypatch.setattr(mod, "ensure_binary", lambda cfg: BINARY)
-        monkeypatch.setattr(mod, "_free_vram_mib", lambda: 31200)
+        monkeypatch.setattr(mod, "resolve_binary", lambda cfg: BINARY)
+        monkeypatch.setattr(mod, "_free_vram_mib", lambda **_: 31200)
         monkeypatch.setattr(mod, "_total_vram_mib", lambda: None)
         sup, attempts = self._sup_with_launch([
             LlamaServerError("died", ["0.12.019 E CUDA error: out of memory"]),
@@ -126,8 +126,8 @@ class TestTheKvLadder:
     async def test_a_non_oom_failure_is_not_stepped_down(self, monkeypatch):
         import dpc_client_core.managers.llama_server_supervisor as mod
 
-        monkeypatch.setattr(mod, "ensure_binary", lambda cfg: BINARY)
-        monkeypatch.setattr(mod, "_free_vram_mib", lambda: 31200)
+        monkeypatch.setattr(mod, "resolve_binary", lambda cfg: BINARY)
+        monkeypatch.setattr(mod, "_free_vram_mib", lambda **_: 31200)
         monkeypatch.setattr(mod, "_total_vram_mib", lambda: None)
         sup, attempts = self._sup_with_launch([
             LlamaServerError("died", ["exited with 3 before becoming healthy"]),
@@ -142,8 +142,8 @@ class TestTheKvLadder:
     async def test_the_fit_memo_short_circuits_the_ladder(self, monkeypatch):
         import dpc_client_core.managers.llama_server_supervisor as mod
 
-        monkeypatch.setattr(mod, "ensure_binary", lambda cfg: BINARY)
-        monkeypatch.setattr(mod, "_free_vram_mib", lambda: 31200)
+        monkeypatch.setattr(mod, "resolve_binary", lambda cfg: BINARY)
+        monkeypatch.setattr(mod, "_free_vram_mib", lambda **_: 31200)
         monkeypatch.setattr(mod, "_total_vram_mib", lambda: None)
         sup, attempts = self._sup_with_launch([{"total_slots": 4}])
         sup._read_fit_memo = lambda: {sup._fit_key(): {"type": "q8_0", "free_mib": 28000}}
@@ -159,8 +159,8 @@ class TestTheKvLadder:
     async def test_a_busier_card_re_runs_the_ladder_instead_of_trusting_the_memo(self, monkeypatch):
         import dpc_client_core.managers.llama_server_supervisor as mod
 
-        monkeypatch.setattr(mod, "ensure_binary", lambda cfg: BINARY)
-        monkeypatch.setattr(mod, "_free_vram_mib", lambda: 20000)
+        monkeypatch.setattr(mod, "resolve_binary", lambda cfg: BINARY)
+        monkeypatch.setattr(mod, "_free_vram_mib", lambda **_: 20000)
         monkeypatch.setattr(mod, "_total_vram_mib", lambda: None)
         monkeypatch.setattr(mod, "_gguf_mib", lambda path: 10000)
         sup, attempts = self._sup_with_launch([
@@ -178,7 +178,7 @@ class TestTheKvLadder:
     async def test_an_alias_that_names_a_type_gets_exactly_one_attempt(self, monkeypatch):
         import dpc_client_core.managers.llama_server_supervisor as mod
 
-        monkeypatch.setattr(mod, "ensure_binary", lambda cfg: BINARY)
+        monkeypatch.setattr(mod, "resolve_binary", lambda cfg: BINARY)
         monkeypatch.setattr(mod, "_total_vram_mib", lambda: None)
         sup, attempts = self._sup_with_launch([{"total_slots": 4}])
         sup.config["cache_type_k"] = "q4_0"
@@ -191,8 +191,8 @@ class TestTheKvLadder:
     async def test_a_card_that_cannot_hold_even_the_model_fails_fast(self, monkeypatch):
         import dpc_client_core.managers.llama_server_supervisor as mod
 
-        monkeypatch.setattr(mod, "ensure_binary", lambda cfg: BINARY)
-        monkeypatch.setattr(mod, "_free_vram_mib", lambda: 8000)
+        monkeypatch.setattr(mod, "resolve_binary", lambda cfg: BINARY)
+        monkeypatch.setattr(mod, "_free_vram_mib", lambda **_: 8000)
         monkeypatch.setattr(mod, "_gguf_mib", lambda path: 17000)
         sup, attempts = self._sup_with_launch([])
 
@@ -314,6 +314,25 @@ class TestTheKvLadder:
         off = _sup(cache_reuse=0).build_command(BINARY, 1)
         assert off[off.index("--cache-reuse") + 1] == "0"
 
+    def test_the_image_token_cap_is_sent_only_when_named(self):
+        """Unset means the child reads the limit from the model (4082 tokens on
+        the Qwen3.8 projector, b11146); naming it raises or lowers it."""
+        cmd = _sup(image_max_tokens=16384).build_command(BINARY, 1)
+        assert cmd[cmd.index("--image-max-tokens") + 1] == "16384"
+        bare = _sup().build_command(BINARY, 1)
+        assert "--image-max-tokens" not in bare
+        assert "--image-min-tokens" not in cmd
+
+    @pytest.mark.parametrize("bad", [0, -1, True, "many", 2.5, "", [8192]])
+    def test_a_bad_image_token_cap_is_refused_by_name(self, bad):
+        with pytest.raises(LlamaServerError, match="image_max_tokens"):
+            _sup(image_max_tokens=bad).build_command(BINARY, 1)
+
+    def test_a_whole_number_in_another_dress_is_accepted(self):
+        for ok in ("8192", 8192.0):
+            cmd = _sup(image_max_tokens=ok).build_command(BINARY, 1)
+            assert cmd[cmd.index("--image-max-tokens") + 1] == "8192"
+
     def test_cache_ram_and_slot_save_path(self):
         cmd = _sup(cache_ram_mib=24576, slot_save_path="D:/kv").build_command(BINARY, 1)
         assert cmd[cmd.index("--cache-ram") + 1] == "24576"
@@ -422,7 +441,7 @@ class TestStart:
         from dpc_client_core.managers import llama_server_supervisor as mod
 
         monkeypatch.setattr(mod, "DPC_HOME", tmp_path)
-        monkeypatch.setattr(mod, "ensure_binary", lambda config: Path(BINARY))
+        monkeypatch.setattr(mod, "resolve_binary", lambda config: Path(BINARY))
         sup = _sup(start_timeout_s=0.3)
         monkeypatch.setattr(sup, "_spawn", lambda cmd, env: _ret(_FakeProc()))
         monkeypatch.setattr(sup, "_health_ok", lambda: _ret(False))
@@ -445,7 +464,7 @@ class TestStart:
         from dpc_client_core.managers import llama_server_supervisor as mod
 
         monkeypatch.setattr(mod, "DPC_HOME", tmp_path)
-        monkeypatch.setattr(mod, "ensure_binary", lambda config: Path(BINARY))
+        monkeypatch.setattr(mod, "resolve_binary", lambda config: Path(BINARY))
         sup = _sup(start_timeout_s=30.0)
         dead = _FakeProc()
         dead.returncode = 127
@@ -546,8 +565,8 @@ class TestTheAdmissionArithmetic:
         # what does not fit.
         import dpc_client_core.managers.llama_server_supervisor as mod
 
-        monkeypatch.setattr(mod, "ensure_binary", lambda cfg: BINARY)
-        monkeypatch.setattr(mod, "_free_vram_mib", lambda: 26000)
+        monkeypatch.setattr(mod, "resolve_binary", lambda cfg: BINARY)
+        monkeypatch.setattr(mod, "_free_vram_mib", lambda **_: 26000)
         monkeypatch.setattr(mod, "_total_vram_mib", lambda: 28672)
         monkeypatch.setattr(mod, "_gguf_mib", lambda path: 16031)
         monkeypatch.setattr(mod, "_gguf_attention_kv_dims", lambda path: (17, 1024))
@@ -570,8 +589,8 @@ class TestTheAdmissionArithmetic:
         # clears the arithmetic. It must not be trusted into a launch.
         import dpc_client_core.managers.llama_server_supervisor as mod
 
-        monkeypatch.setattr(mod, "ensure_binary", lambda cfg: BINARY)
-        monkeypatch.setattr(mod, "_free_vram_mib", lambda: 30000)
+        monkeypatch.setattr(mod, "resolve_binary", lambda cfg: BINARY)
+        monkeypatch.setattr(mod, "_free_vram_mib", lambda **_: 30000)
         monkeypatch.setattr(mod, "_total_vram_mib", lambda: 28672)
         monkeypatch.setattr(mod, "_gguf_mib", lambda path: 16031)
         monkeypatch.setattr(mod, "_gguf_attention_kv_dims", lambda path: (17, 1024))
@@ -589,8 +608,8 @@ class TestTheAdmissionArithmetic:
     async def test_a_card_that_cannot_hold_any_rung_fails_without_launching(self, monkeypatch):
         import dpc_client_core.managers.llama_server_supervisor as mod
 
-        monkeypatch.setattr(mod, "ensure_binary", lambda cfg: BINARY)
-        monkeypatch.setattr(mod, "_free_vram_mib", lambda: 26000)
+        monkeypatch.setattr(mod, "resolve_binary", lambda cfg: BINARY)
+        monkeypatch.setattr(mod, "_free_vram_mib", lambda **_: 26000)
         monkeypatch.setattr(mod, "_total_vram_mib", lambda: 28672)
         monkeypatch.setattr(mod, "_gguf_mib", lambda path: 20000)
         monkeypatch.setattr(mod, "_gguf_attention_kv_dims", lambda path: (17, 1024))
@@ -606,8 +625,8 @@ class TestTheAdmissionArithmetic:
         # still loaded when named explicitly, and the log says so.
         import dpc_client_core.managers.llama_server_supervisor as mod
 
-        monkeypatch.setattr(mod, "ensure_binary", lambda cfg: BINARY)
-        monkeypatch.setattr(mod, "_free_vram_mib", lambda: 30000)
+        monkeypatch.setattr(mod, "resolve_binary", lambda cfg: BINARY)
+        monkeypatch.setattr(mod, "_free_vram_mib", lambda **_: 30000)
         monkeypatch.setattr(mod, "_total_vram_mib", lambda: 28672)
         monkeypatch.setattr(mod, "_gguf_mib", lambda path: 16031)
         monkeypatch.setattr(mod, "_gguf_attention_kv_dims", lambda path: (17, 1024))
@@ -753,3 +772,63 @@ class TestTelemetryUnderConcurrency:
         sup._in_flight = 0
 
         assert sup.last_task_timings()["prefill_tok_s"] == 438
+
+
+class TestTheFitMemoIsPerBuild:
+    """The KV-fit memo sits beside the pins and its key names the build that ran.
+
+    Johnny's case (B2 step 3): a memo entry with free_mib 0 always hits, so a key
+    without the build would let a new pin skip the ladder on the old pin's word.
+    """
+
+    def _with_pins_in(self, monkeypatch, tmp_path):
+        from dpc_client_core.managers import llama_server_fetcher as fetcher
+
+        monkeypatch.setattr(fetcher, "DPC_HOME", tmp_path)
+        return fetcher
+
+    def test_the_memo_is_written_beside_the_pins_not_inside_one(self, monkeypatch, tmp_path):
+        fetcher = self._with_pins_in(monkeypatch, tmp_path)
+        assert not fetcher.pins_dir().exists()
+        _sup()._write_fit_memo("k", "q8_0", 30000)
+        memo = fetcher.pins_dir() / ".dpc-kv-fit.json"
+        assert memo.is_file()
+        assert not (fetcher.install_root() / ".dpc-kv-fit.json").exists()
+        assert _sup()._read_fit_memo()["k"]["type"] == "q8_0"
+
+    @pytest.mark.asyncio
+    async def test_a_memo_entry_of_one_pin_is_not_a_hit_for_the_next(self, monkeypatch, tmp_path):
+        import dpc_client_core.managers.llama_server_supervisor as mod
+
+        self._with_pins_in(monkeypatch, tmp_path)
+        monkeypatch.setattr(mod, "resolve_binary", lambda cfg: BINARY)
+        monkeypatch.setattr(mod, "_free_vram_mib", lambda **_: 31200)
+        monkeypatch.setattr(mod, "_total_vram_mib", lambda: None)
+        monkeypatch.setattr(mod, "LLAMA_CPP_TAG", "b11669")
+        _sup()._write_fit_memo(_sup()._fit_key(), "q4_0", 0)  # free_mib 0: hits on any card
+
+        async def run():
+            sup = _sup()
+            attempts = []
+
+            async def fake_launch(binary, cache_type=None):
+                attempts.append(cache_type)
+                return {"total_slots": 4}
+
+            sup._launch = fake_launch
+            await sup.ensure_running()
+            return attempts
+
+        assert await run() == ["q4_0"]  # the same build trusts its own memo
+        monkeypatch.setattr(mod, "LLAMA_CPP_TAG", "b11700")
+        assert await run() == ["q8_0"]  # the next pin runs the ladder
+
+    def test_a_configured_binary_has_its_own_key_and_a_rebuild_changes_it(self, tmp_path):
+        binary = tmp_path / "llama-server.exe"
+        binary.write_bytes(b"operator build")
+        pinned = _sup()._fit_key()
+        configured = _sup(binary_path=str(binary))._fit_key()
+        assert configured != pinned
+        assert str(binary.resolve()) in configured
+        binary.write_bytes(b"operator build, rebuilt")
+        assert _sup(binary_path=str(binary))._fit_key() != configured

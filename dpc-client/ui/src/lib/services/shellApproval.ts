@@ -19,6 +19,11 @@ export interface ShellApprovalRequest {
   /** That chat under a name a person recognises — a group name, "Johnny (1:1)",
    *  a peer name, or the id itself when nothing could name it. */
   conversation_title?: string;
+  /** ADR-053 D-b: who asked, present only when it was not the owner; the card is the
+   *  call's one card and names them. */
+  asker?: import('$lib/utils/scheduleApprovalText').AskerFields | null;
+  /** ADR-053: where the command runs, resolved; sent with `asker`. */
+  cwd?: string | null;
 }
 
 export interface ShellExecutionResult {
@@ -42,10 +47,19 @@ export type ShellApprovalResolution =
   | "expired"
   | "superseded";
 
+/** Where a request was closed: the dialog, the Telegram buttons, the agent
+ *  giving up, or the other surface having answered first. */
+export type ShellApprovalResolvedVia =
+  | "desktop"
+  | "telegram"
+  | "timeout"
+  | "superseded";
+
 export interface ShellApprovalResolved {
   request_id: string;
   resolution: ShellApprovalResolution;
-  /** The same thing for a person to read, e.g. "✅ Approved elsewhere." */
+  resolved_via: ShellApprovalResolvedVia;
+  /** The same thing for a person to read, e.g. "✅ Approved on the desktop." */
   outcome: string;
 }
 

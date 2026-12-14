@@ -24,6 +24,14 @@ D-PC Messenger uses Python's standard library `logging` module for comprehensive
 2025-12-01 14:23:45,456 - INFO - dpc_client_core.p2p_manager - Direct TLS server listening on 0.0.0.0:8888
 ```
 
+**Secrets are redacted.** The UI command payloads logged at DEBUG hide any string under a
+field whose name is or ends in `key`, `token`, `secret`, `password` or `credential`
+(`set_key`, and an `api_key_env` holding a variable name, stay readable). Every line written
+to `dpc-client.log`, `ui.log` and the console also passes a filter that replaces values by
+shape: `sk-` keys, Gemini `AIza…`, Hugging Face `hf_…`, GitHub `ghp_…`/`github_pat_…`, JWTs,
+the secret half of a Telegram bot token, and a quoted `"api_key": "…"`-style pair. A key
+with no distinctive shape is caught only where it sits under such a field name.
+
 ## Configuration
 
 ### Basic Configuration (config.ini)
@@ -199,6 +207,53 @@ Look for:
 - Message framing errors
 - JSON serialization failures
 - Command validation errors
+
+### Common Start-up Issues (no log needed)
+
+Moved from `CLAUDE.md`'s debugging tips on 2026-11-15. Per-module levels are set in the
+`[logging.modules]` section of `config.ini` (see [Per-Module Configuration](#per-module-configuration));
+`DPC_LOG_MODULE_LEVELS`, used in the examples above, is not read by any Python file in
+`dpc_client_core` (checked 2026-11-15), so prefer the config section.
+
+- **Backend:** port 8888 or 9999 already in use; certificate files missing in `~/.dpc/`;
+  AI provider not configured in `~/.dpc/providers.json`.
+- **Frontend:** check the Tauri dev tools (right-click in the app → "Inspect Element"; the
+  console shows the WebSocket connection status). Usual causes: the backend is not running
+  (the WebSocket connection fails), or a SvelteKit HMR port conflict on 1420.
+- **Hub:** `docker-compose ps` (is PostgreSQL running?) and `uv run alembic current`
+  (migration status). Usual causes: PostgreSQL not started, missing variables in `.env`,
+  OAuth credentials not configured.
+- **WebRTC:** test STUN/TURN with `uv run pytest tests/test_turn_connectivity.py` in
+  `dpc-client/core` (see [WEBRTC_SETUP_GUIDE.md](WEBRTC_SETUP_GUIDE.md)); the Hub signalling
+  endpoint is `ws://localhost:8000/ws/signal` in development, and both clients must be logged
+  in and connected to the Hub.
+
+### Ctrl+C Does Not Stop the Backend (Windows)
+
+A process on the backend's console that switches it to raw input and is killed
+before switching back leaves `ENABLE_PROCESSED_INPUT` off, and Ctrl+C is then
+read as a character. The backend checks its console input mode once a second
+(`dpc_client_core.console_guard`) and turns PROCESSED, LINE and ECHO input back
+on by itself. Look for:
+- `Console input lost ENABLE_PROCESSED_INPUT` (WARNING) — the old and new mode
+  and every process on the console at that moment, which is what names the
+  culprit
+- `Console input mode restored` (INFO) — Ctrl+C works again
+- `Console input mode could not be restored` (WARNING, once) — it does not;
+  stop the backend from the UI or Task Manager
+
+The writer found on 2026-10-25 was `more` at its `-- More --` prompt in an
+agent's `run_shell` command, killed by the command's timeout. Agent commands
+(`run_shell`, the git tools, `read_document`'s DjVuLibre calls) now run on a
+hidden console of their own on Windows and in a session of their own with no
+controlling terminal on Linux and macOS, so they cannot reach the backend's
+console. A command killed at its timeout is logged by
+`dpc_client_core.dpc_agent.tools.process`, beside the memory-ceiling kill:
+- `the command tree of pid … for run_shell ran past its 240s timeout - the
+  command and its descendants were killed; 1151755 chars of stdout and 0 of
+  stderr captured; the output ends at a pager prompt '-- More  --': <the first
+  200 characters of the command>` (WARNING) — the pager clause appears only
+  when the output ends at one
 
 ## Viewing Logs
 

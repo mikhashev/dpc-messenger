@@ -24,6 +24,8 @@ from typing import Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
 
+# The provider types service.transcribe_audio can transcribe with.
+VOICE_PROVIDER_TYPES = ("local_whisper", "openai", "openai_compatible")
 
 
 def _name_refusal(name):
@@ -48,6 +50,24 @@ def _name_refusal(name):
     return ""
 
 
+
+def local_voice_alias_refusal(service: Any, voice_alias: Optional[str]) -> Optional[str]:
+    """Why a per-agent Voice alias cannot be saved; None when it can.
+
+    The voice is transcribed on this node, so it must be a local provider that
+    transcribes. '' and None pass. A module function, not a method: test services
+    borrow save_agent_model_config onto plain namespaces that carry no helpers.
+    """
+    providers = getattr(getattr(service, "llm_manager", None), "providers", None) or {}
+    if voice_alias:
+        provider = providers.get(voice_alias)
+        if provider is None:
+            return f"Voice model '{voice_alias}' is not a provider on this node."
+        kind = (getattr(provider, "config", None) or {}).get("type", "")
+        if kind not in VOICE_PROVIDER_TYPES:
+            return f"Voice model '{voice_alias}' does not transcribe (type '{kind}')."
+    return None
+
 class AgentService:
     """DPC Agent lifecycle management."""
 
@@ -57,11 +77,33 @@ class AgentService:
         local_api,
         firewall,
         peer_metadata: Dict,
+        own_addresses_getter=None,
     ):
+        self._own_addresses_getter = own_addresses_getter
         self.llm_manager = llm_manager
         self.local_api = local_api
         self.firewall = firewall
         self.peer_metadata = peer_metadata
+        self._turn_broadcasts: set = set()
+        from .dpc_agent.run_gate import set_turn_listener
+        set_turn_listener(self._broadcast_agent_turn)
+
+    def _broadcast_agent_turn(self, snapshot: Dict[str, Any]) -> None:
+        """Send one agent's turn snapshot to the UI as `agent_turn_updated`.
+
+        Called on the event loop's thread by the run gate at every change; the
+        snapshot is taken at the change, so a send that lands late still says
+        what was true then, and `ts` lets the UI keep the newest."""
+        import asyncio
+        if self.local_api is None or not hasattr(self.local_api, "broadcast_event"):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.local_api.broadcast_event("agent_turn_updated", snapshot))
+        self._turn_broadcasts.add(task)
+        task.add_done_callback(self._turn_broadcasts.discard)
 
     def get_state(self) -> Dict[str, Any]:
         """Runtime snapshot for debugging/introspection."""
@@ -215,13 +257,34 @@ class AgentService:
     async def list_agents(self) -> Dict[str, Any]:
         """List all registered DPC Agents."""
         from .dpc_agent.utils import AgentRegistry, load_agent_config
+        from .dpc_agent.run_gate import agent_turn_fields
 
         try:
             registry = AgentRegistry()
             agents = registry.list_agents()
 
+            # Which model roles of which agent name an alias this node does not
+            # hold: the check the providers save reports as warnings, per agent.
+            # `alias_roles` is what each agent names, held or not, for the
+            # screen that is about to delete a provider.
+            missing: Dict[str, Any] = {}
+            named: Dict[str, Any] = {}
+            llm_manager = getattr(self, "llm_manager", None)
+            if llm_manager is not None:
+                from . import provider_alias_refs
+                home = llm_manager.config_path.parent
+                missing = provider_alias_refs.unresolved_agent_roles(
+                    list(llm_manager.providers), home)
+                named = provider_alias_refs.agent_alias_roles(home)
+
             for agent in agents:
                 agent_id = agent.get("agent_id", "")
+                agent["missing_aliases"] = missing.get(agent_id, [])
+                agent["alias_roles"] = named.get(agent_id, {})
+                # The turn and the waiting chats as they are now; every later
+                # change arrives as `agent_turn_updated`.
+                agent.update(agent_turn_fields(agent_id) if agent_id
+                             else {"turn": None, "waiting": []})
                 if agent_id:
                     cfg = load_agent_config(agent_id) or {}
                     if cfg.get("name"):
@@ -230,6 +293,10 @@ class AgentService:
                         agent["compute_host"] = cfg["compute_host"]
                     if cfg.get("reasoning_effort"):
                         agent["reasoning_effort"] = cfg["reasoning_effort"]
+                    # The agent chat's header states these and its voice input uses
+                    # the voice one; absent = the node's global provider.
+                    if cfg.get("voice_provider_alias"):
+                        agent["voice_provider_alias"] = cfg["voice_provider_alias"]
 
             return {
                 "status": "success",
@@ -739,9 +806,11 @@ class AgentService:
             except KeyError:
                 prio = TaskPriority.NORMAL
 
+            # The Task Board is the owner's UI, so its task runs as a UI turn.
+            data = {**(data or {}), "_message_source": "ui"}
             task = agent_manager._agent.schedule_task(
                 task_type=task_type,
-                data=data or {},
+                data=data,
                 priority=prio,
                 delay_seconds=delay_seconds if delay_seconds > 0 else 0,
             )
@@ -817,24 +886,28 @@ class AgentService:
         """Resolve the context window for an agent using its stored config.
 
         Priority:
-        1. config.json context_window (stored at creation time)
-        2. Local provider lookup via provider_alias
+        1. The live manager, which knows an alias a chat picked for itself
+        2. config.json context_window (stored at creation time)
         3. peer_metadata cache (for remote-host agents)
-        4. Active local model fallback
+        4. The alias, or the alias the adapter falls back on
+
+        0 when nobody knows.
         """
         if not self.llm_manager:
             return 0
         try:
+            dpc_provider = self.llm_manager.providers.get("dpc_agent")
+            manager = (getattr(dpc_provider, "_managers", None) or {}).get(agent_id)
+            if manager is not None:
+                return manager._window_of_chat(agent_id) or 0
             from .dpc_agent.utils import load_agent_config
             agent_cfg = load_agent_config(agent_id) or {}
             stored_cw = agent_cfg.get("context_window")
             if stored_cw:
                 return int(stored_cw)
             provider_alias = agent_cfg.get("provider_alias", "")
-            if provider_alias and provider_alias in self.llm_manager.providers:
-                model = self.llm_manager.providers[provider_alias].model
-                return self.llm_manager.get_context_window(model) or 0
             compute_host = agent_cfg.get("compute_host", "")
+            # The order the adapter routes in, as the manager reads it: a host set goes first.
             if compute_host and provider_alias:
                 peer_providers = self.peer_metadata.get(compute_host, {}).get("providers", [])
                 for p in peer_providers:
@@ -842,11 +915,12 @@ class AgentService:
                         cw = p.get("context_window")
                         if cw:
                             return int(cw)
-                        if p.get("model"):
-                            return self.llm_manager.get_context_window(p["model"]) or 0
-                        break
-            _model = self.llm_manager.get_active_model_name()
-            return self.llm_manager.get_context_window(_model) or 0
+                        return (self.llm_manager.lookup_context_window(p["model"]) or 0) if p.get("model") else 0
+            for alias in (provider_alias, getattr(self.llm_manager, "agent_provider", None),
+                          self.llm_manager.default_provider):
+                if alias and alias in self.llm_manager.providers:
+                    return self.llm_manager.alias_context_window(alias) or 0
+            return 0
         except Exception:
             return 0
 
@@ -872,6 +946,20 @@ class AgentService:
                     entry["is_remote"] = True
                     entry["peer_id"] = peer_id
                     providers_list.append(entry)
+            # Where each model's calls go: `route` and `provider_kind`, the
+            # words of the runtime budget, so the dialog can say where data goes.
+            from dpc_client_core.dpc_agent.provider_facts import provider_row_facts
+            try:
+                own = self._own_addresses_getter() if self._own_addresses_getter else None
+            except Exception:
+                own = None
+            for entry in providers_list:
+                try:
+                    entry.update(provider_row_facts(entry, self.llm_manager, self.peer_metadata, own))
+                except Exception as e:
+                    # Said as unknown on the screen, not left blank.
+                    logger.warning("provider_row_facts failed for %s: %s", entry.get("alias"), e)
+                    entry["provider_kind"] = "unknown"
             return {
                 "status": "ok",
                 "agent_id": agent_id,
@@ -883,6 +971,8 @@ class AgentService:
                 "compaction_provider": config.get("compaction_provider"),
                 "compaction_threshold": config.get("compaction_threshold", 0.8),
                 "reasoning_effort": config.get("reasoning_effort", ""),
+                "voice_provider_alias": config.get("voice_provider_alias", ""),
+                "global_voice_provider": getattr(self.llm_manager, "voice_provider", None) or "",
                 "retrieval_vector": config.get("retrieval_vector", "native"),
                 "retrieval_text": config.get("retrieval_text", "native"),
                 "providers": providers_list,
@@ -918,6 +1008,7 @@ class AgentService:
         retrieval_vector: str = None,
         retrieval_text: str = None,
         reasoning_effort: str = None,
+        voice_provider_alias: str = None,
         providers_getter=None,
     ) -> Dict[str, Any]:
         """Save per-agent model configuration (Main LLM + Sleep LLM +
@@ -928,9 +1019,14 @@ class AgentService:
             if not registry.get_agent(agent_id):
                 return {"status": "error", "message": f"Agent not found: {agent_id}"}
             config = load_agent_config(agent_id)
+            # Voice runs on this node: a name this node does not hold, or one that
+            # cannot transcribe, is refused before anything is written.
+            refused = local_voice_alias_refusal(self, voice_provider_alias)
+            if refused:
+                return {"status": "error", "message": refused}
             if provider_alias is not None:
-                config["provider_alias"] = provider_alias
-                registry.update_agent(agent_id, {"provider_alias": provider_alias})
+                previous_alias = config.get("provider_alias")
+                previous_host = config.get("compute_host") or ""
                 # Local first. An alias is a bare string and two machines may
                 # well use the same one; until 2026-08-31 only `peer_metadata`
                 # was consulted here, so a peer advertising our own name took
@@ -938,7 +1034,8 @@ class AgentService:
                 # peer ahead of every local branch, so it never came back.
                 local_providers = getattr(getattr(self, "llm_manager", None), "providers", None) or {}
                 resolved_peer = None
-                if provider_alias in local_providers:
+                served_locally = provider_alias in local_providers
+                if served_locally:
                     logger.info("Agent %s: '%s' is served locally — not resolving to a peer",
                                 agent_id, provider_alias)
                 else:
@@ -946,11 +1043,35 @@ class AgentService:
                         if any(p.get("alias") == provider_alias for p in meta.get("providers", [])):
                             resolved_peer = peer_id
                             break
-                if resolved_peer:
+                # Found nowhere: the host peer may simply be offline right now.
+                # An alias the agent already holds, with a host on record, is
+                # left exactly as it is — clearing the host here would turn a
+                # remote agent into a local one naming an alias this node does
+                # not have. Any other alias found nowhere is refused, so no
+                # dangling config is written (2026-10-31).
+                keep_offline_host = (
+                    not served_locally and not resolved_peer
+                    and provider_alias == previous_alias and bool(previous_host)
+                )
+                if not served_locally and not resolved_peer and provider_alias != previous_alias:
+                    return {
+                        "status": "error",
+                        "message": (f"Model '{provider_alias}' is served neither locally nor by a "
+                                    f"connected peer; the agent's model was not changed."),
+                    }
+                config["provider_alias"] = provider_alias
+                registry.update_agent(agent_id, {"provider_alias": provider_alias})
+                if keep_offline_host:
+                    logger.info("Agent %s: host %s of '%s' is offline — host and context window kept",
+                                agent_id, previous_host, provider_alias)
+                elif resolved_peer:
                     config["compute_host"] = resolved_peer
                     cw = self._peer_provider_context_window(resolved_peer, provider_alias)
                     if cw:
                         config["context_window"] = cw
+                    else:
+                        # The number on record was the previous alias's.
+                        config.pop("context_window", None)
                     registry.update_agent(agent_id, {"compute_host": resolved_peer})
                 else:
                     config["compute_host"] = ""
@@ -972,6 +1093,9 @@ class AgentService:
                 config["retrieval_vector"] = retrieval_vector
             if retrieval_text is not None:
                 config["retrieval_text"] = retrieval_text
+            # '' is the panel's «Default (global)»; None leaves the field alone.
+            if voice_provider_alias is not None:
+                config["voice_provider_alias"] = voice_provider_alias
             # '' is the panel's «Default (global)»: drop the agent's own level so
             # the alias decides again. None means the caller left the field alone.
             if reasoning_effort is not None:
@@ -980,7 +1104,9 @@ class AgentService:
                 else:
                     config.pop("reasoning_effort", None)
             save_agent_config(agent_id, config)
-            context_window = await self._refresh_live_agent_manager(agent_id, config)
+            # An agent with no live manager has a window too, and the chat header wants it.
+            context_window = (await self._refresh_live_agent_manager(agent_id, config)
+                              or self._resolve_agent_token_limit(agent_id) or None)
             providers_data = await providers_getter() if providers_getter else {"providers": [], "default_provider": ""}
             return {
                 "status": "ok",
@@ -993,6 +1119,7 @@ class AgentService:
                 "compaction_provider": config.get("compaction_provider"),
                 "compaction_threshold": config.get("compaction_threshold", 0.8),
                 "reasoning_effort": config.get("reasoning_effort", ""),
+                "voice_provider_alias": config.get("voice_provider_alias", ""),
                 "retrieval_vector": config.get("retrieval_vector", "native"),
                 "retrieval_text": config.get("retrieval_text", "native"),
                 "context_window": context_window,
@@ -1010,7 +1137,8 @@ class AgentService:
     async def get_session_archive_info(self, conversation_id: str) -> Dict[str, Any]:
         """Return archive metadata for a conversation's session archive folder."""
         try:
-            archive_dir = Path.home() / ".dpc" / "conversations" / conversation_id / "archive"
+            from dpc_protocol.paths import dpc_home
+            archive_dir = dpc_home() / "conversations" / conversation_id / "archive"
             if self.firewall:
                 _, max_sessions = self.firewall.get_history_settings(conversation_id)
             else:
@@ -1055,7 +1183,8 @@ class AgentService:
     async def clear_session_archives(self, conversation_id: str, keep_latest: int = 0) -> Dict[str, Any]:
         """Delete archived sessions, optionally keeping the most recent N."""
         try:
-            archive_dir = Path.home() / ".dpc" / "conversations" / conversation_id / "archive"
+            from dpc_protocol.paths import dpc_home
+            archive_dir = dpc_home() / "conversations" / conversation_id / "archive"
 
             if not archive_dir.exists():
                 return {"status": "success", "deleted_count": 0, "remaining": 0}
@@ -1075,6 +1204,18 @@ class AgentService:
                         pass
                 except Exception as e:
                     logger.warning("Failed to delete archive %s: %s", p.name, e)
+
+            # The search index keeps the text of every session it read, so a deleted
+            # session must not outlive itself there; the next search rebuilds it. Queued
+            # behind any search still writing it, and not awaited: this runs on the UI
+            # socket's read loop.
+            from .dpc_agent.tools.archive import INDEX_DIR
+            index_dir = archive_dir / INDEX_DIR
+            if deleted and index_dir.exists():
+                import shutil
+                from .dpc_agent.index_writer import writer_for
+                writer_for(index_dir).submit(
+                    lambda: shutil.rmtree(index_dir, ignore_errors=True))
 
             remaining = len(archives) - deleted
             logger.info("Cleared %d archives for %s (%d remaining)", deleted, conversation_id, remaining)

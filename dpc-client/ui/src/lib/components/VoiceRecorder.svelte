@@ -1,5 +1,16 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { logAction } from '$lib/utils/actionLog';
+  import {
+    cancelBrowserRecordingSession,
+    cancelTauriRecording,
+    createBrowserRecordingSession,
+    finalizeBrowserRecordingSession,
+    isTauriEnvironment,
+    removeVoiceTempFile,
+    stopStreamTracks,
+    type BrowserRecordingSession,
+  } from '$lib/utils/voiceCleanup';
 
   interface VoiceRecorderProps {
     disabled?: boolean;
@@ -14,14 +25,44 @@
   let recordingDuration = $state(0);
   let recordingStartTime = $state<number | null>(null);
   let timerInterval: ReturnType<typeof setInterval> | null = null;
+  let activeRecordingPath: string | null = null;
+  let recordingCancelled = false;
+  let activeAttemptId = 0;
+  let isStopping = false;
+  let mediaRecorder: MediaRecorder | null = null;
+  let mediaStream: MediaStream | null = null;
+  let activeBrowserSession: BrowserRecordingSession<MediaRecorder, MediaStream> | null = null;
+
+  function clearBrowserSessionRefs(session: BrowserRecordingSession<MediaRecorder, MediaStream>) {
+    if (activeBrowserSession === session) {
+      activeBrowserSession = null;
+    }
+    if (mediaRecorder === session.recorder) {
+      mediaRecorder = null;
+    }
+    if (mediaStream === session.stream) {
+      mediaStream = null;
+    }
+  }
 
   onMount(() => {
     // Check for Tauri environment
-    isTauri = typeof window !== 'undefined' && (
-      (window as any).isTauri === true ||
-      !!(window as any).__TAURI__
-    );
+    isTauri = isTauriEnvironment();
     console.log('[VoiceRecorder] Environment:', isTauri ? 'Tauri (using Rust backend)' : 'Browser (using getUserMedia)');
+
+    return () => {
+      recordingCancelled = true;
+      activeAttemptId++;
+      if (timerInterval) {
+        clearInterval(timerInterval);
+        timerInterval = null;
+      }
+      if (isRecording || activeRecordingPath !== null || activeBrowserSession !== null) {
+        void cancelRecording();
+      } else {
+        cleanup();
+      }
+    };
   });
 
   // Format duration as MM:SS
@@ -32,24 +73,32 @@
   }
 
   async function startRecording() {
-    // Reset duration for new recording
+    if (isRecording || isStopping) return;
+
+    const attemptId = ++activeAttemptId;
+    // Reset state for new recording
+    recordingCancelled = false;
+    activeRecordingPath = null;
     recordingDuration = 0;
     recordingStartTime = Date.now();
 
     if (isTauri) {
-      await startRecordingTauri();
+      await startRecordingTauri(attemptId);
     } else {
-      await startRecordingBrowser();
+      await startRecordingBrowser(attemptId);
     }
   }
 
   // Tauri/Rust backend recording (works on Linux)
-  async function startRecordingTauri() {
+  async function startRecordingTauri(attemptId: number) {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
 
       // Get DPC home directory for temp files
       const homeDir = await invoke('get_home_directory') as string;
+      if (recordingCancelled || attemptId !== activeAttemptId) {
+        return;
+      }
       const outputDir = `${homeDir}/.dpc/temp`;
 
       console.log('[VoiceRecorder] Starting Rust backend recording to:', outputDir);
@@ -57,62 +106,110 @@
       const result = await invoke('tauri_start_recording', {
         outputDir,
         maxDurationSeconds: maxDuration
-      });
+      }) as { output_path?: string } | null;
+
+      const startedPath = result?.output_path ?? null;
+
+      if (recordingCancelled || attemptId !== activeAttemptId) {
+        await cancelTauriRecording(startedPath, {
+          stopRecording: () => invoke<string>('tauri_stop_recording'),
+          getStatus: () => invoke('tauri_get_recording_status'),
+        });
+        return;
+      }
 
       console.log('[VoiceRecorder] Recording started:', result);
 
+      activeRecordingPath = startedPath;
       isRecording = true;
 
       // Start timer
       timerInterval = setInterval(() => {
         recordingDuration = Math.floor((Date.now() - (recordingStartTime || Date.now())) / 1000);
         if (recordingDuration >= maxDuration) {
+          logAction('voice_record_stop', isTauri ? 'tauri' : 'browser', 'programmatic', 'max_duration');
           stopRecording();
         }
       }, 1000);
 
     } catch (error) {
       console.error('[VoiceRecorder] Error starting recording (Tauri):', error);
-      alert(`Failed to start recording: ${error}`);
+      if (!recordingCancelled && attemptId === activeAttemptId) {
+        alert(`Failed to start recording: ${error}`);
+      }
     }
   }
 
   // Browser getUserMedia recording (original implementation)
-  async function startRecordingBrowser() {
+  async function startRecordingBrowser(attemptId: number) {
+    let session: BrowserRecordingSession<MediaRecorder, MediaStream> | null = null;
+    let acquiredStream: MediaStream | null = null;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream, {
+      acquiredStream = stream;
+      if (recordingCancelled || attemptId !== activeAttemptId) {
+        stopStreamTracks(stream);
+        return;
+      }
+      const recorder = new MediaRecorder(stream, {
         mimeType: getSupportedMimeType()
       });
+      session = createBrowserRecordingSession(recorder, stream);
+      activeBrowserSession = session;
+      mediaStream = stream;
+      mediaRecorder = recorder;
 
       const audioChunks: Blob[] = [];
 
-      mediaRecorder.ondataavailable = (e) => {
+      recorder.ondataavailable = (e) => {
         if (e.data.size > 0) {
           audioChunks.push(e.data);
         }
       };
 
-      mediaRecorder.onstop = () => {
-        const audioBlob = new Blob(audioChunks, { type: mediaRecorder?.mimeType || 'audio/webm' });
-        onRecordingComplete(audioBlob, recordingDuration);
-        cleanup();
+      recorder.onstop = () => {
+        const mimeType = recorder.mimeType || 'audio/webm';
+        finalizeBrowserRecordingSession(
+          session!,
+          () => clearBrowserSessionRefs(session!),
+          (duration) => {
+            const audioBlob = new Blob(audioChunks, { type: mimeType });
+            onRecordingComplete(audioBlob, duration);
+          },
+        );
       };
 
-      mediaRecorder.start();
+      if (recordingCancelled || attemptId !== activeAttemptId) {
+        clearBrowserSessionRefs(session);
+        stopStreamTracks(stream);
+        return;
+      }
+
+      recorder.start();
       isRecording = true;
 
       // Start timer
       timerInterval = setInterval(() => {
         recordingDuration++;
+        if (session) session.duration = recordingDuration;
         if (recordingDuration >= maxDuration) {
+          logAction('voice_record_stop', isTauri ? 'tauri' : 'browser', 'programmatic', 'max_duration');
           stopRecording();
         }
       }, 1000);
 
     } catch (error) {
+      if (session) {
+        clearBrowserSessionRefs(session);
+        stopStreamTracks(session.stream);
+      } else {
+        stopStreamTracks(acquiredStream);
+        if (attemptId === activeAttemptId) {
+          cleanup();
+        }
+      }
       console.error('[VoiceRecorder] Error starting recording (Browser):', error);
-      if (error instanceof Error) {
+      if (!recordingCancelled && attemptId === activeAttemptId && error instanceof Error) {
         if (error.name === 'NotAllowedError') {
           alert('Microphone permission denied. Please allow microphone access to record voice messages.');
         } else if (error.name === 'NotFoundError') {
@@ -135,11 +232,25 @@
   }
 
   async function stopRecordingTauri() {
+    if (isStopping) return;
+    isStopping = true;
+    const duration = recordingDuration;
+    activeRecordingPath = null;
+    if (timerInterval) {
+      clearInterval(timerInterval);
+      timerInterval = null;
+    }
+
     try {
       const { invoke } = await import('@tauri-apps/api/core');
 
       console.log('[VoiceRecorder] Stopping recording...');
       const outputPath = await invoke('tauri_stop_recording') as string;
+
+      if (recordingCancelled) {
+        await removeVoiceTempFile(outputPath);
+        return;
+      }
 
       console.log('[VoiceRecorder] Recording saved to:', outputPath);
 
@@ -158,15 +269,21 @@
       const relativePath = outputPath.slice(dpcIndex); // e.g., ".dpc/temp/voice_xxx.wav"
       const contents = await readFile(relativePath, { baseDir: BaseDirectory.Home });
 
+      if (recordingCancelled) {
+        await removeVoiceTempFile(outputPath);
+        return;
+      }
+
       // Create a blob from the WAV file (48 kHz mono, 16-bit PCM)
       // Python backend will transcode to OGG/Opus for transmission
       const blob = new Blob([contents], { type: 'audio/wav' });
-      onRecordingComplete(blob, recordingDuration, outputPath);
+      onRecordingComplete(blob, duration, outputPath);
 
     } catch (error) {
       console.error('[VoiceRecorder] Error stopping recording:', error);
       alert(`Failed to stop recording: ${error}`);
     } finally {
+      isStopping = false;
       isRecording = false;
       if (timerInterval) {
         clearInterval(timerInterval);
@@ -176,23 +293,56 @@
   }
 
   function stopRecordingBrowser() {
-    // This would be handled by the mediaRecorder.onstop callback
     isRecording = false;
     if (timerInterval) {
       clearInterval(timerInterval);
       timerInterval = null;
     }
+    const session = activeBrowserSession;
+    if (session) {
+      session.duration = recordingDuration;
+      session.cancelled = false;
+    }
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      mediaRecorder.stop();
+    } else {
+      cleanup();
+    }
   }
 
-  function cancelRecording() {
-    if (isRecording && isTauri) {
-      // Try to stop and delete the recording
-      stopRecording();
-    } else {
-      stopRecordingBrowser();
-    }
+  async function cancelRecording() {
+    recordingCancelled = true;
+    activeAttemptId++;
+    const wasRecording = isRecording || activeRecordingPath !== null;
+    isRecording = false;
     recordingDuration = 0;
     recordingStartTime = null;
+    if (timerInterval) {
+      clearInterval(timerInterval);
+      timerInterval = null;
+    }
+
+    if (isTauri) {
+      const knownPath = activeRecordingPath;
+      activeRecordingPath = null;
+      if (wasRecording && !isStopping) {
+        const { invoke } = await import('@tauri-apps/api/core');
+        await cancelTauriRecording(knownPath, {
+          stopRecording: () => invoke<string>('tauri_stop_recording'),
+          getStatus: () => invoke('tauri_get_recording_status'),
+        });
+      }
+    } else {
+      const session = activeBrowserSession;
+      if (session) {
+        cancelBrowserRecordingSession(session, () => clearBrowserSessionRefs(session));
+      } else {
+        if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+          mediaRecorder.stop();
+        }
+        cleanup();
+      }
+    }
   }
 
   function getSupportedMimeType(): string {
@@ -214,25 +364,18 @@
   }
 
   function cleanup() {
-    // Browser-specific cleanup
+    stopStreamTracks(mediaStream);
+    mediaStream = null;
+    mediaRecorder = null;
+    activeBrowserSession = null;
   }
-
-  // Cleanup on unmount
-  onMount(() => {
-    return () => {
-      if (timerInterval) {
-        clearInterval(timerInterval);
-      }
-      cleanup();
-    };
-  });
 </script>
 
 <div class="voice-recorder" class:disabled>
   {#if !isRecording}
     <button
       class="mic-button"
-      onmousedown={startRecording}
+      onmousedown={(e) => { if (!isRecording && !isStopping) logAction('voice_record_start', isTauri ? 'tauri' : 'browser', e); startRecording(); }}
       disabled={disabled}
       title="Record voice message"
     >
@@ -249,7 +392,7 @@
       </div>
       <button
         class="stop-button"
-        onmousedown={stopRecording}
+        onmousedown={(e) => { if (isRecording) logAction('voice_record_stop', isTauri ? 'tauri' : 'browser', e); stopRecording(); }}
         title="Stop recording"
       >
         <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
@@ -258,7 +401,7 @@
       </button>
       <button
         class="cancel-button"
-        onmousedown={cancelRecording}
+        onmousedown={(e) => { if (isRecording || activeRecordingPath !== null) logAction('voice_record_cancel', isTauri ? 'tauri' : 'browser', e); cancelRecording(); }}
         title="Cancel recording"
       >
         <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">

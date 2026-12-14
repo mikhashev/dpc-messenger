@@ -6,27 +6,47 @@ Files are split into chunks, transferred with hash verification, and support
 progress tracking and cancellation.
 
 Architecture:
-- Chunked transfer (64KB default) for resumability
-- SHA256 hash verification for integrity
+- Chunked transfer. The sender picks the chunk size per file, before the
+  fingerprint, from the file's size, the connection tier and the rate measured
+  to that peer (chunk_window.py; ADR-047 phase 0), and streams the chunks in
+  windows on the connection's data lane, behind chat (send_lanes.py). The
+  receiver writes each verified chunk at its offset (index * the offer's
+  chunk_size) into a temporary file beside the final one, so its memory grows
+  with the number of chunks, not with the file
+- Per-chunk CRC32 (re-asked through FILE_CHUNK_RETRY), SHA256 of the whole file
+  read back from disk at the end
+- The author's signed `file_description` (ADR-047 phase 1, DPTP §4.4) rides the
+  offer, relays and holders copy it byte for byte, and the receiver checks it
+  (`offer_file_description`) and, at the end, binds the bytes to its hash and
+  `chunks_hash` whatever `verify_hash` says
+- A chunk that has not arrived is re-asked after a silence; after a bounded
+  number of fruitless rounds the receiver gives up with `missing_chunks`
+- No resume: a transfer that ends (cancel, disconnect, restart, failure)
+  deletes its temporary file and starts over from the beginning next time
 - Progress callbacks for UI updates
-- Background transfer for large files (>50MB)
-- Firewall-gated (explicit allow rules required)
+- Firewall-gated: node or group entry, else the direct-connection entry (ask by
+  default: a proved key is not an acquaintance), else the user is asked
+- An offer that waits for a person has a deadline on both sides (see
+  OFFER_ANSWER_DEADLINE_S, UNANSWERED_UPLOAD_RELEASE_S)
 
 Transfer Flow:
 1. Sender: Compute hash, create FILE_OFFER
 2. Receiver: Check firewall, prompt user, send FILE_ACCEPT
 3. Sender: Send FILE_CHUNK messages (with progress)
-4. Receiver: Reassemble, verify hash, send FILE_COMPLETE
+4. Receiver: Write each chunk to the temporary file, verify hash, rename it onto
+   a free name (a taken one gets `_N`; nothing on disk is replaced), send FILE_COMPLETE
 5. Both: Update conversation history with attachment metadata
 
 Features:
-- No hard size limit (large files use background process)
+- No size limit in this module; the receiver's firewall may set one. The
+  offer still carries one CRC per chunk, which grows with the file
 - Direct TLS preferred for >100MB (fallback to WebRTC/relay for smaller)
 - Per-peer storage: ~/.dpc/conversations/{peer_id}/files/
 - Metadata references in conversation history (not full content)
 
 Privacy:
-- Files require explicit firewall rules (not auto-allowed)
+- A sender no rule names is put to the user, a directly connected one included
+  unless the owner set `file_transfer.proved_connection` to allow
 - Optional per-peer size limits
 - Optional MIME type restrictions
 """
@@ -34,14 +54,28 @@ Privacy:
 import asyncio
 import logging
 import hashlib
+import os
+import re
+import secrets
 import base64
+import time
 import uuid
 import zlib  # For CRC32 checksums
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Dict, Callable, List, Any, TYPE_CHECKING
+from typing import Optional, Dict, Callable, List, Any, NamedTuple, Tuple, TYPE_CHECKING
 from dataclasses import dataclass, field
 from enum import Enum
+
+from ..firewall import FILE_TRANSFER_PROVED_CONNECTION_DEFAULT, FILE_TRANSFER_PROVED_CONNECTION_KEY, is_blocked_by
+from ..p2p_manager import peer_proof
+from ..send_lanes import DataWindowResult
+from .chunk_window import (
+    ChunkWindow, PeerLinkRates, choose_chunk_size, parse_chunk_delay_setting, parse_chunk_size_setting,
+    MAX_CHUNKS_PER_OFFER, SMALL_FILE_CHUNK_BYTES, description_chunk_size,
+)
+from .transfer_speed import TransferSpeed
 
 if TYPE_CHECKING:
     from ..p2p_manager import P2PManager
@@ -49,6 +83,215 @@ if TYPE_CHECKING:
     from ..settings import Settings
 
 logger = logging.getLogger(__name__)
+
+# Preparation progress reaches the UI over its local websocket. At disk speed a
+# fixed byte interval emitted ~13 events a second on a 47 GB file and the socket
+# died on its keepalive ping, so progress is limited by time, not by volume.
+PREPARATION_PROGRESS_MIN_INTERVAL_S = 0.5
+
+# One read of the file serves both digests; the block is a multiple of the chunk size.
+HASH_READ_BLOCK_BYTES = 8 * 1024 * 1024
+
+_monotonic = time.monotonic  # Indirection so a test can drive the clock
+_answer_sleep = asyncio.sleep  # Indirection so a test can hold the answer clocks
+
+
+def _discard_result(future) -> None:
+    """Retrieve a finished future's outcome nobody waits for, so asyncio logs nothing."""
+    if not future.cancelled():
+        future.exception()
+
+# Receiving. The sender streams chunks back to back, so a silence means the
+# stream has ended or lost something, not that it is slow: 30 s of nothing is
+# 64 KB at ~2 KB/s, slower than any relay we route through. A sender of this
+# build keeps one chunk well inside it (chunk_window.py: at most 1 MiB until it
+# has measured the link, then what the link moves in CHAT_WAIT_SLO_S).
+RECEIVE_STALL_TIMEOUT_S = 30.0
+# Indices re-asked per round: 64 chunks (4 MB at the default size) keeps one
+# re-ask from flooding the sender, which answers each with its own file read.
+RECEIVE_REASK_BATCH = 64
+# Sending. Timed-out windows in a row that handed nothing to the transport
+# before the upload ends with `send_error` (each waits at least
+# chunk_window.DRAIN_TIMEOUT_FLOOR_S), and how long that FILE_CANCEL may wait
+# on a connection that is not taking data.
+SEND_STALL_WINDOWS = 3
+SEND_CANCEL_TIMEOUT_S = 5.0
+# Rounds in a row with no new chunk before the receiver gives up. With the
+# timeout above a chunk that is never sent ends the transfer within
+# (rounds + 1) * timeout = 120 s of the last chunk that did arrive.
+RECEIVE_STALL_ROUNDS = 3
+# FILE_CANCEL reason for a receive that cannot be written to the local disk
+# (disk full, permission). No word in DPTP §3.11 covered it: this one is new.
+RECEIVE_ERROR_REASON = "receive_error"
+# FILE_CANCEL reason for a group file offer this node already has under the
+# same identity: received, still receiving, or sent it itself. The sender takes
+# it as a quiet success. Mike's word, 2026-10-25.
+ALREADY_RECEIVED_REASON = "already_received"
+# FILE_CANCEL reason for an offer whose author-signed `file_description`
+# (ADR-047 phase 1, specs/dptp_v1.md §4.4) does not hold: the signature fails
+# (another signer, another chat, an altered field) or the offer's name, size,
+# hash or MIME type is not the description's. Pending Mike as a name.
+FILE_SIGNATURE_REJECTED_REASON = "file_signature_rejected"
+# How many CERT_REQUESTs for file authors, and waits for their certificates, a
+# node keeps at once (each also expires after the answer wait): the author id
+# is the offer's to choose, so a peer naming made-up authors must not grow them.
+CERTIFICATE_WAITS_MAX = 256
+# How long, and for how many ids, a receiver remembers a FILE_CANCEL it sent. A
+# sender that kept streaming (its loop had not seen the cancel yet) is answered
+# once more with the same reason per window, not once per chunk.
+CANCEL_MEMORY_S = 600.0
+CANCEL_MEMORY_MAX = 256
+# An identity field read off a peer's offer becomes a record id here: bounded.
+_MAX_IDENTITY_CHARS = 128
+
+# FILE_CANCEL reason for an offer nobody answered in time. The receiver sends it
+# when its person did not answer within OFFER_ANSWER_DEADLINE_S; the sender sends
+# it when it released an upload that got neither FILE_ACCEPT nor FILE_CANCEL
+# within UNANSWERED_UPLOAD_RELEASE_S. Either way it means "the offer expired
+# unanswered": not a refusal and not a failure. Mike's word, 2026-10-25.
+NO_ANSWER_REASON = "no_answer"
+# How long a receiver lets an offer wait for its person (the question "allow
+# files from X?" and the accept button of an ordinary file alike) before it
+# refuses on its own with NO_ANSWER_REASON. Not a setting: the sender's release
+# below is derived from it. Mike's call, 2026-10-25.
+OFFER_ANSWER_DEADLINE_S = 120.0
+# How long a sender keeps an upload that has had neither FILE_ACCEPT nor
+# FILE_CANCEL before it frees the slot by itself. Longer than the receiver's
+# deadline by the transit time of its NO_ANSWER_REASON plus a margin, so a
+# current receiver answers first; it exists for an older receiver that never
+# sends the word, so that no peer can hold an upload slot for good.
+UNANSWERED_UPLOAD_RELEASE_S = 180.0
+
+# The receiver's answer to an offer. Explicit entries win in this order: the
+# node entry, then the sender's first group that has an entry (allow or deny
+# alike), then `file_transfer.proved_connection` when the sender is on a
+# proved (direct TLS) connection; a sender none of these names, or whose
+# proved_connection entry says "ask" (the default), is ASKed — the offer waits
+# for the user instead of being refused. Mike's call, 2026-10-25.
+FILE_TRANSFER_ALLOW = "allow"
+FILE_TRANSFER_DENY = "deny"
+FILE_TRANSFER_ASK = "ask"
+FIREWALL_DENIED_TEXT = "File transfer not permitted by firewall rules"
+# `denial_reason` of the FILE_CANCEL the sender gets when the user declines an
+# offer that was put to them; the `reason` word stays the one the UI sends.
+ASKED_OFFER_DECLINED_TEXT = "The receiver declined this file"
+
+
+class FileTransferDecision(NamedTuple):
+    """`outcome` is FILE_TRANSFER_ALLOW / _DENY / _ASK — a word, never a truth value.
+
+    `basis` names what decided: `node`, `group`, `proved_connection` (also for an
+    ASK when that entry says "ask"), or `none` for an ASK no entry caused.
+    `reason` is the sentence a FILE_CANCEL carries as `denial_reason`.
+    """
+    outcome: str
+    reason: Optional[str]
+    basis: str
+
+
+def hash_file_in_one_pass(
+    file_path: Path,
+    chunk_size: int,
+    with_sha256: bool = True,
+    with_chunk_crcs: bool = True,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+    min_interval_s: float = PREPARATION_PROGRESS_MIN_INTERVAL_S,
+    description_chunk_size: Optional[int] = None,
+):
+    """
+    Read the file once and produce the SHA-256 and the per-chunk CRC32 list.
+
+    Returns ``(sha256_hex or None, [crc32 hex of each chunk_size slice])``. The
+    values are the same as hashing the whole file and each ``chunk_size`` read
+    separately: the CRC of a slice rolls across read blocks, and only the last
+    slice may be short.
+
+    A read is never larger than ``HASH_READ_BLOCK_BYTES``, whatever
+    ``chunk_size`` or ``description_chunk_size`` says: at the end of a download
+    both come from the peer's offer, and a block of the chunk size let a
+    description naming 2^40 have a 4 GB file read into memory whole (found in
+    review by a fresh subagent, 2026-11-20).
+
+    With ``description_chunk_size`` the same read also yields the
+    ``chunks_hash`` of a signed file description (ADR-047 phase 1): the SHA-256
+    of the 32-byte SHA-256 digests of every ``description_chunk_size`` slice,
+    in order, and the return value is the triple ``(sha256_hex or None, crcs,
+    chunks_hash_hex)``. The per-chunk digest rolls across read blocks, so it
+    holds for any wire ``chunk_size``, a pinned 65537 included, whose blocks
+    do not line up with the description's slices. An empty file has no
+    slices: its ``chunks_hash`` is the SHA-256 of nothing.
+
+    ``on_progress(bytes_done, total_bytes)`` is called at most once per
+    ``min_interval_s`` of wall time, plus once at the end (100%).
+    """
+    chunk_size = int(chunk_size)
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    # A whole number of chunks per read where a chunk fits in a block, so the
+    # usual case slices without carrying a CRC over; never more than the block.
+    block_size = (chunk_size * (HASH_READ_BLOCK_BYTES // chunk_size)
+                  if chunk_size <= HASH_READ_BLOCK_BYTES else HASH_READ_BLOCK_BYTES)
+    sha256 = hashlib.sha256() if with_sha256 else None
+    chunk_hashes: List[str] = []
+    crc_running = 0
+    crc_filled = 0
+    digest_size = int(description_chunk_size) if description_chunk_size else 0
+    chunks_digest = hashlib.sha256() if digest_size else None
+    slice_digest = hashlib.sha256()
+    slice_filled = 0
+    total_size = file_path.stat().st_size
+    bytes_done = 0
+    last_emit_at = _monotonic()
+    last_emit_bytes = -1
+
+    with open(file_path, 'rb') as f:
+        while block := f.read(block_size):
+            if sha256 is not None:
+                sha256.update(block)
+            if with_chunk_crcs:
+                view = memoryview(block)
+                pos = 0
+                while pos < len(block):
+                    take = min(chunk_size - crc_filled, len(block) - pos)
+                    crc_running = zlib.crc32(view[pos:pos + take], crc_running)
+                    crc_filled += take
+                    pos += take
+                    if crc_filled == chunk_size:
+                        chunk_hashes.append(f"{crc_running & 0xffffffff:08x}")
+                        crc_running = 0
+                        crc_filled = 0
+            if chunks_digest is not None:
+                view = memoryview(block)
+                pos = 0
+                while pos < len(block):
+                    take = min(digest_size - slice_filled, len(block) - pos)
+                    slice_digest.update(view[pos:pos + take])
+                    slice_filled += take
+                    pos += take
+                    if slice_filled == digest_size:
+                        chunks_digest.update(slice_digest.digest())
+                        slice_digest = hashlib.sha256()
+                        slice_filled = 0
+            bytes_done += len(block)
+
+            if on_progress is not None:
+                now = _monotonic()
+                if now - last_emit_at >= min_interval_s:
+                    on_progress(bytes_done, total_size)
+                    last_emit_at = now
+                    last_emit_bytes = bytes_done
+
+    if on_progress is not None and last_emit_bytes != bytes_done:
+        on_progress(bytes_done, total_size)  # final 100% event
+
+    if crc_filled:
+        chunk_hashes.append(f"{crc_running & 0xffffffff:08x}")  # the short last slice
+    file_hash = sha256.hexdigest() if sha256 is not None else None
+    if chunks_digest is None:
+        return file_hash, chunk_hashes
+    if slice_filled:
+        chunks_digest.update(slice_digest.digest())  # the short last slice
+    return file_hash, chunk_hashes, chunks_digest.hexdigest()
 
 
 class TransferStatus(Enum):
@@ -60,6 +303,42 @@ class TransferStatus(Enum):
     CANCELLED = "cancelled"
 
 
+# Enough for any folder a person keeps; a bound so a folder that answers "taken"
+# to every name (a filesystem that refuses the create) ends in an error, not a hang.
+FREE_NAME_ATTEMPTS = 10_000
+
+_WINDOWS_FORBIDDEN_IN_NAME = re.compile(r'[<>"|?*\x00-\x1f]')
+
+
+def claim_free_name(directory: Path, name: str) -> Path:
+    """Create an empty file named `name` in `directory`, or `<stem>_N<suffix>` when taken.
+
+    Returns the path created. The claim is the exclusive create itself
+    (`open(..., "xb")`, O_CREAT | O_EXCL), never a comparison of names: on a
+    case-insensitive volume (NTFS, APFS by default) `Song.mp3` takes `song.mp3`,
+    macOS may store a name in another Unicode normalisation, and Windows drops a
+    trailing dot, so only the filesystem can say that two names are one file.
+    A directory of that name answers PermissionError on Windows and
+    FileExistsError on POSIX; both mean taken. The handle is closed before
+    returning, because Windows refuses to replace or delete an open file: the
+    caller writes into the claimed file or moves another onto it with
+    `os.replace`, which on every platform replaces a closed file atomically.
+    """
+    stem, suffix = Path(name).stem, Path(name).suffix
+    for counter in range(FREE_NAME_ATTEMPTS):
+        target = directory / (name if counter == 0 else f"{stem}_{counter}{suffix}")
+        try:
+            open(target, "xb").close()
+        except FileExistsError:
+            continue
+        except PermissionError:
+            if os.path.lexists(target):
+                continue  # a directory of that name on Windows
+            raise
+        return target
+    raise FileExistsError(f"no free name for {name!r} in {directory} after {FREE_NAME_ATTEMPTS} tries")
+
+
 def group_file_ui_key(group_id: str, filename: str) -> str:
     """Dedup key shared by the group send paths and FileCompleteHandler.
 
@@ -67,6 +346,71 @@ def group_file_ui_key(group_id: str, filename: str) -> str:
     echo. `filename` is the on-disk name (what `transfer.filename` carries).
     """
     return f"group_file_ui:{group_id}:{filename}"
+
+
+def group_file_keys(group_id: str, message_id: Optional[str],
+                    file_hash: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """The identity of one group file, as `(by message_id, by hash)`.
+
+    A group file keeps the author's `message_id` across every relay, as a
+    GROUP_TEXT does; it is how a member knows a copy it is offered is one it
+    already has. An offer from a peer that predates the field carries none, and
+    then the group and the file's hash stand in. That fallback costs one thing:
+    such a peer sending the same bytes to the group twice in one session gets
+    its second copy refused here as `already_received`.
+    """
+    by_id = f"group_file:{group_id}:{message_id}" if message_id else None
+    by_hash = (f"group_file_hash:{group_id}:{file_hash}"
+               if file_hash and file_hash != "none" else None)
+    return by_id, by_hash
+
+
+def wire_file_description(value: Any) -> Optional[Dict[str, Any]]:
+    """A `file_description` as it travels: exactly `signing.FILE_DESCRIPTION_FIELDS`, in order.
+
+    None when `value` is not a dict carrying all of them. What a hop added
+    beside the signed fields is dropped, so a relay or a holder re-serves the
+    author's description byte for byte and nothing unsigned rides along.
+    """
+    from ..signing import FILE_DESCRIPTION_FIELDS
+    if not isinstance(value, dict) or any(key not in value for key in FILE_DESCRIPTION_FIELDS):
+        return None
+    return {key: value[key] for key in FILE_DESCRIPTION_FIELDS}
+
+
+def description_offer_mismatch(desc: Dict[str, Any], payload: Dict[str, Any]) -> Optional[str]:
+    """Why an offer is not the file its description describes, or None.
+
+    The name, size, content hash and MIME type the receiver acts on are the
+    offer's, so each must be the signed one; a group offer's `message_id` and
+    `sender_node_id` too, since the receiver files the copy under them.
+    """
+    for key in ("filename", "size_bytes", "hash", "mime_type"):
+        if payload.get(key) != desc.get(key):
+            return f"offer {key} {str(payload.get(key))[:80]!r}, described {str(desc.get(key))[:80]!r}"
+    if payload.get("group_id"):
+        for key in ("message_id", "sender_node_id"):
+            if payload.get(key) != desc.get(key):
+                return f"offer {key} {str(payload.get(key))[:40]!r}, described {str(desc.get(key))[:40]!r}"
+    return None
+
+
+def offer_identity_field(value: Any) -> Optional[str]:
+    """A peer's `message_id` / `sender_node_id`, or None when it is not a usable one."""
+    if isinstance(value, str) and value and len(value) <= _MAX_IDENTITY_CHARS:
+        return value
+    return None
+
+
+def saves_screenshots_to_disk(firewall) -> bool:
+    """The owner's `image_transfer.save_screenshots_to_disk`; true when unset.
+
+    Off, a screenshot is kept on neither side: the receiver never writes it and
+    the sender deletes its copy once no upload needs it. The chat then shows the
+    thumbnail the record carries, so no record may point at the deleted file.
+    """
+    rules = getattr(firewall, "rules", None) or {}
+    return bool(rules.get("image_transfer", {}).get("save_screenshots_to_disk", True))
 
 
 @dataclass
@@ -86,7 +430,6 @@ class FileTransfer:
         status: Current transfer status
         chunks_received: Set of received chunk indices
         total_chunks: Total number of chunks
-        chunk_data: Dict[int, bytes] - Chunks indexed by chunk_index for out-of-order assembly (v0.11.1)
         file_path: Path to file being sent (for uploads)
         progress_callback: Optional callback for progress updates
         chunk_hashes: List of CRC32 hashes for each chunk (v0.11.1)
@@ -95,6 +438,9 @@ class FileTransfer:
         max_retries: Maximum retry attempts per chunk (default: 3)
         image_metadata: Optional dict with image metadata (dimensions, thumbnail, etc.) for v0.12.0+
         voice_metadata: Optional dict with voice metadata (duration, sample_rate, codec, etc.) for v0.13.0+
+
+    A download holds no file bytes: each chunk goes to `receive_path` at
+    index * chunk_size (the offer's chunk_size) and only its index is kept.
     """
     transfer_id: str
     filename: str
@@ -107,7 +453,6 @@ class FileTransfer:
     status: TransferStatus
     chunks_received: set
     total_chunks: int
-    chunk_data: Optional[dict] = None  # v0.11.1: Dict[int, bytes] - chunks indexed by chunk_index
     file_path: Optional[Path] = None
     progress_callback: Optional[Callable[[str, int, int], None]] = None
     chunk_hashes: Optional[list] = None  # CRC32 hashes for integrity
@@ -116,7 +461,194 @@ class FileTransfer:
     max_retries: int = 3                 # Max retries per chunk
     image_metadata: Optional[dict] = None  # Image metadata (dimensions, thumbnail, etc.) v0.12.0+
     voice_metadata: Optional[dict] = None  # Voice metadata (duration, sample_rate, codec) v0.13.0+
+    # The words the sender wrote with a plain file, one message with it (the
+    # offer's `text`). An image carries its caption in image_metadata["text"].
+    text: Optional[str] = None
     group_id: Optional[str] = None  # Group ID for group file transfers (v0.19.0+)
+    # A group file's identity, the GROUP_TEXT words: the member who wrote it and
+    # its id there. Every relay carries both unchanged. On a download they are
+    # the offer's claim, unsigned, and never decide who the file is credited to.
+    sender_node_id: Optional[str] = None
+    message_id: Optional[str] = None
+    # An upload that passes on a group file this node received, never on the wire:
+    # its completion is nobody's message here.
+    group_relay: bool = False
+    # The FILE_REQUEST this transfer answers (managers/file_request.py): on an
+    # upload the holder's, on a download the requester's own. Such a transfer
+    # completes a record both sides already have, so neither side adds one, and
+    # the requester neither asks its user nor relays the file on.
+    request_id: Optional[str] = None
+    # A download that answers a FILE_REQUEST for a record with a content hash:
+    # that hash. The received bytes must hash to it, whatever the offer
+    # declared and whatever `verify_hash` says (managers/file_request.py).
+    requested_hash: Optional[str] = None
+    # A download whose sender no rule names (FILE_TRANSFER_ASK), until the user
+    # answers "allow files from X?"; a decline meanwhile tells the sender why.
+    awaiting_permission: bool = False
+    # ADR-047 phase 1: the author's signed description of the file
+    # (`wire_file_description`). On an upload the one the offer carries, which a
+    # relay or holder re-serves unchanged; on a download the offer's, with this
+    # node's verdict on it (signing.FILE_VERIFIED / _UNVERIFIED / _REJECTED;
+    # None when the offer carried none, a legacy offer).
+    file_description: Optional[Dict[str, Any]] = None
+    file_verdict: Optional[str] = None
+
+    # Whether the file stays on disk. A download decides it at the first chunk
+    # (a screenshot with save_screenshots_to_disk off is verified chunk by chunk
+    # and never written); an upload at the offer (False: the sender's copy is
+    # deleted once no upload of it needs it).
+    save_to_disk: Optional[bool] = None
+    # Receive side only. Decided at the first chunk: where the file goes.
+    destination: Optional[Path] = None
+    receive_path: Optional[Path] = None  # the temporary file, renamed to `destination` at the end
+    receive_file: Any = field(default=None, repr=False, compare=False)  # open handle on receive_path
+    quiet_since: float = 0.0             # monotonic time of the last chunk or re-ask
+    stall_rounds: int = 0                # re-ask rounds in a row without a new chunk
+    reasked: set = field(default_factory=set)  # indices of the current re-ask batch still owed
+    stall_watch: Any = field(default=None, repr=False, compare=False)  # asyncio.Task
+    finalizing: bool = False
+    # The clock of an offer nobody has answered yet: on a download the receiver's
+    # deadline (OFFER_ANSWER_DEADLINE_S), on an upload the sender's release
+    # (UNANSWERED_UPLOAD_RELEASE_S). Stopped by the answer or by leaving the table.
+    answer_timer: Any = field(default=None, repr=False, compare=False)  # asyncio.Task
+    # Bytes moved, speed and progress-event cadence; from the first chunk, either direction.
+    speed: Optional[TransferSpeed] = field(default=None, repr=False, compare=False)
+    # Upload side only: the chunks in flight per window (chunk_window.py), and
+    # the lock that sends re-asked chunks one at a time instead of reading a
+    # whole re-ask batch into memory at once.
+    window: Optional[ChunkWindow] = field(default=None, repr=False, compare=False)
+    resend_lock: Any = field(default=None, repr=False, compare=False)
+
+
+class _TransferTable(dict):
+    """`active_transfers`: leaving it, by any path, releases what a receive holds.
+
+    A transfer is dropped from the table in several places, some outside this
+    module (the peer-disconnect cleanup in service.py deletes the entry
+    directly). Each of them must close the temporary file, delete it and stop
+    the stall watch, so the table does it on removal rather than each caller.
+    """
+
+    def __init__(self, on_remove: Callable[[Any], None]):
+        super().__init__()
+        self._on_remove = on_remove
+
+    def __setitem__(self, key, value):
+        old = self.get(key)
+        super().__setitem__(key, value)
+        if old is not None and old is not value:
+            self._on_remove(old)
+
+    def __delitem__(self, key):
+        old = self[key]
+        super().__delitem__(key)
+        self._on_remove(old)
+
+    def pop(self, key, *default):
+        if key in self:
+            old = super().pop(key)
+            self._on_remove(old)
+            return old
+        return super().pop(key, *default)
+
+    def popitem(self):
+        key, old = super().popitem()
+        self._on_remove(old)
+        return key, old
+
+    def clear(self):
+        olds = list(self.values())
+        super().clear()
+        for old in olds:
+            self._on_remove(old)
+
+
+# `reason` of a fan-out's `not_offered` row. The cap's word is the setting's own
+# name; every other refusal to make the offer is `send_error`, FILE_CANCEL's word
+# for a send that failed, with the exception's text in `detail`.
+NOT_OFFERED_UPLOAD_LIMIT = "max_concurrent_transfers"
+NOT_OFFERED_SEND_ERROR = "send_error"
+UPLOAD_LIMIT_SETTING = "[file_transfer] max_concurrent_transfers"
+# How many open uploads the sentence names before it says "and N more".
+_UPLOAD_LIMIT_SENTENCE_LISTS = 6
+_UPLOAD_STATUS_WORDS = {
+    TransferStatus.PENDING.value: "waiting for an answer",
+    TransferStatus.TRANSFERRING.value: "sending",
+}
+
+
+def upload_limit_sentence(limit: int, open_uploads: List[Dict[str, Any]]) -> str:
+    """The one sentence a sender is told when `send_file` finds every upload slot taken.
+
+    The 1:1 senders get it as the error's text; a group fan-out puts it in the
+    result's `upload_limit`, so both screens say the same thing. `open_uploads`
+    are the rows `FileTransferManager.open_uploads` returns.
+    """
+    shown = [
+        f"{u['filename']} to {u.get('name') or u['node_id']} "
+        f"({_UPLOAD_STATUS_WORDS.get(u['status'], u['status'])})"
+        for u in open_uploads[:_UPLOAD_LIMIT_SENTENCE_LISTS]
+    ]
+    more = len(open_uploads) - len(shown)
+    if more > 0:
+        shown.append(f"and {more} more")
+    return (
+        f"Upload limit reached: {len(open_uploads)} uploads are open and the limit is {limit} "
+        f"({UPLOAD_LIMIT_SETTING} in config.ini, read at start). "
+        f"Open now: {'; '.join(shown)}. "
+        "Each stays open until its receiver answers and the transfer ends."
+    )
+
+
+class MaxConcurrentTransfersExceeded(RuntimeError):
+    """`send_file` found as many open uploads as `max_concurrent_transfers` allows.
+
+    A `RuntimeError`, as it was before it had a type, so a caller that catches
+    that keeps working. `str()` is `upload_limit_sentence`; `limit` and
+    `open_uploads` are what it was built from, taken at the moment of the refusal.
+    """
+
+    def __init__(self, limit: int, open_uploads: List[Dict[str, Any]]):
+        self.limit = limit
+        self.open_uploads = open_uploads
+        super().__init__(upload_limit_sentence(limit, open_uploads))
+
+
+class NotOfferedReport:
+    """The members of a group fan-out that were not offered the file, and why.
+
+    A fan-out visits the members connected to this node; one that fails is
+    recorded here with `record`, and `fields` is what goes into the result next
+    to `transfer_ids`. Nothing is added when everyone was offered, so a send
+    that went through looks as it always did.
+    """
+
+    def __init__(self, label: Callable[[str], Optional[str]] = lambda node_id: None):
+        self._label = label
+        self.rows: List[Dict[str, Any]] = []
+        self._cap: Optional[MaxConcurrentTransfersExceeded] = None
+
+    def record(self, node_id: str, error: BaseException) -> None:
+        row: Dict[str, Any] = {"node_id": node_id, "name": self._label(node_id)}
+        if isinstance(error, MaxConcurrentTransfersExceeded):
+            row["reason"] = NOT_OFFERED_UPLOAD_LIMIT
+            self._cap = error  # the last one saw the fullest table
+        else:
+            row["reason"] = NOT_OFFERED_SEND_ERROR
+            row["detail"] = str(error) or type(error).__name__
+        self.rows.append(row)
+
+    def fields(self) -> Dict[str, Any]:
+        if not self.rows:
+            return {}
+        out: Dict[str, Any] = {"not_offered": self.rows}
+        if self._cap is not None:
+            out["upload_limit"] = {
+                "limit": self._cap.limit,
+                "open_uploads": self._cap.open_uploads,
+                "sentence": str(self._cap),
+            }
+        return out
 
 
 class FileTransferManager:
@@ -137,8 +669,10 @@ class FileTransferManager:
         firewall: Firewall for permission checks
         settings: Settings for configuration
         active_transfers: Dict of active transfer sessions
-        chunk_size: Default chunk size in bytes (default: 65536 = 64KB)
-        chunk_delay: Delay between chunks in seconds (default: 0.001 = 1ms)
+        chunk_size: The owner's fixed chunk size when `chunk_size_pinned`, else 64 KiB
+            (the hash helpers' default unit); a file's own size is `chunk_size_for`
+        chunk_size_pinned: The owner's `[file_transfer] chunk_size`, or None (adaptive)
+        chunk_delay: Pause after each window of chunks in seconds (default: 0)
         background_threshold_mb: Threshold for background transfers
         direct_tls_threshold_mb: Threshold for direct TLS requirement
         max_concurrent_transfers: Maximum concurrent transfers
@@ -183,11 +717,38 @@ class FileTransferManager:
         self.service = service
 
         # Active transfers: transfer_id -> FileTransfer
-        self.active_transfers: Dict[str, FileTransfer] = {}
+        self.active_transfers: Dict[str, FileTransfer] = _TransferTable(self._release_transfer)
+        # Files an upload is reading or a fan-out is about to offer: path -> holders.
+        # A screenshot that is not kept is deleted only when nothing holds it.
+        self._files_in_use: Dict[Path, int] = {}
+        # Group files this node sent or received, by `group_file_keys`, in the
+        # order seen (a dict, so the oldest half can go). Memory only: after a
+        # restart a copy may be taken again, and its record still lands once.
+        self._group_files_held: Dict[str, None] = {}
+        self._cancels_sent: Dict[str, tuple] = {}  # transfer_id -> (when, reason)
+        # ADR-047 phase 1: CERT_REQUESTs sent for a file description's author,
+        # (author, hop) -> when, and the waits for a certificate to arrive.
+        # Both expire after the answer wait and hold at most
+        # CERTIFICATE_WAITS_MAX entries: an author id is the offer's to choose.
+        self._certificates_asked: Dict[tuple, float] = {}
+        self._certificate_arrivals: Dict[str, Tuple[asyncio.Event, float]] = {}
+        self._stray_chunk_ids: Dict[str, float] = {}  # transfer_id -> when first met
+        # FILE_REQUEST, both sides: files this node asked its peers for, and the
+        # answers it gives when asked.
+        from .file_request import FileRequests
+        self.file_requests = FileRequests(self)
 
-        # Configuration (from settings)
-        self.chunk_size = int(settings.get("file_transfer", "chunk_size", "65536"))  # 64KB
-        self.chunk_delay = float(settings.get("file_transfer", "chunk_delay", "0.001"))  # 1ms (v0.11.1)
+        # Configuration (from settings). chunk_size: `auto` (and the legacy
+        # 65536 every older config.ini carries) is adaptive; another size is
+        # the owner's, used for every file (chunk_window.parse_chunk_size_setting).
+        self.chunk_size_pinned = parse_chunk_size_setting(settings.get("file_transfer", "chunk_size", "auto"))
+        self.chunk_size = self.chunk_size_pinned or SMALL_FILE_CHUNK_BYTES
+        # A pause after each window; 0 (the default since 2026-11-19) is none.
+        # The old 1 ms default became ~15.6 ms per chunk on Windows' timer.
+        # The legacy 0.001 every older config.ini carries reads as 0, like chunk_size's 65536.
+        self.chunk_delay = parse_chunk_delay_setting(settings.get("file_transfer", "chunk_delay", "0"))
+        # The rate last measured to each peer, for the next file's chunk size.
+        self.link_rates = PeerLinkRates()
         self.background_threshold_mb = int(settings.get("file_transfer", "background_threshold_mb", "50"))
         self.direct_tls_threshold_mb = int(settings.get("file_transfer", "direct_tls_only_threshold_mb", "100"))
         self.max_concurrent_transfers = int(settings.get("file_transfer", "max_concurrent_transfers", "3"))
@@ -195,11 +756,39 @@ class FileTransferManager:
 
         # Storage path: ~/.dpc/conversations/{peer_id}/files/
         if storage_base_path is None:
-            storage_base_path = Path.home() / ".dpc"
+            from dpc_protocol.paths import dpc_home
+            storage_base_path = dpc_home()
         self.storage_base_path = storage_base_path / "conversations"
         self.storage_base_path.mkdir(parents=True, exist_ok=True)
 
-        logger.info(f"FileTransferManager initialized (chunk_size={self.chunk_size}, chunk_delay={self.chunk_delay}s, max_concurrent={self.max_concurrent_transfers})")
+        logger.info(
+            f"FileTransferManager initialized (chunk_size="
+            f"{self.chunk_size_pinned if self.chunk_size_pinned else 'adaptive'}, "
+            f"chunk_delay={self.chunk_delay}s, max_concurrent={self.max_concurrent_transfers})"
+        )
+
+    def _connection_type(self, node_id: str) -> Optional[str]:
+        _proved, connection_type = peer_proof(getattr(self.p2p_manager, "peers", None), node_id)
+        return connection_type
+
+    def chunk_size_for(self, file_size: int, node_ids) -> int:
+        """The chunk size of one file sent to these peers (chunk_window.choose_chunk_size).
+
+        Decided before the fingerprint: the CRC list, the offer and the send
+        loop all use it. A fan-out hashes once, so it takes the smallest size
+        any of its peers would get.
+        """
+        sizes = []
+        for node_id in node_ids:
+            tier = self._connection_type(node_id)
+            sizes.append(choose_chunk_size(file_size, tier, self.link_rates.get(node_id, tier),
+                                           pinned=self.chunk_size_pinned))
+        size = min(sizes) if sizes else choose_chunk_size(file_size, pinned=self.chunk_size_pinned)
+        if self.chunk_size_pinned and size != self.chunk_size_pinned:
+            # The owner's size, held to the tier cap and the CRC list's bound (chunk_window.pinned_chunk_size)
+            logger.info("[file_transfer] chunk_size %d is %d for a file of %d bytes on this link",
+                        self.chunk_size_pinned, size, file_size)
+        return size
 
     def _get_peer_storage_path(self, node_id: str, subdir: str = "files") -> Path:
         """Get storage path for peer's files."""
@@ -214,11 +803,34 @@ class FileTransferManager:
     # each created as ordinary files and listed by `dir` (checked 2026-08-07,
     # three ways). The guard costs one underscore on a name nobody sends by
     # accident, so it stays; the reasoning is corrected rather than the code.
+    # Windows also reserves the superscript digits ¹ ² ³ after COM and LPT, and
+    # CONIN$ / CONOUT$; the stem is compared with trailing spaces cut, as Win32
+    # reads `aux .log` as AUX on the versions that reserve these names.
     _RESERVED_NAMES = frozenset(
-        ["CON", "PRN", "AUX", "NUL"]
-        + [f"COM{i}" for i in range(1, 10)]
-        + [f"LPT{i}" for i in range(1, 10)]
+        ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        + [f"COM{i}" for i in [*range(1, 10), "¹", "²", "³"]]
+        + [f"LPT{i}" for i in [*range(1, 10), "¹", "²", "³"]]
     )
+
+    # One path component may be 255 bytes on ext4 and APFS and 255 UTF-16 units
+    # on NTFS. The temporary file adds `.<12 hex>[.<8 hex>].tmp` and a taken
+    # name `_N`, so a name a peer sends is cut to this many UTF-8 bytes: a name
+    # of 240 characters used to fail the receive at the temporary file on every
+    # platform (checked on Windows 11, 2026-11-19: OSError 22).
+    MAX_INCOMING_NAME_BYTES = 200
+
+    @staticmethod
+    def _bounded_name(name: str) -> str:
+        """`name` cut to MAX_INCOMING_NAME_BYTES, keeping a short suffix."""
+        limit = FileTransferManager.MAX_INCOMING_NAME_BYTES
+        if len(name.encode("utf-8")) <= limit:
+            return name
+        stem, suffix = os.path.splitext(name)
+        if len(suffix.encode("utf-8")) > 20:
+            stem, suffix = name, ""
+        budget = limit - len(suffix.encode("utf-8"))
+        stem = stem.encode("utf-8")[:budget].decode("utf-8", "ignore").rstrip(". ")
+        return (stem or "received_file") + suffix
 
     @staticmethod
     def _safe_incoming_name(filename: str) -> str:
@@ -234,10 +846,17 @@ class FileTransferManager:
         """
         name = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1]
         name = name.replace(":", "_").strip()
+        # A name another platform allows and Windows refuses: the characters
+        # Win32 forbids and the control characters raise OSError there, and a
+        # trailing dot or space is silently dropped, so the record would name a
+        # file that is not on disk. Replaced on every platform, so one name
+        # lands the same everywhere. The record keeps the peer's name as sent.
+        name = _WINDOWS_FORBIDDEN_IN_NAME.sub("_", name).rstrip(". ")
         if not name.strip(". "):
             # "", ".", "..", "..." — a name that would address a directory.
             return "received_file"
-        if name.split(".")[0].upper() in FileTransferManager._RESERVED_NAMES:
+        name = FileTransferManager._bounded_name(name)
+        if name.split(".")[0].rstrip(" ").upper() in FileTransferManager._RESERVED_NAMES:
             name = "_" + name
         return name
 
@@ -289,108 +908,96 @@ class FileTransferManager:
             })
             logger.debug(f"File prep progress: {filename} - {phase} {percent}%")
 
-    async def _compute_file_hash_async(self, file_path: Path, progress_interval_bytes: int = 100 * 1024 * 1024) -> str:
+    async def _hash_in_executor(
+        self, file_path: Path, phase: str, with_sha256: bool, with_chunk_crcs: bool,
+        chunk_size: Optional[int] = None, description_chunk_size: Optional[int] = None,
+    ):
+        """Run `hash_file_in_one_pass` in the thread pool, relaying throttled progress to the UI."""
+        loop = asyncio.get_running_loop()
+
+        def _relay_progress(bytes_done: int, total_size: int):
+            percent = 100 if total_size <= 0 else min(int(bytes_done * 100 / total_size), 100)
+            # Schedule on the event loop; the worker thread must not wait for the broadcast
+            asyncio.run_coroutine_threadsafe(
+                self._emit_preparation_progress(
+                    file_path.name, phase, percent,
+                    bytes_processed=bytes_done, total_bytes=total_size
+                ),
+                loop
+            )
+
+        return await loop.run_in_executor(
+            None,
+            lambda: hash_file_in_one_pass(
+                file_path, chunk_size or self.chunk_size,
+                with_sha256=with_sha256, with_chunk_crcs=with_chunk_crcs,
+                on_progress=_relay_progress, description_chunk_size=description_chunk_size,
+            ),
+        )
+
+    async def _compute_file_hash_async(self, file_path: Path) -> str:
         """
-        Compute SHA256 hash of file asynchronously with progress reporting.
-
-        Uses thread pool executor to prevent blocking the event loop during
-        hash computation for large files.
-
-        Args:
-            file_path: Path to file
-            progress_interval_bytes: Emit progress event every N bytes (default: 100MB)
-
-        Returns:
-            SHA256 hash as hex string
+        Compute SHA256 hash of file asynchronously with throttled progress reporting.
 
         Emits:
-            file_preparation_progress event with phase="hashing_file", percent, bytes_processed
+            file_preparation_progress with phase="hashing_file" (at most 2 a second, plus a final 100%)
         """
-        loop = asyncio.get_event_loop()
+        file_hash, _ = await self._hash_in_executor(
+            file_path, "hashing_file", with_sha256=True, with_chunk_crcs=False
+        )
+        return file_hash
 
-        def _hash_worker():
-            sha256 = hashlib.sha256()
-            total_size = file_path.stat().st_size
-            bytes_processed = 0
-            last_progress_emit = 0
-
-            with open(file_path, 'rb') as f:
-                # Use larger chunks (10MB) for better performance during hashing
-                while chunk := f.read(10 * 1024 * 1024):
-                    sha256.update(chunk)
-                    bytes_processed += len(chunk)
-
-                    # Emit progress every 100MB
-                    if bytes_processed - last_progress_emit >= progress_interval_bytes:
-                        percent = int((bytes_processed / total_size) * 100)
-                        # Schedule event emission on event loop (don't block worker thread)
-                        asyncio.run_coroutine_threadsafe(
-                            self._emit_preparation_progress(
-                                file_path.name,
-                                "hashing_file",
-                                min(percent, 100),  # Cap at 100%
-                                bytes_processed=bytes_processed,
-                                total_bytes=total_size
-                            ),
-                            loop
-                        )
-                        last_progress_emit = bytes_processed
-
-            return sha256.hexdigest()
-
-        # Run blocking hash computation in thread pool
-        return await loop.run_in_executor(None, _hash_worker)
-
-    async def _compute_chunk_hashes_async(self, file_path: Path, progress_interval_chunks: int = 10000) -> List[str]:
+    async def compute_file_fingerprint(self, file_path: Path,
+                                       with_sha256: Optional[bool] = None,
+                                       chunk_size: Optional[int] = None,
+                                       description_chunk_size: Optional[int] = None):
         """
-        Compute CRC32 hash for each chunk asynchronously with progress reporting.
+        Compute (file hash, per-chunk CRC32 list) of a file to send, in ONE read of the file.
 
-        Uses thread pool executor to prevent blocking the event loop during
-        per-chunk hash computation for large files.
+        The hash is "none" when hash verification is off, unless `with_sha256` asks for it
+        anyway (an answer to FILE_REQUEST: the requester refuses an offer whose hash is not
+        the record's). Emits file_preparation_started / file_preparation_progress /
+        file_preparation_completed. A caller that sends the same file to several peers calls
+        this once, with the size from `chunk_size_for`, and passes the pair and that same
+        `chunk_size` to `send_file`. Without `chunk_size` the CRCs are per `self.chunk_size`.
 
-        Args:
-            file_path: Path to file
-            progress_interval_chunks: Emit progress every N chunks (default: 10,000 = ~640MB)
-
-        Returns:
-            List of CRC32 hashes as hex strings
-
-        Emits:
-            file_preparation_progress event with phase="hashing_chunks", percent, chunks_processed
+        With `description_chunk_size` (chunk_window.description_chunk_size) the same read
+        also yields the `chunks_hash` of the file's signed description, and the result is
+        the triple (file hash, chunk CRCs, chunks_hash).
         """
-        loop = asyncio.get_event_loop()
+        if with_sha256 is None:
+            with_sha256 = self.verify_hash
+        file_size = file_path.stat().st_size
+        if self.local_api:
+            await self.local_api.broadcast_event("file_preparation_started", {
+                "filename": file_path.name,
+                "size_bytes": file_size,
+                "size_mb": round(file_size / (1024 * 1024), 2)
+            })
 
-        def _chunk_hash_worker():
-            chunk_hashes = []
-            total_size = file_path.stat().st_size
-            total_chunks = (total_size + self.chunk_size - 1) // self.chunk_size
-            chunks_processed = 0
-            last_progress_emit = 0
+        # With the SHA-256 on, the one pass is reported as "hashing_file"; without it only the
+        # chunk CRCs are computed ("hashing_chunks", which the UI shows as "Preparing file").
+        hashed = await self._hash_in_executor(
+            file_path,
+            "hashing_file" if with_sha256 else "hashing_chunks",
+            with_sha256=with_sha256,
+            with_chunk_crcs=True,
+            chunk_size=chunk_size,
+            description_chunk_size=description_chunk_size,
+        )
+        file_hash, chunk_hashes = hashed[0], hashed[1]
+        if file_hash is None:
+            file_hash = "none"
 
-            with open(file_path, 'rb') as f:
-                while chunk := f.read(self.chunk_size):  # 64KB chunks
-                    crc = zlib.crc32(chunk) & 0xffffffff
-                    chunk_hashes.append(f"{crc:08x}")
-                    chunks_processed += 1
-
-                    # Emit progress events periodically
-                    if chunks_processed - last_progress_emit >= progress_interval_chunks:
-                        percent = int((chunks_processed / total_chunks) * 100)
-                        asyncio.run_coroutine_threadsafe(
-                            self._emit_preparation_progress(
-                                file_path.name,
-                                "hashing_chunks",
-                                min(percent, 100),
-                                chunks_processed=chunks_processed,
-                                total_chunks=total_chunks
-                            ),
-                            loop
-                        )
-                        last_progress_emit = chunks_processed
-
-            return chunk_hashes
-
-        return await loop.run_in_executor(None, _chunk_hash_worker)
+        if self.local_api:
+            await self.local_api.broadcast_event("file_preparation_completed", {
+                "filename": file_path.name,
+                "hash": file_hash,
+                "total_chunks": len(chunk_hashes)
+            })
+        if description_chunk_size:
+            return file_hash, chunk_hashes, hashed[2]
+        return file_hash, chunk_hashes
 
     async def send_file(
         self,
@@ -399,7 +1006,18 @@ class FileTransferManager:
         progress_callback: Optional[Callable[[str, int, int], None]] = None,
         image_metadata: Optional[Dict[str, Any]] = None,
         voice_metadata: Optional[Dict[str, Any]] = None,
-        group_id: Optional[str] = None
+        group_id: Optional[str] = None,
+        file_hash: Optional[str] = None,
+        chunk_hashes: Optional[List[str]] = None,
+        message_id: Optional[str] = None,
+        sender_node_id: Optional[str] = None,
+        group_relay: bool = False,
+        text: Optional[str] = None,
+        filename: Optional[str] = None,
+        request_id: Optional[str] = None,
+        chunk_size: Optional[int] = None,
+        file_description: Optional[Dict[str, Any]] = None,
+        sign_description: bool = False,
     ) -> str:
         """
         Initiate file transfer to peer.
@@ -419,6 +1037,39 @@ class FileTransferManager:
                 - channels: int (e.g., 1 for mono)
                 - codec: str (e.g., "opus")
                 - recorded_at: str (ISO timestamp)
+            group_id: Optional group ID (group file transfers)
+            file_hash, chunk_hashes: Optional precomputed pair from `compute_file_fingerprint`.
+                A fan-out to N members hashes the file once and passes the pair to each call;
+                both must be given, otherwise the file is hashed here.
+            message_id, sender_node_id: A group file's identity (see `group_file_keys`).
+                The author passes its own message_id and leaves sender_node_id to
+                default to itself; a relay passes both as it received them.
+            group_relay: This upload passes on a group file received from someone else.
+            text: What the sender wrote with a plain file. It travels on the offer
+                and becomes the text of the one message both sides record for the
+                file; empty or None leaves the "Sent/Received file: ..." line.
+            filename: The name the offer carries, when it is not the name on disk.
+                A relay passes the name it was offered: its own copy may sit under
+                `<stem>_N<suffix>` because the name was taken in its folder, and the
+                author's record, which every member matches the file against, has
+                the author's name.
+            request_id: The FILE_REQUEST this offer answers; it travels on the
+                offer so the requester matches it to its own record.
+            chunk_size: The size the precomputed pair was hashed with (a fan-out's
+                `chunk_size_for`). Without a pair it is decided here, per this peer;
+                a pair given without it is taken as hashed with `self.chunk_size`.
+            file_description: The author's signed description of the file (ADR-047
+                phase 1; `signing.sign_file_description`). The author passes the one it
+                signed; a relay or a holder passes the one it received, never signing it
+                again. It travels unchanged on the offer, and the offer's name, hash and
+                MIME type are the described ones, so the receiver can check them. One
+                whose size is not the file's, or whose hash is not the one computed
+                here, is left off with a warning: the receiver would refuse it.
+            sign_description: This node's own one-to-one send (`P2PCoordinator.send_file`):
+                sign the file's description here, for this recipient, in the same read
+                that makes the fingerprint, under the id the sender's record of the file
+                will carry (`FileCompleteHandler`). Nothing is signed without a key, for
+                a group, a relay or an answer to FILE_REQUEST, or when a description is given.
 
         Returns:
             transfer_id: Unique transfer identifier
@@ -426,7 +1077,7 @@ class FileTransferManager:
         Raises:
             FileNotFoundError: If file doesn't exist
             PermissionError: If firewall denies file transfer
-            RuntimeError: If max concurrent transfers exceeded
+            MaxConcurrentTransfersExceeded: (a RuntimeError) if every upload slot is taken
         """
         if not file_path.exists():
             raise FileNotFoundError(f"File not found: {file_path}")
@@ -434,7 +1085,7 @@ class FileTransferManager:
         # Check concurrent transfer limit
         active_uploads = sum(1 for t in self.active_transfers.values() if t.direction == "upload")
         if active_uploads >= self.max_concurrent_transfers:
-            raise RuntimeError(f"Max concurrent transfers ({self.max_concurrent_transfers}) exceeded")
+            raise MaxConcurrentTransfersExceeded(self.max_concurrent_transfers, self.open_uploads())
 
         # Receiver will check firewall permission upon FILE_OFFER receipt (receiver-only control)
         # Sender-side permission check removed in v0.13.3 - receiver has full control
@@ -443,25 +1094,43 @@ class FileTransferManager:
         # Compute file metadata
         file_size = file_path.stat().st_size
 
-        # Emit preparation started event
-        if self.local_api:
-            await self.local_api.broadcast_event("file_preparation_started", {
-                "filename": file_path.name,
-                "size_bytes": file_size,
-                "size_mb": round(file_size / (1024 * 1024), 2)
-            })
+        description = wire_file_description(file_description) if file_description else None
+        if description is not None and description["size_bytes"] != file_size:
+            logger.warning("The description of %s names %r bytes and the file has %d; "
+                           "sent without it", file_path.name, description["size_bytes"], file_size)
+            description = None
 
-        # Use async hash computation with progress reporting
-        file_hash = await self._compute_file_hash_async(file_path) if self.verify_hash else "none"
-        chunk_hashes = await self._compute_chunk_hashes_async(file_path)  # v0.11.1: Per-chunk CRC32
-
-        # Emit preparation completed event
-        if self.local_api:
-            await self.local_api.broadcast_event("file_preparation_completed", {
-                "filename": file_path.name,
-                "hash": file_hash,
-                "total_chunks": len(chunk_hashes)
-            })
+        precomputed = file_hash is not None and chunk_hashes is not None
+        signs_here = bool(sign_description and description is None and not precomputed
+                          and not group_id and not group_relay and not request_id)
+        if signs_here:
+            from .. import signing
+            signer = signing.node_signer()
+            signs_here = signer is not None and signer.node_id == self.p2p_manager.node_id
+        # One size for the CRCs, the offer and the send loop (ADR-047 phase 0).
+        if chunk_size is None:
+            chunk_size = self.chunk_size if precomputed else self.chunk_size_for(file_size, [node_id])
+        chunk_size = max(1, int(chunk_size))
+        expected_chunks = (file_size + chunk_size - 1) // chunk_size
+        if precomputed and len(chunk_hashes) != expected_chunks:
+            logger.warning(
+                f"Precomputed chunk hashes ({len(chunk_hashes)}) do not match {expected_chunks} chunks "
+                f"of {file_path.name}; hashing again"
+            )
+            precomputed = False
+        chunks_hash = None
+        slice_size = description_chunk_size(file_size)
+        if not precomputed:
+            # One read of the file yields the SHA-256 and the per-chunk CRC32 (v0.11.1).
+            # An answer to FILE_REQUEST always carries the SHA-256, verify_hash or not:
+            # the requester refuses one whose hash is not its record's. So does a file
+            # whose description is signed here, which also needs the chunks_hash.
+            fingerprint = await self.compute_file_fingerprint(
+                file_path, with_sha256=self.verify_hash or bool(request_id) or signs_here,
+                chunk_size=chunk_size, description_chunk_size=slice_size if signs_here else None)
+            file_hash, chunk_hashes = fingerprint[0], fingerprint[1]
+            if signs_here:
+                chunks_hash = fingerprint[2]
 
         # Detect MIME type (but override for voice messages to ensure audio/webm)
         if voice_metadata:
@@ -469,19 +1138,44 @@ class FileTransferManager:
             mime_type = "audio/webm"
         else:
             mime_type = self._detect_mime_type(file_path)
-        total_chunks = (file_size + self.chunk_size - 1) // self.chunk_size
+        if signs_here and chunks_hash and file_hash not in (None, "", "none"):
+            from ..signing import sign_file_description
+            me = self.p2p_manager.node_id
+            name = filename or file_path.name
+            message_id = hashlib.sha256(
+                f"{me}:file-send:{node_id}:{name}:{int(time.time() * 1000)}".encode()
+            ).hexdigest()[:16]
+            description = wire_file_description(sign_file_description(
+                conversation_id=node_id, message_id=message_id, sender_node_id=me,
+                size_bytes=file_size, chunk_size=slice_size, hash=file_hash,
+                chunks_hash=chunks_hash, filename=name, mime_type=mime_type))
+        if description is not None and file_hash not in (None, "", "none", description["hash"]):
+            logger.warning("%s no longer hashes to its description's hash; sent without it",
+                           file_path.name)
+            description = None
+        if description is not None:
+            # The offer says what the description says: the receiver refuses an
+            # offer whose name, hash or MIME type is not the signed one. The hash
+            # is the author's SHA-256 even where this node's verify_hash is off.
+            file_hash = description["hash"]
+            mime_type = description["mime_type"]
+            filename = description["filename"]
+        total_chunks = expected_chunks
 
-        logger.info(f"Computed {len(chunk_hashes)} chunk hashes ({len(chunk_hashes) * 8} bytes) for {file_path.name}")
+        logger.info(
+            f"Computed {len(chunk_hashes)} chunk hashes ({len(chunk_hashes) * 8} bytes) for {file_path.name}, "
+            f"chunk size {chunk_size}"
+        )
 
         # Create transfer session
         transfer_id = str(uuid.uuid4())
         transfer = FileTransfer(
             transfer_id=transfer_id,
-            filename=file_path.name,
+            filename=filename or file_path.name,
             size_bytes=file_size,
             hash=file_hash,
             mime_type=mime_type,
-            chunk_size=self.chunk_size,
+            chunk_size=chunk_size,
             node_id=node_id,
             direction="upload",
             status=TransferStatus.PENDING,
@@ -492,9 +1186,20 @@ class FileTransferManager:
             chunk_hashes=chunk_hashes,  # v0.11.1: Store for retry requests
             image_metadata=image_metadata,  # Store image metadata for screenshots (v0.12.0+)
             voice_metadata=voice_metadata,  # Store voice metadata for voice messages (v0.13.0+)
-            group_id=group_id              # Group ID for group file transfers (v0.19.0+)
+            group_id=group_id,             # Group ID for group file transfers (v0.19.0+)
+            group_relay=group_relay,
+            text=text or None,
+            request_id=request_id or None,
+            file_description=description,
         )
+        if group_id and message_id:
+            transfer.message_id = message_id
+            transfer.sender_node_id = sender_node_id or self.p2p_manager.node_id
+        transfer.save_to_disk = self._saves_to_disk(transfer)
         self.active_transfers[transfer_id] = transfer
+        if group_id:
+            # Before the offer leaves: a copy relayed back here is then refused.
+            self._remember_group_file(group_id, transfer.message_id, file_hash)
 
         # Send FILE_OFFER (with optional image_metadata for v0.12.0+ or voice_metadata for v0.13.0+)
         payload = {
@@ -503,7 +1208,7 @@ class FileTransferManager:
             "size_bytes": file_size,
             "hash": file_hash,
             "mime_type": mime_type,
-            "chunk_size": self.chunk_size,
+            "chunk_size": chunk_size,  # this file's own, chosen above; the receiver writes by it
             "chunk_hashes": chunk_hashes  # v0.11.1: CRC32 per chunk for integrity
         }
 
@@ -515,9 +1220,25 @@ class FileTransferManager:
         if voice_metadata:
             payload["voice_metadata"] = voice_metadata
 
+        # The words written with the file; a peer that predates the field ignores it
+        if transfer.text:
+            payload["text"] = transfer.text
+
+        # The request this offer answers; a receiver that predates it ignores it
+        if transfer.request_id:
+            payload["request_id"] = transfer.request_id
+
         # Add group_id if provided (v0.19.0+: Group file transfers)
         if group_id:
             payload["group_id"] = group_id
+            if transfer.message_id:
+                payload["message_id"] = transfer.message_id
+                payload["sender_node_id"] = transfer.sender_node_id
+
+        # The author's signed description, as signed (ADR-047 phase 1); a
+        # receiver that predates it ignores it
+        if description is not None:
+            payload["file_description"] = description
 
         await self.p2p_manager.send_message_to_peer(node_id, {
             "command": "FILE_OFFER",
@@ -525,7 +1246,220 @@ class FileTransferManager:
         })
 
         logger.info(f"File transfer initiated: {file_path.name} ({file_size} bytes) to {node_id}")
+        self._start_answer_timer(transfer, UNANSWERED_UPLOAD_RELEASE_S, self._release_unanswered_upload)
         return transfer_id
+
+    def peer_label(self, node_id: str) -> Optional[str]:
+        """The name this node knows `node_id` by, if it has one."""
+        meta = getattr(self.service, "peer_metadata", None) or {}
+        entry = meta.get(node_id) or {}
+        return entry.get("name") or None
+
+    def open_uploads(self) -> List[Dict[str, Any]]:
+        """Every upload that holds a slot: to whom, what, and `pending` (waiting
+        for the receiver) or `transferring` (sending)."""
+        return [
+            {
+                "node_id": t.node_id,
+                "name": self.peer_label(t.node_id),
+                "filename": t.filename,
+                "status": t.status.value,
+            }
+            for t in self.active_transfers.values() if t.direction == "upload"
+        ]
+
+    _MAX_GROUP_FILES_HELD = 10000
+
+    def _remember_group_file(self, group_id: str, message_id: Optional[str],
+                             file_hash: Optional[str]) -> None:
+        """Note that this node has this group file, under both of its keys.
+
+        Both, so a copy that lost its `message_id` on the way (an older relay)
+        is still known by its hash.
+        """
+        for key in group_file_keys(group_id, message_id, file_hash):
+            if key:
+                self._group_files_held[key] = None
+        if len(self._group_files_held) > self._MAX_GROUP_FILES_HELD:
+            for key in list(self._group_files_held)[:self._MAX_GROUP_FILES_HELD // 2]:
+                del self._group_files_held[key]
+
+    @staticmethod
+    def _offer_key(group_id: str, message_id: Optional[str], file_hash: Optional[str]) -> Optional[str]:
+        """The key an offer is judged by: its message_id when it has one, else its hash.
+
+        Not both: a member who sends the same bytes again sends a new message,
+        and a hash match must not swallow it.
+        """
+        by_id, by_hash = group_file_keys(group_id, message_id, file_hash)
+        return by_id or by_hash
+
+    def holds_group_file(self, group_id: str, message_id: Optional[str],
+                         sender_node_id: Optional[str], file_hash: Optional[str]) -> bool:
+        """Whether a group file offer is one this node already has.
+
+        True when this node wrote it, sent or received it under the same key,
+        or is receiving it now. A false claim in the offer can only make this
+        node refuse a copy, never credit one: the claim is unsigned.
+        """
+        if sender_node_id and sender_node_id == self.p2p_manager.node_id:
+            return True
+        key = self._offer_key(group_id, message_id, file_hash)
+        if not key:
+            return False
+        if key in self._group_files_held:
+            return True
+        for t in self.active_transfers.values():
+            if (t.direction == "download" and t.group_id == group_id
+                    and key in group_file_keys(t.group_id, t.message_id, t.hash)):
+                return True
+        return False
+
+    # --- ADR-047 phase 1: the author-signed file description ------------------
+
+    def offer_file_description(self, node_id: str, payload: Dict[str, Any]
+                               ) -> Tuple[Optional[Dict[str, Any]], str, Optional[str]]:
+        """(description, verdict, why) for an offer `node_id` handed over.
+
+        No `file_description`, or one of a `file_preimage_version` this node
+        does not implement: (None, legacy, None), taken as today. Otherwise the
+        description must be whole, the offer's name, size, hash and MIME type
+        (and a group offer's identity) must be the described ones, and the
+        signature must hold for the conversation this node works out itself:
+        any failure is `rejected`, with `why` for the log. A certificate this
+        node does not hold yet is `unverified`, not a refusal.
+        """
+        from dpc_protocol.message_signing import FILE_PREIMAGE_VERSION
+        from ..signing import FILE_LEGACY, FILE_REJECTED, file_conversation_id, file_description_verdict
+
+        raw = payload.get("file_description")
+        if not isinstance(raw, dict) or raw.get("file_preimage_version") != FILE_PREIMAGE_VERSION:
+            return None, FILE_LEGACY, None
+        desc = wire_file_description(raw)
+        if desc is None:
+            return None, FILE_REJECTED, "the description lacks a field"
+        why = description_offer_mismatch(desc, payload)
+        if why is not None:
+            return desc, FILE_REJECTED, why
+        size, slice_size = desc["size_bytes"], desc["chunk_size"]
+        if (not isinstance(size, int) or isinstance(size, bool) or size < 0
+                or slice_size != description_chunk_size(size)):
+            # One chunk size per file, by its size alone: the author computes
+            # it so, and anything else is not an author's description. Checked
+            # here, before the signature, so a description no certificate here
+            # can check yet cannot name a read size either (the end of the
+            # download reads in bounded blocks regardless).
+            return desc, FILE_REJECTED, (f"the description's chunk_size {str(slice_size)[:24]!r} "
+                                         f"is not the one of a {str(size)[:24]}-byte file")
+        if (size + slice_size - 1) // slice_size > MAX_CHUNKS_PER_OFFER:
+            # Bounds the chunk list, and the digest loop at the end.
+            return desc, FILE_REJECTED, f"the description cuts the file into more than {MAX_CHUNKS_PER_OFFER} chunks"
+        conversation = file_conversation_id(
+            group_id=payload.get("group_id") or None, my_node_id=self.p2p_manager.node_id,
+            peer_node_id=node_id, author=desc["sender_node_id"])
+        verdict = file_description_verdict(desc, conversation)
+        if verdict == FILE_REJECTED:
+            return desc, verdict, "the signature does not hold for this chat and author"
+        return desc, verdict, None
+
+    def file_description_verdict_now(self, node_id: str, transfer: FileTransfer) -> str:
+        """The verdict on a download's description, checked again (a certificate may have come)."""
+        from ..signing import FILE_LEGACY, file_conversation_id, file_description_verdict
+
+        desc = transfer.file_description
+        if not desc:
+            return FILE_LEGACY
+        conversation = file_conversation_id(
+            group_id=transfer.group_id or None, my_node_id=self.p2p_manager.node_id,
+            peer_node_id=node_id, author=desc.get("sender_node_id"))
+        return file_description_verdict(desc, conversation)
+
+    def _certificate_wait_s(self) -> float:
+        return float(getattr(self.file_requests, "answer_timeout_s", 10.0) or 10.0)
+
+    def _prune_certificate_waits(self, now: float) -> None:
+        """Forget asks older than the answer wait and waits nobody can still be in.
+
+        A wait lives at most `_certificate_wait_s`; one kept twice that long
+        has no waiter left. Past CERTIFICATE_WAITS_MAX entries the oldest go
+        first, so offers naming made-up authors cannot grow either table.
+        """
+        wait = self._certificate_wait_s()
+        for key in [k for k, when in self._certificates_asked.items() if now - when >= wait]:
+            del self._certificates_asked[key]
+        for key in [k for k, (_, when) in self._certificate_arrivals.items() if now - when >= 2 * wait]:
+            del self._certificate_arrivals[key]
+        for table, when_of in ((self._certificates_asked, lambda v: v),
+                               (self._certificate_arrivals, lambda v: v[1])):
+            excess = len(table) - CERTIFICATE_WAITS_MAX
+            if excess > 0:
+                for key in sorted(table, key=lambda k: when_of(table[k]))[:excess]:
+                    del table[key]
+
+    def _certificate_event(self, node_id: str, now: float) -> asyncio.Event:
+        entry = self._certificate_arrivals.get(node_id)
+        if entry is None:
+            entry = (asyncio.Event(), now)
+        else:
+            entry = (entry[0], now)  # refreshed by a new ask or wait
+        self._certificate_arrivals[node_id] = entry
+        return entry[0]
+
+    async def ask_for_certificate(self, author: str, hop: str) -> None:
+        """Ask `hop` for `author`'s certificate (CERT_REQUEST), for an unverified description.
+
+        Kept apart from the message path's `pending_certificate_requests`: an
+        author added there by a file offer stayed there until its certificate
+        came, and while it stayed, no message from it asked again, so a relay
+        that withheld one certificate silenced every later ask for it (found
+        in review by a fresh subagent, 2026-11-20). The asks here are their
+        own, at most once per (author, hop) per answer wait, and expire. The
+        answer needs no trust in the hop: a certificate whose key does not
+        hash to `author` is refused on arrival (certificate_handler.py).
+        """
+        from dpc_protocol.crypto import is_valid_node_id
+        if not is_valid_node_id(author) or not hop or author == self.p2p_manager.node_id:
+            return
+        now = _monotonic()
+        self._prune_certificate_waits(now)
+        if (author, hop) in self._certificates_asked:
+            return
+        self._certificates_asked[(author, hop)] = now
+        # Registered before the ask leaves, so an answer that beats the wait still wakes it.
+        self._certificate_event(author, now)
+        self._prune_certificate_waits(now)  # the cap, with this ask counted
+        try:
+            await self.p2p_manager.send_message_to_peer(
+                hop, {"command": "CERT_REQUEST", "payload": {"node_id": author}})
+            logger.info("Asked %s for the certificate of %s, author of a file", hop[:20], author[:20])
+        except Exception as e:  # noqa: BLE001 - the file goes on unverified
+            logger.debug("Could not ask %s for a certificate: %s", hop[:20], e)
+
+    def certificate_arrived(self, node_id: str) -> None:
+        """A certificate for `node_id` was cached: wake whatever waits for it."""
+        entry = self._certificate_arrivals.pop(node_id, None)
+        if entry is not None:
+            entry[0].set()
+
+    async def wait_for_certificate(self, node_id: str, timeout_s: float) -> bool:
+        """Whether a certificate for `node_id` arrived within `timeout_s`."""
+        now = _monotonic()
+        self._prune_certificate_waits(now)
+        event = self._certificate_event(node_id, now)
+        mine = self._certificate_arrivals.get(node_id)  # the entry this wait stamped
+        self._prune_certificate_waits(now)  # the cap, with this wait counted
+        try:
+            await asyncio.wait_for(event.wait(), timeout_s)
+            return True
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            entry = self._certificate_arrivals.get(node_id)
+            if entry is not None and entry is mine and not event.is_set():
+                # Nobody refreshed it meanwhile (a refresh stores a new entry): this wait was the last
+                # use. Not decided by the clock: a timer may fire up to one clock tick early (15.6 ms on
+                # Windows), and then "a whole timeout has passed" is false and the entry stays behind.
+                del self._certificate_arrivals[node_id]
 
     async def handle_file_accept(self, node_id: str, transfer_id: str):
         """
@@ -541,67 +1475,638 @@ class FileTransferManager:
             return
 
         transfer.status = TransferStatus.TRANSFERRING
+        self._stop_answer_timer(transfer)
         logger.info(f"FILE_ACCEPT received, starting chunk transfer: {transfer.filename}")
 
         # Broadcast file transfer started event to UI
         if self.local_api:
-            await self.local_api.broadcast_event("file_transfer_started", {
+            started = {
                 "transfer_id": transfer_id,
                 "node_id": node_id,
                 "filename": transfer.filename,
                 "size_bytes": transfer.file_path.stat().st_size,
                 "direction": "upload",
                 "total_chunks": transfer.total_chunks
-            })
+            }
+            if transfer.group_id:
+                started["group_id"] = transfer.group_id  # the row names the group it is sent in
+            await self.local_api.broadcast_event("file_transfer_started", started)
 
-        # Send chunks
+        # Send chunks, a window at a time on the data lane (send_lanes.py),
+        # behind any chat or control frame. The file is held (using_file)
+        # until the loop is done: on Windows a FILE_COMPLETE that arrives
+        # during the last window could not delete it, and the error took the
+        # sender's own message with it. Each window's chunks are read and
+        # framed in a worker thread, the next window's while this one is on
+        # the link, so up to 8 MiB of reading and base64 never holds the loop.
+        speed = transfer.speed = TransferSpeed(_monotonic())
+        chunk_size = transfer.chunk_size
+        total = transfer.total_chunks
+        # A p2p stand-in without the data lane (the test wires) is sent one
+        # chunk per window, with a yield after each, as before windows.
+        laned = self._has_data_lane()
+        tier = self._connection_type(node_id)
+        window = None
+        if laned:
+            window = transfer.window = ChunkWindow(chunk_size, self.link_rates.get(node_id, tier))
+        started_at = time.perf_counter()
+
+        def still_sending() -> bool:
+            # A cancel (the peer's, or ours) ends the send; the peer knows already
+            return (self.active_transfers.get(transfer_id) is transfer
+                    and transfer.status not in (TransferStatus.CANCELLED, TransferStatus.FAILED))
+
+        ready: deque = deque()  # (index, bytes, frame): read and framed, not yet handed over
+        next_read = 0           # the first chunk not read yet
+        prefetch = None         # the worker reading the next window
+        stalled_windows = 0     # timed-out windows in a row that handed nothing over
+
+        def read_ahead(count: int):
+            nonlocal next_read, prefetch
+            count = min(count, total - next_read)
+            if count > 0:
+                prefetch = asyncio.ensure_future(asyncio.to_thread(
+                    self._read_chunk_frames, transfer, next_read, count))
+                next_read += count
+
         try:
-            with open(transfer.file_path, 'rb') as f:
-                for chunk_index in range(transfer.total_chunks):
-                    # Read chunk
-                    chunk_data = f.read(self.chunk_size)
-                    chunk_base64 = base64.b64encode(chunk_data).decode('utf-8')
+            with self.using_file(transfer.file_path):
+                chunk_index = 0
+                while chunk_index < total:
+                    if not still_sending():
+                        logger.info(
+                            f"stopped sending {transfer.filename} at chunk "
+                            f"{chunk_index}/{total}: {transfer.status.value}"
+                        )
+                        break
 
-                    # Send FILE_CHUNK
-                    await self.p2p_manager.send_message_to_peer(node_id, {
-                        "command": "FILE_CHUNK",
-                        "payload": {
-                            "transfer_id": transfer_id,
-                            "chunk_index": chunk_index,
-                            "total_chunks": transfer.total_chunks,
-                            "data": chunk_base64
-                        }
-                    })
+                    count = min(window.window_chunks() if window else 1, total - chunk_index)
+                    # Shielded: a cancel here must not reach the worker's
+                    # future, which would read as done while its thread still
+                    # holds the file open; `finally` waits for it instead.
+                    if prefetch is not None:
+                        ready.extend(await asyncio.shield(prefetch))
+                        prefetch = None
+                    if len(ready) < count:
+                        read_ahead(count - len(ready))
+                        ready.extend(await asyncio.shield(prefetch))
+                        prefetch = None
+                    batch = [ready.popleft() for _ in range(count)]
+                    read_ahead(count)  # the next window, while this one is on its way
 
-                    # Progress callback
-                    if transfer.progress_callback:
-                        transfer.progress_callback(transfer_id, chunk_index + 1, transfer.total_chunks)
+                    result = await self._send_data_window(
+                        node_id, [frame for _, _, frame in batch], still_sending,
+                        drain_timeout_s=window.drain_timeout_s(sum(n for _, n, _ in batch)) if window else None,
+                        allowance_bytes=window.allowance_bytes() if window else 0)
+                    sent = result.frames
+                    for item in reversed(batch[sent:]):
+                        ready.appendleft(item)  # not handed over: first in the next window
+                    sizes = [n for _, n, _ in batch[:sent]]
+                    batch = None  # the window's bytes are the transport's now
+                    if window is not None:
+                        window.on_window(sum(sizes), result.elapsed_s, result.loop_lag_s,
+                                         timed_out=result.timed_out, reading=result.reading)
 
-                    # Broadcast progress to UI (every 10 chunks to avoid spam)
-                    if self.local_api and (chunk_index % 10 == 0 or chunk_index == transfer.total_chunks - 1):
-                        await self.local_api.broadcast_event("file_transfer_progress", {
-                            "transfer_id": transfer_id,
-                            "node_id": node_id,
-                            "filename": transfer.filename,
-                            "direction": "upload",
-                            "chunks_sent": chunk_index + 1,
-                            "total_chunks": transfer.total_chunks,
-                            "progress_percent": int(((chunk_index + 1) / transfer.total_chunks) * 100)
-                        })
+                    now = _monotonic()
+                    for offset in range(sent):
+                        index = chunk_index + offset
+                        if transfer.progress_callback:
+                            transfer.progress_callback(transfer_id, index + 1, total)
+                        speed.add(sizes[offset], now)
+                        # Progress to the UI on a time cadence (transfer_speed.py)
+                        if self.local_api and speed.event_due(now, index == total - 1):
+                            await self.local_api.broadcast_event("file_transfer_progress", {
+                                "transfer_id": transfer_id,
+                                "node_id": node_id,
+                                "filename": transfer.filename,
+                                "direction": "upload",
+                                "chunks_sent": index + 1,
+                                "total_chunks": total,
+                                "progress_percent": int(((index + 1) / total) * 100),
+                                **speed.fields(transfer.size_bytes),
+                            })
+                    chunk_index += sent
 
-                    # Configurable delay to control transfer speed (v0.11.1)
-                    await asyncio.sleep(self.chunk_delay)
+                    # A window the transport did not take in time gave up the
+                    # lane, and its window is halved; the send goes on with the
+                    # next one, which first waits for the transport again. A
+                    # peer that takes nothing for SEND_STALL_WINDOWS such
+                    # windows in a row (30 s at the least) has stopped reading:
+                    # the upload ends rather than wait for the connection to die.
+                    if result.timed_out:
+                        stalled_windows = 0 if sent else stalled_windows + 1
+                        logger.info(
+                            "Upload %s to %s: the transport took %d of %d frames within the window's "
+                            "timeout; window now %d chunks", transfer.filename, node_id[:20], sent, count,
+                            window.chunks if window else 1)
+                        if stalled_windows >= SEND_STALL_WINDOWS:
+                            raise ConnectionError(
+                                f"{node_id[:20]} took no file data for {stalled_windows} windows in a row")
+                    else:
+                        stalled_windows = 0
 
-            logger.info(f"All chunks sent for {transfer.filename}")
+                    # The owner's pause (chunk_delay, 0 by default). Without
+                    # the lane, a yield per chunk as before; with it the data
+                    # lane ends every window with a turn of the loop.
+                    if self.chunk_delay > 0 or not laned:
+                        await asyncio.sleep(self.chunk_delay)
+                else:
+                    logger.info(f"All chunks sent for {transfer.filename}")
 
         except Exception as e:
             logger.error(f"Error sending chunks: {e}", exc_info=True)
             transfer.status = TransferStatus.FAILED
-            await self._send_file_cancel(node_id, transfer_id, "send_error")
+            if window is not None:
+                window.on_error()
+            try:
+                # Bounded: on a connection that stopped taking data the cancel
+                # would wait behind the file forever.
+                await asyncio.wait_for(
+                    self._send_file_cancel(node_id, transfer_id, "send_error"), SEND_CANCEL_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                logger.info(f"FILE_CANCEL for {transfer.filename} could not be sent within "
+                            f"{SEND_CANCEL_TIMEOUT_S:.0f}s; the connection is not taking data")
+        finally:
+            if prefetch is not None:
+                # A worker still reading the next window: let it finish its
+                # read before the file is released; its frames are not wanted.
+                # Never cancelled (the awaits above are shielded), so done()
+                # means its thread has closed the file — on Windows a file
+                # still open there could not be deleted by _release_upload.
+                if not prefetch.done():
+                    await asyncio.wait({prefetch})
+                _discard_result(prefetch)
+            if window is not None:
+                self._note_window(node_id, tier, transfer, window, time.perf_counter() - started_at)
+            # A completion that came while the file was open left the delete to us
+            self._release_upload(transfer)
+
+    @staticmethod
+    def _read_chunk_frames(transfer: FileTransfer, first: int, count: int) -> List[Tuple[int, int, Dict[str, Any]]]:
+        """Chunks `first`.. `first + count - 1` read and framed: (index, bytes, FILE_CHUNK); in a worker thread."""
+        frames = []
+        with open(transfer.file_path, 'rb') as f:
+            f.seek(first * transfer.chunk_size)
+            for index in range(first, first + count):
+                data = f.read(transfer.chunk_size)
+                frames.append((index, len(data), FileTransferManager._chunk_frame(transfer, index, data)))
+        return frames
+
+    @staticmethod
+    def _chunk_frame(transfer: FileTransfer, chunk_index: int, chunk_data: bytes) -> Dict[str, Any]:
+        """One FILE_CHUNK: base64 inside JSON, as every receiver reads it (DPTP §3.11)."""
+        return {
+            "command": "FILE_CHUNK",
+            "payload": {
+                "transfer_id": transfer.transfer_id,
+                "chunk_index": chunk_index,
+                "total_chunks": transfer.total_chunks,
+                "data": base64.b64encode(chunk_data).decode('utf-8'),
+            },
+        }
+
+    def _has_data_lane(self) -> bool:
+        """Whether the p2p manager is the real one, with `send_data_window`."""
+        return getattr(type(self.p2p_manager), "send_data_window", None) is not None
+
+    async def _send_data_window(self, node_id: str, frames: List[Dict[str, Any]],
+                                still_sending: Callable[[], bool],
+                                drain_timeout_s: Optional[float] = None,
+                                allowance_bytes: int = 0) -> DataWindowResult:
+        """Hand a window of chunk frames to the peer's data lane (send_lanes.py)."""
+        if self._has_data_lane():
+            return await self.p2p_manager.send_data_window(
+                node_id, frames, still_sending=still_sending, drain_timeout_s=drain_timeout_s,
+                allowance_bytes=allowance_bytes)
+        started = time.perf_counter()
+        sent = 0
+        for frame in frames:
+            if sent and not still_sending():
+                break
+            await self.p2p_manager.send_message_to_peer(node_id, frame)
+            sent += 1
+        return DataWindowResult(sent, time.perf_counter() - started, 0.0)
+
+    def _note_window(self, node_id: str, tier: Optional[str], transfer: FileTransfer,
+                     window: ChunkWindow, elapsed_s: float) -> None:
+        """Remember the rate this upload measured, and say in one line how it went."""
+        rate = window.rate.bytes_per_second() if window.rate.measured else None
+        self.link_rates.remember(node_id, tier, rate)
+        peer = (getattr(self.p2p_manager, "peers", None) or {}).get(node_id)
+        rtt = getattr(peer, "link_rtt_s", None)
+        moved = transfer.speed.done if transfer.speed else 0
+        logger.info(
+            "Upload %s to %s: %d bytes in %.1fs (%.2f MB/s), chunk %d, window up to %d chunks, "
+            "link rate %s, %d of %d windows loop-limited (%d of them found the link behind), "
+            "%d timeouts, %d errors, %d halvings, last link RTT %s (%s)",
+            transfer.filename, node_id[:20], moved, elapsed_s,
+            moved / elapsed_s / 1e6 if elapsed_s > 0 else 0.0,
+            transfer.chunk_size, window.peak_chunks,
+            f"{rate / 1e6:.2f} MB/s" if rate else "not measured",
+            window.loop_limited_windows, window.windows, window.link_behind_windows,
+            window.timeouts, window.errors, window.halvings,
+            f"{rtt:.3f}s" if isinstance(rtt, (int, float)) else "unknown",
+            tier or "unknown tier",
+        )
+
+    # --- what stays on disk ------------------------------------------------
+
+    @staticmethod
+    def _is_screenshot(transfer: FileTransfer) -> bool:
+        return bool(transfer.mime_type and transfer.mime_type.startswith("image/")
+                    and transfer.image_metadata is not None)
+
+    def _saves_to_disk(self, transfer: FileTransfer) -> bool:
+        """False for a screenshot when the owner turned save_screenshots_to_disk off.
+
+        Never for a transfer that answers a FILE_REQUEST: the requester asked for
+        the file to be here, and the holder's copy is one its record names.
+        """
+        if transfer.request_id:
+            return True
+        if not self._is_screenshot(transfer) or not self.firewall:
+            return True
+        return saves_screenshots_to_disk(self.firewall)
+
+    class _FileHold:
+        def __init__(self, manager: "FileTransferManager", path: Optional[Path]):
+            self.manager, self.path = manager, path
+
+        def __enter__(self):
+            if self.path is not None:
+                held = self.manager._files_in_use
+                held[self.path] = held.get(self.path, 0) + 1
+            return self
+
+        def __exit__(self, *exc):
+            if self.path is not None:
+                held = self.manager._files_in_use
+                left = held.get(self.path, 1) - 1
+                if left > 0:
+                    held[self.path] = left
+                else:
+                    held.pop(self.path, None)
+            return False
+
+    def using_file(self, path: Optional[Path]) -> "FileTransferManager._FileHold":
+        """Hold `path` so an unsaved screenshot is not deleted under a reader."""
+        return self._FileHold(self, path)
+
+    def delete_unsaved_screenshot(self, path: Optional[Path]) -> bool:
+        """Delete a screenshot that is not kept, once no upload of it needs it.
+
+        Called by whichever user of the file finishes last: a transfer leaving
+        `active_transfers`, the chunk loop closing it, a fan-out that offered
+        it to nobody. Returns True when the file is gone.
+        """
+        if path is None:
+            return False
+        if self._files_in_use.get(path):
+            return False
+        if any(t.direction == "upload" and t.file_path == path
+               for t in list(self.active_transfers.values())):
+            return False
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning("Could not delete unsaved screenshot %s: %s", path, e)
+            return False
+        logger.info(f"Deleted screenshot after upload (save_screenshots_to_disk=false): {path}")
+        return True
+
+    def _release_upload(self, transfer: Optional[FileTransfer]) -> None:
+        if transfer is None or getattr(transfer, "direction", None) != "upload":
+            return
+        if transfer.save_to_disk is False:
+            self.delete_unsaved_screenshot(transfer.file_path)
+
+    def _release_transfer(self, transfer: Optional[FileTransfer]) -> None:
+        """Whatever a transfer leaving `active_transfers` held, by direction."""
+        self._stop_answer_timer(transfer)
+        self._release_receive(transfer)
+        self._release_upload(transfer)
+        if (transfer is not None and getattr(transfer, "request_id", None)
+                and transfer.direction == "download"
+                and transfer.status != TransferStatus.COMPLETED
+                and getattr(self, "file_requests", None) is not None):
+            self.file_requests.transfer_ended(transfer.request_id, transfer.transfer_id,
+                                              transfer.status.value)
+
+    # --- offers nobody has answered ------------------------------------------
+
+    def _stop_answer_timer(self, transfer: Optional[FileTransfer]) -> None:
+        if transfer is None:
+            return
+        task = transfer.answer_timer
+        transfer.answer_timer = None
+        if task is None or task.done():
+            return
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is not current:
+            task.cancel()
+
+    def _start_answer_timer(self, transfer: FileTransfer, seconds: float, on_silence) -> None:
+        """Run `on_silence(transfer)` if `transfer` is still unanswered after `seconds`."""
+        self._stop_answer_timer(transfer)
+        try:
+            transfer.answer_timer = asyncio.get_running_loop().create_task(
+                self._answer_clock(transfer, seconds, on_silence)
+            )
+        except RuntimeError:
+            logger.debug("No running loop: the answer clock of %s is not started", transfer.transfer_id)
+
+    def _still_unanswered(self, transfer: FileTransfer) -> bool:
+        """The transfer is in the table, pending, and nobody has accepted it."""
+        if self.active_transfers.get(transfer.transfer_id) is not transfer:
+            return False
+        if transfer.status != TransferStatus.PENDING:
+            return False
+        return transfer.direction != "download" or transfer.stall_watch is None
+
+    async def _answer_clock(self, transfer: FileTransfer, seconds: float, on_silence) -> None:
+        try:
+            await _answer_sleep(seconds)
+            if self._still_unanswered(transfer):
+                await on_silence(transfer)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:  # noqa: BLE001 - a clock must not take the loop down
+            logger.error("Answer clock of %s failed: %s", transfer.transfer_id, e, exc_info=True)
+
+    def begin_waiting_for_answer(self, transfer_id: str) -> None:
+        """Give a download that waits for a person its deadline (idempotent).
+
+        Called for every offer that is neither refused nor accepted on arrival:
+        the question "allow files from X?" and the accept button of an ordinary
+        file. After OFFER_ANSWER_DEADLINE_S with no answer the receiver refuses
+        with NO_ANSWER_REASON, so the sender's slot is not held by a person who
+        walked away. An answer (`mark_answered`, or the accept that starts the
+        receive) stops the clock.
+        """
+        transfer = self.active_transfers.get(transfer_id)
+        if transfer is None or transfer.direction != "download":
+            return
+        if transfer.answer_timer is not None and not transfer.answer_timer.done():
+            return
+        self._start_answer_timer(transfer, OFFER_ANSWER_DEADLINE_S, self._expire_unanswered_offer)
+
+    def mark_answered(self, transfer: Optional[FileTransfer]) -> None:
+        """The person has answered: stop the deadline before the answer is acted on."""
+        self._stop_answer_timer(transfer)
+
+    async def _expire_unanswered_offer(self, transfer: FileTransfer) -> None:
+        """The receiver's deadline ran out: refuse, tell the sender and the UI, drop the offer."""
+        logger.info(
+            "Offer %s (%s) from %s went unanswered for %.0f s; refusing it as %s",
+            transfer.transfer_id, transfer.filename, transfer.node_id,
+            OFFER_ANSWER_DEADLINE_S, NO_ANSWER_REASON,
+        )
+        await self._fail_download(
+            transfer.node_id, transfer, NO_ANSWER_REASON, status=TransferStatus.CANCELLED
+        )
+
+    async def _release_unanswered_upload(self, transfer: FileTransfer) -> None:
+        """The sender's release: no FILE_ACCEPT and no FILE_CANCEL within
+        UNANSWERED_UPLOAD_RELEASE_S. Free the slot, tell the receiver (an older
+        one may still be asking its person) and the UI."""
+        logger.warning(
+            "Upload %s (%s) to %s had no answer for %.0f s; releasing its slot",
+            transfer.transfer_id, transfer.filename, transfer.node_id,
+            UNANSWERED_UPLOAD_RELEASE_S,
+        )
+        transfer.status = TransferStatus.CANCELLED
+        await self._send_file_cancel(transfer.node_id, transfer.transfer_id, NO_ANSWER_REASON)
+        if self.local_api:
+            event = {
+                "transfer_id": transfer.transfer_id,
+                "node_id": transfer.node_id,
+                "filename": transfer.filename,
+                "direction": transfer.direction,
+                "reason": NO_ANSWER_REASON,
+                "status": "cancelled",
+            }
+            if transfer.group_id:
+                event["group_id"] = transfer.group_id
+            await self.local_api.broadcast_event("file_transfer_cancelled", event)
+        if self.active_transfers.get(transfer.transfer_id) is transfer:
+            del self.active_transfers[transfer.transfer_id]  # frees the slot
+
+    # --- receiving ---------------------------------------------------------
+
+    def _incoming_destination(self, node_id: str, transfer: FileTransfer) -> Tuple[Path, bool]:
+        """Where a download is meant to land, and whether it is written to disk at all.
+
+        The name asked for, not yet the name it gets: the folder is shared (a
+        group's sender keeps its own copy here, an earlier file may hold the
+        name), so `_finalize_download` claims a free name at the end.
+        """
+        is_image = self._is_screenshot(transfer)
+        subdir = "files/screenshots" if is_image else "files"
+
+        if transfer.group_id:
+            if self.service and hasattr(self.service, '_get_or_create_conversation_monitor'):
+                group_monitor = self.service._get_or_create_conversation_monitor(transfer.group_id)
+                storage_path = group_monitor._get_conversation_dir() / subdir
+            else:
+                storage_path = self.storage_base_path / transfer.group_id / subdir
+            storage_path.mkdir(parents=True, exist_ok=True)
+        else:
+            storage_path = self._get_peer_storage_path(node_id, subdir)
+
+        file_path = storage_path / self._safe_incoming_name(transfer.filename)
+
+        return file_path, self._saves_to_disk(transfer)
+
+    @staticmethod
+    def _receive_path_for(file_path: Path, transfer_id: str) -> Path:
+        """The temporary file beside the final one, unique per transfer.
+
+        Two transfers of one name (a group file from its sender and from a
+        relaying member) would otherwise write into one file, and on Windows
+        the first rename fails while the other still holds it open. The id is
+        the peer's, so it is hashed rather than put into the path.
+        """
+        tag = hashlib.sha256(str(transfer_id).encode()).hexdigest()[:12]
+        return file_path.with_name(f"{file_path.name}.{tag}.tmp")
+
+    # Fresh temporary names tried after the transfer's own is taken.
+    RECEIVE_PATH_ATTEMPTS = 16
+
+    @classmethod
+    def _claim_receive_path(cls, file_path: Path, transfer_id: str):
+        """Create the temporary file exclusively: (path, open handle).
+
+        The transfer's own name first (`_receive_path_for`); when a file or a
+        directory already has it, a name with a random part, so a leftover
+        never blocks a receive and is never touched.
+        """
+        first = cls._receive_path_for(file_path, transfer_id)
+        for attempt in range(cls.RECEIVE_PATH_ATTEMPTS + 1):
+            path = first if attempt == 0 else first.with_name(
+                f"{first.name[:-len('.tmp')]}.{secrets.token_hex(4)}.tmp")
+            try:
+                return path, open(path, "x+b")
+            except FileExistsError:
+                continue
+            except PermissionError:
+                if os.path.lexists(path):
+                    continue  # a directory of that name on Windows
+                raise
+        raise FileExistsError(f"no free temporary name beside {file_path}")
+
+    def _open_receive(self, node_id: str, transfer: FileTransfer) -> None:
+        """Decide the destination and open the temporary file, sized to the offer.
+
+        Sizing it up front makes a disk that cannot hold the file fail here on
+        NTFS (on ext4 the file is sparse and a full disk fails at a write).
+        """
+        file_path, save_to_disk = self._incoming_destination(node_id, transfer)
+        transfer.destination = file_path
+        transfer.save_to_disk = save_to_disk
+        if not save_to_disk:
+            return
+        # Exclusive, and recorded only once created: the temporary name is built
+        # from the peer's filename and transfer id, so a file already there
+        # under it is someone else's, to be neither truncated nor deleted by
+        # this transfer's release. Such a file (one left by a crash during the
+        # same transfer, or a squatter) no longer fails the receive: the
+        # transfer takes a fresh name beside it (Zcode in review, 2026-11-19).
+        receive_path, handle = self._claim_receive_path(file_path, transfer.transfer_id)
+        transfer.receive_path = receive_path
+        try:
+            handle.truncate(max(0, int(transfer.size_bytes or 0)))
+        except Exception:
+            handle.close()
+            raise
+        transfer.receive_file = handle
+
+    def _close_receive_file(self, transfer: FileTransfer) -> None:
+        handle = transfer.receive_file
+        transfer.receive_file = None
+        if handle is not None:
+            handle.close()
+
+    def _release_receive(self, transfer: Optional[FileTransfer]) -> None:
+        """Free what a download holds: the stall watch, the handle, the temporary file.
+
+        Called whenever a transfer leaves `active_transfers`. After a completed
+        download the temporary file has already been renamed and `receive_path`
+        is None, so only an unfinished one is deleted.
+        """
+        if transfer is None or getattr(transfer, "direction", None) != "download":
+            return
+        self._stop_stall_watch(transfer)
+        try:
+            self._close_receive_file(transfer)
+        except OSError as e:
+            logger.warning("Closing the partial file of %s failed: %s", transfer.transfer_id, e)
+        receive_path = transfer.receive_path
+        transfer.receive_path = None
+        if receive_path is not None:
+            try:
+                receive_path.unlink(missing_ok=True)
+            except OSError as e:
+                logger.warning("Could not delete partial file %s: %s", receive_path, e)
+
+    def _stop_stall_watch(self, transfer: FileTransfer) -> None:
+        task = transfer.stall_watch
+        transfer.stall_watch = None
+        if task is None or task.done():
+            return
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is not current:
+            task.cancel()
+
+    def begin_receiving(self, transfer_id: str) -> None:
+        """Start the stall watch of an accepted download (idempotent).
+
+        Called when FILE_ACCEPT goes out, so a sender that never starts is
+        noticed too; the first chunk starts it as well when nothing did.
+        """
+        transfer = self.active_transfers.get(transfer_id)
+        if transfer is None or transfer.direction != "download":
+            return
+        self._stop_answer_timer(transfer)  # accepted: no deadline any more
+        if transfer.stall_watch is not None and not transfer.stall_watch.done():
+            return
+        transfer.quiet_since = _monotonic()
+        transfer.stall_watch = asyncio.create_task(
+            self._watch_receive_stall(transfer.node_id, transfer)
+        )
+
+    def _missing_indices(self, transfer: FileTransfer) -> List[int]:
+        received = transfer.chunks_received
+        return [i for i in range(transfer.total_chunks) if i not in received]
+
+    async def _reask_missing(self, node_id: str, transfer: FileTransfer, missing: List[int]) -> None:
+        batch = missing[:RECEIVE_REASK_BATCH]
+        transfer.reasked = set(batch)
+        transfer.quiet_since = _monotonic()
+        logger.info(
+            "Re-asking %d of %d missing chunks of %s (round %d/%d)",
+            len(batch), len(missing), transfer.filename, transfer.stall_rounds, RECEIVE_STALL_ROUNDS,
+        )
+        for index in batch:
+            await self._send_chunk_retry_request(node_id, transfer.transfer_id, index)
+
+    async def _watch_receive_stall(self, node_id: str, transfer: FileTransfer) -> None:
+        """Re-ask what has not arrived after a silence; give up after bounded rounds."""
+        tid = transfer.transfer_id
+        try:
+            while self.active_transfers.get(tid) is transfer and not transfer.finalizing:
+                idle = _monotonic() - transfer.quiet_since
+                if idle < RECEIVE_STALL_TIMEOUT_S:
+                    await asyncio.sleep(RECEIVE_STALL_TIMEOUT_S - idle)
+                    continue
+                missing = self._missing_indices(transfer)
+                if not missing:
+                    return
+                if transfer.stall_rounds >= RECEIVE_STALL_ROUNDS:
+                    logger.error(
+                        "Giving up on %s: %d chunks still missing after %d re-ask rounds",
+                        transfer.filename, len(missing), transfer.stall_rounds,
+                    )
+                    await self._fail_download(node_id, transfer, "missing_chunks")
+                    return
+                transfer.stall_rounds += 1
+                await self._reask_missing(node_id, transfer, missing)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error("Stall watch of %s failed: %s", tid, e, exc_info=True)
+
+    async def _fail_download(self, node_id: str, transfer: FileTransfer, reason: str,
+                             status: TransferStatus = TransferStatus.FAILED) -> None:
+        """End a download (FAILED unless `status` says otherwise): tell the sender,
+        tell the UI, free the state."""
+        transfer.status = status
+        await self._send_file_cancel(node_id, transfer.transfer_id, reason)
+        if self.local_api:
+            event = {
+                "transfer_id": transfer.transfer_id,
+                "node_id": node_id,
+                "filename": transfer.filename,
+                "direction": transfer.direction,
+                "reason": reason,
+                "status": "cancelled"
+            }
+            if transfer.group_id:
+                event["group_id"] = transfer.group_id
+            await self.local_api.broadcast_event("file_transfer_cancelled", event)
+        if self.active_transfers.get(transfer.transfer_id) is transfer:
+            del self.active_transfers[transfer.transfer_id]  # releases the receive
+        else:
+            self._release_receive(transfer)
 
     async def handle_file_chunk(self, node_id: str, payload: dict):
         """
-        Handle incoming FILE_CHUNK - reassemble file.
+        Handle incoming FILE_CHUNK: verify it and write it at its offset on disk.
 
         v0.11.1: Added per-chunk CRC32 verification with retry tracking.
 
@@ -615,86 +2120,149 @@ class FileTransferManager:
 
         transfer = self.active_transfers.get(transfer_id)
         if not transfer or transfer.direction != "download":
-            logger.warning(f"FILE_CHUNK for unknown download: {transfer_id}")
+            await self._stray_chunk(node_id, transfer_id)
+            return
+        if transfer.finalizing:
+            return
+        if not isinstance(chunk_index, int) or not 0 <= chunk_index < transfer.total_chunks:
+            logger.warning(f"FILE_CHUNK index {chunk_index!r} out of range for {transfer_id}")
             return
 
-        # Initialize chunk data dict (v0.11.1: indexed storage for out-of-order assembly)
-        if transfer.chunk_data is None:
-            transfer.chunk_data = {}
+        transfer.quiet_since = _monotonic()
+        if transfer.stall_watch is None:
+            self.begin_receiving(transfer_id)
+        if chunk_index in transfer.chunks_received:
+            return  # a duplicate (a re-ask crossed the original); it is already on disk
+        if transfer.chunks_failed is None:
+            transfer.chunks_failed = set()
+        if transfer.retry_count is None:
+            transfer.retry_count = {}
+
+        # A chunk is chunk_size long except the last, from the offer's numbers
+        expected_len = min(transfer.chunk_size, transfer.size_bytes - chunk_index * transfer.chunk_size)
 
         # v0.11.1: Verify chunk CRC32 if hashes provided
-        chunk_verified = True
-        if transfer.chunk_hashes and chunk_index < len(transfer.chunk_hashes):
+        chunk_verified = len(chunk_data) == expected_len
+        if chunk_verified and transfer.chunk_hashes and chunk_index < len(transfer.chunk_hashes):
             expected_hash = transfer.chunk_hashes[chunk_index]
             computed_crc = zlib.crc32(chunk_data) & 0xffffffff
-            computed_hash = f"{computed_crc:08x}"
+            chunk_verified = f"{computed_crc:08x}" == expected_hash
 
-            if computed_hash != expected_hash:
-                chunk_verified = False
-                transfer.chunks_failed.add(chunk_index)
-
-                # Track retry count
-                if chunk_index not in transfer.retry_count:
-                    transfer.retry_count[chunk_index] = 0
-                transfer.retry_count[chunk_index] += 1
-
-                logger.warning(
-                    f"Chunk {chunk_index} CRC32 mismatch! "
-                    f"Expected {expected_hash}, got {computed_hash}. "
-                    f"Retry attempt {transfer.retry_count[chunk_index]}/{transfer.max_retries}"
-                )
-
-                # If max retries exceeded, fail transfer
-                if transfer.retry_count[chunk_index] >= transfer.max_retries:
-                    logger.error(f"Chunk {chunk_index} failed {transfer.max_retries} times, aborting transfer")
-                    transfer.status = TransferStatus.FAILED
-                    await self._send_file_cancel(node_id, transfer_id, "chunk_verification_failed")
-                    # Notify local UI so the progress toast resolves (other cancel paths do this)
-                    if self.local_api:
-                        await self.local_api.broadcast_event("file_transfer_cancelled", {
-                            "transfer_id": transfer_id,
-                            "node_id": node_id,
-                            "filename": transfer.filename,
-                            "direction": transfer.direction,
-                            "reason": "chunk_verification_failed",
-                            "status": "cancelled"
-                        })
-                    return
-                else:
-                    # Send retry request for this chunk
-                    await self._send_chunk_retry_request(node_id, transfer_id, chunk_index)
-                    return  # Don't process this chunk further, wait for retry
+        if not chunk_verified:
+            transfer.chunks_failed.add(chunk_index)
+            transfer.retry_count[chunk_index] = transfer.retry_count.get(chunk_index, 0) + 1
+            logger.warning(
+                f"Chunk {chunk_index} failed verification ({len(chunk_data)} bytes, "
+                f"{expected_len} expected). "
+                f"Retry attempt {transfer.retry_count[chunk_index]}/{transfer.max_retries}"
+            )
+            if transfer.retry_count[chunk_index] >= transfer.max_retries:
+                logger.error(f"Chunk {chunk_index} failed {transfer.max_retries} times, aborting transfer")
+                await self._fail_download(node_id, transfer, "chunk_verification_failed")
             else:
-                # Chunk verified successfully - remove from failed set if it was retried
-                if chunk_index in transfer.chunks_failed:
-                    transfer.chunks_failed.discard(chunk_index)
-                    logger.info(f"Chunk {chunk_index} verified successfully on retry")
+                await self._send_chunk_retry_request(node_id, transfer_id, chunk_index)
+            return  # Don't process this chunk further, wait for retry
 
-        # Only store chunk if verified (v0.11.1: indexed storage for out-of-order)
-        if chunk_verified:
-            # Store chunk by index (supports out-of-order arrival)
-            transfer.chunk_data[chunk_index] = chunk_data
-            transfer.chunks_received.add(chunk_index)
+        if chunk_index in transfer.chunks_failed:
+            transfer.chunks_failed.discard(chunk_index)
+            logger.info(f"Chunk {chunk_index} verified successfully on retry")
 
-            # Progress callback
-            if transfer.progress_callback:
-                transfer.progress_callback(transfer_id, len(transfer.chunks_received), transfer.total_chunks)
+        # Straight to disk at its offset; no await between seek and write, so
+        # chunks handled in concurrent tasks cannot interleave here.
+        try:
+            if transfer.save_to_disk is None:
+                self._open_receive(node_id, transfer)
+            if transfer.receive_file is not None:
+                transfer.receive_file.seek(chunk_index * transfer.chunk_size)
+                transfer.receive_file.write(chunk_data)
+        except OSError as e:
+            logger.error(f"Cannot write {transfer.filename} to disk: {e}")
+            await self._fail_download(node_id, transfer, RECEIVE_ERROR_REASON)
+            return
+
+        transfer.chunks_received.add(chunk_index)
+        transfer.stall_rounds = 0
+
+        # Progress callback
+        if transfer.progress_callback:
+            transfer.progress_callback(transfer_id, len(transfer.chunks_received), transfer.total_chunks)
+
+        # Decided before the progress event's await, so a chunk handled
+        # meanwhile in another task cannot make two tasks finalize.
+        complete = len(transfer.chunks_received) == transfer.total_chunks
+        # Before the finalize below: it takes the transfer out of the table
+        await self._report_receive_progress(node_id, transfer, len(chunk_data))
+        if self.active_transfers.get(transfer_id) is not transfer:
+            return  # cancelled while the event was on its way
 
         # Check if complete (all chunks received and verified)
-        if len(transfer.chunks_received) == transfer.total_chunks:
+        if complete:
             await self._finalize_download(node_id, transfer)
+            return
+
+        # A re-asked batch that has all come in: ask the next one now instead
+        # of waiting out another silence.
+        if transfer.reasked:
+            transfer.reasked.discard(chunk_index)
+            if not transfer.reasked:
+                missing = self._missing_indices(transfer)
+                if missing:
+                    await self._reask_missing(node_id, transfer, missing)
+
+    async def _report_receive_progress(self, node_id: str, transfer: FileTransfer, nbytes: int) -> None:
+        """Count a written chunk; send `file_transfer_progress` when the time cadence says so."""
+        now = _monotonic()
+        if transfer.speed is None:
+            transfer.speed = TransferSpeed(now)
+        speed = transfer.speed
+        speed.add(nbytes, now)
+        received = len(transfer.chunks_received)
+        if not self.local_api or not speed.event_due(now, received == transfer.total_chunks):
+            return
+        await self.local_api.broadcast_event("file_transfer_progress", {
+            "transfer_id": transfer.transfer_id,
+            "filename": transfer.filename,
+            "node_id": node_id,
+            "direction": transfer.direction,
+            "progress_percent": round(received / transfer.total_chunks * 100, 1),  # the upload side's name
+            "chunks_received": received,
+            "total_chunks": transfer.total_chunks,
+            "status": "transferring",
+            **speed.fields(transfer.size_bytes),
+        })
+
+    async def _stray_chunk(self, node_id: str, transfer_id: str) -> None:
+        """A FILE_CHUNK for a download we do not hold.
+
+        The first one per id and window is logged; when we cancelled the id
+        ourselves the sender is told again with the reason we sent. The rest
+        are dropped at DEBUG. An id we never sent a FILE_CANCEL for gets no
+        answer: no reason word in DPTP §3.11 says "unknown transfer".
+        """
+        now = _monotonic()
+        for memory, when_of in ((self._cancels_sent, lambda v: v[0]), (self._stray_chunk_ids, lambda v: v)):
+            for old in [k for k, v in memory.items() if now - when_of(v) > CANCEL_MEMORY_S]:
+                del memory[old]
+        if transfer_id in self._stray_chunk_ids:
+            logger.debug(f"FILE_CHUNK for unknown download dropped: {transfer_id}")
+            return
+        if len(self._stray_chunk_ids) >= CANCEL_MEMORY_MAX:
+            del self._stray_chunk_ids[next(iter(self._stray_chunk_ids))]
+        self._stray_chunk_ids[transfer_id] = now
+        sent = self._cancels_sent.get(transfer_id)
+        if sent is None:
+            logger.warning(f"FILE_CHUNK for unknown download: {transfer_id}")
+            return
+        reason = sent[1]
+        logger.warning(f"FILE_CHUNK for a download cancelled here ({reason}): {transfer_id}, telling the sender again")
+        await self._send_file_cancel(node_id, transfer_id, reason)
 
     async def _finalize_download(self, node_id: str, transfer: FileTransfer):
-        """Finalize download: write chunks to disk, verify hash async, save file."""
+        """Finalize download: verify the hash of the file on disk, rename it into place."""
         logger.info(f"All chunks received for {transfer.filename}, finalizing...")
-
-        for chunk_index in range(transfer.total_chunks):
-            if chunk_index not in transfer.chunk_data:
-                logger.error(f"Missing chunk {chunk_index} during finalization!")
-                transfer.chunk_data.clear()
-                transfer.status = TransferStatus.FAILED
-                await self._send_file_cancel(node_id, transfer.transfer_id, "missing_chunks")
-                return
+        transfer.finalizing = True
+        self._stop_stall_watch(transfer)
+        tid = transfer.transfer_id
 
         is_image = (transfer.mime_type and transfer.mime_type.startswith("image/")
                    and transfer.image_metadata is not None)
@@ -704,62 +2272,132 @@ class FileTransferManager:
         # raised UnboundLocalError after the file was already on disk.
         is_voice = transfer.voice_metadata is not None
 
-        subdir = "files/screenshots" if is_image else "files"
-
-        if transfer.group_id:
-            if self.service and hasattr(self.service, '_get_or_create_conversation_monitor'):
-                group_monitor = self.service._get_or_create_conversation_monitor(transfer.group_id)
-                storage_path = group_monitor._get_conversation_dir() / subdir
-            else:
-                storage_path = self.storage_base_path / transfer.group_id / subdir
-            storage_path.mkdir(parents=True, exist_ok=True)
-        else:
-            storage_path = self._get_peer_storage_path(node_id, subdir)
-
-        safe_filename = self._safe_incoming_name(transfer.filename)
-        file_path = storage_path / safe_filename
-
-        save_to_disk = True
-        if is_image and self.firewall:
-            img_rules = self.firewall.rules.get("image_transfer", {})
-            save_to_disk = img_rules.get("save_screenshots_to_disk", True)
+        try:
+            if transfer.save_to_disk is None:
+                self._open_receive(node_id, transfer)  # no chunk ever came: an empty file
+            self._close_receive_file(transfer)
+        except OSError as e:
+            logger.error(f"Cannot write {transfer.filename} to disk: {e}")
+            await self._fail_download(node_id, transfer, RECEIVE_ERROR_REASON)
+            return
+        file_path = transfer.destination
+        save_to_disk = transfer.save_to_disk
 
         if save_to_disk:
-            temp_path = file_path.with_suffix(file_path.suffix + ".tmp")
-            total_bytes = 0
-            try:
-                with open(temp_path, 'wb') as f:
-                    for chunk_index in range(transfer.total_chunks):
-                        chunk = transfer.chunk_data[chunk_index]
-                        f.write(chunk)
-                        total_bytes += len(chunk)
-            except Exception:
-                temp_path.unlink(missing_ok=True)
-                raise
-            logger.info(f"Written {total_bytes} bytes from {transfer.total_chunks} chunks to {temp_path.name}")
-
-            transfer.chunk_data.clear()
-
+            temp_path = transfer.receive_path
             computed_hash = None
-            if self.verify_hash and transfer.hash != "none":
-                computed_hash = await self._compute_file_hash_async(temp_path)
-                if computed_hash != transfer.hash:
-                    logger.error(f"Hash mismatch! Expected {transfer.hash}, got {computed_hash}")
-                    temp_path.unlink(missing_ok=True)
-                    transfer.status = TransferStatus.FAILED
-                    await self._send_file_cancel(node_id, transfer.transfer_id, "hash_mismatch")
+            # A requested file is checked against the requested record's hash,
+            # not the offer's own: a holder could declare the right hash and
+            # send other bytes, or declare "none" to skip the check.
+            expected_hash = transfer.requested_hash or transfer.hash
+            expected = set()
+            if transfer.requested_hash:
+                expected.add(transfer.requested_hash)
+            elif self.verify_hash and transfer.hash != "none":
+                expected.add(transfer.hash)
+            # A description that was not refused binds the bytes whatever
+            # verify_hash says (ADR-047 phase 1): its hash, and its chunks_hash,
+            # recomputed in the same read.
+            from ..signing import FILE_REJECTED, FILE_UNVERIFIED, FILE_VERIFIED
+            described = (transfer.file_description
+                         if transfer.file_verdict in (FILE_VERIFIED, FILE_UNVERIFIED) else None)
+            if described:
+                expected.add(described["hash"])
+                expected_hash = transfer.requested_hash or described["hash"]
+            if expected:
+                chunks_hash = None
+                try:
+                    if described:
+                        computed_hash, _, chunks_hash = await self._hash_in_executor(
+                            temp_path, "hashing_file", with_sha256=True, with_chunk_crcs=False,
+                            chunk_size=described["chunk_size"],
+                            description_chunk_size=described["chunk_size"])
+                    else:
+                        computed_hash = await self._compute_file_hash_async(temp_path)
+                except OSError as e:
+                    if self.active_transfers.get(tid) is not transfer:
+                        return  # cancelled while hashing; the release removed the file
+                    logger.error(f"Cannot read back {temp_path}: {e}")
+                    await self._fail_download(node_id, transfer, RECEIVE_ERROR_REASON)
                     return
+                if self.active_transfers.get(tid) is not transfer:
+                    temp_path.unlink(missing_ok=True)  # cancelled while hashing
+                    return
+                if any(computed_hash != value for value in expected):
+                    logger.error(
+                        f"Hash mismatch for {transfer.filename}: expected {expected_hash}, "
+                        f"got {computed_hash}; every chunk passed its CRC, the whole file is dropped"
+                    )
+                    if transfer.request_id:
+                        # Not the requested file: the request asks the next peer.
+                        self.file_requests.wrong_bytes(transfer.request_id, tid, node_id)
+                    await self._fail_download(node_id, transfer, "hash_mismatch")
+                    return
+                if described and chunks_hash != described["chunks_hash"]:
+                    # The bytes are the author's; the chunk list it signed is not
+                    # theirs. The file is kept, the description is never re-served.
+                    logger.warning("%s matches its described hash but not its chunks_hash; "
+                                   "kept, its description rejected", transfer.filename)
+                    transfer.file_verdict = FILE_REJECTED
+                elif described and transfer.file_verdict == FILE_UNVERIFIED:
+                    # The certificate asked for at the offer may be here by now.
+                    verdict = self.file_description_verdict_now(node_id, transfer)
+                    if verdict == FILE_REJECTED and transfer.request_id:
+                        logger.warning("The description of requested %s from %s does not hold "
+                                       "now that its author's certificate is here; dropped",
+                                       transfer.filename, node_id[:20])
+                        self.file_requests.wrong_bytes(transfer.request_id, tid, node_id)
+                        await self._fail_download(node_id, transfer, FILE_SIGNATURE_REJECTED_REASON)
+                        return
+                    if verdict == FILE_REJECTED:
+                        logger.warning("The description of %s from %s does not hold now that its "
+                                       "author's certificate is here; the file is kept, its "
+                                       "description rejected", transfer.filename, node_id[:20])
+                    elif verdict == FILE_UNVERIFIED:
+                        logger.info("%s kept with its description unverified: no certificate for "
+                                    "%s arrived", transfer.filename,
+                                    str(described.get("sender_node_id"))[:20])
+                    transfer.file_verdict = verdict
             else:
                 computed_hash = "none"
 
-            temp_path.replace(file_path)
+            # Never onto a file that is there: the folder is shared with this
+            # node's own kept copies (a group sender keeps its file here) and
+            # with earlier downloads, and a plain os.replace swapped their bytes
+            # under the records that name them. A free name is claimed by an
+            # exclusive create, then the finished file replaces that empty claim.
+            try:
+                final_path = claim_free_name(file_path.parent, file_path.name)
+            except OSError as e:
+                logger.error(f"No name to save {transfer.filename} under in {file_path.parent}: {e}")
+                await self._fail_download(node_id, transfer, RECEIVE_ERROR_REASON)
+                return
+            try:
+                os.replace(temp_path, final_path)
+            except OSError as e:
+                # On Windows a file held open elsewhere cannot be replaced
+                logger.error(f"Cannot move {temp_path.name} into place: {e}")
+                try:
+                    final_path.unlink(missing_ok=True)  # the empty claim
+                except OSError as unlink_error:
+                    logger.warning("Could not remove the claimed name %s: %s", final_path, unlink_error)
+                await self._fail_download(node_id, transfer, RECEIVE_ERROR_REASON)
+                return
+            if final_path != file_path:
+                logger.info("%s was taken in %s; saved as %s",
+                            file_path.name, file_path.parent, final_path.name)
+            file_path = transfer.destination = final_path
+            transfer.receive_path = None
             transfer.status = TransferStatus.COMPLETED
             logger.info(f"{'Screenshot' if is_image else 'File'} saved: {file_path}")
         else:
-            transfer.chunk_data.clear()
             computed_hash = "none"
             transfer.status = TransferStatus.COMPLETED
             logger.info(f"Screenshot received but not saved to disk (save_screenshots_to_disk=false): {transfer.filename}")
+
+        if transfer.group_id:
+            # From here a copy of this file offered again is `already_received`.
+            self._remember_group_file(transfer.group_id, transfer.message_id, transfer.hash)
 
         # Send FILE_COMPLETE
         await self.p2p_manager.send_message_to_peer(node_id, {
@@ -773,7 +2411,10 @@ class FileTransferManager:
         # Broadcast to UI as chat message (receiver side)
         if self.local_api:
             import time
-            message_id = hashlib.sha256(
+            # A group file that carries its author's message_id is noted under
+            # it: when the author's signed record of it arrives, the merge
+            # finds this note by that id and puts the record in its place.
+            message_id = transfer.message_id or hashlib.sha256(
                 f"{node_id}:file-received:{transfer.transfer_id}:{int(time.time() * 1000)}".encode()
             ).hexdigest()[:16]
 
@@ -790,8 +2431,15 @@ class FileTransferManager:
                 else None
             )
             finder = getattr(conversation_monitor, "find_file_record", None)
-            if transfer.group_id and callable(finder):
-                existing_record = finder(node_id, transfer.filename, transfer.size_bytes, transfer.hash)
+            # A file this node requested completes the record it was requested
+            # for, found by the record's id: one-to-one as well as in a group.
+            if (transfer.group_id or transfer.request_id) and callable(finder):
+                # By the offer's message_id first: in a star the file arrives
+                # from the relay, not its author, and only the id finds the
+                # author's record. The record found is signed by whoever it
+                # names, so the offer's unsigned claim credits nobody.
+                existing_record = finder(node_id, transfer.filename, transfer.size_bytes,
+                                         transfer.hash, message_id=transfer.message_id)
                 if existing_record:
                     message_id = existing_record["id"]
 
@@ -802,7 +2450,9 @@ class FileTransferManager:
 
             size_mb = round(transfer.size_bytes / (1024 * 1024), 2)
 
-            # Build attachment
+            # `filename` is the name the sender gave the file: the author's own
+            # record has it, and the merge matches the two on it. Where this
+            # copy is on disk is `file_path`, which may end in `_N`.
             attachment = {
                 "type": "image" if is_image else ("voice" if is_voice else "file"),
                 "filename": transfer.filename,
@@ -813,6 +2463,39 @@ class FileTransferManager:
                 "transfer_id": transfer.transfer_id,
                 "status": "completed"
             }
+            from ..signing import FILE_LEGACY, FILE_REJECTED, FILE_UNVERIFIED, FILE_VERIFIED
+            # A group description verified against the author's key and naming
+            # the requested record ties the bytes to what its author sent.
+            described_record = bool(
+                transfer.file_verdict == FILE_VERIFIED and transfer.group_id
+                and transfer.file_description
+                and transfer.file_description.get("message_id") == transfer.message_id)
+            if transfer.request_id and (
+                    (not transfer.requested_hash and not described_record)
+                    or transfer.file_verdict == FILE_UNVERIFIED):
+                # Requested for a record with no content hash: the name and size
+                # matched and the bytes hash to what their sender declared, but
+                # nothing ties them to what the record's author sent. A description
+                # still unverified does not either, whatever the record carried.
+                attachment["content_verified"] = False
+            if transfer.file_description and transfer.file_verdict in (FILE_VERIFIED, FILE_UNVERIFIED):
+                # The author's description, kept as it came so this node can
+                # re-serve it (ADR-047 phase 1), with this node's verdict beside
+                # it: a local field, dropped on import and computed again on use.
+                attachment["file_description"] = transfer.file_description
+                attachment["file_verdict"] = transfer.file_verdict
+            elif transfer.file_verdict == FILE_REJECTED:
+                attachment["file_verdict"] = FILE_REJECTED  # kept, never re-served
+            elif not transfer.file_description and not transfer.request_id:
+                # A pushed file with no description (M2: accepted from one
+                # source and marked): the marker says so on the record. A
+                # requested one completes a record that may hold one already.
+                attachment["file_verdict"] = FILE_LEGACY
+
+            # A plain file keeps the path it was saved under, so the chat can
+            # show it in its folder. Image and voice take theirs below.
+            if not is_image and not is_voice and save_to_disk and file_path:
+                attachment["file_path"] = str(file_path)
 
             # Add image-specific fields
             if is_image:
@@ -831,14 +2514,23 @@ class FileTransferManager:
                 if transfer.voice_metadata:
                     attachment["voice_metadata"] = transfer.voice_metadata
 
-            # Extract text caption from image_metadata if available
+            # Extract text caption from image_metadata if available; a plain
+            # file brings what was written with it on the offer.
             caption_text = ""
             if is_image and transfer.image_metadata:
                 caption_text = transfer.image_metadata.get("text", "")
+            elif not is_image and not is_voice and transfer.text:
+                caption_text = transfer.text
 
+            attachment_index = None
             if existing_record is not None:
                 # Patched in place: the signature covers no attachment field.
                 attachment = conversation_monitor.attach_received_file(existing_record, attachment)
+                # Which attachment of the record it was, so the UI completes that
+                # one and not another of the same name.
+                attachment_index = next(
+                    (i for i, att in enumerate(existing_record.get("attachments") or ())
+                     if att is attachment), None)
                 logger.info("Completed the sender's record %s with the received %s",
                             message_id, transfer.filename)
 
@@ -850,6 +2542,8 @@ class FileTransferManager:
                 "message_id": message_id,
                 "attachments": [attachment]
             }
+            if attachment_index is not None:
+                message_event["attachment_index"] = attachment_index
 
             if transfer.group_id:
                 message_event["group_id"] = transfer.group_id
@@ -874,6 +2568,9 @@ class FileTransferManager:
                 completion_event["group_id"] = transfer.group_id
             await self.local_api.broadcast_event("file_transfer_complete", completion_event)
 
+            if transfer.request_id:
+                await self.file_requests.received(transfer.request_id, attachment, attachment_index)
+
             # Add to backend conversation monitor (RECEIVER SIDE)
             # This ensures transcriptions can be attached and knowledge extraction works
             # For group transfers, key on group_id; for P2P, key on node_id
@@ -883,6 +2580,10 @@ class FileTransferManager:
                     message_content = f"Received voice message: {transfer.filename} ({size_mb} MB)"
                 elif is_image:
                     message_content = f"Received screenshot: {transfer.filename} ({size_mb} MB)"
+                elif caption_text:
+                    # One message: the file and the words sent with it, as the
+                    # sender's own record reads.
+                    message_content = caption_text
                 else:
                     message_content = f"Received file: {transfer.filename} ({size_mb} MB)"
 
@@ -911,7 +2612,8 @@ class FileTransferManager:
 
         # Auto-transcribe voice messages if enabled (v0.13.2+ recipient-side)
         if is_voice and transfer.voice_metadata and save_to_disk:
-            import asyncio
+            # The module's asyncio: an `import asyncio` here made the name local
+            # to the whole method, and the relay below raised on every file.
             asyncio.create_task(
                 self.service._maybe_transcribe_voice_message(
                     transfer_id=transfer.transfer_id,
@@ -923,42 +2625,80 @@ class FileTransferManager:
                 )
             )
 
-        # Relay group file to connected members that couldn't reach the original sender (star topology)
+        # Relay a group file to the members its author may not reach (star
+        # topology). Once per file: the key, not the transfer, decides, because
+        # every relay is a new transfer and keying on that relayed one file
+        # around a full mesh for as long as everyone stayed online.
+        blocked_author = (
+            transfer.group_id and transfer.sender_node_id
+            and is_blocked_by(getattr(self.service, "firewall", None), transfer.sender_node_id)
+        )
+        if blocked_author:
+            logger.info("Group file %s in %s is by blocked node %s: kept, not relayed",
+                        transfer.filename, transfer.group_id, transfer.sender_node_id)
+        # Not a file this node asked for: it is an old file of the group, not a
+        # new one the star needs carried, and a member that lacks it asks too.
         if (transfer.group_id and save_to_disk and file_path and file_path.exists()
+                and not blocked_author and not transfer.request_id
                 and self.service and hasattr(self.service, 'group_manager')):
-            relay_key = f"relay:{transfer.transfer_id}"
-            if relay_key not in self.service._processed_message_ids:
-                self.service._processed_message_ids.add(relay_key)
+            file_key = self._offer_key(transfer.group_id, transfer.message_id, transfer.hash)
+            relay_key = f"relay:{file_key or transfer.transfer_id}"
+            if relay_key not in self._group_files_held:
+                self._group_files_held[relay_key] = None
                 group = self.service.group_manager.get_group(transfer.group_id)
                 if group:
+                    kind = "voice" if is_voice else "image" if is_image else "file"
                     for member_id in group.members:
                         if member_id == self.p2p_manager.node_id:
                             continue
-                        if member_id == node_id:  # skip original sender
+                        if member_id == node_id:  # the hop it came from
+                            continue
+                        if member_id == transfer.sender_node_id:  # its author
                             continue
                         if member_id in self.p2p_manager.peers:
-                            try:
-                                import asyncio
-                                asyncio.create_task(self.send_file(
-                                    node_id=member_id,
-                                    file_path=file_path,
-                                    group_id=transfer.group_id,
-                                    image_metadata=transfer.image_metadata,
-                                    voice_metadata=transfer.voice_metadata,
-                                ))
-                                logger.info(
-                                    "Relayed group %s %s to %s",
-                                    "voice" if is_voice else "image" if is_image else "file",
-                                    transfer.filename, member_id[:20]
-                                )
-                            except Exception as e:
-                                logger.error(
-                                    "Failed to relay group file to %s: %s", member_id[:20], e
-                                )
+                            asyncio.create_task(self._relay_group_file(member_id, file_path, transfer, kind))
 
-        # Cleanup (chunk_data will be freed when transfer is deleted)
-        del self.active_transfers[transfer.transfer_id]  # Remove from active transfers
+        # Cleanup: leaving the table releases the receive (the file is already renamed)
+        self.active_transfers.pop(transfer.transfer_id, None)
         logger.debug(f"Cleaned up completed download transfer: {transfer.transfer_id}")
+
+    async def _relay_group_file(self, member_id: str, file_path: Path,
+                                received: FileTransfer, kind: str) -> None:
+        """Offer a received group file to one member, under the identity it came with.
+
+        Runs as its own task, so a refusal here (the upload cap, a dropped
+        peer) is logged here: raised, it surfaced only as "Task exception was
+        never retrieved".
+        """
+        from ..signing import FILE_VERIFIED
+        # The author's description, byte for byte, never signed again here, and
+        # only one that holds here: an unverified one may be a stranger's junk
+        # under the author's name, and passed on it would have the next member
+        # refuse this copy (found in review by a fresh subagent, 2026-11-20).
+        # Checked again, since the certificate may have come since the receive.
+        description = None
+        if received.file_description and (
+                received.file_verdict == FILE_VERIFIED
+                or self.file_description_verdict_now(received.node_id, received) == FILE_VERIFIED):
+            description = received.file_description
+        try:
+            await self.send_file(
+                node_id=member_id,
+                file_path=file_path,
+                group_id=received.group_id,
+                image_metadata=received.image_metadata,
+                voice_metadata=received.voice_metadata,
+                message_id=received.message_id,
+                sender_node_id=received.sender_node_id,
+                group_relay=True,
+                text=received.text,
+                filename=received.filename,  # the copy here may be under `_N`
+                file_description=description,
+            )
+            logger.info("Relayed group %s %s to %s", kind, received.filename, member_id[:20])
+        except Exception as e:  # noqa: BLE001 - one member's failure ends only its relay
+            logger.warning("Could not relay group %s %s to %s: %s",
+                           kind, received.filename, member_id[:20], e)
 
     async def handle_file_complete(self, node_id: str, payload: dict):
         """
@@ -978,26 +2718,12 @@ class FileTransferManager:
         transfer.status = TransferStatus.COMPLETED
         logger.info(f"File transfer completed: {transfer.filename}")
 
-        # Detect if this is an image transfer
-        is_image = (transfer.mime_type and transfer.mime_type.startswith("image/")
-                   and transfer.image_metadata is not None)
-
-        # Check privacy settings - delete screenshot if save_screenshots_to_disk is false
-        if is_image and transfer.file_path and self.firewall:
-            img_rules = self.firewall.rules.get("image_transfer", {})
-            save_to_disk = img_rules.get("save_screenshots_to_disk", True)
-            logger.debug(f"Screenshot cleanup check: save_to_disk={save_to_disk}, file_exists={transfer.file_path.exists()}")
-
-            if not save_to_disk and transfer.file_path.exists():
-                transfer.file_path.unlink()  # Delete the screenshot file
-                logger.info(f"Deleted screenshot after upload (save_screenshots_to_disk=false): {transfer.file_path}")
-        elif is_image:
-            logger.debug(f"Screenshot cleanup skipped: file_path={transfer.file_path}, firewall={self.firewall is not None}")
-
         # Note: FileCompleteHandler broadcasts new_p2p_message and file_transfer_complete
         # for upload direction, so we don't duplicate broadcasts here
 
-        # Cleanup
+        # Cleanup. Leaving the table deletes a screenshot that is not kept, when
+        # this was the last upload of it: a group fan-out deleted it on the first
+        # member's completion, and the members still to be sent got nothing.
         del self.active_transfers[transfer_id]  # Remove from active transfers
         logger.debug(f"Cleaned up completed upload transfer: {transfer_id}")
 
@@ -1014,22 +2740,32 @@ class FileTransferManager:
             logger.warning(f"Cannot cancel unknown transfer: {transfer_id}")
             return
 
+        # Declining an offer that was put to the user: the sender learns why
+        # rather than seeing a bare cancel (its UI shows `denial_reason`).
+        denial_reason = None
+        if transfer.awaiting_permission and transfer.direction == "download":
+            denial_reason = ASKED_OFFER_DECLINED_TEXT
+
         transfer.status = TransferStatus.CANCELLED
-        await self._send_file_cancel(transfer.node_id, transfer_id, reason)
+        await self._send_file_cancel(transfer.node_id, transfer_id, reason, denial_reason)
 
         # Cleanup
         del self.active_transfers[transfer_id]
         logger.info(f"Transfer cancelled: {transfer_id} (reason: {reason})")
 
-    async def _send_file_cancel(self, node_id: str, transfer_id: str, reason: str):
+    async def _send_file_cancel(self, node_id: str, transfer_id: str, reason: str,
+                                denial_reason: Optional[str] = None):
         """Send FILE_CANCEL message to peer (gracefully handles disconnected peer)."""
+        payload = {"transfer_id": transfer_id, "reason": reason}
+        self._cancels_sent[transfer_id] = (_monotonic(), reason)
+        if len(self._cancels_sent) > CANCEL_MEMORY_MAX:
+            del self._cancels_sent[next(iter(self._cancels_sent))]
+        if denial_reason:
+            payload["denial_reason"] = denial_reason
         try:
             await self.p2p_manager.send_message_to_peer(node_id, {
                 "command": "FILE_CANCEL",
-                "payload": {
-                    "transfer_id": transfer_id,
-                    "reason": reason
-                }
+                "payload": payload
             })
         except ConnectionError:
             # Peer already disconnected, no need to send FILE_CANCEL
@@ -1074,34 +2810,41 @@ class FileTransferManager:
             return
 
         logger.info(f"Resending chunk {chunk_index} for transfer {transfer_id}")
+        # A chunk asked again is a loss: the window halves (chunk_window.py),
+        # once per loss event — one stall round re-asks up to
+        # RECEIVE_REASK_BATCH chunks, and that is one loss, not 64.
+        if transfer.window is not None:
+            transfer.window.on_error()
+        # One re-asked chunk at a time per transfer: a receiver re-asks up to
+        # RECEIVE_REASK_BATCH at once, and each handler used to read and
+        # encode its chunk before waiting to send it - 64 chunks of 4 MiB in
+        # memory together.
+        if transfer.resend_lock is None:
+            transfer.resend_lock = asyncio.Lock()
 
         try:
-            # Read and send the specific chunk
-            with open(transfer.file_path, 'rb') as f:
-                f.seek(chunk_index * transfer.chunk_size)
-                chunk = f.read(transfer.chunk_size)
+            async with transfer.resend_lock:
+                # Read and send the specific chunk; read and framed off the loop
+                with self.using_file(transfer.file_path):
+                    ((_, nbytes, frame),) = await asyncio.to_thread(
+                        self._read_chunk_frames, transfer, chunk_index, 1)
 
-                if not chunk:
-                    logger.error(f"Failed to read chunk {chunk_index} from {transfer.file_path}")
-                    return
+                    if not nbytes:
+                        logger.error(f"Failed to read chunk {chunk_index} from {transfer.file_path}")
+                        return
 
-                chunk_base64 = base64.b64encode(chunk).decode('utf-8')
+                    # On the data lane, behind chat, like the stream itself
+                    window = transfer.window
+                    await self._send_data_window(
+                        node_id, [frame], lambda: True,
+                        drain_timeout_s=window.drain_timeout_s(nbytes) if window else None)
 
-                # Send FILE_CHUNK
-                await self.p2p_manager.send_message_to_peer(node_id, {
-                    "command": "FILE_CHUNK",
-                    "payload": {
-                        "transfer_id": transfer_id,
-                        "chunk_index": chunk_index,
-                        "total_chunks": transfer.total_chunks,
-                        "data": chunk_base64
-                    }
-                })
-
-                logger.debug(f"Resent chunk {chunk_index}/{transfer.total_chunks} for {transfer.filename}")
+                    logger.debug(f"Resent chunk {chunk_index}/{transfer.total_chunks} for {transfer.filename}")
 
         except Exception as e:
             logger.error(f"Error resending chunk {chunk_index}: {e}", exc_info=True)
+        finally:
+            self._release_upload(transfer)
 
     async def handle_file_cancel(self, node_id: str, payload: dict):
         """Handle FILE_CANCEL from peer."""
@@ -1111,7 +2854,16 @@ class FileTransferManager:
         transfer = self.active_transfers.get(transfer_id)
         if transfer:
             transfer.status = TransferStatus.CANCELLED
-            logger.info(f"Transfer cancelled by peer: {transfer_id} (reason: {reason})")
+            if reason == ALREADY_RECEIVED_REASON:
+                # Not a failure: the peer has this file already.
+                logger.info(f"Peer already has {transfer.filename}, offer withdrawn: {transfer_id}")
+            elif reason == NO_ANSWER_REASON:
+                # Not a failure either: nobody answered the offer in time. On an
+                # upload this frees the slot; on a download it drops the offer a
+                # sender gave up on.
+                logger.info(f"Offer {transfer_id} ({transfer.filename}) expired unanswered, peer sent {reason}")
+            else:
+                logger.info(f"Transfer cancelled by peer: {transfer_id} (reason: {reason})")
             del self.active_transfers[transfer_id]
 
     async def _check_file_transfer_permission(
@@ -1121,51 +2873,80 @@ class FileTransferManager:
         size_bytes: int = None,
         mime_type: str = None
     ) -> tuple:
+        """`_file_transfer_decision` folded to `(allowed, error_message)` for a
+        caller that cannot ask the user: an ASK is a no here (fail closed)."""
+        decision = await self._file_transfer_decision(node_id, file_path_or_name, size_bytes, mime_type)
+        if decision.outcome == FILE_TRANSFER_ALLOW:
+            return (True, None)
+        return (False, decision.reason or FIREWALL_DENIED_TEXT)
+
+    def _on_proved_connection(self, node_id: str) -> bool:
+        """The live connection to `node_id` has its key proved (direct TLS),
+        the line the gateway draws for serving peer inference."""
+        proved, _connection_type = peer_proof(getattr(self.p2p_manager, "peers", None), node_id)
+        return proved is True
+
+    async def _file_transfer_decision(
+        self,
+        node_id: str,
+        file_path_or_name: any = None,
+        size_bytes: int = None,
+        mime_type: str = None
+    ) -> FileTransferDecision:
         """
-        Check if firewall allows file transfer with peer.
+        Allow, deny or ask for an offer from `node_id`, in the order above
+        FILE_TRANSFER_ALLOW. The deciding entry's size and MIME limits apply;
+        an ASK has none, because the user sees the file.
 
         Args:
             node_id: Peer node ID
             file_path_or_name: Path object (for upload) or filename string (for download)
             size_bytes: File size in bytes (optional, for downloads)
             mime_type: MIME type (optional, for downloads)
-
-        Returns:
-            Tuple of (allowed: bool, error_message: str|None)
-            - (True, None) if allowed
-            - (False, error_msg) if denied with specific reason
         """
-        # Get file transfer rules from firewall
-        file_transfer_rules = self.firewall.rules.get('file_transfer', {})
+        file_transfer_rules = self.firewall.rules.get('file_transfer', {}) or {}
 
-        # Check node-specific rules first
-        node_rules = file_transfer_rules.get('nodes', {}).get(node_id, {})
+        entry = None
+        basis = "none"
+        node_rules = (file_transfer_rules.get('nodes') or {}).get(node_id, {})
         if node_rules:
-            allowed = node_rules.get('file_transfer.allow', 'deny') == 'allow'
-            max_size_mb = node_rules.get('file_transfer.max_size_mb')
-            allowed_types = node_rules.get('file_transfer.allowed_mime_types', ['*'])
+            entry, basis = node_rules, "node"
         else:
-            # Check group rules
-            allowed = False
-            max_size_mb = None
-            allowed_types = ['*']
-
-            groups = self.firewall._get_groups_for_node(node_id)
-            group_rules = file_transfer_rules.get('groups', {})
-
-            for group_name in groups:
+            group_rules = file_transfer_rules.get('groups') or {}
+            for group_name in self.firewall._get_groups_for_node(node_id):
                 if group_name in group_rules:
-                    group_rule = group_rules[group_name]
-                    if group_rule.get('file_transfer.allow') == 'allow':
-                        allowed = True
-                        max_size_mb = group_rule.get('file_transfer.max_size_mb', max_size_mb)
-                        allowed_types = group_rule.get('file_transfer.allowed_mime_types', allowed_types)
-                        break  # Use first matching group
+                    entry, basis = group_rules[group_name], "group"
+                    break  # the first group with an entry decides, deny included
+
+        if entry is None and self._on_proved_connection(node_id):
+            entry = file_transfer_rules.get(
+                FILE_TRANSFER_PROVED_CONNECTION_KEY, FILE_TRANSFER_PROVED_CONNECTION_DEFAULT
+            )
+            basis = FILE_TRANSFER_PROVED_CONNECTION_KEY
+
+        if entry is None:
+            reason = f"No File Transfer rule names {node_id}"
+            logger.info(f"File transfer from {node_id} is put to the user: {reason}")
+            return FileTransferDecision(FILE_TRANSFER_ASK, reason, basis)
+
+        if not isinstance(entry, dict):
+            entry = {}  # a hand-edited non-entry decides nothing but deny
+        if basis == FILE_TRANSFER_PROVED_CONNECTION_KEY and entry.get('file_transfer.allow') == FILE_TRANSFER_ASK:
+            # "Proved" says the peer holds its key, not that anyone knows it: the
+            # entry has no answer for this sender, so the user is asked. Only this
+            # entry takes the value; on a node or group entry anything but "allow"
+            # still reads as a refusal.
+            reason = f"{node_id} is on a direct connection and the direct-connection rule says ask"
+            logger.info(f"File transfer from {node_id} is put to the user: {reason}")
+            return FileTransferDecision(FILE_TRANSFER_ASK, reason, basis)
+        allowed = entry.get('file_transfer.allow', 'deny') == 'allow'
+        max_size_mb = entry.get('file_transfer.max_size_mb')
+        allowed_types = entry.get('file_transfer.allowed_mime_types', ['*'])
 
         if not allowed:
-            error_msg = "File transfer not permitted by firewall rules"
-            logger.warning(f"{error_msg} for {node_id}")
-            return (False, error_msg)
+            error_msg = FIREWALL_DENIED_TEXT
+            logger.warning(f"{error_msg} for {node_id} (by its {basis} entry)")
+            return FileTransferDecision(FILE_TRANSFER_DENY, error_msg, basis)
 
         # Get size and mime type
         if isinstance(file_path_or_name, Path):
@@ -1186,16 +2967,16 @@ class FileTransferManager:
         if max_size_mb and max_size_mb > 0 and size_mb > max_size_mb:
             error_msg = f"File too large: {size_mb:.1f} MB exceeds {max_size_mb} MB limit"
             logger.warning(f"{error_msg} for {node_id}")
-            return (False, error_msg)
+            return FileTransferDecision(FILE_TRANSFER_DENY, error_msg, basis)
 
         # Check MIME type restrictions (optional)
         if allowed_types and "*" not in allowed_types:
             if not any(self._mime_match(mime_type, pattern) for pattern in allowed_types):
                 error_msg = f"File type '{mime_type}' not allowed (allowed: {', '.join(allowed_types)})"
                 logger.warning(f"{error_msg} for {node_id}")
-                return (False, error_msg)
+                return FileTransferDecision(FILE_TRANSFER_DENY, error_msg, basis)
 
-        return (True, None)
+        return FileTransferDecision(FILE_TRANSFER_ALLOW, None, basis)
 
     def _detect_mime_type(self, file_path: Path) -> str:
         """Detect MIME type from file extension."""

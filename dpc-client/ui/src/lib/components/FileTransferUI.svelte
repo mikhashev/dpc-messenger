@@ -4,6 +4,14 @@
 <script lang="ts">
   import Toast from './Toast.svelte';
   import VoicePlayer from './VoicePlayer.svelte';
+  import { alwaysAllowLabel, alwaysAllowLimits, offerQuestion, senderLabel } from '$lib/fileTransferPermission';
+  import { speedAndTimeLeft } from '$lib/utils/transferSpeed';
+  import { transferRowLabel } from '$lib/utils/transferRowLabel';
+  import { formatMegabytes, pendingFileTypeLabel, type PendingFile } from '$lib/utils/pendingAttachment';
+  import { voiceSendButton } from '$lib/utils/groupRecording';
+  import { getVisionConfig, saveVisionConfig } from '$lib/coreService';
+  import { imageMbOr } from '$lib/utils/featureKeys';
+  import { logAction } from '$lib/utils/actionLog';
 
   // Props (Svelte 5 runes mode)
   let {
@@ -20,23 +28,28 @@
     onTranscribeVoiceMessage,
     isTranscribing = false,
     isLocalAIChat = false,
+    // A 1:1 agent chat: the recording is either dictated or sent to the agent as audio
+    isAgentChat = false,
+    // A group whose only node is this one, with agents: the recording is sent as
+    // the group's audio file for them, or dictated (Mike 2026-11-26)
+    sendsAudioToGroup = false,
     canSendAudio = true,
 
     // File offer dialog state
     showFileOfferDialog = false,
     currentFileOffer = null,
+    firewallRules = null,
+    nameOf,
+    groupNameOf,
     onAcceptFile,
     onRejectFile,
 
-    // Send file confirmation dialog state
-    showSendFileDialog = false,
-    pendingFileSend = null,
+    // The file picked with the paperclip, waiting in the composer for Send
+    pendingFile = null,
+    onClearPendingFile,
     isSendingFile = false,
-    filePreparationStarted = null,
     filePreparationProgress = null,
     filePreparationCompleted = null,
-    onConfirmSendFile,
-    onCancelSendFile,
     onToggleDescribeForAgents,
 
     // Active transfers state
@@ -58,26 +71,21 @@
     onTranscribeVoiceMessage?: () => Promise<void>;
     isTranscribing?: boolean;
     isLocalAIChat?: boolean;
+    isAgentChat?: boolean;
+    sendsAudioToGroup?: boolean;
     canSendAudio?: boolean;
     showFileOfferDialog?: boolean;
     currentFileOffer?: any;
-    onAcceptFile: () => void;
+    firewallRules?: any;
+    nameOf?: (nodeId: string) => string | undefined;
+    groupNameOf?: (groupId: string) => string | undefined;
+    onAcceptFile: (remember?: boolean) => void;
     onRejectFile: () => void;
-    showSendFileDialog?: boolean;
-    pendingFileSend?: {
-      filePath: string;
-      fileName: string;
-      recipientId: string;
-      recipientName: string;
-      imageData?: { dataUrl: string; filename: string; sizeBytes: number };
-      caption?: string;
-    } | null;
+    pendingFile?: PendingFile | null;
+    onClearPendingFile: () => void;
     isSendingFile?: boolean;
-    filePreparationStarted?: any;
     filePreparationProgress?: any;
     filePreparationCompleted?: any;
-    onConfirmSendFile: () => void;
-    onCancelSendFile: () => void;
     onToggleDescribeForAgents?: (value: boolean) => void;
     activeFileTransfers?: Map<string, any>;
     onCancelTransfer: (transferId: string, filename: string) => void;
@@ -85,6 +93,15 @@
     fileOfferToastMessage?: string;
     onDismissToast: () => void;
   } = $props();
+
+  // "Always allow files from this peer" on an asked offer; a new offer starts unchecked
+  let rememberSender = $state(false);
+  const question = $derived(currentFileOffer ? offerQuestion(currentFileOffer, nameOf) : null);
+  const rememberText = $derived(currentFileOffer ? alwaysAllowLabel(currentFileOffer, alwaysAllowLimits(firewallRules)) : '');
+  $effect(() => {
+    void currentFileOffer?.transfer_id;
+    rememberSender = false;
+  });
 
   // ── Active-transfers panel: movable and foldable ──────────────────────
   // It is fixed to the bottom-right corner and sits on top of whatever is
@@ -210,6 +227,49 @@
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   });
+
+  // ── The composer's image cap ([vision] max_image_size_mb, config-parity card order 7) ──
+  // Shown beside the image a paste just held, because that is where the cap bites. Read
+  // once per pending image; a save applies to every image at once, with one caveat the
+  // note says: the gateway's HTTP body limit is fixed when the gateway is built.
+  let maxImageMb = $state(5);
+  let capLoaded = $state(false);
+  let capEditing = $state(false);
+  let capDraft = $state(5);
+  let capBusy = $state(false);
+  let capError = $state('');
+  let capSaved = $state(false);
+
+  $effect(() => {
+    if (pendingImage && !capLoaded) void loadCap();
+  });
+
+  async function loadCap(): Promise<void> {
+    capLoaded = true;
+    try {
+      const r = await getVisionConfig();
+      if (r?.status === 'success') maxImageMb = imageMbOr(r.max_image_size_mb, 5);
+    } catch { /* the cap line simply keeps the default */ }
+  }
+
+  async function saveCap(): Promise<void> {
+    capBusy = true;
+    capError = '';
+    capSaved = false;
+    try {
+      const r = await saveVisionConfig({ config: { max_image_size_mb: imageMbOr(capDraft, maxImageMb) } });
+      if (r?.status === 'success') {
+        maxImageMb = imageMbOr(r.max_image_size_mb, maxImageMb);
+        capSaved = true;
+      } else {
+        capError = r?.message || 'Could not save the image size cap';
+      }
+    } catch (error) {
+      capError = `Error: ${error}`;
+    } finally {
+      capBusy = false;
+    }
+  }
 </script>
 
 <!-- Image Preview Chip -->
@@ -222,12 +282,67 @@
     </div>
     <button class="preview-remove" onclick={onClearPendingImage} aria-label="Remove image">✕</button>
   </div>
+  <div class="image-cap-line">
+    <span>Images are checked against a {maxImageMb} MB cap.</span>
+    <button
+      type="button"
+      class="image-cap-change"
+      onclick={() => { capDraft = maxImageMb; capSaved = false; capError = ''; capEditing = !capEditing; }}
+      aria-expanded={capEditing}
+    >Change</button>
+  </div>
+  {#if capEditing}
+    <div class="image-cap-editor">
+      <label for="image-cap-mb">Max image size (MB)</label>
+      <input id="image-cap-mb" class="image-cap-input" type="number" min="1" step="1" bind:value={capDraft} />
+      <button type="button" class="image-cap-save" onclick={saveCap} disabled={capBusy}>
+        {capBusy ? 'Saving…' : 'Save'}
+      </button>
+      {#if capError}
+        <span class="image-cap-error" role="alert">{capError}</span>
+      {:else if capSaved}
+        <span class="image-cap-saved" role="status">Saved.</span>
+      {/if}
+      <span class="image-cap-note">
+        Checked for every image at once; the gateway's HTTP body limit is fixed when the
+        gateway is built and follows the new value only after the next backend start.
+      </span>
+    </div>
+  {/if}
   {#if isGroupChat}
     <label style="display: flex; align-items: center; gap: 8px; margin: 6px 4px 0; font-size: 13px; cursor: pointer;">
       <input type="checkbox" checked={describeForAgents ?? false} onchange={(e) => onToggleDescribeForAgents?.((e.currentTarget as HTMLInputElement).checked)} />
       <span>Describe for agents (VL) — agents receive a text description of the image</span>
     </label>
   {/if}
+{/if}
+
+<!-- File Chip: a picked file waits here with the words typed below it; Send sends both as one message -->
+{#if pendingFile}
+  <div class="image-preview-chip">
+    <div class="file-chip-icon" aria-hidden="true">{pendingFile.mimeType.startsWith('audio/') ? '🎵' : '📄'}</div>
+    <div class="preview-info">
+      <span class="preview-filename" title={pendingFile.filePath}>{pendingFile.fileName}</span>
+      <span class="preview-size">
+        {formatMegabytes(pendingFile.sizeBytes)} • {pendingFileTypeLabel(pendingFile)}
+        {#if isSendingFile}
+          •
+          {#if filePreparationCompleted}
+            Sending...
+          {:else if filePreparationProgress?.phase === 'hashing_file'}
+            Computing file hash: {filePreparationProgress.percent}%
+          {:else if filePreparationProgress?.phase === 'computing_chunks'}
+            Computing chunk hashes: {filePreparationProgress.percent}%
+          {:else if filePreparationProgress}
+            Preparing file: {filePreparationProgress.percent}%
+          {:else}
+            Preparing...
+          {/if}
+        {/if}
+      </span>
+    </div>
+    <button class="preview-remove" onclick={onClearPendingFile} disabled={isSendingFile} aria-label="Remove file">✕</button>
+  </div>
 {/if}
 
 <!-- Voice Preview Chip (v0.13.0+) -->
@@ -256,6 +371,8 @@
       >
         {#if isTranscribing}
           <span class="transcribe-spinner" aria-hidden="true"></span> Loading…
+        {:else if isAgentChat}
+          📝 Dictate
         {:else if isLocalAIChat}
           📝 Send
         {:else}
@@ -267,9 +384,10 @@
       <button
         class="voice-send-button"
         onclick={onSendVoiceMessage}
-        title="Send voice message"
+        disabled={(isAgentChat || sendsAudioToGroup) && isTranscribing}
+        title={voiceSendButton({ isAgentChat, sendsAudioToGroup }).title}
       >
-        Send
+        {voiceSendButton({ isAgentChat, sendsAudioToGroup }).label}
       </button>
     {/if}
     <button
@@ -284,72 +402,25 @@
 {#if showFileOfferDialog && currentFileOffer}
   <div class="modal-overlay" role="presentation" onkeydown={(e) => e.key === 'Escape' && onRejectFile()}>
     <div class="modal-dialog" role="dialog" aria-modal="true" tabindex="-1">
-      <h3>Incoming File</h3>
+      <h3>{question ? question.title : 'Incoming File'}</h3>
+      {#if question}
+        <p class="offer-question">{question.detail}</p>
+      {/if}
       <p><strong>File:</strong> {currentFileOffer.filename}</p>
       <p><strong>Size:</strong> {(currentFileOffer.size_bytes / 1024 / 1024).toFixed(2)} MB</p>
-      <p><strong>From:</strong> {currentFileOffer.node_id.slice(0, 20)}...</p>
-      <div class="modal-buttons">
-        <button class="accept-button" onclick={onAcceptFile}>Accept</button>
-        <button class="reject-button" onclick={onRejectFile}>Reject</button>
-      </div>
-    </div>
-  </div>
-{/if}
-
-<!-- Send File Confirmation Dialog -->
-{#if showSendFileDialog && pendingFileSend}
-  <div class="modal-overlay" role="presentation" onkeydown={(e) => e.key === 'Escape' && onCancelSendFile()}>
-    <div class="modal-dialog" role="dialog" aria-modal="true" tabindex="-1">
-      <h3>{pendingFileSend.imageData ? 'Send Screenshot' : 'Send File'}</h3>
-      <p><strong>{pendingFileSend.imageData ? 'Image' : 'File'}:</strong> {pendingFileSend.fileName}</p>
-      <p><strong>To:</strong> {pendingFileSend.recipientName}</p>
-
-      {#if pendingFileSend.imageData}
-        <p style="margin-top: 10px; font-size: 13px;">
-          <strong>Size:</strong> {(pendingFileSend.imageData.sizeBytes / (1024 * 1024)).toFixed(2)} MB
-        </p>
-        <!-- Show thumbnail for screenshots -->
-        <div style="margin-top: 10px; text-align: center;">
-          <img
-            src={pendingFileSend.imageData.dataUrl}
-            alt="Screenshot preview"
-            style="max-width: 100%; max-height: 150px; border-radius: 4px; border: 1px solid #ddd;"
-          />
-        </div>
-      {:else if filePreparationStarted && isSendingFile}
-        <p style="margin-top: 10px; font-size: 13px;">
-          <strong>Size:</strong> {filePreparationStarted.size_mb} MB
-        </p>
+      <p><strong>From:</strong> {senderLabel(currentFileOffer)}</p>
+      {#if currentFileOffer.text}
+        <p class="offer-text"><strong>Message:</strong> {currentFileOffer.text}</p>
       {/if}
-
-      {#if filePreparationProgress && isSendingFile}
-        <div style="margin-top: 15px;">
-          <p style="font-size: 13px; margin-bottom: 5px; color: #555;">
-            {#if filePreparationProgress.phase === 'hashing_file'}
-              Computing file hash: {filePreparationProgress.percent}%
-            {:else if filePreparationProgress.phase === 'computing_chunks'}
-              Computing chunk hashes: {filePreparationProgress.percent}%
-            {:else}
-              Preparing file: {filePreparationProgress.percent}%
-            {/if}
-          </p>
-          <div style="width: 100%; background-color: #e0e0e0; border-radius: 4px; height: 8px; overflow: hidden;">
-            <div style="width: {filePreparationProgress.percent}%; background-color: #4CAF50; height: 100%; transition: width 0.3s ease;"></div>
-          </div>
-        </div>
+      {#if question}
+        <label class="remember-sender">
+          <input type="checkbox" bind:checked={rememberSender} />
+          {rememberText}
+        </label>
       {/if}
-
       <div class="modal-buttons">
-        <button class="accept-button" onclick={onConfirmSendFile} disabled={isSendingFile}>
-          {#if filePreparationCompleted && isSendingFile}
-            Sending...
-          {:else if isSendingFile}
-            Preparing...
-          {:else}
-            Send
-          {/if}
-        </button>
-        <button class="reject-button" onclick={onCancelSendFile} disabled={isSendingFile}>Cancel</button>
+        <button class="accept-button" onclick={(e) => { logAction('approve', currentFileOffer?.transfer_id || 'file_offer', e); onAcceptFile(question ? rememberSender : false); }}>Accept</button>
+        <button class="reject-button" onclick={(e) => { logAction('reject', currentFileOffer?.transfer_id || 'file_offer', e); onRejectFile(); }}>Reject</button>
       </div>
     </div>
   </div>
@@ -411,11 +482,13 @@
             ×
           </button>
         </div>
+        <div class="transfer-party">{transferRowLabel(transfer, nameOf, groupNameOf)}</div>
         {#if transfer.progress !== undefined}
+          {@const rate = speedAndTimeLeft(transfer)}
           <div class="progress-bar">
             <div class="progress-fill" style="width: {transfer.progress}%"></div>
           </div>
-          <span class="progress-text">{transfer.progress}%</span>
+          <span class="progress-text">{transfer.progress}%{rate ? ` · ${rate}` : ''}</span>
         {/if}
       </div>
     {/each}
@@ -434,6 +507,78 @@
     border: 1px solid #ddd;
     border-radius: 8px;
     transition: all 0.2s ease;
+  }
+
+  /* The image cap line under the chip ([vision] max_image_size_mb, config-parity card
+     order 7): one sentence and a small editor, matching the chip's own shapes. */
+  .image-cap-line {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin: -0.15rem 0 0.5rem;
+    font-size: 0.8rem;
+    color: #666;
+  }
+
+  .image-cap-change {
+    padding: 0.1rem 0.6rem;
+    background: transparent;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+    color: #1976d2;
+    font-size: 0.8rem;
+    cursor: pointer;
+  }
+
+  .image-cap-change:hover {
+    background: #ebebeb;
+  }
+
+  .image-cap-editor {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    margin: -0.15rem 0 0.5rem;
+    font-size: 0.85rem;
+    color: #333;
+  }
+
+  .image-cap-input {
+    width: 5.5rem;
+    padding: 0.25rem 0.4rem;
+    border: 1px solid #ddd;
+    border-radius: 4px;
+    font-size: 0.9rem;
+  }
+
+  .image-cap-save {
+    padding: 0.25rem 0.75rem;
+    background: #1976d2;
+    color: white;
+    border: none;
+    border-radius: 4px;
+    font-size: 0.85rem;
+    cursor: pointer;
+  }
+
+  .image-cap-save:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  .image-cap-error {
+    color: #dc3545;
+  }
+
+  .image-cap-saved {
+    color: #155724;
+  }
+
+  .image-cap-note {
+    flex-basis: 100%;
+    font-size: 0.75rem;
+    color: #888;
   }
 
   .image-preview-chip:hover {
@@ -677,6 +822,13 @@
     white-space: nowrap;
   }
 
+  .transfer-party {
+    color: #888;
+    font-size: 12px;
+    margin: -4px 0 8px;
+    overflow-wrap: anywhere;
+  }
+
   .cancel-transfer-button {
     background: transparent;
     border: none;
@@ -727,5 +879,39 @@
   .modal-dialog {
     max-height: calc(100vh - 2rem);
     overflow-y: auto;
+  }
+
+  .offer-question {
+    font-size: 13px;
+    line-height: 1.4;
+  }
+
+  .offer-text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .file-chip-icon {
+    width: 40px;
+    height: 40px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.5rem;
+    flex-shrink: 0;
+  }
+
+  .preview-remove:disabled {
+    background: #9e9e9e;
+    cursor: not-allowed;
+  }
+
+  .remember-sender {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    margin: 10px 0;
+    font-size: 13px;
+    cursor: pointer;
   }
 </style>

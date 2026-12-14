@@ -6,7 +6,10 @@
 <script lang="ts">
   import type { Writable } from 'svelte/store';
   import { get } from 'svelte/store';
-  import { mapBackendMessage, dedupeMessagesById, formatDedupeDrop } from '$lib/utils/messageMapper';
+  import { untrack } from 'svelte';
+  import { consumeEvent } from '$lib/utils/consumeEvent';
+  import { mapBackendMessage, foreignRecordName, dedupeMessagesById, formatDedupeDrop } from '$lib/utils/messageMapper';
+  import { HISTORY_PAGE_LIMIT, readerIsAtBottom, recordPageReload, storedMessageCount } from '$lib/utils/historyPaging';
   import {
     historyRestored,
     groupHistorySynced,
@@ -59,6 +62,7 @@
   $effect(() => {
     if ($historyRestored) {
       console.log(`Restoring ${$historyRestored.message_count} messages to chat with ${$historyRestored.conversation_id}`);
+      const wasAtBottom = readerIsAtBottom(chatWindow);
 
       chatHistories.update(map => {
         const newMap = new Map(map);
@@ -79,7 +83,7 @@
             fallbackSender: isLocalHuman ? 'user' : (msg.sender_node_id || conversationId),
             fallbackSenderName: isLocalHuman
               ? (msg.sender_name || 'You')
-              : (msg.sender_name || getPeerDisplayName(msg.sender_node_id || conversationId)),
+              : foreignRecordName(msg.sender_name, getPeerDisplayName(msg.sender_node_id || conversationId)),
             index,
             totalCount: incoming.length,
             previousTimestamp,
@@ -112,9 +116,11 @@
         return newMap;
       });
 
-      setTimeout(() => {
-        if (chatWindow) chatWindow.scrollTop = chatWindow.scrollHeight;
-      }, 100);
+      if (wasAtBottom) {
+        setTimeout(() => {
+          if (chatWindow) chatWindow.scrollTop = chatWindow.scrollHeight;
+        }, 100);
+      }
 
       onAgentToast(`✓ Chat history restored: ${$historyRestored.message_count} messages`, 'info');
     }
@@ -123,8 +129,12 @@
   // Handle group history synced via P2P (v0.20.0)
   $effect(() => {
     if ($groupHistorySynced && $groupHistorySynced.group_id) {
-      const syncedGroupId = $groupHistorySynced.group_id;
-      const messageCount = $groupHistorySynced.message_count || 0;
+      // Copy the event out and clear the store: left set, the stale payload
+      // was handled again on every re-run of this effect.
+      const synced = consumeEvent(groupHistorySynced);
+      if (!synced) return;
+      const syncedGroupId = synced.group_id;
+      const messageCount = synced.message_count || 0;
       console.log(`[GroupHistorySync] Group ${syncedGroupId} synced with ${messageCount} messages`);
 
       // The event says this group's stored history changed; the backend holds the
@@ -132,15 +142,18 @@
       // active chat left a merged message invisible until a restart, and
       // message_count is the *peer's* count, so comparing it with ours skipped
       // reloads whenever the peer held fewer messages than we did.
-      const isActive = activeChatId === syncedGroupId;
+      // untrack: a chat switch must not re-run this effect.
+      const isActive = untrack(() => activeChatId) === syncedGroupId;
 
       console.log(`[GroupHistorySync] Reloading history for group ${syncedGroupId}`);
 
       (async () => {
         try {
-          const response = await sendCommand('get_conversation_history', { conversation_id: syncedGroupId });
+          // The newest page; messages already on screen and not in it are kept below.
+          const response = await sendCommand('get_conversation_history', { conversation_id: syncedGroupId, limit: HISTORY_PAGE_LIMIT });
           if (response.status === 'success' && response.messages?.length > 0) {
             console.log(`[GroupHistorySync] Loaded ${response.messages.length} messages from backend`);
+            const wasAtBottom = readerIsAtBottom(chatWindow);
 
             chatHistories.update(map => {
               const newMap = new Map(map);
@@ -153,7 +166,7 @@
                 const isLocalHuman = !isAgent && (!msg.sender_node_id || msg.sender_node_id === selfNodeId);
                 const mapped = mapBackendMessage(msg, {
                   fallbackSender: isLocalHuman ? 'user' : (msg.sender_node_id || msg.node_id || syncedGroupId),
-                  fallbackSenderName: isLocalHuman ? 'You' : (msg.sender_name || getPeerDisplayName(msg.sender_node_id || syncedGroupId)),
+                  fallbackSenderName: isLocalHuman ? 'You' : foreignRecordName(msg.sender_name, getPeerDisplayName(msg.sender_node_id || syncedGroupId)),
                   index,
                   totalCount: response.messages.length,
                   previousTimestamp,
@@ -183,13 +196,19 @@
               return newMap;
             });
 
+            recordPageReload(syncedGroupId, response, storedMessageCount(get(chatHistories).get(syncedGroupId) || []));
+
             if (isActive) {
               onAgentToast(`✓ Group history synced: ${response.messages.length} messages`, 'info');
 
-              setTimeout(() => {
-                if (chatWindow) chatWindow.scrollTop = chatWindow.scrollHeight;
-              }, 100);
+              if (wasAtBottom) {
+                setTimeout(() => {
+                  if (chatWindow) chatWindow.scrollTop = chatWindow.scrollHeight;
+                }, 100);
+              }
             }
+          } else if (response?.status === 'success') {
+            recordPageReload(syncedGroupId, response, storedMessageCount(get(chatHistories).get(syncedGroupId) || []));
           }
         } catch (err: any) {
           console.error('[GroupHistorySync] Error loading synced history:', err);

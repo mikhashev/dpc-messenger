@@ -6,8 +6,12 @@
 
 <script lang="ts">
   import type { Writable } from 'svelte/store';
-  import { mapBackendMessage } from '$lib/utils/messageMapper';
+  import { mapBackendMessage, speedSummaryOf, turnEndOf } from '$lib/utils/messageMapper';
+  import { stopNotesOf } from '$lib/utils/stopNotes';
+  import { unbackedClaimOf } from '$lib/utils/unbackedClaim';
+  import { imageAnswerBubble } from '$lib/utils/imageAnswerBubble';
   import { liveBubbleId } from '$lib/utils/liveMessageIdentity';
+  import { groupFileAgentFields } from '$lib/utils/musicAttachment';
   import {
     p2pMessages,
     groupTextReceived,
@@ -15,7 +19,11 @@
     groupMessageDeleted,
     aiResponseWithImage,
     coreMessages,
+    fileRequestStatus,
   } from '$lib/coreService';
+  import { patchAttachmentsById } from '$lib/utils/attachmentRequest';
+  import { applyAiQueryResponse, chatForAiQueryResponse, showsAiQueryAnswer } from '$lib/utils/aiQueryResponse';
+  import { get } from 'svelte/store';
   import { showNotificationIfBackground } from '$lib/notificationService';
 
   // ---------------------------------------------------------------------------
@@ -30,6 +38,7 @@
     persistCommandToChatMap,
     currentContextHash,
     aiChats,
+    agentChatToAgentId,
     onSetChatLoading,
     onUpdateTokenUsage,
     onUpdateContextBreakdown,
@@ -45,8 +54,9 @@
     persistCommandToChatMap?: () => void;
     currentContextHash: string;
     aiChats: Writable<Map<string, any>>;
+    agentChatToAgentId?: Map<string, string>;
     onSetChatLoading: (chatId: string, loading: boolean) => void;
-    onUpdateTokenUsage: (chatId: string, usage: { used: number; limit: number; historyTokens?: number; tokensAfterLastResponse?: number; tokensAfterLastResponseAt?: string | null; contextBreakdown?: Array<{name: string, tokens: number}> | null }) => void;
+    onUpdateTokenUsage: (chatId: string, usage: { used: number; limit: number; windowUnknown?: boolean; historyTokens?: number; tokensAfterLastResponse?: number; tokensAfterLastResponseAt?: string | null; contextBreakdown?: Array<{name: string, tokens: number}> | null }) => void;
     onUpdateContextBreakdown: (chatId: string, breakdown: Array<{name: string, tokens: number}>) => void;
     onMarkContextSent: (chatId: string, hash: string) => void;
     onAgentToast: (message: string, type: 'info' | 'warning' | 'error') => void;
@@ -70,17 +80,46 @@
     });
   }
 
+  // A file event for a message already on screen completes that bubble (a file
+  // this node requested completes the record it was requested for). True when it
+  // did; the caller then appends nothing.
+  // `index`: where the attachment is in the record, when core names it
+  // (`attachment_index`), so a record with two files of one name completes one.
+  function completeBubbleInPlace(chatId: string, id: string | undefined, attachments: any[] | undefined,
+                                 index?: number): boolean {
+    const hist = get(chatHistories).get(chatId);
+    const next = hist ? patchAttachmentsById(hist, id, attachments, index) : null;
+    if (!next) return false;
+    chatHistories.update(h => {
+      const newMap = new Map(h);
+      newMap.set(chatId, next);
+      return newMap;
+    });
+    return true;
+  }
+
   // ---------------------------------------------------------------------------
   // Effects
   // ---------------------------------------------------------------------------
+
+  // "Request file": the requested file arrived; its record on screen gains the path.
+  $effect(() => {
+    const evt = $fileRequestStatus;
+    if (evt && evt.state === 'received' && evt.attachment) {
+      completeBubbleInPlace(evt.conversation_id, evt.message_id, [evt.attachment], evt.attachment_index);
+      fileRequestStatus.set(null);
+    }
+  });
 
   // P2P text/file message routing
   $effect(() => {
     if ($p2pMessages) {
       const msg = $p2pMessages;
       const messageId = msg.message_id || `${msg.sender_node_id}-${msg.text}`;
+      const completed = msg.sender_node_id !== "user" && msg.message_id
+        && completeBubbleInPlace(msg.sender_node_id, msg.message_id, msg.attachments, msg.attachment_index);
 
-      if (!processedMessageIds.has(messageId)) {
+      if (!completed && !processedMessageIds.has(messageId)) {
         processedMessageIds.add(messageId);
 
         const wasNearBottom = isNearBottom(chatWindow);
@@ -109,7 +148,8 @@
           return newMap;
         });
 
-        if (wasNearBottom || activeChatId === msg.sender_node_id || msg.sender_node_id === "user") {
+        // Only a reader at the bottom is followed; one scrolled up stays put.
+        if (wasNearBottom || msg.sender_node_id === "user") {
           autoScroll();
         }
 
@@ -158,7 +198,7 @@
           return newMap;
         });
 
-        if (wasNearBottom || activeChatId === msg.group_id) {
+        if (wasNearBottom && activeChatId === msg.group_id) {
           autoScroll();
         }
 
@@ -203,8 +243,10 @@
     if ($groupFileReceived) {
       const msg = $groupFileReceived;
       const messageId = msg.message_id || `group-file-${msg.group_id}-${Date.now()}`;
+      const completed = !!msg.message_id
+        && completeBubbleInPlace(msg.group_id, msg.message_id, msg.attachments, msg.attachment_index);
 
-      if (!processedMessageIds.has(messageId)) {
+      if (!completed && !processedMessageIds.has(messageId)) {
         processedMessageIds.add(messageId);
 
         const wasNearBottom = isNearBottom(chatWindow);
@@ -224,7 +266,9 @@
             // message showed no index until the page was reloaded and the
             // history came back off disk with one.
             msg_index: msg.msg_index,
-            timestamp: Date.now()
+            timestamp: Date.now(),
+            // A file this node's agent posted (chat_post_file) is drawn as the agent's.
+            ...groupFileAgentFields(msg),
           };
           if (msg.attachments && msg.attachments.length > 0) {
             messageData.attachments = msg.attachments;
@@ -245,7 +289,7 @@
           return newMap;
         });
 
-        if (wasNearBottom || activeChatId === msg.group_id) {
+        if (wasNearBottom && activeChatId === msg.group_id) {
           autoScroll();
         }
 
@@ -262,24 +306,19 @@
     if ($aiResponseWithImage) {
       const response = $aiResponseWithImage;
       onSetChatLoading(response.conversation_id, false);
+      const wasNearBottom = isNearBottom(chatWindow);
 
       chatHistories.update(h => {
         const newMap = new Map(h);
         const hist = newMap.get(response.conversation_id) || [];
         newMap.set(response.conversation_id, [
           ...hist,
-          {
-            id: crypto.randomUUID(),
-            sender: 'ai',
-            text: response.response,
-            timestamp: Date.now(),
-            model: response.model
-          }
+          imageAnswerBubble(response, crypto.randomUUID(), Date.now())
         ]);
         return newMap;
       });
 
-      if (response.conversation_id === activeChatId) {
+      if (response.conversation_id === activeChatId && wasNearBottom) {
         autoScroll();
       }
       aiResponseWithImage.set(null);
@@ -299,27 +338,46 @@
           return;
         }
         processedMessageIds.add(messageId);
+        // Cleanup old processed IDs to prevent memory leak
+        if (processedMessageIds.size > 500) {
+          const firstId = processedMessageIds.values().next().value;
+          if (firstId) processedMessageIds.delete(firstId);
+        }
+
+        // Every UI client receives this answer; one sent from another client is placed by the
+        // conversation it names, or not at all, and never into the chat open here. It is only
+        // shown: this client's spinner, live stream and toasts belong to its own commands.
+        const responseCommandId = message.id;
+        const sentHere = commandToChatMap.has(responseCommandId);
+        const chatId = chatForAiQueryResponse(
+          responseCommandId,
+          message.payload?.conversation_id,
+          commandToChatMap,
+          [...get(chatHistories).keys(), ...get(aiChats).keys()],
+          agentChatToAgentId,
+        );
+        if (!chatId || !showsAiQueryAnswer(sentHere, message.status, message.payload?.provider)) {
+          console.warn(`[execute_ai_query] Answer to commandId=${responseCommandId} (conversation=${message.payload?.conversation_id}, status=${message.status}) was not sent here; not shown`);
+          return;
+        }
 
         // Flush pending buffer and capture streaming text (AgentPanel owns buffer + state)
-        const capturedStreamingText = getStreamingText();
+        const capturedStreamingText = sentHere && chatId === activeChatId ? getStreamingText() : '';
+        const wasNearBottom = isNearBottom(chatWindow);
 
         // CC pending: @CC mention was broadcast to MCP bridge, response comes later
         // via agent_chat_message — just remove the "Thinking..." placeholder
         if (message.status === 'OK' && message.payload.provider === 'cc_pending') {
-          const responseCommandId = message.id;
-          const chatId = commandToChatMap.get(responseCommandId) || activeChatId;
-          if (chatId) {
-            onSetChatLoading(chatId, false);
-            // Remove the "Thinking..." placeholder entirely
-            chatHistories.update(h => {
-              const newMap = new Map(h);
-              const hist = newMap.get(chatId) || [];
-              newMap.set(chatId, hist.filter((m: any) => m.commandId !== responseCommandId));
-              return newMap;
-            });
-            commandToChatMap.delete(responseCommandId);
-            persistCommandToChatMap?.();
-          }
+          onSetChatLoading(chatId, false);
+          // Remove the "Thinking..." placeholder entirely
+          chatHistories.update(h => {
+            const newMap = new Map(h);
+            const hist = newMap.get(chatId) || [];
+            newMap.set(chatId, hist.filter((m: any) => m.commandId !== responseCommandId));
+            return newMap;
+          });
+          commandToChatMap.delete(responseCommandId);
+          persistCommandToChatMap?.();
           return;
         }
 
@@ -334,7 +392,13 @@
         // v1.4+: Extract thinking fields for reasoning models
         const thinkingContent = message.status === 'OK' ? message.payload.thinking : undefined;
         const thinkingTokenCount = message.status === 'OK' ? message.payload.thinking_tokens : undefined;
+        const thinkingSource = message.status === 'OK' ? message.payload.thinking_source : undefined;
         const toolCallsData = message.status === 'OK' ? (message.payload.tool_calls || []) : [];
+        // The record's own mark, read the way a reload reads it (mapBackendMessage).
+        const turnEnd = message.status === 'OK' ? turnEndOf(message.payload.turn_end) : undefined;
+        const speedSummary = message.status === 'OK' ? speedSummaryOf(message.payload.speed_summary) : undefined;
+        const stopNotes = message.status === 'OK' ? stopNotesOf(message.payload.stop_notes) : undefined;
+        const unbackedClaim = message.status === 'OK' ? unbackedClaimOf(message.payload.unbacked_claim) : undefined;
 
         // Show toast notification for errors (helps remote users see host failures)
         if (message.status !== 'OK') {
@@ -342,19 +406,9 @@
           onAgentToast(`⚠️ AI Query Failed: ${message.payload?.message || 'Unknown error'}`, 'error');
         }
 
-        const responseCommandId = message.id;
-
-        // Find which chat this command belongs to
-        let chatId = commandToChatMap.get(responseCommandId);
-
-        // Debug: Log if chatId not found (helps diagnose race conditions)
-        if (!chatId) {
-          console.warn(`[execute_ai_query] No chatId found for commandId=${responseCommandId}, using activeChatId=${activeChatId} as fallback`);
-          chatId = activeChatId;
-        }
 
         // Clear loading state for the specific chat that received the response
-        if (chatId) {
+        if (sentHere) {
           onSetChatLoading(chatId, false);
           console.log(`[TokenCounter] Loading cleared for chatId=${chatId}`);
         }
@@ -379,44 +433,47 @@
 
             // MSG-CHAIN-LIVE-LEAK (S111 full scope): backend now echoes
             // msg_index for both the user prompt and the assistant response.
-            // Frontend added the user message optimistically before the
-            // round-trip, so apply user_msg_index to the user msg immediately
-            // preceding the placeholder.
             const userMsgIndex = message.status === 'OK' ? (message.payload.user_msg_index || 0) : 0;
             const assistantMsgIndex = message.status === 'OK' ? (message.payload.assistant_msg_index || 0) : 0;
-            const placeholderIdx = hist.findIndex((m: any) => m.commandId === responseCommandId);
+            const assistantMessageId =
+              message.status === 'OK' && typeof message.payload.message_id === 'string' && message.payload.message_id
+                ? message.payload.message_id
+                : undefined;
 
-            const next = hist.map((m: any, idx: number) => {
-              if (m.commandId === responseCommandId) {
-                return {
-                  ...m,
-                  sender: newSender,
-                  senderName: agentSenderName,
-                  text: newText,
-                  model: modelName,
-                  msg_index: assistantMsgIndex || m.msg_index || 0,
-                  thinking: thinkingContent,
-                  thinkingTokens: thinkingTokenCount,
-                  tool_calls: toolCallsData.length > 0 ? toolCallsData : undefined,
-                  streamingRaw: capturedStreamingText || undefined,
-                  commandId: undefined,
-                };
-              }
-              // Tag the optimistic user message that triggered this round
-              if (placeholderIdx > 0 && idx === placeholderIdx - 1 && m.sender === 'user' && !m.msg_index && userMsgIndex) {
-                return { ...m, msg_index: userMsgIndex };
-              }
-              return m;
+            const applied = applyAiQueryResponse(hist, {
+              responseCommandId,
+              sender: newSender,
+              senderName: agentSenderName,
+              text: newText,
+              model: modelName,
+              messageId: assistantMessageId,
+              userMsgIndex,
+              assistantMsgIndex,
+              thinking: thinkingContent,
+              thinkingTokens: thinkingTokenCount,
+              thinkingSource,
+              toolCalls: toolCallsData,
+              streamingRaw: capturedStreamingText || undefined,
+              turnEnd,
+              speedSummary,
+              stopNotes,
+              unbackedClaim,
             });
-            newMap.set(chatId, next);
+            if (applied.matchedExisting) {
+              console.log(`[execute_ai_query] Enriched existing record for chatId=${chatId}`);
+            } else if (applied.appended) {
+              console.log(`[execute_ai_query] Appended response without placeholder for chatId=${chatId}`);
+            }
+            newMap.set(chatId, applied.messages);
             return newMap;
           });
 
           // Update token usage map with data from response (Phase 2)
-          if (message.status === 'OK' && message.payload.tokens_used !== undefined && message.payload.token_limit) {
+          if (message.status === 'OK' && message.payload.tokens_used !== undefined && message.payload.token_limit !== undefined) {
             onUpdateTokenUsage(chatId, {
               used: message.payload.tokens_used,
               limit: message.payload.token_limit,
+              windowUnknown: message.payload.token_limit === 0,
               historyTokens: message.payload.history_tokens ?? 0,
               tokensAfterLastResponse: message.payload.tokens_after_last_response ?? 0,
               tokensAfterLastResponseAt: message.payload.tokens_after_last_response_at ?? null,
@@ -435,7 +492,7 @@
           }
 
           // Notify on agent response if app is in background
-          if (message.status === 'OK' && chatId?.startsWith('agent_') && newSender !== 'cc') {
+          if (sentHere && message.status === 'OK' && chatId?.startsWith('agent_') && newSender !== 'cc') {
             const preview = newText.length > 80 ? newText.slice(0, 80) + '...' : newText;
             const notifName = $aiChats.get(chatId)?.name || 'Agent';
             showNotificationIfBackground({
@@ -449,13 +506,7 @@
           persistCommandToChatMap?.();
         }
 
-        // Cleanup old processed IDs to prevent memory leak
-        if (processedMessageIds.size > 500) {
-          const firstId = processedMessageIds.values().next().value;
-          if (firstId) processedMessageIds.delete(firstId);
-        }
-
-        if (chatId === activeChatId) {
+        if (chatId === activeChatId && wasNearBottom) {
           autoScroll();
         }
       }

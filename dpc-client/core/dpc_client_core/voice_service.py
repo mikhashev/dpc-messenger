@@ -25,9 +25,16 @@ import logging
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict, Optional
 
+from dpc_protocol.paths import dpc_home, resolve_module_home
+
 logger = logging.getLogger(__name__)
 
-DPC_HOME_DIR = Path.home() / ".dpc"
+_INITIAL_DPC_HOME = dpc_home()
+DPC_HOME_DIR = _INITIAL_DPC_HOME
+
+
+def _dpc_home() -> Path:
+    return resolve_module_home(DPC_HOME_DIR, _INITIAL_DPC_HOME)
 
 
 class VoiceService:
@@ -49,11 +56,13 @@ class VoiceService:
         settings: Any,
         local_api: Any,
         on_transcription_enabled: Optional[Callable[[str], Coroutine]] = None,
+        model_download_service: Any = None,
     ):
         self.llm_manager = llm_manager
         self.settings = settings
         self.local_api = local_api
         self._on_transcription_enabled = on_transcription_enabled
+        self.model_download_service = model_download_service
 
         # Voice transcription state (owned by VoiceService)
         self._voice_transcriptions: Dict[str, Dict[str, Any]] = {}
@@ -143,8 +152,7 @@ class VoiceService:
                 json.dump(config, f, indent=2)
 
             # Reload providers
-            self.llm_manager.providers.clear()
-            self.llm_manager._load_providers_from_config()
+            self.llm_manager.reload_providers()
 
             # Broadcast event
             await self.local_api.broadcast_event("default_providers_updated", {
@@ -187,9 +195,11 @@ class VoiceService:
                         "error": f"Provider '{provider_alias}' is not a local Whisper provider"
                     }
             else:
-                # Find first local_whisper provider
+                # Find first local_whisper provider; a GPU alias's CPU twin is never preloaded as if
+                # it were the main alias (ADR-052 L12: never loaded speculatively).
+                from .providers.whisper_provider import is_cpu_twin
                 for provider in self.llm_manager.providers.values():
-                    if provider.config.get("type") == "local_whisper":
+                    if provider.config.get("type") == "local_whisper" and not is_cpu_twin(provider):
                         provider_obj = provider
                         provider_alias = provider.alias
                         break
@@ -219,7 +229,7 @@ class VoiceService:
                 if alias != provider_alias and p.config.get("type") == "local_whisper":
                     if hasattr(p, 'is_model_loaded') and p.is_model_loaded():
                         logger.info(f"Unloading Whisper provider '{alias}' before loading '{provider_alias}'")
-                        await p.unload_model_async()
+                        await p.unload_model_async(reason="switched_provider")
 
             # Load model (this runs in thread pool, so it won't block)
             logger.info(f"Pre-loading Whisper model for provider '{provider_alias}'...")
@@ -248,7 +258,12 @@ class VoiceService:
             }
 
         except Exception as e:
-            logger.error(f"Failed to pre-load Whisper model: {e}", exc_info=True)
+            from .managers.card_lease import LeaseSkipped
+            if isinstance(e, LeaseSkipped):
+                # ADR-052 3.1: the preload never waits for the card; the model stays lazy.
+                logger.info("Whisper preload skipped for '%s': %s", provider_alias, e)
+            else:
+                logger.error(f"Failed to pre-load Whisper model: {e}", exc_info=True)
 
             # Broadcast loading failed event
             await self.local_api.broadcast_event("whisper_model_loading_failed", {
@@ -273,6 +288,7 @@ class VoiceService:
         Returns:
             dict with status and info
         """
+        claimed = None
         try:
             # Find Whisper provider
             provider_obj = None
@@ -305,24 +321,31 @@ class VoiceService:
                     "error": f"Provider '{provider_alias}' doesn't support model download"
                 }
 
-            # Broadcast download started event
-            await self.local_api.broadcast_event("whisper_model_download_started", {
-                "provider": provider_alias,
-                "model_name": provider_obj.config.get("model", "unknown")
-            })
+            model_name = provider_obj.config.get("model", "unknown")
 
-            # Download model (this runs in thread pool, so it won't block)
+            # The same one-at-a-time guard `download_model` uses, so the two
+            # commands cannot fetch one model twice side by side.
+            if self.model_download_service:
+                if not self.model_download_service.claim(model_name):
+                    return self.model_download_service.already_downloading(model_name)
+                claimed = model_name
+
+            # Broadcast download started event — model_download_* family (2026-09-24),
+            # shared with the embedding model rather than a Whisper-only name.
+            if self.model_download_service:
+                await self.model_download_service.emit_started(model_name)
+
             logger.info(f"Starting Whisper model download for provider '{provider_alias}'...")
 
-            result = await provider_obj.download_model_async()
+            if self.model_download_service:
+                async with self.model_download_service.hf_progress(model_name):
+                    result = await provider_obj.download_model_async()
+            else:
+                result = await provider_obj.download_model_async()
 
             if result.get("success"):
-                # Broadcast download completed event
-                await self.local_api.broadcast_event("whisper_model_download_completed", {
-                    "provider": provider_alias,
-                    "model_name": result.get("model_name"),
-                    "cache_path": result.get("cache_path")
-                })
+                if self.model_download_service:
+                    await self.model_download_service.emit_completed(model_name)
 
                 logger.info(f"Successfully downloaded Whisper model for provider '{provider_alias}'")
 
@@ -333,11 +356,8 @@ class VoiceService:
                     "message": result.get("message")
                 }
             else:
-                # Broadcast download failed event
-                await self.local_api.broadcast_event("whisper_model_download_failed", {
-                    "provider": provider_alias,
-                    "error": result.get("message")
-                })
+                if self.model_download_service:
+                    await self.model_download_service.emit_failed(model_name, result.get("message", "download failed"))
 
                 return {
                     "status": "error",
@@ -347,16 +367,18 @@ class VoiceService:
         except Exception as e:
             logger.error(f"Failed to download Whisper model: {e}", exc_info=True)
 
-            # Broadcast download failed event
-            await self.local_api.broadcast_event("whisper_model_download_failed", {
-                "provider": provider_alias if provider_alias else "unknown",
-                "error": str(e)
-            })
+            if self.model_download_service and provider_obj is not None:
+                await self.model_download_service.emit_failed(
+                    provider_obj.config.get("model", "unknown"), str(e)
+                )
 
             return {
                 "status": "error",
                 "error": str(e)
             }
+        finally:
+            if claimed is not None:
+                self.model_download_service.release(claimed)
 
     def _load_voice_transcription_settings(self) -> None:
         """
@@ -369,7 +391,7 @@ class VoiceService:
             ...
         }
         """
-        settings_file = DPC_HOME_DIR / "voice_transcription_settings.json"
+        settings_file = _dpc_home() / "voice_transcription_settings.json"
         if settings_file.exists():
             try:
                 import json
@@ -385,7 +407,7 @@ class VoiceService:
 
     def _save_voice_transcription_settings(self) -> None:
         """Save per-conversation voice transcription settings to disk."""
-        settings_file = DPC_HOME_DIR / "voice_transcription_settings.json"
+        settings_file = _dpc_home() / "voice_transcription_settings.json"
         try:
             import json
             with open(settings_file, 'w') as f:
@@ -474,6 +496,7 @@ class VoiceService:
                 "enabled": self.settings.get_voice_transcription_enabled(),
                 "sender_transcribes": self.settings.get_voice_transcription_sender_transcribes(),
                 "recipient_delay_seconds": self.settings.get_voice_transcription_recipient_delay_seconds(),
+                "timeout_seconds": self.settings.get_voice_transcription_timeout_seconds(),
                 "provider_priority": self.settings.get_voice_transcription_provider_priority(),
                 "show_transcriber_name": self.settings.get_voice_transcription_show_transcriber_name(),
                 "cache_enabled": self.settings.get_voice_transcription_cache_enabled(),
@@ -506,9 +529,6 @@ class VoiceService:
                 config_value = str(value) if not isinstance(value, list) else ",".join(value)
                 self.settings.set('voice_transcription', key, config_value)
 
-            # Persist to disk
-            self.settings.save()
-
             # Broadcast update event to UI
             await self.local_api.broadcast_event("voice_transcription_config_updated", config)
 
@@ -519,6 +539,133 @@ class VoiceService:
 
         except Exception as e:
             logger.error("Error saving voice transcription config: %s", e, exc_info=True)
+            return {
+                "status": "error",
+                "message": str(e)
+            }
+
+    async def get_local_transcription_config(self) -> Dict[str, Any]:
+        """
+        Get local transcription configuration (the nine live [local_transcription] keys).
+
+        UI Integration: Called when user opens the local transcription section of the
+        voice settings form. Every key is read live, so a value just saved is in force.
+
+        Returns:
+            Dict with the local transcription settings
+        """
+        try:
+            config = self.settings.get_local_transcription_settings()
+            return {"status": "success", **config}
+        except Exception as e:
+            logger.error("Error getting local transcription config: %s", e, exc_info=True)
+            return {
+                "status": "error",
+                "message": str(e)
+            }
+
+    async def save_local_transcription_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Save local transcription configuration (the nine live [local_transcription] keys).
+
+        UI Integration: Called when user saves the local transcription section of the
+        voice settings form. The config dict's keys are the config.ini keys; a key left
+        out keeps its stored value. An invalid value is refused with its reason and
+        nothing is written; the readers pick a saved value up without a restart.
+
+        Args:
+            config: Local transcription configuration dict
+
+        Returns:
+            Dict with status and message
+        """
+        known = {"enabled", "fallback_to_openai", "max_file_size_mb", "max_duration_seconds",
+                 "idle_unload_s", "queue_wait_s", "cpu_max_s", "cpu_max_audio_s",
+                 "cpu_contention_factor"}
+        try:
+            unknown = set(config) - known - {"status"}
+            if unknown:
+                return {
+                    "status": "error",
+                    "message": f"Unknown local transcription key(s): {', '.join(sorted(unknown))}"
+                }
+            self.settings.set_local_transcription_settings(**{k: v for k, v in config.items() if k != "status"})
+            stored = self.settings.get_local_transcription_settings()
+            await self.local_api.broadcast_event("local_transcription_config_updated", stored)
+            return {
+                "status": "success",
+                "message": "Local transcription settings saved successfully"
+            }
+        except ValueError as e:
+            return {
+                "status": "error",
+                "message": str(e)
+            }
+        except Exception as e:
+            logger.error("Error saving local transcription config: %s", e, exc_info=True)
+            return {
+                "status": "error",
+                "message": str(e)
+            }
+
+    async def get_voice_messages_config(self) -> Dict[str, Any]:
+        """
+        Get voice message configuration (the seven live [voice_messages] keys).
+
+        UI Integration: Called when user opens the voice messages section of the
+        voice settings form. Every key is read live at each record and send.
+
+        Returns:
+            Dict with the voice message settings
+        """
+        try:
+            config = self.settings.get_voice_messages_settings()
+            return {"status": "success", **config}
+        except Exception as e:
+            logger.error("Error getting voice messages config: %s", e, exc_info=True)
+            return {
+                "status": "error",
+                "message": str(e)
+            }
+
+    async def save_voice_messages_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Save voice message configuration (the seven live [voice_messages] keys).
+
+        UI Integration: Called when user saves the voice messages section of the
+        voice settings form. The config dict's keys are the config.ini keys; a key left
+        out keeps its stored value. An invalid value is refused with its reason and
+        nothing is written; the readers pick a saved value up without a restart.
+
+        Args:
+            config: Voice message configuration dict
+
+        Returns:
+            Dict with status and message
+        """
+        known = {"max_duration_seconds", "max_size_mb", "mime_types", "default_sample_rate",
+                 "default_channels", "default_codec", "auto_transcribe"}
+        try:
+            unknown = set(config) - known - {"status"}
+            if unknown:
+                return {
+                    "status": "error",
+                    "message": f"Unknown voice message key(s): {', '.join(sorted(unknown))}"
+                }
+            self.settings.set_voice_messages_settings(**{k: v for k, v in config.items() if k != "status"})
+            stored = self.settings.get_voice_messages_settings()
+            await self.local_api.broadcast_event("voice_messages_config_updated", stored)
+            return {
+                "status": "success",
+                "message": "Voice message settings saved successfully"
+            }
+        except ValueError as e:
+            return {
+                "status": "error",
+                "message": str(e)
+            }
+        except Exception as e:
+            logger.error("Error saving voice messages config: %s", e, exc_info=True)
             return {
                 "status": "error",
                 "message": str(e)
@@ -568,14 +715,9 @@ class VoiceService:
                     # Unload the model
                     if whisper_provider:
                         try:
-                            await whisper_provider.unload_model_async()
+                            await whisper_provider.unload_model_async(reason="auto_transcribe_disabled")
 
-                            # Broadcast unload event to UI
-                            await self.local_api.broadcast_event("whisper_model_unloaded", {
-                                "reason": "auto_transcribe_disabled"
-                            })
-
-                            logger.info("Whisper model unloaded successfully")
+                            logger.info("Whisper model unload requested")
                         except Exception as e:
                             logger.error(f"Failed to unload Whisper model: {e}", exc_info=True)
                     else:

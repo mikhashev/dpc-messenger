@@ -16,17 +16,28 @@ from dpc_client_core.dpc_agent.tools.transcribe import get_tools, transcribe_aud
 
 
 class FakeWhisperProvider:
-    def __init__(self, model_name="openai/whisper-large-v3-turbo", text="привет мир", language="ru"):
+    def __init__(self, model_name="openai/whisper-large-v3-turbo", text="привет мир", language="ru",
+                 segments=None):
         self.config = {"type": "local_whisper"}
         self.model_name = model_name
         self.language = "auto"
         self.calls = []
         self._text = text
         self._language = language
+        self._segments = segments
 
-    async def transcribe(self, audio_path):
-        self.calls.append({"audio_path": audio_path, "language": self.language})
-        return {"text": self._text, "language": self._language, "duration": 1816.28}
+    async def transcribe(self, audio_path, language=None, **card_ask):
+        self.calls.append({"audio_path": audio_path, "language": language})
+        result = {"text": self._text, "language": self._language, "duration": 1816.28}
+        if self._segments is not None:
+            result["segments"] = self._segments
+        return result
+
+
+TWO_SEGMENTS = [
+    {"start": 0.0, "end": 2.5, "text": "привет"},
+    {"start": 2.5, "end": 3661.004, "text": "мир"},
+]
 
 
 class FakeNonWhisperProvider:
@@ -157,7 +168,7 @@ class TestProviderSelection:
 
 class TestLanguageOverride:
     @pytest.mark.asyncio
-    async def test_language_passed_and_restored(self, agent_root, audio_file):
+    async def test_language_is_passed_as_an_argument_and_the_provider_is_not_touched(self, agent_root, audio_file):
         provider = FakeWhisperProvider()
         ctx = make_ctx(agent_root, {"whisper": provider})
 
@@ -167,10 +178,10 @@ class TestLanguageOverride:
         assert provider.language == "auto"
 
     @pytest.mark.asyncio
-    async def test_language_restored_after_failure(self, agent_root, audio_file):
+    async def test_a_failure_leaves_the_provider_language_alone(self, agent_root, audio_file):
         provider = FakeWhisperProvider()
 
-        async def boom(_path):
+        async def boom(_path, language=None, **card_ask):
             raise RuntimeError("cuda oom")
 
         provider.transcribe = boom
@@ -216,7 +227,7 @@ class TestFailures:
     async def test_transcription_error_surfaced(self, agent_root, audio_file):
         provider = FakeWhisperProvider()
 
-        async def boom(_path):
+        async def boom(_path, **card_ask):
             raise RuntimeError("model load failed")
 
         provider.transcribe = boom
@@ -237,6 +248,102 @@ class TestFailures:
         assert not (agent_root / "transcripts").exists()
 
 
+class TestTimestampFormats:
+    @pytest.mark.asyncio
+    async def test_srt_file_content_is_exact(self, agent_root, audio_file):
+        provider = FakeWhisperProvider(text="привет мир", segments=TWO_SEGMENTS)
+        ctx = make_ctx(agent_root, {"whisper": provider})
+
+        result = json.loads(await transcribe_audio_file(ctx, "voice.ogg", format="srt"))
+
+        written = pathlib.Path(result["output_path"])
+        assert written == agent_root / "transcripts" / "voice.srt"
+        assert written.read_text(encoding="utf-8") == (
+            "1\n"
+            "00:00:00,000 --> 00:00:02,500\n"
+            "привет\n"
+            "\n"
+            "2\n"
+            "00:00:02,500 --> 01:01:01,004\n"
+            "мир\n"
+        )
+        assert result["format"] == "srt"
+        assert result["segments"] == 2
+
+    @pytest.mark.asyncio
+    async def test_json_file_shape(self, agent_root, audio_file):
+        provider = FakeWhisperProvider(segments=TWO_SEGMENTS)
+        ctx = make_ctx(agent_root, {"whisper": provider})
+
+        result = json.loads(await transcribe_audio_file(ctx, "voice.ogg", format="json"))
+
+        written = pathlib.Path(result["output_path"])
+        assert written == agent_root / "transcripts" / "voice.json"
+        payload = json.loads(written.read_text(encoding="utf-8"))
+        assert set(payload) == {"text", "language", "duration_seconds", "model", "segments"}
+        assert payload["text"] == "привет мир"
+        assert payload["language"] == "ru"
+        assert payload["duration_seconds"] == 1816.3
+        assert payload["model"] == "openai/whisper-large-v3-turbo"
+        assert payload["segments"] == TWO_SEGMENTS
+
+    @pytest.mark.asyncio
+    async def test_txt_is_unchanged_even_with_segments(self, agent_root, audio_file):
+        provider = FakeWhisperProvider(segments=TWO_SEGMENTS)
+        ctx = make_ctx(agent_root, {"whisper": provider})
+
+        result = json.loads(await transcribe_audio_file(ctx, "voice.ogg"))
+
+        written = pathlib.Path(result["output_path"])
+        assert written == agent_root / "transcripts" / "voice.txt"
+        assert written.read_text(encoding="utf-8") == "привет мир"
+        assert result["format"] == "txt"
+
+    @pytest.mark.asyncio
+    async def test_unknown_format_rejected(self, agent_root, audio_file):
+        ctx = make_ctx(agent_root, {"whisper": FakeWhisperProvider()})
+
+        result = await transcribe_audio_file(ctx, "voice.ogg", format="vtt")
+
+        assert result.startswith("⚠️")
+        assert "vtt" in result
+        assert not (agent_root / "transcripts").exists()
+
+    @pytest.mark.asyncio
+    async def test_srt_falls_back_to_one_cue_without_segments(self, agent_root, audio_file):
+        ctx = make_ctx(agent_root, {"whisper": FakeWhisperProvider()})
+
+        result = json.loads(await transcribe_audio_file(ctx, "voice.ogg", format="srt"))
+
+        assert pathlib.Path(result["output_path"]).read_text(encoding="utf-8") == (
+            "1\n"
+            "00:00:00,000 --> 00:30:16,300\n"
+            "привет мир\n"
+        )
+        assert result["segments"] == 0
+
+    @pytest.mark.asyncio
+    async def test_json_without_segments_says_empty_list(self, agent_root, audio_file):
+        ctx = make_ctx(agent_root, {"whisper": FakeWhisperProvider()})
+
+        result = json.loads(await transcribe_audio_file(ctx, "voice.ogg", format="json"))
+
+        payload = json.loads(pathlib.Path(result["output_path"]).read_text(encoding="utf-8"))
+        assert payload["segments"] == []
+        assert result["segments"] == 0
+
+    @pytest.mark.asyncio
+    async def test_explicit_output_path_wins_over_format_suffix(self, agent_root, audio_file):
+        ctx = make_ctx(agent_root, {"whisper": FakeWhisperProvider(segments=TWO_SEGMENTS)})
+
+        result = json.loads(
+            await transcribe_audio_file(ctx, "voice.ogg", output_path="out/cues.txt", format="srt")
+        )
+
+        assert pathlib.Path(result["output_path"]) == agent_root / "out" / "cues.txt"
+        assert "-->" in pathlib.Path(result["output_path"]).read_text(encoding="utf-8")
+
+
 class TestRegistration:
     def test_tool_is_opt_in_with_long_timeout(self):
         entry = get_tools()[0]
@@ -250,5 +357,71 @@ class TestRegistration:
 
         assert schema["parameters"]["required"] == ["audio_path"]
         assert set(schema["parameters"]["properties"]) == {
-            "audio_path", "model", "language", "output_path",
+            "audio_path", "model", "language", "output_path", "format",
         }
+
+    def test_schema_lists_the_three_formats(self):
+        schema = get_tools()[0].schema
+
+        assert schema["parameters"]["properties"]["format"]["enum"] == ["txt", "srt", "json"]
+
+
+class _SettingsWithQueueWait:
+    def __init__(self, seconds):
+        self._seconds = seconds
+
+    def get_local_transcription_queue_wait_s(self):
+        return self._seconds
+
+
+class TestCardWaitCap:
+    """ADR-052 L4 (Mike 2026-11-23): without a turn hold the tool waits for the card at most
+    `queue_wait_s`; a turn hold that bounds it tighter still wins."""
+
+    @pytest.fixture
+    def asked(self, monkeypatch):
+        import dpc_client_core.dpc_agent.tools.transcribe as tool
+        seen = {}
+        real = tool.card_ask
+
+        def spy(*args, **kwargs):
+            ask = real(*args, **kwargs)
+            seen.update(ask)
+            return ask
+
+        monkeypatch.setattr(tool, "card_ask", spy)
+        return seen
+
+    def _ctx(self, agent_root, queue_wait_s=None):
+        ctx = make_ctx(agent_root, {"whisper": FakeWhisperProvider()})
+        if queue_wait_s is not None:
+            ctx.dpc_service.settings = _SettingsWithQueueWait(queue_wait_s)
+        return ctx
+
+    @pytest.mark.asyncio
+    async def test_no_turn_hold_caps_the_wait_at_the_default_600(self, agent_root, audio_file, asked, monkeypatch):
+        import dpc_client_core.dpc_agent.tools.transcribe as tool
+        monkeypatch.setattr(tool, "_turn_holds_wait_left", lambda: None)
+        await transcribe_audio_file(self._ctx(agent_root), "voice.ogg")
+        assert asked["wait_s"] is not None and asked["wait_s"] <= 600
+
+    @pytest.mark.asyncio
+    async def test_a_turn_hold_of_120_bounds_the_wait_tighter(self, agent_root, audio_file, asked, monkeypatch):
+        import dpc_client_core.dpc_agent.tools.transcribe as tool
+        monkeypatch.setattr(tool, "_turn_holds_wait_left", lambda: 120.0)
+        await transcribe_audio_file(self._ctx(agent_root, 600), "voice.ogg")
+        assert asked["wait_s"] <= 120
+
+    @pytest.mark.asyncio
+    async def test_the_configured_queue_wait_is_the_cap(self, agent_root, audio_file, asked, monkeypatch):
+        import dpc_client_core.dpc_agent.tools.transcribe as tool
+        monkeypatch.setattr(tool, "_turn_holds_wait_left", lambda: None)
+        await transcribe_audio_file(self._ctx(agent_root, 300), "voice.ogg")
+        assert asked["wait_s"] == 300
+
+    @pytest.mark.asyncio
+    async def test_a_turn_hold_longer_than_the_cap_does_not_lift_it(self, agent_root, audio_file, asked, monkeypatch):
+        import dpc_client_core.dpc_agent.tools.transcribe as tool
+        monkeypatch.setattr(tool, "_turn_holds_wait_left", lambda: 1500.0)
+        await transcribe_audio_file(self._ctx(agent_root, 300), "voice.ogg")
+        assert asked["wait_s"] == 300

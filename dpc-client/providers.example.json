@@ -186,6 +186,28 @@
       "_pricing_note": "Pay-per-token, no Fair-Usage throttle"
     },
 
+    "neuraldeep": {
+      "_comment": "NeuralDeep gateway (OpenAI-compatible, vLLM behind it), billed in roubles. Cloud: prompts and context leave this machine for the vendor's servers; the context firewall applies as for any cloud provider.",
+      "alias": "neuraldeep_qwen",
+      "type": "neuraldeep",
+      "model": "qwen3.8-27b",
+      "api_key_env": "NEURALDEEP_API_KEY",
+      "base_url": "https://api.neuraldeep.ru/v1",
+      "max_tokens": 8192,
+      "thinking": {
+        "enabled": true
+      },
+      "context_window": 262144,
+      "_setup": "Get a key at https://neuraldeep.ru — set: export NEURALDEEP_API_KEY='sk-...'",
+      "_thinking": "The gateway ignores enable_thinking=false: thinking off (thinking.enabled=false or the chat's Off) switches to the '<model>-noreason' variant, which exists for qwen3.8-27b, qwen3.6-35b-a3b, qwen3.6-fp8 and gemma-4-31b. reasoning_effort reaches gpt-oss-* (low/medium/high) and qwen3.8-27b (low/medium/xhigh; 'high' is sent as xhigh).",
+      "_models": {
+        "qwen3.8-27b": "tools, reasoning, vision; RUB 24.48 in / 122.4 out per 1M",
+        "qwen3.6-35b-a3b": "tools, reasoning, vision; RUB 7.14 / 40.8",
+        "gpt-oss-120b": "tools, reasoning; RUB 5.1 / 20.4"
+      },
+      "_pricing_note": "Prices are read live from https://neuraldeep.ru/api/public/wallet-prices and cached daily at ~/.dpc/cache/neuraldeep_wallet_prices.json (the per-model figures above are examples, not what is billed). Recorded in RUB beside the USD meter, never added to it, with the list date in cost_price_list_at. A key on a subscription tier is not debited per token: its amounts carry cost_basis=list_price_reference."
+    },
+
     "openrouter": {
       "alias": "openrouter",
       "type": "openai_compatible",
@@ -248,19 +270,6 @@
       "_vision": "All Gemini models support image input natively"
     },
 
-    "github_models": {
-      "_comment": "GitHub Models - Free access to GPT-4o, Llama, Phi, Mistral using GitHub token",
-      "alias": "github_gpt4o",
-      "type": "github_models",
-      "model": "gpt-4o",
-      "api_key_env": "GITHUB_TOKEN",
-      "context_window": 128000,
-      "_setup": "Create GitHub PAT with 'models:read' permission at https://github.com/settings/tokens — set: export GITHUB_TOKEN='ghp_...'",
-      "_endpoint": "https://models.inference.ai.azure.com (automatically configured)",
-      "_rate_limits": "Free: 15 RPM / 150 RPD (low-complexity), 10 RPM / 50 RPD (high-complexity)",
-      "_available_models": ["gpt-4o", "gpt-4o-mini", "llama-3.3-70b", "phi-4", "mistral-large-2407", "mistral-nemo"]
-    },
-
     "gigachat": {
       "_comment": "GigaChat by Sberbank - 1M free tokens, 128K context, strong Russian language support",
       "alias": "gigachat_pro",
@@ -308,9 +317,9 @@
     "_comment": "Reference guide for provider configuration fields",
     "common_fields": {
       "alias": "User-friendly name for the provider (must be unique)",
-      "type": "Provider type: 'ollama', 'openai_compatible', 'anthropic', 'zai', 'deepseek', 'llamacpp_server', 'local_whisper', 'dpc_agent', 'gemini', 'github_models', or 'gigachat'",
+      "type": "Provider type: 'ollama', 'openai_compatible', 'anthropic', 'zai', 'deepseek', 'neuraldeep', 'llamacpp_server', 'local_whisper', 'dpc_agent', 'gemini', or 'gigachat'",
       "model": "Model identifier (e.g., 'llama3.1:8b', 'gpt-4o', 'claude-3-5-sonnet-20240620', 'glm-4.7', 'openai/whisper-large-v3')",
-      "context_window": "Optional: Override default context window size in tokens",
+      "context_window": "Optional: the window one conversation may take, in tokens. Left out, a local engine answers (the running child's report, else the start config) and any other type goes by its model name",
       "temperature": "Optional: Model creativity/randomness (0.0-2.0). Leave it out unless you have chosen a value: on Ollama the model's own default applies, on DeepSeek the API's 1.0 does -- and DeepSeek ignores the field entirely while thinking is enabled (measured 2026-08-15)"
     },
     "ollama_fields": {
@@ -339,12 +348,39 @@
       "thinking": "Object with 'enabled' (bool, default true). V4 thinking is default-on; disabled sends {type: disabled} to the API",
       "reasoning_effort": "Optional: 'low' | 'medium' | 'high' | 'max' (xhigh maps to max), applied when thinking enabled"
     },
+    "neuraldeep_fields": {
+      "api_key": "API key (plaintext - alternative to api_key_env)",
+      "api_key_env": "Environment variable containing the NeuralDeep key (default: NEURALDEEP_API_KEY)",
+      "base_url": "API endpoint URL (default: https://api.neuraldeep.ru/v1)",
+      "max_tokens": "Maximum tokens in response, reasoning included (default: 8192)",
+      "thinking": "Object with 'enabled' (bool, default true); false switches to the -noreason model where one exists",
+      "reasoning_effort": "Optional: 'low' | 'medium' | 'high' | 'max', sent only to models that take it (gpt-oss-*, qwen3.8-27b)"
+    },
+    "llamacpp_server_fields": {
+      "_comment": "Not the whole key set: the supervisor flags (gguf_path, n_ctx, cache_type_k/v, mmproj, spec_type, ...) are listed in docs/decisions/040-local-inference-second-path-as-a-dpc-owned-llama-server.md D3 and read in providers/llamacpp_server_provider.py",
+      "reasoning_budget_tokens": "Optional: cap on reasoning tokens per request; the request value wins over the child's --reasoning-budget",
+      "reasoning_budget_message": "Optional: the note the server writes into the thinking before it forces the end-of-thinking tag at the budget; sent only beside a budget. Absent = a short built-in line, empty string = no note (the server's own default)",
+      "preserve_reasoning": "Optional, default false: replay each tool-call turn's own reasoning to the server as reasoning_content, which this model's template renders as a prior-turn <think> block. Off means the model sees a bare tool call and its result from round two and re-derives its plan; on costs those tokens on every later round and invalidates the prompt cache for one turn when it is switched. Local path only - no cloud provider is sent this field",
+      "slot_save_path": "Optional, absolute path, off when empty: the KV snapshots folder, where a conversation's engine state (KV cache, checkpoints) is kept when the engine stops and brought back when that conversation returns (passed to the child as --slot-save-path). One folder per alias. DPC deletes the files by kv_snapshot_ttl_s and kv_snapshot_max_gib; the engine never does",
+      "kv_snapshot_ttl_s": "Optional, seconds, default 86400 (24 h): how long a KV snapshot is kept before DPC deletes it. Empty or absent = the default. Editing it restarts nothing",
+      "kv_snapshot_max_gib": "Optional, GiB, default 32: the most disk the snapshots of this alias may take; over it DPC deletes the oldest first. Empty or absent = the default. Editing it restarts nothing"
+    },
+    "strata_fields": {
+      "_comment": "Not the whole key set: the model files, vision, control vector, model_params and the rest are listed in docs/decisions/044-strata-as-a-second-supervised-local-engine.md point 7 and read in managers/strata_supervisor.py. These are the conversation cache flags, each written into DPC's start config over the base config's value",
+      "conversation_cache_mib": "Required, no default: MiB of host RAM the engine parks conversations in (--conversation-cache-mib). Bounded by the Windows commit limit (RAM + page file); a value measured on this machine",
+      "conversation_cache_slots": "Optional: how many conversations it parks at most (--conversation-cache-slots). Unset keeps the base config's value, else the engine's default 4",
+      "conversation_cache_min_free_mib": "Optional, default 2560 (Strata's own), always written: the RAM floor in MiB that must stay free when a conversation is parked, saved or restored (--conversation-cache-min-free-mib). Physical RAM (MemAvailable; GlobalMemoryStatusEx ullAvailPhys on Windows, under the cgroup limits), not free commit",
+      "conversation_cache_min_tokens": "Optional, default 0 (Strata's own), always written: park only conversations of at least this many tokens (--conversation-cache-min-tokens); 0 parks every conversation",
+      "conversation_cache_park_gain": "Optional, default 0 (Strata's own), always written: park a conversation again only after it grew this many tokens past the copy it would replace (--conversation-cache-park-gain); 0 parks every turn",
+      "slot_save_path": "Optional, absolute path, off when empty: the KV snapshots folder, where a conversation's engine state (KV cache, checkpoints, draft state) is kept when the engine stops and brought back when that conversation returns (Strata /slots/0 save and restore). Written as the top-level key slot_save_path of the start config (not an engine flag: strata.exe rejects --slot-save-path), replacing the base config's value; DPC creates the folder. A snapshot is about 236 MB per file plus ~15 MB per 1K tokens on Strata (measured 2026-11-13). Strata itself never deletes the files; DPC deletes them by kv_snapshot_ttl_s and kv_snapshot_max_gib, and a file stops being valid after a Strata version change",
+      "kv_snapshot_ttl_s": "Optional, seconds, default 86400 (24 h): how long a KV snapshot is kept before DPC deletes it. Empty or absent = the default. Editing it restarts nothing",
+      "kv_snapshot_max_gib": "Optional, GiB, default 32: the most disk the snapshots of this alias may take; over it DPC deletes the oldest first. Empty or absent = the default. Editing it restarts nothing",
+      "drafting": "Optional: mtp | dflash2. Absent (the editor shows auto) writes nothing and Strata decides: on one NVIDIA card DFlash2 when its pack is in the data folder, else MTP. Written as the top-level key drafting of the start config (Strata's own run-config key, not a model_params key and not an engine flag). There is no off here: turn the draft layer off with model_params mtp = false",
+      "vision_elastic": "Optional: true | false. Absent (the editor shows auto) writes nothing and Strata decides: on one NVIDIA card the picture reader starts with the first picture. true = with the first picture, false = with the engine; written as elastic inside the start config's vision block, so the base config must have one (a save without it is refused). It frees VRAM only on an engine started with --vram-elastic; otherwise Strata starts the reader anyway",
+      "model_params.idle_unload_s": "Optional, a key of the model_params block (not a field of this one): seconds of idle after which the launcher unloads the model, 0 or unset = never. DPC reads it so an unloaded engine counts as a configured state, not a death (strata_supervisor.py _unload_expected)"
+    },
     "gemini_fields": {
       "api_key_env": "Environment variable containing Google AI Studio API key (default: GEMINI_API_KEY)"
-    },
-    "github_models_fields": {
-      "api_key_env": "Environment variable containing GitHub PAT with models:read permission (default: GITHUB_TOKEN)",
-      "_note": "Endpoint https://models.inference.ai.azure.com is always used automatically"
     },
     "gigachat_fields": {
       "api_key_env": "Environment variable containing GigaChat authorization key (default: GIGACHAT_CREDENTIALS)",

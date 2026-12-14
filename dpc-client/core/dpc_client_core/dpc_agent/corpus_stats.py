@@ -34,7 +34,8 @@ from typing import Dict, List, Optional
 
 from .active_recall import EvidenceReadFailed, _build_access_counts
 from .extended_paths_index import reconcile_indexed_paths
-from .index_keys import EXT_PREFIX, build_ext_roots, ext_key, l5_key, l6_key
+from .index_keys import (EXT_PREFIX, GROUP_PREFIX, build_ext_roots, ext_key, group_key,
+                         l5_key, l6_key)
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +50,10 @@ def corpus_of(index_key: str) -> str:
     if index_key.startswith(f"{EXT_PREFIX}/"):
         parts = index_key.split("/", 2)
         return f"{EXT_PREFIX}/{parts[1]}" if len(parts) > 1 else EXT_PREFIX
+    if index_key.startswith(f"{GROUP_PREFIX}/"):
+        # Each group's knowledge is its own corpus (ADR-056), not one "group" bucket.
+        parts = index_key.split("/", 2)
+        return f"{GROUP_PREFIX}/{parts[1]}" if len(parts) > 2 else GROUP_PREFIX
     return index_key.split("/", 1)[0]
 
 
@@ -74,6 +79,16 @@ def _key_for_read(path: pathlib.Path, agent_root: pathlib.Path,
             return l5_key(path, agent_root / "knowledge")
         if path.is_relative_to(l6_dir):
             return l6_key(path, l6_dir)
+        conversations = l6_dir.parent / "conversations"
+        if path.is_relative_to(conversations):
+            # conversations/<group folder>/knowledge/<file>: a group knowledge row.
+            rel = path.relative_to(conversations).parts
+            if len(rel) == 3 and rel[1] == "knowledge":
+                meta = json.loads((conversations / rel[0] / "metadata.json")
+                                  .read_text(encoding="utf-8"))
+                group_id = meta.get("group_id") if isinstance(meta, dict) else None
+                return group_key(group_id, rel[2]) if isinstance(group_id, str) and group_id else None
+            return None
         return ext_key(path, roots) if roots else None
     except Exception:
         return None

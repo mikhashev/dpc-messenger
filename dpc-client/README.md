@@ -11,13 +11,15 @@ end-user setup lives in [`../QUICK_START.md`](../QUICK_START.md).
 ## Prerequisites
 
 - Python 3.12+ (see [`core/pyproject.toml`](core/pyproject.toml) for the exact constraint)
-- Node.js 18+ with npm
+- Node.js 20+ with npm
 - Rust — install via [rustup.rs](https://rustup.rs/)
 
 AI provider is configured at runtime in `~/.dpc/providers.json`, not at
 install time — see [`../docs/CONFIGURATION.md`](../docs/CONFIGURATION.md).
-Tested remote providers are Anthropic, OpenAI and DeepSeek;
-[Ollama](https://ollama.ai/) runs models locally. Further providers are
+Tested remote providers are Anthropic, OpenAI and DeepSeek. Local models run
+on a `llama-server` or a [Strata](https://github.com/Niko1221/Strata) engine
+that DPC starts and stops itself, or through [Ollama](https://ollama.ai/).
+Further providers are
 implemented but are not part of the tested set — see
 `dpc_client_core/providers/`.
 

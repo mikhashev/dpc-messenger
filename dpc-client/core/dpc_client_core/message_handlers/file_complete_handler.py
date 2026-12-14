@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 from . import MessageHandler
 from ..managers.file_transfer_manager import group_file_ui_key
+from ..sent_files import remember_sent_file
 
 
 class FileCompleteHandler(MessageHandler):
@@ -62,11 +63,26 @@ class FileCompleteHandler(MessageHandler):
         # For sender (upload): Show "You sent file X" now that transfer succeeded
         # For receiver (download): Already handled in file_transfer_manager._finalize_download()
 
-        if transfer.direction == "upload":
+        if transfer.direction == "upload" and transfer.group_relay:
+            # A group file this node passed on for its author: the author's
+            # message, not ours. It already has its record here, from the receive.
+            self.logger.debug(f"Relay of group file {transfer.filename} delivered to {sender_node_id}")
+        elif transfer.direction == "upload" and transfer.request_id:
+            # A file a peer asked for (FILE_REQUEST): the record it completes is
+            # already in this node's history, the one the file was served from.
+            self.logger.info(f"Requested file {transfer.filename} delivered to {sender_node_id}")
+        elif transfer.direction == "upload":
             # Sender side: Broadcast "You sent file X" message now that receiver accepted and completed
             import hashlib
             import time
-            message_id = hashlib.sha256(
+            # A group file carries the id it was offered under, so the record
+            # here and every member's copy of it share one id. A one-to-one file
+            # with a signed description (ADR-047 phase 1) takes the id the
+            # description was signed under: it is this record's id.
+            own_description = (transfer.file_description
+                               if (transfer.file_description or {}).get("sender_node_id")
+                               == self.service.p2p_manager.node_id else None)
+            message_id = transfer.message_id or (own_description or {}).get("message_id") or hashlib.sha256(
                 f"{self.service.p2p_manager.node_id}:file-send:{transfer_id}:{int(time.time() * 1000)}".encode()
             ).hexdigest()[:16]
 
@@ -88,11 +104,17 @@ class FileCompleteHandler(MessageHandler):
                 "transfer_id": transfer_id,
                 "status": "completed"
             }
+            if own_description:
+                # The author's record keeps what it signed, to re-serve it
+                attachment["file_description"] = own_description
 
             # Add image-specific fields
             if is_image:
-                # Only include file_path if file still exists (not deleted by privacy settings)
-                if transfer.file_path and transfer.file_path.exists():
+                # No file_path for a screenshot that is not kept: its delete may
+                # still be waiting for the upload to close the file, and a record
+                # pointing at it would outlive it. The thumbnail is the preview.
+                if (transfer.save_to_disk is not False
+                        and transfer.file_path and transfer.file_path.exists()):
                     attachment["file_path"] = str(transfer.file_path)
                 if transfer.image_metadata:
                     attachment["dimensions"] = transfer.image_metadata.get("dimensions", {})
@@ -106,10 +128,16 @@ class FileCompleteHandler(MessageHandler):
                 if transfer.voice_metadata:
                     attachment["voice_metadata"] = transfer.voice_metadata
 
-            # Extract text caption from image_metadata if available
+            # Extract text caption from image_metadata if available; a plain
+            # file carries what was written with it on the transfer.
             caption_text = ""
             if is_image and transfer.image_metadata:
                 caption_text = transfer.image_metadata.get("text", "")
+            elif not is_image and not is_voice and transfer.text:
+                caption_text = transfer.text
+            # A plain file's words are its record's text, one message with the
+            # file; a screenshot's record keeps its "Sent screenshot" line.
+            file_text = caption_text if not is_image and not is_voice else ""
 
             # Route to group chat or P2P chat based on group_id
             message_event = {
@@ -124,6 +152,12 @@ class FileCompleteHandler(MessageHandler):
                 # Dedup: for group sends, one transfer per recipient all complete separately.
                 # Only show in UI and add to history once (on the first FILE_COMPLETE).
                 ui_dedup_key = group_file_ui_key(transfer.group_id, transfer.filename)
+                if (ui_dedup_key not in self.service._processed_message_ids
+                        and self._sender_record_exists(transfer)):
+                    # The send path wrote the record (local-first) and its key has
+                    # since left the bounded window: a large file can take longer
+                    # to upload than a thousand other messages take to arrive.
+                    self.service._processed_message_ids.add(ui_dedup_key)
                 if ui_dedup_key not in self.service._processed_message_ids:
                     self.service._processed_message_ids.add(ui_dedup_key)
                     message_event["group_id"] = transfer.group_id
@@ -133,7 +167,7 @@ class FileCompleteHandler(MessageHandler):
                     conversation_monitor = self.service._get_or_create_conversation_monitor(monitor_key)
                     if conversation_monitor:
                         file_type = 'screenshot' if is_image else ('voice message' if is_voice else 'file')
-                        message_content = f"Sent {file_type}: {transfer.filename} ({size_mb} MB)"
+                        message_content = file_text or f"Sent {file_type}: {transfer.filename} ({size_mb} MB)"
                         # We sent it, so we are the author of this note. Stamped
                         # here rather than left to the default so the record
                         # reads the same as any other message we wrote.
@@ -141,6 +175,7 @@ class FileCompleteHandler(MessageHandler):
                             "user", message_content, [attachment],
                             timestamp=datetime.now(timezone.utc).isoformat(),
                             sender_node_id=self.service.p2p_manager.node_id,
+                            message_id=message_id,
                         )
                         self.logger.debug(f"Added sent {file_type} to conversation history: {transfer.filename}")
                 else:
@@ -152,9 +187,38 @@ class FileCompleteHandler(MessageHandler):
                 conversation_monitor = self.service._get_or_create_conversation_monitor(sender_node_id)
                 if conversation_monitor:
                     file_type = 'screenshot' if is_image else ('voice message' if is_voice else 'file')
-                    message_content = f"Sent {file_type}: {transfer.filename} ({size_mb} MB)"
-                    conversation_monitor.add_message("user", message_content, [attachment])
+                    message_content = file_text or f"Sent {file_type}: {transfer.filename} ({size_mb} MB)"
+                    if own_description:
+                        # The record carries the id the description names, the one
+                        # the broadcast above carried too.
+                        conversation_monitor.add_message(
+                            "user", message_content, [attachment],
+                            timestamp=datetime.now(timezone.utc).isoformat(),
+                            sender_node_id=self.service.p2p_manager.node_id,
+                            message_id=message_id,
+                        )
+                    else:
+                        conversation_monitor.add_message(
+                            "user", message_content, [attachment],
+                            timestamp=datetime.now(timezone.utc).isoformat(),
+                            sender_node_id=self.service.p2p_manager.node_id,
+                        )
                     self.logger.debug(f"Added sent {file_type} to conversation history: {transfer.filename}")
+
+            # Where this node's file lay when it was sent, so its own record
+            # finds it again when it comes back from a peer naming the peer's
+            # disk (card A-SYNCED-ATTACHMENT-PATH-CAN-MAKE-THIS-NODE-SERVE-ANY-
+            # FILE-ON-ITS-DISK, option B, Mike #364). A one-to-one file is sent
+            # from where it lies, outside the chat's `files` folder. A
+            # screenshot that is not kept is about to be deleted: nothing to note.
+            # In a worker thread (the note stats every file it remembers), and
+            # after the record and the broadcast, which keep their order.
+            if not (is_image and transfer.save_to_disk is False):
+                import asyncio
+                await asyncio.to_thread(
+                    remember_sent_file, transfer.group_id or sender_node_id, transfer.file_path,
+                    size_bytes=transfer.size_bytes, file_hash=transfer.hash,
+                    transfer_id=transfer_id)
 
             # Auto-transcribe if sender_transcribes enabled (v0.13.2+)
             if is_voice:
@@ -187,3 +251,20 @@ class FileCompleteHandler(MessageHandler):
         self.logger.debug(f"FILE_COMPLETE processed, transfer marked as completed: {transfer.filename}")
 
         return None
+
+    def _sender_record_exists(self, transfer) -> bool:
+        """Whether this node's group history already holds its own record of the file.
+
+        Found by the message id the file was offered under, as the receive side
+        finds the author's record (`find_file_record`). False when the transfer
+        carries no id or the monitor cannot say.
+        """
+        if not transfer.message_id:
+            return False
+        monitor = self.service._get_or_create_conversation_monitor(transfer.group_id)
+        finder = getattr(monitor, "find_file_record", None)
+        if not callable(finder):
+            return False
+        found = finder(self.service.p2p_manager.node_id, transfer.filename,
+                       transfer.size_bytes, transfer.hash, message_id=transfer.message_id)
+        return isinstance(found, dict)

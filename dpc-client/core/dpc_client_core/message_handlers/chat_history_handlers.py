@@ -3,6 +3,8 @@
 from typing import Dict, Any, Optional, Set, Tuple
 from . import MessageHandler
 from .group_access import may_share_group, refuse_group_access
+from .. import rejected_records
+from ..author_kind import merge_stamp_for
 
 
 class HistoryRequestRegistry:
@@ -29,6 +31,10 @@ class HistoryRequestRegistry:
             return False
         self._outstanding.discard(key)
         return True
+
+    def is_outstanding(self, peer_node_id: str, conversation_id: str, request_id: str) -> bool:
+        """Whether this question is still waiting for its answer. Consumes nothing."""
+        return (peer_node_id, conversation_id, request_id) in self._outstanding
 
     def claim_any(self, peer_node_id: str, conversation_id: str) -> bool:
         """Consume any outstanding question to this peer about this conversation.
@@ -151,9 +157,38 @@ class ChatHistoryResponseHandler(MessageHandler):
         conversation_id = payload.get("conversation_id")
         request_id = payload.get("request_id")
         messages = payload.get("messages", [])
-        total_count = payload.get("total_count", 0)
+        total_count = payload.get("total_count")
 
-        self.logger.info(f"Received {total_count} messages from {sender_node_id} for {conversation_id} (request_id: {request_id})")
+        # `total_count` is set by RequestChatHistoryHandler's export path but
+        # not by the new-member history push (service.py), so logging that
+        # field prints "Received 0 messages" for a 45-record push. The real
+        # length of `messages` is always accurate; total_count is appended
+        # only when the sender provided it and it disagrees, since that
+        # disagreement is itself worth knowing.
+        if total_count is not None and total_count != len(messages):
+            self.logger.info(
+                f"Received {len(messages)} messages from {sender_node_id} for {conversation_id} "
+                f"(total_count {total_count}) (request_id: {request_id})"
+            )
+        else:
+            self.logger.info(f"Received {len(messages)} messages from {sender_node_id} for {conversation_id} (request_id: {request_id})")
+
+        # A group answer reaches this handler only by claiming a question this
+        # node put as a GROUP_HISTORY_REQUEST (group_handler.py notes those in
+        # the same registry; REQUEST_CHAT_HISTORY is only ever sent for a 1:1
+        # chat), so the sender was a member when asked and may have left the
+        # roster since. Same rule and same order as GROUP_HISTORY_RESPONSE:
+        # checked before the claim and before any monitor or folder exists,
+        # and dropped rather than refused out loud, since it is an answer.
+        is_group = bool(conversation_id) and conversation_id.startswith("group-")
+        if is_group and not may_share_group(self.service.group_manager, conversation_id,
+                                            sender_node_id):
+            self.logger.warning(
+                "Discarding chat history from %s for group %s: "
+                "unknown group or sender is not a member",
+                sender_node_id[:20], conversation_id,
+            )
+            return None
 
         # This handler replaces the whole local history, so an answer is only
         # worth that much if we asked the question. Unclaimed, it lets any
@@ -177,8 +212,33 @@ class ChatHistoryResponseHandler(MessageHandler):
             self.logger.warning(f"No conversation monitor found for {monitor_key} - cannot import history")
             return None
 
-        # Import history into conversation monitor
-        conversation_monitor.import_history(messages)
+        # A group history is shared by several authors, so an answer adds to
+        # ours; replacing it would erase whatever the answering node lacks.
+        if monitor_key.startswith("group-") and hasattr(conversation_monitor, "merge_history"):
+            # The sender is a member and the one that handed the batch over:
+            # a refusal kept on this route names it, as the group route does.
+            # And a bridge's post is stamped with its writer's kind here too,
+            # from the group's registrations: without the callback it read
+            # "agent" on this route and "external agent" on the other.
+            group = self.service.group_manager.get_group(monitor_key)
+            added = conversation_monitor.merge_history(
+                messages, transport_node_id=sender_node_id,
+                author_kind_of=merge_stamp_for(group))
+            self.logger.info(f"Merged {added} new messages into {monitor_key} from {len(messages)} received")
+            # The chat's red rows, one event per record this merge refused and
+            # kept, exactly as GroupHistoryResponseHandler sends them.
+            for entry in getattr(conversation_monitor, "last_merge_recorded", None) or []:
+                await self.service.local_api.broadcast_event(rejected_records.UI_EVENT, entry)
+        else:
+            # The sender is the other end of the 1:1 by construction, and it is
+            # the node that handed the batch over: a refusal kept on this route
+            # names it, as the group routes do. The event name stays
+            # `group_record_rejected`: it is the wire name the UI listens for.
+            conversation_monitor.import_history(messages, transport_node_id=sender_node_id)
+            # The chat's red rows, one event per record this import refused and
+            # kept, exactly as the group branch sends them.
+            for entry in getattr(conversation_monitor, "last_import_recorded", None) or []:
+                await self.service.local_api.broadcast_event(rejected_records.UI_EVENT, entry)
 
         # Broadcast to UI for display
         await self.service.local_api.broadcast_event("history_restored", {

@@ -7,6 +7,8 @@ must leave these passing unchanged.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from dpc_client_core.dpc_agent.hooks import (
@@ -109,6 +111,175 @@ class TestResearchLimitGuard:
             assert await g.after_llm_call(empty_ctx) is None
 
 
+_DOC_OK = json.dumps({"pages_with_text": 1})  # read_document answer with a page read
+
+
+class _Rounds:
+    """Drive ResearchLimitGuard the way run_llm_loop does: AFTER_LLM_CALL of
+    round N sees round N's calls but round N-1's results."""
+
+    def __init__(self, guard):
+        self.g = guard
+        self.prev_results: list = []
+
+    async def silent(self, name, args, output):
+        ctx = make_ctx(
+            last_response_has_text=False,
+            tool_calls_this_turn=1,
+            recent_tool_args=[{"name": name, "args": args}],
+            recent_tool_results=self.prev_results,
+        )
+        verdict = await self.g.after_llm_call(ctx)
+        self.prev_results = [{"name": name, "output": output}]
+        return verdict
+
+    async def text(self):
+        ctx = make_ctx(
+            last_response_has_text=True,
+            tool_calls_this_turn=0,
+            recent_tool_args=[],
+            recent_tool_results=self.prev_results,
+        )
+        return await self.g.after_llm_call(ctx)
+
+
+class TestResearchLimitGuardProgress:
+    @pytest.mark.asyncio
+    async def test_paging_a_document_does_not_trip(self):
+        r = _Rounds(ResearchLimitGuard())
+        for page in range(1, 31):
+            v = await r.silent(
+                "read_document", {"path": "a.pdf", "pages": str(page)}, _DOC_OK
+            )
+            assert v is None, f"tripped at page {page}"
+
+    @pytest.mark.asyncio
+    async def test_same_page_repeated_trips(self):
+        r = _Rounds(ResearchLimitGuard())
+        verdicts = [
+            await r.silent("read_document", {"path": "a.pdf", "pages": "1"}, _DOC_OK)
+            for _ in range(16)  # the first read of page 1 was new ground
+        ]
+        assert verdicts[-1] == HookAction.STOP_LOOP
+        assert all(v is None for v in verdicts[:-1])
+
+    @pytest.mark.asyncio
+    async def test_error_results_trip(self):
+        r = _Rounds(ResearchLimitGuard())
+        verdicts = [
+            await r.silent(
+                "browse_page", {"url": f"https://x.test/{i}"}, "⚠️ 403 refused"
+            )
+            for i in range(15)
+        ]
+        assert verdicts[-1] == HookAction.STOP_LOOP
+
+    @pytest.mark.asyncio
+    async def test_progress_then_no_progress_trips_after_fifteen(self):
+        r = _Rounds(ResearchLimitGuard())
+        for page in range(1, 11):
+            assert await r.silent(
+                "read_document", {"path": "a.pdf", "pages": str(page)}, _DOC_OK
+            ) is None
+        verdicts = [
+            await r.silent("read_document", {"path": "a.pdf", "pages": "10"}, _DOC_OK)
+            for _ in range(16)
+        ]
+        # The first repeat is settled against page 10's fresh result, so the
+        # counter starts over there: 15 no-progress rounds after that.
+        assert verdicts.index(HookAction.STOP_LOOP) == 14
+
+    @pytest.mark.asyncio
+    async def test_absolute_ceiling_trips_even_with_progress(self):
+        r = _Rounds(ResearchLimitGuard())
+        verdict = None
+        for page in range(1, 100):
+            verdict = await r.silent(
+                "read_document", {"path": "a.pdf", "pages": str(page)}, _DOC_OK
+            )
+            if verdict is not None:
+                break
+        assert verdict == HookAction.STOP_LOOP
+        assert page == 60
+        assert "60 rounds" in r.g.stop_message()
+
+    @pytest.mark.asyncio
+    async def test_text_round_resets_both_counters(self):
+        r = _Rounds(ResearchLimitGuard(max_consecutive=3, max_silent_total=5))
+        for _ in range(2):
+            await r.silent("read_document", {"path": "a.pdf", "pages": "1"}, _DOC_OK)
+        await r.text()
+        for _ in range(2):
+            assert await r.silent(
+                "read_document", {"path": "b.pdf", "pages": "1"}, "⚠️ no"
+            ) is None
+
+    @pytest.mark.asyncio
+    async def test_snapshot_progress_only_when_output_changes(self):
+        r = _Rounds(ResearchLimitGuard(max_consecutive=3))
+        for i in range(10):
+            assert await r.silent("browser_snapshot", {}, f"page {i}") is None
+        verdicts = [await r.silent("browser_snapshot", {}, "same") for _ in range(5)]
+        assert HookAction.STOP_LOOP in verdicts
+
+    @pytest.mark.asyncio
+    async def test_all_failed_read_document_rounds_trip(self):
+        # The envelope is JSON, not a warning string, but pages_with_text is 0.
+        failed = json.dumps({"pages_with_text": 0, "pages_read": [1]})
+        r = _Rounds(ResearchLimitGuard())
+        verdicts = [
+            await r.silent("read_document", {"path": "a.pdf", "pages": str(i)}, failed)
+            for i in range(1, 17)
+        ]
+        assert verdicts[-1] == HookAction.STOP_LOOP
+
+    @pytest.mark.asyncio
+    async def test_read_document_without_the_field_or_unparseable_is_not_progress(self):
+        for out in ('{"per_page": []}', "not json at all"):
+            r = _Rounds(ResearchLimitGuard())
+            verdicts = [
+                await r.silent("read_document", {"path": "a.pdf", "pages": str(i)}, out)
+                for i in range(1, 17)
+            ]
+            assert verdicts[-1] == HookAction.STOP_LOOP
+
+    @pytest.mark.asyncio
+    async def test_read_document_with_pages_with_text_is_progress(self):
+        ok = json.dumps({"pages_with_text": 3})
+        r = _Rounds(ResearchLimitGuard())
+        for i in range(1, 31):
+            assert await r.silent(
+                "read_document", {"path": "a.pdf", "pages": str(i)}, ok
+            ) is None
+
+    @pytest.mark.asyncio
+    async def test_exploration_tools_progress_on_new_args_only(self):
+        r = _Rounds(ResearchLimitGuard(max_consecutive=3))
+        for i in range(10):
+            assert await r.silent("search_files", {"pattern": f"p{i}"}, "hits") is None
+        verdicts = [
+            await r.silent("search_files", {"pattern": "p9"}, "hits") for _ in range(5)
+        ]
+        assert HookAction.STOP_LOOP in verdicts
+
+    @pytest.mark.asyncio
+    async def test_run_shell_is_never_progress(self):
+        r = _Rounds(ResearchLimitGuard(max_consecutive=3))
+        verdicts = [
+            await r.silent("run_shell", {"command": f"echo {i}"}, "ok") for i in range(5)
+        ]
+        assert HookAction.STOP_LOOP in verdicts
+
+    @pytest.mark.asyncio
+    async def test_url_keyed_ignores_size_preset(self):
+        r = _Rounds(ResearchLimitGuard(max_consecutive=3))
+        v = [
+            await r.silent("browse_page", {"url": "https://x.test", "size": s}, "ok")
+            for s in ("s", "m", "l", "f", "s")
+        ]
+        assert HookAction.STOP_LOOP in v
+
+
 class TestLoopGuard:
     @pytest.mark.asyncio
     async def test_same_fingerprint_fires_at_max(self):
@@ -174,6 +345,27 @@ class TestBudgetLimitGuard:
         # Non-positive budget is treated the same as None — disabled.
         g = BudgetLimitGuard(budget_remaining_usd=0.0, max_fraction=0.5)
         assert await g.between_rounds(make_ctx(accumulated_cost_usd=0.1)) is None
+
+
+class TestBudgetLimitGuardSpeaksInDollars:
+    """Both numbers are dollars (`accumulated_cost_usd`, `budget_usd`), printed as whole tokens: a
+    task at $0.60 of $1.00 read `0 tokens (>50% of budget 1 tokens)`."""
+
+    @pytest.mark.asyncio
+    async def test_the_stop_message(self):
+        g = BudgetLimitGuard(budget_remaining_usd=1.0, max_fraction=0.5)
+        await g.between_rounds(make_ctx(accumulated_cost_usd=0.6))
+        assert g.stop_message() == (
+            "[BUDGET_LIMIT] Task spent $0.6000 (>50% of its budget of $1.0000). Give your final response now."
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_log_line(self, caplog):
+        g = BudgetLimitGuard(budget_remaining_usd=1.0, max_fraction=0.5)
+        with caplog.at_level("WARNING"):
+            await g.between_rounds(make_ctx(accumulated_cost_usd=0.6))
+        assert "BudgetLimitGuard: $0.6000 exceeded 50% of the budget of $1.0000" in caplog.text
+        assert "tokens" not in caplog.text
 
 
 class TestRegistryIntegration:

@@ -1,9 +1,37 @@
 # dpc-client/core/run_service.py
 
+import sys as _sys
+if "--dpc-model-child" in _sys.argv[1:]:
+    from dpc_client_core.model_child.worker import maybe_run_model_child
+    maybe_run_model_child(_sys.argv[1:])
+
 import asyncio
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+
+
+def _default_omp_threads() -> str:
+    # Physical-core proxy capped at 16: preserves full PyTorch CPU bge-m3 speed
+    # while bounding OpenMP thread pools on high-core hosts.
+    return str(min(16, max(1, (os.cpu_count() or 4) // 2)))
+
+
+def configure_native_thread_limits(env=None) -> dict[str, str]:
+    """Set conservative native BLAS/OMP/tokenizer thread limits before imports."""
+    target = os.environ if env is None else env
+    defaults = {
+        "OPENBLAS_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": _default_omp_threads(),
+        "TOKENIZERS_PARALLELISM": "false",
+    }
+    for key, val in defaults.items():
+        target.setdefault(key, val)
+    return {key: target[key] for key in defaults}
+
+
+configure_native_thread_limits()
 
 # HF fast-transfer guard — must run BEFORE any import that pulls in
 # huggingface_hub. The env var is read at huggingface_hub import time, not at
@@ -21,6 +49,20 @@ if os.environ.get("HF_HUB_ENABLE_HF_TRANSFER") == "1":
             "[startup] Disabled HF_HUB_ENABLE_HF_TRANSFER "
             "(hf_transfer package not installed)"
         )
+
+# The safetensors auto-conversion thread downloads a second, unused copy of
+# weights for repos that ship only pytorch_model.bin (bge-m3: +2.27 GB).
+# memory.py sets this before its own load; this covers any other
+# from_pretrained in the process. Read at call time, so unlike the blocks
+# around it, its position does not matter. Only the literal "true" works.
+if os.environ.get("DISABLE_SAFETENSORS_CONVERSION", "true") != "true":
+    # Logging not configured yet at this stage — use print.
+    print(
+        "[startup] DISABLE_SAFETENSORS_CONVERSION="
+        f"{os.environ['DISABLE_SAFETENSORS_CONVERSION']!r} does not disable the "
+        'safetensors auto-conversion thread; only the literal "true" does'
+    )
+os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "true")
 
 # S144 — HF offline mode guard. Same constraint as the fast-transfer block
 # above: must run BEFORE any import that pulls in huggingface_hub, since
@@ -41,12 +83,15 @@ if os.environ.get("HF_HUB_ENABLE_HF_TRANSFER") == "1":
 # defense-in-depth where they exist (whisper_provider, token_count_manager).
 import configparser as _hf_configparser
 from pathlib import Path as _HFPath
-_hf_cfg = _hf_configparser.ConfigParser(inline_comment_prefixes=('#',))
-_hf_cfg_path = _HFPath.home() / ".dpc" / "config.ini"
+from dpc_protocol.paths import dpc_home as _hf_dpc_home
+from dpc_client_core.config_file import new_parser as _hf_new_parser
+from dpc_client_core.config_file import read_text as _hf_read_text
+_hf_cfg = _hf_new_parser()
+_hf_cfg_path = _hf_dpc_home() / "config.ini"
 if _hf_cfg_path.exists():
     try:
-        _hf_cfg.read(_hf_cfg_path, encoding="utf-8")
-    except _hf_configparser.Error:
+        _hf_cfg.read_string(_hf_read_text(_hf_cfg_path))
+    except (_hf_configparser.Error, UnicodeDecodeError):
         pass  # malformed config — proceed without the offline opt-in
 
 def _hf_required_models() -> set:
@@ -80,7 +125,7 @@ def _hf_required_models() -> set:
         pass
 
     # Agents may point memory at a different embedding model than the default.
-    agents_dir = _HFPath.home() / ".dpc" / "agents"
+    agents_dir = _hf_dpc_home() / "agents"
     if agents_dir.is_dir():
         for cfg in agents_dir.glob("*/config.json"):
             try:
@@ -100,7 +145,7 @@ def _hf_required_models() -> set:
     try:
         from dpc_client_core.managers.token_count_manager import TokenCountManager
 
-        providers_path = _HFPath.home() / ".dpc" / "providers.json"
+        providers_path = _hf_dpc_home() / "providers.json"
         providers = _hf_json.loads(providers_path.read_text(encoding="utf-8"))
         for entry in providers.get("providers", []):
             if entry.get("type") != "ollama":
@@ -118,7 +163,7 @@ def _hf_required_models() -> set:
     try:
         from dpc_client_core.dpc_agent.tools.transcribe import _WHISPER_PROVIDER_TYPE
 
-        providers_path = _HFPath.home() / ".dpc" / "providers.json"
+        providers_path = _hf_dpc_home() / "providers.json"
         providers = _hf_json.loads(providers_path.read_text(encoding="utf-8"))
 
         def _walk(node):
@@ -234,6 +279,8 @@ elif not _hf_offline_set:
         _hf_announce(f"HF cache check skipped ({_hf_exc}) — staying online")
 
 import argparse
+import ast
+import importlib.util
 import platform  # Import the platform module to check the OS
 import subprocess
 import sys
@@ -241,9 +288,15 @@ import re
 import traceback
 from pathlib import Path
 from dpc_client_core.service import CoreService
+from dpc_client_core.local_api import _redact_secrets_in_text
+from dpc_client_core.model_download_service import VOICE_MEMORY_COMMAND, voice_memory_installed
 from dpc_client_core.dpc_agent.loop import shutdown_shared_executor
 from dpc_client_core.__version__ import __version__
-from dpc_client_core import single_instance
+from dpc_client_core import ai_chats, single_instance
+from dpc_client_core.console_guard import start_console_guard
+from dpc_client_core.job_object import enter_kill_on_close_job
+from dpc_client_core.process_registry import start_persistent as start_process_registry
+from dpc_client_core.process_registry import start_resource_sampler
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +365,31 @@ class Base64TruncatingFilter(logging.Filter):
         return True
 
 
+class _SecretRedactingFilter(logging.Filter):
+    """Redacts secret-shaped values from every record a handler writes.
+
+    The backstop behind the call sites that redact for themselves: a library
+    logging a Telegram API URL, an exception text quoting a token. The message
+    is formatted here, so the args are dropped; a traceback is formatted here
+    too, because its text is where an exception's message lands.
+    """
+
+    def filter(self, record):
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True  # the handler reports a broken record to stderr, not to the file
+        record.msg = _redact_secrets_in_text(message)
+        record.args = None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = _redact_secrets_in_text(record.exc_text)
+        if record.stack_info:
+            record.stack_info = _redact_secrets_in_text(record.stack_info)
+        return True
+
+
 def setup_logging(settings):
     """Configure logging based on settings."""
     # Create log directory
@@ -337,6 +415,9 @@ def setup_logging(settings):
         '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
     ))
     file_handler.addFilter(base64_filter)  # Add base64 truncating filter
+    # Last, so it sees the message as written. Agents read this file through run_shell.
+    secret_filter = _SecretRedactingFilter()
+    file_handler.addFilter(secret_filter)
     root_logger.addHandler(file_handler)
 
     # Console handler (optional)
@@ -347,6 +428,7 @@ def setup_logging(settings):
             '%(levelname)-8s %(message)s'
         ))
         console_handler.addFilter(base64_filter)  # Add base64 truncating filter
+        console_handler.addFilter(secret_filter)
         root_logger.addHandler(console_handler)
 
     # Quiet noisy third-party loggers (see QUIET_THIRD_PARTY_LOGGERS above),
@@ -370,6 +452,7 @@ def setup_logging(settings):
     ui_file_handler.setFormatter(logging.Formatter(
         '%(asctime)s - %(levelname)s - %(message)s'
     ))
+    ui_file_handler.addFilter(secret_filter)
     ui_logger = logging.getLogger("dpc_ui")
     ui_logger.setLevel(logging.DEBUG)
     ui_logger.addHandler(ui_file_handler)
@@ -387,29 +470,83 @@ def setup_logging(settings):
         logger.info(_HF_STARTUP_NOTE)
 
 
+_VOICE_MEMORY_COMMAND = VOICE_MEMORY_COMMAND
+
+
+def _warn_if_voice_memory_missing():
+    """One WARNING when the optional `voice-memory` extra is not installed.
+
+    The stack (torch, transformers, sentence-transformers, faiss, librosa)
+    carries local Whisper transcription and agent memory search; the service
+    starts without it and those two features say what is missing. The command
+    needs `uv`, which a packaged app may not ship: there the extra is added
+    from a source checkout, or the features stay off. Called once logging exists.
+    """
+    if not voice_memory_installed():
+        logger.warning(
+            "The voice-memory extra is not installed: local voice transcription "
+            "(Whisper) and agent memory search (bge-m3) are unavailable. "
+            "From dpc-client/core run: %s (needs uv; --inexact keeps the other "
+            "extras)",
+            _VOICE_MEMORY_COMMAND,
+        )
+
+
+def _torch_build_has_gpu_backend() -> bool | None:
+    """Return whether installed torch has a GPU build without importing torch."""
+    if "torch" in sys.modules:
+        return bool(sys.modules["torch"].cuda.is_available())
+    spec = importlib.util.find_spec("torch")
+    if spec is None or not spec.origin:
+        return None
+    version_file = Path(spec.origin).parent / "version.py"
+    try:
+        tree = ast.parse(version_file.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+            value_node = node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+            value_node = node.value
+        else:
+            continue
+        if not isinstance(value_node, ast.Constant):
+            continue
+        val = value_node.value
+        if isinstance(val, str) and bool(val.strip()):
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id in ("cuda", "hip", "rocm"):
+                    return True
+    return False
+
+
 def dependency_setup():
     """Check GPU/torch status at startup (ADR-012).
 
     CUDA/ROCm torch is configured via platform markers in pyproject.toml
     [tool.uv.sources]. This function only verifies the result and warns
-    if there's a mismatch.
+    if there's a mismatch; with torch absent (the `voice-memory` extra not
+    installed) there is nothing to verify.
     """
+    has_gpu_torch = _torch_build_has_gpu_backend()
+    if has_gpu_torch is None or has_gpu_torch is True:
+        return
     try:
-        import torch
-        if torch.cuda.is_available():
-            return
-        try:
-            result = subprocess.run(
-                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-                capture_output=True, text=True, timeout=5
-            )
-            if result.returncode == 0:
-                gpu_name = result.stdout.strip()
-                print(f"\n[DPC] NVIDIA GPU detected ({gpu_name}) but torch lacks CUDA.")
-                print("[DPC] Try: rm -rf .venv && uv sync\n")
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            pass
-    except ImportError:
+        from dpc_client_core.dpc_agent.tools.process import run_probe
+
+        result = run_probe(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            launcher="device_probe", text=True, timeout=5
+        )
+        if result.returncode == 0:
+            gpu_name = result.stdout.strip()
+            print(f"\n[DPC] NVIDIA GPU detected ({gpu_name}) but torch lacks CUDA.")
+            print("[DPC] The torch build comes from the cu128 index in pyproject.toml; "
+                  "check `uv sync --dry-run` before re-syncing, a bare sync drops the extras.\n")
+    except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
 
 
@@ -437,6 +574,17 @@ async def main():
     """Main entrypoint to start and run the Core Service."""
     args = _parse_args()
 
+    # First, before dependency_setup (it spawns nvidia-smi) and before anything
+    # else can: every process this one starts from here on is born inside the
+    # job and ends with the backend, however the backend ends (ADR-046, point 1).
+    # Logging does not exist yet, so the outcome is written right after it does.
+    job_outcome = enter_kill_on_close_job()
+
+    # Then the process registry: read what the last run left and kill what of it
+    # still runs, before this run's first spawn (ADR-046 point 6). Logging does
+    # not exist yet either, so the sweep's lines are written below, like the job's.
+    sweep_outcome = start_process_registry()
+
     # GPU status check (ADR-012)
     dependency_setup()
 
@@ -444,6 +592,15 @@ async def main():
 
     # Setup logging infrastructure before service starts
     setup_logging(service.settings)
+    _warn_if_voice_memory_missing()
+    job_outcome.log()
+    sweep_outcome.log()
+    # After logging, so its one-time warnings reach the file (ADR-046 point 3).
+    start_resource_sampler()
+
+    # Right after logging, so its lines reach the file: a console left in raw
+    # mode by a killed child swallows Ctrl+C, and the guard puts it back.
+    console_guard = start_console_guard()
 
     # --- THE CORE FIX: Cross-platform shutdown logic ---
 
@@ -529,6 +686,8 @@ async def main():
             )
         except Exception as e:
             logger.warning("Default executor did not shut down cleanly: %s", e)
+        if console_guard is not None:
+            console_guard.stop()
         # Named before the loop closes: after this point a stuck overlapped
         # op parks the process inside IocpProactor.close and nothing else
         # reaches the log.
@@ -814,6 +973,9 @@ def _install_shutdown_diagnostics():
 
 
 if __name__ == "__main__":
+    # Before the lock below: writing its pid file is the first thing that creates
+    # ~/.dpc, and after that nothing can tell a deleted directory from an old one.
+    ai_chats.note_fresh_install()
     try:
         single_instance.acquire()  # exits if another backend is already running
         _install_shutdown_diagnostics()

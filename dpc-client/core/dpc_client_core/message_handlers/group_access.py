@@ -41,6 +41,41 @@ def may_share_group(group_manager, group_id: Optional[str], sender_node_id: str)
     return sender_node_id in getattr(group, "members", ())
 
 
+def off_the_roster(group, *node_ids) -> Optional[str]:
+    """The first of `node_ids` that is not on `group`'s `members`, else None.
+
+    The receive side of the rule `posting_refusal` states for sending: what a
+    node puts into a group (a post, a file, a transcription, a record handed
+    over by history sync) is a member's, judged against our CURRENT roster.
+    An empty id names nobody and is skipped: a record that names no author
+    cannot be judged by the roster, and is left to the checks that judge it.
+    """
+    members = getattr(group, "members", None) or ()
+    return next((n for n in node_ids if n and n not in members), None)
+
+
+def posting_refusal(group, node_id: str, refused_by=()) -> Optional[str]:
+    """Why `node_id` may not post into `group`, or None when it may.
+
+    Only `members` lets a node post; `agents[node]` survives a removal on
+    purpose (a re-add needs it) and grants nothing. `refused_by` holds the
+    (peer, group) pairs that answered `not_a_member`; only the creator's
+    counts, because the roster is the creator's (ADR-038 part 1) and another
+    member may answer from a stale copy. History is never touched.
+    """
+    if group is None:
+        return "this node does not hold that group"
+    group_id = getattr(group, "group_id", None)
+    if node_id not in (getattr(group, "members", None) or ()):
+        return (f"this node is not on the roster of group {group_id}: it was removed, so it "
+                f"cannot post there (its history here is kept)")
+    creator = getattr(group, "created_by", "") or ""
+    if creator and creator != node_id and (creator, group_id) in (refused_by or ()):
+        return (f"the creator of group {group_id} answered {REASON}: this node was removed, so it "
+                f"cannot post there (its history here is kept)")
+    return None
+
+
 async def refuse_group_access(
     p2p_manager,
     sender_node_id: str,

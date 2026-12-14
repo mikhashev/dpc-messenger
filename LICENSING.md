@@ -407,6 +407,20 @@ Contact: legoogmiha@gmail.com
 
 ---
 
+## Third-party code
+
+Code taken from other projects keeps its licence and its notices in the files it came into.
+
+No entries are listed here at present.
+
+## Ideas followed, not code taken
+
+**Ruach Studio** (Viktor Zhuromskyy, https://github.com/igrbible/Ruach_Studio). DPC's music player follows ideas from Ruach Studio (its cover chain, Match sections, the level a recording is transcribed at, a score's parts and a bar's seconds) and reimplements them as DPC's own code, written from a description of the behaviour, with no code copied. Mike (owner) decided this on 2026-11-26. The earlier port of `dpc-client/core/dpc_client_core/music/cover_score.py` (2026-11-26, up to the rewrite) carried Ruach's AGPL-3.0-or-later notice and attribution; the current file is DPC's own code and does not. There is no credit in the UI or the README, by Mike's decision of 2026-11-26. No right to the names «Ruach Studio» / «Руах Студия» or its logo is taken.
+
+**Model weights** keep their own licences (YuE2 and SheetSage2 are CC BY-NC 4.0) and are downloaded at run time, never bundled.
+
+---
+
 ## License Compatibility
 
 ### Can combine with:
