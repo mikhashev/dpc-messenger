@@ -7,6 +7,7 @@ exhaustion/swap-off/error, and stops cleanly without reloading Strata on user St
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -312,10 +313,12 @@ async def test_stop_while_waiting_in_card_queue_for_compaction_ends_stopped_with
         nonlocal held_slot
         # Round 9 is the last round before compaction runs in round 10. Enter an extra
         # slot on `a` so compaction's swap must wait in `_CARD_QUEUE` (`_in_line() == [B]`).
-        held_slot = a.call_slot()
-        await held_slot.__aenter__()
+        slot = a.call_slot()
+        await slot.__aenter__()
+        held_slot = slot
 
     turn_engine.before_round[9] = hold_card_after_round_9
+    started = time.monotonic()
     turn = asyncio.ensure_future(
         asyncio.wait_for(
             agent.process("work", "chat", message_source="ui", stop_event=stop,
@@ -324,28 +327,43 @@ async def test_stop_while_waiting_in_card_queue_for_compaction_ends_stopped_with
         )
     )
     try:
-        await _until(lambda: _in_line() == [B])
-    except TimeoutError:
-        # Passes alone on Windows and Ubuntu, fails in a full Ubuntu CI run: say where the
-        # turn was, so the next failure names its state instead of a bare timeout.
-        pool = loop_mod._SHARED_EXECUTOR
-        raise AssertionError(
-            f"compaction's swap never queued: turn round={turn_engine.round}, "
-            f"in line={_in_line()}, holds={ {k: len(v) for k, v in base_mod._CARD_HOLDS.items()} }, "
-            f"tool calls waiting for a pool worker={pool._queue.qsize() if pool else 'no pool'}, "
-            f"turn done={turn.done()}"
-        ) from None
+        try:
+            # 9 tool rounds precede compaction in round 10, and each tool call runs
+            # `gc.collect()` synchronously on the event loop (~1.2-1.5 s in a large CI
+            # process), which overflows `_until`'s 10 s default. Match the 30 s budget
+            # of `turn` and the other multi-round tests in this file.
+            await _until(lambda: _in_line() == [B], timeout=30.0)
+        except TimeoutError:
+            # Elapsed time, not the pool queue: a queued call at the moment of the timeout
+            # read as a starved pool once, while the turn was only slow.
+            raise AssertionError(
+                f"compaction's swap never queued: turn round={turn_engine.round}, "
+                f"in line={_in_line()}, holds={ {k: len(v) for k, v in base_mod._CARD_HOLDS.items()} }, "
+                f"elapsed={time.monotonic() - started:.1f}s, "
+                f"turn done={turn.done()}"
+            ) from None
 
-    stop.set()
-    leave_card_queue("chat")
-    answer = await turn
+        stop.set()
+        leave_card_queue("chat")
+        answer = await turn
 
-    assert agent._last_trace.get("turn_end") == "stopped" and "Stopped by user" in answer
-    assert swaps == []
-    assert compactor.completed == 0
-    assert not any("Compaction failed" in m for m in progress)
-    await held_slot.__aexit__(None, None, None)
-    _untouched(a)
+        assert agent._last_trace.get("turn_end") == "stopped" and "Stopped by user" in answer
+        assert swaps == []
+        assert compactor.completed == 0
+        assert not any("Compaction failed" in m for m in progress)
+        if held_slot is not None:
+            slot, held_slot = held_slot, None
+            await slot.__aexit__(None, None, None)
+        _untouched(a)
+    finally:
+        if not turn.done():
+            stop.set()
+            leave_card_queue("chat")
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+        if held_slot is not None:
+            slot, held_slot = held_slot, None
+            await slot.__aexit__(None, None, None)
 
 
 @pytest.mark.asyncio
