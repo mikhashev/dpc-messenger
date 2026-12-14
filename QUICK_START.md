@@ -140,6 +140,10 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 # The system libraries Tauri 2 builds the desktop window against (WebKitGTK and the rest):
 sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
   libayatana-appindicator3-dev librsvg2-dev
+# The media plugins WebKitGTK plays voice messages and music through in the window. Without
+# them the terminal prints "WebKit wasn't able to find a WebVTT encoder" and "GStreamer element
+# fakevideosink not found". A backend-only node needs none of them.
+sudo apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-pulseaudio
 ```
 
 The UI needs Node 20 or newer (`node --version`). Ubuntu 24.04's own `nodejs` package is
