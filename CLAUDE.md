@@ -189,8 +189,9 @@ approving.
 git config core.hooksPath tools/git-hooks
 ```
 
-The hook **refuses a commit message containing Cyrillic** and **warns when a teammate's name
-stands beside a quotation**: a commit message is public and permanent, a chat line is
+The hook **refuses a commit message containing Cyrillic** or **a bare `#N`** (GitHub links it to
+issue N of the public repository; a team chat number is written `team chat N`, a real issue
+`issue #N`, `PR #N` or `Fixes #N`), and **warns when a teammate's name stands beside a quotation**: a commit message is public and permanent, a chat line is
 neither. Write the reason in English and attribute the decision — «Mike's call, 2026-08-28» —
 rather than transcribing the sentence.
 
