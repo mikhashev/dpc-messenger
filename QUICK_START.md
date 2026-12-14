@@ -513,6 +513,9 @@ uv sync --extra pdf --inexact
 > (on Windows the running backend holds its packages' files open): then stop DPC and
 > run the command yourself. An install that was cut off is not taken for an installed
 > extra: it is offered again, and a failed one leaves the notice with Install and the command.
+> A cut install holds back only its own extra (`graph-ner` carries the `voice-memory` stack,
+> so a cut `voice-memory` holds back both); after a repair from the terminal, the next
+> **Install…** finds nothing to do and answers that the extra is installed, without a dialog.
 
 `--inexact` tells uv to leave alone anything it was not asked about, so the
 extras already installed survive. Measured on the developer machine: the same

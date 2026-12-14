@@ -79,7 +79,7 @@ An agent's own name is excluded when matching mentions in its own message, preve
 An agent's message arriving from another node wakes a named agent here only at `mention_depth` 0, and the reply it starts carries 1, so it wakes nobody on another node (depth 1, [specs/dptp_v1.md §4.3](../specs/dptp_v1.md#43-agent-mentions-across-nodes)). The same code stripping and own-name rules apply on receipt, and a peer's `@AgentName` wakes whichever of this node's listed agents it names (`group_agents_to_wake`, shared with the send path); `@all` from a peer is narrower, as above.
 
 ### Per-group serialization
-Agents in the same group run **sequentially** (one `asyncio.Lock` per `group_id`), so concurrent invocations don't clobber each other's progress or pile LLM load on one group. Different groups still run agents in parallel.
+Agents in the same group run **sequentially**: each turn waits in the room's `RunGate` (one per `group_id`, `service._invoke_agent_in_group_serialized`), so concurrent invocations don't clobber each other's progress or pile LLM load on one group. A mention in a peer's post goes through the same door as one written on this node, so a post that names several agents runs them one after another, and a Stop pressed in the room takes the waiting ones out of line. Different groups still run agents in parallel.
 
 ### Agent context tracking
 The backend tracks each agent's real prompt size per group (prompt tokens, context-window limit, timestamp, display name). The UI token counter shows the worst agent's percentage of its **own** window, attributed by name (see TOKEN-COUNTER-AGENT-ATTRIBUTION).

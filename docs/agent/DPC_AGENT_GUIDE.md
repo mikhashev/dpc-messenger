@@ -151,6 +151,10 @@ result = await service.list_agents()
 
 4. Click **Save** (creates custom profile for agent)
 
+While the node's "Enable DPC Agent" switch (`dpc_agent.enabled` in `privacy_rules.json`) is
+off, the panel shows no tools and no paths for any agent and says why: it shows what runs, and
+nothing runs.
+
 **Via Backend API:**
 ```python
 result = await service.update_agent_config(
