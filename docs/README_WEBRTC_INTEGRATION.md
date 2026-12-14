@@ -806,7 +806,7 @@ wscat -c "wss://hub.example.com/ws/signal?token=TOKEN"
 
 <div align="center">
 
-**[⬅️ Back to Main README](../README.md)** | **[📖 Quick Start](./QUICK_START.md)** | **[🚀 Setup Guide](./WEBRTC_SETUP_GUIDE.md)**
+**[⬅️ Back to Main README](../README.md)** | **[📖 Quick Start](../QUICK_START.md)** | **[🚀 Setup Guide](./WEBRTC_SETUP_GUIDE.md)**
 
 *Part of the D-PC Messenger project*
 

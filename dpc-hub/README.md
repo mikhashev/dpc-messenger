@@ -656,7 +656,7 @@ This component is licensed under **AGPL v3** — its full text is [LICENSE-AGPL]
 
 <div align="center">
 
-**[⬅️ Back to Main README](../README.md)** | **[📖 API Specification](../specs/hub_api_v1.md)** | **[🚀 Quick Start](../docs/QUICK_START.md)**
+**[⬅️ Back to Main README](../README.md)** | **[📖 API Specification](../specs/hub_api_v1.md)** | **[🚀 Quick Start](../QUICK_START.md)**
 
 *Part of the D-PC Messenger project*
 

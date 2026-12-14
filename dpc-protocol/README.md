@@ -48,7 +48,8 @@ pip install dpc-protocol
 ### Requirements
 
 - Python 3.12+
-- `cryptography` 46.0.3+
+- `cryptography` >=50.0.0,<51
+- `pyyaml` >=6.0,<7
 
 ---
 

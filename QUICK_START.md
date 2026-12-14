@@ -50,9 +50,11 @@ cd ../ui
 npm install
 ```
 
-> **NVIDIA GPU users:** `uv sync` installs a CUDA build of PyTorch. If
-> you have a very new card (Blackwell — RTX 50-series, RTX PRO 4500,
-> etc.) and later see a `sm_120 is not compatible` warning, see
+> **NVIDIA GPU users:** a plain `uv sync` installs no PyTorch. Local voice
+> transcription and agent memory search come with
+> `uv sync --extra voice-memory --inexact`, which installs a CUDA build of
+> PyTorch. If you have a very new card (Blackwell — RTX 50-series,
+> RTX PRO 4500, etc.) and later see a `sm_120 is not compatible` warning, see
 > [GPU acceleration](#gpu-acceleration) below for the one-line fix.
 
 ### Step 3: Run
@@ -619,7 +621,14 @@ the next step will be empty.
 
 1. In the sidebar, click **AI Providers**.
 2. Pick a provider type from the dropdown:
-   - **Ollama** — local models, no API key needed. Install
+   - **llama-server** (`llamacpp_server`) — local GGUF models, no API key
+     needed. DPC downloads its pinned llama.cpp build on first use and
+     starts and stops `llama-server` itself; the model file goes in the
+     Model files folder shown in this dialog (`~/.dpc/models` by default).
+   - **Strata** (`strata`) — a second local engine that DPC installs at
+     its pinned release and supervises the same way.
+   - **Ollama** — local models through your own Ollama install, no API key
+     needed. Install
      [Ollama](https://ollama.com) first, then pull a model
      (e.g. `ollama pull llama3`).
    - **Anthropic** — Claude models. Needs an Anthropic API key.

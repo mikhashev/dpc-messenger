@@ -949,7 +949,7 @@ For issues:
 
 <div align="center">
 
-**[⬅️ Back to Main README](../README.md)** | **[📖 Quick Start](./QUICK_START.md)** | **[🔧 Technical Overview](./README_WEBRTC_INTEGRATION.md)**
+**[⬅️ Back to Main README](../README.md)** | **[📖 Quick Start](../QUICK_START.md)** | **[🔧 Technical Overview](./README_WEBRTC_INTEGRATION.md)**
 
 *Part of the D-PC Messenger project*
 
