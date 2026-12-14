@@ -127,7 +127,13 @@ This software is provided 'AS IS' without warranty. Users are responsible for co
 
 ## Acknowledgments
 
-Built with [aiortc](https://github.com/aiortc/aiortc), [Tauri](https://tauri.app/), [FastAPI](https://fastapi.tiangolo.com/), [Ollama](https://ollama.ai/), [Ouroboros](https://github.com/razzant/ouroboros), [Memento-Skills](https://github.com/Memento-Teams/Memento-Skills), [sgr-agent-core](https://github.com/vamplabAI/sgr-agent-core).
+Built with:
+
+- **App:** [Tauri](https://tauri.app/), [Svelte](https://svelte.dev/), [FastAPI](https://fastapi.tiangolo.com/) (Hub), [aiortc](https://github.com/aiortc/aiortc) (WebRTC)
+- **Local inference:** [llama.cpp](https://github.com/ggml-org/llama.cpp), [Strata](https://github.com/Niko1221/Strata), [Ollama](https://ollama.ai/)
+- **Media:** [ComfyUI](https://github.com/Comfy-Org/ComfyUI), [Whisper](https://github.com/openai/whisper), [yue2.cpp](https://github.com/ServeurpersoCom/yue2.cpp), [acestep.cpp](https://github.com/ServeurpersoCom/acestep.cpp)
+- **Memory and retrieval:** [FAISS](https://github.com/facebookresearch/faiss), [BGE-M3](https://huggingface.co/BAAI/bge-m3), [GLiNER](https://github.com/urchade/GLiNER), [Grafeo](https://github.com/GrafeoDB/grafeo)
+- **Agent:** [Ouroboros](https://github.com/razzant/ouroboros), [Memento-Skills](https://github.com/Memento-Teams/Memento-Skills), [sgr-agent-core](https://github.com/vamplabAI/sgr-agent-core), [EvoLib](https://github.com/microsoft/EvoLib), [Camoufox](https://github.com/daijro/camoufox) with [Playwright](https://playwright.dev/)
 
 ---
 
