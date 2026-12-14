@@ -4,6 +4,8 @@ D-PC Messenger's group chat enables multi-participant communication with full fe
 
 Since v0.19.0 the model expanded substantially: **agents are first-class participants** (ADR-023), the LLM payload uses **per-reader role derivation** (ADR-031), `@Name`/`@all`/`@CC` mentions route to agents, and history reconciles **cross-node via a hash-based gate**.
 
+![A group with an agent: the owner asks @Guide, the agent answers in the group and its turn line shows rounds, actions and speed](screenshots/group_chats.png)
+
 ## Architecture
 
 Group chat is "fan-out the same message to N participants under a `group_id` envelope." Each member keeps its own copy of group metadata and conversation history (eventual consistency via `GROUP_SYNC`).
