@@ -5309,8 +5309,9 @@ async def test_wake14_prompt_text_stripped_from_persisted_error_and_length_clamp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wake_eval_delay_s", [0.0, 0.2])
 async def test_wake15_wake_chain_depth_cap_stops_infinite_rerender_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wake_eval_delay_s: float
 ):
     server = FakeComfyServer()
     server.on_prompt = _mark_done_on_prompt()
@@ -5326,8 +5327,20 @@ async def test_wake15_wake_chain_depth_cap_stops_infinite_rerender_loop(
         is_local_model_fn=lambda _a, _p: False,
         max_wake_depth=3,
     )
+    if wake_eval_delay_s:
+        # A slow wake evaluation (a loaded CI runner) must not change what the chain records.
+        evaluate = coord._evaluate_wake_for_key
+
+        async def slow_evaluate(*args: Any, **kwargs: Any) -> bool:
+            await asyncio.sleep(wake_eval_delay_s)
+            return await evaluate(*args, **kwargs)
+
+        monkeypatch.setattr(coord, "_evaluate_wake_for_key", slow_evaluate)
     try:
-        # Submit jobs at depth 0 -> 1 -> 2 -> 3 cleanly, stopping at max_wake_depth=3.
+        # Submit jobs at depth 0 -> 1 -> 2 -> 3 cleanly, stopping at max_wake_depth=3. Each next
+        # job goes in only after the previous one's wake landed, as an agent woken by it would
+        # submit it: a job enqueued before that wake is evaluated is an unfinished job of the same
+        # chat, and the two wakes coalesce into one (CI run 49566486821 recorded [2, 3]).
         for depth in range(4):
             j = new_comfyui_job(
                 cf.DEFAULT_API_URL,
@@ -5339,7 +5352,10 @@ async def test_wake15_wake_chain_depth_cap_stops_infinite_rerender_loop(
             )
             await coord.enqueue(j)
             await until(lambda jj=j: jj.state == "done")
-            if depth == 3:
+            if depth < 3:
+                await until(lambda n=depth + 1: len(wakes) == n)
+            else:
+                await until(lambda: any(n.get("kind") == "wake_depth_cap" for n in cap_notices))
                 done_ev.set()
 
         await asyncio.wait_for(done_ev.wait(), BOUND)

@@ -355,6 +355,19 @@ async def test_cold_start_uses_cached_object_info_and_skips_fetch_when_empty(
     monkeypatch.setattr(cf, "_get_client", server.make_client)
     monkeypatch.setattr(cf, "_start_comfyui_if_down", _fake_ready("starting"))
 
+    # The queued job is re-checked against a live /object_info by the card's worker right before
+    # POST /prompt (_submit_and_poll), by design. Hold the worker at that door so what the server
+    # saw is what comfyui_submit itself asked for: without the gate the worker could run the job
+    # before the check below (CI run 49566486821 saw '/object_info' from the worker).
+    worker_gate = asyncio.Event()
+    submit_and_poll = ComfyUICardCoordinator._submit_and_poll
+
+    async def gated_submit_and_poll(self: ComfyUICardCoordinator, job: Any, api_url: str) -> None:
+        await worker_gate.wait()
+        await submit_and_poll(self, job, api_url)
+
+    monkeypatch.setattr(ComfyUICardCoordinator, "_submit_and_poll", gated_submit_and_poll)
+
     broken = _valid_save_video_graph()
     del broken["13"]["inputs"]["format"]
     ctx = _make_ctx(tmp_path, asyncio.get_running_loop())
@@ -364,6 +377,7 @@ async def test_cold_start_uses_cached_object_info_and_skips_fetch_when_empty(
         out_empty = await asyncio.to_thread(
             cf.comfyui_submit, ctx, workflow_json=broken, api_url=LOCAL_URL
         )
+        await asyncio.sleep(0.2)  # room for the worker to reach the gate: it must not get past it
         assert out_empty.startswith("Queued for GPU card")
         assert "validation did not run" in out_empty
         assert "/object_info" not in server.seen_paths
@@ -378,6 +392,7 @@ async def test_cold_start_uses_cached_object_info_and_skips_fetch_when_empty(
         assert "SaveVideo" in out_cached and "format" in out_cached
         assert len(get_comfyui_coordinator()._jobs_by_id) == 1
     finally:
+        worker_gate.set()
         await get_comfyui_coordinator().shutdown()
 
 
