@@ -1,6 +1,6 @@
 # D-PC Messenger Development Roadmap
 
-> **Status:** Alpha | **Last Updated:** 2026-11-22 | **Current Version:** 0.31.0 | **Current Phase:** Phase 2 (Track 1 Agent Maturity mostly complete; Track 2 Team Collaboration: see its section and the board; since 2026-11-12 the work on `dev` is mostly the local engines and the music player, see *Local engines, the card and the music player* below — the client targets Windows, Linux and macOS; star topology)
+> **Status:** Alpha | **Last Updated:** 2026-11-22 | **Current Version:** 0.31.1 | **Current Phase:** Phase 2 (Track 1 Agent Maturity mostly complete; Track 2 Team Collaboration: see its section and the board; since 2026-11-12 the work on `dev` is mostly the local engines and the music player, see *Local engines, the card and the music player* below — the client targets Windows, Linux and macOS; star topology)
 
 ---
 
