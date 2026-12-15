@@ -11,7 +11,6 @@
 By using this software, you acknowledge and agree to the following:
 
 ### 1. No Warranty or Liability
-- The software is provided for educational and research purposes only
 - The creator accepts **no liability** for any damages, losses, or legal consequences arising from the use of this software
 - No warranties are provided regarding fitness for any particular purpose, merchantability, or non-infringement
 - Users assume **all risks** associated with using this software

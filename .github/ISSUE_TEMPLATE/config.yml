@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/mikhashev/dpc-messenger/discussions
+    about: Ask, or discuss a larger change before writing it
+  - name: Security problem
+    url: https://github.com/mikhashev/dpc-messenger/blob/main/LICENSING.md#getting-help
+    about: Do not open a public issue; write to the address listed there
