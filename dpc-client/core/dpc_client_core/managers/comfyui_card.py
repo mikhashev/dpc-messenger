@@ -386,6 +386,11 @@ class ComfyUIJob:
     requested_prompt_id: Optional[str] = None
     outputs: List[str] = field(default_factory=list)
     error: Optional[str] = None
+    execution_duration_s: Optional[float] = None
+    failed_node_id: Optional[str] = None
+    failed_node_type: Optional[str] = None
+    exception_type: Optional[str] = None
+    exception_message: Optional[str] = None
     created_at: float = field(default_factory=time.time)
     started_at: Optional[float] = None
     finished_at: Optional[float] = None
@@ -440,6 +445,11 @@ class ComfyUIJob:
             "requested_prompt_id": self.requested_prompt_id,
             "outputs": [_sanitize_text(str(o), max_len=240) or str(o) for o in self.outputs],
             "error": _sanitize_text(self.error, max_len=MAX_PERSISTED_ERROR_LEN),
+            "execution_duration_s": self.execution_duration_s,
+            "failed_node_id": _sanitize_text(self.failed_node_id, max_len=32),
+            "failed_node_type": _sanitize_text(self.failed_node_type, max_len=60),
+            "exception_type": _sanitize_text(self.exception_type, max_len=60),
+            "exception_message": _sanitize_text(self.exception_message, max_len=160),
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -496,6 +506,11 @@ class ComfyUIJob:
             requested_prompt_id=_safe_opt_str(data.get("requested_prompt_id"), max_len=128),
             outputs=outputs,
             error=error,
+            execution_duration_s=_safe_opt_float(data.get("execution_duration_s")),
+            failed_node_id=_safe_opt_str(data.get("failed_node_id"), max_len=32),
+            failed_node_type=_safe_opt_str(data.get("failed_node_type"), max_len=60),
+            exception_type=_safe_opt_str(data.get("exception_type"), max_len=60),
+            exception_message=_safe_opt_str(data.get("exception_message"), max_len=160),
             created_at=_safe_float(data.get("created_at"), time.time()),
             started_at=_safe_opt_float(data.get("started_at")),
             finished_at=_safe_opt_float(data.get("finished_at")),
@@ -900,6 +915,53 @@ def _extract_history_error(msgs: Any) -> str:
                         max_len=MAX_PERSISTED_ERROR_LEN,
                     ) or "ComfyUI workflow failed."
     return "ComfyUI workflow failed (execution error)."
+
+
+def _extract_history_diagnostics(msgs: Any) -> Dict[str, Any]:
+    """Extract safe execution duration and failure metadata from ComfyUI /history messages.
+
+    Never reads or returns raw `current_inputs`, `current_outputs`, or `traceback`.
+    """
+    result: Dict[str, Any] = {
+        "execution_duration_s": None,
+        "failed_node_id": None,
+        "failed_node_type": None,
+        "exception_type": None,
+        "exception_message": None,
+    }
+    if not isinstance(msgs, list):
+        return result
+
+    start_ts: Optional[float] = None
+    end_ts: Optional[float] = None
+    for m in msgs:
+        if not isinstance(m, (list, tuple)) or not m:
+            continue
+        event = m[0]
+        detail = m[1] if len(m) >= 2 and isinstance(m[1], dict) else None
+        if detail is None:
+            continue
+        ts = detail.get("timestamp")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            if event == "execution_start" and start_ts is None:
+                start_ts = float(ts)
+            elif event in ("execution_success", "execution_error", "execution_interrupted"):
+                end_ts = float(ts)
+
+    if start_ts is not None and end_ts is not None:
+        result["execution_duration_s"] = round(max(0.0, (end_ts - start_ts) / 1000.0), 3)
+
+    for m in reversed(msgs):
+        if isinstance(m, (list, tuple)) and len(m) >= 2 and m[0] == "execution_error":
+            detail = m[1]
+            if isinstance(detail, dict):
+                result["failed_node_id"] = _sanitize_text(detail.get("node_id"), max_len=32)
+                result["failed_node_type"] = _sanitize_text(detail.get("node_type"), max_len=60)
+                result["exception_type"] = _sanitize_text(detail.get("exception_type"), max_len=60)
+                result["exception_message"] = _sanitize_text(detail.get("exception_message"), max_len=160)
+            break
+
+    return result
 
 
 def _format_prompt_error(status_code: int, data: Any) -> str:
@@ -1419,8 +1481,25 @@ class ComfyUICardCoordinator:
         return job
 
     def get_job(self, job_or_prompt_id: str) -> Optional[ComfyUIJob]:
-        """Look up a job by `job_id` or ComfyUI `prompt_id`."""
-        return self._jobs_by_id.get(job_or_prompt_id) or self._jobs_by_prompt.get(job_or_prompt_id)
+        """Look up a job by `job_id`, ComfyUI `prompt_id`, or `requested_prompt_id`."""
+        found = self._jobs_by_id.get(job_or_prompt_id) or self._jobs_by_prompt.get(job_or_prompt_id)
+        if found is not None or not job_or_prompt_id:
+            return found
+        for job in list(self._jobs_by_id.values()):
+            if job.requested_prompt_id == job_or_prompt_id:
+                return job
+        return None
+
+    def latest_finished_job(self, api_url: Optional[str] = None) -> Optional[ComfyUIJob]:
+        """Most recently finished DPC job in a terminal state (optionally scoped to `api_url`)."""
+        norm = api_url.rstrip("/") if api_url else None
+        candidates = [
+            job for job in list(self._jobs_by_id.values())
+            if job.state in _TERMINAL_STATES and (norm is None or job.api_url.rstrip("/") == norm)
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda j: (j.finished_at or 0.0, j.created_at))
 
     # -- jobs not queued through DPC (Mike, DPC Project #182) --
 
@@ -3176,7 +3255,10 @@ class ComfyUICardCoordinator:
         status_str = status_info.get("status_str", "")
         completed = status_info.get("completed")
         msgs = status_info.get("messages") or []
+        diag = _extract_history_diagnostics(msgs)
         if status_str == "error":
+            if diag["execution_duration_s"] is not None:
+                job.execution_duration_s = diag["execution_duration_s"]
             interrupted = any(
                 isinstance(m, list) and m and m[0] == "execution_interrupted"
                 for m in msgs
@@ -3188,11 +3270,17 @@ class ComfyUICardCoordinator:
             else:
                 job.state = "failed"
                 job.error = _extract_history_error(msgs)
+                job.failed_node_id = diag["failed_node_id"]
+                job.failed_node_type = diag["failed_node_type"]
+                job.exception_type = diag["exception_type"]
+                job.exception_message = diag["exception_message"]
             job.finished_at = time.time()
             if job.state == "failed":
                 self._notify_job_failed(job)
             return True
         if status_str == "success" or (completed is True and status_str != "error"):
+            if diag["execution_duration_s"] is not None:
+                job.execution_duration_s = diag["execution_duration_s"]
             job.outputs = collect_outputs_from_history_entry(entry)
             job.state = "done"
             job.finished_at = time.time()

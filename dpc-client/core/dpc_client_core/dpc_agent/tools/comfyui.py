@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from datetime import datetime, timezone
 import inspect
 import json
 import logging
@@ -2635,11 +2636,99 @@ def _format_history_entry(prompt_id: str, entry: dict) -> str:
     return "\n".join(lines)
 
 
+def _format_utc_ts(ts: Optional[float]) -> Optional[str]:
+    if ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _format_dpc_job_diagnosis(job: "ComfyUIJob", reason: str) -> str:
+    """Format a post-run diagnosis from DPC's saved `ComfyUIJob` record."""
+    job_state = getattr(job, "state", "unknown") or "unknown"
+    prompt_id_val = getattr(job, "prompt_id", None)
+    job_id_val = getattr(job, "job_id", "?")
+    workflow_label = getattr(job, "workflow_label", "")
+    started_at = getattr(job, "started_at", None)
+    finished_at = getattr(job, "finished_at", None)
+    dur = getattr(job, "execution_duration_s", None)
+    failed_node_id = getattr(job, "failed_node_id", None)
+    failed_node_type = getattr(job, "failed_node_type", None)
+    exception_type = getattr(job, "exception_type", None)
+    exception_message = getattr(job, "exception_message", None)
+    error_val = getattr(job, "error", None)
+    state_reason = getattr(job, "state_reason", None)
+    outputs = getattr(job, "outputs", None) or []
+
+    status_map = {
+        "done": "done (success)",
+        "failed": "failed (error)",
+        "cancelled": "cancelled",
+    }
+    status_label = status_map.get(job_state, job_state)
+    lines: List[str] = [
+        f"## Execution {prompt_id_val or job_id_val}",
+        f"source=DPC saved job record ({reason})",
+    ]
+    meta = [
+        f"job_id={job_id_val}",
+        f"prompt_id={prompt_id_val}" if prompt_id_val else "prompt_id=(not assigned)",
+    ]
+    if workflow_label:
+        meta.append(f"workflow={workflow_label}")
+    lines.append(" ".join(meta))
+    lines.append(f"status={status_label} completed={job_state == 'done'}")
+
+    started_iso = _format_utc_ts(started_at)
+    finished_iso = _format_utc_ts(finished_at)
+    if started_iso:
+        lines.append(f"started_at={started_iso}")
+    if finished_iso:
+        lines.append(f"finished_at={finished_iso}")
+
+    if dur is None and started_at is not None and finished_at is not None:
+        raw_dur = finished_at - started_at
+        if raw_dur >= 0:
+            dur = raw_dur
+    if dur is not None:
+        lines.append(f"duration={dur:.2f}s")
+
+    if job_state == "failed" or (error_val and job_state != "cancelled"):
+        lines.append("")
+        lines.append("### Error")
+        has_structured = False
+        if failed_node_id is not None or failed_node_type:
+            lines.append(f"failed_node={failed_node_id or '?'} ({failed_node_type or '?'})")
+            has_structured = True
+        if exception_type:
+            lines.append(f"exception_type={exception_type}")
+            has_structured = True
+        if exception_message:
+            lines.append(f"exception={exception_message}")
+            has_structured = True
+        if error_val and not has_structured:
+            lines.append(f"error={error_val}")
+    elif job_state == "cancelled":
+        lines.append("(execution interrupted/cancelled)")
+        if error_val:
+            lines.append(f"error={error_val}")
+
+    if job_state in _UNFINISHED_STATES and state_reason:
+        lines.append(f"state_reason={state_reason}")
+
+    if outputs:
+        lines.append(f"outputs={', '.join(outputs)}")
+    return "\n".join(lines)
+
+
 def comfyui_diagnose(ctx: ToolContext, prompt_id: str = "", include_logs: bool = True,
                      log_keyword: str = "", api_url: str = "") -> str:
     """Post-failure diagnosis: parse a prompt's execution history (exception,
-    failed node, traceback, timing) + optionally tail the server logs. Call after
-    a render fails — NOT in a poll loop (comfyui_check is the fast poller)."""
+    failed node, traceback, timing) + optionally tail the server logs. Falls back
+    to DPC's saved job record without starting ComfyUI when the server is stopped
+    or has restarted and cleared its in-memory history."""
     api_url = _resolve_api_url(api_url)
     room = _room_refusal(ctx, "comfyui_diagnose", prompt_id, api_url)
     if room:
@@ -2654,26 +2743,82 @@ def comfyui_diagnose(ctx: ToolContext, prompt_id: str = "", include_logs: bool =
     if loop is None:
         return "Error: no event loop available (agent_event_loop not set)."
 
+    from ...managers.comfyui_card import get_comfyui_coordinator
+    coord = get_comfyui_coordinator()
+    normalized_url = api_url.rstrip("/")
+    job = coord.get_job(prompt_id) if prompt_id else None
+    if job is not None:
+        job_url = getattr(job, "api_url", None)
+        if job_url and str(job_url).rstrip("/") != normalized_url:
+            job = None
+    job_prompt_id = getattr(job, "prompt_id", None) if job is not None else None
+    job_state = getattr(job, "state", None) if job is not None else None
+    lookup_pid = (job_prompt_id or prompt_id) if job is not None else prompt_id
+
     async def _diag():
         out: List[str] = []
         client = _get_client()
-        try:
-            path = f"/history/{prompt_id}" if prompt_id else "/history"
-            resp = await client.get(f"{api_url.rstrip('/')}{path}")
-            resp.raise_for_status()
-            hist = resp.json()
-            if not hist:
-                out.append(f"No history for prompt {prompt_id}." if prompt_id else "No execution history.")
-            elif prompt_id and prompt_id in hist:
-                out.append(_format_history_entry(prompt_id, hist[prompt_id]))
-            else:
-                pid, entry = list(hist.items())[-1]  # most recent execution
-                out.append(_format_history_entry(pid, entry))
-        except httpx.ConnectError:
-            return await _not_answering(api_url)
-        except Exception as e:  # noqa: BLE001
-            log.warning("comfyui_diagnose history failed: %s", e)
-            out.append(f"Error reading history: {e}")
+        latest_fn = getattr(coord, "latest_finished_job", None)
+
+        if job is not None and not job_prompt_id and job_state in {"done", "failed", "cancelled"}:
+            out.append(_format_dpc_job_diagnosis(job, "job ended before ComfyUI assigned a prompt_id"))
+        else:
+            try:
+                path = f"/history/{lookup_pid}" if lookup_pid else "/history"
+                resp = await client.get(f"{normalized_url}{path}")
+                resp.raise_for_status()
+                hist = resp.json()
+                if isinstance(hist, dict) and lookup_pid and lookup_pid in hist:
+                    out.append(_format_history_entry(lookup_pid, hist[lookup_pid]))
+                elif isinstance(hist, dict) and not lookup_pid and hist:
+                    pid, entry = list(hist.items())[-1]  # most recent execution
+                    out.append(_format_history_entry(pid, entry))
+                else:
+                    fallback_job = (
+                        job
+                        if job is not None
+                        else (latest_fn(api_url=normalized_url) if not prompt_id and callable(latest_fn) else None)
+                    )
+                    if fallback_job is not None:
+                        out.append(
+                            _format_dpc_job_diagnosis(
+                                fallback_job,
+                                "ComfyUI has no history for this prompt — likely restarted",
+                            )
+                        )
+                    elif hist and isinstance(hist, dict) and job is None and prompt_id:
+                        pid, entry = list(hist.items())[-1]
+                        out.append(_format_history_entry(pid, entry))
+                    else:
+                        out.append(f"No history for prompt {prompt_id}." if prompt_id else "No execution history.")
+            except httpx.ConnectError:
+                fallback_job = (
+                    job
+                    if job is not None
+                    else (latest_fn(api_url=normalized_url) if not prompt_id and callable(latest_fn) else None)
+                )
+                if fallback_job is not None:
+                    out.append(_format_dpc_job_diagnosis(fallback_job, "ComfyUI is not running; not started"))
+                    if include_logs:
+                        out.append("")
+                        out.append("(Server logs unavailable while ComfyUI is stopped; ComfyUI was not started.)")
+                    elif logs_withheld:
+                        out.append("")
+                        out.append("(Server logs not shown: another person's node is in this chat, and the "
+                                   "log is the whole server's.)")
+                    return "\n".join(out)
+                detail = (
+                    f"ComfyUI is not running and DPC has no saved record for '{prompt_id}'; ComfyUI was not started"
+                    if prompt_id
+                    else "ComfyUI is not running and DPC has no saved job record; ComfyUI was not started"
+                )
+                return _unreachable(api_url, detail)
+            except Exception as e:  # noqa: BLE001
+                log.warning("comfyui_diagnose history failed: %s", e)
+                out.append(f"Error reading history: {e}")
+                if job is not None:
+                    out.append("")
+                    out.append(_format_dpc_job_diagnosis(job, f"ComfyUI history error: {e}"))
 
         if include_logs:
             try:
@@ -2683,6 +2828,9 @@ def comfyui_diagnose(ctx: ToolContext, prompt_id: str = "", include_logs: bool =
                     out.append("")
                     out.append(header)
                     out.append(logs)
+            except httpx.ConnectError:
+                out.append("")
+                out.append("(Server logs unavailable while ComfyUI is stopped; ComfyUI was not started.)")
             except Exception as e:  # noqa: BLE001
                 out.append(f"(log fetch failed: {e})")
         elif logs_withheld:
@@ -3021,18 +3169,20 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "comfyui_diagnose",
                 "description": (
-                    "Diagnose a ComfyUI execution after it fails. Parses the prompt's "
+                    "Diagnose a ComfyUI execution after it finishes or fails. Parses the prompt's "
                     "history into a readable report: status, duration, cached nodes, and on "
                     "failure the exception type/message, which node failed, and the Python "
-                    "traceback. Optionally tails the server logs (keyword-filterable). Call "
-                    "once after comfyui_check/comfyui_wait returns an error — not in a poll loop."
+                    "traceback. Optionally tails the server logs (keyword-filterable). If "
+                    "ComfyUI has stopped or restarted and cleared its history, answers from "
+                    "DPC's saved job record without starting ComfyUI. Call once after "
+                    "comfyui_check/comfyui_wait returns an error — not in a poll loop."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "prompt_id": {
                             "type": "string",
-                            "description": "prompt_id to diagnose. Omit to use the most recent execution.",
+                            "description": "prompt_id or DPC job_id (comfy_...) to diagnose. Omit to use the most recent execution.",
                         },
                         "include_logs": {
                             "type": "boolean",
