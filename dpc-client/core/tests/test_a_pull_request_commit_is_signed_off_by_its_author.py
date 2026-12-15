@@ -62,3 +62,31 @@ def test_a_signoff_naming_neither_author_nor_committer_is_refused():
     message = SUBJECT + "\nSigned-off-by: Bob <bob@example.org>\n"
     why = dco_check.refusal(AUTHOR, message, committer_email="maint@example.org")
     assert why and "does not name the author" in why
+
+
+NOREPLY = "167093944+someone@users.noreply.github.com"
+REAL = "Ada L <ada@example.org>"
+
+
+def test_a_web_editor_commit_signed_with_the_real_address_passes_by_name():
+    """GitHub's web editor authors as the noreply address; the person signs with their own."""
+    message = SUBJECT + f"\nSigned-off-by: {REAL}\n"
+    assert dco_check.refusal(NOREPLY, message, "noreply@github.com", "Ada L") is None
+
+
+def test_the_name_match_ignores_case_and_extra_spaces():
+    message = SUBJECT + "\nSigned-off-by: ada   l <ada@example.org>\n"
+    assert dco_check.refusal(NOREPLY, message, "noreply@github.com", "Ada L") is None
+
+
+def test_a_noreply_author_signed_under_another_name_is_refused():
+    message = SUBJECT + "\nSigned-off-by: Bob B <bob@example.org>\n"
+    why = dco_check.refusal(NOREPLY, message, "noreply@github.com", "Ada L")
+    assert why and "does not name the author" in why
+
+
+def test_a_name_match_does_not_pass_an_ordinary_author_address():
+    """Only the web editor's private address earns the name rule; a real address must match."""
+    message = SUBJECT + f"\nSigned-off-by: {REAL}\n"
+    why = dco_check.refusal("ada@example.net", message, "ada@example.net", "Ada L")
+    assert why and "does not name the author" in why

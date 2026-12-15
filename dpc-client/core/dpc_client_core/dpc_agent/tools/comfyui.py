@@ -142,20 +142,42 @@ _OBJECT_INFO_CACHE: Dict[str, dict] = {}
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
-async def _fetch_object_info(client: httpx.AsyncClient, api_url: str) -> dict:
+def _looks_like_object_info(data: Any) -> bool:
+    """True when `data` looks like ComfyUI's `{class_type: {input: ...}}` schema map,
+    not an unrelated endpoint's `{queue_running: ...}` or error payload."""
+    if not isinstance(data, dict) or not data:
+        return False
+    return any(
+        isinstance(v, dict) and ("input" in v or "input_order" in v or "output" in v)
+        for v in data.values()
+    )
+
+
+async def _fetch_object_info(
+    client: httpx.AsyncClient,
+    api_url: str,
+    *,
+    allow_fetch: bool = True,
+    force_refresh: bool = False,
+) -> dict:
     """Fetch + memoize ComfyUI /object_info (map class_type -> node schema).
 
-    Returns {} on failure so callers can fall back to the whitelist converter.
+    Returns {} on failure or when `allow_fetch=False` and the cache is empty,
+    so callers can degrade cleanly. `force_refresh=True` bypasses the cache once
+    (e.g. when a graph references a custom node installed after DPC started).
     """
     key = api_url.rstrip("/")
-    cached = _OBJECT_INFO_CACHE.get(key)
-    if cached:
-        return cached
+    if not force_refresh:
+        cached = _OBJECT_INFO_CACHE.get(key)
+        if cached:
+            return cached
+    if not allow_fetch:
+        return {}
     try:
         resp = await client.get(f"{key}/object_info", timeout=30.0)
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data, dict) and data:
+        if _looks_like_object_info(data):
             _OBJECT_INFO_CACHE[key] = data
             return data
     except Exception as e:  # noqa: BLE001 - degraded mode, not fatal
@@ -194,7 +216,9 @@ async def _fetch_logs(client: httpx.AsyncClient, api_url: str, keyword: str = ""
 # exotic custom widget type whose type-spec[0] is a string NOT in this set would
 # be misread as a link. IMAGEUPLOAD (LoadImage file picker) is included; if a
 # future node uses another bare widget-type string, add it here.
-_WIDGET_SCALAR_TYPES = frozenset({"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO", "IMAGEUPLOAD"})
+_WIDGET_SCALAR_TYPES = frozenset(
+    {"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO", "IMAGEUPLOAD", "COMFY_DYNAMICCOMBO_V3"}
+)
 _SKIP_UI_TYPES = frozenset({"Reroute", "Note", "MarkdownNote", "PrimitiveNode"})
 
 
@@ -233,6 +257,163 @@ def _ordered_input_names(node_def: dict) -> List[str]:
         names += list((inp.get("required") or {}).keys())
         names += list((inp.get("optional") or {}).keys())
     return names
+
+
+def _required_input_names(node_def: dict) -> List[str]:
+    """Ordered required input names from `input_order.required` plus `input.required`."""
+    names: List[str] = []
+    seen = set()
+    order = node_def.get("input_order")
+    if isinstance(order, dict):
+        for n in order.get("required", []) or []:
+            if isinstance(n, str) and n not in seen:
+                seen.add(n)
+                names.append(n)
+    inp_req = (node_def.get("input") or {}).get("required") or {}
+    if isinstance(inp_req, dict):
+        for n in inp_req:
+            if isinstance(n, str) and n not in seen:
+                seen.add(n)
+                names.append(n)
+    return names
+
+
+def _dynamic_combo_options(spec: Any) -> List[dict]:
+    """Options list for a `COMFY_DYNAMICCOMBO_V3` input spec, or [] otherwise."""
+    if not isinstance(spec, list) or len(spec) < 2:
+        return []
+    if spec[0] != "COMFY_DYNAMICCOMBO_V3" or not isinstance(spec[1], dict):
+        return []
+    opts = spec[1].get("options")
+    if not isinstance(opts, list):
+        return []
+    return [o for o in opts if isinstance(o, dict)]
+
+
+def _format_missing_input_hint(spec: Any) -> str:
+    """Short non-filling hint naming valid choices for combo/dynamic-combo inputs."""
+    dyn_opts = _dynamic_combo_options(spec)
+    if dyn_opts:
+        keys = [str(o.get("key")) for o in dyn_opts if o.get("key") is not None]
+        if keys:
+            shown = ", ".join(keys[:6]) + (", ..." if len(keys) > 6 else "")
+            return f" (options: {shown})"
+        return ""
+    if isinstance(spec, list) and spec and isinstance(spec[0], list):
+        choices = [str(c) for c in spec[0] if isinstance(c, (str, int, float, bool))]
+        if choices:
+            shown = ", ".join(choices[:6]) + (", ..." if len(choices) > 6 else "")
+            if len(shown) <= 100:
+                return f" (choices: {shown})"
+    return ""
+
+
+def _validate_graph_against_object_info(graph: Dict[str, Any], object_info: dict) -> List[str]:
+    """Check every API-graph node against `/object_info` without mutating `graph`.
+
+    Catches unknown node classes and missing `required` inputs (including
+    nested required inputs selected by a `COMFY_DYNAMICCOMBO_V3` value such as
+    SaveVideo `format`) before queueing so ComfyUI cannot accept a graph that
+    fails at the end of a long render. Never fills defaults (Mike's call).
+    """
+    errors: List[str] = []
+    for node_id, node in graph.items():
+        if not isinstance(node, dict):
+            continue
+        ct = node.get("class_type")
+        if not ct or not isinstance(ct, str):
+            errors.append(f"node {node_id}: missing class_type")
+            continue
+        node_def = object_info.get(ct)
+        if not isinstance(node_def, dict):
+            errors.append(
+                f"node {node_id} ({ct}): unknown node class (not in /object_info — custom node not installed?)"
+            )
+            continue
+        raw_inputs = node.get("inputs")
+        if raw_inputs is None:
+            inputs: Dict[str, Any] = {}
+        elif not isinstance(raw_inputs, dict):
+            errors.append(f"node {node_id} ({ct}): 'inputs' must be an object")
+            continue
+        else:
+            inputs = raw_inputs
+
+        inp_req = (node_def.get("input") or {}).get("required") or {}
+        for req_name in _required_input_names(node_def):
+            spec = inp_req.get(req_name) if isinstance(inp_req, dict) else None
+            # IMAGEUPLOAD is a synthetic UI button widget paired with LoadImage.image.
+            if isinstance(spec, list) and spec and spec[0] == "IMAGEUPLOAD":
+                continue
+            val = inputs.get(req_name)
+            if req_name not in inputs or val is None:
+                errors.append(
+                    f"node {node_id} ({ct}): missing required input '{req_name}'"
+                    + _format_missing_input_hint(spec)
+                )
+                continue
+            dyn_opts = _dynamic_combo_options(spec)
+            if dyn_opts and not isinstance(val, list):
+                matched = next((o for o in dyn_opts if o.get("key") == val), None)
+                if matched is not None:
+                    sub_req = (matched.get("inputs") or {}).get("required") or {}
+                    if isinstance(sub_req, dict):
+                        for sub_name, sub_spec in sub_req.items():
+                            if isinstance(sub_spec, list) and sub_spec and sub_spec[0] == "IMAGEUPLOAD":
+                                continue
+                            flat_ok = sub_name in inputs and inputs[sub_name] is not None
+                            dotted_key = f"{req_name}.{sub_name}"
+                            dotted_ok = dotted_key in inputs and inputs[dotted_key] is not None
+                            if not (flat_ok or dotted_ok):
+                                errors.append(
+                                    f"node {node_id} ({ct}): missing required input '{sub_name}' "
+                                    f"(required when {req_name}={val!r})"
+                                    + _format_missing_input_hint(sub_spec)
+                                )
+    return errors
+
+
+def _format_validation_refusal(val_errors: Sequence[str]) -> str:
+    """Consistent refusal message for both submit-time and dispatch-time validation."""
+    return (
+        "Graph validation failed (nothing queued; no defaults were filled):\n  "
+        + "\n  ".join(val_errors)
+        + "\nFix the graph and call comfyui_submit again; nothing ran."
+    )
+
+
+async def validate_graph_live(
+    client: httpx.AsyncClient,
+    api_url: str,
+    graph: Dict[str, Any],
+    *,
+    allow_fetch: bool = True,
+    allow_refresh_on_error: Optional[bool] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Validate `graph` against cached/live `/object_info`, returning `(refusal, warning)`.
+
+    Refreshes `/object_info` at most once when an error occurs against a previously
+    cached schema so newly installed custom nodes do not stick as stale unknowns.
+    """
+    key = api_url.rstrip("/")
+    was_cached = bool(_OBJECT_INFO_CACHE.get(key))
+    object_info = await _fetch_object_info(client, api_url, allow_fetch=allow_fetch)
+    if not object_info:
+        warn = (
+            "ComfyUI is starting and /object_info is not cached yet — required-input validation did not run."
+            if not allow_fetch else
+            "/object_info was unreachable — required-input validation did not run."
+        )
+        return None, warn
+    val_errors = _validate_graph_against_object_info(graph, object_info)
+    can_refresh = (was_cached if allow_refresh_on_error is None else allow_refresh_on_error) and allow_fetch
+    if val_errors and can_refresh:
+        fresh = await _fetch_object_info(client, api_url, allow_fetch=True, force_refresh=True)
+        if fresh:
+            val_errors = _validate_graph_against_object_info(graph, fresh)
+    if val_errors:
+        return _format_validation_refusal(val_errors), None
+    return None, None
 
 
 def _convert_ui_to_api_schema(wf: dict, object_info: dict) -> Tuple[dict, List[str]]:
@@ -292,10 +473,31 @@ def _convert_ui_to_api_schema(wf: dict, object_info: dict) -> Tuple[dict, List[s
                 continue
             if wi >= len(wv):
                 break
-            inputs[name] = wv[wi]
+            val = wv[wi]
+            inputs[name] = val
             wi += 1
             if _has_control_after_generate(spec) and wi < len(wv):
                 wi += 1  # skip phantom control_after_generate value
+            dyn_opts = _dynamic_combo_options(spec)
+            if dyn_opts:
+                matched = next((o for o in dyn_opts if o.get("key") == val), None)
+                if matched is not None:
+                    sub_groups = matched.get("inputs") or {}
+                    for group_key in ("required", "optional"):
+                        sub_dict = sub_groups.get(group_key) or {}
+                        if not isinstance(sub_dict, dict):
+                            continue
+                        for sub_name, sub_spec in sub_dict.items():
+                            if not _is_widget_input(sub_spec):
+                                continue
+                            if sub_name in inputs or f"{name}.{sub_name}" in inputs:
+                                continue
+                            if wi >= len(wv):
+                                break
+                            inputs[sub_name] = wv[wi]
+                            wi += 1
+                            if _has_control_after_generate(sub_spec) and wi < len(wv):
+                                wi += 1
         # NB: leftover widgets_values here is NOT a reliable "unknown widget type"
         # signal — a widget converted-to-input keeps its stale default in
         # widgets_values while we (correctly) take the link, so the slot is left
@@ -927,26 +1129,33 @@ def _load_workflow(ctx: ToolContext, workflow: str, workflow_json: Any) -> Tuple
 
 
 async def _prepare_graph(
-    client: httpx.AsyncClient, api_url: str, wf_data: dict, prompt: str, save_prefix: str
+    client: httpx.AsyncClient, api_url: str, wf_data: dict, prompt: str, save_prefix: str,
+    *, starting: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], str, List[str], Optional[str]]:
-    """`(graph in API format with str keys, effective-params note, conversion warnings, error)`.
+    """`(graph in API format with str keys, effective-params note, warnings, error)`.
 
     UI/graph format -> API format: the generic /object_info-driven converter (any installed
     custom node), or the fixed whitelist converter when object_info is unreachable. Then the
-    prompt goes into the positive prompt source and `save_prefix` onto every save node. The
-    graph given is copied first: two batch items may be the same object, and each keeps its own
+    prompt goes into the positive prompt source and `save_prefix` onto every save node, and
+    the resulting API graph is validated against memoized `/object_info` (when available) so
+    missing required inputs and unknown node classes fail before any GPU time. The graph
+    given is copied first: two batch items may be the same object, and each keeps its own
     prompt and prefix."""
     graph = copy.deepcopy(wf_data)
     conv_warnings: List[str] = []
+    had_cache_before = bool(_OBJECT_INFO_CACHE.get(api_url.rstrip("/")))
+    ui_fetched = False
+    ui_object_info: dict = {}
     if _is_ui_format(graph):
-        object_info = await _fetch_object_info(client, api_url)
-        if object_info:
-            graph, conv_warnings = _convert_ui_to_api_schema(graph, object_info)
+        ui_fetched = True
+        ui_object_info = await _fetch_object_info(client, api_url, allow_fetch=not starting)
+        if ui_object_info:
+            graph, conv_warnings = _convert_ui_to_api_schema(graph, ui_object_info)
         else:
             try:
                 graph = _convert_ui_to_api(graph)
             except ValueError as e:
-                return None, "", conv_warnings, str(e)
+                return None, "", conv_warnings, str(e) + (_STARTING_CONVERT_HINT if starting else "")
     if prompt:
         inject_warn = _inject_prompt(graph, prompt)
         if inject_warn:
@@ -956,6 +1165,24 @@ async def _prepare_graph(
         if sp_warn:
             conv_warnings.append(sp_warn)
     wf_str_keys = {str(k): v for k, v in graph.items()}
+    if ui_fetched and not ui_object_info:
+        conv_warnings.append(
+            "ComfyUI is starting and /object_info is not cached yet — required-input validation did not run."
+            if starting else
+            "/object_info was unreachable — required-input validation did not run."
+        )
+    else:
+        val_err, val_warn = await validate_graph_live(
+            client,
+            api_url,
+            wf_str_keys,
+            allow_fetch=not starting,
+            allow_refresh_on_error=had_cache_before and not starting,
+        )
+        if val_err is not None:
+            return None, "", conv_warnings, val_err
+        if val_warn:
+            conv_warnings.append(val_warn)
     return wf_str_keys, _effective_params(wf_str_keys), conv_warnings, None
 
 
@@ -1016,12 +1243,12 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                 return _unreachable(api_url, server.message)
             starting = server.state == "starting"
             wf_str_keys, effective_params, conv_warnings, prep_error = await _prepare_graph(
-                client, api_url, wf_data, prompt, save_prefix
+                client, api_url, wf_data, prompt, save_prefix, starting=starting
             )
             if prep_error is not None:
-                return f"Error: {prep_error}" + (_STARTING_CONVERT_HINT if starting else "")
+                return f"Error: {prep_error}"
             warnings_suffix = (
-                "\nConversion warnings:\n  " + "\n  ".join(conv_warnings)
+                "\nWarnings:\n  " + "\n  ".join(conv_warnings)
                 if conv_warnings else ""
             )
 
@@ -1126,7 +1353,7 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                 if node_errs:
                     parts.append(_format_node_errors(node_errs))
                 if conv_warnings:
-                    parts.append("Conversion warnings:\n  " + "\n  ".join(conv_warnings))
+                    parts.append("Warnings:\n  " + "\n  ".join(conv_warnings))
                 return "\n".join(parts)
 
             prompt_id = data.get("prompt_id")
@@ -1179,15 +1406,14 @@ def _submit_batch(ctx: ToolContext, loop: Any, batch: Any, api_url: str) -> str:
             for n, (item, wf_data) in enumerate(loaded, 1):
                 graph, note, warns, err = await _prepare_graph(
                     client, api_url, wf_data, str(item.get("prompt") or ""),
-                    str(item.get("save_prefix") or ""),
+                    str(item.get("save_prefix") or ""), starting=starting,
                 )
                 if err is not None:
                     prep_errors.append(f"  item {n}: {err}")
                 else:
                     prepared.append((item, graph, note, warns))
             if prep_errors:
-                return ("Error: nothing queued; fix these batch items:\n" + "\n".join(prep_errors)
-                        + (_STARTING_CONVERT_HINT if starting else ""))
+                return "Error: nothing queued; fix these batch items:\n" + "\n".join(prep_errors)
 
             from ...managers.comfyui_card import (
                 COMFYUI_MAX_WAKE_DEPTH,

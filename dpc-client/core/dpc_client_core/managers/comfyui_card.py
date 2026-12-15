@@ -3224,6 +3224,30 @@ class ComfyUICardCoordinator:
                 job.finished_at = time.time()
             job.ready_event.set()
             return
+        # Re-check against live /object_info right before POST /prompt: a job queued during cold
+        # start (empty cache) or against a stale schema is refused here before burning GPU time.
+        from ..dpc_agent.tools.comfyui import validate_graph_live
+
+        val_err, _val_warn = await validate_graph_live(
+            client, api_url, job.workflow_api, allow_fetch=True
+        )
+        if job.state != "queued" or self._shutting_down:
+            if job.state == "queued":
+                job.state = "cancelled"
+                job.error = "Cancelled before ComfyUI submission."
+                job.finished_at = time.time()
+            job.ready_event.set()
+            return
+        if val_err is not None:
+            job.state = "failed"
+            job.error = val_err
+            job.finished_at = time.time()
+            self._save_state()
+            job.ready_event.set()
+            self._notify_job_failed(job)
+            return
+        if _val_warn:
+            logger.warning("ComfyUI job %s (%s): %s", job.job_id, api_url, _val_warn)
         # Flip to "running" synchronously before POST /prompt leaves the process so
         # cancel_queued_of_turn() cannot report a queued cancellation on an in-flight submit.
         job.state = "running"

@@ -62,8 +62,9 @@ case next to the one reported.
   [Developer Certificate of Origin 1.1](https://developercertificate.org/): that you wrote the
   change or otherwise have the right to submit it under the project's license. A check on the
   pull request refuses commits without it. The e-mail in that line has to be the one the
-  commit carries (`git config user.email`); if GitHub shows yours as `…@users.noreply.github.com`,
-  sign off with that one. Forgot? `git commit --amend -s` for the last
+  commit carries (`git config user.email`); a commit made in GitHub's web editor carries your
+  private `…@users.noreply.github.com` address, and there a sign-off under the same name as the
+  commit's author is accepted. Forgot? `git commit --amend -s` for the last
   commit, or `git rebase --signoff dev` for all of them, then force-push your branch.
 - **Write in English**, in the form the history already uses:
   `fix(chat): an agent reply stays in the chat it was sent from`. Prefixes: `feat`, `fix`,
