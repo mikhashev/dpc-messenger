@@ -33,9 +33,10 @@ Escape hatch: `git commit --no-verify`. It exists, it is not hidden, and using
 it deliberately is a different act from never having been asked.
 """
 import re
+import subprocess
 import sys
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -120,13 +121,35 @@ SIGNED_TRAILER = re.compile(r"^(Signed-off-by|Co-authored-by):\s", re.IGNORECASE
 TRAILER_EMAIL = re.compile(r"<[^<>\s]+@[^<>\s]+>")
 
 
-def private_findings(message: str, deny) -> List[str]:
+def private_findings(message: str, deny, committer_name: Optional[str] = None) -> List[str]:
     """What the message carries that must not be public. A sign-off or co-author
     trailer names its author's e-mail by design (CONTRIBUTING.md asks for
-    `git commit -s`), so that address is not a finding; the rest of the line is."""
+    `git commit -s`), so that address is not a finding; the rest of the line is.
+
+    The committer's own sign-off is not a finding either, name included: that name
+    is already in the author and committer fields of the commit, and a denylist that
+    holds it would refuse every `git commit -s` (Mike's call, team chat 218). Only a
+    line that is exactly the trailer, the exact name and one address passes; the
+    same name anywhere else, or anything after the address, is still checked."""
+    # The trailer's key in any case, as git writes it either way; the name exactly.
+    own = (re.compile(r"^(?i:Signed-off-by|Co-authored-by):\s+" + re.escape(committer_name.strip())
+                      + r"\s+<[^<>\s]+@[^<>\s]+>\s*$")
+           if committer_name and committer_name.strip() else None)
     lines = ((f"line {n}", TRAILER_EMAIL.sub("<>", l) if SIGNED_TRAILER.match(l) else l)
-             for n, l in enumerate(strip_comments(message).splitlines(), 1))
+             for n, l in enumerate(strip_comments(message).splitlines(), 1)
+             if not (own and own.match(l)))
     return private.report(lines, deny)
+
+
+def git_committer_name() -> str:
+    """The name git will write as this commit's committer (`git var`, which honours
+    GIT_COMMITTER_NAME and the config), or '' when git cannot say."""
+    try:
+        ident = subprocess.run(["git", "var", "GIT_COMMITTER_IDENT"], capture_output=True,
+                               text=True, encoding="utf-8", errors="replace", timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return ident.split(" <", 1)[0].strip() if " <" in ident else ""
 
 
 def main(argv: List[str]) -> int:
@@ -159,7 +182,7 @@ def main(argv: List[str]) -> int:
 
     # Below the scissors line `commit -v` puts the diff, which git does not store.
     kept = message.split("\n# ------------------------ >8")[0]
-    found = private_findings(kept, private.denylist())
+    found = private_findings(kept, private.denylist(), git_committer_name())
     if found:
         print("commit-msg: refused - the message carries what must not be public:\n", file=sys.stderr)
         for line in found:
