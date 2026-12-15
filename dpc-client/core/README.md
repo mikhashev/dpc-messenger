@@ -14,7 +14,7 @@ WebSocket API for the UI, and the embedded autonomous agent.
 uv sync
 
 # Optional: GPU-accelerated Whisper transcription (Apple Silicon only)
-uv sync --extra mlx
+uv sync --extra mlx --inexact
 ```
 
 Python 3.12+.
