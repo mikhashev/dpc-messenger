@@ -11,6 +11,7 @@
     uv run python tools/backlog/build.py append NAME --text='…' --by=CC
     uv run python tools/backlog/build.py priority NAME --to=HIGH --by=CC [--reason='…']
     uv run python tools/backlog/build.py delete NAME --reason='…' --by=CC [--force]
+    uv run python tools/backlog/build.py issue NAME  [--from-file=draft.md [--publish --by=CC]]
 
 `--by` is mandatory on all seven write verbs and never falls back to the OS user: five
 actors share one account on this box, so a derived name would stamp one label on all of
@@ -81,8 +82,8 @@ if any(a in ("-h", "--help") for a in sys.argv[1:]):
 # a new one joins the list where it is first read.
 _VALUE_FLAGS = {"out", "by", "date", "to", "text", "reason", "resolution", "evidence",
                 "session", "desc", "priority", "origin", "axis", "section", "observed",
-                "inferred", "first-step", "body"}
-_BARE_FLAGS = {"check", "snapshot", "roadmap", "dry-run", "force"}
+                "inferred", "first-step", "body", "from-file", "label"}
+_BARE_FLAGS = {"check", "snapshot", "roadmap", "dry-run", "force", "publish"}
 _unknown = [a for a in sys.argv[1:] if a.startswith("-") and not (
     a[2:] in _BARE_FLAGS if "=" not in a else a[2:].split("=", 1)[0] in _VALUE_FLAGS)]
 if _unknown:
@@ -91,6 +92,16 @@ if _unknown:
           f"{', '.join('--' + f for f in sorted(_BARE_FLAGS))}; --help prints the usage. "
           f"Nothing was read or written.")
     sys.exit(2)
+
+# `issue` reads an entry and never writes the board itself (publishing records the
+# address through `append`), so it leaves before any of the machinery below; the
+# work is in issue_export.py, out of this stdlib-only file (team chat 146-147).
+if len(sys.argv) > 1 and sys.argv[1] == "issue":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from issue_export import main as _issue_main
+    _issue_md = [a for a in sys.argv[2:] if a.endswith(".md") and not a.startswith("--")]
+    sys.exit(_issue_main(sys.argv[2:], Path(_issue_md[0]).resolve() if _issue_md
+                         else ROOT / "backlog.md"))
 
 # An explicit path lets --check run against any project's backlog (and against a fixture,
 # which is how the rules below are tested). Without one it reads this project's.

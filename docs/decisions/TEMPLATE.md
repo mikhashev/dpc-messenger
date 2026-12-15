@@ -101,7 +101,8 @@ without a look at LMCache, vLLM or SGLang, although an article under
 ruled those engines out, and their whole ecosystem dropped out of view with them.
 
 - **(a) The project's own reading:** `rg --no-ignore` over `ideas/dpc-research/articles`
-  (gitignored, so plain search tools miss it).
+  (gitignored, so plain search tools miss it). A contributor outside the core team does not
+  have this folder; (b) and (c) are what they owe.
 - **(b) The topic, not tied to our engine** (llama.cpp / Strata): how other serving
   systems, papers and projects solve the same problem.
 - **(c) One line per finding:** what we take, or why not, with the source address (URL or path).

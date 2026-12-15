@@ -116,6 +116,19 @@ def body_lines(message: str) -> int:
     return sum(1 for l in lines if l.strip() and not re.match(r"^[A-Za-z-]+-[Bb]y: ", l))
 
 
+SIGNED_TRAILER = re.compile(r"^(Signed-off-by|Co-authored-by):\s", re.IGNORECASE)
+TRAILER_EMAIL = re.compile(r"<[^<>\s]+@[^<>\s]+>")
+
+
+def private_findings(message: str, deny) -> List[str]:
+    """What the message carries that must not be public. A sign-off or co-author
+    trailer names its author's e-mail by design (CONTRIBUTING.md asks for
+    `git commit -s`), so that address is not a finding; the rest of the line is."""
+    lines = ((f"line {n}", TRAILER_EMAIL.sub("<>", l) if SIGNED_TRAILER.match(l) else l)
+             for n, l in enumerate(strip_comments(message).splitlines(), 1))
+    return private.report(lines, deny)
+
+
 def main(argv: List[str]) -> int:
     # The message being refused is not ASCII by definition, and a Windows console
     # is not UTF-8 by default — without this the reason for the refusal prints as
@@ -146,8 +159,7 @@ def main(argv: List[str]) -> int:
 
     # Below the scissors line `commit -v` puts the diff, which git does not store.
     kept = message.split("\n# ------------------------ >8")[0]
-    found = private.report(((f"line {n}", l) for n, l in enumerate(strip_comments(kept).splitlines(), 1)),
-                           private.denylist())
+    found = private_findings(kept, private.denylist())
     if found:
         print("commit-msg: refused - the message carries what must not be public:\n", file=sys.stderr)
         for line in found:

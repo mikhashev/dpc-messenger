@@ -1,7 +1,7 @@
 # D-PC Messenger - Licensing
 
-**Version:** 2.0 (Updated for D-PC Messenger)  
-**Last Updated:** November 2, 2025  
+**Version:** 3.0  
+**Last Updated:** December 15, 2026  
 **Copyright:** © 2025 Mike Shevchenko and D-PC Contributors
 
 ---
@@ -13,7 +13,8 @@
 1. **Privacy by Design** - Code transparency ensures verifiable privacy claims
 2. **User Sovereignty** - Protection from proprietary capture by tech giants
 3. **Collaborative Intelligence** - Enabling secure knowledge and compute sharing
-4. **Sustainable Development** - Supporting the project through optional commercial licensing
+4. **Sustainable Development** - Supported by consulting, integration, support and orchestration work
+   around the open code; no exception to these licenses is sold
 
 ---
 
@@ -46,15 +47,15 @@ D-PC Messenger Project
 │   └── Context firewall logic
 │   Why: Can be used in proprietary apps, but modifications stay open
 │
-├── Protocol Specifications     → CC0 (Public Domain)
-│   ├── DPTP protocol spec
-│   ├── .dpc_access format
-│   └── Federation Hub API
-│   Why: Maximum openness for the standard
-│
-└── Commercial License          → Available for Purchase
-    For enterprises requiring proprietary modifications
+└── Protocol Specifications     → CC0 (Public Domain)
+    ├── DPTP protocol spec
+    ├── .dpc_access format
+    └── Federation Hub API
+    Why: Maximum openness for the standard
 ```
+
+No commercial license is offered: nobody can buy a closed fork of the client or the hub.
+The project earns from services around the open code (section 5).
 
 ---
 
@@ -68,7 +69,7 @@ D-PC Messenger Project
 | **Use D-PC Messenger commercially?** | ✅ YES, free | GPL v3 |
 | **Modify the messenger?** | ✅ YES | GPL v3 |
 | **Distribute modified messenger?** | ✅ YES, must share source | GPL v3 |
-| **Create proprietary messenger fork?** | ❌ NO (or buy Commercial License) | GPL v3 |
+| **Create proprietary messenger fork?** | ❌ NO | GPL v3 |
 | **Use protocol libraries in my app?** | ✅ YES | LGPL v3 |
 | **Keep my app proprietary?** | ✅ YES (if only using LGPL libs) | LGPL v3 |
 | **Modify protocol libraries?** | ✅ YES, must share modifications | LGPL v3 |
@@ -86,7 +87,7 @@ D-PC Messenger Project
 - `dpc-resource-broker/` - Compute resource management — **planned, not present in this repository**
 
 Components marked planned are licensed in advance so the terms are settled before the
-code exists; today this licence covers `dpc-hub/`.
+code exists; today this license covers `dpc-hub/`.
 
 ### Key Terms
 
@@ -243,36 +244,20 @@ For D-PC to become the "SMTP for AI," the protocol specification must be:
 
 ---
 
-## 5. Commercial License (Optional)
+## 5. Working with D-PC commercially
 
-Organizations that need to:
-- Create proprietary messenger modifications
-- Integrate without GPL obligations
-- Remove copyleft requirements
-- Get enterprise support and indemnification
+Commercial use is free under the licenses above: run it in a company, build services on
+it, charge for your own work. What the project offers for money is work, not a license:
 
-Can purchase a **Commercial License**.
+- consulting and integration into a team's setup
+- support
+- orchestration of agents and workflows built on D-PC
 
-### Benefits
+There is no paid license that removes the copyleft. A closed-source fork of the client or
+the hub is not for sale, and the code people contribute stays under the license of the
+component it changes (see Contributing).
 
-| Feature | Open Source | Commercial |
-|---------|-------------|------------|
-| Use messenger client | ✅ Free (GPL) | ✅ Included |
-| Modify messenger | ✅ Free (must share) | ✅ Private mods OK |
-| Use protocol libraries | ✅ Free (LGPL) | ✅ Included |
-| Run federation hub | ✅ Free (AGPL) | ✅ Included |
-| Create closed-source fork | ❌ Violates GPL | ✅ Allowed |
-| Enterprise support | ❌ Community only | ✅ Dedicated SLA |
-| Legal indemnification | ❌ As-is | ✅ Covered |
-| Custom integrations | ❌ DIY | ✅ Professional services |
-
-### Pricing
-- **Startup:** $15,000/year (< 50 employees)
-- **Growth:** $75,000/year (50-500 employees)
-- **Enterprise:** Custom pricing (500+ employees)
-
-### Contact
-- Email: legoogmiha@gmail.com
+Contact: the address under [Getting Help](#getting-help).
 
 ---
 
@@ -334,7 +319,8 @@ omit section 6 (Installation Information) due to Apple's restrictions.
 **A:** Yes!
 - **If using LGPL libraries only:** ✅ Free, no restrictions
 - **If modifying messenger:** ✅ Free, but share modifications (GPL)
-- **If want proprietary modifications:** 💰 Commercial License
+- **If you want proprietary modifications to the messenger:** ❌ not offered; keep your own
+  code in a separate program, or build on the LGPL protocol library
 
 ### Q: Does GPL mean I can't charge for my app?
 
@@ -347,9 +333,8 @@ omit section 6 (Installation Information) due to Apple's restrictions.
 ### Q: Can Apple/Google steal D-PC code?
 
 **A:** No.
-- With GPL, they **must** open their modifications
-- Or they can buy Commercial License
-- Either way, project benefits
+- With GPL, they **must** open the modifications they distribute
+- There is no paid way around it
 
 ### Q: What if I just want to use the messenger?
 
@@ -366,27 +351,23 @@ omit section 6 (Installation Information) due to Apple's restrictions.
 
 ## Contributing
 
-**External contributions are not being accepted yet** (root README §Community &
-Support). The machinery below is written and waiting rather than in use: what
-checks a signature is the CLA Assistant webhook on the repository, not a
-workflow in `.github/`, and as measured on 2026-09-17T19:00Z it is active and
-subscribed but has recorded no delivery in the window since its last
-configuration change. Where the register of signatures actually lives is not
-something this side can see: the webhook points at cla-assistant.io, and
-[CLA.md](./CLA.md) §Manual Signing names a mailbox — neither is in this
-repository, and neither has been confirmed to hold a register. Read the check
-recorded in CLA.md §How to Sign, with its limits, before relying on any of it.
+Contributions are welcome. How to send one is in [CONTRIBUTING.md](./CONTRIBUTING.md).
 
-All code contributions require signing a Contributor License Agreement (CLA).
+**No CLA.** The project asks for no contributor license agreement and no copyright
+assignment. Two rules instead:
 
-**Why?** The CLA allows us to:
-- License your contributions under multiple licenses (GPL/LGPL/AGPL + Commercial)
-- Protect the project legally
-- Enable sustainable business model
+- **Inbound = outbound.** A contribution is licensed under the license of the component it
+  changes: AGPL v3 for `dpc-hub/`, GPL v3 for `dpc-client/`, LGPL v3 for `dpc-protocol/`,
+  CC0 for `specs/`; everything else in the repository is under GPL v3, the repository's
+  [LICENSE](./LICENSE). You keep your copyright.
+- **Developer Certificate of Origin 1.1** ([developercertificate.org](https://developercertificate.org/)).
+  Each commit of a pull request carries a `Signed-off-by: Your Name <email>` line
+  (`git commit -s`), which certifies that you have the right to submit it under that
+  license. A check on every pull request looks for it.
 
-**You retain copyright!** See [CLA.md](./CLA.md) for details.
-
-**Note:** Documentation contributions don't require a CLA.
+Because nobody signs a license grant to the project, the licenses above cannot later be
+changed for code someone else contributed without that person's consent. That is
+intended: the copyleft protects contributors too.
 
 ---
 
@@ -409,7 +390,7 @@ Contact: legoogmiha@gmail.com
 
 ## Third-party code
 
-Code taken from other projects keeps its licence and its notices in the files it came into.
+Code taken from other projects keeps its license and its notices in the files it came into.
 
 No entries are listed here at present.
 
@@ -417,7 +398,7 @@ No entries are listed here at present.
 
 **Ruach Studio** (Viktor Zhuromskyy, https://github.com/igrbible/Ruach_Studio). DPC's music player follows ideas from Ruach Studio (its cover chain, Match sections, the level a recording is transcribed at, a score's parts and a bar's seconds) and reimplements them as DPC's own code, written from a description of the behaviour, with no code copied. Mike (owner) decided this on 2026-11-26. The earlier port of `dpc-client/core/dpc_client_core/music/cover_score.py` (2026-11-26, up to the rewrite) carried Ruach's AGPL-3.0-or-later notice and attribution; the current file is DPC's own code and does not. There is no credit in the UI or the README, by Mike's decision of 2026-11-26. No right to the names «Ruach Studio» / «Руах Студия» or its logo is taken.
 
-**Model weights** keep their own licences (YuE2 and SheetSage2 are CC BY-NC 4.0) and are downloaded at run time, never bundled.
+**Model weights** keep their own licenses (YuE2 and SheetSage2 are CC BY-NC 4.0) and are downloaded at run time, never bundled.
 
 ---
 
@@ -430,7 +411,7 @@ No entries are listed here at present.
 
 ### Cannot combine with:
 - ❌ GPL v2 (without compatibility clause)
-- ❌ Proprietary licenses (without Commercial License)
+- ❌ Proprietary licenses
 - ❌ Licenses with additional restrictions
 
 ---
@@ -438,7 +419,7 @@ No entries are listed here at present.
 ## Full License Texts
 
 - **AGPL v3:** [LICENSE-AGPL](./LICENSE-AGPL)
-- **GPL v3:** [LICENSE](./LICENSE) — also the file GitHub reads as this repository's declared licence
+- **GPL v3:** [LICENSE](./LICENSE) — also the file GitHub reads as this repository's declared license
 - **LGPL v3:** [LICENSE-LGPL](./LICENSE-LGPL)
 - **CC0:** [LICENSE-CC0](./LICENSE-CC0)
 
@@ -452,9 +433,8 @@ No entries are listed here at present.
 **License Questions:**
 - Email: legoogmiha@gmail.com
 
-**Commercial Licensing:**
+**Consulting, integration and support:**
 - Email: legoogmiha@gmail.com
-- Phone: [To be added]
 
 **Legal Issues:**
 - Email: legoogmiha@gmail.com
@@ -474,8 +454,7 @@ No entries are listed here at present.
 
 ### Important Legal Notices
 
-1. **Educational and Research Use Only**
-   - This software is provided for educational and research purposes
+1. **Use at Your Own Risk**
    - The creators accept NO LIABILITY for any consequences of use
    - Users assume ALL RISKS associated with using this software
 
@@ -546,7 +525,7 @@ Before deploying this software, users should:
 1. 🔒 **Privacy by Design** requires code transparency
 2. 🛡️ **Protection** from proprietary capture
 3. 🤝 **Community** improvements benefit everyone
-4. 💰 **Sustainable** through optional commercial licensing
+4. 💼 **Sustainable** through consulting, integration and support around open code
 5. ✅ **Proven** model (Signal, VLC, WordPress)
 
 **Most common use case (90% of users):**
@@ -567,8 +546,8 @@ from dpc_protocol import Client  # LGPL - free to use!
 
 **Questions?** Open an issue or contact legoogmiha@gmail.com
 
-**Last Updated:** November 2, 2025  
-**Document Version:** 2.0
+**Last Updated:** December 15, 2026  
+**Document Version:** 3.0
 
 ---
 

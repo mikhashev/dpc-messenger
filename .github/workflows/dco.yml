@@ -1,0 +1,28 @@
+# Developer Certificate of Origin: every commit of a pull request is signed off by
+# its author (CONTRIBUTING.md#commits). Pull requests only; read-only token.
+name: dco
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  signoff:
+    name: Signed-off-by on every commit
+    # The release pull request dev -> main carries the team's own history, written
+    # before sign-off was asked for; only contributed pull requests are judged.
+    if: ${{ !(github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'dev') }}
+    runs-on: ubuntu-24.04
+    steps:
+      # No `ref:` - the default refs/pull/N/merge carries both ends, also from a fork,
+      # whose head sha the base repository cannot fetch by itself.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 tools/dco_check.py "$BASE" "$HEAD"

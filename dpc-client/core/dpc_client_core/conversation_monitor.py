@@ -3097,13 +3097,26 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         Order is kept and duplicates dropped, so the value reads the way the
         extraction did. Messages with no `content_hash` — written before
         signing existed — are left out rather than faked: they cannot be
-        proven, and claiming them would refuse honest voters forever.
+        proven, and claiming them would refuse honest voters forever. So are
+        records no voter can come to hold: this node's own notes about a peer's
+        file (never exported) and, in a group, records by authors off the
+        roster (withheld by every receiver).
         """
+        local_node = self._local_node_id()
+        noted_here = getattr(self, "_local_file_notes", ())
+        roster = self._window_roster(local_node)
         by_id = {}
-        unprovable = 0
+        unprovable = local_notes = off_roster = 0
         for stored in self.message_history:
             content_hash = stored.get("content_hash")
             if not content_hash:
+                continue
+            if stored.get("id") in noted_here or is_local_file_note(stored, local_node):
+                local_notes += 1
+                continue
+            author = stored.get("sender_node_id")
+            if roster is not None and author and author not in roster:
+                off_roster += 1
                 continue
             if not self._hash_matches_record(stored):
                 unprovable += 1
@@ -3113,6 +3126,12 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             logger.info(
                 "Window: left out %d record(s) whose stored hash does not recompute "
                 "(conversation %s)", unprovable, self.conversation_id,
+            )
+        if local_notes or off_roster:
+            logger.info(
+                "Window: left out %d local file note(s) and %d record(s) by authors off "
+                "the roster, which no voter can hold (conversation %s)",
+                local_notes, off_roster, self.conversation_id,
             )
 
         seen = set()
@@ -3126,6 +3145,18 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 seen.add(content_hash)
                 window.append(content_hash)
         return window
+
+    def _window_roster(self, local_node: Optional[str]) -> Optional[set]:
+        """The group's members as this monitor holds them, or None outside a
+        group: only a group receiver withholds by roster."""
+        if not str(self.conversation_id).startswith("group-"):
+            return None
+        members = {p.get("node_id") for p in (self.participants or ()) if p.get("node_id")}
+        if not members:
+            return None
+        if local_node:
+            members.add(local_node)
+        return members
 
     def _hash_matches_record(self, stored: Dict[str, Any]) -> bool:
         """Can a peer verify this record from the record itself?

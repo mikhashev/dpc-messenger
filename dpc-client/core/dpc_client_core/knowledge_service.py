@@ -1147,6 +1147,7 @@ class KnowledgeService:
         group_id: str,
         rejected: Optional[List[Dict[str, Any]]] = None,
         request_id: Optional[str] = None,
+        withheld: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         """Re-try the votes deferred on this group after a history answer.
 
@@ -1156,6 +1157,8 @@ class KnowledgeService:
                 record that arrived and failed its own signature is a different
                 verdict from one that never came, and the person is told which.
             request_id: the request the answer echoed, for the log only
+            withheld: records that arrived and were not merged because their
+                author is off this node's roster; a third verdict, told apart.
         """
         store = self._pending_vote_store()
         waiting = [pid for pid, p in store.items() if p.get("conversation_id") == group_id]
@@ -1197,6 +1200,10 @@ class KnowledgeService:
                 r for r in (rejected or [])
                 if r.get("content_hash") in still_missing
             ]
+            off_roster = {
+                r.get("content_hash") for r in (withheld or ())
+                if r.get("content_hash") in still_missing
+            }
             if unverifiable:
                 reason = "unverifiable_record"
                 message = (
@@ -1204,11 +1211,20 @@ class KnowledgeService:
                     f"verify, so they were not stored. This proposal cannot be voted on "
                     f"here: it was read from text this node cannot confirm."
                 )
+            elif off_roster:
+                reason = "author_off_the_roster"
+                never_came = len(still_missing) - len(off_roster)
+                message = (
+                    f"{len(off_roster)} of the missing messages arrived from an author not "
+                    f"on this group's current roster, so this node does not merge them"
+                    + (f"; {never_came} more did not arrive" if never_came else "")
+                    + f". Your {pending['vote']} was not cast."
+                )
             else:
                 reason = "records_not_held"
                 message = (
-                    f"The peer answered without {len(still_missing)} of the messages this "
-                    f"proposal was read from. Your {pending['vote']} was not cast."
+                    f"{len(still_missing)} of the messages this proposal was read from "
+                    f"did not arrive from the peer. Your {pending['vote']} was not cast."
                 )
             logger.warning(
                 "Deferred vote on %s becomes an abstention: %s (%d record(s) still missing)",
@@ -1217,6 +1233,7 @@ class KnowledgeService:
             await self._abstain_with_reason(proposal_id, group_id, reason, message, extra={
                 "missing_messages": len(still_missing),
                 "unverifiable": [r.get("content_hash") for r in unverifiable],
+                "withheld": sorted(off_roster),
             })
 
     async def _abstain_with_reason(

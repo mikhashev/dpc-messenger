@@ -1,6 +1,6 @@
 # D-PC Messenger Development Roadmap
 
-> **Status:** Alpha | **Last Updated:** 2026-11-22 | **Current Version:** 0.31.0 | **Current Phase:** Phase 2 (Track 1 Agent Maturity mostly complete; Track 2 Team Collaboration: see its section and the board; since 2026-11-12 the work on `dev` is mostly the local engines and the music player, see *Local engines, the card and the music player* below — the client targets Windows, Linux and macOS; star topology)
+> **Status:** Alpha | **Last Updated:** 2026-11-22 | **Current Version:** 0.31.1 | **Current Phase:** Phase 2 (Track 1 Agent Maturity mostly complete; Track 2 Team Collaboration: see its section and the board; since 2026-11-12 the work on `dev` is mostly the local engines and the music player, see *Local engines, the card and the music player* below — the client targets Windows, Linux and macOS; star topology)
 
 ---
 
@@ -27,15 +27,15 @@ measured both from git and found the number had no source.
 
 | axis | decisions | board entries | awaiting observation |
 |---|---|---|---|
-| **collective** | ADR-031 accepted · ADR-032 accepted · ADR-036 accepted · ADR-037 accepted · ADR-038 accepted · ADR-042 accepted · ADR-047 accepted · ADR-048 accepted · ADR-049 accepted · ADR-050 proposed · ADR-051 accepted · ADR-053 accepted · ADR-054 accepted · ADR-056 implemented | 298 | 105 |
+| **collective** | ADR-031 accepted · ADR-032 accepted · ADR-036 accepted · ADR-037 accepted · ADR-038 accepted · ADR-042 accepted · ADR-047 accepted · ADR-048 accepted · ADR-049 accepted · ADR-050 proposed · ADR-051 accepted · ADR-053 accepted · ADR-054 accepted · ADR-056 implemented | 299 | 106 |
 | **knowledge** | ADR-028 accepted · ADR-029 accepted · ADR-030 implemented · ADR-033 implemented · ADR-034 accepted · ADR-043 proposed · ADR-045 accepted · ADR-046 accepted · ADR-048 accepted · ADR-051 accepted · ADR-056 implemented | 287 | 71 |
 | **network** | ADR-040 accepted · ADR-041 accepted · ADR-044 implemented · ADR-045 accepted · ADR-046 accepted · ADR-047 accepted · ADR-050 proposed · ADR-052 implemented · ADR-053 accepted · ADR-054 accepted | 441 | 105 |
-| **honesty** | ADR-027 proposed · ADR-039 accepted · ADR-041 accepted · ADR-042 accepted · ADR-049 accepted · ADR-055 accepted · ADR-057 accepted | 510 | 126 |
-| **reach** | ADR-035 accepted · ADR-043 proposed · ADR-057 accepted | 179 | 62 |
+| **honesty** | ADR-027 proposed · ADR-039 accepted · ADR-041 accepted · ADR-042 accepted · ADR-049 accepted · ADR-055 accepted · ADR-057 accepted | 511 | 125 |
+| **reach** | ADR-035 accepted · ADR-043 proposed · ADR-057 accepted | 183 | 62 |
 
 **Observation debt: 424 under an axis + 19 in entries that carry none = 443.** Work finished and never seen working; per axis it says which direction is running ahead of its evidence.
 
-Not yet placed: 129 of 1683 board entries carry no axis, and a guessed one would report coverage this does not have.
+Not yet placed: 129 of 1689 board entries carry no axis, and a guessed one would report coverage this does not have.
 
 Rendered from `docs/decisions/*.md` front matter and `backlog.md`. Nothing here is written by hand; correct it at the source and re-run `uv run python tools/backlog/build.py --roadmap`.
 

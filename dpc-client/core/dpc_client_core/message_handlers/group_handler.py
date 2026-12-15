@@ -1357,10 +1357,12 @@ class GroupHistoryResponseHandler(MessageHandler):
 
         monitor = self.service._get_or_create_conversation_monitor(group_id)
         known = set(getattr(monitor, "message_ids", None) or ())
-        history = self._withhold_records_off_the_roster(group_id, sender_node_id, history, known)
+        history, withheld = self._withhold_records_off_the_roster(
+            group_id, sender_node_id, history, known)
         if not history:
             if retry_votes is not None:
-                await retry_votes(group_id, rejected=[], request_id=request_id)
+                await retry_votes(group_id, rejected=[], request_id=request_id,
+                                  withheld=withheld)
             return None
 
         # v0.20.0: Use merge_history instead of import_history
@@ -1391,7 +1393,8 @@ class GroupHistoryResponseHandler(MessageHandler):
             monitor.import_history(history)
 
         if retry_votes is not None:
-            await retry_votes(group_id, rejected=rejected, request_id=request_id)
+            await retry_votes(group_id, rejected=rejected, request_id=request_id,
+                              withheld=withheld)
 
         # A voice record that came by this answer takes the transcription a member
         # sent ahead of it, and the open chat is told as for a live attach.
@@ -1410,8 +1413,8 @@ class GroupHistoryResponseHandler(MessageHandler):
         return None
 
     def _withhold_records_off_the_roster(self, group_id: str, sender_node_id: str,
-                                         history: list, held_ids: set) -> list:
-        """The records of this answer that may be merged as new.
+                                         history: list, held_ids: set) -> tuple:
+        """The records of this answer that may be merged as new, and those withheld.
 
         A record by an author off our CURRENT roster is not merged as new and
         so wakes nobody; records already held, and records naming no author,
@@ -1434,7 +1437,7 @@ class GroupHistoryResponseHandler(MessageHandler):
                 len(withheld), group_id, sender_node_id[:20],
                 ", ".join(sorted({str(r.get("sender_node_id"))[:20] for r in withheld})),
             )
-        return kept
+        return kept, withheld
 
     async def _wake_merged_mentions(self, group_id: str, merged: list) -> None:
         """Route the mentions in records this merge added, once, as live.

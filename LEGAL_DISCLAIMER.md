@@ -4,8 +4,6 @@ D-PC MESSENGER - LEGAL NOTICE AND WARNINGS
                     ⚠️  CRITICAL LEGAL WARNINGS  ⚠️
 ================================================================================
 
-THIS SOFTWARE IS PROVIDED FOR EDUCATIONAL AND RESEARCH PURPOSES ONLY.
-
 By accessing, using, or distributing this software, you acknowledge that you
 have read, understood, and agree to comply with ALL terms and conditions
 outlined in this notice, the LICENSING.md file, and applicable laws.

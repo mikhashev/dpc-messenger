@@ -161,3 +161,34 @@ class TestTheWrapperRunsEverywhere:
         accepted.write_text(GOOD, encoding="utf-8")
         assert subprocess.run([sh, str(self.WRAPPER), str(refused)]).returncode == 1
         assert subprocess.run([sh, str(self.WRAPPER), str(accepted)]).returncode == 0
+
+
+AT = "@"
+
+
+class TestASignOffIsNotALeak:
+    """CONTRIBUTING.md asks for `git commit -s`, which writes the author's real
+    e-mail into the message; the hook must not refuse what the guide asks for."""
+
+    def test_a_signed_off_by_with_a_real_address_passes(self):
+        message = GOOD + f"\nSigned-off-by: Alice A <alice{AT}gmail.com>\n"
+        assert hook.private_findings(message, []) == []
+
+    def test_a_lowercase_co_authored_by_trailer_passes_too(self):
+        message = GOOD + f"\nCo-authored-by: Bob B <bob{AT}gmail.com>\n"
+        assert hook.private_findings(message, []) == []
+
+    def test_the_same_address_in_the_body_is_still_refused(self):
+        message = GOOD + f"\nwrite to alice{AT}gmail.com for the logs\n"
+        assert len(hook.private_findings(message, [])) == 1
+
+    def test_a_trailer_does_not_hide_an_address_after_it_or_a_denylisted_name(self):
+        message = GOOD + f"\nSigned-off-by: Alice A <alice{AT}gmail.com> cc carol{AT}gmail.com\n"
+        assert len(hook.private_findings(message, [])) == 1
+        message = GOOD + f"\nSigned-off-by: Secret Name <alice{AT}gmail.com>\n"
+        assert len(hook.private_findings(message, ["Secret Name"])) == 1
+
+    def test_the_hook_accepts_a_signed_off_commit_end_to_end(self, tmp_path):
+        path = tmp_path / "msg"
+        path.write_text(GOOD + f"\nSigned-off-by: Alice A <alice{AT}gmail.com>\n", encoding="utf-8")
+        assert hook.main(["commit-msg", str(path)]) == 0
