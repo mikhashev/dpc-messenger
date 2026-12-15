@@ -134,6 +134,15 @@ def test_cyrillic_and_a_bare_issue_number_are_found_and_a_named_one_is_not():
     assert "bare issue number" not in _kinds("# Title\n\nAs in issue #12.")
 
 
+def test_guide_as_an_ordinary_word_is_not_a_name():
+    assert "team member" not in _kinds("Follow the Quick Start Guide and the DPC Agent Guide.")
+
+
+def test_a_bare_number_at_the_start_of_a_line_is_found_and_a_heading_mark_is_not_a_number():
+    assert "a bare issue number" in _kinds("# Title\n\n#12 is the one.")
+    assert "bare issue number" not in _kinds("# Title\n\n## What happens\n\nFine.")
+
+
 def test_a_clean_draft_has_no_finding():
     assert ix.findings(CLEAN, tracked=["docs/GLOSSARY.md"]) == []
 
@@ -165,6 +174,11 @@ def test_a_dirty_draft_is_refused_and_a_clean_one_passes(tmp_path, capsys):
 
 def test_a_draft_without_a_title_line_is_refused(tmp_path, capsys):
     draft = _draft_file(tmp_path, "No title here.\n")
+    assert ix.main(["A-TEST-WRITES-INTO-THE-REAL-HOME", f"--from-file={draft}"], _board(tmp_path)) == 2
+
+
+def test_an_empty_title_is_refused(tmp_path, capsys):
+    draft = _draft_file(tmp_path, "#   \n\nBody.\n")
     assert ix.main(["A-TEST-WRITES-INTO-THE-REAL-HOME", f"--from-file={draft}"], _board(tmp_path)) == 2
 
 

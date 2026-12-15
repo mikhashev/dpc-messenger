@@ -45,7 +45,8 @@ INTERNAL = (
     ("an agent's folder id", re.compile(r"\bagent_(?:[a-z]+_[0-9a-f]{6,}|\d{3})\b")),
 )
 # The team's members by the names they post under. A stranger needs the decision, not who said it.
-INTERNAL_NAMES = ("Mike", "CC", "Anti", "Ark", "Forge", "Zcode", "Johnny", "Muse", "Giga", "Guide")
+INTERNAL_NAMES = ("Mike", "CC", "Anti", "Ark", "Forge", "Zcode", "Johnny", "Muse", "Giga",
+                  "Warren", "Iris", "Chado")
 NAME = re.compile(r"\b(" + "|".join(INTERNAL_NAMES) + r")(?:_\w+)?\b")
 CYRILLIC = re.compile(r"[Ѐ-ӿ]")
 PATHLIKE = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:py|md|ts|svelte|js|json|ya?ml|toml|rs|ini|txt))(?::\d+(?:-\d+)?)?\b")
@@ -144,7 +145,7 @@ def findings(text: str, tracked: Optional[Sequence[str]] = None, deny: Sequence[
     if commit_msg is not None:
         # chat_numbers skips lines that start with '#' (git comments); here those are the
         # title and the section headings, so the marks go and the numbering stays.
-        plain = "\n".join(l.lstrip("#").lstrip() for l in text.splitlines())
+        plain = "\n".join(re.sub(r"^#{1,6}\s+", "", l) for l in text.splitlines())
         found += [f"a bare issue number, {hit}" for hit in commit_msg.chat_numbers(plain)]
     return found
 
@@ -161,8 +162,8 @@ def entry_problems(section: Optional[str], body: Sequence[str]) -> List[str]:
 def read_draft(path: Path) -> Tuple[str, str]:
     text = path.read_text(encoding="utf-8")
     first, _, rest = text.partition("\n")
-    if not first.startswith("# "):
-        raise ValueError(f"{path}: the first line must be '# <title>'")
+    if not first.startswith("# ") or not first[2:].strip():
+        raise ValueError(f"{path}: the first line must be '# <title>' with a title")
     return first[2:].strip(), rest.lstrip("\n")
 
 
@@ -235,7 +236,11 @@ def main(argv: Sequence[str], board_path: Path) -> int:
     if created.returncode != 0:
         print(f"gh issue create failed; nothing was recorded:\n{created.stderr.strip()}")
         return 1
-    url = created.stdout.strip().splitlines()[-1]
+    lines = created.stdout.strip().splitlines()
+    if not lines:
+        print("gh issue create printed no address; check GitHub and record it on the entry by hand")
+        return 1
+    url = lines[-1]
     print(f"opened {url}")
     recorded = subprocess.run(
         [sys.executable, str(Path(__file__).with_name("build.py")), "append", name,
