@@ -19,7 +19,9 @@
   import type { Message, Mention, RejectedRecord } from '$lib/types.js';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { revealInFolder } from '$lib/utils/revealInFolder';
-  import { playsInline, knownDurationSeconds, isAttachmentPlaceholderText } from '$lib/utils/pendingAttachment';
+  import {
+    playsInline, previewsImageInline, knownDurationSeconds, isAttachmentPlaceholderText,
+  } from '$lib/utils/pendingAttachment';
   import {
     audioMetaParts, attachmentCaption, musicTrackIdOf, showsOpenInPlayer, renderableAttachments,
   } from '$lib/utils/musicAttachment';
@@ -629,9 +631,14 @@
                   {/if}
                 </div>
               {:else}
-                <!-- Regular file attachment; an audio/* file also plays here (ADR-051 D19) -->
+                <!-- Regular file attachment; audio/* plays inline (ADR-051 D19) and image/* previews inline -->
                 {@const missingHere = isMissingHere(attachment)}
-                <div class="file-attachment" class:audio-file={!missingHere && playsInline(attachment)}>
+                {@const imagePreview = !missingHere && previewsImageInline(attachment)}
+                <div
+                  class="file-attachment"
+                  class:audio-file={!missingHere && playsInline(attachment)}
+                  class:image-file={imagePreview}
+                >
                   <div class="file-details">
                     <div class="file-name">{attachment.filename}</div>
                     <div class="file-meta">
@@ -662,6 +669,10 @@
                             showDownload={false}
                           />
                         {/key}
+                      </div>
+                    {:else if imagePreview}
+                      <div class="file-image-preview">
+                        <ImageMessage {attachment} {conversationId} hideInfo={true} />
                       </div>
                     {/if}
                     {#if attachment.file_path && revealErrors[attachment.file_path]}
@@ -1023,12 +1034,14 @@
     min-width: 0;
   }
 
-  /* The player sits under the name; "Show in folder" stays at the top right. */
-  .file-attachment.audio-file {
+  /* The player or preview sits under the name; "Show in folder" stays at the top right. */
+  .file-attachment.audio-file,
+  .file-attachment.image-file {
     align-items: flex-start;
   }
 
-  .file-audio-player {
+  .file-audio-player,
+  .file-image-preview {
     margin-top: 8px;
   }
 

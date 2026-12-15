@@ -39,9 +39,10 @@
   interface Props {
     attachment: ImageAttachment;
     conversationId: string;
+    hideInfo?: boolean;
   }
 
-  let { attachment, conversationId }: Props = $props();
+  let { attachment, conversationId, hideInfo = false }: Props = $props();
 
   // Modal state
   let showFullImage = $state(false);
@@ -73,7 +74,7 @@
 </script>
 
 <div class="image-message">
-  {#if attachment.thumbnail || attachment.file_path}
+  {#if imageSrc}
     <!-- Thumbnail with click to expand -->
     <div class="image-thumbnail-container">
       <button
@@ -98,13 +99,15 @@
     </div>
   {/if}
 
-  <!-- Filename and size -->
-  <div class="image-info">
-    <span class="filename">{attachment.filename}</span>
-    {#if attachment.size_mb}
-      <span class="file-size">({attachment.size_mb} MB)</span>
-    {/if}
-  </div>
+  <!-- Filename and size (hidden when embedded inside a file row that already displays them) -->
+  {#if !hideInfo}
+    <div class="image-info">
+      <span class="filename">{attachment.filename}</span>
+      {#if attachment.size_mb}
+        <span class="file-size">({attachment.size_mb} MB)</span>
+      {/if}
+    </div>
+  {/if}
 
   <!-- Vision analysis result (AI chat only) -->
   {#if isAIChat && attachment.vision_analyzed && attachment.vision_result}
@@ -121,7 +124,7 @@
 </div>
 
 <!-- Full Image Modal -->
-{#if showFullImage && (attachment.thumbnail || attachment.file_path)}
+{#if showFullImage && imageSrc}
   <div
     class="full-image-overlay"
     role="presentation"

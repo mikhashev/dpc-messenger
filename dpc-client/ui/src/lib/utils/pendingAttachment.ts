@@ -5,6 +5,8 @@
 // one replaces the older, and the composer says so.
 
 import type { MessageAttachment } from '$lib/types.js';
+import { isMissingHere } from './attachmentRequest';
+import { detectWindows, isForeignPath, type ImageSrcOptions } from './attachmentSrc';
 
 /** A file picked with the paperclip, waiting in the composer for Send. */
 export type PendingFile = {
@@ -87,6 +89,45 @@ export function playsInline(attachment: Pick<MessageAttachment, 'type' | 'mime_t
     && typeof attachment.mime_type === 'string'
     && attachment.mime_type.toLowerCase().startsWith('audio/')
     && !!attachment.file_path;
+}
+
+/** Max file size previewed inline as an image in chat (25 MiB cap protects the webview). */
+export const MAX_INLINE_IMAGE_PREVIEW_BYTES = 25 * 1024 * 1024;
+
+/** Browser-safe raster image MIME types previewed inline when sent as a `file` attachment. */
+export const INLINE_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/gif',
+  'image/webp',
+  'image/bmp',
+  'image/avif',
+]);
+
+/**
+ * A `file` attachment (e.g. a still posted by an agent via `chat_post_file` or a
+ * paperclip image file) whose local bytes are present on this node and safe to preview
+ * inline in the bubble alongside its file row.
+ */
+export function previewsImageInline(
+  attachment: Partial<Pick<MessageAttachment, 'type' | 'mime_type' | 'file_path' | 'size_bytes' | 'size_mb' | 'available'>> | null | undefined,
+  opts: ImageSrcOptions = {},
+): boolean {
+  if (!attachment || attachment.type !== 'file') return false;
+  if (isMissingHere(attachment)) return false;
+  if (typeof attachment.mime_type !== 'string') return false;
+  const mime = attachment.mime_type.split(';', 1)[0].trim().toLowerCase();
+  if (!INLINE_IMAGE_MIME_TYPES.has(mime)) return false;
+  if (typeof attachment.file_path !== 'string' || !attachment.file_path) return false;
+  const isWindows = opts.isWindows ?? detectWindows();
+  if (isForeignPath(attachment.file_path, isWindows)) return false;
+  if (typeof attachment.size_bytes === 'number' && Number.isFinite(attachment.size_bytes) && attachment.size_bytes > 0) {
+    if (attachment.size_bytes > MAX_INLINE_IMAGE_PREVIEW_BYTES) return false;
+  } else if (typeof attachment.size_mb === 'number' && Number.isFinite(attachment.size_mb) && attachment.size_mb > 0) {
+    if (attachment.size_mb > MAX_INLINE_IMAGE_PREVIEW_BYTES / (1024 * 1024)) return false;
+  }
+  return true;
 }
 
 const PLACEHOLDER_VERBS = ['Sent', 'Received'];

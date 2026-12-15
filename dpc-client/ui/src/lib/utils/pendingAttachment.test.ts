@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import {
-    composerHasContent, fileSendFields, formatMegabytes, isAttachmentPlaceholderText, knownDurationSeconds,
-    mimeTypeFromName,
-    pendingFileFrom, pendingFileTypeLabel, playsInline, replacedAttachmentNotice,
+    composerHasContent, fileSendFields, formatMegabytes, INLINE_IMAGE_MIME_TYPES,
+    isAttachmentPlaceholderText, knownDurationSeconds, MAX_INLINE_IMAGE_PREVIEW_BYTES,
+    mimeTypeFromName, pendingFileFrom, pendingFileTypeLabel, playsInline,
+    previewsImageInline, replacedAttachmentNotice,
 } from './pendingAttachment';
 
 describe('the pending file', () => {
@@ -111,5 +112,66 @@ describe('the line core writes for an attachment sent without words is not shown
         const odd = [{ filename: 'a (b) [c].mp3' }];
         expect(isAttachmentPlaceholderText('Sent file: a (b) [c].mp3 (2.5 MB)', odd)).toBe(true);
         expect(isAttachmentPlaceholderText('Sent file: aXbX.mp3 (2.5 MB)', [{ filename: 'a.b.mp3' }])).toBe(false);
+    });
+});
+
+describe('an image file previews inline in the chat', () => {
+    const winPath = 'C:\\Users\\<user>\\.dpc\\conversations\\group-1\\files\\still_S02.png';
+    const posixPath = '/home/<user>/.dpc/conversations/group-1/files/still_S02.png';
+
+    it('accepts safe raster image/* file attachments with local bytes within the size cap', () => {
+        for (const mime of INLINE_IMAGE_MIME_TYPES) {
+            expect(previewsImageInline({
+                type: 'file', mime_type: mime, file_path: winPath, size_bytes: 1_880_000,
+            }, { isWindows: true })).toBe(true);
+        }
+        expect(previewsImageInline({
+            type: 'file', mime_type: 'Image/WebP; charset=binary', file_path: posixPath,
+            size_bytes: MAX_INLINE_IMAGE_PREVIEW_BYTES,
+        }, { isWindows: false })).toBe(true);
+        // Legacy records without size_bytes/size_mb still preview when local bytes exist.
+        expect(previewsImageInline({
+            type: 'file', mime_type: 'image/jpeg', file_path: posixPath,
+        }, { isWindows: false })).toBe(true);
+    });
+
+    it('refuses files missing on this node, foreign paths, and files above the 25 MiB cap', () => {
+        expect(previewsImageInline({
+            type: 'file', mime_type: 'image/png', file_path: winPath, available: false,
+        }, { isWindows: true })).toBe(false);
+        expect(previewsImageInline({
+            type: 'file', mime_type: 'image/png', file_path: posixPath,
+        }, { isWindows: true })).toBe(false);
+        expect(previewsImageInline({
+            type: 'file', mime_type: 'image/png', file_path: winPath,
+        }, { isWindows: false })).toBe(false);
+        expect(previewsImageInline({
+            type: 'file', mime_type: 'image/png', file_path: winPath,
+            size_bytes: MAX_INLINE_IMAGE_PREVIEW_BYTES + 1,
+        }, { isWindows: true })).toBe(false);
+        expect(previewsImageInline({
+            type: 'file', mime_type: 'image/png', file_path: winPath,
+            size_mb: 25.1,
+        }, { isWindows: true })).toBe(false);
+    });
+
+    it('keeps neighbouring types, missing path/mime, and non-file attachments out', () => {
+        for (const mime of [
+            'video/mp4', 'video/webm', 'audio/mpeg', 'image/svg+xml', 'image/tiff',
+            'application/pdf', 'application/octet-stream',
+        ]) {
+            expect(previewsImageInline({
+                type: 'file', mime_type: mime, file_path: winPath, size_bytes: 1024,
+            }, { isWindows: true })).toBe(false);
+        }
+        expect(previewsImageInline({ type: 'file', mime_type: 'image/png' }, { isWindows: true })).toBe(false);
+        expect(previewsImageInline({ type: 'file', file_path: winPath }, { isWindows: true })).toBe(false);
+        expect(previewsImageInline({
+            type: 'image', mime_type: 'image/png', file_path: winPath,
+        }, { isWindows: true })).toBe(false);
+        expect(previewsImageInline({
+            type: 'voice', mime_type: 'audio/webm', file_path: winPath,
+        }, { isWindows: true })).toBe(false);
+        expect(previewsImageInline(null, { isWindows: true })).toBe(false);
     });
 });
