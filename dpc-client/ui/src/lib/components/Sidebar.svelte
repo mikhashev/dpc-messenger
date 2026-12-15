@@ -60,6 +60,8 @@
   let modelConfigSleepProvider = $state('');
   let modelConfigSnapshotProvider = $state('');
   let modelConfigSnapshotThreshold = $state<number>(8000);
+  // ResearchLimitGuard's limit for this agent (research_limit_rounds; default 15).
+  let modelConfigResearchLimit = $state<number | string>(15);
   let modelConfigCompactionEnabled = $state<boolean>(false);
   let modelConfigCompactionProvider = $state('');
   let modelConfigCompactionThreshold = $state<number>(0.8);
@@ -314,6 +316,9 @@
         : 8000;
       modelConfigCompactionEnabled = result.compaction_enabled === true;
       modelConfigCompactionProvider = result.compaction_provider || '';
+      modelConfigResearchLimit = Number(result.research_limit_rounds) > 0
+        ? Number(result.research_limit_rounds)
+        : 15;
       modelConfigLoaded = {
         main: modelConfigProviderAlias,
         sleep: modelConfigSleepProvider,
@@ -352,6 +357,7 @@
         retrievalText: modelConfigRetrievalText,
         reasoningEffort: modelConfigReasoningEffort,
         voiceProvider: modelConfigVoiceProvider,
+        researchLimitRounds: modelConfigResearchLimit,
         loadedProviderAlias: modelConfigLoaded.main,
       }));
       showModelConfigPopup = false;
@@ -519,7 +525,7 @@
     onUnlinkAgentTelegram?: (agentId: string) => Promise<void>;
     onSetAgentTelegramEnabled?: (agentId: string, enabled: boolean) => Promise<void>;
     onGetAgentModelConfig: (agentId: string) => Promise<any>;
-    onSaveAgentModelConfig: (agentId: string, config: { provider_alias: string | null; sleep_provider_alias: string | null; snapshot_summarize_provider?: string | null; snapshot_summarize_threshold?: number | null; compaction_enabled?: boolean; compaction_provider?: string | null; compaction_threshold?: number | null; retrieval_vector?: 'native' | 'grafeo'; retrieval_text?: 'native' | 'grafeo'; voice_provider_alias?: string }) => Promise<void>;
+    onSaveAgentModelConfig: (agentId: string, config: { provider_alias: string | null; sleep_provider_alias: string | null; snapshot_summarize_provider?: string | null; snapshot_summarize_threshold?: number | null; compaction_enabled?: boolean; compaction_provider?: string | null; compaction_threshold?: number | null; retrieval_vector?: 'native' | 'grafeo'; retrieval_text?: 'native' | 'grafeo'; voice_provider_alias?: string; research_limit_rounds?: number | null }) => Promise<void>;
   } = $props();
 
   // The agent whose dialog is open, and the two states it can be in. Being
@@ -1361,6 +1367,25 @@
           {:else}
             This model names no words of its own, so the list is the shared scale and the provider folds it onto whatever its model can do. Off is the one value all of them accept.
           {/if}
+        </p>
+
+        <label for="agent-research-limit" class="dialog-label">Rounds without progress before the agent must answer:</label>
+        <input
+          id="agent-research-limit"
+          class="dialog-input"
+          type="number"
+          min="5"
+          max="60"
+          step="1"
+          bind:value={modelConfigResearchLimit}
+        />
+        <p class="dialog-hint">
+          How many rounds in a row this agent may call tools without writing any text and
+          without getting anything new before it is stopped and asked for its answer. New
+          ground resets the count: a page, file part or address not read before in the task,
+          or a shell command not run before whose output is new and not an error. From 5 to
+          60; default 15. Whatever the number, 60 rounds without any text stop the agent.
+          The next turn uses it.
         </p>
 
         <label for="agent-voice" class="dialog-label">Voice model:</label>

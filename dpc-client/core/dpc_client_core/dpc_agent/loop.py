@@ -78,6 +78,27 @@ log = logging.getLogger(__name__)
 
 # Default configuration
 DEFAULT_MAX_ROUNDS = 200
+# ResearchLimitGuard's default: consecutive tool-only rounds without progress
+# before the agent is stopped and asked for its answer. An agent's config
+# overrides it with research_limit_rounds (agent configuration dialog).
+DEFAULT_RESEARCH_LIMIT_ROUNDS = 15
+# The range the agent configuration dialog offers. Above 60 the guard's ceiling of
+# 60 tool-only rounds would stop the agent first, so a larger number would promise
+# what does not happen.
+RESEARCH_LIMIT_ROUNDS_RANGE = (5, 60)
+
+
+def research_limit_rounds(config: Optional[Dict[str, Any]]) -> int:
+    """The agent's limit from its config dict: research_limit_rounds when it is a
+    whole number in range, else the default (a missing, hand-edited or out-of-range
+    value never turns the guard off)."""
+    value = (config or {}).get("research_limit_rounds")
+    low, high = RESEARCH_LIMIT_ROUNDS_RANGE
+    if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high:
+        return value
+    return DEFAULT_RESEARCH_LIMIT_ROUNDS
+
+
 DEFAULT_TIMEOUT_SEC = 120
 # How many times one turn asks again after a call written as text: once since the last
 # tool ran, and this many in all, because each retry is a round of generation. Johnny's turn of 2026-11-03 wrote one 4 times in 32
@@ -2615,6 +2636,7 @@ async def _run_llm_loop(
     on_stream_discard: Optional[Callable[[str], Awaitable[None]]] = None,
     unbacked_claim_return_round: bool = True,
     unbacked_return: Optional[Dict[str, Any]] = None,
+    research_limit_rounds: int = DEFAULT_RESEARCH_LIMIT_ROUNDS,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """
     Core LLM-with-tools loop; callers use `run_llm_loop`.
@@ -2705,7 +2727,9 @@ async def _run_llm_loop(
     hooks = HookRegistry()
     hooks.register(RoundLimitGuard(max_rounds=max_rounds))
     hooks.register(ToolLimitGuard())
-    hooks.register(ResearchLimitGuard())
+    # The agent's own limit of rounds without text and without progress (its
+    # config's research_limit_rounds); the guard's 60-round ceiling does not move.
+    hooks.register(ResearchLimitGuard(max_consecutive=research_limit_rounds))
     hooks.register(LoopGuard())
     _budget_guard = BudgetLimitGuard(budget_remaining_usd=budget_remaining_usd)
     hooks.register(_budget_guard)

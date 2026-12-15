@@ -8,6 +8,7 @@ exposes a ``stop_message()`` that the loop reads via
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from typing import Optional
@@ -82,10 +83,9 @@ class ToolLimitGuard(GuardMiddleware):
 #
 # Read-only exploration tools (search, listing, repository history, session
 # archive) are in the set too: each call with new args reads something new, and
-# a repeat does not count. run_shell is OUT on purpose. A shell loop is the very
-# spiral this guard exists for, and command strings do not normalise reliably
-# (one command spelled two ways is two "new" calls), so keying on them would
-# turn every rephrased retry into progress.
+# a repeat does not count. run_shell is not in this set: a shell loop is the
+# very spiral this guard exists for, and a command spelled two ways is two
+# "new" calls. It has its own, stricter rule below.
 _NEW_CALL_PROGRESS_TOOLS = frozenset({
     "read_document", "read_file", "extended_path_read",
     "browse_page", "browser_navigate", "fetch_json",
@@ -107,6 +107,40 @@ _NEW_OUTPUT_PROGRESS_TOOLS = frozenset({"browser_snapshot", "browser_extract"})
 _URL_KEYED_TOOLS = frozenset({"browse_page", "browser_navigate"})
 # A refusal or error result starts with a warning sign or a cross mark.
 _FAILURE_PREFIXES = ("⚠", "❌")
+# run_shell counts as progress only when BOTH the command (with its directory)
+# and its output are new to the task, and the output is not a failure: measuring
+# work runs one new command after another, each answering something new, while a
+# spiral repeats a command or gets the same answer again. Mike's call, AI Studio
+# 2026-12-15. A rephrased retry that gets the answer an earlier command got is
+# not progress; a script rewritten and run again under the same command is not
+# either. The 60-round ceiling still holds.
+_SHELL_PROGRESS_TOOLS = frozenset({"run_shell"})
+# What run_shell answers when the command did not run, failed or was cut off:
+# a refusal or block mark, an `Error:` line (timeout, memory ceiling, exception),
+# or the `[exit code: N]` line it appends for a non-zero exit (tools/shell.py).
+_SHELL_FAILURE_PREFIXES = _FAILURE_PREFIXES + ("⛔", "Error:", "[A Kill ended")
+_SHELL_EXIT_CODE_MARK = "[exit code: "
+
+
+def _shell_failed(out: str) -> bool:
+    text = out.strip()
+    return (not text or text.startswith(_SHELL_FAILURE_PREFIXES)
+            or _SHELL_EXIT_CODE_MARK in text.rsplit("\n", 1)[-1])
+
+
+def _shell_call_key(name: str, raw_args) -> str:
+    """A shell call's identity: the command with its whitespace collapsed, and the
+    directory it ran in. The timeout does not make a command new."""
+    if isinstance(raw_args, str):
+        try:
+            raw_args = json.loads(raw_args)
+        except Exception:
+            return f"{name}::{' '.join(raw_args.split())}"
+    if not isinstance(raw_args, dict):
+        return f"{name}::{raw_args}"
+    command = " ".join(str(raw_args.get("command", "")).split())
+    cwd = str(raw_args.get("cwd", "") or "").strip()
+    return f"{name}::{cwd}::{command}"
 
 
 def _call_key(name: str, raw_args) -> str:
@@ -139,8 +173,13 @@ class ResearchLimitGuard(GuardMiddleware):
     round whose tool results show new ground resets the counter: a page
     range, offset or URL not seen before in this task with a successful
     result, or a browser_snapshot / browser_extract result that differs from
-    the tool's previous one. A refusal or error (starts with a warning or
-    cross mark) and a repeat of an earlier call are not progress.
+    the tool's previous one, or a run_shell call whose command and output
+    are both new to the task and whose output is not a failure. A refusal or
+    error (starts with a warning or cross mark) and a repeat of an earlier
+    call are not progress.
+
+    ``max_consecutive`` is the agent's own setting (``research_limit_rounds``
+    in its config, default 15); the ceiling stays 60 whatever it is.
 
     Timing: AFTER_LLM_CALL fires before the round's tools run, so it sees the
     calls of this round but the results of the previous one. The guard keeps
@@ -161,6 +200,7 @@ class ResearchLimitGuard(GuardMiddleware):
         self._silent_total = 0
         self._ceiling_hit = False
         self._seen_calls: set[str] = set()
+        self._seen_shell_outputs: set[str] = set()
         self._last_output: dict[str, str] = {}
         self._prev_calls: list[dict] = []
 
@@ -183,6 +223,15 @@ class ResearchLimitGuard(GuardMiddleware):
                 self._last_output[name] = out
                 if not failed and prev != out:
                     progress = True
+            elif name in _SHELL_PROGRESS_TOOLS and args is not None:
+                # A failed command is not remembered: run again and working, it is new ground.
+                if not _shell_failed(out):
+                    key = _shell_call_key(name, args)
+                    digest = hashlib.sha256(out.encode("utf-8", "replace")).hexdigest()
+                    if key not in self._seen_calls and digest not in self._seen_shell_outputs:
+                        progress = True
+                    self._seen_calls.add(key)
+                    self._seen_shell_outputs.add(digest)
             elif name in _NEW_CALL_PROGRESS_TOOLS and args is not None:
                 key = _call_key(name, args)
                 field = _JSON_PROGRESS_FIELD.get(name)

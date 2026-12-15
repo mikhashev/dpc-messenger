@@ -40,6 +40,7 @@ from .context import (
 from .sent_annotations import SentAnnotationStore
 from .unbacked_claim import unbacked_claim_note
 from .loop import (
+    DEFAULT_RESEARCH_LIMIT_ROUNDS,
     CallKilled, _chat_unless_killed, note_a_tool_less_turn, run_llm_loop, RECORDED_USAGE_FIELDS, task_cost_fields,
     unmeasured_task_cost,
 )
@@ -318,6 +319,9 @@ class AgentConfig:
     # for pay_per_use providers where the BudgetLimitGuard must enforce a cap.
     budget_usd: Optional[float] = None
     max_rounds: int = 200
+    # ResearchLimitGuard's limit of tool-only rounds without progress; the
+    # agent config's research_limit_rounds (agent configuration dialog).
+    research_limit_rounds: int = 15
     # Tool control is via firewall (privacy_rules.json), not config
     # Task queue settings
     enable_task_queue: bool = True
@@ -1218,6 +1222,9 @@ class DpcAgent:
                     task_id=conversation_id,
                     budget_remaining_usd=None if self.config.billing_model == "subscription" else self.config.budget_usd,
                     max_rounds=self.config.max_rounds,
+                    # A config built by hand (tests, older callers) may not carry it.
+                    research_limit_rounds=getattr(self.config, "research_limit_rounds",
+                                                  DEFAULT_RESEARCH_LIMIT_ROUNDS),
                     on_stream_chunk=on_stream_chunk,
                     conversation_id=conversation_id,
                     stop_event=stop_event,

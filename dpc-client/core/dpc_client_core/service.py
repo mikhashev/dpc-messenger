@@ -13715,6 +13715,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         retrieval_text: str = None,
         reasoning_effort: str = None,
         voice_provider_alias: str = None,
+        research_limit_rounds: int = None,
     ) -> Dict[str, Any]:
         """Delegated to AgentService."""
         if not self.agent_service:
@@ -13734,6 +13735,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             retrieval_text=retrieval_text,
             reasoning_effort=reasoning_effort,
             voice_provider_alias=voice_provider_alias,
+            research_limit_rounds=research_limit_rounds,
             providers_getter=self.get_providers_list,
         )
 
