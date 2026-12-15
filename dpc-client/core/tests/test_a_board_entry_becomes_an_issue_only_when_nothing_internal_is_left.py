@@ -109,6 +109,14 @@ def test_a_team_members_name_is_found_but_cc0_and_a_word_inside_are_not():
     assert "team member" not in _kinds("Specs are CC0; an antique ArkTS file.")
 
 
+def test_an_agents_folder_id_and_its_name_are_found_but_a_word_starting_agent_is_not():
+    found = _kinds("The history of agent_giga_555659ee was moved aside; Giga noticed.")
+    assert "an agent's folder id: agent_giga_555659ee" in found
+    assert "a team member's name: Giga" in found
+    assert "an agent's folder id: agent_001" in _kinds("Its folder is agent_001.")
+    assert "folder id" not in _kinds("The agent_tools module and an agent's turn.")
+
+
 def test_a_path_with_a_folder_must_be_in_the_repository_and_a_bare_file_name_passes():
     assert "a file not in the repository: docs/NOPE.md" in _kinds("Read docs/NOPE.md first.")
     assert "not in the repository" not in _kinds("Read docs/GLOSSARY.md:12 and build.py.")

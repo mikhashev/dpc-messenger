@@ -42,9 +42,10 @@ INTERNAL = (
     ("a team chat reference", re.compile(r"\b(?:team|group) chat\s+#?\d+|\bDPC Project #?\d+", re.I)),
     ("a session id", re.compile(r"\bS20\d\d-\d\d-\d\d(?:\.\d+)?\b|\bS\d{2,3}\b")),
     ("an absolute path", re.compile(r"(?<![\w])[A-Za-z]:[\\/]|(?<![\w~.])/(?:home|Users)/")),
+    ("an agent's folder id", re.compile(r"\bagent_(?:[a-z]+_[0-9a-f]{6,}|\d{3})\b")),
 )
 # The team's members by the names they post under. A stranger needs the decision, not who said it.
-INTERNAL_NAMES = ("Mike", "CC", "Anti", "Ark", "Forge", "Zcode", "Johnny", "Muse")
+INTERNAL_NAMES = ("Mike", "CC", "Anti", "Ark", "Forge", "Zcode", "Johnny", "Muse", "Giga", "Guide")
 NAME = re.compile(r"\b(" + "|".join(INTERNAL_NAMES) + r")(?:_\w+)?\b")
 CYRILLIC = re.compile(r"[Ѐ-ӿ]")
 PATHLIKE = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:py|md|ts|svelte|js|json|ya?ml|toml|rs|ini|txt))(?::\d+(?:-\d+)?)?\b")
