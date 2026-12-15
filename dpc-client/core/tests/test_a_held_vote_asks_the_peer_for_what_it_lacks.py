@@ -307,7 +307,7 @@ async def test_the_records_a_merge_refused_reach_the_waiting_vote():
     tampered["content"] = "not what the hash says"
     retried = []
 
-    async def _retry(group_id, rejected=None, request_id=None):
+    async def _retry(group_id, rejected=None, request_id=None, withheld=None):
         retried.append((group_id, rejected, request_id))
 
     registry = HistoryRequestRegistry()
@@ -338,7 +338,7 @@ async def test_an_empty_answer_still_reaches_the_waiting_vote():
     """"The peer had nothing" is an outcome a held vote needs to hear."""
     retried = []
 
-    async def _retry(group_id, rejected=None, request_id=None):
+    async def _retry(group_id, rejected=None, request_id=None, withheld=None):
         retried.append(group_id)
 
     registry = HistoryRequestRegistry()
