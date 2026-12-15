@@ -167,6 +167,8 @@ export interface CardView {
     headline: string;
     holders: CardHolderLine[];
     waiters: CardWaiterLine[];
+    /** `'Waiting: nobody'` when `waiters` is empty, the backend is open, and a holder or recent entry exists; else `''`. */
+    emptyWaitersLine: string;
     recent: CardRecentLine[];
     /** The backend is stopping and hands the card out no more. */
     closed: string;
@@ -275,7 +277,11 @@ export function cardLeaseView(snap: CardLeaseSnapshot | null, nowMs: number,
         snap.free ? 'Free' : `Held by ${holders.map((h) => h.name).join(' + ')}`,
         snap.waiters.length ? `${snap.waiters.length} waiting` : '',
     );
-    return { free: snap.free, headline, holders, waiters, recent, closed: snap.closed ?? '',
+    const emptyWaitersLine =
+        !snap.closed && waiters.length === 0 && (holders.length > 0 || recent.length > 0)
+            ? 'Waiting: nobody'
+            : '';
+    return { free: snap.free, headline, holders, waiters, emptyWaitersLine, recent, closed: snap.closed ?? '',
              stale: cardStaleWords(freshAtMs, nowMs) };
 }
 

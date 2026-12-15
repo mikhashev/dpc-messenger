@@ -316,3 +316,56 @@ describe('CARD QUEUE controls, plain status, peer/chat attribution, and Earlier 
         expect(mapSrc).toContain("logAction('card_take_out'");
     });
 });
+
+describe('empty Waiting line in CARD QUEUE', () => {
+    it('shows Waiting: nobody when the queue is empty and a holder exists', () => {
+        const view = cardLeaseView(snap({ holders: [holder()], waiters: [], recent: [] }), NOW)!;
+        expect(view.waiters).toHaveLength(0);
+        expect(view.emptyWaitersLine).toBe('Waiting: nobody');
+    });
+
+    it('shows Waiting: nobody when the card is free but has a recent entry', () => {
+        const view = cardLeaseView(snap({
+            free: true,
+            holder: null,
+            holders: [],
+            waiters: [],
+            recent: [{ at: NOW_S - 60, event: 'released', client: 'whisper:turbo', display: 'Whisper (turbo)', purpose: 'dictation' }],
+        }), NOW)!;
+        expect(view.waiters).toHaveLength(0);
+        expect(view.emptyWaitersLine).toBe('Waiting: nobody');
+    });
+
+    it('shows neither line nor waiters on a completely empty unused card', () => {
+        const view = cardLeaseView(snap({ free: true, holder: null, holders: [], waiters: [], recent: [] }), NOW)!;
+        expect(view.waiters).toHaveLength(0);
+        expect(view.emptyWaitersLine).toBe('');
+    });
+
+    it('shows the waiters block and not the empty line when someone waits', () => {
+        const view = cardLeaseView(snap({ waiters: [waiter()] }), NOW)!;
+        expect(view.waiters).toHaveLength(1);
+        expect(view.emptyWaitersLine).toBe('');
+    });
+
+    it('hides Waiting: nobody when closed, while keeping any draining waiters visible', () => {
+        const emptyClosed = cardLeaseView(snap({
+            holders: [holder()], waiters: [], closed: 'the backend is stopping',
+        }), NOW)!;
+        expect(emptyClosed.waiters).toHaveLength(0);
+        expect(emptyClosed.emptyWaitersLine).toBe('');
+
+        const waitingClosed = cardLeaseView(snap({
+            holders: [holder()], waiters: [waiter()], closed: 'the backend is stopping',
+        }), NOW)!;
+        expect(waitingClosed.waiters).toHaveLength(1);
+        expect(waitingClosed.emptyWaitersLine).toBe('');
+    });
+
+    it('wires AgentMap.svelte to keep waiters unchanged and render card.emptyWaitersLine when empty', () => {
+        expect(mapSrc).toContain('{#if card.waiters.length > 0}');
+        expect(mapSrc).not.toContain('!card.closed && card.waiters.length > 0');
+        expect(mapSrc).toContain('{:else if card.emptyWaitersLine}');
+        expect(mapSrc).toContain('{card.emptyWaitersLine}');
+    });
+});

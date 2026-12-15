@@ -683,6 +683,8 @@
                 {/if}
               </div>
             {/each}
+          {:else if card.emptyWaitersLine}
+            <span class="muted small">{card.emptyWaitersLine}</span>
           {/if}
           {#if cardActionError}
             <div class="limit-error small">{cardActionError}</div>
