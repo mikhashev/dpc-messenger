@@ -22,7 +22,13 @@ describe('llama.cpp alias reasoning effort warning and options', () => {
     expect(section).toContain('{#if effortWords[editedConfig.providers[i].alias]?.words}');
     expect(section).toContain('<p class="help-text warn">');
     expect(section).toContain("The effort words were not read from this model's chat template");
-    expect(section).toContain('.error ??');
+    // Mike, DPC Project team chat 324: an alias not read yet (a new one, unsaved) is not an error.
+    expect(section).toContain('{:else if effortWords[editedConfig.providers[i].alias]?.error}');
+    expect(section).not.toContain('nothing was reported for this alias yet');
+    const neutral = section.slice(section.lastIndexOf('{:else}'));
+    expect(neutral).toContain('<p class="help-text">');
+    expect(neutral).not.toContain('help-text warn');
+    expect(neutral).toContain('once the');
   });
 
   it('offers model words when read and falls back cleanly on unread error entries', () => {

@@ -162,7 +162,13 @@ describe('Strata alias-level reasoning effort and max_tokens fields', () => {
     const start = src.indexOf('id="strata-reasoning-effort-{i}"');
     const section = src.slice(start, src.indexOf('id="strata-max-tokens-{i}"', start));
     expect(section).toContain('The effort words were not read from this model\'s chat template');
-    expect(section).toContain('.error ??');
+    // Mike, DPC Project team chat 324: an alias not read yet (a new one, unsaved) is not an error.
+    expect(section).toContain('{:else if effortWords[editedConfig.providers[i].alias]?.error}');
+    expect(section).not.toContain('nothing was reported for this alias yet');
+    const neutral = section.slice(section.lastIndexOf('{:else}'));
+    expect(neutral).toContain('<p class="help-text">');
+    expect(neutral).not.toContain('help-text warn');
+    expect(neutral).toContain('once the');
   });
 
   it('a model\'s own words are offered, a saved word outside them stays, nothing is offered when none were read', () => {

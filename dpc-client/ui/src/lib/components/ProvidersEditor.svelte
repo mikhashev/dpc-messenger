@@ -3139,13 +3139,18 @@
                             the nearest rung this model has, or dropped with a warning when
                             it has none.
                           </p>
-                        {:else}
+                        {:else if effortWords[editedConfig.providers[i].alias]?.error}
                           <p class="help-text warn">
                             The effort words were not read from this model's chat template
-                            ({effortWords[editedConfig.providers[i].alias]?.error ?? 'nothing was reported for this alias yet'}).
+                            ({effortWords[editedConfig.providers[i].alias].error}).
                             The list above is the shared scale, and the provider folds it onto
                             whatever its model can do (leave unset and nothing is sent, so the
                             model applies its own default).
+                          </p>
+                        {:else}
+                          <p class="help-text">
+                            The effort words are read from this model's chat template once the
+                            alias is saved; until then the list above is the shared scale.
                           </p>
                         {/if}
                       </div>
@@ -3911,12 +3916,17 @@
                             {/if}
                             a word the template refuses is refused on save.
                           </p>
-                        {:else}
+                        {:else if effortWords[editedConfig.providers[i].alias]?.error}
                           <p class="help-text warn">
                             The effort words were not read from this model's chat template
-                            ({effortWords[editedConfig.providers[i].alias]?.error ?? 'nothing was reported for this alias yet'}).
+                            ({effortWords[editedConfig.providers[i].alias].error}).
                             No list is offered, and a call that names no word, or one the model refuses, goes
                             out with no word: Strata then fills it from its own shared settings.
+                          </p>
+                        {:else}
+                          <p class="help-text">
+                            The effort words are read from this model's chat template once the
+                            alias is saved.
                           </p>
                         {/if}
                       </div>
