@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from typing import Any
 from .utils import (
-    utc_now_iso, read_text, clip_text, estimate_tokens, get_agent_root
+    AGENT_SCRATCH_DIRNAME, utc_now_iso, read_text, clip_text, estimate_tokens, get_agent_root
 )
 from .memory import Memory
 from .tool_ledger import is_outcome
@@ -555,6 +555,8 @@ def _build_runtime_section(
         "agent_root": str(agent_root),
         "task": task_info,
     }
+    if owner_turn:
+        runtime_data["scratch_dir"] = str(pathlib.Path(agent_root) / AGENT_SCRATCH_DIRNAME)
 
     # What this agent has already asked to be woken up for. Without it the
     # agent cannot tell that deferring is possible at all — schedule_task was
@@ -826,6 +828,13 @@ def _build_capabilities_section(
         "## Your Tools & Capabilities",
         "",
         f"Sandbox: `{agent_root}`",
+        f"Scratch folder: `{pathlib.Path(agent_root) / AGENT_SCRATCH_DIRNAME}` "
+        "(inside your sandbox — put temporary scripts, plots, and outputs here: "
+        "`run_shell` runs inside your sandbox without per-command path approval and "
+        "`chat_post_file` can post files from here. Work outside your sandbox — including "
+        "shared `~/.dpc/temp` — requires a shell approval per command unless granted in "
+        "firewall, and `chat_post_file` refuses files inside `~/.dpc/` outside your own "
+        "sandbox. In a group with another node, use that chat's `chats/<chat_id>/` folder instead.)",
         "Extended access outside the sandbox (configured in firewall) is listed under "
         "\"## Extended access\" in the turn context of the latest message.",
     ]

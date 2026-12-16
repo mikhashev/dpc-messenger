@@ -89,6 +89,9 @@ def get_agents_base_dir() -> pathlib.Path:
     return base_dir
 
 
+AGENT_SCRATCH_DIRNAME = "scratch"
+
+
 def ensure_agent_dirs(agent_id: Optional[str] = None) -> None:
     """
     Ensure all agent subdirectories exist.
@@ -104,12 +107,16 @@ def ensure_agent_dirs(agent_id: Optional[str] = None) -> None:
     (root / "task_results").mkdir(exist_ok=True)
     (root / "logs" / "tasks").mkdir(parents=True, exist_ok=True)
     (root / "skills").mkdir(exist_ok=True)
+    (root / AGENT_SCRATCH_DIRNAME).mkdir(exist_ok=True)
+    _ensure_scratch_gitignored(root)
 
 
 # Default .gitignore for agent sandbox repos
 _AGENT_GITIGNORE = """\
 # Task results (ephemeral outputs, not persistent knowledge)
 task_results/
+# Scratch folder (ephemeral working scripts and outputs)
+scratch/
 # Logs (too large, too frequent)
 logs/
 # Runtime state (changes every operation)
@@ -120,6 +127,30 @@ voice/
 *.tmp
 temp_read.py
 """
+
+
+def _ensure_scratch_gitignored(root: pathlib.Path) -> None:
+    """Append `scratch/` to an existing `.gitignore` (or one next to `.git`) if absent."""
+    gitignore_path = root / ".gitignore"
+    if not gitignore_path.is_file():
+        if not (root / ".git").exists():
+            return
+        gitignore_path.write_text(f"{AGENT_SCRATCH_DIRNAME}/\n", encoding="utf-8")
+        return
+    existing = gitignore_path.read_text(encoding="utf-8")
+    active_lines = {
+        line.strip()
+        for line in existing.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    if {f"{AGENT_SCRATCH_DIRNAME}/", f"/{AGENT_SCRATCH_DIRNAME}/", AGENT_SCRATCH_DIRNAME} & active_lines:
+        return
+    sep = "" if (not existing or existing.endswith("\n")) else "\n"
+    gitignore_path.write_text(
+        f"{existing}{sep}# Scratch folder (ephemeral working scripts and outputs)\n"
+        f"{AGENT_SCRATCH_DIRNAME}/\n",
+        encoding="utf-8",
+    )
 
 
 def init_agent_git_repo(agent_id: str) -> None:
@@ -137,6 +168,7 @@ def init_agent_git_repo(agent_id: str) -> None:
 
     # No-op if already initialized
     if (root / ".git").exists():
+        _ensure_scratch_gitignored(root)
         return
 
     # Shared empty hooks directory — disables all git hook execution
@@ -159,6 +191,8 @@ def init_agent_git_repo(agent_id: str) -> None:
         gitignore_path = root / ".gitignore"
         if not gitignore_path.exists():
             gitignore_path.write_text(_AGENT_GITIGNORE, encoding="utf-8")
+        else:
+            _ensure_scratch_gitignored(root)
 
         # Initial commit capturing all bootstrapped files
         _git_helper(["git", "add", "-A"], cwd=str(root), timeout=30, check=False)
