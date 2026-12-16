@@ -681,6 +681,9 @@ class SupervisedEngine:
             raise
         self._proc = proc
         self._build = None  # a new start reads `build.json` again
+        # A new child numbers its jobs from 1 again: a reason kept for the old child's job N must not
+        # be read for the new child's job N (Anti's review of a3a1f081).
+        self._job_errors.clear()
         try:
             await self._wait_healthy(proc, port)
             props = await self._get_json("/props")

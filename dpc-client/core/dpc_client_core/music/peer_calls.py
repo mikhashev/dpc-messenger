@@ -12,7 +12,7 @@ are held for `[music] peer_result_hold_h`, so the same request id is answered ag
 twice (D7, S3).
 
 Words sent to the peer never carry an engine's own message or log tail: those can hold paths
-(`engine_base.with_log_tail`). The reason is logged here; the peer gets the failure class.
+(`engine_base.failure`, `with_log_tail`). The reason is logged here; the peer gets the failure class.
 """
 
 from __future__ import annotations

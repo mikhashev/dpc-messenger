@@ -106,3 +106,25 @@ def test_reasons_kept_are_bounded_and_belong_to_their_own_job():
     assert engine.failure("m", "0") == "m"  # the oldest went first
     last = str(engine_base._MAX_JOB_ERRORS_KEPT + 9)
     assert engine.failure("m", last) == "m: e"
+
+
+@pytest.mark.asyncio
+async def test_a_new_child_starts_with_no_reason_of_the_old_childs_jobs(tmp_path, monkeypatch):
+    """Anti's review: yue2.cpp numbers its jobs from 1 in each process, so a reason kept for the
+    old child's job 1 must not be read for the new child's job 1."""
+    from tests._acestep_helpers import free_env, install_fake_engine, make_engine
+
+    free_env(monkeypatch)
+    home = tmp_path / "dpc"
+    install_fake_engine(home)
+    engine = make_engine(home)
+    try:
+        await asyncio.wait_for(engine.start(), 30)
+        engine._job_errors["1"] = "the old child's reason"
+        assert await engine.stop("ui_stop") is True
+        await asyncio.wait_for(engine.start(), 30)
+        assert engine._job_errors == {}
+        assert engine.failure("job 1 failed", "1").startswith("job 1 failed")
+        assert "old child" not in engine.failure("job 1 failed", "1")
+    finally:
+        await engine.stop("ui_stop")
