@@ -12,21 +12,36 @@
 
 import type { MessageAttachment } from '$lib/types.js';
 import {
+  clearParkedAttachments,
   clearParkedFile,
   clearParkedVoicePreview,
   type ParkedComposerAttachments,
 } from './chatDraftInputs';
-import { fileNameOf, mimeTypeFromName } from './pendingAttachment';
+import {
+  MAX_COMPOSER_ATTACHMENTS,
+  fileNameOf,
+  mimeTypeFromName,
+} from './pendingAttachment';
 
-/** What `execute_ai_query` carries as `attachment` (core: keep_agent_chat_attachment). */
+/** What `execute_ai_query` carries as `attachment` / `attachments` (core: keep_agent_chat_attachment). */
 export type AgentChatAttachment =
-  | { kind: 'file'; file_path: string }
+  | { kind: 'file'; file_path: string; describe_for_agents?: boolean }
   | {
       kind: 'voice';
       mime_type: string;
       duration_seconds: number;
       file_path?: string;
       audio_base64?: string;
+    }
+  | {
+      kind: 'image';
+      filename: string;
+      image_base64?: string;
+      file_path?: string;
+      mime_type?: string;
+      size_bytes?: number;
+      cleanup_temp?: boolean;
+      describe_for_agents?: boolean;
     };
 
 /**
@@ -98,6 +113,16 @@ export function recordingAttachment(
 export function bubbleAttachmentFor(
   attachment: AgentChatAttachment, sizeBytes: number,
 ): MessageAttachment {
+  if (attachment.kind === 'image') {
+    return {
+      type: 'image',
+      filename: attachment.filename,
+      size_bytes: Math.max(0, attachment.size_bytes ?? sizeBytes ?? 0),
+      ...(attachment.image_base64 ? { thumbnail: attachment.image_base64 } : {}),
+      ...(attachment.mime_type ? { mime_type: attachment.mime_type } : {}),
+      status: 'sending',
+    };
+  }
   if (attachment.kind === 'file') {
     const filename = fileNameOf(attachment.file_path);
     return {
@@ -124,27 +149,33 @@ export function confirmedAttachments(confirmed: unknown): MessageAttachment[] | 
  * a refusal must not lose what the person typed and attached. Cleared on
  * `user_message_confirmed` for its command, restored on an ERROR before that.
  */
-export type HeldAgentSend<F, R> = {
+export type HeldAgentSend<F, R, A = unknown> = {
   chatId: string;
   text: string;
   /** The optimistic bubble drawn at send, removed on a refusal. */
   bubbleId: string;
   file?: F | null;
   recording?: R | null;
+  attachments?: A[] | null;
+  describeForAgents?: boolean;
+  stagedTempPaths?: string[];
 };
 
-export type ComposerState<F, R, I = unknown> = {
+export type ComposerState<F, R, I = unknown, A = unknown> = {
   activeChatId: string;
   currentInput: string;
   drafts: Map<string, string>;
   pendingFile: F | null;
   pendingImage: I | null;
   voicePreview: R | null;
-  parked?: Map<string, ParkedComposerAttachments<I, F, R>>;
+  pendingAttachments?: A[];
+  describeForAgents?: boolean;
+  parked?: Map<string, ParkedComposerAttachments<I, F, R, A>>;
 };
 
-type ResolvedComposerState<F, R, I = unknown> = ComposerState<F, R, I> & {
-  parked: Map<string, ParkedComposerAttachments<I, F, R>>;
+type ResolvedComposerState<F, R, I = unknown, A = unknown> = ComposerState<F, R, I, A> & {
+  parked: Map<string, ParkedComposerAttachments<I, F, R, A>>;
+  pendingAttachments: A[];
 };
 
 function joinDraft(held: string, now: string): string {
@@ -153,18 +184,12 @@ function joinDraft(held: string, now: string): string {
   return `${held}\n${now}`;
 }
 
-/**
- * The composer after core refused a held send. The words go back first in the
- * chat they were typed in (before anything typed since); the file or recording
- * goes back when its attachment place is free — into the live composer when
- * that chat is open, or into its parked slot when the person has switched to
- * another chat.
- */
-export function composerAfterRefusal<F, R, I = unknown>(
-  c: ComposerState<F, R, I>, held: HeldAgentSend<F, R>,
-): ResolvedComposerState<F, R, I> & { attachmentRestored: boolean } {
+export function composerAfterRefusal<F, R, I = unknown, A = unknown>(
+  c: ComposerState<F, R, I, A>, held: HeldAgentSend<F, R, A>,
+): ResolvedComposerState<F, R, I, A> & { attachmentRestored: boolean } {
   const drafts = new Map(c.drafts);
   const parked = new Map(c.parked ?? []);
+  const liveAttachments = c.pendingAttachments ?? [];
   if (held.chatId !== c.activeChatId) {
     drafts.set(held.chatId, joinDraft(held.text, drafts.get(held.chatId) ?? ''));
     const slot = parked.get(held.chatId);
@@ -172,13 +197,27 @@ export function composerAfterRefusal<F, R, I = unknown>(
     const slotPendingImage = slot?.pendingImage ?? null;
     const slotVoicePreview = slot?.voicePreview ?? null;
     const slotDescribeForAgents = slot?.describeForAgents ?? false;
+    const slotAttachments = slot?.pendingAttachments ?? [];
     let attachmentRestored = false;
-    if (held.file && slotPendingFile === null && slotPendingImage === null) {
+    if (held.attachments && held.attachments.length > 0) {
+      const room = Math.max(0, MAX_COMPOSER_ATTACHMENTS - slotAttachments.length);
+      if (held.attachments.length <= room) {
+        parked.set(held.chatId, {
+          pendingImage: slotPendingImage,
+          describeForAgents: Boolean(slotDescribeForAgents || held.describeForAgents),
+          pendingFile: slotPendingFile,
+          voicePreview: slotVoicePreview,
+          pendingAttachments: [...slotAttachments, ...held.attachments],
+        });
+        attachmentRestored = true;
+      }
+    } else if (held.file && slotPendingFile === null && slotPendingImage === null) {
       parked.set(held.chatId, {
         pendingImage: slotPendingImage,
         describeForAgents: slotDescribeForAgents,
         pendingFile: held.file,
         voicePreview: slotVoicePreview,
+        ...(slotAttachments.length > 0 ? { pendingAttachments: slotAttachments } : {}),
       });
       attachmentRestored = true;
     } else if (held.recording && slotVoicePreview === null) {
@@ -187,23 +226,42 @@ export function composerAfterRefusal<F, R, I = unknown>(
         describeForAgents: slotDescribeForAgents,
         pendingFile: slotPendingFile,
         voicePreview: held.recording,
+        ...(slotAttachments.length > 0 ? { pendingAttachments: slotAttachments } : {}),
       });
       attachmentRestored = true;
     }
-    return { ...c, drafts, parked, attachmentRestored };
+    return { ...c, pendingAttachments: liveAttachments, drafts, parked, attachmentRestored };
   }
   const currentInput = joinDraft(held.text, c.currentInput);
   drafts.set(held.chatId, currentInput);
-  let { pendingFile, voicePreview } = c;
+  let { pendingFile, voicePreview, describeForAgents } = c;
+  let pendingAttachments = liveAttachments;
   let attachmentRestored = false;
-  if (held.file && pendingFile === null && c.pendingImage === null) {
+  if (held.attachments && held.attachments.length > 0) {
+    const room = Math.max(0, MAX_COMPOSER_ATTACHMENTS - pendingAttachments.length);
+    if (held.attachments.length <= room) {
+      pendingAttachments = [...pendingAttachments, ...held.attachments];
+      if (held.describeForAgents) describeForAgents = true;
+      attachmentRestored = true;
+    }
+  } else if (held.file && pendingFile === null && c.pendingImage === null) {
     pendingFile = held.file;
     attachmentRestored = true;
   } else if (held.recording && voicePreview === null) {
     voicePreview = held.recording;
     attachmentRestored = true;
   }
-  return { ...c, currentInput, drafts, parked, pendingFile, voicePreview, attachmentRestored };
+  return {
+    ...c,
+    currentInput,
+    drafts,
+    parked,
+    pendingFile,
+    voicePreview,
+    pendingAttachments,
+    ...(describeForAgents !== undefined ? { describeForAgents } : {}),
+    attachmentRestored,
+  };
 }
 
 /**
@@ -235,21 +293,34 @@ export function refusalNoticeFor(
 export const AGENT_SEND_CONFIRM_TIMEOUT_MS = 180_000;
 
 /**
+ * Wait indefinitely while an agent attachment batch runs VL before `user_message_confirmed`,
+ * matching group VL sends (Mike's decision (a)); socket closure aborts the held send instead.
+ */
+export function confirmTimeoutForAgentSend(
+  describeForAgents: boolean,
+  hasDescribableImage: boolean,
+): number {
+  return describeForAgents && hasDescribableImage ? Infinity : AGENT_SEND_CONFIRM_TIMEOUT_MS;
+}
+
+/**
  * One timer per held send, by command id: `arm` starts it, `settle` stops it
  * (a confirmation or an answer came), `clear` stops all (the panel is going).
- * A timer that fires is forgotten before `onExpire` runs.
+ * A timer that fires is forgotten before `onExpire` runs. Non-finite waits
+ * (`Infinity`, when VL is running) arm no wall-clock timer and settle on socket close.
  */
 export class HeldSendTimers {
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(private readonly ms: number = AGENT_SEND_CONFIRM_TIMEOUT_MS) {}
 
-  arm(id: string, onExpire: (id: string) => void): void {
+  arm(id: string, onExpire: (id: string) => void, timeoutMs: number = this.ms): void {
     this.settle(id);
+    if (!Number.isFinite(timeoutMs)) return;
     this.timers.set(id, setTimeout(() => {
       this.timers.delete(id);
       onExpire(id);
-    }, this.ms));
+    }, timeoutMs));
   }
 
   settle(id: string): void {
@@ -285,50 +356,55 @@ function chatVoicePreviewOf<F, R, I>(c: ComposerState<F, R, I>, chatId: string):
  * What a timed-out send gave back, kept so a late confirmation can take it
  * back again while the person has not touched it.
  */
-export type UnconfirmedRestore<F, R> = {
-  held: HeldAgentSend<F, R>;
+function chatPendingAttachmentsOf<F, R, I, A>(c: ComposerState<F, R, I, A>, chatId: string): ReadonlyArray<A> {
+  return chatId === c.activeChatId ? (c.pendingAttachments ?? []) : (c.parked?.get(chatId)?.pendingAttachments ?? []);
+}
+
+export type UnconfirmedRestore<F, R, A = unknown> = {
+  held: HeldAgentSend<F, R, A>;
   /** The chat's text before and right after the words were given back. */
   textBefore: string;
   textAfter: string;
   /** The attachment put back in the composer (live or parked), or null when it could not be. */
   file: F | null;
   recording: R | null;
+  attachments?: A[] | null;
 };
 
 /** The composer after a held send timed out: as after a refusal, plus what was given back. */
-export function composerAfterTimeout<F, R, I = unknown>(
-  c: ComposerState<F, R, I>, held: HeldAgentSend<F, R>,
-): { next: ResolvedComposerState<F, R, I> & { attachmentRestored: boolean }; restore: UnconfirmedRestore<F, R> } {
+export function composerAfterTimeout<F, R, I = unknown, A = unknown>(
+  c: ComposerState<F, R, I, A>, held: HeldAgentSend<F, R, A>,
+): { next: ResolvedComposerState<F, R, I, A> & { attachmentRestored: boolean }; restore: UnconfirmedRestore<F, R, A> } {
   const next = composerAfterRefusal(c, held);
-  const restore: UnconfirmedRestore<F, R> = {
+  const beforeSet = new Set(chatPendingAttachmentsOf(c, held.chatId));
+  const afterList = chatPendingAttachmentsOf(next, held.chatId);
+  const restoredAttachments = next.attachmentRestored && held.attachments?.length
+    ? held.attachments.filter((item) => !beforeSet.has(item) && afterList.includes(item))
+    : null;
+  const restore: UnconfirmedRestore<F, R, A> = {
     held,
     textBefore: chatTextOf(c, held.chatId),
     textAfter: chatTextOf(next, held.chatId),
     file: next.attachmentRestored && held.file && chatPendingFileOf(next, held.chatId) === held.file ? held.file : null,
     recording: next.attachmentRestored && held.recording && chatVoicePreviewOf(next, held.chatId) === held.recording ? held.recording : null,
+    ...(restoredAttachments && restoredAttachments.length > 0 ? { attachments: restoredAttachments } : {}),
   };
   return { next, restore };
 }
 
-/**
- * The composer when core confirms a send after it had timed out: the record
- * exists, so what was given back would send it twice. While the person has not
- * touched it (the chat's text is what the give-back left, and the attachment
- * given back is still in the live composer or that chat's parked slot) it is
- * taken back out; once they have edited it, it stays theirs and the chat shows
- * the recorded message.
- */
-export function composerAfterLateConfirmation<F, R, I = unknown>(
-  c: ComposerState<F, R, I>, r: UnconfirmedRestore<F, R>,
-): ResolvedComposerState<F, R, I> & { draftCleared: boolean } {
+export function composerAfterLateConfirmation<F, R, I = unknown, A = unknown>(
+  c: ComposerState<F, R, I, A>, r: UnconfirmedRestore<F, R, A>,
+): ResolvedComposerState<F, R, I, A> & { draftCleared: boolean } {
   const chatId = r.held.chatId;
   const open = chatId === c.activeChatId;
   const textUntouched = chatTextOf(c, chatId) === r.textAfter;
   const fileUntouched = r.file === null || chatPendingFileOf(c, chatId) === r.file;
   const recordingUntouched = r.recording === null || chatVoicePreviewOf(c, chatId) === r.recording;
+  const liveOrParkedAtts = chatPendingAttachmentsOf(c, chatId);
+  const attachmentsUntouched = !r.attachments?.length || r.attachments.every((item) => liveOrParkedAtts.includes(item));
   const parked = new Map(c.parked ?? []);
-  if (!textUntouched || !fileUntouched || !recordingUntouched) {
-    return { ...c, parked, draftCleared: false };
+  if (!textUntouched || !fileUntouched || !recordingUntouched || !attachmentsUntouched) {
+    return { ...c, pendingAttachments: c.pendingAttachments ?? [], parked, draftCleared: false };
   }
   const drafts = new Map(c.drafts);
   drafts.set(chatId, r.textBefore);
@@ -336,12 +412,19 @@ export function composerAfterLateConfirmation<F, R, I = unknown>(
     let nextParked = parked;
     if (r.file !== null) nextParked = clearParkedFile(nextParked, chatId, r.file);
     if (r.recording !== null) nextParked = clearParkedVoicePreview(nextParked, chatId, r.recording);
-    return { ...c, drafts, parked: nextParked, draftCleared: true };
+    if (r.attachments?.length) nextParked = clearParkedAttachments(nextParked, chatId, r.attachments);
+    return { ...c, pendingAttachments: c.pendingAttachments ?? [], drafts, parked: nextParked, draftCleared: true };
+  }
+  let nextPendingAttachments = c.pendingAttachments ?? [];
+  if (r.attachments?.length) {
+    const removeSet = new Set(r.attachments);
+    nextPendingAttachments = nextPendingAttachments.filter((item) => !removeSet.has(item));
   }
   return {
     ...c, drafts, parked, currentInput: r.textBefore,
     pendingFile: r.file !== null ? null : c.pendingFile,
     voicePreview: r.recording !== null ? null : c.voicePreview,
+    pendingAttachments: nextPendingAttachments,
     draftCleared: true,
   };
 }

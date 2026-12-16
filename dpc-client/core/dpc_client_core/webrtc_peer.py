@@ -107,6 +107,8 @@ class WebRTCPeerConnection:
         self._keepalive_task: asyncio.Task = None
         self._keepalive_interval = 5.0  # Send keepalive every 5 seconds (aggressive to prevent SCTP timeout)
         self._closing = False  # Track if we're intentionally closing
+        self.supports_file_bundles: bool = False
+        self._hello_capabilities_seen: bool = False
 
         # Set up event handlers
         self._setup_handlers()

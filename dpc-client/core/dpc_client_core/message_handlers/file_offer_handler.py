@@ -115,10 +115,26 @@ class FileOfferHandler(MessageHandler):
         # whether this node takes the copy, never who the file is credited to.
         from ..managers.file_transfer_manager import offer_identity_field
         message_id = offer_identity_field(payload.get("message_id")) if group_id else None
-        author_node_id = offer_identity_field(payload.get("sender_node_id")) if message_id else None
+        bundle_message_id = offer_identity_field(payload.get("bundle_message_id"))
+        raw_idx = payload.get("attachment_index")
+        attachment_index = (
+            raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 0 else None
+        )
+        raw_cnt = payload.get("attachment_count")
+        attachment_count = (
+            raw_cnt if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 1 else None
+        )
+        author_node_id = (
+            offer_identity_field(payload.get("sender_node_id"))
+            if (group_id and (message_id or bundle_message_id))
+            else None
+        )
 
         # Detect transfer type
-        is_image = mime_type and mime_type.startswith("image/") and image_metadata
+        is_image = bool(
+            mime_type and mime_type.startswith("image/") and image_metadata
+            and image_metadata.get("source") != "file"
+        )
         is_voice = mime_type and mime_type.startswith("audio/") and voice_metadata
 
         if is_image:
@@ -175,6 +191,31 @@ class FileOfferHandler(MessageHandler):
             return None
 
         file_transfer_manager = self.service.file_transfer_manager
+
+        # Enforce receiving-side multi-attachment bundle bounds before accepting or deduping.
+        has_bundle_fields = (
+            payload.get("bundle_message_id") is not None
+            or "attachment_index" in payload
+            or "attachment_count" in payload
+        )
+        if has_bundle_fields:
+            from ..managers.file_transfer_manager import INVALID_BUNDLE_REASON, MAX_BUNDLE_ATTACHMENTS
+            bundle_valid = (
+                bool(bundle_message_id)
+                and attachment_count is not None
+                and 1 <= attachment_count <= MAX_BUNDLE_ATTACHMENTS
+                and attachment_index is not None
+                and 0 <= attachment_index < attachment_count
+            )
+            if not bundle_valid:
+                self.logger.warning(
+                    f"Refused offer {transfer_id} of {filename} from {sender_node_id}: "
+                    f"invalid bundle metadata (id={bundle_message_id!r}, idx={raw_idx!r}, count={raw_cnt!r})"
+                )
+                await file_transfer_manager._send_file_cancel(
+                    sender_node_id, transfer_id, INVALID_BUNDLE_REASON
+                )
+                return None
 
         # An offer that answers this node's own FILE_REQUEST (managers/file_request.py):
         # the file of a record already here, which the user asked for.
@@ -296,7 +337,8 @@ class FileOfferHandler(MessageHandler):
         # A requested file is let through: this node asked for it because the
         # copy it once had, or wrote, is gone from its disk.
         if open_request is None and group_id and file_transfer_manager.holds_group_file(
-                group_id, message_id, author_node_id, hash_value):
+                group_id, message_id, author_node_id, hash_value,
+                bundle_message_id=bundle_message_id, attachment_index=attachment_index):
             from ..managers.file_transfer_manager import ALREADY_RECEIVED_REASON
             self.logger.info(
                 f"Group file {filename} from {sender_node_id} is already here "
@@ -499,6 +541,9 @@ class FileOfferHandler(MessageHandler):
             group_id=group_id,            # Group ID for group file transfers (v0.19.0+)
             sender_node_id=author_node_id,
             message_id=message_id,
+            bundle_message_id=bundle_message_id,
+            attachment_index=attachment_index,
+            attachment_count=attachment_count,
             awaiting_permission=awaiting_permission,
             file_description=description,
             file_verdict=file_verdict if description else None,

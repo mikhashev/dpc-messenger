@@ -130,16 +130,86 @@ export function previewsImageInline(
   return true;
 }
 
+export const MAX_COMPOSER_ATTACHMENTS = 10;
+
+export type PendingImage = {
+  id?: string;
+  dataUrl: string;
+  filename: string;
+  sizeBytes: number;
+};
+
+export type PendingComposerAttachment =
+  | { id: string; kind: 'image'; image: PendingImage }
+  | { id: string; kind: 'file'; file: PendingFile };
+
+export function pendingImageAttachment(
+  image: PendingImage,
+  id: string = image.id ?? `${image.filename}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+): PendingComposerAttachment {
+  return { id, kind: 'image', image: { ...image, id } };
+}
+
+export function pendingFileAttachment(
+  file: PendingFile,
+  id: string = `${file.filePath}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+): PendingComposerAttachment {
+  return { id, kind: 'file', file };
+}
+
+export function pendingAttachmentName(item: PendingComposerAttachment): string {
+  return item.kind === 'image' ? item.image.filename : item.file.fileName;
+}
+
+export function pendingAttachmentSizeBytes(item: PendingComposerAttachment): number {
+  return item.kind === 'image' ? item.image.sizeBytes : item.file.sizeBytes;
+}
+
+export function composerAttachmentsTotalBytes(items: ReadonlyArray<PendingComposerAttachment>): number {
+  return items.reduce((sum, it) => sum + Math.max(0, pendingAttachmentSizeBytes(it) || 0), 0);
+}
+
+export function hasDescribableImage(items: ReadonlyArray<PendingComposerAttachment>): boolean {
+  return items.some((it) => it.kind === 'image' || mimeTypeFromName(it.file.fileName).startsWith('image/'));
+}
+
+export function composerCapNotice(cap: number = MAX_COMPOSER_ATTACHMENTS, skipped: number = 1): string {
+  return skipped > 1
+    ? `At most ${cap} attachments per message; ${skipped} extra items were not added.`
+    : `At most ${cap} attachments per message.`;
+}
+
+export function appendComposerAttachments(
+  existing: ReadonlyArray<PendingComposerAttachment>,
+  incoming: ReadonlyArray<PendingComposerAttachment>,
+  cap: number = MAX_COMPOSER_ATTACHMENTS,
+): { items: PendingComposerAttachment[]; added: number; truncated: number } {
+  const room = Math.max(0, cap - existing.length);
+  const toAdd = incoming.slice(0, room);
+  const truncated = Math.max(0, incoming.length - toAdd.length);
+  return {
+    items: [...existing, ...toAdd],
+    added: toAdd.length,
+    truncated,
+  };
+}
+
+export function removeComposerAttachment(
+  existing: ReadonlyArray<PendingComposerAttachment>,
+  id: string,
+): PendingComposerAttachment[] {
+  return existing.filter((it) => it.id !== id);
+}
+
 const PLACEHOLDER_VERBS = ['Sent', 'Received'];
 const PLACEHOLDER_KINDS = ['file', 'screenshot', 'voice message'];
 
 /**
  * Whether a message's text is only core's line for an attachment sent with no
  * words, "Sent file: <name> (<MB> MB)" or "Received file: ..." (also screenshot
- * and voice message), naming one of the message's own attachments. The bubble
- * hides it: the attachment card already says all of it. The record keeps the
- * line, because the agents' history (history_body) and older nodes read it, and
- * records written before 2026-11-19 carry it too.
+ * and voice message), or "Sent N attachments" / "Received N attachments" when N
+ * matches the attachment count. The bubble hides it: the attachment card already
+ * says all of it.
  */
 export function isAttachmentPlaceholderText(
   text: string | undefined,
@@ -147,6 +217,10 @@ export function isAttachmentPlaceholderText(
 ): boolean {
   if (!text || !attachments?.length) return false;
   const line = text.trim();
+  const multiMatch = /^(Sent|Received)\s+(\d+)\s+attachments$/.exec(line);
+  if (multiMatch && Number(multiMatch[2]) === attachments.length) {
+    return true;
+  }
   if (!line.endsWith(' MB)')) return false;
   return attachments.some(({ filename }) => {
     if (!filename) return false;

@@ -35,10 +35,12 @@ export type MessageAttachment = {
   // "Open in player" shows only when track_id is set.
   music?: { track_id?: string; take_id?: string; job_id?: string };
   thumbnail?: string;          // Base64 thumbnail data URL
-  // Image-specific fields (Phase 2.4):
+  // Image-specific fields (Phase 2.4 / VL descriptions across AI, Agent, and Group chats):
   dimensions?: { width: number; height: number };
-  vision_analyzed?: boolean;   // AI chat only: was vision API used?
-  vision_result?: string;      // AI chat only: vision analysis text
+  vision_analyzed?: boolean;   // Was vision analysis attached to this image?
+  vision_result?: string;      // Per-image vision description text
+  vision_verified?: boolean;   // Set by this node's backend when the author's signed description verified on receipt
+  vision_error?: string;       // Display-only reason when describe_for_agents (VL) failed
   // Voice-specific fields (v0.13.0):
   voice_metadata?: {
     duration_seconds: number;
@@ -298,6 +300,8 @@ export interface NodeStatus {
 
 export interface P2PMessage {
     message_id: string;
+    conversation_id?: string;
+    msg_index?: number;
     sender_node_id: string;
     sender_name?: string;
     text: string;
@@ -305,6 +309,8 @@ export interface P2PMessage {
     attachments?: MessageAttachment[];
     /** A received file that completed a record already here: its place in that record's attachments. */
     attachment_index?: number;
+    /** Live multi-attachment bundle arrival that merges into the existing bubble. */
+    merge_attachment?: boolean;
 }
 
 // --- Knowledge Commit ---
@@ -511,6 +517,7 @@ export interface FilePreparationStartedEvent {
     filename: string;
     size_mb: number;
     transfer_id?: string;
+    conversation_id?: string;
 }
 
 export interface FilePreparationProgressEvent {
@@ -518,12 +525,14 @@ export interface FilePreparationProgressEvent {
     phase: string;
     percent: number;
     transfer_id?: string;
+    conversation_id?: string;
 }
 
 export interface FilePreparationCompletedEvent {
     filename: string;
     hash: string;
     transfer_id?: string;
+    conversation_id?: string;
 }
 
 // --- Whisper Model Event Payloads ---
@@ -659,6 +668,8 @@ export interface GroupFileEvent {
     attachments?: MessageAttachment[];
     /** A received file that completed a record already here: its place in that record's attachments. */
     attachment_index?: number;
+    /** Live multi-attachment bundle arrival that merges into the existing bubble. */
+    merge_attachment?: boolean;
 }
 
 /** `group_invite_received`: the whole group record after `apply_sync`, plus the creator's name. */

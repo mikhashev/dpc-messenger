@@ -119,19 +119,34 @@ def task_query(task: Dict[str, Any]) -> str:
 
 
 def _build_user_content(task: Dict[str, Any]) -> Any:
-    """Build user message content. Supports text + optional image."""
+    """Build user message content. Supports text + zero, one, or multiple images."""
     text = task.get("text", "")
     image_b64 = task.get("image_base64")
     image_mime = task.get("image_mime", "image/jpeg")
     image_caption = task.get("image_caption", "")
 
-    if not image_b64:
+    raw_images = task.get("images")
+    valid_images: List[Dict[str, str]] = []
+    if isinstance(raw_images, list):
+        for item in raw_images:
+            if isinstance(item, dict) and item.get("base64"):
+                valid_images.append({
+                    "base64": str(item["base64"]),
+                    "mime_type": str(item.get("mime_type") or image_mime or "image/png"),
+                })
+    if not valid_images and image_b64:
+        valid_images.append({
+            "base64": str(image_b64),
+            "mime_type": str(image_mime or "image/jpeg"),
+        })
+
+    if not valid_images:
         if not text:
             return "(empty message)"
         return text
 
-    # Multipart content with text + image
-    parts = []
+    # Multipart content with text + one or more images
+    parts: List[Dict[str, Any]] = []
     combined_text = ""
     if image_caption:
         combined_text = image_caption
@@ -139,13 +154,14 @@ def _build_user_content(task: Dict[str, Any]) -> Any:
         combined_text = (combined_text + "\n" + text).strip() if combined_text else text
 
     if not combined_text:
-        combined_text = "Analyze the screenshot"
+        combined_text = "Analyze these screenshots" if len(valid_images) > 1 else "Analyze the screenshot"
 
     parts.append({"type": "text", "text": combined_text})
-    parts.append({
-        "type": "image_url",
-        "image_url": {"url": f"data:{image_mime};base64,{image_b64}"}
-    })
+    for img in valid_images:
+        parts.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{img['mime_type']};base64,{img['base64']}"},
+        })
     return parts
 
 
@@ -1057,7 +1073,17 @@ def _with_the_stop_mark(record: Dict[str, Any], body: str) -> str:
     return body
 
 
-def history_body(record: Dict[str, Any]) -> str:
+def _is_local_owner_user_record(record: Dict[str, Any], owner_node_id: Optional[str] = None) -> bool:
+    """Whether `record` was authored locally on this node by its owner (safe to honor unsigned `vision_result`)."""
+    if record.get("role") != "user":
+        return False
+    sender = record.get("sender_node_id")
+    if sender in (None, "", "user"):
+        return True
+    return bool(owner_node_id and sender == owner_node_id)
+
+
+def history_body(record: Dict[str, Any], owner_node_id: Optional[str] = None) -> str:
     """The text a history record is replayed with — a function of the record
     alone, so the same record renders the same bytes on every later turn."""
     content = record.get("content", "") or ""
@@ -1065,7 +1091,10 @@ def history_body(record: Dict[str, Any]) -> str:
         lines = content.strip().splitlines()
         return lines[0][:FAILED_TURN_REPLAY_CHARS] if lines else ""
     body = _with_the_stop_mark(record, content)
-    markers = image_attachment_markers(record) + file_attachment_markers(record)
+    markers = (
+        image_attachment_markers(record, owner_node_id=owner_node_id)
+        + file_attachment_markers(record, owner_node_id=owner_node_id)
+    )
     if markers:
         body = (body + "\n\n" if body else "") + "\n".join(markers)
     return body
@@ -1083,7 +1112,7 @@ def _marker_text(value: Any) -> str:
     return " ".join(text.split())[:_MARKER_NAME_CHARS]
 
 
-def image_attachment_markers(record: Dict[str, Any]) -> List[str]:
+def image_attachment_markers(record: Dict[str, Any], owner_node_id: Optional[str] = None) -> List[str]:
     """One line per image attached to a history record, for the model to read.
 
     Only the picture's turn carries the picture (the vision input); every later
@@ -1109,11 +1138,20 @@ def image_attachment_markers(record: Dict[str, Any]) -> List[str]:
             size = f", {_marker_text(dims['width'])}x{_marker_text(dims['height'])}"
         file_path = att.get("file_path")
         if not file_path:
-            out.append(f"[image: {name}{size}; not kept on disk, it was visible in that turn only]")
-            continue
-        where = _kept_at(file_path, name)
-        out.append(f"[image: {name}{size}; kept at {where} under the DPC home"
-                   f"{_how_to_open(where, 'describe_image')}]")
+            line = f"[image: {name}{size}; not kept on disk, it was visible in that turn only]"
+        else:
+            where = _kept_at(file_path, name)
+            line = (f"[image: {name}{size}; kept at {where} under the DPC home"
+                    f"{_how_to_open(where, 'describe_image')}]")
+        vl = att.get("vision_result")
+        if (
+            (_is_local_owner_user_record(record, owner_node_id) or att.get("vision_verified") is True)
+            and isinstance(vl, str)
+            and vl.strip()
+            and f"[VL] image description ({name}):" not in (record.get("content") or "")
+        ):
+            line = f"{line}\n[VL] image description ({name}):\n{vl.strip()[:4000]}"
+        out.append(line)
     return out
 
 
@@ -1178,7 +1216,7 @@ def _kept_at(file_path: Any, name: str) -> str:
 _FILE_MARKER_KINDS = {"file": "file", "voice": "voice message"}
 
 
-def file_attachment_markers(record: Dict[str, Any]) -> List[str]:
+def file_attachment_markers(record: Dict[str, Any], owner_node_id: Optional[str] = None) -> List[str]:
     """One line per file or voice message attached to a history record.
 
     The sibling of `image_attachment_markers` for what a model cannot see: an
@@ -1216,8 +1254,17 @@ def file_attachment_markers(record: Dict[str, Any]) -> List[str]:
             out.append(f"[{kind}: {described}; not kept on disk on this node]")
             continue
         where = _kept_at(file_path, name)
-        out.append(f"[{kind}: {described}; kept at {where} under the DPC home"
-                   f"{_how_to_open(where, 'a file tool')}]")
+        line = (f"[{kind}: {described}; kept at {where} under the DPC home"
+                f"{_how_to_open(where, 'a file tool')}]")
+        vl = att.get("vision_result")
+        if (
+            (_is_local_owner_user_record(record, owner_node_id) or att.get("vision_verified") is True)
+            and isinstance(vl, str)
+            and vl.strip()
+            and f"[VL] image description ({name}):" not in (record.get("content") or "")
+        ):
+            line = f"{line}\n[VL] image description ({name}):\n{vl.strip()[:4000]}"
+        out.append(line)
     return out
 
 
@@ -1498,13 +1545,18 @@ def build_llm_messages(
         _annotations = {k: strip_closed_layers(v, open_layers, open_groups)
                         for k, v in _annotations.items()}
     _replayed = 0
+    owner_nid = reader_identity.get("node_id") if isinstance(reader_identity, dict) else None
     if conversation_history:
         is_group = str(task.get("id") or "").startswith("group-")
         for hist_msg in conversation_history:
             content = hist_msg.get("content", "")
             # An answer that is only a posted file (chat_post_file) has no text and is
             # replayed as its marker; any other record with no text stays out, as before.
-            if not content and not file_attachment_markers(hist_msg):
+            if (
+                not content
+                and not file_attachment_markers(hist_msg, owner_node_id=owner_nid)
+                and not image_attachment_markers(hist_msg, owner_node_id=owner_nid)
+            ):
                 continue
             if reader_identity is not None:
                 role = derive_history_role(hist_msg, reader_identity, is_group)
@@ -1514,7 +1566,7 @@ def build_llm_messages(
                 role = hist_msg.get("role", "")
                 if role not in ("user", "assistant"):
                     continue
-            content = history_prefix(hist_msg) + history_body(hist_msg)
+            content = history_prefix(hist_msg) + history_body(hist_msg, owner_node_id=owner_nid)
             if role == "user":
                 tail = _annotations.get(str(hist_msg.get("id") or ""))
                 if tail:
@@ -1540,7 +1592,7 @@ def build_llm_messages(
         # With its image markers: the record comes back as history next turn
         # with them, and this turn would otherwise break the prefix on them.
         body = trigger_record.get("content")
-        body = history_body(trigger_record) if isinstance(body, str) and body.strip() else None
+        body = history_body(trigger_record, owner_node_id=owner_nid) if isinstance(body, str) and body.strip() else None
         if isinstance(user_content, str):
             user_content = history_prefix(trigger_record) + (body or user_content)
         elif isinstance(user_content, list):

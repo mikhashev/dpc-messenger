@@ -10,6 +10,7 @@ import asyncio
 import logging
 import json
 import hashlib
+import uuid
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Set
 from dataclasses import dataclass
@@ -973,6 +974,7 @@ class ConversationMonitor:
         # Ids of «Received file» notes this node wrote for a peer's transfer,
         # to be dropped when the peer's own record of that file arrives.
         self._local_file_notes: set = set()
+        self._local_random_file_notes: set = set()
         # What the last folder consolidation did, for the caller to announce.
         self.last_consolidation: Dict[str, Any] = {"merged": 0}
         self.peer_context_hashes: Dict[str, str] = {}  # {node_id: context_hash} for peer cache invalidation
@@ -3497,6 +3499,35 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 remapped.append(attachment)
                 continue
             att = dict(attachment)
+            if isinstance(record, dict):
+                from .managers.file_transfer_manager import sanitize_peer_vl_error
+
+                local_nid = self._local_node_id()
+                rec_sender = record.get("sender_node_id")
+                is_foreign = (
+                    (bool(rec_sender) and rec_sender != "user" and rec_sender != local_nid)
+                    or record.get("role") != "user"
+                )
+                # `vision_verified` is this node's own finding when it received the
+                # file; a copy that came in a merge, whoever's id the record claims,
+                # proves nothing, and neither does the signed text it covered.
+                att.pop("vision_verified", None)
+                att.pop("vision_signed", None)
+                if is_foreign:
+                    att.pop("vision_result", None)
+                    att.pop("vision_analyzed", None)
+                    att.pop("vision_error_code", None)
+                    ve_code = sanitize_peer_vl_error(att.get("vision_error"))
+                    if ve_code:
+                        att["vision_error"] = ve_code
+                    else:
+                        att.pop("vision_error", None)
+                else:
+                    ve = att.get("vision_error")
+                    if isinstance(ve, str) and ve.strip():
+                        att["vision_error"] = ve.strip()[:300]
+                    else:
+                        att.pop("vision_error", None)
             if descriptions:
                 att.pop("file_verdict", None)
                 if "file_description" in att and not self._keeps_file_description(
@@ -3727,6 +3758,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         (a local field, unsaved until the next save), so the next export does
         not check it again; nothing else on the record changes.
         """
+        from .managers.file_transfer_manager import sanitize_peer_vl_error
         from .signing import FILE_VERIFIED
 
         if not isinstance(attachments, list):
@@ -3743,6 +3775,14 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 # A take's block names this node's music library entry (ADR-051 D50 G); a
                 # peer has no such entry, so its copy plays as a plain audio file.
                 att = {k: v for k, v in att.items() if k != "music"}
+            if isinstance(att, dict) and ("vision_error" in att or "vision_error_code" in att):
+                exported_code = (
+                    sanitize_peer_vl_error(att.get("vision_error_code"))
+                    or sanitize_peer_vl_error(att.get("vision_error"))
+                    or "failed"
+                )
+                att = {k: v for k, v in att.items() if k != "vision_error_code"}
+                att["vision_error"] = exported_code
             out.append(att)
         return out
 
@@ -4627,6 +4667,21 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 return p["node_id"]
         return _local_node_id_from_disk()
 
+    def find_local_file_record_by_message_id(
+        self, message_id: str, sender_node_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Find a history record by `id` (optionally matching `sender_node_id`), even before all
+        attachments of a multi-attachment message have been added to `attachments`."""
+        if not message_id:
+            return None
+        for record in reversed(self.message_history):
+            if record.get("id") != message_id:
+                continue
+            if sender_node_id and record.get("sender_node_id") != sender_node_id:
+                continue
+            return record
+        return None
+
     def find_file_record(self, sender_node_id: str, filename: str,
                          size_bytes: Optional[int], file_hash: Optional[str],
                          message_id: Optional[str] = None,
@@ -4655,9 +4710,13 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                     return record
         return None
 
-    def note_local_file_record(self, message_id: str) -> None:
+    def note_local_file_record(self, message_id: str, random_id: bool = False) -> None:
         """Remember a «Received file» note this node wrote for a peer's transfer."""
         self._local_file_notes.add(message_id)
+        if random_id:
+            if not hasattr(self, "_local_random_file_notes"):
+                self._local_random_file_notes = set()
+            self._local_random_file_notes.add(message_id)
 
     def _is_local_file_note(self, record: Dict[str, Any]) -> bool:
         """`is_local_file_note` for a loaded monitor, which also remembers the
@@ -4667,45 +4726,147 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         return is_local_file_note(record, self._local_node_id())
 
     def _drop_local_file_note(self, arriving: Dict[str, Any]) -> bool:
-        """Drop our own note for a file once the sender's record of it arrives.
-
-        Safe for the chain: it describes this node's copy and is recomputed
-        from genesis on every reorder (`restore_chronological_order`), so it
-        is rechained here the same way. `save_history` rewrites the deletion
-        anchor alongside.
-        """
+        """Drop local file notes matching `arriving` without deleting unrelated messages' notes."""
         sender = arriving.get("sender_node_id")
-        for i, record in enumerate(self.message_history):
-            # Same author, or same id: a note for a file that came through a
-            # relay names the relay, and carries the author's message_id.
-            same_id = bool(arriving.get("id")) and record.get("id") == arriving.get("id")
-            if record.get("sender_node_id") != sender and not same_id:
-                continue
+        arriving_id = arriving.get("id")
+        theirs_list = list(arriving.get("attachments") or ())
+        if not theirs_list:
+            return False
+        random_notes = getattr(self, "_local_random_file_notes", set())
+        keep: List[Dict[str, Any]] = []
+        dropped_ids: List[Any] = []
+        trimmed_any = False
+        consumed_theirs: set[int] = set()
+        for record in self.message_history:
             if not self._is_local_file_note(record):
+                keep.append(record)
                 continue
-            if not any(
-                attachment_matches(mine, theirs.get("filename"), theirs.get("size_bytes"),
-                                   theirs.get("hash"))
-                for mine in record.get("attachments") or ()
-                for theirs in arriving.get("attachments") or ()
-            ):
+            rec_id = record.get("id")
+            same_id = bool(arriving_id) and rec_id == arriving_id
+            if record.get("sender_node_id") != sender and not same_id:
+                keep.append(record)
                 continue
-            # Our note carries the local path, the hash and the transfer id;
-            # the sender's copy carries none of them. Move them over.
+            # An author-addressed note for a DIFFERENT message id belongs to that other message,
+            # even if it carries a file with the same filename and size.
+            if not same_id and rec_id not in random_notes and record.get("bundle_attachment_count") is not None:
+                keep.append(record)
+                continue
+            matched = False
+            unmatched_mine: List[Dict[str, Any]] = []
             for mine in record.get("attachments") or ():
-                for theirs in arriving.get("attachments") or ():
+                hit = False
+                for t_idx, theirs in enumerate(theirs_list):
+                    if not same_id and t_idx in consumed_theirs:
+                        continue
                     if attachment_matches(mine, theirs.get("filename"), theirs.get("size_bytes"),
                                           theirs.get("hash")):
                         merge_received_attachment(theirs, mine, record=arriving)
-            del self.message_history[i]
-            self.message_ids.discard(record.get("id"))
-            self._local_file_notes.discard(record.get("id"))
-            rechain(self.message_history)
+                        consumed_theirs.add(t_idx)
+                        matched = True
+                        hit = True
+                        break
+                if not hit:
+                    unmatched_mine.append(mine)
+            if not matched:
+                keep.append(record)
+            elif not unmatched_mine:
+                dropped_ids.append(rec_id)
+            else:
+                # Preserve unmatched extra attachment(s) (e.g., appended by a hop) in a leftover local note.
+                leftover = dict(record)
+                leftover["attachments"] = unmatched_mine
+                leftover.pop("bundle_attachment_count", None)
+                if same_id:
+                    leftover_id = f"note-{uuid.uuid4().hex[:12]}"
+                    while leftover_id in self.message_ids:
+                        leftover_id = f"note-{uuid.uuid4().hex[:12]}"
+                    leftover["id"] = leftover_id
+                    self.message_ids.add(leftover_id)
+                    self._local_file_notes.add(leftover_id)
+                    random_notes.add(leftover_id)
+                    dropped_ids.append(rec_id)
+                else:
+                    trimmed_any = True
+                keep.append(leftover)
+        if not dropped_ids and not trimmed_any:
+            return False
+        self.message_history = keep
+        for rid in dropped_ids:
+            self.message_ids.discard(rid)
+            self._local_file_notes.discard(rid)
+            random_notes.discard(rid)
+        rechain(self.message_history)
+        self._history_dirty = True
+        if dropped_ids:
+            logger.info("Dropped %d local file note(s) %s: the sender's record %s arrived",
+                        len(dropped_ids), dropped_ids, arriving_id)
+        return True
+
+    def note_received_attachment_slot(
+        self,
+        message_id: Optional[str],
+        attachment: Dict[str, Any],
+        attachment_index: Optional[int],
+        attachment_count: Optional[int] = None,
+    ) -> None:
+        """Persist sender bundle slot (`bundle_index`) and declared count (`bundle_attachment_count`) on a live note."""
+        if not message_id or not isinstance(attachment_index, int) or isinstance(attachment_index, bool) or attachment_index < 0:
+            return
+        attachment["bundle_index"] = attachment_index
+        record = self.find_local_file_record_by_message_id(message_id)
+        if record is not None and isinstance(attachment_count, int) and not isinstance(attachment_count, bool) and 1 <= attachment_count <= 10:
+            record["bundle_attachment_count"] = attachment_count
             self._history_dirty = True
-            logger.info("Dropped local file note %s: the sender's record %s arrived",
-                        record.get("id"), arriving.get("id"))
-            return True
-        return False
+            self.save_history()
+
+    def append_received_attachment(
+        self,
+        record: Dict[str, Any],
+        attachment: Dict[str, Any],
+        attachment_index: Optional[int] = None,
+    ) -> Optional[int]:
+        """Add or patch one received attachment on an existing live local bundle note.
+
+        Refuses to mutate signed/imported sender records or exceed the record's declared
+        `bundle_attachment_count`. Orders attachments deterministically by `bundle_index`.
+        Returns the 0-based bundle index if accepted, else None.
+        """
+        if not self._is_local_file_note(record):
+            return None
+        declared = record.get("bundle_attachment_count")
+        if not isinstance(declared, int) or isinstance(declared, bool) or not (1 <= declared <= 10):
+            return None
+        if not isinstance(attachment_index, int) or isinstance(attachment_index, bool) or not (0 <= attachment_index < declared):
+            return None
+
+        atts = record.setdefault("attachments", [])
+        for idx, att in enumerate(atts):
+            att_slot = att.get("bundle_index")
+            if (att_slot == attachment_index or att_slot is None) and attachment_matches(
+                att, attachment.get("filename"), attachment.get("size_bytes"), attachment.get("hash")
+            ):
+                merge_received_attachment(att, attachment, record=record)
+                att.setdefault("bundle_index", attachment_index)
+                self._history_dirty = True
+                self.save_history()
+                return attachment_index
+
+        if len(atts) >= declared:
+            return None
+        if any(a.get("bundle_index") == attachment_index for a in atts):
+            return None
+
+        attachment["bundle_index"] = attachment_index
+        insert_at = len(atts)
+        for idx, existing in enumerate(atts):
+            existing_slot = existing.get("bundle_index")
+            if isinstance(existing_slot, int) and attachment_index < existing_slot:
+                insert_at = idx
+                break
+        atts.insert(insert_at, attachment)
+        self._history_dirty = True
+        self.save_history()
+        return attachment_index
 
     def attach_received_file(self, record: Dict[str, Any], attachment: Dict[str, Any]) -> Dict[str, Any]:
         """Complete the sender's record with what the transfer brought.

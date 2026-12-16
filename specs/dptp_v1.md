@@ -1,6 +1,6 @@
-# DPTP Specification: D-PC Transfer Protocol v1.21
+# DPTP Specification: D-PC Transfer Protocol v1.22
 
-**Version:** 1.21
+**Version:** 1.22
 **Status:** Draft / PoC
 **Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
@@ -148,18 +148,21 @@ node's nonce through and present the dialler's HELLO there.
     "hello_preimage_version": "dptp-hello-v1",
     "hello_signature": "base64-encoded RSA-PSS signature over hello_content_hash",
     "local_addresses": ["192.168.1.10:8888"],
-    "link_ping": 1
+    "link_ping": 1,
+    "file_bundles": 1
   }
 }
 ```
 
-**Format (Hub WebRTC — no preceding challenge):**
+**Format (Hub WebRTC / relay — no preceding challenge):**
 ```json
 {
   "command": "HELLO",
   "payload": {
     "node_id": "dpc-node-[32 hex characters]",
-    "name": "Alice"  // Optional display name
+    "name": "Alice",  // Optional display name
+    "file_bundles": 1,
+    "reply_expected": true  // Set by relay/UDP diallers so the callee answers once
   }
 }
 ```
@@ -176,6 +179,14 @@ node's nonce through and present the dialler's HELLO there.
   see **local_addresses** below.
 - `link_ping` (integer, optional, v1.13): `1` — the dialler answers LINK_PING; see
   **LINK_PING and LINK_PONG** below.
+- `file_bundles` (integer, optional, v1.22): `1` — sent on direct TLS, WebRTC, and
+  relay/UDP `HELLO` connections (reset on each new handshake/reconnect): the peer handles
+  multi-attachment `FILE_OFFER` bundles (`bundle_message_id`, `attachment_index`,
+  `attachment_count`), so group offers keep `message_id` and signed `file_description` on
+  `attachment_index >= 1`.
+- `reply_expected` (boolean, optional, v1.22): when `true` on a post-connect relay/UDP `HELLO`,
+  the receiver replies once with its own `HELLO` (omitting `reply_expected`) so capability discovery
+  is symmetric for both dialler and callee.
 
 A direct-TLS HELLO lacking `cert_pem`, `hello_signature` or `hello_preimage_version`
 `dptp-hello-v1` is rejected — "sent HELLO without cert_pem, hello_signature or
@@ -197,7 +208,8 @@ and the claimed `node_id` as field 4. Any failure closes the connection.
   "name": "Bob",
   "node_id": "dpc-node-[32 hex characters]",
   "local_addresses": ["10.1.2.3:9001", "192.168.1.20:9001"],
-  "link_ping": 1
+  "link_ping": 1,
+  "file_bundles": 1
 }
 ```
 - `status` (string, required): `"OK"`
@@ -209,6 +221,8 @@ and the claimed `node_id` as field 4. Any failure closes the connection.
   addresses; see below.
 - `link_ping` (integer, optional, v1.13): `1` — the listener answers LINK_PING; see
   **LINK_PING and LINK_PONG** below.
+- `file_bundles` (integer, optional, v1.22): `1` — the listener understands multi-attachment
+  `FILE_OFFER` bundles (`bundle_message_id`, `attachment_index`, `attachment_count`).
 
 **local_addresses** (direct TLS, HELLO from the dialler and HELLO_ACK from the listener,
 v1.12). The sender's own addresses on its local networks, as `"ip:port"` strings — the
@@ -1581,6 +1595,23 @@ Offers a file to the peer for transfer.
   - `thumbnail_base64` (string, required): Data URL of thumbnail (max 100KB)
   - `source` (string, required): Source of image (e.g., "clipboard", "file", "screenshot")
   - `captured_at` (string, optional): ISO 8601 timestamp when image was captured
+  - `text` (string, optional): caption attached to the image message
+  - `vision_analyzed` (boolean, optional, v1.22): true when sender produced a VL description for this image (`describe_for_agents`)
+  - `vision_result` (string, optional, v1.22): sender-supplied per-image VL description text,
+    unsigned; for an older receiver only
+  - `vision_signed` (object, optional, v1.22): the author's signed description of this image,
+    exactly `vision_preimage_version` (`"dptp-vision-v1"`), `message_id`, `sender_node_id`,
+    `hash`, `filename`, `vision_result` (at most 4000 characters) and `vision_signature`. The
+    signature is over SHA256 of the length-prefixed fields `dptp-vision-v1`, `conversation_id`
+    (the group id), `message_id`, `sender_node_id`, `hash`, `filename`, `vision_result`
+    (`dpc_protocol.message_signing.vision_preimage`). A receiver shows the description and
+    hands it to its agents only when the offer's `file_description` is `verified`, the signed
+    `message_id`, `sender_node_id`, `hash` and `filename` are that description's, and the
+    signature verifies against the author's certificate; otherwise it drops it. Relays forward
+    it unchanged.
+  - `vision_error` (string, optional, v1.22): why the sender's description failed, one of
+    `card_busy`, `no_vision_provider`, `engine_refused`, `empty`, `failed`; any other value
+    is dropped on receipt
 - `voice_metadata` (object, optional): Metadata for voice message transfers (v0.13.0)
   - `duration_seconds` (number, required): Recording duration in seconds
   - `sample_rate` (integer, required): Audio sample rate in Hz (e.g., 48000)
@@ -1601,10 +1632,34 @@ Offers a file to the peer for transfer.
   the id of the author's own record of it, the same word and the same role as on
   `GROUP_TEXT`. Every relay copies it unchanged. At most 128 characters; anything else
   is read as absent.
-- `sender_node_id` (string, optional, with `message_id`): the node that wrote the group
+- `sender_node_id` (string, optional, with `message_id` or `bundle_message_id`): the node that wrote the group
   file, copied unchanged by every relay. The offer travels over a hop that may be a
   relay, so this is the author's name as claimed, unsigned: it decides whether a member
   takes the copy and where a relay may go, and never whom the file is credited to.
+- `bundle_message_id` (string, optional, v1.22): shared message id grouping multiple
+  `FILE_OFFER`s of one multi-attachment message (group or one-to-one); at most 128
+  characters (`offer_identity_field`), copied unchanged by relays. When the direct peer
+  advertises `file_bundles: 1` in `HELLO` / `HELLO_ACK`, every group attachment keeps
+  top-level `message_id` and signed `file_description`. Only when a peer lacks `file_bundles`
+  does the sender omit top-level `message_id` and `file_description` on `attachment_index >= 1`
+  so the older peer falls back to `group_id + hash` instead of refusing later attachments as
+  `already_received`. For one-to-one bundles, `bundle_message_id` groups incoming offers into
+  a live peer record without matching local sent records.
+- `attachment_index` (integer, optional, v1.22): 0-based position within the bundle
+  (`0 <= attachment_index < attachment_count`, non-bool integer; invalid/out-of-range
+  values are rejected with FILE_CANCEL reason `invalid_bundle`); copied unchanged by relays.
+  Used for per-attachment group dedup/relay identity and out-of-order placement into the
+  shared local record.
+- `attachment_count` (integer, optional, v1.22): total attachments in the bundle
+  (`1 <= attachment_count <= 10`, non-bool integer; out-of-range values are rejected with
+  FILE_CANCEL reason `invalid_bundle`); copied unchanged by relays.
+- **Bundle integrity and VL descriptions (v1.22):** Bundle appends bind to a verified
+  author (`FILE_VERIFIED` `file_description.sender_node_id`, or verified direct TLS hop
+  `node_id` when unsigned) and never mutate another author's or local user's record.
+  A description reaches other members live only as `image_metadata.vision_signed` (above);
+  the unsigned `vision_result` is neither shown nor given to agents by a receiver of this
+  version. The author's own record carries `[VL] image description (<filename>):` blocks in
+  its signed content for synced history.
 - `request_id` (string, optional, v1.16): the `FILE_REQUEST` this offer answers, copied
   from it. A receiver that has that request open from this sender, for the same
   `group_id`, accepts the offer without asking its user (it asked for the file), keeps
@@ -1675,7 +1730,11 @@ Offers a file to the peer for transfer.
 **Group file relay and its identity.** A member that receives a group file offers it on
 to every member it is connected to except itself, the hop it came from and the author
 (`sender_node_id`), because in a star topology the other members cannot reach the
-author. The pair `group_id` + `message_id` is the file's identity across hops. A member
+author. For single-file offers the pair `group_id` + `message_id` is the file's identity
+across hops; for a multi-attachment bundle (`bundle_message_id` and `attachment_index`),
+relay and dedup identity is `(group_id, bundle_message_id, attachment_index)` so every
+attachment in the bundle is accepted and relayed once without colliding, while older peers
+without these fields fall back to `group_id + hash` for `attachment_index >= 1`. A member
 answers FILE_CANCEL `already_received` to an offer whose identity it has already
 received, is receiving now, or sent itself, and to an offer that names it as the author;
 it relays each identity once. An offer with no `message_id` — from a peer that predates
@@ -1867,6 +1926,9 @@ Cancels an in-progress or pending file transfer.
     nothing. An older sender takes it as any other cancel
   - `firewall_denied` - Receiver's firewall rejected the offer, including a transfer
     over the receiver's size limit (`file_offer_handler.py`)
+  - `invalid_bundle` (v1.22) - Malformed or out-of-range multi-attachment bundle metadata
+    (`attachment_count` outside `1..10`, non-int/bool, or `attachment_index` outside
+    `0..attachment_count - 1`, `file_offer_handler.py`)
   - `not_a_member` (v1.17) - A group file offered for a group the receiver does not
     hold, or by a sender outside its roster; one word for both, as GROUP_ACCESS_DENIED
     (§3.18, `group_access.py`). Checked before the firewall; no folder is made for it.
@@ -4550,6 +4612,22 @@ DPTP is designed to be extensible. New commands can be added by:
 - **Privacy Rules Format**: Firewall configuration - See `~/.dpc/privacy_rules.json`
 
 ## 9. Changelog
+
+### v1.22 (December 2026)
+- **§3.1 / §3.2 `file_bundles: 1` capability, §3.11 FILE_OFFER `bundle_message_id`,
+  `attachment_index`, `attachment_count`, and `image_metadata` VL fields** — optional additive
+  fields grouping up to 10 attachments sent in one group or one-to-one message under a single
+  `bundle_message_id` and ordered by `attachment_index` (`1 <= attachment_count <= 10`,
+  `0 <= attachment_index < attachment_count`; malformed bounds cancel with
+  `invalid_bundle`). Peers advertising `file_bundles: 1` keep `message_id` and signed
+  `file_description` on every group attachment (`0..N-1`); only peers lacking `file_bundles`
+  omit `message_id` and `file_description` on `attachment_index >= 1` so older peers fall
+  back to `group_id + hash` instead of rejecting subsequent attachments as `already_received`.
+  Group VL descriptions are capped at 4000 chars, signed per image in
+  `image_metadata.vision_signed` (preimage `dptp-vision-v1`) and in the author's
+  `record_content`; an unsigned `vision_result` is not shown or given to agents, and
+  `vision_error` carries only a fixed category. **Additive:**
+  an older receiver ignores the new fields and records each file individually.
 
 ### v1.21 (December 2026)
 - **§3.19 MUSIC_CALL_CANCEL** (ADR-054 S3) — the peer gives up its call (a cancelled job, its own

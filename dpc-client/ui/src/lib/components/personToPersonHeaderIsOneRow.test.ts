@@ -79,7 +79,7 @@ describe("the Text/Markdown switch shows in a person-to-person chat", () => {
         expect(sessionTag).toContain("bind:enableMarkdown");
         expect(listTag).toContain("bind:enableMarkdown");
         // No chat-kind test wrapped around the markdown branch.
-        expect(messageList).toMatch(/\{#if enableMarkdown\}\s*<MarkdownMessage content=\{msg\.text\} \/>/);
+        expect(messageList).toMatch(/\{#if enableMarkdown\}\s*<MarkdownMessage content=\{(?:msg\.text|visibleText)\} \/>/);
     });
 });
 

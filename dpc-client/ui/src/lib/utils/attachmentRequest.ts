@@ -148,7 +148,7 @@ function realHash(value: unknown): string | null {
  * have a real one, else the same size. A name alone would complete every
  * attachment of that name in a record that has two.
  */
-function sameFile(old: any, arrived: any): boolean {
+export function sameFile(old: any, arrived: any): boolean {
     if (!old || !arrived || old.filename !== arrived.filename) return false;
     const mine = realHash(old.hash);
     const theirs = realHash(arrived.hash);

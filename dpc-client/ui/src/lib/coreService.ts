@@ -131,13 +131,27 @@ import { isBlockedAuthor } from './utils/blockedRuns';
 import { mergeGroupEvent } from './utils/groupEvents';
 import { kindFieldsOf } from './utils/chatKind';
 import { showNotificationIfBackground } from './notificationService';
-import { fileSendTimeoutFor, getLocalFileSize } from './fileSendTimeout';
+import {
+    CommandTimeoutError,
+    SocketClosedError,
+    fileSendTimeoutFor,
+    getLocalFileSize,
+    isCommandTimeoutError,
+    isSocketClosedError,
+    rejectPendingOnSocketClose,
+} from './fileSendTimeout';
+export { CommandTimeoutError, SocketClosedError, isCommandTimeoutError, isSocketClosedError };
 import { fileSendFields } from './utils/pendingAttachment';
 import {
     TURN_COMMAND_CHECK_MS, chatHasTurnOrWaits, isTurnCommand, noteTurnCommandLook, turnCommandTimedOut,
     type TurnCommandWatch,
 } from './utils/turnCommandWait';
-import { fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled, activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted, attachmentRequests, fileRequestStatus } from './services/fileTransfer';
+import {
+    fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled,
+    activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted,
+    filePreparationByChat, recordFilePreparationEvent, clearFilePreparationForChat,
+    attachmentRequests, fileRequestStatus,
+} from './services/fileTransfer';
 import { applyRequestStatus } from './utils/attachmentRequest';
 import { voiceOfferReceived, voiceTranscriptionReceived, voiceTranscriptionComplete, voiceTranscriptionConfig, whisperModelLoadingStarted, whisperModelLoaded, whisperModelLoadingFailed, whisperModelUnloaded } from './services/voice';
 import { modelDownloadRequired, modelDownloadStarted, modelDownloadCompleted, modelDownloadFailed, modelDownloadProgress } from './services/modelDownload';
@@ -176,7 +190,7 @@ export { p2pMessages, unreadMessageCounts };
 export { blockedNodeIds };
 export { availableProviders, defaultProviders, providersList, peerProviders, aiResponseWithImage, firewallRulesUpdated, providerBalance, providerBalances, providerAccounts, providerRetries, noticeToast, comfyuiJobFailedQueue, enqueueComfyUIJobFailed, dismissComfyUIJobFailed };
 export type { ComfyUIJobFailedEvent, ComfyUIJobFailedToastItem };
-export { fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled, activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted, attachmentRequests, fileRequestStatus };
+export { fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled, activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted, filePreparationByChat, clearFilePreparationForChat, attachmentRequests, fileRequestStatus };
 export { voiceOfferReceived, voiceTranscriptionReceived, voiceTranscriptionComplete, voiceTranscriptionConfig, whisperModelLoadingStarted, whisperModelLoaded, whisperModelLoadingFailed, whisperModelUnloaded };
 export { modelDownloadRequired, modelDownloadStarted, modelDownloadCompleted, modelDownloadFailed, modelDownloadProgress };
 export { groupChats, groupTextReceived, groupFileReceived, groupInviteReceived, groupUpdated, groupMemberLeft, groupDeleted, groupHistorySynced, groupAccessDenied, groupMessageDeleted, tokenUsageUpdated };
@@ -271,6 +285,8 @@ function startPolling() {
             // No backend, no closing notice: drop the rows rather than leave
             // them claiming waits that no longer exist.
             providerRetries.set(new Map());
+            filePreparationByChat.set(new Map());
+            rejectPendingOnSocketClose(pendingCommands, undefined, 'Socket polling observed closed state');
             socket = null;
 
             // Attempt reconnection
@@ -1301,16 +1317,19 @@ export async function connectToCoreService() {
                         }
                     }
 
-                    // Update store for UI progress indicator
+                    // Update store for UI progress indicator (chat-scoped + legacy)
                     filePreparationProgress.set(message.payload);
+                    recordFilePreparationEvent('progress', message.payload, activeChat);
                     console.log(`File prep: ${message.payload.filename} - ${message.payload.phase} ${message.payload.percent}%`);
                 }
                 else if (message.event === "file_preparation_started") {
                     filePreparationStarted.set(message.payload);
+                    recordFilePreparationEvent('started', message.payload, activeChat);
                     console.log(`File preparation started: ${message.payload.filename} (${message.payload.size_mb} MB)`);
                 }
                 else if (message.event === "file_preparation_completed") {
                     filePreparationCompleted.set(message.payload);
+                    recordFilePreparationEvent('completed', message.payload, activeChat);
                     console.log(`File preparation completed: ${message.payload.filename} (hash: ${message.payload.hash?.substring(0, 16)}...)`);
                 }
                 else if (message.event === "history_restored") {
@@ -1404,6 +1423,8 @@ export async function connectToCoreService() {
             // No backend, no closing notice: drop the rows rather than leave
             // them claiming waits that no longer exist.
             providerRetries.set(new Map());
+            filePreparationByChat.set(new Map());
+            rejectPendingOnSocketClose(pendingCommands, event.code, event.reason);
             socket = null;
 
             // Code 1008 = policy violation. The backend uses this exclusively for
@@ -1490,6 +1511,8 @@ export function disconnectFromCoreService() {
     nodeStatus.set(null);
     // Same reason as in the close handler: no backend, no closing notice.
     providerRetries.set(new Map());
+    filePreparationByChat.set(new Map());
+    rejectPendingOnSocketClose(pendingCommands, 1000, 'Manual disconnect', true);
 }
 
 export function resetReconnection() {
@@ -1501,7 +1524,12 @@ export function resetReconnection() {
 }
 
 
-export function sendCommand(command: string, payload: any = {}, commandId?: string): Promise<any> | boolean {
+export function sendCommand(
+    command: string,
+    payload: any = {},
+    commandId?: string,
+    timeoutOverrideMs?: number,
+): Promise<any> | boolean {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
         console.error(`Cannot send command '${command}': WebSocket not connected`);
         return false;
@@ -1627,37 +1655,46 @@ export function sendCommand(command: string, payload: any = {}, commandId?: stri
                     // Image vision analysis timeout: 240s (v0.20.0+), for the plain AI chat;
                     // in an agent chat it is a turn command and waits for the turn instead.
                     timeout = 240000;
+                } else if (timeoutOverrideMs !== undefined && (timeoutOverrideMs === Infinity || (typeof timeoutOverrideMs === 'number' && Number.isFinite(timeoutOverrideMs) && timeoutOverrideMs > 0))) {
+                    timeout = timeoutOverrideMs;
                 } else if (fileSendTimeoutFor(command, payload) !== null) {
                     // send_file / send_group_file / send_group_image: scaled by file size (v0.11.2+)
                     timeout = fileSendTimeoutFor(command, payload) as number;
-                    console.log(`File send timeout: ${Math.round(timeout/1000)}s for ${command}`);
+                    console.log(`File send timeout: ${Number.isFinite(timeout) ? `${Math.round(timeout / 1000)}s` : 'unbounded (VL active)'} for ${command}`);
                 }
 
                 const timeoutSeconds = timeout / 1000;
-                let timeoutHandle: ReturnType<typeof setTimeout>;
+                let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
 
-                // Create timeout handler
-                const createTimeout = () => {
+                // Never pass Infinity to setTimeout: JS coerces it to 0 ms.
+                const createTimeout = (): ReturnType<typeof setTimeout> | undefined => {
+                    if (!Number.isFinite(timeout)) return undefined;
                     return setTimeout(() => {
                         if (pendingCommands.has(id)) {
                             pendingCommands.delete(id);
-                            reject(new Error(`Command '${command}' timed out after ${timeoutSeconds} seconds`));
+                            reject(new CommandTimeoutError(command, timeoutSeconds));
                         }
                     }, timeout);
                 };
 
                 timeoutHandle = createTimeout();
-
-                // Store callbacks with timeout reset capability (keepalive mechanism)
-                pendingCommands.set(id, {
-                    resolve,
-                    reject,
-                    resetTimeout: () => {
-                        // Clear existing timeout and create new one (keepalive)
+                const clearTimer = () => {
+                    if (timeoutHandle !== undefined) {
                         clearTimeout(timeoutHandle);
-                        timeoutHandle = createTimeout();
-                        console.log(`Timeout reset for command ${id} (keepalive)`);
+                        timeoutHandle = undefined;
                     }
+                };
+
+                pendingCommands.set(id, {
+                    resolve: (value) => { clearTimer(); resolve(value); },
+                    reject: (reason) => { clearTimer(); reject(reason); },
+                    ...(Number.isFinite(timeout) ? {
+                        resetTimeout: () => {
+                            clearTimer();
+                            timeoutHandle = createTimeout();
+                            console.log(`Timeout reset for command ${id} (keepalive)`);
+                        },
+                    } : {}),
                 });
 
                 // Send the message
@@ -1785,6 +1822,28 @@ export function startBalancePolling() {
 // Helper function to set the currently active chat (prevents unread badges on open chats)
 export function setActiveChat(chatId: string | null) {
     activeChat = chatId;
+}
+
+export interface ComposerAttachmentPayload {
+    kind: 'image' | 'file';
+    filename?: string;
+    image_base64?: string;
+    file_path?: string;
+    file_size_bytes?: number;
+    cleanup_temp?: boolean;
+    describe_for_agents?: boolean;
+}
+
+export async function sendP2pAttachments(
+    nodeId: string,
+    attachments: ComposerAttachmentPayload[],
+    text: string = '',
+): Promise<any> {
+    return sendCommand('send_p2p_attachments', {
+        node_id: nodeId,
+        attachments,
+        text,
+    });
 }
 
 // File transfer helper functions (Week 1)
@@ -2051,6 +2110,27 @@ export async function sendGroupImage(groupId: string, imageBase64: string, filen
         text,
         describe_for_agents: describeForAgents
     });
+}
+
+export async function sendGroupAttachments(
+    groupId: string,
+    attachments: ComposerAttachmentPayload[],
+    text: string = "",
+    describeForAgents: boolean = false,
+    onlineMembers?: number,
+): Promise<any> {
+    const payload = {
+        group_id: groupId,
+        attachments,
+        text,
+        describe_for_agents: describeForAgents,
+    };
+    const timeoutMs = fileSendTimeoutFor(
+        'send_group_attachments',
+        payload,
+        onlineMembers !== undefined ? { onlineMembers } : undefined,
+    ) ?? undefined;
+    return sendCommand('send_group_attachments', payload, undefined, timeoutMs);
 }
 
 export async function sendGroupVoiceMessage(groupId: string, audioBase64: string, durationSeconds: number, mimeType: string = "audio/webm"): Promise<any> {

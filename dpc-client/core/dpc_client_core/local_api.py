@@ -249,6 +249,7 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "set_conversation_persist_history",
     # File transfer
     "send_file",
+    "send_p2p_attachments",
     "accept_file_transfer",
     "cancel_file_transfer",
     # Ask the peers online for a file this node has a record of and not the bytes
@@ -322,6 +323,7 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "send_group_image",
     "send_group_voice_message",
     "send_group_file",
+    "send_group_attachments",
     "add_group_member",
     "remove_group_member",
     "leave_group",
@@ -570,10 +572,25 @@ from .secret_redaction import (
 )
 
 
+def _truncate_base64_fields(obj: Any, max_length: int) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: (
+                f"{v[:max_length]}... ({len(v)} chars)"
+                if isinstance(v, str) and "base64" in str(k).lower() and len(v) > max_length
+                else _truncate_base64_fields(v, max_length)
+            )
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_truncate_base64_fields(item, max_length) for item in obj]
+    return obj
+
+
 def _sanitize_payload_for_logging(payload: dict, max_length: int = 30) -> dict:
     """
     Sanitize payload for logging: secrets redacted at any depth (the
-    providers editor sends whole provider configs), large base64 truncated.
+    providers editor sends whole provider configs), large base64 truncated at any depth.
 
     Args:
         payload: The payload dict to sanitize
@@ -583,20 +600,7 @@ def _sanitize_payload_for_logging(payload: dict, max_length: int = 30) -> dict:
         Sanitized copy of payload
     """
     sanitized = _redact_secrets(payload)
-
-    # Truncate image_base64 field if present
-    if 'image_base64' in sanitized and isinstance(sanitized['image_base64'], str):
-        original = sanitized['image_base64']
-        if len(original) > max_length:
-            sanitized['image_base64'] = f"{original[:max_length]}... ({len(original)} chars)"
-
-    # Truncate any *audio_base64 or *voice*base64 field if present
-    for key in list(sanitized.keys()):
-        if 'base64' in key and isinstance(sanitized[key], str) and len(sanitized[key]) > max_length:
-            original = sanitized[key]
-            sanitized[key] = f"{original[:max_length]}... ({len(original)} chars)"
-
-    return sanitized
+    return _truncate_base64_fields(sanitized, max_length)
 
 
 def _log_error_under_ok(command: str, result, envelope: str = "OK") -> None:
@@ -1185,7 +1189,8 @@ class LocalApiServer:
                         sanitized_payload = _sanitize_payload_for_logging(payload)
                         # Special logging for image/voice commands
                         if command in ["send_image", "send_p2p_image", "send_voice_message", "transcribe_audio",
-                                       "send_group_voice_message", "send_group_image"]:
+                                       "send_group_voice_message", "send_group_image",
+                                       "send_group_attachments", "send_p2p_attachments"]:
                             logger.debug("Executing command '%s' from '%s' (payload contains media data)", command, client_name)
                         else:
                             logger.debug("Executing command '%s' from '%s' with payload: %s", command, client_name, sanitized_payload)

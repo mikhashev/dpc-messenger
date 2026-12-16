@@ -1571,7 +1571,8 @@ class DpcAgentManager:
         image_base64: Optional[str] = None,
         image_mime: str = "image/png",
         image_caption: Optional[str] = None,
-        # Attachment metadata for the history record (the image itself travels in image_base64)
+        images: Optional[List[Dict[str, Any]]] = None,
+        # Attachment metadata for the history record (the image itself travels in image_base64/images)
         attachments: Optional[List[Dict[str, Any]]] = None,
         # Phase 3: Per-agent provider selection
         agent_llm_provider: Optional[str] = None,
@@ -1761,6 +1762,7 @@ class DpcAgentManager:
                     image_base64=image_base64,
                     image_mime=image_mime,
                     image_caption=image_caption,
+                    images=images,
                     reply_telegram_chat_id=telegram_chat_id,
                     message_source=message_source,
                     sender_node_id=sender_node_id,

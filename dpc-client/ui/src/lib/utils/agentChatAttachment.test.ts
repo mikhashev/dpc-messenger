@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   AGENT_SEND_CONFIRM_TIMEOUT_MS, HeldSendTimers, bubbleAttachmentFor, composerAfterLateConfirmation,
-  composerAfterRefusal, composerAfterTimeout, confirmedAttachments, fileButtonEnabled, fileButtonTitle,
+  composerAfterRefusal, composerAfterTimeout, confirmTimeoutForAgentSend, confirmedAttachments, fileButtonEnabled, fileButtonTitle,
   lateConfirmationNoticeFor, pickedFileAttachment, recordingAttachment, refusalNoticeFor,
   takesAgentAttachments, unconfirmedNoticeFor,
   type ComposerState, type FileButtonState,
@@ -309,6 +309,20 @@ describe('HeldSendTimers: a held send not confirmed in time is given back', () =
     expect(timers.size).toBe(0);
     vi.advanceTimersByTime(5000);
     expect(onExpire).not.toHaveBeenCalled();
+  });
+
+  it('waits past 180 s without timing out when describe_for_agents is enabled for an image (R4-1)', () => {
+    vi.useFakeTimers();
+    expect(confirmTimeoutForAgentSend(true, true)).toBe(Infinity);
+    expect(confirmTimeoutForAgentSend(false, true)).toBe(AGENT_SEND_CONFIRM_TIMEOUT_MS);
+    expect(confirmTimeoutForAgentSend(true, false)).toBe(AGENT_SEND_CONFIRM_TIMEOUT_MS);
+
+    const timers = new HeldSendTimers();
+    const onExpire = vi.fn();
+    timers.arm('cmd-vl', onExpire, confirmTimeoutForAgentSend(true, true));
+    expect(timers.size).toBe(0);
+    vi.advanceTimersByTime(600_000);
+    expect(onExpire).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -487,5 +501,90 @@ describe('a timed-out send, and a confirmation that comes after it', () => {
       .toBe('Core did not confirm the message within 30 s; your draft is back in "Research".');
     expect(lateConfirmationNoticeFor(true)).toContain('cleared');
     expect(lateConfirmationNoticeFor(false)).toContain('your edited draft stays');
+  });
+
+  it('bubbleAttachmentFor renders an image attachment preview for composer pasted images', () => {
+    expect(bubbleAttachmentFor({
+      kind: 'image',
+      filename: 'shot.png',
+      image_base64: 'data:image/png;base64,AAA',
+      mime_type: 'image/png',
+      size_bytes: 2048,
+    }, 2048)).toEqual({
+      type: 'image',
+      filename: 'shot.png',
+      size_bytes: 2048,
+      thumbnail: 'data:image/png;base64,AAA',
+      mime_type: 'image/png',
+      status: 'sending',
+    });
+  });
+
+  it('restores held multi-attachment sends on timeout and clears them on untouched late confirmation', () => {
+    const a1 = { id: 'img-1', kind: 'image' as const };
+    const a2 = { id: 'file-1', kind: 'file' as const };
+    const emptyMulti = (): ComposerState<typeof file, typeof recording, unknown, typeof a1 | typeof a2> => ({
+      activeChatId: 'agent_001',
+      currentInput: '',
+      drafts: new Map(),
+      pendingFile: null,
+      pendingImage: null,
+      voicePreview: null,
+      pendingAttachments: [],
+    });
+    const { next, restore } = composerAfterTimeout(emptyMulti(), {
+      chatId: 'agent_001',
+      text: 'check these',
+      bubbleId: 'b-multi',
+      attachments: [a1, a2],
+    });
+    expect(next.attachmentRestored).toBe(true);
+    expect(next.pendingAttachments).toEqual([a1, a2]);
+
+    const settled = composerAfterLateConfirmation(next, restore);
+    expect(settled.draftCleared).toBe(true);
+    expect(settled.pendingAttachments).toEqual([]);
+  });
+
+  it('refuses partial overflow when held bundle exceeds available composer room and restores describeForAgents when it fits', () => {
+    const kept = Array.from({ length: 9 }, (_, i) => ({ id: `old-${i}`, kind: 'file' as const }));
+    const heldBundle = [
+      { id: 'new-1', kind: 'image' as const },
+      { id: 'new-2', kind: 'image' as const },
+    ];
+    const fullState: ComposerState<typeof file, typeof recording, unknown, { id: string; kind: 'file' | 'image' }> = {
+      activeChatId: 'agent_001',
+      currentInput: '',
+      drafts: new Map(),
+      pendingFile: null,
+      pendingImage: null,
+      voicePreview: null,
+      pendingAttachments: kept,
+      describeForAgents: false,
+    };
+    const overflow = composerAfterRefusal(fullState, {
+      chatId: 'agent_001',
+      text: 'retry',
+      bubbleId: 'b-over',
+      attachments: heldBundle,
+      describeForAgents: true,
+    });
+    expect(overflow.attachmentRestored).toBe(false);
+    expect(overflow.pendingAttachments).toHaveLength(9);
+
+    const roomState: ComposerState<typeof file, typeof recording, unknown, { id: string; kind: 'file' | 'image' }> = {
+      ...fullState,
+      pendingAttachments: kept.slice(0, 8),
+    };
+    const fits = composerAfterRefusal(roomState, {
+      chatId: 'agent_001',
+      text: 'retry',
+      bubbleId: 'b-fit',
+      attachments: heldBundle,
+      describeForAgents: true,
+    });
+    expect(fits.attachmentRestored).toBe(true);
+    expect(fits.pendingAttachments).toHaveLength(10);
+    expect(fits.describeForAgents).toBe(true);
   });
 });

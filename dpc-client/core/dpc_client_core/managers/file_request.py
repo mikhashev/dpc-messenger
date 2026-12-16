@@ -403,6 +403,7 @@ class FileRequests:
         for open_request in self._open.values():
             if (open_request.conversation_id == conversation_id
                     and open_request.message_id == message_id
+                    and open_request.attachment_index == index
                     and open_request.state in (STATE_REQUESTING, STATE_RECEIVING)):
                 return {"status": open_request.state, "request_id": open_request.request_id,
                         "asking": list(open_request.candidates)}

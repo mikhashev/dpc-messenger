@@ -847,6 +847,7 @@ class DpcAgent:
         image_base64: Optional[str] = None,
         image_mime: str = "image/png",
         image_caption: Optional[str] = None,
+        images: Optional[List[Dict[str, Any]]] = None,
         # Unique per-message task ID (distinct from conversation_id)
         task_id: Optional[str] = None,
         # Reply routing: when set, injected into ToolContext so schedule_task
@@ -909,6 +910,7 @@ class DpcAgent:
             "image_base64": image_base64,
             "image_mime": image_mime,
             "image_caption": image_caption,
+            "images": images,
         }
         if chat_context:
             task["chat_context"] = chat_context

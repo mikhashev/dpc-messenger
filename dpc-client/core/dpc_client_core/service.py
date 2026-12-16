@@ -1,6 +1,7 @@
 # dpc-client/core/dpc_client_core/service.py
 
 import asyncio
+import collections
 import contextvars
 from dataclasses import asdict
 import hashlib
@@ -107,7 +108,8 @@ from .conversation_monitor import history_status_for as conversation_monitor_his
 from .conversation_monitor import live_history_boundary_in
 from .conversation_monitor import note_attachment_hash
 from .managers.chunk_window import description_chunk_size
-from .signing import sign_file_description
+from .managers.file_transfer_manager import MAX_VL_DESCRIPTION_CHARS, MAX_VL_ERROR_CHARS, sanitize_peer_vl_error
+from .signing import sign_file_description, sign_vision_description
 from . import conversation_paths
 from . import ai_chats
 from .tool_detail import clip_tool_calls
@@ -523,6 +525,8 @@ HOSTNAME_LOOKUP_DEADLINE_S = 3.0
 #: On waiting and not on work: a description running on the card is not cut, and neither is a
 #: start past the claim (ADR-044, the card queue). `swap_wait_s` still wins where it is less.
 GROUP_IMAGE_CARD_WAIT_S = 30
+#: The most attachments one chat message carries (group, one-to-one, agent and AI chats).
+MAX_MULTI_ATTACHMENTS = 10
 
 #: The scan's own single worker. The loop's default executor is shared with
 #: every `loop.getaddrinfo` (STUN discovery logs its timeouts, and each one
@@ -597,6 +601,68 @@ def group_post_refusal(service, group, what: str) -> Optional[Dict[str, Any]]:
         return None
     logger.warning("%s refused in group %s: %s", what, getattr(group, "group_id", None), reason)
     return {"status": "error", "message": reason}
+
+
+def _format_vl_failure_reason(exc: BaseException) -> str:
+    """The local VL failure reason, whole: the person's warning carries the refusal's own
+    advice (which model to stop, the swap setting), which a cut can drop. What is stored on
+    the attachment is capped by `_apply_vl_outcome`; peers get only a category."""
+    from .managers.llama_server_supervisor import engine_refusal_in
+
+    return str(engine_refusal_in(exc) or exc or "").strip() or exc.__class__.__name__
+
+
+def _classify_vl_failure(exc: Optional[BaseException], reason: str = "") -> str:
+    """Map a local VL failure to one of the fixed wire-safe error categories."""
+    if exc is None:
+        return "empty"
+    from .managers.llama_server_supervisor import CardHeldError, card_queue_refusal_in, engine_refusal_in
+
+    if isinstance(exc, CardHeldError) or card_queue_refusal_in(exc) is not None:
+        return "card_busy"
+    refusal = engine_refusal_in(exc)
+    if isinstance(refusal, CardHeldError):
+        return "card_busy"
+    if refusal is not None:
+        return "engine_refused"
+    lowered = (reason or "").lower()
+    if any(tok in lowered for tok in ("no vision", "vision-capable", "does not support vision", "no working vision")):
+        return "no_vision_provider"
+    return "failed"
+
+
+async def _run_vl_for_attachment(
+    describe_fn, image_b64: str, mime_type: str, caption: str = "",
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Run one VL pass via `describe_fn`, returning (desc, local_reason, error_category)."""
+    try:
+        desc = await describe_fn(image_b64, mime_type, caption)
+    except Exception as exc:  # noqa: BLE001
+        reason = _format_vl_failure_reason(exc)
+        return None, reason, _classify_vl_failure(exc, reason)
+    desc = (desc or "").strip()[:MAX_VL_DESCRIPTION_CHARS]
+    if not desc:
+        return None, "the vision provider returned an empty description", "empty"
+    return desc, None, None
+
+
+def _apply_vl_outcome(
+    attachment: Dict[str, Any],
+    desc: Optional[str],
+    err: Optional[str],
+    err_code: Optional[str] = None,
+) -> None:
+    """Attach VL description or local failure reason + export category to an attachment dict."""
+    if desc:
+        attachment["vision_analyzed"] = True
+        attachment["vision_result"] = desc[:MAX_VL_DESCRIPTION_CHARS]
+        attachment.pop("vision_error", None)
+        attachment.pop("vision_error_code", None)
+    elif err:
+        attachment["vision_analyzed"] = False
+        attachment["vision_error"] = str(err).strip()[:MAX_VL_ERROR_CHARS]
+        attachment["vision_error_code"] = sanitize_peer_vl_error(err_code) or "failed"
+        attachment.pop("vision_result", None)
 
 
 def _bounded_hostname_lookup(hostname: str, deadline_s: float) -> list:
@@ -10404,7 +10470,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         # record need it, verify_hash or not.
                         fingerprint = await self.file_transfer_manager.compute_file_fingerprint(
                             local_path, with_sha256=True, chunk_size=fan_out_chunk,
-                            description_chunk_size=slice_size)
+                            description_chunk_size=slice_size, conversation_id=group_id)
                         # Signed once, after the fingerprint and before any offer:
                         # one signature covers every member (ADR-047 phase 1).
                         description = sign_file_description(
@@ -10583,19 +10649,17 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             # node had no working vision provider.
             vl_description = ""
             vl_error = ""
+            vl_error_code = ""
             if describe_for_agents:
-                try:
-                    vl_description = await self._describe_image_for_agents(encoded_data, mime_type, text)
-                except Exception as e:
-                    from .managers.llama_server_supervisor import engine_refusal_in
-
-                    # An engine's refusal says it itself: the provider's wrap reads "vision failed".
-                    vl_error = str(engine_refusal_in(e) or e) or e.__class__.__name__
+                desc_opt, err_opt, code_opt = await _run_vl_for_attachment(
+                    self._describe_image_for_agents, encoded_data, mime_type, text,
+                )
+                if desc_opt:
+                    vl_description = desc_opt
+                elif err_opt:
+                    vl_error = err_opt
+                    vl_error_code = code_opt or "failed"
                     logger.warning("describe_for_agents (VL) failed for group image: %s", vl_error)
-                if not vl_description and not vl_error:
-                    # A provider that answers with nothing refuses just as squarely
-                    # as one that raises; both must reach the caller.
-                    vl_error = "the vision provider returned an empty description"
 
             # Message text = user's caption + VL description (if any). This is exactly
             # what Mike wants persisted: file reference (attachment) + text.
@@ -10611,6 +10675,12 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "captured_at": datetime.now(timezone.utc).isoformat(),
                 "text": full_text,
             }
+            if vl_description:
+                image_metadata["vision_analyzed"] = True
+                image_metadata["vision_result"] = vl_description
+            elif vl_error_code:
+                image_metadata["vision_analyzed"] = False
+                image_metadata["vision_error"] = vl_error_code
 
             # Persist an image message to this node's history + surface it in the
             # sender UI (mirrors send_group_voice_message). Record = attachment
@@ -10625,6 +10695,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 {"width": width, "height": height},
                 file_path if keeps_file else None,
             )
+            _apply_vl_outcome(attachment, vl_description or None, vl_error or None, vl_error_code or None)
             # The bytes are in memory and capped by image_transfer.max_size_mb, so
             # the record carries their content hash from the start: a node that
             # requests the image later checks what it gets against it.
@@ -10674,6 +10745,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             transfer_ids = []
             not_offered = NotOfferedReport(self.file_transfer_manager.peer_label)
             fingerprint = None  # hashed once for the whole fan-out
+            image_description = None
 
             # Held for the whole fan-out: a member that completes while the next
             # is being offered must not delete a file that is not kept yet.
@@ -10691,8 +10763,26 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                 file_path.stat().st_size,
                                 [m for m in group.members
                                  if m != self.p2p_manager.node_id and m in connected_peers])
+                            # With the SHA-256: the signed file description and the
+                            # signed image description both name it.
+                            image_size = file_path.stat().st_size
+                            slice_size = description_chunk_size(image_size)
                             fingerprint = await self.file_transfer_manager.compute_file_fingerprint(
-                                file_path, chunk_size=fan_out_chunk)
+                                file_path, with_sha256=True, chunk_size=fan_out_chunk,
+                                description_chunk_size=slice_size, conversation_id=group_id)
+                            image_description = sign_file_description(
+                                conversation_id=group_id, message_id=image_msg_id,
+                                sender_node_id=self.p2p_manager.node_id, size_bytes=image_size,
+                                chunk_size=slice_size, hash=fingerprint[0],
+                                chunks_hash=fingerprint[2], filename=file_path.name,
+                                mime_type=mime_type) or None
+                            if vl_description and image_description:
+                                signed_vl = sign_vision_description(
+                                    conversation_id=group_id, message_id=image_msg_id,
+                                    sender_node_id=self.p2p_manager.node_id, hash=fingerprint[0],
+                                    filename=file_path.name, vision_result=vl_description)
+                                if signed_vl:
+                                    image_metadata["vision_signed"] = signed_vl
                         tid = await self.file_transfer_manager.send_file(
                             node_id=node_id,
                             file_path=file_path,
@@ -10702,6 +10792,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             chunk_hashes=fingerprint[1],
                             chunk_size=fan_out_chunk,
                             message_id=image_msg_id,
+                            file_description=image_description,
                         )
                         transfer_ids.append(tid)
                     except Exception as e:
@@ -10723,7 +10814,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if full_text:
                 try:
                     sender_display = self.p2p_manager.get_display_name() or "User"
-                    await self._handle_group_agent_mentions(group_id, full_text, sender_display)
+                    await self._handle_group_agent_mentions(
+                        group_id, full_text, sender_display, trigger_message_id=image_msg_id
+                    )
                 except Exception as e:
                     logger.warning("routing group image text to group agents failed: %s", e)
 
@@ -10759,6 +10852,647 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.error("Error sending group image: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    async def _send_file_paced(self, *, timeout_s: float = 60.0, **kwargs) -> str:
+        """Initiate `file_transfer_manager.send_file`, waiting briefly for an upload slot when
+        a multi-attachment send hits `max_concurrent_transfers`."""
+        from .managers.file_transfer_manager import MaxConcurrentTransfersExceeded
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                return await self.file_transfer_manager.send_file(**kwargs)
+            except MaxConcurrentTransfersExceeded:
+                if time.monotonic() >= deadline:
+                    raise
+                await asyncio.sleep(0.2)
+
+    async def _prepare_composer_image_item(
+        self,
+        item: Dict[str, Any],
+        dest_dir: Path,
+        *,
+        keeps_file: bool = True,
+        subdir_mode: str = "screenshots",
+        max_size_mb: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Validate, decode/copy, thumbnail, and measure one composer image (`image_base64` or staged `file_path`)."""
+        import base64 as b64
+        import mimetypes
+        import re
+        import shutil
+        from PIL import Image
+        from .utils.image_utils import generate_thumbnail
+
+        raw_b64 = item.get("image_base64")
+        raw_path = item.get("file_path")
+        cleanup_temp = bool(item.get("cleanup_temp"))
+        filename = str(item.get("filename") or "").strip()
+
+        mime_type = ""
+        encoded_data = ""
+        image_data: Optional[bytes] = None
+        staged_path: Optional[Path] = Path(raw_path) if raw_path else None
+
+        if isinstance(raw_b64, str) and raw_b64:
+            if not raw_b64.startswith("data:image/"):
+                raise ValueError("Invalid data URL format")
+            match = re.match(r"data:([^;]+);base64,(.+)", raw_b64)
+            if not match:
+                raise ValueError("Invalid data URL format")
+            mime_type = match.group(1)
+            encoded_data = match.group(2)
+            image_data = b64.b64decode(encoded_data)
+            extension = mime_type.split("/")[1].split("+")[0]
+            if not filename:
+                filename = f"screenshot_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.{extension}"
+        elif staged_path is not None:
+            if not staged_path.is_file():
+                raise ValueError(f"Image file not found: {staged_path}")
+            mime_type = mimetypes.guess_type(str(staged_path))[0] or "image/png"
+            image_data = await asyncio.to_thread(staged_path.read_bytes)
+            encoded_data = b64.b64encode(image_data).decode("ascii")
+            if not filename:
+                filename = staged_path.name
+        else:
+            raise ValueError("Image attachment must provide image_base64 or file_path")
+
+        cap_mb = max_size_mb if max_size_mb is not None else self.firewall.rules.get("image_transfer", {}).get("max_size_mb", 100)
+        size_bytes = len(image_data)
+        size_mb = size_bytes / (1024 * 1024)
+        if cap_mb and size_mb > cap_mb:
+            raise ValueError(f"Image too large ({size_mb:.2f} MB > {cap_mb} MB)")
+
+        if subdir_mode == "screenshots":
+            file_path = screenshot_target(dest_dir, filename)
+        else:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            file_path = claim_free_name(dest_dir, Path(filename).name)
+
+        try:
+            await asyncio.to_thread(file_path.write_bytes, image_data)
+            with Image.open(file_path) as img:
+                if img.format not in ["PNG", "JPEG", "GIF", "WEBP"]:
+                    file_path.unlink(missing_ok=True)
+                    raise ValueError(f"Unsupported format: {img.format}")
+                width, height = img.size
+            try:
+                thumbnail_base64 = generate_thumbnail(file_path)
+            except Exception:  # noqa: BLE001
+                thumbnail_base64 = ""
+        except BaseException:
+            file_path.unlink(missing_ok=True)
+            raise
+        finally:
+            if cleanup_temp and staged_path is not None:
+                try:
+                    temp_root = (_dpc_home() / "temp").resolve()
+                    if staged_path.resolve().is_relative_to(temp_root):
+                        staged_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        file_hash = await asyncio.to_thread(lambda: hashlib.sha256(image_data).hexdigest())
+        dimensions = {"width": width, "height": height}
+        attachment = screenshot_attachment(
+            file_path.name, mime_type, size_bytes, thumbnail_base64,
+            dimensions, file_path if keeps_file else None,
+        )
+        attachment["hash"] = file_hash
+        return {
+            "kind": "image",
+            "attachment": attachment,
+            "file_path": file_path,
+            "keeps_file": keeps_file,
+            "encoded_data": encoded_data,
+            "mime_type": mime_type,
+            "size_bytes": size_bytes,
+            "dimensions": dimensions,
+            "thumbnail_base64": thumbnail_base64,
+            "file_hash": file_hash,
+        }
+
+    async def send_group_attachments(
+        self,
+        group_id: str,
+        attachments: List[Dict[str, Any]],
+        text: str = "",
+        describe_for_agents: bool = False,
+    ) -> Dict[str, Any]:
+        """Send an ordered batch of images and/or files into a group as ONE message."""
+        import base64 as b64
+        import mimetypes
+        from PIL import Image
+
+        if not isinstance(attachments, list) or not attachments:
+            return {"status": "error", "message": "Provide at least one attachment"}
+        if len(attachments) > MAX_MULTI_ATTACHMENTS:
+            return {"status": "error", "message": f"At most {MAX_MULTI_ATTACHMENTS} attachments per message"}
+
+        created_paths: List[Path] = []
+        try:
+            group = self.group_manager.get_group(group_id)
+            if not group:
+                return {"status": "error", "message": f"Group {group_id} not found"}
+            refusal = group_post_refusal(self, group, "send_group_attachments")
+            if refusal:
+                return refusal
+
+            _group_monitor = self._get_or_create_conversation_monitor(group_id)
+            conv_dir = _group_monitor._get_conversation_dir()
+            group_files_dir = conv_dir / "files"
+            group_files_dir.mkdir(parents=True, exist_ok=True)
+            keeps_screenshots = saves_screenshots_to_disk(self.firewall)
+            file_cap_mb = file_transfer_cap_mb(self.file_transfer_manager.firewall.rules, SENDER_FILE_DEFAULT_MAX_MB)
+
+            prepared: List[Dict[str, Any]] = []
+            for idx, item in enumerate(attachments):
+                if not isinstance(item, dict):
+                    raise ValueError(f"Attachment #{idx + 1} must be an object")
+                kind = str(item.get("kind") or ("image" if item.get("image_base64") else "file")).lower()
+                if kind == "image":
+                    prep = await self._prepare_composer_image_item(
+                        item, conv_dir, keeps_file=keeps_screenshots, subdir_mode="screenshots",
+                    )
+                    created_paths.append(prep["file_path"])
+                    prepared.append(prep)
+                elif kind == "file":
+                    raw_path = item.get("file_path")
+                    if not raw_path or not isinstance(raw_path, str):
+                        raise ValueError(f"File attachment #{idx + 1} is missing file_path")
+                    src = Path(raw_path)
+                    if not src.exists() or not src.is_file():
+                        raise ValueError(f"File not found: {raw_path}")
+                    cap_err = file_transfer_cap_refusal(src.stat().st_size, file_cap_mb)
+                    if cap_err:
+                        raise ValueError(cap_err)
+                    local_path = await asyncio.to_thread(keep_copy_under_a_free_name, src, group_files_dir, src.name)
+                    created_paths.append(local_path)
+                    final_filename = local_path.name
+                    size_bytes = local_path.stat().st_size
+                    size_mb = round(size_bytes / (1024 * 1024), 2)
+                    mime_type = mimetypes.guess_type(str(local_path))[0] or "application/octet-stream"
+                    att = {
+                        "type": "file",
+                        "filename": final_filename,
+                        "size_bytes": size_bytes,
+                        "size_mb": size_mb,
+                        "mime_type": mime_type,
+                        "status": "completed",
+                        "file_path": str(local_path),
+                    }
+                    prepared.append({
+                        "kind": "file",
+                        "attachment": att,
+                        "file_path": local_path,
+                        "keeps_file": True,
+                        "mime_type": mime_type,
+                        "size_bytes": size_bytes,
+                    })
+                else:
+                    raise ValueError(f"Unsupported attachment kind: {kind!r}")
+
+            caption = (text or "").strip()
+            vl_blocks: List[str] = []
+            vl_errors: List[str] = []
+            vl_attempts = 0
+            if describe_for_agents:
+                max_img_mb = self.firewall.rules.get("image_transfer", {}).get("max_size_mb", 100)
+                for prep in prepared:
+                    mime_base = prep["mime_type"].split(";", 1)[0].strip().lower()
+                    encoded = prep.get("encoded_data")
+                    if prep["kind"] == "file":
+                        if mime_base not in ("image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp"):
+                            continue
+                        if max_img_mb and (prep["size_bytes"] / (1024 * 1024)) > max_img_mb:
+                            continue
+                        raw_bytes = await asyncio.to_thread(prep["file_path"].read_bytes)
+                        encoded = b64.b64encode(raw_bytes).decode("ascii")
+                        if not prep.get("dimensions"):
+                            try:
+                                with Image.open(prep["file_path"]) as im:
+                                    prep["dimensions"] = {"width": im.size[0], "height": im.size[1]}
+                            except Exception:  # noqa: BLE001
+                                pass
+                    if not encoded:
+                        continue
+                    vl_attempts += 1
+                    desc, reason, err_code = await _run_vl_for_attachment(
+                        self._describe_image_for_agents, encoded, prep["mime_type"], caption,
+                    )
+                    _apply_vl_outcome(prep["attachment"], desc, reason, err_code)
+                    if desc:
+                        prep["vision_analyzed"] = True
+                        prep["vision_result"] = desc
+                        vl_blocks.append(f"[VL] image description ({prep['attachment']['filename']}):\n{desc}")
+                    elif reason:
+                        prep["vision_error"] = reason
+                        prep["vision_error_code"] = err_code or "failed"
+                        vl_errors.append(f"{prep['attachment']['filename']}: {reason}")
+                        logger.warning("describe_for_agents (VL) failed for %s: %s",
+                                       prep["attachment"]["filename"], reason)
+
+            now_ms = int(time.time() * 1000)
+            bundle_msg_id = hashlib.sha256(
+                f"{self.p2p_manager.node_id}:group-bundle-send:{group_id}:{len(prepared)}:{now_ms}".encode()
+            ).hexdigest()[:16]
+            built_attachments = [p["attachment"] for p in prepared]
+
+            for prep in prepared:
+                self._processed_message_ids.add(group_file_ui_key(group_id, prep["file_path"].name))
+
+            if caption:
+                base_content = caption
+            elif len(built_attachments) == 1:
+                a0 = built_attachments[0]
+                noun = "screenshot" if a0.get("type") == "image" else "file"
+                base_content = f"Sent {noun}: {a0['filename']} ({a0['size_mb']} MB)"
+            else:
+                base_content = f"Sent {len(built_attachments)} attachments"
+            vl_joined = "\n\n".join(vl_blocks)
+            record_content = f"{base_content}\n\n{vl_joined}" if vl_joined else base_content
+
+            _group_monitor.add_message(
+                "user",
+                record_content,
+                built_attachments,
+                sender_node_id=self.p2p_manager.node_id,
+                sender_name=self.p2p_manager.get_display_name() or "User",
+                sender_type="human",
+                message_id=bundle_msg_id,
+            )
+            created_paths.clear()  # recorded in history now
+            if _group_monitor.save_history() is False:
+                logger.warning("Group bundle %s recorded in %s but history save returned False", bundle_msg_id, group_id)
+            msg_index = _group_monitor.get_last_msg_index()
+
+            await self.local_api.broadcast_event("group_file_received", {
+                "sender_node_id": "user",
+                "sender_name": "You",
+                "text": caption,
+                "message_id": bundle_msg_id,
+                "msg_index": msg_index,
+                "attachments": built_attachments,
+                "group_id": group_id,
+            })
+
+            connected_peers = self.p2p_coordinator.get_connected_peers()
+            online_members = [m for m in group.members if m != self.p2p_manager.node_id and m in connected_peers]
+            offline_members = [m for m in group.members if m != self.p2p_manager.node_id and m not in connected_peers]
+            transfer_ids: List[str] = []
+            not_offered = NotOfferedReport(self.file_transfer_manager.peer_label)
+            count = len(prepared)
+
+            for idx, prep in enumerate(prepared):
+                fp = prep["file_path"]
+                is_img = prep["kind"] == "image"
+                image_metadata = None
+                if is_img or prep.get("vision_result") or prep.get("vision_error_code"):
+                    image_metadata = {
+                        "dimensions": prep.get("dimensions", {}),
+                        "thumbnail_base64": prep.get("thumbnail_base64", ""),
+                        "source": "clipboard" if is_img else "file",
+                        "captured_at": datetime.now(timezone.utc).isoformat(),
+                        "text": caption,
+                        **({"vision_analyzed": True, "vision_result": prep["vision_result"]} if prep.get("vision_result") else {}),
+                        **({"vision_analyzed": False, "vision_error": prep["vision_error_code"]} if prep.get("vision_error_code") and not prep.get("vision_result") else {}),
+                    }
+                size_bytes = prep["size_bytes"]
+                fan_out_chunk = self.file_transfer_manager.chunk_size_for(size_bytes, online_members)
+                slice_size = description_chunk_size(size_bytes)
+                fingerprint = None
+                description = None
+
+                with self.file_transfer_manager.using_file(fp):
+                    for node_id in online_members:
+                        try:
+                            if fingerprint is None:
+                                fingerprint = await self.file_transfer_manager.compute_file_fingerprint(
+                                    fp, with_sha256=True, chunk_size=fan_out_chunk,
+                                    description_chunk_size=slice_size,
+                                    conversation_id=group_id,
+                                )
+                                description = sign_file_description(
+                                    conversation_id=group_id, message_id=bundle_msg_id,
+                                    sender_node_id=self.p2p_manager.node_id, size_bytes=size_bytes,
+                                    chunk_size=slice_size, hash=fingerprint[0],
+                                    chunks_hash=fingerprint[2], filename=fp.name,
+                                    mime_type=prep["mime_type"],
+                                ) or None
+                                # The description for agents, signed for this file and
+                                # message: a receiver shows and uses only a verified one.
+                                if image_metadata is not None and prep.get("vision_result") and description:
+                                    signed_vl = sign_vision_description(
+                                        conversation_id=group_id, message_id=bundle_msg_id,
+                                        sender_node_id=self.p2p_manager.node_id, hash=fingerprint[0],
+                                        filename=fp.name, vision_result=prep["vision_result"])
+                                    if signed_vl:
+                                        image_metadata["vision_signed"] = signed_vl
+                            tid = await self._send_file_paced(
+                                node_id=node_id,
+                                file_path=fp,
+                                image_metadata=image_metadata,
+                                group_id=group_id,
+                                file_hash=fingerprint[0],
+                                chunk_hashes=fingerprint[1],
+                                chunk_size=fan_out_chunk,
+                                message_id=bundle_msg_id,
+                                text=None if is_img else caption,
+                                file_description=description,
+                                bundle_message_id=bundle_msg_id,
+                                attachment_index=idx,
+                                attachment_count=count,
+                            )
+                            transfer_ids.append(tid)
+                        except Exception as e:
+                            logger.warning("Failed to send bundle attachment %s to %s: %s",
+                                           fp.name, node_id[:20], e)
+                            not_offered.record(node_id, e)
+
+                if fingerprint is not None and fingerprint[0] not in (None, "", "none"):
+                    note_record_hash(_group_monitor, bundle_msg_id, fp.name, size_bytes, fingerprint[0], description)
+                elif prep["keeps_file"]:
+                    task = asyncio.get_running_loop().create_task(hash_and_note_group_file(
+                        self, group_id, bundle_msg_id, fp, size_bytes, prep["mime_type"]))
+                    PENDING_RECORD_HASHES.add(task)
+                    task.add_done_callback(PENDING_RECORD_HASHES.discard)
+
+                if not prep["keeps_file"]:
+                    self.file_transfer_manager.delete_unsaved_screenshot(fp)
+
+            mention_text = caption
+            if vl_blocks:
+                joined_vl = "\n\n".join(vl_blocks)
+                mention_text = f"{mention_text}\n\n{joined_vl}" if mention_text else joined_vl
+            if mention_text:
+                try:
+                    sender_display = self.p2p_manager.get_display_name() or "User"
+                    await self._handle_group_agent_mentions(
+                        group_id, mention_text, sender_display, trigger_message_id=bundle_msg_id,
+                    )
+                except Exception as e:
+                    logger.warning("routing group bundle text to group agents failed: %s", e)
+
+            if not describe_for_agents or vl_attempts == 0:
+                vl_status = "not_requested"
+            elif vl_blocks and not vl_errors:
+                vl_status = "produced"
+            elif vl_blocks:
+                vl_status = "partial"
+            else:
+                vl_status = "failed"
+
+            result: Dict[str, Any] = {
+                "status": "success",
+                "message_id": bundle_msg_id,
+                "msg_index": msg_index,
+                "attachments": built_attachments,
+                "transfer_ids": transfer_ids,
+                "offline_members": offline_members,
+                "vl_description_status": vl_status,
+                **not_offered.fields(),
+            }
+            if vl_errors:
+                result["warnings"] = [
+                    f"Attachments sent, but describe for agents (VL) failed for: {'; '.join(vl_errors)}"
+                ]
+            return result
+        except Exception as e:
+            for p in created_paths:
+                p.unlink(missing_ok=True)
+            logger.error("Error sending group attachments: %s", e, exc_info=True)
+            return {"status": "error", "message": str(e)}
+
+    async def send_p2p_attachments(
+        self,
+        node_id: str,
+        attachments: List[Dict[str, Any]],
+        text: str = "",
+    ) -> Dict[str, Any]:
+        """Send an ordered batch of images and/or files to one peer as ONE local-first message."""
+        import mimetypes
+        if not isinstance(attachments, list) or not attachments:
+            return {"status": "error", "message": "Provide at least one attachment"}
+        if len(attachments) > MAX_MULTI_ATTACHMENTS:
+            return {"status": "error", "message": f"At most {MAX_MULTI_ATTACHMENTS} attachments per message"}
+        if node_id not in self.p2p_coordinator.get_connected_peers():
+            return {"status": "error", "message": f"Peer {node_id} is not connected"}
+
+        created_paths: List[Path] = []
+        try:
+            monitor = self._get_or_create_conversation_monitor(node_id)
+            peer_files_dir = monitor._get_conversation_dir() / "files"
+            peer_files_dir.mkdir(parents=True, exist_ok=True)
+            keeps_screenshots = saves_screenshots_to_disk(self.firewall)
+            file_cap_mb = file_transfer_cap_mb(self.file_transfer_manager.firewall.rules, SENDER_FILE_DEFAULT_MAX_MB)
+
+            prepared: List[Dict[str, Any]] = []
+            for idx, item in enumerate(attachments):
+                if not isinstance(item, dict):
+                    raise ValueError(f"Attachment #{idx + 1} must be an object")
+                kind = str(item.get("kind") or ("image" if item.get("image_base64") else "file")).lower()
+                if kind == "image":
+                    img_cap_mb = self.settings.get_vision_max_image_size_mb()
+                    prep = await self._prepare_composer_image_item(
+                        item, peer_files_dir, keeps_file=keeps_screenshots,
+                        subdir_mode="files", max_size_mb=img_cap_mb,
+                    )
+                    created_paths.append(prep["file_path"])
+                    prepared.append(prep)
+                elif kind == "file":
+                    raw_path = item.get("file_path")
+                    if not raw_path or not isinstance(raw_path, str):
+                        raise ValueError(f"File attachment #{idx + 1} is missing file_path")
+                    src = Path(raw_path)
+                    if not src.exists() or not src.is_file():
+                        raise ValueError(f"File not found: {raw_path}")
+                    cap_err = file_transfer_cap_refusal(src.stat().st_size, file_cap_mb)
+                    if cap_err:
+                        raise ValueError(cap_err)
+                    local_path = await asyncio.to_thread(keep_copy_under_a_free_name, src, peer_files_dir, src.name)
+                    created_paths.append(local_path)
+                    size_bytes = local_path.stat().st_size
+                    mime_type = mimetypes.guess_type(str(local_path))[0] or "application/octet-stream"
+                    prepared.append({
+                        "kind": "file",
+                        "attachment": {
+                            "type": "file",
+                            "filename": local_path.name,
+                            "size_bytes": size_bytes,
+                            "size_mb": round(size_bytes / (1024 * 1024), 2),
+                            "mime_type": mime_type,
+                            "status": "completed",
+                            "file_path": str(local_path),
+                        },
+                        "file_path": local_path,
+                        "keeps_file": True,
+                        "mime_type": mime_type,
+                        "size_bytes": size_bytes,
+                    })
+                else:
+                    raise ValueError(f"Unsupported attachment kind: {kind!r}")
+
+            caption = (text or "").strip()
+            now_ms = int(time.time() * 1000)
+            bundle_msg_id = hashlib.sha256(
+                f"{self.p2p_manager.node_id}:p2p-bundle-send:{node_id}:{len(prepared)}:{now_ms}".encode()
+            ).hexdigest()[:16]
+
+            in_flight = getattr(self, "_in_flight_p2p_bundles", None)
+            if in_flight is None:
+                in_flight = set()
+                self._in_flight_p2p_bundles = in_flight
+            deferred_map = getattr(self, "_deferred_p2p_bundle_completions", None)
+            if deferred_map is None:
+                deferred_map = {}
+                self._deferred_p2p_bundle_completions = deferred_map
+            in_flight.add(bundle_msg_id)
+            bundle_recorded = False
+            try:
+                transfer_ids: List[str] = []
+                sent_preps: List[Dict[str, Any]] = []
+                failed_errors: List[str] = []
+                count = len(prepared)
+                for idx, prep in enumerate(prepared):
+                    fp = prep["file_path"]
+                    is_img = prep["kind"] == "image"
+                    image_metadata = None
+                    if is_img:
+                        image_metadata = {
+                            "dimensions": prep.get("dimensions", {}),
+                            "thumbnail_base64": prep.get("thumbnail_base64", ""),
+                            "source": "clipboard",
+                            "captured_at": datetime.now(timezone.utc).isoformat(),
+                            "text": caption,
+                        }
+                    try:
+                        with self.file_transfer_manager.using_file(fp):
+                            tid = await self._send_file_paced(
+                                node_id=node_id,
+                                file_path=fp,
+                                image_metadata=image_metadata,
+                                text=None if is_img else caption,
+                                sign_description=True,
+                                bundle_message_id=bundle_msg_id,
+                                attachment_index=idx,
+                                attachment_count=count,
+                            )
+                            transfer_ids.append(tid)
+                            prep["attachment"]["transfer_id"] = tid
+                            sent_preps.append(prep)
+                        if not prep["keeps_file"]:
+                            self.file_transfer_manager.delete_unsaved_screenshot(fp)
+                    except Exception as item_err:
+                        fp.unlink(missing_ok=True)
+                        failed_errors.append(f"{prep['attachment']['filename']}: {item_err}")
+                        logger.warning(
+                            "Failed to send P2P bundle attachment %s to %s: %s",
+                            prep["attachment"]["filename"], node_id[:20], item_err,
+                        )
+
+                if not sent_preps:
+                    for p in created_paths:
+                        p.unlink(missing_ok=True)
+                    created_paths.clear()
+                    return {
+                        "status": "error",
+                        "message": "; ".join(failed_errors) or "Failed to send attachments",
+                    }
+
+                # Never unlink already-sent files in outer except if recording fails below.
+                sent_path_set = {p["file_path"] for p in sent_preps}
+                created_paths[:] = [p for p in created_paths if p not in sent_path_set]
+
+                built_attachments = [p["attachment"] for p in sent_preps]
+                if caption:
+                    record_content = caption
+                elif len(built_attachments) == 1:
+                    a0 = built_attachments[0]
+                    noun = "screenshot" if a0.get("type") == "image" else "file"
+                    record_content = f"Sent {noun}: {a0['filename']} ({a0['size_mb']} MB)"
+                else:
+                    record_content = f"Sent {len(built_attachments)} attachments"
+
+                monitor.add_message(
+                    "user",
+                    record_content,
+                    built_attachments,
+                    sender_node_id=self.p2p_manager.node_id,
+                    sender_name=self.p2p_manager.get_display_name() or "You",
+                    message_id=bundle_msg_id,
+                )
+                bundle_recorded = True
+                created_paths.clear()
+                if monitor.save_history() is False:
+                    logger.warning("P2P bundle %s recorded for %s but history save returned False", bundle_msg_id, node_id)
+                msg_index = monitor.get_last_msg_index()
+
+                await self.local_api.broadcast_event("new_p2p_message", {
+                    "conversation_id": node_id,
+                    "sender_node_id": "user",
+                    "sender_name": "You",
+                    "text": caption,
+                    "message_id": bundle_msg_id,
+                    "msg_index": msg_index,
+                    "attachments": built_attachments,
+                })
+            finally:
+                in_flight.discard(bundle_msg_id)
+                if not bundle_recorded:
+                    # Items still uploading complete later; FileCompleteHandler gives
+                    # each an id of its own instead of this unrecorded bundle id.
+                    failed_bundles = getattr(self, "_failed_p2p_bundles", None)
+                    if failed_bundles is None:
+                        failed_bundles = collections.OrderedDict()
+                        self._failed_p2p_bundles = failed_bundles
+                    failed_bundles[bundle_msg_id] = True
+                    while len(failed_bundles) > 256:
+                        failed_bundles.popitem(last=False)
+                deferred_items = deferred_map.pop(bundle_msg_id, [])
+                if not bundle_recorded and deferred_items:
+                    # Replay deferred in-flight completions under distinct ids so delivered files do not collide.
+                    for d_idx, item in enumerate(deferred_items):
+                        att_tag = item["attachment"].get("transfer_id") or item["attachment"].get("filename") or d_idx
+                        fallback_id = hashlib.sha256(
+                            f"{self.p2p_manager.node_id}:p2p-fallback:{bundle_msg_id}:{d_idx}:{att_tag}".encode()
+                        ).hexdigest()[:16]
+                        evt = dict(item["message_event"])
+                        evt["message_id"] = fallback_id
+                        try:
+                            await self.local_api.broadcast_event("new_p2p_message", evt)
+                        except Exception as b_err:  # noqa: BLE001
+                            logger.warning("Deferred P2P echo broadcast failed: %s", b_err)
+                        try:
+                            monitor.add_message(
+                                "user",
+                                item["content"],
+                                [item["attachment"]],
+                                timestamp=datetime.now(timezone.utc).isoformat(),
+                                sender_node_id=self.p2p_manager.node_id,
+                                message_id=fallback_id,
+                            )
+                        except Exception as rec_err:  # noqa: BLE001
+                            logger.warning("Deferred P2P completion fallback record failed: %s", rec_err)
+                    try:
+                        monitor.save_history()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            result: Dict[str, Any] = {
+                "status": "sending",
+                "conversation_id": node_id,
+                "message_id": bundle_msg_id,
+                "msg_index": msg_index,
+                "attachments": built_attachments,
+                "transfer_ids": transfer_ids,
+            }
+            if failed_errors:
+                result["warnings"] = failed_errors
+            return result
+        except Exception as e:
+            for p in created_paths:
+                p.unlink(missing_ok=True)
+            logger.error("Error sending P2P attachments: %s", e, exc_info=True)
+            return {"status": "error", "message": str(e)}
+
     async def _describe_image_for_agents(self, image_b64: str, mime_type: str, caption: str = "") -> str:
         """One vision pass over a group image → a text description for all group agents.
 
@@ -10785,7 +11519,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 images=[{"base64": image_b64, "mime_type": mime_type}],
                 return_metadata=True,
             )
-        return meta.get("response", "") if isinstance(meta, dict) else str(meta)
+        desc = meta.get("response", "") if isinstance(meta, dict) else str(meta)
+        return (desc or "").strip()[:MAX_VL_DESCRIPTION_CHARS]
 
     async def send_group_voice_message(
         self, group_id: str, audio_base64: str, duration_seconds: float, mime_type: str = "audio/webm"
@@ -11341,27 +12076,28 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         return await self.p2p_coordinator.send_file(node_id, file_path, file_size_bytes, text=text)
 
     @slow_command
-    async def send_image(self, conversation_id: str, image_base64: str, filename: str, caption: str = "", provider_alias: str = None, compute_host: str = None, chat_provider: str = None):
+    async def send_image(
+        self,
+        conversation_id: str,
+        image_base64: str = "",
+        filename: str = "",
+        caption: str = "",
+        provider_alias: str = None,
+        compute_host: str = None,
+        chat_provider: str = None,
+        images: Optional[List[Dict[str, Any]]] = None,
+    ):
         """
-        Send an image from clipboard paste (Phase 2.3: Vision + Remote Vision).
+        Send one or more images from clipboard paste / composer (Phase 2.3: Vision + Remote Vision).
 
-        Handles two cases:
-        - AI Chat (local_ai or ai_chat_xxx): Save image, run vision analysis (local or remote), broadcast result
-        - P2P Chat: Generate thumbnail, send FILE_OFFER with image_metadata
-
-        Args:
-            conversation_id: 'local_ai' or 'ai_chat_xxx' for AI chat, or node_id for P2P chat
-            image_base64: Data URL (e.g., "data:image/png;base64,...")
-            filename: Suggested filename (e.g., "screenshot_1234567890.png")
-            caption: Optional text caption (will be included in vision query for AI chat)
-            provider_alias: Optional provider to use for vision analysis (overrides vision_provider config)
-            compute_host: Optional node_id of peer to use for remote vision (Phase 2.3)
-            chat_provider: Optional provider type for this chat (e.g., 'dpc_agent')
-
-        Returns:
-            Dict with status and metadata
+        Handles three cases:
+        - Agent Chat (chat_provider='dpc_agent'): Keep image(s), record 1 user turn, run agent vision
+        - AI Chat (local_ai or ai_chat_xxx): Save image(s), run vision analysis, broadcast result
+        - P2P Chat: When `images` is provided, delegates to `send_p2p_attachments`; single legacy
+          calls keep sending FILE_OFFER with image_metadata
         """
         import base64
+        import shutil
         import tempfile
         import mimetypes
         from pathlib import Path
@@ -11369,6 +12105,158 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         from .utils.image_utils import (
             byte_cap_refusal, exceeds_byte_cap, generate_thumbnail, get_image_dimensions, validate_image_format,
         )
+
+        if images is not None:
+            if not isinstance(images, list) or not (1 <= len(images) <= MAX_MULTI_ATTACHMENTS):
+                raise ValueError(f"Expected 1 to {MAX_MULTI_ATTACHMENTS} images, got {len(images) if isinstance(images, list) else type(images).__name__}")
+
+            dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
+            _vision_agent_id = conversation_id if (conversation_id and conversation_id.startswith("agent_")) else None
+            is_ai_chat = conversation_id == "local_ai" or conversation_id.startswith("ai_")
+            is_agent_chat = chat_provider == "dpc_agent" and bool(dpc_agent_provider)
+
+            if not is_agent_chat and not is_ai_chat:
+                bundle_items = [{**item, "kind": "image"} for item in images]
+                return await self.send_p2p_attachments(conversation_id, bundle_items, text=caption)
+
+            temp_dir = _dpc_home() / "temp" / f"send_imgs_{uuid.uuid4().hex[:12]}"
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            preps: List[Dict[str, Any]] = []
+            try:
+                max_mb = self.settings.get_vision_max_image_size_mb()
+                for item in images:
+                    preps.append(
+                        await self._prepare_composer_image_item(
+                            item,
+                            temp_dir,
+                            keeps_file=False,
+                            subdir_mode="files",
+                            max_size_mb=max_mb,
+                        )
+                    )
+
+                if is_agent_chat:
+                    agent_manager = await dpc_agent_provider._ensure_manager(agent_id=_vision_agent_id)
+                    if agent_manager:
+                        stored_here = not conversation_id.startswith("group-")
+                        kept_attachments: List[Dict[str, Any]] = []
+                        if stored_here:
+                            for prep in preps:
+                                kept = self._keep_agent_chat_image(
+                                    agent_manager,
+                                    conversation_id,
+                                    prep["file_path"],
+                                    prep["attachment"]["filename"],
+                                    prep["mime_type"],
+                                    prep["size_bytes"],
+                                    prep["dimensions"],
+                                )
+                                if kept:
+                                    kept_attachments.extend(kept)
+                        attachments = kept_attachments or None
+                        default_query = (
+                            "Analyze this screenshot"
+                            if len(preps) == 1
+                            else f"Analyze {len(preps)} screenshots"
+                        )
+                        if stored_here:
+                            from dpc_client_core.dpc_agent.utils import utc_now_iso
+                            monitor = agent_manager._get_or_create_agent_monitor(conversation_id)
+                            monitor.add_message(
+                                role="user",
+                                content=caption or default_query,
+                                attachments=attachments,
+                                timestamp=utc_now_iso(),
+                                sender_node_id=getattr(self.p2p_manager, "node_id", "local-user"),
+                                sender_name="User",
+                                sender_type="human",
+                            )
+                            monitor.save_history()
+                            await self.local_api.broadcast_event("user_message_confirmed", {
+                                "conversation_id": conversation_id,
+                                "msg_index": monitor.get_last_msg_index(),
+                                "message_id": monitor.message_history[-1].get("id"),
+                            })
+
+                        vision_images = [
+                            {"base64": p["encoded_data"], "mime_type": p["mime_type"]}
+                            for p in preps
+                        ]
+                        response = await agent_manager.process_message(
+                            message=caption or default_query,
+                            conversation_id=conversation_id,
+                            include_context=True,
+                            images=vision_images,
+                            image_base64=preps[0]["encoded_data"],
+                            image_mime=preps[0]["mime_type"],
+                            image_caption=caption,
+                            attachments=attachments,
+                            _skip_history=stored_here,
+                            message_source="ui",
+                        )
+
+                        await self.local_api.broadcast_event("ai_response_with_image", {
+                            "conversation_id": conversation_id,
+                            "query": caption or default_query,
+                            "response": response,
+                            "sender_name": (getattr(agent_manager, "_agent_display_name", None)
+                                            or getattr(agent_manager, "agent_id", None) or "DPC Agent"),
+                            "provider": "dpc_agent",
+                            "model": "agent",
+                            "image_filename": preps[0]["attachment"]["filename"],
+                            "image_dimensions": preps[0]["dimensions"],
+                            "image_count": len(preps),
+                            "vision_used": True,
+                        })
+
+                        return {
+                            "status": "analyzed",
+                            "conversation_id": conversation_id,
+                            "filename": preps[0]["attachment"]["filename"],
+                            "filenames": [p["attachment"]["filename"] for p in preps],
+                            "dimensions": preps[0]["dimensions"],
+                            "count": len(preps),
+                        }
+
+                # AI Chat (`local_ai` or `ai_*`)
+                query = caption if caption else (
+                    "What's in this image?" if len(preps) == 1 else f"What's in these {len(preps)} images?"
+                )
+                infer_images = [
+                    {"path": str(p["file_path"]), "mime_type": p["mime_type"], "base64": p["encoded_data"]}
+                    for p in preps
+                ]
+                image_monitor = self._get_or_create_conversation_monitor(conversation_id)
+                response_metadata = await self.inference_orchestrator.execute_inference(
+                    prompt=query,
+                    images=infer_images,
+                    provider=provider_alias,
+                    compute_host=compute_host,
+                )
+                self._record_ai_chat_image_exchange_many(
+                    image_monitor, preps, query, response_metadata,
+                )
+                await self.local_api.broadcast_event("ai_response_with_image", {
+                    "conversation_id": conversation_id,
+                    "query": query,
+                    "response": response_metadata["response"],
+                    "provider": response_metadata["provider"],
+                    "model": response_metadata["model"],
+                    "image_filename": preps[0]["attachment"]["filename"],
+                    "image_dimensions": preps[0]["dimensions"],
+                    "image_count": len(preps),
+                    "vision_used": True,
+                })
+                return {
+                    "status": "analyzed",
+                    "conversation_id": conversation_id,
+                    "filename": preps[0]["attachment"]["filename"],
+                    "filenames": [p["attachment"]["filename"] for p in preps],
+                    "dimensions": preps[0]["dimensions"],
+                    "count": len(preps),
+                }
+            finally:
+                shutil.rmtree(temp_dir, ignore_errors=True)
 
         # Parse data URL
         if not image_base64.startswith("data:"):
@@ -11658,6 +12546,46 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             monitor.save_history()
         except Exception as e:  # noqa: BLE001 — the answer still reaches the UI
             logger.error("Could not keep the image turn of %s: %s", monitor.conversation_id, e, exc_info=True)
+
+    def _record_ai_chat_image_exchange_many(
+        self, monitor, preps: List[Dict[str, Any]], query: str, response_metadata: Dict[str, Any],
+    ) -> None:
+        """Keep a multi-image AI chat turn (user message with N attachments + assistant answer)."""
+        import shutil
+        if monitor.deleted or not preps:
+            return
+        try:
+            attachments: List[Dict[str, Any]] = []
+            files_dir = monitor._get_conversation_dir() / "files" if monitor.persist_history else None
+            if files_dir is not None:
+                files_dir.mkdir(parents=True, exist_ok=True)
+            for prep in preps:
+                att = {
+                    "type": "image",
+                    "filename": prep["attachment"]["filename"],
+                    "mime_type": prep["mime_type"],
+                    "size_bytes": prep["size_bytes"],
+                    "dimensions": prep["dimensions"],
+                }
+                if files_dir is not None:
+                    src = Path(prep["file_path"])
+                    target = claim_free_name(files_dir, src.name)
+                    shutil.move(str(src), str(target))
+                    att["filename"] = target.name
+                    att["file_path"] = str(target)
+                attachments.append(att)
+            monitor.add_message(
+                "user", query, attachments=attachments,
+                sender_node_id=getattr(getattr(self, "p2p_manager", None), "node_id", None),
+            )
+            model = response_metadata.get("model")
+            monitor.add_message(
+                "assistant", response_metadata.get("response", ""),
+                sender_name=f"AI ({model})" if model else None,
+            )
+            monitor.save_history()
+        except Exception as e:  # noqa: BLE001 — the answer still reaches the UI
+            logger.error("Could not keep the multi-image turn of %s: %s", monitor.conversation_id, e, exc_info=True)
 
     async def accept_file_transfer(self, transfer_id: str, remember: bool = False):
         """Delegated to P2PCoordinator."""
@@ -12121,52 +13049,105 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                    include_context: bool, instruction_set_name: str,
                                    agent_llm_provider: str,
                                    reasoning_effort: str = None,
-                                   attachment: Optional[Dict[str, Any]] = None) -> None:
-        """
-        Execute an agent query (routes to DpcAgentManager).
-
-        Agent conversations use their own prompt assembly without PromptManager formatting.
-        This prevents "CONVERSATION HISTORY" and "USER QUERY" sections from appearing in chat.
-
-        Args:
-            command_id: Unique ID for this command
-            prompt: The user's raw prompt (no formatting applied)
-            conversation_id: Agent conversation ID (e.g., "agent_001")
-            include_context: Whether to include DPC context
-            instruction_set_name: Instruction set to use
-            agent_llm_provider: Underlying LLM provider for the agent
-            reasoning_effort: Level chosen in this chat's header for this call
-                only; empty means the agent's own configured level applies
-            attachment: A file or a recording the person sent with the words,
-                one per message (`keep_agent_chat_attachment`). It is kept in the
-                chat's `files/` and goes on the person's record before the run, so
-                the agent reads its marker (name, MIME type, size, where it is
-                kept) in this very turn. With no words the record says
-                "Sent file: <name> (<MB> MB)", as a group file does. Should the
-                record not be written, the kept file is undone
-                (`release_agent_chat_attachment`): no file without its record.
-        """
-        attachments = None
+                                   attachment: Optional[Dict[str, Any]] = None,
+                                   attachments: Optional[List[Dict[str, Any]]] = None) -> None:
+        """Execute an agent query (routes to DpcAgentManager) with optional attachment(s)."""
+        kept_attachments: List[Dict[str, Any]] = []
+        kept_rollbacks: List[tuple] = []
+        vision_images: List[Dict[str, str]] = []
+        out_attachments = None
         recorded = False
+        raw_prompt = prompt
         try:
-            # Get the dpc_agent provider
             dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
             if not dpc_agent_provider:
                 raise ValueError("DpcAgentProvider not configured")
 
-            # Ensure agent manager exists for this conversation
             await dpc_agent_provider._ensure_manager(agent_id=conversation_id)
             agent_manager = dpc_agent_provider.get_manager(conversation_id)
 
-            # A file or recording rides with the words: kept first, so a refusal
-            # (missing file, unsupported format) answers before anything is recorded.
-            if attachment:
-                attachments = [await self._keep_agent_chat_attachment(
-                    agent_manager, conversation_id, attachment)]
+            raw_items = list(attachments) if attachments else ([attachment] if attachment else [])
+            if len(raw_items) > MAX_MULTI_ATTACHMENTS:
+                raise ValueError(f"Too many attachments ({len(raw_items)} > {MAX_MULTI_ATTACHMENTS})")
+
+            has_images = any(isinstance(it, dict) and it.get("kind") == "image" for it in raw_items)
+            temp_dir: Optional[Path] = None
+            if has_images:
+                import shutil
+                temp_dir = _dpc_home() / "temp" / f"agent_imgs_{uuid.uuid4().hex[:12]}"
+                temp_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                max_img_mb = self.settings.get_vision_max_image_size_mb() if has_images else None
+                for item in raw_items:
+                    if isinstance(item, dict) and item.get("kind") == "image":
+                        prep = await self._prepare_composer_image_item(
+                            item,
+                            temp_dir,
+                            keeps_file=False,
+                            subdir_mode="files",
+                            max_size_mb=max_img_mb,
+                        )
+                        kept_list = self._keep_agent_chat_image(
+                            agent_manager,
+                            conversation_id,
+                            prep["file_path"],
+                            prep["attachment"]["filename"],
+                            prep["mime_type"],
+                            prep["size_bytes"],
+                            prep["dimensions"],
+                        )
+                        kept = kept_list[0] if kept_list else dict(prep["attachment"])
+                        if item.get("describe_for_agents"):
+                            desc, vl_err, vl_code = await _run_vl_for_attachment(
+                                self._describe_image_for_agents,
+                                prep["encoded_data"],
+                                prep["mime_type"],
+                                raw_prompt or "",
+                            )
+                            _apply_vl_outcome(kept, desc, vl_err, vl_code)
+                            if vl_err:
+                                logger.warning("Agent attachment VL description failed for %s: %s", kept.get("filename"), vl_err)
+                        kept_attachments.append(kept)
+                        kept_rollbacks.append((kept, item, True))
+                        vision_images.append({"base64": prep["encoded_data"], "mime_type": prep["mime_type"]})
+                    else:
+                        kept = await self._keep_agent_chat_attachment(
+                            agent_manager, conversation_id, item)
+                        if (
+                            isinstance(item, dict)
+                            and item.get("describe_for_agents")
+                            and isinstance(kept, dict)
+                            and str(kept.get("mime_type") or "").startswith("image/")
+                            and kept.get("file_path")
+                        ):
+                            import base64 as _b64
+                            kept_fp = Path(kept["file_path"])
+                            if kept_fp.is_file():
+                                img_raw = await asyncio.to_thread(kept_fp.read_bytes)
+                                img_b64 = _b64.b64encode(img_raw).decode("ascii")
+                                desc, vl_err, vl_code = await _run_vl_for_attachment(
+                                    self._describe_image_for_agents,
+                                    img_b64, kept.get("mime_type") or "image/png", raw_prompt or "",
+                                )
+                                _apply_vl_outcome(kept, desc, vl_err, vl_code)
+                                if vl_err:
+                                    logger.warning("Agent attachment VL description failed for %s: %s", kept.get("filename"), vl_err)
+                        kept_attachments.append(kept)
+                        kept_rollbacks.append((kept, item, False))
+            finally:
+                if temp_dir is not None:
+                    import shutil
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+
+            if kept_attachments:
+                out_attachments = kept_attachments
                 if not (prompt or "").strip():
-                    prompt = agent_chat_attachment_text(attachments[0])
-            # The kept attachment goes back with the confirmation, so the bubble
-            # drawn before core had the file gets its path and its player.
+                    prompt = (
+                        agent_chat_attachment_text(out_attachments[0])
+                        if len(out_attachments) == 1
+                        else f"Sent {len(out_attachments)} attachments"
+                    )
+            attachments = out_attachments
             confirmed_extra = {"attachments": attachments} if attachments else {}
 
             # A human message starts a new CC<->agent chain for this conversation.
@@ -12263,6 +13244,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             })
 
             # Process message through agent (agent manager handles its own prompt assembly)
+            # The source stays a literal keyword: the door test reads it from the call.
+            optional_kwargs: Dict[str, Any] = {}
+            if attachments:
+                optional_kwargs["attachments"] = attachments
+            if vision_images:
+                optional_kwargs["images"] = vision_images
+                optional_kwargs["image_base64"] = vision_images[0]["base64"]
+                optional_kwargs["image_mime"] = vision_images[0]["mime_type"]
+                optional_kwargs["image_caption"] = raw_prompt or None
             response = await agent_manager.process_message(
                 message=prompt,
                 conversation_id=conversation_id,
@@ -12272,6 +13262,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 sender_name=self.p2p_manager.get_display_name() or "User",
                 _skip_history=True,
                 message_source="ui",
+                **optional_kwargs,
             )
 
             # Get actual model and provider from agent's last usage.
@@ -12410,11 +13401,21 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         except Exception as e:
             logger.error("Agent query failed for %s: %s", conversation_id, e, exc_info=True)
-            if attachments and not recorded:
+            if kept_rollbacks and not recorded:
                 # Kept, then the record failed: a recording goes back to the
-                # recorder's temp folder, a copy is removed.
-                await asyncio.to_thread(
-                    release_agent_chat_attachment, attachments[0], attachment, _dpc_home() / "temp")
+                # recorder's temp folder, copies and kept screenshots are removed.
+                temp_root = _dpc_home() / "temp"
+                for kept, raw_item, is_img in kept_rollbacks:
+                    if is_img:
+                        fp = kept.get("file_path")
+                        if fp:
+                            try:
+                                Path(str(fp)).unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    else:
+                        await asyncio.to_thread(
+                            release_agent_chat_attachment, kept, raw_item, temp_root)
             await _send_ai_query_response(
                 self.local_api, conversation_id,
                 command_id=command_id,
@@ -12856,7 +13857,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         # A file or a recording sent with the words (`keep_agent_chat_attachment`).
         # Only an agent can open one; a plain AI chat or a group never takes it here.
         attachment = kwargs.get("attachment")
-        if attachment and (not is_agent_conversation or conversation_id.startswith("group-")):
+        attachments_arg = kwargs.get("attachments")
+        if (attachment or attachments_arg) and (not is_agent_conversation or conversation_id.startswith("group-")):
             await _send_ai_query_response(
                 self.local_api, conversation_id,
                 command_id=command_id,
@@ -12876,6 +13878,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 agent_llm_provider=agent_llm_provider,
                 reasoning_effort=reasoning_effort,
                 attachment=attachment or None,
+                attachments=attachments_arg or None,
             )
 
         monitor = self._get_or_create_conversation_monitor(conversation_id, instruction_set_name)

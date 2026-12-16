@@ -97,7 +97,7 @@ _WHOLE_FILE_HASH = (
 # The handlers that hash a whole file before an offer, by the walk's own finding.
 HASHES_A_WHOLE_FILE = (
     "send_file", "send_p2p_image", "send_voice_message",
-    "send_group_file", "send_group_voice_message",
+    "send_group_file", "send_group_voice_message", "send_p2p_attachments",
 )
 
 _STATUS_PUSH_SCAN = (
@@ -125,6 +125,12 @@ INLINE_ON_PURPOSE: Dict[str, str] = {
     "send_group_image": (
         "Keeps the group's order: with 'Describe for agents' on it waits for a vision "
         "model, and a text the user sends after the image must not land before it."
+    ),
+    "send_group_attachments": (
+        "send_group_image's reason for each image of the message (it waits for a vision "
+        "model with 'Describe for agents' on) and send_group_file's for each file (a whole-"
+        "file hash before the offer): a text sent next must not land before the message. "
+        "Card A-SEND-KEEPS-ITS-PLACE-IN-A-CHAT-ONLY-BY-HOLDING-THE-UI-SOCKETS-READ-LOOP."
     ),
 }
 

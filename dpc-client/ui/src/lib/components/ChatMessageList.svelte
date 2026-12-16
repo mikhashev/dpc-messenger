@@ -22,6 +22,8 @@
   import {
     playsInline, previewsImageInline, knownDurationSeconds, isAttachmentPlaceholderText,
   } from '$lib/utils/pendingAttachment';
+  import { stripPerImageVlBlocks } from '$lib/utils/liveBundleMerge';
+  import { imageVlBadge, isForeignMessage, isImageLikeAttachment, showsVisionResult } from '$lib/utils/imageVlStatus';
   import {
     audioMetaParts, attachmentCaption, musicTrackIdOf, showsOpenInPlayer, renderableAttachments,
   } from '$lib/utils/musicAttachment';
@@ -492,6 +494,7 @@
     {#each displayMessages as msg, i (msg.id)}
       {@const run = runAt.get(i)}
       {@const verdict = verdictNote(msg.verification)}
+      {@const isForeignMsg = isForeignMessage(conversationId, msg, selfNodeId)}
       {#each rejectedSlots.get(i) ?? [] as row (row.key)}
         {@render rejectedRow(row)}
       {/each}
@@ -556,15 +559,18 @@
 
         <!-- Message text (hidden for voice attachments with transcription to avoid duplication, v0.15.1+,
              and when it is only the "Sent file: <name> (<MB> MB)" line the attachment card repeats) -->
-        {#if msg.text && msg.text !== '[Image]' && !msg.attachments?.some(a => a.type === 'voice' && a.transcription)
-             && !isAttachmentPlaceholderText(msg.text, msg.attachments)}
-          {#if enableMarkdown}
-            <MarkdownMessage content={msg.text} />
-          {:else if msg.mentions && msg.mentions.length > 0}
-            <!-- Group chat message with @-mentions -->
-            <p>{@html highlightMentions(msg.text, msg.mentions)}</p>
-          {:else}
-            <p>{@html linkifyMessageRefs(escapeHtml(msg.text))}</p>
+        {#if msg.text}
+          {@const visibleText = isForeignMsg ? msg.text : stripPerImageVlBlocks(msg.text, msg.attachments)}
+          {#if visibleText && visibleText !== '[Image]' && !msg.attachments?.some(a => a.type === 'voice' && a.transcription)
+               && !isAttachmentPlaceholderText(visibleText, msg.attachments)}
+            {#if enableMarkdown}
+              <MarkdownMessage content={visibleText} />
+            {:else if msg.mentions && msg.mentions.length > 0}
+              <!-- Group chat message with @-mentions -->
+              <p>{@html highlightMentions(visibleText, msg.mentions)}</p>
+            {:else}
+              <p>{@html linkifyMessageRefs(escapeHtml(visibleText))}</p>
+            {/if}
           {/if}
         {/if}
 
@@ -597,11 +603,11 @@
             {#each renderableAttachments(msg.attachments) as attachment}
               {#if attachment.type === 'image' && isMissingHere(attachment)}
                 <!-- An image whose file is not here: its thumbnail, if the record has one, and the request -->
-                <ImageMessage attachment={{ ...attachment, file_path: undefined }} {conversationId} />
+                <ImageMessage attachment={{ ...attachment, file_path: undefined }} {conversationId} messageText={msg.text} describing={!!msg.describing} isForeign={isForeignMsg} />
                 {@render missingFileRow(msg.id, attachment)}
               {:else if attachment.type === 'image'}
                 <!-- Image attachment (Phase 2.5: Screenshot + Vision) -->
-                <ImageMessage {attachment} {conversationId} />
+                <ImageMessage {attachment} {conversationId} messageText={msg.text} describing={!!msg.describing} isForeign={isForeignMsg} />
               {:else if attachment.type === 'voice' && attachment.voice_metadata}
                 <!-- Voice attachment (v0.13.0: Voice Messages) -->
                 <div class="voice-attachment">
@@ -672,7 +678,27 @@
                       </div>
                     {:else if imagePreview}
                       <div class="file-image-preview">
-                        <ImageMessage {attachment} {conversationId} hideInfo={true} />
+                        <ImageMessage {attachment} {conversationId} hideInfo={true} messageText={msg.text} describing={!!msg.describing} isForeign={isForeignMsg} />
+                      </div>
+                    {/if}
+                    {#if !imagePreview && isImageLikeAttachment(attachment)}
+                      {@const vlBadge = imageVlBadge(attachment, { conversationId, messageText: msg.text, describing: !!msg.describing, isForeign: isForeignMsg })}
+                      {#if vlBadge}
+                        <div
+                          class="vl-status-badge"
+                          class:vl-status-described={vlBadge.state === 'described'}
+                          class:vl-status-describing={vlBadge.state === 'describing'}
+                          class:vl-status-error={vlBadge.state === 'not_described' && !!vlBadge.reason}
+                          class:vl-status-none={vlBadge.state === 'not_described' && !vlBadge.reason}
+                        >
+                          {vlBadge.label}
+                        </div>
+                      {/if}
+                    {/if}
+                    {#if !imagePreview && showsVisionResult(attachment, isForeignMsg)}
+                      <div class="file-vision-result">
+                        <div class="file-vision-header">🔍 Vision Analysis:</div>
+                        <div class="file-vision-text">{attachment.vision_result}</div>
                       </div>
                     {/if}
                     {#if attachment.file_path && revealErrors[attachment.file_path]}
@@ -1011,6 +1037,9 @@
 
   .message-attachments {
     margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
 
   .file-attachment {
@@ -1067,6 +1096,61 @@
     margin-top: 4px;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+
+  .file-vision-result {
+    margin-top: 8px;
+    padding: 8px 10px;
+    background: #e3f2fd;
+    border-left: 3px solid #2196f3;
+    border-radius: 4px;
+    font-size: 13px;
+  }
+
+  .file-vision-header {
+    font-weight: 600;
+    color: #1976d2;
+    margin-bottom: 4px;
+  }
+
+  .file-vision-text {
+    color: #333;
+    line-height: 1.4;
+    white-space: pre-wrap;
+  }
+
+  .vl-status-badge {
+    display: inline-block;
+    margin-top: 6px;
+    font-size: 0.78rem;
+    line-height: 1.35;
+    padding: 2px 8px;
+    border-radius: 4px;
+    overflow-wrap: anywhere;
+  }
+
+  .vl-status-described {
+    background: #e8f5e9;
+    color: #2e7d32;
+    border: 1px solid #c8e6c9;
+  }
+
+  .vl-status-describing {
+    background: #f3e5f5;
+    color: #6b4fd0;
+    border: 1px solid #e1bee7;
+  }
+
+  .vl-status-error {
+    background: #fdecea;
+    color: #b3261e;
+    border: 1px solid #f5c2c0;
+  }
+
+  .vl-status-none {
+    background: #f5f5f5;
+    color: #666;
+    border: 1px solid #e0e0e0;
   }
 
   .file-actions {

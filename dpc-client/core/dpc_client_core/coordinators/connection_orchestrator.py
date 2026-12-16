@@ -264,6 +264,25 @@ class ConnectionOrchestrator:
 
                 # Store strategy used (for diagnostics)
                 connection.strategy_used = strategy.name
+                if strategy.name not in ("ipv4_direct", "ipv6_direct", "hub_webrtc"):
+                    connection.supports_file_bundles = False
+                    core_ref = getattr(self.p2p_manager, "_core_service_ref", None)
+                    if core_ref is not None and hasattr(core_ref, "set_peer_metadata"):
+                        core_ref.set_peer_metadata(node_id, file_bundles=False)
+                    if strategy.name != "gossip_store_forward":
+                        try:
+                            from dpc_protocol.protocol import create_hello_message
+                            hello_msg = create_hello_message(
+                                self.p2p_manager.node_id,
+                                getattr(self.p2p_manager, "display_name", None),
+                                reply_expected=True,
+                            )
+                            if hasattr(connection, "send_message"):
+                                await connection.send_message(hello_msg)
+                            elif hasattr(connection, "send"):
+                                await connection.send(hello_msg)
+                        except Exception as e:  # noqa: BLE001
+                            logger.debug("Post-connect HELLO skipped for %s (%s): %s", node_id[:20], strategy.name, e)
 
                 return connection
 

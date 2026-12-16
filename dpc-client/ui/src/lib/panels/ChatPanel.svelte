@@ -18,9 +18,8 @@
     nodeStatus,
     groupChats,
     fileTransferOffer,
-    filePreparationStarted,
-    filePreparationProgress,
-    filePreparationCompleted,
+    filePreparationByChat,
+    clearFilePreparationForChat,
     activeFileTransfers,
     fileTransferComplete,
     fileTransferCancelled,
@@ -34,14 +33,19 @@
     cancelFileTransfer,
     sendToTelegram,
     sendGroupMessage,
+    sendGroupAttachments,
     sendGroupImage,
     sendGroupVoiceMessage,
     sendGroupFile,
+    sendP2pAttachments,
     userMessageConfirmed,
     coreMessages,
     agentsList,
     providersList,
     peerProviders,
+    isCommandTimeoutError,
+    isSocketClosedError,
+    type ComposerAttachmentPayload,
   } from '$lib/coreService';
   import { aiChatWindow, selectedModelRow } from '$lib/utils/chatEffort';
   import { estimateConversationUsage } from '$lib/tokenEstimator';
@@ -51,10 +55,12 @@
   import { confirmAsync } from '$lib/utils/dialog';
   import {
     appendToChatDraft,
+    clearParkedAttachments,
     clearParkedFile,
     clearParkedVoicePreview,
     collectParkedVoicePreviews,
     hasParkedVoicePreview,
+    parkAttachmentsInChat,
     parkImageInChat,
     restoreVoicePreviewToChat,
     switchChatAttachments,
@@ -64,12 +70,26 @@
   import { chatInstructionSet, DEFAULT_AI_CHAT_NAME } from '$lib/utils/aiChatStore';
   import { agentAliasToSend } from '$lib/utils/rememberedProvider';
   import { applyUserMessageConfirmed, unconfirmedUserBubbles } from '$lib/utils/liveMessageIdentity';
+  import { checkSendCommandResult, setSendingChat, settlePendingBubbleByResult } from '$lib/utils/liveBundleMerge';
   import type { Message, Mention, MessageAttachment } from '$lib/types.js';
   import { getLocalFileSize } from '$lib/fileSendTimeout';
-  import { composerHasContent, pendingFileFrom, replacedAttachmentNotice, type PendingFile } from '$lib/utils/pendingAttachment';
+  import {
+    MAX_COMPOSER_ATTACHMENTS,
+    appendComposerAttachments,
+    composerCapNotice,
+    composerHasContent,
+    hasDescribableImage,
+    pendingFileAttachment,
+    pendingFileFrom,
+    pendingImageAttachment,
+    removeComposerAttachment,
+    type PendingComposerAttachment,
+    type PendingFile,
+    type PendingImage,
+  } from '$lib/utils/pendingAttachment';
   import {
     AGENT_SEND_CONFIRM_TIMEOUT_MS, HeldSendTimers, bubbleAttachmentFor, composerAfterLateConfirmation,
-    composerAfterRefusal, composerAfterTimeout, confirmedAttachments, fileButtonEnabled, fileButtonTitle,
+    composerAfterRefusal, composerAfterTimeout, confirmTimeoutForAgentSend, confirmedAttachments, fileButtonEnabled, fileButtonTitle,
     lateConfirmationNoticeFor, pickedFileAttachment, recordingAttachment, refusalNoticeFor,
     takesAgentAttachments, unconfirmedNoticeFor,
     type AgentChatAttachment, type HeldAgentSend, type UnconfirmedRestore,
@@ -210,14 +230,13 @@
   // ---------------------------------------------------------------------------
   let chatDraftInputs = $state(new Map<string, string>());
   type VoicePreview = { blob: Blob; duration: number; filePath?: string };
-  type PendingImage = { dataUrl: string; filename: string; sizeBytes: number };
   let voicePreview = $state<VoicePreview | null>(null);
   let isTranscribing = $state(false);
   const transcribingPreviews = new Set<VoicePreview>();
-  let pendingImage = $state<PendingImage | null>(null);
-  let describeForAgents = $state(false); // "Describe for agents (VL)" toggle, group image sends only
+  let pendingAttachments = $state<PendingComposerAttachment[]>([]);
+  let describeForAgents = $state(false); // "Describe for agents (VL)" toggle for message images
   let parkedAttachments = $state(
-    new Map<string, ParkedComposerAttachments<PendingImage, PendingFile, VoicePreview>>()
+    new Map<string, ParkedComposerAttachments<PendingImage, PendingFile, VoicePreview, PendingComposerAttachment>>()
   );
 
   // Resize
@@ -232,19 +251,11 @@
   let showFileOfferToast = $state(false);
   let fileOfferToastMessage = $state('');
 
-  // The file picked with the paperclip, held above the input like pendingImage:
-  // Send sends it alone or with the words typed, as one message (Mike's call,
-  // 2026-11-19). One attachment per message: a file and a pasted image replace
-  // each other, and the toast says which went.
-  let pendingFile = $state<PendingFile | null>(null);
-  // Sends into an agent chat with an attachment that core has not yet confirmed,
-  // by command id: a refusal puts the words and the attachment back (HeldAgentSend).
-  const heldAgentSends = new Map<string, HeldAgentSend<PendingFile, VoicePreview>>();
-  // Neither the confirmation nor an ERROR in time (core accepted and died): the
-  // send is given back as a refusal would be, and what was given back is kept
-  // here, by command id, until a late confirmation or an answer settles it.
+  // Sends into an agent chat with attachment(s) that core has not yet confirmed,
+  // by command id: a refusal puts the words and attachments back (HeldAgentSend).
+  const heldAgentSends = new Map<string, HeldAgentSend<PendingFile, VoicePreview, PendingComposerAttachment>>();
   const heldSendTimers = new HeldSendTimers(AGENT_SEND_CONFIRM_TIMEOUT_MS);
-  const unconfirmedAgentSends = new Map<string, UnconfirmedRestore<PendingFile, VoicePreview>>();
+  const unconfirmedAgentSends = new Map<string, UnconfirmedRestore<PendingFile, VoicePreview, PendingComposerAttachment>>();
   onDestroy(() => {
     heldSendTimers.clear();
     heldAgentSends.clear();
@@ -264,7 +275,11 @@
       );
     }
   });
-  let isSendingFile = $state(false);
+  let sendingChats = $state<Set<string>>(new Set());
+  const isSendingFile = $derived(sendingChats.has(activeChatId));
+  function markChatSending(targetChatId: string, sending: boolean) {
+    sendingChats = setSendingChat(sendingChats, targetChatId, sending);
+  }
 
   // Context toggle
   let contextPanelCollapsed = $state(false);
@@ -374,14 +389,20 @@
       currentInput = next.currentInput;
       untrack(() => {
         const nextAtt = switchChatAttachments(
-          { parked: parkedAttachments, pendingImage, describeForAgents, pendingFile, voicePreview },
+          {
+            parked: parkedAttachments,
+            pendingImage: null,
+            describeForAgents,
+            pendingFile: null,
+            voicePreview,
+            pendingAttachments,
+          },
           previousChatId,
           currentChat,
         );
         parkedAttachments = nextAtt.parked;
-        pendingImage = nextAtt.pendingImage;
+        pendingAttachments = nextAtt.pendingAttachments ?? [];
         describeForAgents = nextAtt.describeForAgents;
-        pendingFile = nextAtt.pendingFile;
         voicePreview = nextAtt.voicePreview;
       });
       previousChatId = currentChat;
@@ -610,15 +631,11 @@
   // Send message
   // ---------------------------------------------------------------------------
   async function handleSendMessage(event?: Event) {
-    if (pendingImage || pendingFile || currentInput.trim()) {
+    if (pendingAttachments.length > 0 || currentInput.trim()) {
       logAction('send', activeChatId, event);
     }
-    if (pendingImage) {
-      await _sendImageMessage();
-      return;
-    }
-    if (pendingFile) {
-      await _sendFileMessage();
+    if (pendingAttachments.length > 0) {
+      await _sendAttachmentsMessage();
       return;
     }
     if (!currentInput.trim()) return;
@@ -694,7 +711,7 @@
         const at = updated.findIndex((msg: any) => msg.sender === 'user' && msg.msg_index === msg_index);
         if (at >= 0) {
           updated = [...updated];
-          updated[at] = { ...updated[at], attachments: kept };
+          updated[at] = { ...updated[at], attachments: kept, describing: false };
         }
       }
       if (updated === hist) return h;
@@ -704,48 +721,217 @@
     });
   });
 
-  async function _sendImageMessage() {
+  const IMAGE_STAGE_THRESHOLD_BYTES = 6 * 1024 * 1024;
+
+  function showToastNotice(message: string, durationMs: number = 5000) {
+    fileOfferToastMessage = message;
+    showFileOfferToast = true;
+    setTimeout(() => (showFileOfferToast = false), durationMs);
+  }
+
+  async function buildImagePayloads(
+    items: ReadonlyArray<PendingComposerAttachment>,
+    dfa: boolean,
+    stagedTempPaths: string[],
+  ): Promise<Map<string, ComposerAttachmentPayload>> {
+    const out = new Map<string, ComposerAttachmentPayload>();
+    const imageItems = items.filter((it): it is Extract<PendingComposerAttachment, { kind: 'image' }> => it.kind === 'image');
+    const totalImageBytes = imageItems.reduce((sum, it) => sum + (it.image.sizeBytes || 0), 0);
+    const shouldStage = totalImageBytes > IMAGE_STAGE_THRESHOLD_BYTES && isTauriEnvironment();
+    let tauriApis: {
+      writeFile: typeof import('@tauri-apps/plugin-fs').writeFile;
+      BaseDirectory: typeof import('@tauri-apps/plugin-fs').BaseDirectory;
+      mkdir: typeof import('@tauri-apps/plugin-fs').mkdir;
+      homeDir: string;
+    } | null = null;
+    if (shouldStage) {
+      const { writeFile, BaseDirectory, mkdir } = await import('@tauri-apps/plugin-fs');
+      const { invoke } = await import('@tauri-apps/api/core');
+      const homeDir = await invoke<string>('get_home_directory');
+      await mkdir('.dpc/temp', { baseDir: BaseDirectory.Home, recursive: true });
+      tauriApis = { writeFile, BaseDirectory, mkdir, homeDir };
+    }
+    for (let i = 0; i < imageItems.length; i++) {
+      const item = imageItems[i];
+      const safeName = item.image.filename || `screenshot_${Date.now()}_${i}.png`;
+      if (tauriApis) {
+        const resp = await fetch(item.image.dataUrl);
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const stagedName = `attach_${Date.now()}_${i}_${safeName}`;
+        const fullPath = joinDpcTempPath(tauriApis.homeDir, stagedName);
+        await tauriApis.writeFile(`.dpc/temp/${stagedName}`, bytes, { baseDir: tauriApis.BaseDirectory.Home });
+        stagedTempPaths.push(fullPath);
+        out.set(item.id, {
+          kind: 'image',
+          filename: safeName,
+          file_path: fullPath,
+          file_size_bytes: bytes.length,
+          cleanup_temp: true,
+          ...(dfa ? { describe_for_agents: true } : {}),
+        });
+      } else {
+        out.set(item.id, {
+          kind: 'image',
+          filename: safeName,
+          image_base64: item.image.dataUrl,
+          file_size_bytes: item.image.sizeBytes,
+          ...(dfa ? { describe_for_agents: true } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
+  function toOptimisticBubbleAttachment(item: PendingComposerAttachment): MessageAttachment {
+    if (item.kind === 'image') {
+      return {
+        type: 'image',
+        filename: item.image.filename,
+        thumbnail: item.image.dataUrl,
+        size_bytes: item.image.sizeBytes,
+      };
+    }
+    return {
+      type: 'file',
+      filename: item.file.fileName,
+      size_bytes: item.file.sizeBytes,
+      mime_type: item.file.mimeType || undefined,
+      status: 'sending',
+    };
+  }
+
+  async function _sendAttachmentsMessage() {
+    if (pendingAttachments.length === 0 || isSendingFile) return;
     const text = currentInput.trim();
-    const imageData = pendingImage!;
+    const items = pendingAttachments.slice();
     const dfa = describeForAgents;
-    currentInput = '';
-    chatDraftInputs = new Map(chatDraftInputs).set(activeChatId, '');
-    pendingImage = null;
-    describeForAgents = false;
+    const chatId = activeChatId;
+    const stagedTempPaths: string[] = [];
+
+    if (agentTakesAttachments) {
+      const sendIsAgentChat = isAgentChat;
+      const sendItems = items.slice();
+      if (activeChatId === chatId) {
+        pendingAttachments = [];
+        describeForAgents = false;
+      }
+      markChatSending(chatId, true);
+      let handedToQuery = false;
+      try {
+        const imagePayloads = await buildImagePayloads(sendItems, dfa, stagedTempPaths);
+        const agentAtts: AgentChatAttachment[] = sendItems.map((it) => {
+          if (it.kind === 'file') {
+            const picked = pickedFileAttachment(it.file.filePath);
+            if (dfa && (it.file.mimeType.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(it.file.fileName))) {
+              return { ...picked, describe_for_agents: true };
+            }
+            return picked;
+          }
+          const p = imagePayloads.get(it.id)!;
+          return {
+            kind: 'image',
+            filename: p.filename || it.image.filename,
+            ...(p.file_path ? { file_path: p.file_path, cleanup_temp: true } : { image_base64: it.image.dataUrl }),
+            size_bytes: it.image.sizeBytes,
+            ...(dfa ? { describe_for_agents: true } : {}),
+          };
+        });
+        handedToQuery = true;
+        markChatSending(chatId, false);
+        await _sendAgentAttachments(text, agentAtts, sendItems, chatId, sendIsAgentChat, stagedTempPaths, dfa);
+      } catch (error) {
+        if (!handedToQuery) {
+          for (const p of stagedTempPaths) await removeTempFile(p);
+          if (activeChatId === chatId) {
+            pendingAttachments = [...sendItems, ...pendingAttachments].slice(0, MAX_COMPOSER_ATTACHMENTS);
+            if (dfa) describeForAgents = true;
+          } else {
+            const parkedRes = parkAttachmentsInChat(parkedAttachments, chatId, sendItems, MAX_COMPOSER_ATTACHMENTS);
+            parkedAttachments = parkedRes.parked;
+            if (dfa) {
+              const slot = parkedAttachments.get(chatId);
+              if (slot) {
+                const nextParked = new Map(parkedAttachments);
+                nextParked.set(chatId, { ...slot, describeForAgents: true });
+                parkedAttachments = nextParked;
+              }
+            }
+          }
+        }
+        showToastNotice(`Failed to send attachments: ${error instanceof Error ? error.message : String(error)}`, 5000);
+      } finally {
+        if (!handedToQuery) markChatSending(chatId, false);
+        clearFilePreparationForChat(chatId);
+      }
+      return;
+    }
 
     if ($aiChats.has(activeChatId) && !activeChatId.startsWith('telegram-')) {
-      // AI vision; send_image carries no command id to match the confirmation by
+      // Plain AI vision chat: images only (multi-image supported via send_image images=[...])
+      const imageItems = items.filter((it): it is Extract<PendingComposerAttachment, { kind: 'image' }> => it.kind === 'image');
+      if (imageItems.length === 0) return;
+      currentInput = '';
+      chatDraftInputs = new Map(chatDraftInputs).set(activeChatId, '');
+      pendingAttachments = [];
+      describeForAgents = false;
+
+      const visionChatId = activeChatId;
+      const visionChatProvider = get(chatProviders).get(visionChatId) || null;
       const bubbleId = crypto.randomUUID();
       unconfirmedUserBubbles.set(bubbleId, null);
       chatHistories.update(h => {
         const m = new Map(h);
-        const hist = m.get(activeChatId) || [];
-        m.set(activeChatId, [...hist, {
-          id: bubbleId, sender: 'user', text: text || '[Image]', timestamp: Date.now(),
-          attachments: [{ type: 'image', filename: imageData.filename, thumbnail: imageData.dataUrl, size_bytes: imageData.sizeBytes }],
+        const hist = m.get(visionChatId) || [];
+        m.set(visionChatId, [...hist, {
+          id: bubbleId, sender: 'user',
+          text: text || (imageItems.length === 1 ? '[Image]' : `[${imageItems.length} Images]`),
+          timestamp: Date.now(),
+          attachments: imageItems.map(toOptimisticBubbleAttachment),
         }]);
         return m;
       });
-      // An agent's answer may take minutes, and the user may switch chats meanwhile.
-      const visionChatId = activeChatId;
       try {
         setChatLoading(visionChatId, true);
+        const imagePayloads = await buildImagePayloads(imageItems, false, stagedTempPaths);
         const visionProvider = parseProviderSelection(selectedVisionProvider);
         const payload: any = {
-          conversation_id: agentChatToAgentId.get(activeChatId) ?? activeChatId,
-          image_base64: imageData.dataUrl,
-          filename: imageData.filename,
+          conversation_id: agentChatToAgentId.get(visionChatId) ?? visionChatId,
           caption: text,
           provider_alias: visionProvider.alias,
-          // An agent chat's image goes to its agent, whatever the map was left holding.
-          chat_provider: isAgentChat ? 'dpc_agent' : (get(chatProviders).get(activeChatId) || null),
+          chat_provider: visionChatProvider,
         };
-        if (!isAgentChat && visionProvider.source === 'remote' && visionProvider.nodeId) {
+        if (imageItems.length === 1) {
+          const firstPayload = imagePayloads.get(imageItems[0].id)!;
+          if (firstPayload.file_path) {
+            payload.images = [{
+              filename: firstPayload.filename || imageItems[0].image.filename,
+              file_path: firstPayload.file_path,
+              cleanup_temp: true,
+            }];
+          } else {
+            payload.image_base64 = firstPayload.image_base64 ?? imageItems[0].image.dataUrl;
+            payload.filename = imageItems[0].image.filename;
+          }
+        } else {
+          payload.images = imageItems.map((it) => {
+            const p = imagePayloads.get(it.id)!;
+            return {
+              filename: p.filename || it.image.filename,
+              ...(p.file_path ? { file_path: p.file_path, cleanup_temp: true } : { image_base64: it.image.dataUrl }),
+            };
+          });
+        }
+        if (visionProvider.source === 'remote' && visionProvider.nodeId) {
           payload.compute_host = visionProvider.nodeId;
         }
-        await sendCommand('send_image', payload);
+        const visionRes = await sendCommand('send_image', payload);
+        const visionErr = checkSendCommandResult(visionRes, 'Failed to analyze image');
+        if (visionErr) {
+          throw new Error(visionErr);
+        }
         autoScroll();
       } catch (error) {
+        for (const p of stagedTempPaths) await removeTempFile(p);
         const errorStr = String(error);
         let userMessage = 'Failed to analyze image';
         let errorDetails = '';
@@ -769,93 +955,195 @@
     } else if (activeChatId.startsWith('telegram-')) {
       // Telegram screenshot
       const tgChatId = activeChatId;
-      let writtenTempPath: string | null = null;
-      try {
-        const response = await fetch(imageData.dataUrl);
-        const blob = await response.blob();
-        const arrayBuffer = await blob.arrayBuffer();
-        const uint8Array = new Uint8Array(arrayBuffer);
-        if (isTauriEnvironment()) {
-          const { writeFile, BaseDirectory, mkdir } = await import('@tauri-apps/plugin-fs');
-          const { invoke } = await import('@tauri-apps/api/core');
-          const filename = imageData.filename || `screenshot_${Date.now()}.png`;
-          const homeDir = await invoke<string>('get_home_directory');
-          const fullPath = joinDpcTempPath(homeDir, filename);
-          await mkdir('.dpc/temp', { baseDir: BaseDirectory.Home, recursive: true });
-          await writeFile(`.dpc/temp/${filename}`, uint8Array, { baseDir: BaseDirectory.Home });
-          writtenTempPath = fullPath;
-          const result = await sendToTelegram(tgChatId, text || '', [], undefined, undefined, undefined, fullPath);
-          if (!result || result.status === 'error') {
-            throw new Error(result?.message || 'Failed to send screenshot to Telegram');
+      currentInput = '';
+      chatDraftInputs = new Map(chatDraftInputs).set(tgChatId, '');
+      pendingAttachments = [];
+      describeForAgents = false;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const captionForItem = i === 0 ? (text || '') : '';
+        if (item.kind === 'image') {
+          let writtenTempPath: string | null = null;
+          try {
+            const response = await fetch(item.image.dataUrl);
+            const blob = await response.blob();
+            const arrayBuffer = await blob.arrayBuffer();
+            const uint8Array = new Uint8Array(arrayBuffer);
+            if (isTauriEnvironment()) {
+              const { writeFile, BaseDirectory, mkdir } = await import('@tauri-apps/plugin-fs');
+              const { invoke } = await import('@tauri-apps/api/core');
+              const filename = item.image.filename || `screenshot_${Date.now()}_${i}.png`;
+              const homeDir = await invoke<string>('get_home_directory');
+              const fullPath = joinDpcTempPath(homeDir, filename);
+              await mkdir('.dpc/temp', { baseDir: BaseDirectory.Home, recursive: true });
+              await writeFile(`.dpc/temp/${filename}`, uint8Array, { baseDir: BaseDirectory.Home });
+              writtenTempPath = fullPath;
+              const result = await sendToTelegram(tgChatId, captionForItem, [], undefined, undefined, undefined, fullPath);
+              if (!result || result.status === 'error') {
+                throw new Error(result?.message || 'Failed to send screenshot to Telegram');
+              }
+              // Keep `fullPath` on success: core's `send_to_telegram` only enqueues `file_path`
+              // onto `telegram_manager._outgoing_queue` for asynchronous upload by `_message_sender_loop`,
+              // and `chatHistories` references `file_path` directly in `ImageMessage`.
+              chatHistories.update(h => {
+                const m = new Map(h);
+                const hist = m.get(tgChatId) || [];
+                m.set(tgChatId, [...hist, {
+                  id: crypto.randomUUID(), sender: 'user', text: captionForItem, timestamp: Date.now(),
+                  attachments: [{ type: 'image', filename, file_path: fullPath, size_bytes: uint8Array.length }],
+                }]);
+                return m;
+              });
+            } else {
+              throw new Error('Telegram file transfer requires Tauri desktop app');
+            }
+          } catch (error) {
+            if (writtenTempPath) {
+              await removeTempFile(writtenTempPath);
+            }
+            showToastNotice(`Failed to send screenshot to Telegram: ${error}`, 5000);
           }
-          // Keep `fullPath` on success: core's `send_to_telegram` only enqueues `file_path`
-          // onto `telegram_manager._outgoing_queue` for asynchronous upload by `_message_sender_loop`,
-          // and `chatHistories` references `file_path` directly in `ImageMessage`.
-          chatHistories.update(h => {
-            const m = new Map(h);
-            const hist = m.get(tgChatId) || [];
-            m.set(tgChatId, [...hist, {
-              id: crypto.randomUUID(), sender: 'user', text: text || '', timestamp: Date.now(),
-              attachments: [{ type: 'image', filename, file_path: fullPath, size_bytes: uint8Array.length }],
-            }]);
-            return m;
-          });
         } else {
-          throw new Error('Telegram file transfer requires Tauri desktop app');
+          try {
+            const result = await sendToTelegram(tgChatId, captionForItem, [], undefined, undefined, undefined, item.file.filePath);
+            if (!result || result.status === 'error') {
+              throw new Error(result?.message || 'Failed to send file to Telegram');
+            }
+            chatHistories.update(h => {
+              const m = new Map(h);
+              const hist = m.get(tgChatId) || [];
+              m.set(tgChatId, [...hist, {
+                id: crypto.randomUUID(), sender: 'user', text: captionForItem, timestamp: Date.now(),
+                attachments: [toOptimisticBubbleAttachment(item)],
+              }]);
+              return m;
+            });
+          } catch (error) {
+            showToastNotice(`Failed to send file to Telegram: ${error}`, 5000);
+          }
         }
-      } catch (error) {
-        if (writtenTempPath) {
-          await removeTempFile(writtenTempPath);
-        }
-        fileOfferToastMessage = `Failed to send screenshot to Telegram: ${error}`;
-        showFileOfferToast = true;
-        setTimeout(() => (showFileOfferToast = false), 5000);
       }
+      autoScroll();
     } else if (activeChatId.startsWith('group-')) {
-      // Group image: caption + "Describe for agents (VL)" are already set on the
-      // inline preview, so send directly — no redundant confirmation dialog.
-      // Optimistic pending bubble: show the image immediately and, when a VL pass
-      // is requested, a "Describing… (VL)" indicator while the backend runs vision.
-      // The group_file_received broadcast replaces this bubble (matched by
-      // filename) with the real message (caption + VL description).
       const gid = activeChatId;
       const pendingId = crypto.randomUUID();
+      const willDescribe = dfa && hasDescribableImage(items);
       chatHistories.update(h => {
         const m = new Map(h);
         const hist = m.get(gid) || [];
         m.set(gid, [...hist, {
           id: pendingId, sender: 'user', senderName: 'You', text, timestamp: Date.now(),
-          attachments: [{ type: 'image', filename: imageData.filename, thumbnail: imageData.dataUrl, size_bytes: imageData.sizeBytes }],
-          pending: true, describing: dfa,
+          attachments: items.map(toOptimisticBubbleAttachment),
+          pending: true, describing: willDescribe,
         }]);
         return m;
       });
       autoScroll();
+      markChatSending(gid, true);
       try {
-        reportNotOffered(gid, await sendGroupImage(gid, imageData.dataUrl, imageData.filename, text, dfa));
+        const imagePayloads = await buildImagePayloads(items, dfa, stagedTempPaths);
+        const payloads: ComposerAttachmentPayload[] = items.map((it) =>
+          it.kind === 'image'
+            ? imagePayloads.get(it.id)!
+            : { kind: 'file', file_path: it.file.filePath, file_size_bytes: it.file.sizeBytes },
+        );
+        const grp = $groupChats.get(gid);
+        const connectedSet = new Set<string>($nodeStatus?.p2p_peers ?? []);
+        const myNid = $nodeStatus?.node_id;
+        const onlineMemberCount = grp && Array.isArray(grp.members)
+          ? grp.members.filter((m: string) => m !== myNid && connectedSet.has(m)).length
+          : undefined;
+        const groupResult = await sendGroupAttachments(gid, payloads, text, dfa, onlineMemberCount);
+        const groupErr = checkSendCommandResult(groupResult, 'the group send failed');
+        if (groupErr) {
+          throw new Error(groupErr);
+        }
+        chatHistories.update(h => {
+          const hist = h.get(gid);
+          if (!hist) return h;
+          const settled = settlePendingBubbleByResult(hist, pendingId, groupResult);
+          if (!settled) return h;
+          const m = new Map(h);
+          m.set(gid, settled);
+          return m;
+        });
+        clearSubmittedComposer(gid, items, text);
+
+        if (!(groupResult && reportNotOffered(gid, groupResult))) {
+          if (groupResult?.vl_description_status === 'failed' || groupResult?.vl_description_status === 'partial') {
+            const warnMsg = Array.isArray(groupResult?.warnings) && groupResult.warnings.length
+              ? groupResult.warnings.join('; ')
+              : 'VL description unavailable';
+            showToastNotice(warnMsg, 6000);
+          } else {
+            const keptOnly = savedOnlyHereNotice(groupResult, (id) => peerDisplayNames.get(id));
+            showToastNotice(keptOnly ?? 'Sending...', keptOnly ? 5000 : 3000);
+          }
+        }
+        autoScroll();
       } catch (error) {
-        // Drop the optimistic bubble if the send failed.
+        const socketClosed = isSocketClosedError(error);
+        const timedOut = isCommandTimeoutError(error);
         chatHistories.update(h => {
           const m = new Map(h);
           m.set(gid, (m.get(gid) || []).filter((x: any) => x.id !== pendingId));
           return m;
         });
-        fileOfferToastMessage = `Failed to send image: ${error}`;
-        showFileOfferToast = true;
-        setTimeout(() => (showFileOfferToast = false), 5000);
+        if (socketClosed) {
+          // Backend closed mid-send: keep composer & staged files and report unknown outcome.
+          showToastNotice('Connection to backend closed — send outcome is unknown. Check chat history before resending.', 7000);
+        } else if (timedOut) {
+          clearSubmittedComposer(gid, items, text);
+          showToastNotice('Timed out waiting for confirmation — check chat before resending to avoid duplicates.', 6000);
+        } else {
+          for (const p of stagedTempPaths) await removeTempFile(p);
+          showToastNotice(`Failed to send: ${error instanceof Error ? error.message : String(error)}`, 5000);
+        }
+      } finally {
+        markChatSending(gid, false);
+        clearFilePreparationForChat(gid);
       }
     } else {
-      // P2P screenshot
+      // P2P multi-attachment bundle (images + files)
+      const totalImageMB = items
+        .filter((it): it is Extract<PendingComposerAttachment, { kind: 'image' }> => it.kind === 'image')
+        .reduce((sum, it) => sum + ((it.image.sizeBytes || 0) / (1024 * 1024)), 0);
+      if (totalImageMB > 25 && !(await confirmAsync(`Attached images total ${totalImageMB.toFixed(1)} MB. Continue?`))) {
+        return;
+      }
+      markChatSending(chatId, true);
       try {
-        const imageSizeMB = (imageData.dataUrl.length * 0.75) / (1024 * 1024);
-        if (imageSizeMB > 25 && !(await confirmAsync(`This screenshot is ${imageSizeMB.toFixed(1)} MB. Continue?`))) {
-          return;
+        const imagePayloads = await buildImagePayloads(items, false, stagedTempPaths);
+        const payloads: ComposerAttachmentPayload[] = items.map((it) =>
+          it.kind === 'image'
+            ? imagePayloads.get(it.id)!
+            : { kind: 'file', file_path: it.file.filePath, file_size_bytes: it.file.sizeBytes },
+        );
+        const p2pResult = await sendP2pAttachments(chatId, payloads, text);
+        const p2pErr = checkSendCommandResult(p2pResult, 'P2P send failed');
+        if (p2pErr) {
+          throw new Error(p2pErr);
         }
-        await sendCommand('send_p2p_image', { node_id: activeChatId, image_base64: imageData.dataUrl, filename: imageData.filename, text });
+        clearSubmittedComposer(chatId, items, text);
+        if (Array.isArray(p2pResult?.warnings) && p2pResult.warnings.length) {
+          showToastNotice(`Partially sent: ${p2pResult.warnings.join('; ')}`, 6000);
+        } else {
+          showToastNotice('Sending...', 3000);
+        }
+        autoScroll();
       } catch (error) {
-        fileOfferToastMessage = `Failed to send screenshot: ${error instanceof Error ? error.message : String(error)}`;
-        showFileOfferToast = true;
-        setTimeout(() => (showFileOfferToast = false), 5000);
+        if (isSocketClosedError(error)) {
+          showToastNotice('Connection to backend closed — send outcome is unknown. Check chat history before resending.', 7000);
+        } else if (isCommandTimeoutError(error)) {
+          clearSubmittedComposer(chatId, items, text);
+          showToastNotice('Timed out waiting for confirmation — check chat before resending to avoid duplicates.', 6000);
+        } else {
+          for (const p of stagedTempPaths) await removeTempFile(p);
+          showToastNotice(`Failed to send: ${error instanceof Error ? error.message : String(error)}`, 5000);
+        }
+      } finally {
+        markChatSending(chatId, false);
+        clearFilePreparationForChat(chatId);
       }
     }
   }
@@ -864,7 +1152,7 @@
   async function _sendAIQuery(
     text: string,
     bubbleId: string,
-    attachment?: AgentChatAttachment,
+    attachmentOrList?: AgentChatAttachment | AgentChatAttachment[],
     targetChatId: string = activeChatId,
     targetIsAgentChat: boolean = isAgentChat,
   ): Promise<string | null> {
@@ -892,7 +1180,15 @@
       instruction_set_name: chatInstructionSet(chatMeta),
     };
     if (selectedPeerContexts.size > 0) payload.context_ids = Array.from(selectedPeerContexts);
-    if (attachment) payload.attachment = attachment;
+    if (Array.isArray(attachmentOrList)) {
+      if (attachmentOrList.length === 1 && attachmentOrList[0].kind !== 'image') {
+        payload.attachment = attachmentOrList[0];
+      } else if (attachmentOrList.length > 0) {
+        payload.attachments = attachmentOrList;
+      }
+    } else if (attachmentOrList) {
+      payload.attachment = attachmentOrList;
+    }
 
     // The header's Reasoning control for a chat with no agent behind it. An agent
     // carries its own level in its config and the loop reads it there; this one has
@@ -935,9 +1231,7 @@
     return commandId;
   }
 
-  // A file or a recording for the agent, with the words typed, as one message:
-  // the bubble at once, then the same query a typed message makes, with the
-  // attachment core keeps in the chat's files/ before the agent's turn.
+  // Voice recording sent to a 1:1 agent chat
   async function _sendAgentAttachment(
     text: string, attachment: AgentChatAttachment, sizeBytes: number,
     held: { file?: PendingFile; recording?: VoicePreview },
@@ -967,6 +1261,84 @@
     autoScroll();
   }
 
+  function clearSubmittedComposer(
+    targetChatId: string,
+    sentItems: PendingComposerAttachment[],
+    sentText: string,
+  ) {
+    const sentSet = new Set(sentItems);
+    if (activeChatId === targetChatId) {
+      pendingAttachments = pendingAttachments.filter((it) => !sentSet.has(it));
+      if (pendingAttachments.length === 0 || !hasDescribableImage(pendingAttachments)) {
+        describeForAgents = false;
+      }
+      if (sentText && currentInput.trim() === sentText) {
+        currentInput = '';
+      }
+    }
+    parkedAttachments = clearParkedAttachments(parkedAttachments, targetChatId, sentItems, true);
+    if ((chatDraftInputs.get(targetChatId) ?? '').trim() === sentText) {
+      chatDraftInputs = new Map(chatDraftInputs).set(targetChatId, '');
+    }
+  }
+
+  // Ordered composer attachments (images/files/mixed) sent into a 1:1 agent chat
+  async function _sendAgentAttachments(
+    text: string,
+    agentAtts: AgentChatAttachment[],
+    composerItems: PendingComposerAttachment[],
+    targetChatId: string = activeChatId,
+    targetIsAgentChat: boolean = isAgentChat,
+    stagedTempPaths: string[] = [],
+    describeForAgentsFlag: boolean = false,
+  ) {
+    const chatId = targetChatId;
+    if (activeChatId === chatId) currentInput = '';
+    chatDraftInputs = new Map(chatDraftInputs).set(chatId, '');
+    if (activeChatId === chatId) clearAgentStreaming();
+    const bubbleId = crypto.randomUUID();
+    chatHistories.update(h => {
+      const m = new Map(h);
+      const hist = m.get(chatId) || [];
+      m.set(chatId, [...hist, {
+        id: bubbleId, sender: 'user', text, timestamp: Date.now(),
+        describing: describeForAgentsFlag && hasDescribableImage(composerItems),
+        attachments: agentAtts.map((a, idx) =>
+          bubbleAttachmentFor(
+            a,
+            composerItems[idx]?.kind === 'image'
+              ? composerItems[idx].image.sizeBytes
+              : composerItems[idx]?.kind === 'file'
+                ? composerItems[idx].file.sizeBytes
+                : 0,
+          ),
+        ),
+      }]);
+      return m;
+    });
+    const commandId = await _sendAIQuery(text, bubbleId, agentAtts, chatId, targetIsAgentChat);
+    const send: HeldAgentSend<PendingFile, VoicePreview, PendingComposerAttachment> = {
+      chatId,
+      text,
+      bubbleId,
+      attachments: composerItems,
+      describeForAgents: describeForAgentsFlag,
+      stagedTempPaths,
+    };
+    if (commandId) {
+      heldAgentSends.set(commandId, send);
+      heldSendTimers.arm(
+        commandId,
+        expireHeldAgentSend,
+        confirmTimeoutForAgentSend(describeForAgentsFlag, hasDescribableImage(composerItems)),
+      );
+    } else {
+      for (const p of stagedTempPaths) await removeTempFile(p);
+      restoreRefusedAgentSend(send, 'not connected');
+    }
+    autoScroll();
+  }
+
   // Core refused a send with an attachment (or it never left): the words and the
   // attachment go back to the composer (or the chat's parked slot if switched away),
   // and the bubble that showed them as sending goes, since nothing was recorded.
@@ -977,14 +1349,21 @@
     return get(aiChats).get(chatId)?.name || (chatId === 'local_ai' ? DEFAULT_AI_CHAT_NAME : chatId);
   }
 
-  function restoreRefusedAgentSend(held: HeldAgentSend<PendingFile, VoicePreview>, reason: string) {
+  function restoreRefusedAgentSend(
+    held: HeldAgentSend<PendingFile, VoicePreview, PendingComposerAttachment>,
+    reason: string,
+  ) {
+    for (const p of held.stagedTempPaths ?? []) {
+      void removeTempFile(p);
+    }
     const next = composerAfterRefusal({
-      activeChatId, currentInput, drafts: chatDraftInputs, pendingFile, pendingImage, voicePreview,
-      parked: parkedAttachments,
+      activeChatId, currentInput, drafts: chatDraftInputs, pendingFile: null, pendingImage: null, voicePreview,
+      pendingAttachments, describeForAgents, parked: parkedAttachments,
     }, held);
     currentInput = next.currentInput;
     chatDraftInputs = next.drafts;
-    pendingFile = next.pendingFile;
+    pendingAttachments = next.pendingAttachments;
+    if (next.describeForAgents !== undefined) describeForAgents = next.describeForAgents;
     voicePreview = next.voicePreview;
     parkedAttachments = next.parked;
     unconfirmedUserBubbles.delete(held.bubbleId);
@@ -1000,35 +1379,34 @@
       const lost = held.recording.filePath;
       void removeVoiceTempFile(lost);
     }
-    fileOfferToastMessage = refusalNoticeFor(reason, next.attachmentRestored, !!(held.file || held.recording),
-                                             otherChatName(held.chatId));
+    const hadAny = !!(held.file || held.recording || (held.attachments && held.attachments.length > 0));
+    fileOfferToastMessage = refusalNoticeFor(reason, next.attachmentRestored, hadAny, otherChatName(held.chatId));
     showFileOfferToast = true;
     setTimeout(() => (showFileOfferToast = false), 7000);
   }
 
-  // Core neither confirmed nor refused a held send in time. The words and the
-  // attachment go back and the bubble goes, as on a refusal; the "Thinking..."
-  // placeholder keeps its command id (a late answer still lands in it) but says
-  // what happened, and the chat stops loading. A recording that could not go
-  // back keeps its temp file: core may still be moving it.
-  function expireHeldAgentSend(commandId: string) {
+  // Core neither confirmed nor refused a held send in time, or the socket closed
+  // under it: the composer gets the send back, and a confirmation that still
+  // comes (the backend lived through the close) is reconciled, not doubled.
+  function expireHeldAgentSend(commandId: string, noticeOverride?: string) {
     const held = heldAgentSends.get(commandId);
     if (!held) return;
     heldAgentSends.delete(commandId);
     const { next, restore } = composerAfterTimeout({
-      activeChatId, currentInput, drafts: chatDraftInputs, pendingFile, pendingImage, voicePreview,
-      parked: parkedAttachments,
+      activeChatId, currentInput, drafts: chatDraftInputs, pendingFile: null, pendingImage: null, voicePreview,
+      pendingAttachments, describeForAgents, parked: parkedAttachments,
     }, held);
     unconfirmedAgentSends.set(commandId, restore);
     currentInput = next.currentInput;
     chatDraftInputs = next.drafts;
-    pendingFile = next.pendingFile;
+    pendingAttachments = next.pendingAttachments;
+    if (next.describeForAgents !== undefined) describeForAgents = next.describeForAgents;
     voicePreview = next.voicePreview;
     parkedAttachments = next.parked;
     unconfirmedUserBubbles.delete(held.bubbleId);
     setChatLoading(held.chatId, false);
-    const notice = unconfirmedNoticeFor(AGENT_SEND_CONFIRM_TIMEOUT_MS, next.attachmentRestored, !!(held.file || held.recording),
-                                        otherChatName(held.chatId));
+    const hadAny = !!(held.file || held.recording || (held.attachments && held.attachments.length > 0));
+    const notice = noticeOverride ?? unconfirmedNoticeFor(AGENT_SEND_CONFIRM_TIMEOUT_MS, next.attachmentRestored, hadAny, otherChatName(held.chatId));
     chatHistories.update(h => {
       const hist = h.get(held.chatId);
       if (!hist) return h;
@@ -1043,19 +1421,16 @@
     setTimeout(() => (showFileOfferToast = false), 7000);
   }
 
-  // Core confirmed a send after it had timed out: the record exists. The bubble
-  // comes back (the confirmation then numbers it and gives it the kept copy), the
-  // placeholder thinks again, and the draft given back is taken out while the
-  // person has not touched it (composerAfterLateConfirmation), so nothing is sent twice.
-  function reconcileLateConfirmation(commandId: string, late: UnconfirmedRestore<PendingFile, VoicePreview>) {
+  // Core confirmed a send after it had timed out: remove untouched restore draft/attachments.
+  function reconcileLateConfirmation(commandId: string, late: UnconfirmedRestore<PendingFile, VoicePreview, PendingComposerAttachment>) {
     const { held } = late;
     const next = composerAfterLateConfirmation({
-      activeChatId, currentInput, drafts: chatDraftInputs, pendingFile, pendingImage, voicePreview,
-      parked: parkedAttachments,
+      activeChatId, currentInput, drafts: chatDraftInputs, pendingFile: null, pendingImage: null, voicePreview,
+      pendingAttachments, parked: parkedAttachments,
     }, late);
     currentInput = next.currentInput;
     chatDraftInputs = next.drafts;
-    pendingFile = next.pendingFile;
+    pendingAttachments = next.pendingAttachments;
     voicePreview = next.voicePreview;
     parkedAttachments = next.parked;
     unconfirmedUserBubbles.set(held.bubbleId, commandId);
@@ -1095,6 +1470,23 @@
     untrack(() => restoreRefusedAgentSend(held, message.payload?.message || ''));
   });
 
+  // Socket close while a held agent send (e.g. a long VL pass) awaits its
+  // confirmation: stop waiting now and give the send back as a timeout does, so
+  // a confirmation arriving after the reconnect is reconciled instead of the
+  // person sending it twice. Staged files stay: the backend may still read them.
+  $effect(() => {
+    const status = $connectionStatus;
+    if ((status !== 'disconnected' && status !== 'error') || heldAgentSends.size === 0) return;
+    const commandIds = [...heldAgentSends.keys()];
+    untrack(() => {
+      const unknownText = 'Connection to backend closed — send outcome is unknown. Check chat history before resending.';
+      for (const cmdId of commandIds) {
+        heldSendTimers.settle(cmdId);
+        expireHeldAgentSend(cmdId, unknownText);
+      }
+    });
+  });
+
   async function _sendTelegramMessage(text: string) {
     try {
       const linkedChatId = $telegramLinkedChats.get(activeChatId);
@@ -1105,7 +1497,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // File send
+  // File send & composer attachment list management
   // ---------------------------------------------------------------------------
   async function handleSendFile() {
     const isTauriEnv = typeof window !== 'undefined' && ((window as any).isTauri === true || !!(window as any).__TAURI__);
@@ -1113,78 +1505,47 @@
     if (activeChatId.startsWith('telegram-') && !$telegramLinkedChats.get(activeChatId)) return;
     const pickedFor = activeChatId;
     const { open } = await import('@tauri-apps/plugin-dialog');
-    const filePath = await open({ multiple: false, title: 'Select file to send' });
-    if (!filePath || typeof filePath !== 'string' || activeChatId !== pickedFor) return;
+    const selected = await open({ multiple: true, title: 'Select files to send' });
+    const paths = Array.isArray(selected) ? selected : (typeof selected === 'string' ? [selected] : []);
+    if (paths.length === 0 || activeChatId !== pickedFor) return;
 
-    const picked = pendingFileFrom(filePath, await getLocalFileSize(filePath));
-    if (activeChatId !== pickedFor || isSendingFile) return;
-    const replaced = pendingImage
-      ? { kind: 'image' as const, name: pendingImage.filename }
-      : pendingFile ? { kind: 'file' as const, name: pendingFile.fileName } : null;
-    if (pendingImage) clearPendingImage();
-    pendingFile = picked;
-    if (replaced) showReplacedNotice(replaced, picked.fileName);
-    document.getElementById('message-input')?.focus();
-  }
-
-  function clearPendingFile() { if (!isSendingFile) pendingFile = null; }
-
-  function showReplacedNotice(replaced: { kind: 'image' | 'file'; name: string }, byName: string) {
-    fileOfferToastMessage = replacedAttachmentNotice(replaced, byName);
-    showFileOfferToast = true;
-    setTimeout(() => (showFileOfferToast = false), 5000);
-  }
-
-  // The picked file and the words typed with it, one message. The chip and the
-  // words stay until core has the file, so a failed send can be sent again; the
-  // chip shows the preparation (hashing) meanwhile.
-  async function _sendFileMessage() {
-    if (!pendingFile || isSendingFile) return;
-    const file = pendingFile;
-    const chatId = activeChatId;
-    const text = currentInput.trim();
-    if (agentTakesAttachments) {
-      // Core copies it into the chat's files/ and the agent reads where it is kept.
-      // A refusal puts the chip and the words back (restoreRefusedAgentSend).
-      const sendIsAgentChat = isAgentChat;
-      pendingFile = null;
-      await _sendAgentAttachment(text, pickedFileAttachment(file.filePath), file.sizeBytes, { file }, chatId, sendIsAgentChat);
+    const pickedItems = await Promise.all(
+      paths.map(async (p) => pendingFileAttachment(pendingFileFrom(p, await getLocalFileSize(p)))),
+    );
+    if (sendingChats.has(pickedFor)) {
+      if (activeChatId === pickedFor) {
+        showToastNotice('Cannot add files while another upload is preparing.', 4000);
+      }
       return;
     }
-    isSendingFile = true;
-    try {
-      let groupResult: any = null;
-      if (chatId.startsWith('group-')) {
-        groupResult = await sendGroupFile(chatId, file.filePath, text);
-        if (groupResult?.status === 'error') throw new Error(groupResult.message || 'the group send failed');
-      } else {
-        // One-to-one, and a Telegram-linked chat through the same command as before
-        await sendFile(chatId, file.filePath, text);
+    if (activeChatId === pickedFor) {
+      const appended = appendComposerAttachments(pendingAttachments, pickedItems, MAX_COMPOSER_ATTACHMENTS);
+      pendingAttachments = appended.items;
+      if (appended.truncated > 0) {
+        showToastNotice(composerCapNotice(MAX_COMPOSER_ATTACHMENTS, appended.truncated), 5000);
       }
-      // Sent. The person may have moved to another chat meanwhile: only this
-      // chat's chip and words belong to the message.
-      if (pendingFile === file) pendingFile = null;
-      parkedAttachments = clearParkedFile(parkedAttachments, chatId, file);
-      chatDraftInputs = new Map(chatDraftInputs).set(chatId, '');
-      if (activeChatId === chatId && currentInput.trim() === text) currentInput = '';
-      if (!(groupResult && reportNotOffered(chatId, groupResult))) {
-        // A group file offered to nobody is kept here, not "sending".
-        const keptOnly = savedOnlyHereNotice(groupResult, (id) => peerDisplayNames.get(id));
-        fileOfferToastMessage = keptOnly ?? 'Sending...';
-        showFileOfferToast = true;
-        setTimeout(() => (showFileOfferToast = false), keptOnly ? 5000 : 3000);
+      document.getElementById('message-input')?.focus();
+    } else {
+      const parkedRes = parkAttachmentsInChat(parkedAttachments, pickedFor, pickedItems, MAX_COMPOSER_ATTACHMENTS);
+      parkedAttachments = parkedRes.parked;
+      if (parkedRes.truncated > 0) {
+        showToastNotice(composerCapNotice(MAX_COMPOSER_ATTACHMENTS, parkedRes.truncated), 5000);
       }
-      autoScroll();
-    } catch (error) {
-      fileOfferToastMessage = `Failed to send: ${error instanceof Error ? error.message : String(error)}`;
-      showFileOfferToast = true;
-      setTimeout(() => (showFileOfferToast = false), 5000);
-    } finally {
-      isSendingFile = false;
-      filePreparationStarted.set(null);
-      filePreparationProgress.set(null);
-      filePreparationCompleted.set(null);
     }
+  }
+
+  function removePendingAttachment(id: string) {
+    if (isSendingFile) return;
+    pendingAttachments = removeComposerAttachment(pendingAttachments, id);
+    if (!hasDescribableImage(pendingAttachments)) {
+      describeForAgents = false;
+    }
+  }
+
+  function clearAllPendingAttachments() {
+    if (isSendingFile) return;
+    pendingAttachments = [];
+    describeForAgents = false;
   }
 
   async function handleAcceptFile(remember: boolean = false) {
@@ -1233,16 +1594,37 @@
   // ---------------------------------------------------------------------------
   // Paste (images)
   // ---------------------------------------------------------------------------
-  function clearPendingImage() { pendingImage = null; describeForAgents = false; }
+  function readBlobAsDataUrl(blob: Blob): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (ev) => resolve((ev.target?.result as string) || '');
+      reader.onerror = () => reject(reader.error ?? new Error('Failed to read pasted image'));
+      reader.readAsDataURL(blob);
+    });
+  }
 
-  // A pasted image takes the composer's one attachment place; a file waiting
-  // there is dropped, and the toast says so.
-  function setPendingImage(image: { dataUrl: string; filename: string; sizeBytes: number }) {
-    if (isSendingFile) return;  // the file being sent keeps its place until core has it
-    const replaced = pendingFile;
-    pendingFile = null;
-    pendingImage = image;
-    if (replaced) showReplacedNotice({ kind: 'file', name: replaced.fileName }, image.filename);
+  function addPastedImages(
+    pasteChatId: string,
+    newItems: PendingComposerAttachment[],
+  ) {
+    if (newItems.length === 0) return;
+    if (activeChatId === pasteChatId) {
+      if (isSendingFile) {
+        showToastNotice('Cannot add pasted images while another upload is preparing.', 4000);
+        return;
+      }
+      const appended = appendComposerAttachments(pendingAttachments, newItems, MAX_COMPOSER_ATTACHMENTS);
+      pendingAttachments = appended.items;
+      if (appended.truncated > 0) {
+        showToastNotice(composerCapNotice(MAX_COMPOSER_ATTACHMENTS, appended.truncated), 5000);
+      }
+    } else if (!sendingChats.has(pasteChatId)) {
+      const parkedRes = parkAttachmentsInChat(parkedAttachments, pasteChatId, newItems, MAX_COMPOSER_ATTACHMENTS);
+      parkedAttachments = parkedRes.parked;
+      if (parkedRes.truncated > 0) {
+        showToastNotice(composerCapNotice(MAX_COMPOSER_ATTACHMENTS, parkedRes.truncated), 5000);
+      }
+    }
   }
 
   async function handlePaste(e: ClipboardEvent) {
@@ -1250,50 +1632,43 @@
     if (!items) return;
     const pasteChatId = activeChatId;
 
+    const imageBlobs: Array<{ blob: Blob; ext: string }> = [];
     for (const item of items) {
       if (item.type.startsWith('image/')) {
-        e.preventDefault();
         const blob = item.getAsFile();
-        if (!blob) continue;
-        const reader = new FileReader();
-        reader.onload = (ev) => {
-          const dataUrl = ev.target?.result as string;
-          const img = { dataUrl, filename: `paste_${Date.now()}.${item.type.split('/')[1] || 'png'}`, sizeBytes: blob.size };
-          if (activeChatId === pasteChatId) {
-            setPendingImage(img);
-          } else if (!isSendingFile) {
-            parkedAttachments = parkImageInChat(parkedAttachments, pasteChatId, img);
-          }
-        };
-        reader.readAsDataURL(blob);
-        return;
+        if (blob) {
+          imageBlobs.push({ blob, ext: item.type.split('/')[1] || 'png' });
+        }
       }
     }
 
-    // Fallback: navigator.clipboard API
-    try {
-      const clipItems = await navigator.clipboard.read();
-      for (const clipItem of clipItems) {
-        for (const type of clipItem.types) {
-          if (type.startsWith('image/')) {
-            e.preventDefault();
-            const blob = await clipItem.getType(type);
-            const reader = new FileReader();
-            reader.onload = (ev) => {
-              const dataUrl = ev.target?.result as string;
-              const img = { dataUrl, filename: `paste_${Date.now()}.${type.split('/')[1] || 'png'}`, sizeBytes: blob.size };
-              if (activeChatId === pasteChatId) {
-                setPendingImage(img);
-              } else if (!isSendingFile) {
-                parkedAttachments = parkImageInChat(parkedAttachments, pasteChatId, img);
-              }
-            };
-            reader.readAsDataURL(blob);
-            return;
+    if (imageBlobs.length === 0) {
+      // Fallback: navigator.clipboard API
+      try {
+        const clipItems = await navigator.clipboard.read();
+        for (const clipItem of clipItems) {
+          for (const type of clipItem.types) {
+            if (type.startsWith('image/')) {
+              const blob = await clipItem.getType(type);
+              imageBlobs.push({ blob, ext: type.split('/')[1] || 'png' });
+            }
           }
         }
-      }
-    } catch { /* not supported or denied */ }
+      } catch { /* not supported or denied */ }
+    }
+
+    if (imageBlobs.length === 0) return;
+    e.preventDefault();
+
+    const stamp = Date.now();
+    const prepared = await Promise.all(
+      imageBlobs.map(async ({ blob, ext }, idx) => {
+        const dataUrl = await readBlobAsDataUrl(blob);
+        const filename = imageBlobs.length === 1 ? `paste_${stamp}.${ext}` : `paste_${stamp}_${idx}.${ext}`;
+        return pendingImageAttachment({ dataUrl, filename, sizeBytes: blob.size });
+      }),
+    );
+    addPastedImages(pasteChatId, prepared);
   }
 
   // ---------------------------------------------------------------------------
@@ -1348,7 +1723,8 @@
           let result: any;
           try {
             result = await sendGroupFile(chatId, recorded, text);
-            if (result?.status === 'error') throw new Error(result.message || 'the group send failed');
+            const err = checkSendCommandResult(result, 'the group send failed');
+            if (err) throw new Error(err);
           } catch (error) {
             const back = restoreVoicePreviewToChat(
               { activeChatId, voicePreview, parked: parkedAttachments },
@@ -1592,8 +1968,9 @@
   {/if}
 
   <FileTransferUI
-    pendingImage={pendingImage}
-    onClearPendingImage={clearPendingImage}
+    pendingAttachments={pendingAttachments}
+    onRemovePendingAttachment={removePendingAttachment}
+    onClearAllPendingAttachments={clearAllPendingAttachments}
     isGroupChat={activeChatId?.startsWith('group-')}
     describeForAgents={describeForAgents}
     voicePreview={voicePreview}
@@ -1613,11 +1990,9 @@
     groupNameOf={(id) => $groupChats.get(id)?.name}
     onAcceptFile={handleAcceptFile}
     onRejectFile={handleRejectFile}
-    pendingFile={pendingFile}
-    onClearPendingFile={clearPendingFile}
     isSendingFile={isSendingFile}
-    filePreparationProgress={$filePreparationProgress}
-    filePreparationCompleted={$filePreparationCompleted}
+    filePreparationProgress={$filePreparationByChat.get(activeChatId)?.progress ?? null}
+    filePreparationCompleted={$filePreparationByChat.get(activeChatId)?.completed ?? null}
     onToggleDescribeForAgents={(v) => describeForAgents = v}
     activeFileTransfers={$activeFileTransfers}
     onCancelTransfer={handleCancelTransfer}
@@ -1673,7 +2048,7 @@
       bind:value={currentInput}
       placeholder={
         isContextWindowFull ? 'Context window full - Delete text or end session to continue' :
-        ($connectionStatus === 'connected' ? (pendingImage || pendingFile ? 'Add a caption (optional)...' : 'Type a message or paste an image... (Enter to send, Shift+Enter for new line)') : 'Connect to Core Service first...')
+        ($connectionStatus === 'connected' ? (pendingAttachments.length > 0 ? 'Add a caption (optional)...' : 'Type a message or paste an image... (Enter to send, Shift+Enter for new line)') : 'Connect to Core Service first...')
       }
       disabled={$connectionStatus !== 'connected' || isLoading || (activeChatId.startsWith('agent_') && isSleeping)}
       oninput={(e) => { groupPanelRef?.handleMentionInput(e); }}
@@ -1684,7 +2059,7 @@
         }
         if (e.key === 'Enter' && !e.shiftKey) {
           e.preventDefault();
-          if ((isPeerConnected || isTelegramChat || activeChatId === 'local_ai' || activeChatId.startsWith('ai_') || activeChatId.startsWith('agent_') || activeChatId === 'default') && !isSendingFile && composerHasContent(currentInput, !!(pendingImage || pendingFile))) {
+          if ((isPeerConnected || isTelegramChat || activeChatId === 'local_ai' || activeChatId.startsWith('ai_') || activeChatId.startsWith('agent_') || activeChatId === 'default') && !isSendingFile && composerHasContent(currentInput, pendingAttachments.length > 0)) {
             handleSendMessage(e);
           }
         }
@@ -1709,7 +2084,7 @@
     <button
       class="send-button"
       onclick={(e) => handleSendMessage(e)}
-      disabled={$connectionStatus !== 'connected' || isLoading || isSendingFile || !composerHasContent(currentInput, !!(pendingImage || pendingFile)) || isContextWindowFull || (!isPeerConnected && !isTelegramChat && activeChatId !== 'local_ai' && !activeChatId.startsWith('ai_') && !activeChatId.startsWith('agent_') && activeChatId !== 'default')}
+      disabled={$connectionStatus !== 'connected' || isLoading || isSendingFile || !composerHasContent(currentInput, pendingAttachments.length > 0) || isContextWindowFull || (!isPeerConnected && !isTelegramChat && activeChatId !== 'local_ai' && !activeChatId.startsWith('ai_') && !activeChatId.startsWith('agent_') && activeChatId !== 'default')}
       title={!isPeerConnected && !isTelegramChat && activeChatId !== 'local_ai' && !activeChatId.startsWith('ai_') && !activeChatId.startsWith('agent_') && activeChatId !== 'default' ? 'Peer disconnected' : ''}
     >
       {#if isLoading || isSendingFile}Sending...{:else}Send{/if}

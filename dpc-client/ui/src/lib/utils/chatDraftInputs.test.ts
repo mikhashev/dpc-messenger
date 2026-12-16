@@ -8,6 +8,7 @@ import { describe, it, expect } from 'vitest';
 import chatPanelSrc from '../panels/ChatPanel.svelte?raw';
 import {
     appendToChatDraft,
+    clearParkedAttachments,
     clearParkedFile,
     clearParkedVoicePreview,
     collectParkedVoicePreviews,
@@ -292,5 +293,67 @@ describe('switchChatAttachments', () => {
         const transcribeStart = chatPanelSrc.indexOf('async function handleTranscribeVoiceMessage');
         const transcribeBlock = chatPanelSrc.slice(transcribeStart, transcribeStart + 400);
         expect(transcribeBlock).toContain('parks voicePreview');
+    });
+
+    it('switches chats with 2 screenshots + 1 file + describeForAgents intact in order', () => {
+        const shot1 = { id: 'i1', kind: 'image' as const };
+        const shot2 = { id: 'i2', kind: 'image' as const };
+        const doc = { id: 'f1', kind: 'file' as const };
+        const s1 = switchChatAttachments(
+            {
+                parked: new Map(),
+                pendingImage: null,
+                describeForAgents: true,
+                pendingFile: null,
+                voicePreview: null,
+                pendingAttachments: [shot1, shot2, doc],
+            },
+            A,
+            B,
+        );
+        expect(s1.pendingAttachments).toEqual([]);
+        expect(s1.describeForAgents).toBe(false);
+        expect(s1.parked.get(A)?.pendingAttachments).toEqual([shot1, shot2, doc]);
+
+        const s2 = switchChatAttachments(s1, B, A);
+        expect(s2.pendingAttachments).toEqual([shot1, shot2, doc]);
+        expect(s2.describeForAgents).toBe(true);
+    });
+
+    it('clearParkedAttachments with resetDescribe clears parked describeForAgents once no image remains', () => {
+        const shot = { id: 'i1', kind: 'image' as const };
+        const doc = { id: 'f1', kind: 'file' as const };
+        const parked = new Map([[A, {
+            pendingImage: null,
+            describeForAgents: true,
+            pendingFile: null,
+            voicePreview: null,
+            pendingAttachments: [shot, doc],
+        }]]);
+
+        const emptied = clearParkedAttachments(parked, A, [shot, doc], true);
+        expect(emptied.has(A)).toBe(false);
+
+        const docOnlyLeft = clearParkedAttachments(parked, A, [shot], true);
+        expect(docOnlyLeft.get(A)?.pendingAttachments).toEqual([doc]);
+        expect(docOnlyLeft.get(A)?.describeForAgents).toBe(false);
+
+        const imgLeft = clearParkedAttachments(parked, A, [doc], true);
+        expect(imgLeft.get(A)?.pendingAttachments).toEqual([shot]);
+        expect(imgLeft.get(A)?.describeForAgents).toBe(true);
+
+        // PendingFile using .fileName with image extension (.png) is also recognized as describable
+        const pngFile = { id: 'f-png', kind: 'file' as const, file: { fileName: 'chart.png', filePath: 'chart.png', sizeBytes: 120 } };
+        const parkedWithPng = new Map([[A, {
+            pendingImage: null,
+            describeForAgents: true,
+            pendingFile: null,
+            voicePreview: null,
+            pendingAttachments: [pngFile, doc],
+        }]]);
+        const afterDocRemoved = clearParkedAttachments(parkedWithPng, A, [doc], true);
+        expect(afterDocRemoved.get(A)?.describeForAgents).toBe(true);
+        const afterPngRemoved = clearParkedAttachments(parkedWithPng, A, [pngFile], true);
+        expect(afterPngRemoved.get(A)?.describeForAgents).toBe(false);
     });
 });

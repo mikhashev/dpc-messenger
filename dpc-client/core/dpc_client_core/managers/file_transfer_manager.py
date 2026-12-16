@@ -52,6 +52,7 @@ Privacy:
 """
 
 import asyncio
+import contextlib
 import logging
 import hashlib
 import os
@@ -127,6 +128,64 @@ RECEIVE_ERROR_REASON = "receive_error"
 # same identity: received, still receiving, or sent it itself. The sender takes
 # it as a quiet success. Mike's word, 2026-10-25.
 ALREADY_RECEIVED_REASON = "already_received"
+INVALID_BUNDLE_REASON = "invalid_bundle"
+MAX_BUNDLE_ATTACHMENTS = 10
+MAX_VL_DESCRIPTION_CHARS = 4000
+MAX_VL_ERROR_CHARS = 300
+VL_ERROR_CATEGORIES = frozenset({"card_busy", "no_vision_provider", "engine_refused", "empty", "failed"})
+
+
+def sanitize_peer_vl_error(value: Any) -> Optional[str]:
+    """Return `value` only when it is a known fixed VL error category; drop arbitrary strings."""
+    if isinstance(value, str) and value in VL_ERROR_CATEGORIES:
+        return value
+    return None
+
+
+def verified_vision_result(transfer: Any) -> Optional[Dict[str, Any]]:
+    """The author's signed description of a received group image, or None.
+
+    Only a description signed for this very file counts: its message id,
+    author, hash and name must be those of the file's own verified
+    `file_description`, and its signature must verify against that author's
+    certificate. An unsigned `vision_result`, a relay's edit or a description
+    moved from another image is never shown or handed to agents as the
+    author's.
+    """
+    from ..signing import FILE_VERIFIED, VISION_DESCRIPTION_FIELDS, vision_description_verdict
+
+    meta = getattr(transfer, "image_metadata", None) or {}
+    signed = meta.get("vision_signed") if isinstance(meta, dict) else None
+    fd = getattr(transfer, "file_description", None)
+    if not (getattr(transfer, "group_id", None) and getattr(transfer, "file_verdict", None) == FILE_VERIFIED
+            and isinstance(fd, dict) and isinstance(signed, dict)
+            and all(key in signed for key in VISION_DESCRIPTION_FIELDS)):
+        return None
+    signed = {key: signed[key] for key in VISION_DESCRIPTION_FIELDS}
+    verdict = vision_description_verdict(
+        signed, transfer.group_id, message_id=fd.get("message_id"),
+        sender_node_id=fd.get("sender_node_id"), hash=fd.get("hash"), filename=fd.get("filename"),
+    )
+    return signed if verdict == FILE_VERIFIED else None
+
+
+def apply_received_vision(attachment: Dict[str, Any], transfer: Any) -> None:
+    """Put on a received attachment what may be shown of its description: a verified signed
+    description, or a known failure category; nothing a peer wrote unsigned."""
+    signed = verified_vision_result(transfer)
+    if signed:
+        attachment["vision_analyzed"] = True
+        attachment["vision_result"] = signed["vision_result"]
+        attachment["vision_verified"] = True
+        attachment["vision_signed"] = signed
+        return
+    meta = getattr(transfer, "image_metadata", None) or {}
+    ve_code = sanitize_peer_vl_error(meta.get("vision_error")) if isinstance(meta, dict) else None
+    if ve_code:
+        attachment["vision_analyzed"] = False
+        attachment["vision_error"] = ve_code
+
+
 # FILE_CANCEL reason for an offer whose author-signed `file_description`
 # (ADR-047 phase 1, specs/dptp_v1.md §4.4) does not hold: the signature fails
 # (another signer, another chat, an altered field) or the offer's name, size,
@@ -349,17 +408,22 @@ def group_file_ui_key(group_id: str, filename: str) -> str:
 
 
 def group_file_keys(group_id: str, message_id: Optional[str],
-                    file_hash: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+                    file_hash: Optional[str],
+                    bundle_message_id: Optional[str] = None,
+                    attachment_index: Optional[int] = None) -> Tuple[Optional[str], Optional[str]]:
     """The identity of one group file, as `(by message_id, by hash)`.
 
     A group file keeps the author's `message_id` across every relay, as a
     GROUP_TEXT does; it is how a member knows a copy it is offered is one it
-    already has. An offer from a peer that predates the field carries none, and
-    then the group and the file's hash stand in. That fallback costs one thing:
-    such a peer sending the same bytes to the group twice in one session gets
-    its second copy refused here as `already_received`.
+    already has. When several files travel in one message (`bundle_message_id`),
+    their key includes `attachment_index` so attachments 1..N do not collide as
+    `already_received`. An offer from a peer that predates the field carries none,
+    and then the group and the file's hash stand in.
     """
-    by_id = f"group_file:{group_id}:{message_id}" if message_id else None
+    if bundle_message_id and attachment_index is not None:
+        by_id = f"group_file:{group_id}:{bundle_message_id}:{attachment_index}"
+    else:
+        by_id = f"group_file:{group_id}:{message_id}" if message_id else None
     by_hash = (f"group_file_hash:{group_id}:{file_hash}"
                if file_hash and file_hash != "none" else None)
     return by_id, by_hash
@@ -470,6 +534,11 @@ class FileTransfer:
     # the offer's claim, unsigned, and never decide who the file is credited to.
     sender_node_id: Optional[str] = None
     message_id: Optional[str] = None
+    # Multi-attachment bundle identity: shared message_id + position across N attachments
+    # in one message (for both group and P2P 1:1 transfers).
+    bundle_message_id: Optional[str] = None
+    attachment_index: Optional[int] = None
+    attachment_count: Optional[int] = None
     # An upload that passes on a group file this node received, never on the wire:
     # its completion is nobody's message here.
     group_relay: bool = False
@@ -733,6 +802,7 @@ class FileTransferManager:
         self._certificates_asked: Dict[tuple, float] = {}
         self._certificate_arrivals: Dict[str, Tuple[asyncio.Event, float]] = {}
         self._stray_chunk_ids: Dict[str, float] = {}  # transfer_id -> when first met
+        self._bundle_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
         # FILE_REQUEST, both sides: files this node asked its peers for, and the
         # answers it gives when asked.
         from .file_request import FileRequests
@@ -911,9 +981,11 @@ class FileTransferManager:
     async def _hash_in_executor(
         self, file_path: Path, phase: str, with_sha256: bool, with_chunk_crcs: bool,
         chunk_size: Optional[int] = None, description_chunk_size: Optional[int] = None,
+        conversation_id: Optional[str] = None,
     ):
         """Run `hash_file_in_one_pass` in the thread pool, relaying throttled progress to the UI."""
         loop = asyncio.get_running_loop()
+        extra_conv = {"conversation_id": conversation_id} if conversation_id else {}
 
         def _relay_progress(bytes_done: int, total_size: int):
             percent = 100 if total_size <= 0 else min(int(bytes_done * 100 / total_size), 100)
@@ -921,7 +993,8 @@ class FileTransferManager:
             asyncio.run_coroutine_threadsafe(
                 self._emit_preparation_progress(
                     file_path.name, phase, percent,
-                    bytes_processed=bytes_done, total_bytes=total_size
+                    bytes_processed=bytes_done, total_bytes=total_size,
+                    **extra_conv,
                 ),
                 loop
             )
@@ -950,7 +1023,8 @@ class FileTransferManager:
     async def compute_file_fingerprint(self, file_path: Path,
                                        with_sha256: Optional[bool] = None,
                                        chunk_size: Optional[int] = None,
-                                       description_chunk_size: Optional[int] = None):
+                                       description_chunk_size: Optional[int] = None,
+                                       conversation_id: Optional[str] = None):
         """
         Compute (file hash, per-chunk CRC32 list) of a file to send, in ONE read of the file.
 
@@ -968,11 +1042,13 @@ class FileTransferManager:
         if with_sha256 is None:
             with_sha256 = self.verify_hash
         file_size = file_path.stat().st_size
+        conv_fields = {"conversation_id": conversation_id} if conversation_id else {}
         if self.local_api:
             await self.local_api.broadcast_event("file_preparation_started", {
                 "filename": file_path.name,
                 "size_bytes": file_size,
-                "size_mb": round(file_size / (1024 * 1024), 2)
+                "size_mb": round(file_size / (1024 * 1024), 2),
+                **conv_fields,
             })
 
         # With the SHA-256 on, the one pass is reported as "hashing_file"; without it only the
@@ -984,6 +1060,7 @@ class FileTransferManager:
             with_chunk_crcs=True,
             chunk_size=chunk_size,
             description_chunk_size=description_chunk_size,
+            conversation_id=conversation_id,
         )
         file_hash, chunk_hashes = hashed[0], hashed[1]
         if file_hash is None:
@@ -993,7 +1070,8 @@ class FileTransferManager:
             await self.local_api.broadcast_event("file_preparation_completed", {
                 "filename": file_path.name,
                 "hash": file_hash,
-                "total_chunks": len(chunk_hashes)
+                "total_chunks": len(chunk_hashes),
+                **conv_fields,
             })
         if description_chunk_size:
             return file_hash, chunk_hashes, hashed[2]
@@ -1018,6 +1096,9 @@ class FileTransferManager:
         chunk_size: Optional[int] = None,
         file_description: Optional[Dict[str, Any]] = None,
         sign_description: bool = False,
+        bundle_message_id: Optional[str] = None,
+        attachment_index: Optional[int] = None,
+        attachment_count: Optional[int] = None,
     ) -> str:
         """
         Initiate file transfer to peer.
@@ -1127,7 +1208,8 @@ class FileTransferManager:
             # whose description is signed here, which also needs the chunks_hash.
             fingerprint = await self.compute_file_fingerprint(
                 file_path, with_sha256=self.verify_hash or bool(request_id) or signs_here,
-                chunk_size=chunk_size, description_chunk_size=slice_size if signs_here else None)
+                chunk_size=chunk_size, description_chunk_size=slice_size if signs_here else None,
+                conversation_id=group_id or node_id)
             file_hash, chunk_hashes = fingerprint[0], fingerprint[1]
             if signs_here:
                 chunks_hash = fingerprint[2]
@@ -1142,7 +1224,7 @@ class FileTransferManager:
             from ..signing import sign_file_description
             me = self.p2p_manager.node_id
             name = filename or file_path.name
-            message_id = hashlib.sha256(
+            message_id = bundle_message_id or hashlib.sha256(
                 f"{me}:file-send:{node_id}:{name}:{int(time.time() * 1000)}".encode()
             ).hexdigest()[:16]
             description = wire_file_description(sign_file_description(
@@ -1191,15 +1273,23 @@ class FileTransferManager:
             text=text or None,
             request_id=request_id or None,
             file_description=description,
+            bundle_message_id=bundle_message_id,
+            attachment_index=attachment_index,
+            attachment_count=attachment_count,
         )
-        if group_id and message_id:
-            transfer.message_id = message_id
+        if group_id and (message_id or bundle_message_id):
+            transfer.message_id = message_id or bundle_message_id
             transfer.sender_node_id = sender_node_id or self.p2p_manager.node_id
+        elif bundle_message_id:
+            transfer.message_id = bundle_message_id
         transfer.save_to_disk = self._saves_to_disk(transfer)
         self.active_transfers[transfer_id] = transfer
         if group_id:
             # Before the offer leaves: a copy relayed back here is then refused.
-            self._remember_group_file(group_id, transfer.message_id, file_hash)
+            self._remember_group_file(
+                group_id, transfer.message_id, file_hash,
+                bundle_message_id=bundle_message_id, attachment_index=attachment_index,
+            )
 
         # Send FILE_OFFER (with optional image_metadata for v0.12.0+ or voice_metadata for v0.13.0+)
         payload = {
@@ -1228,16 +1318,34 @@ class FileTransferManager:
         if transfer.request_id:
             payload["request_id"] = transfer.request_id
 
-        # Add group_id if provided (v0.19.0+: Group file transfers)
+        # For multi-attachment group bundles, omit legacy message_id and file_description ONLY
+        # for older peers without `file_bundles` capability so they fall back to group_id + hash
+        # instead of refusing 1..N-1 as `already_received`. New peers get signed descriptions on all items.
+        omit_legacy_id = bool(
+            group_id
+            and bundle_message_id
+            and attachment_count
+            and attachment_count > 1
+            and attachment_index is not None
+            and attachment_index >= 1
+            and not self._peer_supports_bundles(node_id)
+        )
         if group_id:
             payload["group_id"] = group_id
-            if transfer.message_id:
+            if transfer.message_id and not omit_legacy_id:
                 payload["message_id"] = transfer.message_id
+            if transfer.sender_node_id:
                 payload["sender_node_id"] = transfer.sender_node_id
+        if bundle_message_id:
+            payload["bundle_message_id"] = bundle_message_id
+            if attachment_index is not None:
+                payload["attachment_index"] = attachment_index
+            if attachment_count is not None:
+                payload["attachment_count"] = attachment_count
 
         # The author's signed description, as signed (ADR-047 phase 1); a
         # receiver that predates it ignores it
-        if description is not None:
+        if description is not None and not omit_legacy_id:
             payload["file_description"] = description
 
         await self.p2p_manager.send_message_to_peer(node_id, {
@@ -1248,6 +1356,46 @@ class FileTransferManager:
         logger.info(f"File transfer initiated: {file_path.name} ({file_size} bytes) to {node_id}")
         self._start_answer_timer(transfer, UNANSWERED_UPLOAD_RELEASE_S, self._release_unanswered_upload)
         return transfer_id
+
+    @contextlib.asynccontextmanager
+    async def _bundle_lock(self, monitor_key: str, bundle_id: str):
+        """Per-(conversation, bundle_id) lock serializing concurrent completion merges (pruned on release)."""
+        locks = getattr(self, "_bundle_locks", None)
+        refs = getattr(self, "_bundle_lock_refs", None)
+        if locks is None:
+            locks = {}
+            self._bundle_locks = locks
+        if refs is None:
+            refs = {}
+            self._bundle_lock_refs = refs
+        key = (monitor_key, bundle_id)
+        lock = locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[key] = lock
+        refs[key] = refs.get(key, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = refs.get(key, 1) - 1
+            if remaining <= 0:
+                refs.pop(key, None)
+                locks.pop(key, None)
+            else:
+                refs[key] = remaining
+
+    def _peer_supports_bundles(self, node_id: str) -> bool:
+        """Whether `node_id` advertised `file_bundles` in HELLO / HELLO_ACK (DPTP 1.22)."""
+        peers = getattr(self.p2p_manager, "peers", None)
+        if isinstance(peers, dict):
+            peer = peers.get(node_id)
+            if peer is not None and getattr(peer, "supports_file_bundles", False):
+                return True
+        meta = getattr(self.service, "peer_metadata", None)
+        if isinstance(meta, dict) and (meta.get(node_id) or {}).get("file_bundles"):
+            return True
+        return False
 
     def peer_label(self, node_id: str) -> Optional[str]:
         """The name this node knows `node_id` by, if it has one."""
@@ -1271,31 +1419,43 @@ class FileTransferManager:
     _MAX_GROUP_FILES_HELD = 10000
 
     def _remember_group_file(self, group_id: str, message_id: Optional[str],
-                             file_hash: Optional[str]) -> None:
+                             file_hash: Optional[str],
+                             bundle_message_id: Optional[str] = None,
+                             attachment_index: Optional[int] = None) -> None:
         """Note that this node has this group file, under both of its keys.
 
         Both, so a copy that lost its `message_id` on the way (an older relay)
         is still known by its hash.
         """
-        for key in group_file_keys(group_id, message_id, file_hash):
+        for key in group_file_keys(group_id, message_id, file_hash,
+                                   bundle_message_id=bundle_message_id,
+                                   attachment_index=attachment_index):
             if key:
                 self._group_files_held[key] = None
+        if bundle_message_id and attachment_index == 0 and message_id:
+            self._group_files_held[f"group_file:{group_id}:{message_id}"] = None
         if len(self._group_files_held) > self._MAX_GROUP_FILES_HELD:
             for key in list(self._group_files_held)[:self._MAX_GROUP_FILES_HELD // 2]:
                 del self._group_files_held[key]
 
     @staticmethod
-    def _offer_key(group_id: str, message_id: Optional[str], file_hash: Optional[str]) -> Optional[str]:
+    def _offer_key(group_id: str, message_id: Optional[str], file_hash: Optional[str],
+                   bundle_message_id: Optional[str] = None,
+                   attachment_index: Optional[int] = None) -> Optional[str]:
         """The key an offer is judged by: its message_id when it has one, else its hash.
 
         Not both: a member who sends the same bytes again sends a new message,
         and a hash match must not swallow it.
         """
-        by_id, by_hash = group_file_keys(group_id, message_id, file_hash)
+        by_id, by_hash = group_file_keys(group_id, message_id, file_hash,
+                                         bundle_message_id=bundle_message_id,
+                                         attachment_index=attachment_index)
         return by_id or by_hash
 
     def holds_group_file(self, group_id: str, message_id: Optional[str],
-                         sender_node_id: Optional[str], file_hash: Optional[str]) -> bool:
+                         sender_node_id: Optional[str], file_hash: Optional[str],
+                         bundle_message_id: Optional[str] = None,
+                         attachment_index: Optional[int] = None) -> bool:
         """Whether a group file offer is one this node already has.
 
         True when this node wrote it, sent or received it under the same key,
@@ -1304,14 +1464,18 @@ class FileTransferManager:
         """
         if sender_node_id and sender_node_id == self.p2p_manager.node_id:
             return True
-        key = self._offer_key(group_id, message_id, file_hash)
+        key = self._offer_key(group_id, message_id, file_hash,
+                              bundle_message_id=bundle_message_id,
+                              attachment_index=attachment_index)
         if not key:
             return False
         if key in self._group_files_held:
             return True
         for t in self.active_transfers.values():
             if (t.direction == "download" and t.group_id == group_id
-                    and key in group_file_keys(t.group_id, t.message_id, t.hash)):
+                    and key in group_file_keys(t.group_id, t.message_id, t.hash,
+                                               bundle_message_id=t.bundle_message_id,
+                                               attachment_index=t.attachment_index)):
                 return True
         return False
 
@@ -1713,8 +1877,12 @@ class FileTransferManager:
 
     @staticmethod
     def _is_screenshot(transfer: FileTransfer) -> bool:
-        return bool(transfer.mime_type and transfer.mime_type.startswith("image/")
-                    and transfer.image_metadata is not None)
+        return bool(
+            transfer.mime_type
+            and transfer.mime_type.startswith("image/")
+            and transfer.image_metadata is not None
+            and transfer.image_metadata.get("source") != "file"
+        )
 
     def _saves_to_disk(self, transfer: FileTransfer) -> bool:
         """False for a screenshot when the owner turned save_screenshots_to_disk off.
@@ -2264,8 +2432,12 @@ class FileTransferManager:
         self._stop_stall_watch(transfer)
         tid = transfer.transfer_id
 
-        is_image = (transfer.mime_type and transfer.mime_type.startswith("image/")
-                   and transfer.image_metadata is not None)
+        is_image = (
+            transfer.mime_type
+            and transfer.mime_type.startswith("image/")
+            and transfer.image_metadata is not None
+            and transfer.image_metadata.get("source") != "file"
+        )
         # Assigned here rather than inside the `if self.local_api:` block below,
         # where it used to live: the transcription branch at the end of this
         # method reads it unconditionally, so a manager without a local API
@@ -2397,7 +2569,11 @@ class FileTransferManager:
 
         if transfer.group_id:
             # From here a copy of this file offered again is `already_received`.
-            self._remember_group_file(transfer.group_id, transfer.message_id, transfer.hash)
+            self._remember_group_file(
+                transfer.group_id, transfer.message_id, transfer.hash,
+                bundle_message_id=transfer.bundle_message_id,
+                attachment_index=transfer.attachment_index,
+            )
 
         # Send FILE_COMPLETE
         await self.p2p_manager.send_message_to_peer(node_id, {
@@ -2414,201 +2590,310 @@ class FileTransferManager:
             # A group file that carries its author's message_id is noted under
             # it: when the author's signed record of it arrives, the merge
             # finds this note by that id and puts the record in its place.
-            message_id = transfer.message_id or hashlib.sha256(
-                f"{node_id}:file-received:{transfer.transfer_id}:{int(time.time() * 1000)}".encode()
-            ).hexdigest()[:16]
-
-            # Group history sync may already have brought the sender's own
-            # record of this file, pointing at the sender's disk. Then this
-            # transfer completes that record rather than adding a second one
-            # — the UI could render only ours, so one paste showed up twice
-            # in the store and once on screen.
-            existing_record = None
+            # Protect bundle lookup + attach/append/add_message + broadcast per (conversation, bundle_id)
+            # so two attachments finishing concurrently never both add a new record for one bundle.
+            import contextlib
             monitor_key = transfer.group_id if transfer.group_id else node_id
             conversation_monitor = (
                 self.service._get_or_create_conversation_monitor(monitor_key)
                 if self.service and hasattr(self.service, "_get_or_create_conversation_monitor")
                 else None
             )
-            finder = getattr(conversation_monitor, "find_file_record", None)
-            # A file this node requested completes the record it was requested
-            # for, found by the record's id: one-to-one as well as in a group.
-            if (transfer.group_id or transfer.request_id) and callable(finder):
-                # By the offer's message_id first: in a star the file arrives
-                # from the relay, not its author, and only the id finds the
-                # author's record. The record found is signed by whoever it
-                # names, so the offer's unsigned claim credits nobody.
-                existing_record = finder(node_id, transfer.filename, transfer.size_bytes,
-                                         transfer.hash, message_id=transfer.message_id)
-                if existing_record:
-                    message_id = existing_record["id"]
-
-            # Get sender name from peer metadata
-            sender_name = node_id
-            if self.service and hasattr(self.service, 'peer_metadata'):
-                sender_name = self.service.peer_metadata.get(node_id, {}).get("name") or node_id
-
-            size_mb = round(transfer.size_bytes / (1024 * 1024), 2)
-
-            # `filename` is the name the sender gave the file: the author's own
-            # record has it, and the merge matches the two on it. Where this
-            # copy is on disk is `file_path`, which may end in `_N`.
-            attachment = {
-                "type": "image" if is_image else ("voice" if is_voice else "file"),
-                "filename": transfer.filename,
-                "size_bytes": transfer.size_bytes,
-                "size_mb": size_mb,
-                "hash": transfer.hash,
-                "mime_type": transfer.mime_type,
-                "transfer_id": transfer.transfer_id,
-                "status": "completed"
-            }
-            from ..signing import FILE_LEGACY, FILE_REJECTED, FILE_UNVERIFIED, FILE_VERIFIED
-            # A group description verified against the author's key and naming
-            # the requested record ties the bytes to what its author sent.
-            described_record = bool(
-                transfer.file_verdict == FILE_VERIFIED and transfer.group_id
-                and transfer.file_description
-                and transfer.file_description.get("message_id") == transfer.message_id)
-            if transfer.request_id and (
-                    (not transfer.requested_hash and not described_record)
-                    or transfer.file_verdict == FILE_UNVERIFIED):
-                # Requested for a record with no content hash: the name and size
-                # matched and the bytes hash to what their sender declared, but
-                # nothing ties them to what the record's author sent. A description
-                # still unverified does not either, whatever the record carried.
-                attachment["content_verified"] = False
-            if transfer.file_description and transfer.file_verdict in (FILE_VERIFIED, FILE_UNVERIFIED):
-                # The author's description, kept as it came so this node can
-                # re-serve it (ADR-047 phase 1), with this node's verdict beside
-                # it: a local field, dropped on import and computed again on use.
-                attachment["file_description"] = transfer.file_description
-                attachment["file_verdict"] = transfer.file_verdict
-            elif transfer.file_verdict == FILE_REJECTED:
-                attachment["file_verdict"] = FILE_REJECTED  # kept, never re-served
-            elif not transfer.file_description and not transfer.request_id:
-                # A pushed file with no description (M2: accepted from one
-                # source and marked): the marker says so on the record. A
-                # requested one completes a record that may hold one already.
-                attachment["file_verdict"] = FILE_LEGACY
-
-            # A plain file keeps the path it was saved under, so the chat can
-            # show it in its folder. Image and voice take theirs below.
-            if not is_image and not is_voice and save_to_disk and file_path:
-                attachment["file_path"] = str(file_path)
-
-            # Add image-specific fields
-            if is_image:
-                # Only include file_path if file was actually saved to disk
-                if save_to_disk:
-                    attachment["file_path"] = str(file_path)
-                if transfer.image_metadata:
-                    attachment["dimensions"] = transfer.image_metadata.get("dimensions", {})
-                    attachment["thumbnail"] = transfer.image_metadata.get("thumbnail_base64", "")
-
-            # Add voice-specific fields (v0.13.0+)
-            if is_voice:
-                # Voice messages always need file_path for playback
-                if file_path:
-                    attachment["file_path"] = str(file_path)
-                if transfer.voice_metadata:
-                    attachment["voice_metadata"] = transfer.voice_metadata
-
-            # Extract text caption from image_metadata if available; a plain
-            # file brings what was written with it on the offer.
-            caption_text = ""
-            if is_image and transfer.image_metadata:
-                caption_text = transfer.image_metadata.get("text", "")
-            elif not is_image and not is_voice and transfer.text:
-                caption_text = transfer.text
-
-            attachment_index = None
-            if existing_record is not None:
-                # Patched in place: the signature covers no attachment field.
-                attachment = conversation_monitor.attach_received_file(existing_record, attachment)
-                # Which attachment of the record it was, so the UI completes that
-                # one and not another of the same name.
-                attachment_index = next(
-                    (i for i, att in enumerate(existing_record.get("attachments") or ())
-                     if att is attachment), None)
-                logger.info("Completed the sender's record %s with the received %s",
-                            message_id, transfer.filename)
-
-            # Route to group chat or P2P chat based on group_id
-            message_event = {
-                "sender_node_id": node_id,
-                "sender_name": sender_name,
-                "text": caption_text,  # Sender's caption (empty if not provided)
-                "message_id": message_id,
-                "attachments": [attachment]
-            }
-            if attachment_index is not None:
-                message_event["attachment_index"] = attachment_index
-
-            if transfer.group_id:
-                message_event["group_id"] = transfer.group_id
-                await self.local_api.broadcast_event("group_file_received", message_event)
-            else:
-                await self.local_api.broadcast_event("new_p2p_message", message_event)
-            logger.debug(f"Broadcasted {'image' if is_image else 'voice' if is_voice else 'file'} received message to UI: {transfer.filename}")
-
-            # Broadcast completion event to hide active transfer panel
-            completion_event = {
-                "transfer_id": transfer.transfer_id,
-                "node_id": node_id,
-                "filename": transfer.filename,
-                "size_bytes": transfer.size_bytes,
-                "size_mb": size_mb,
-                "direction": "download",
-                "hash": transfer.hash,
-                "mime_type": transfer.mime_type,
-                "status": "completed"
-            }
-            if transfer.group_id:
-                completion_event["group_id"] = transfer.group_id
-            await self.local_api.broadcast_event("file_transfer_complete", completion_event)
-
-            if transfer.request_id:
-                await self.file_requests.received(transfer.request_id, attachment, attachment_index)
-
-            # Add to backend conversation monitor (RECEIVER SIDE)
-            # This ensures transcriptions can be attached and knowledge extraction works
-            # For group transfers, key on group_id; for P2P, key on node_id
-            if conversation_monitor and existing_record is None:
-                # Determine message content based on attachment type
-                if is_voice:
-                    message_content = f"Received voice message: {transfer.filename} ({size_mb} MB)"
-                elif is_image:
-                    message_content = f"Received screenshot: {transfer.filename} ({size_mb} MB)"
-                elif caption_text:
-                    # One message: the file and the words sent with it, as the
-                    # sender's own record reads.
-                    message_content = caption_text
+            lock_cm = (
+                self._bundle_lock(monitor_key, transfer.bundle_message_id)
+                if transfer.bundle_message_id
+                else contextlib.nullcontext()
+            )
+            async with lock_cm:
+                raw_bundle_id = transfer.bundle_message_id
+                # For P2P unsolicited offers, transfer.message_id is None (bundle_message_id groups
+                # them on receiver, never matched against local sent history by filename+size).
+                author_id_candidate = transfer.message_id or raw_bundle_id
+                if author_id_candidate:
+                    message_id = author_id_candidate
+                    used_random_id = False
                 else:
-                    message_content = f"Received file: {transfer.filename} ({size_mb} MB)"
+                    message_id = hashlib.sha256(
+                        f"{node_id}:file-received:{transfer.transfer_id}:{int(time.time() * 1000)}".encode()
+                    ).hexdigest()[:16]
+                    used_random_id = True
 
-                # Add as "assistant" role (peer's message from receiver's perspective).
-                # The node that sent the file is the author of this note: without
-                # it the row rendered as "You" on the receiving node, and the
-                # record joined the per-author digest under an empty author whose
-                # contents differ on every node, so that author never agreed.
-                conversation_monitor.add_message(
-                    "assistant", message_content, [attachment],
-                    timestamp=datetime.now(timezone.utc).isoformat(),
-                    sender_node_id=node_id,
-                    sender_name=sender_name,
-                    # The same id the broadcast above carried. Without it the
-                    # stored record and the bubble already on screen are two
-                    # messages to anything that joins them by id, and the
-                    # history backfill drew the file a second time.
-                    message_id=message_id,
+                my_node_id = getattr(self.p2p_manager, "node_id", None)
+
+                def _is_own_record(rec: Dict[str, Any]) -> bool:
+                    rec_sender = rec.get("sender_node_id")
+                    if my_node_id and rec_sender == my_node_id:
+                        return True
+                    return rec.get("role") == "user" and rec_sender in (None, "", "user")
+
+                existing_record = None
+                existing_local_bundle = None
+                finder = getattr(conversation_monitor, "find_file_record", None)
+                bundle_finder = getattr(conversation_monitor, "find_local_file_record_by_message_id", None)
+                is_local_fn = getattr(conversation_monitor, "_is_local_file_note", None)
+
+                # Group offers & explicit FILE_REQUESTs can complete a synced record or requested slot.
+                # Unsolicited P2P offers never match existing sent records (prevents peer overwriting ours).
+                if (transfer.group_id or transfer.request_id) and callable(finder):
+                    candidate_rec = finder(node_id, transfer.filename, transfer.size_bytes,
+                                           transfer.hash, message_id=transfer.message_id)
+                    if candidate_rec is not None and (transfer.request_id or not _is_own_record(candidate_rec)):
+                        existing_record = candidate_rec
+                        message_id = existing_record["id"]
+
+                from ..signing import FILE_LEGACY, FILE_REJECTED, FILE_UNVERIFIED, FILE_VERIFIED, file_description_verdict
+                bundle_described_author = (
+                    transfer.file_description.get("sender_node_id")
+                    if (
+                        raw_bundle_id
+                        and transfer.file_verdict == FILE_VERIFIED
+                        and isinstance(transfer.file_description, dict)
+                        and transfer.file_description.get("sender_node_id")
+                        and transfer.file_description.get("message_id") == raw_bundle_id
+                    )
+                    else None
                 )
-                # So the merge can drop this note when the sender's own
-                # record of the file arrives after the transfer.
-                remember = getattr(conversation_monitor, "note_local_file_record", None)
-                if transfer.group_id and callable(remember):
-                    remember(message_id)
-                logger.debug(f"Added received {attachment['type']} to conversation history: {transfer.filename}")
+                is_relayed_offer = bool(
+                    transfer.group_id
+                    and transfer.sender_node_id
+                    and transfer.sender_node_id != node_id
+                )
+                if existing_record is None and raw_bundle_id and not transfer.request_id and callable(bundle_finder):
+                    candidate = bundle_finder(raw_bundle_id)
+                    if isinstance(candidate, dict) and callable(is_local_fn) and is_local_fn(candidate):
+                        cand_sender = candidate.get("sender_node_id")
+                        declared_count = candidate.get("bundle_attachment_count")
+                        valid_declared = (
+                            isinstance(declared_count, int)
+                            and not isinstance(declared_count, bool)
+                            and 1 <= declared_count <= MAX_BUNDLE_ATTACHMENTS
+                        )
+                        wrong_desc_id = (
+                            transfer.file_description is not None
+                            and transfer.file_verdict == FILE_VERIFIED
+                            and transfer.file_description.get("message_id") != raw_bundle_id
+                        )
+                        author_ok = False
+                        if wrong_desc_id:
+                            author_ok = False
+                        elif transfer.group_id:
+                            cand_author = candidate.get("_bundle_author")
+                            cand_direct = candidate.get("_bundle_direct_peer")
+                            if cand_author:
+                                author_ok = (bundle_described_author == cand_author) or (
+                                    bundle_described_author is None
+                                    and transfer.file_description is None
+                                    and not is_relayed_offer
+                                    and node_id == cand_author
+                                )
+                            elif bundle_described_author:
+                                if cand_direct == bundle_described_author:
+                                    candidate["_bundle_author"] = bundle_described_author
+                                    author_ok = True
+                                else:
+                                    for prior_att in candidate.get("attachments") or ():
+                                        prior_desc = prior_att.get("file_description") if isinstance(prior_att, dict) else None
+                                        if (
+                                            isinstance(prior_desc, dict)
+                                            and prior_desc.get("message_id") == raw_bundle_id
+                                            and prior_desc.get("sender_node_id") == bundle_described_author
+                                            and file_description_verdict(prior_desc, transfer.group_id) == FILE_VERIFIED
+                                        ):
+                                            prior_att["file_verdict"] = FILE_VERIFIED
+                                            candidate["_bundle_author"] = bundle_described_author
+                                            author_ok = True
+                                            break
+                            else:
+                                # Neither offer carried a verified author proof: allow append only when
+                                # both arrived directly (not relayed) over the same proved peer connection.
+                                author_ok = (
+                                    transfer.file_description is None
+                                    and not is_relayed_offer
+                                    and cand_direct is not None
+                                    and node_id == cand_direct
+                                )
+                        else:
+                            # 1:1 P2P: require same verified peer socket and matching bundle description id if signed.
+                            author_ok = cand_sender == node_id
+
+                        if not _is_own_record(candidate) and valid_declared and author_ok:
+                            existing_local_bundle = candidate
+                            message_id = candidate["id"]
+
+                # Get sender name from peer metadata
+                sender_name = node_id
+                if self.service and hasattr(self.service, 'peer_metadata'):
+                    sender_name = self.service.peer_metadata.get(node_id, {}).get("name") or node_id
+
+                size_mb = round(transfer.size_bytes / (1024 * 1024), 2)
+
+                attachment = {
+                    "type": "image" if is_image else ("voice" if is_voice else "file"),
+                    "filename": transfer.filename,
+                    "size_bytes": transfer.size_bytes,
+                    "size_mb": size_mb,
+                    "hash": transfer.hash,
+                    "mime_type": transfer.mime_type,
+                    "transfer_id": transfer.transfer_id,
+                    "status": "completed"
+                }
+                described_record = bool(
+                    transfer.file_verdict == FILE_VERIFIED and transfer.group_id
+                    and transfer.file_description
+                    and transfer.file_description.get("message_id") == transfer.message_id)
+                if transfer.request_id and (
+                        (not transfer.requested_hash and not described_record)
+                        or transfer.file_verdict == FILE_UNVERIFIED):
+                    attachment["content_verified"] = False
+                if transfer.file_description and transfer.file_verdict in (FILE_VERIFIED, FILE_UNVERIFIED):
+                    attachment["file_description"] = transfer.file_description
+                    attachment["file_verdict"] = transfer.file_verdict
+                elif transfer.file_verdict == FILE_REJECTED:
+                    attachment["file_verdict"] = FILE_REJECTED
+                elif not transfer.file_description and not transfer.request_id:
+                    attachment["file_verdict"] = FILE_LEGACY
+
+                if not is_image and not is_voice and save_to_disk and file_path:
+                    attachment["file_path"] = str(file_path)
+
+                if is_image:
+                    if save_to_disk:
+                        attachment["file_path"] = str(file_path)
+                    if transfer.image_metadata:
+                        attachment["dimensions"] = transfer.image_metadata.get("dimensions", {})
+                        attachment["thumbnail"] = transfer.image_metadata.get("thumbnail_base64", "")
+                        apply_received_vision(attachment, transfer)
+                elif transfer.image_metadata and not is_voice:
+                    apply_received_vision(attachment, transfer)
+
+                if is_voice:
+                    if file_path:
+                        attachment["file_path"] = str(file_path)
+                    if transfer.voice_metadata:
+                        attachment["voice_metadata"] = transfer.voice_metadata
+
+                caption_text = ""
+                if is_image and transfer.image_metadata:
+                    caption_text = transfer.image_metadata.get("text", "")
+                elif not is_image and not is_voice and transfer.text:
+                    caption_text = transfer.text
+
+                attachment_index = None
+                merged_live_bundle = False
+                if existing_record is not None:
+                    attachment = conversation_monitor.attach_received_file(existing_record, attachment)
+                    attachment_index = next(
+                        (i for i, att in enumerate(existing_record.get("attachments") or ())
+                         if att is attachment), None)
+                    logger.info("Completed the sender's record %s with the received %s",
+                                message_id, transfer.filename)
+                elif existing_local_bundle is not None and hasattr(conversation_monitor, "append_received_attachment"):
+                    appended_idx = conversation_monitor.append_received_attachment(
+                        existing_local_bundle, attachment, transfer.attachment_index
+                    )
+                    if appended_idx is not None:
+                        attachment_index = appended_idx
+                        merged_live_bundle = True
+                        if bundle_described_author and not existing_local_bundle.get("_bundle_author"):
+                            existing_local_bundle["_bundle_author"] = bundle_described_author
+                        logger.info("Appended attachment %s (index %s) to live bundle record %s",
+                                    transfer.filename, attachment_index, message_id)
+                    else:
+                        # Slot collision / cap exceeded / mismatch: isolate into its own fresh record.
+                        existing_local_bundle = None
+                        used_random_id = True
+                        message_id = hashlib.sha256(
+                            f"{node_id}:file-received:{transfer.transfer_id}:{time.time_ns()}".encode()
+                        ).hexdigest()[:16]
+
+                if existing_record is None and existing_local_bundle is None:
+                    # Never reuse an existing conversation record id (e.g. a peer reusing our or another user's id).
+                    existing_ids = getattr(conversation_monitor, "message_ids", ())
+                    if (
+                        conversation_monitor is not None
+                        and not used_random_id
+                        and (message_id in existing_ids or (callable(bundle_finder) and bundle_finder(message_id) is not None))
+                    ):
+                        used_random_id = True
+                        message_id = hashlib.sha256(
+                            f"{node_id}:file-received:{transfer.transfer_id}:{time.time_ns()}".encode()
+                        ).hexdigest()[:16]
+                    if raw_bundle_id and not used_random_id and isinstance(transfer.attachment_index, int):
+                        attachment_index = transfer.attachment_index
+
+                message_event = {
+                    "sender_node_id": node_id,
+                    "sender_name": sender_name,
+                    "text": caption_text,
+                    "message_id": message_id,
+                    "attachments": [attachment]
+                }
+                if attachment_index is not None:
+                    message_event["attachment_index"] = attachment_index
+                if merged_live_bundle:
+                    message_event["merge_attachment"] = True
+
+                if transfer.group_id:
+                    message_event["group_id"] = transfer.group_id
+                    await self.local_api.broadcast_event("group_file_received", message_event)
+                else:
+                    await self.local_api.broadcast_event("new_p2p_message", message_event)
+                logger.debug(f"Broadcasted {'image' if is_image else 'voice' if is_voice else 'file'} received message to UI: {transfer.filename}")
+
+                completion_event = {
+                    "transfer_id": transfer.transfer_id,
+                    "node_id": node_id,
+                    "filename": transfer.filename,
+                    "size_bytes": transfer.size_bytes,
+                    "size_mb": size_mb,
+                    "direction": "download",
+                    "hash": transfer.hash,
+                    "mime_type": transfer.mime_type,
+                    "status": "completed"
+                }
+                if transfer.group_id:
+                    completion_event["group_id"] = transfer.group_id
+                await self.local_api.broadcast_event("file_transfer_complete", completion_event)
+
+                if transfer.request_id:
+                    await self.file_requests.received(transfer.request_id, attachment, attachment_index)
+
+                if conversation_monitor and existing_record is None and existing_local_bundle is None:
+                    if is_voice:
+                        message_content = f"Received voice message: {transfer.filename} ({size_mb} MB)"
+                    elif raw_bundle_id and not used_random_id and caption_text:
+                        message_content = caption_text
+                    elif is_image:
+                        message_content = f"Received screenshot: {transfer.filename} ({size_mb} MB)"
+                    elif caption_text:
+                        message_content = caption_text
+                    else:
+                        message_content = f"Received file: {transfer.filename} ({size_mb} MB)"
+
+                    conversation_monitor.add_message(
+                        "assistant", message_content, [attachment],
+                        timestamp=datetime.now(timezone.utc).isoformat(),
+                        sender_node_id=node_id,
+                        sender_name=sender_name,
+                        message_id=message_id,
+                    )
+                    if raw_bundle_id and not used_random_id and hasattr(conversation_monitor, "note_received_attachment_slot"):
+                        conversation_monitor.note_received_attachment_slot(
+                            message_id, attachment, transfer.attachment_index, transfer.attachment_count,
+                        )
+                        rec_obj = bundle_finder(message_id) if callable(bundle_finder) else None
+                        if isinstance(rec_obj, dict):
+                            if bundle_described_author:
+                                rec_obj["_bundle_author"] = bundle_described_author
+                            elif not is_relayed_offer:
+                                rec_obj["_bundle_direct_peer"] = node_id
+                    remember = getattr(conversation_monitor, "note_local_file_record", None)
+                    if (transfer.group_id or (raw_bundle_id and not used_random_id)) and callable(remember):
+                        try:
+                            remember(message_id, random_id=used_random_id)
+                        except TypeError:
+                            remember(message_id)
+                    logger.debug(f"Added received {attachment['type']} to conversation history: {transfer.filename}")
 
         # Auto-transcribe voice messages if enabled (v0.13.2+ recipient-side)
         if is_voice and transfer.voice_metadata and save_to_disk:
@@ -2641,7 +2926,11 @@ class FileTransferManager:
         if (transfer.group_id and save_to_disk and file_path and file_path.exists()
                 and not blocked_author and not transfer.request_id
                 and self.service and hasattr(self.service, 'group_manager')):
-            file_key = self._offer_key(transfer.group_id, transfer.message_id, transfer.hash)
+            file_key = self._offer_key(
+                transfer.group_id, transfer.message_id, transfer.hash,
+                bundle_message_id=transfer.bundle_message_id,
+                attachment_index=transfer.attachment_index,
+            )
             relay_key = f"relay:{file_key or transfer.transfer_id}"
             if relay_key not in self._group_files_held:
                 self._group_files_held[relay_key] = None
@@ -2694,6 +2983,9 @@ class FileTransferManager:
                 text=received.text,
                 filename=received.filename,  # the copy here may be under `_N`
                 file_description=description,
+                bundle_message_id=received.bundle_message_id,
+                attachment_index=received.attachment_index,
+                attachment_count=received.attachment_count,
             )
             logger.info("Relayed group %s %s to %s", kind, received.filename, member_id[:20])
         except Exception as e:  # noqa: BLE001 - one member's failure ends only its relay

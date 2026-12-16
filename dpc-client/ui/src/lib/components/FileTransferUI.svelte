@@ -7,7 +7,18 @@
   import { alwaysAllowLabel, alwaysAllowLimits, offerQuestion, senderLabel } from '$lib/fileTransferPermission';
   import { speedAndTimeLeft } from '$lib/utils/transferSpeed';
   import { transferRowLabel } from '$lib/utils/transferRowLabel';
-  import { formatMegabytes, pendingFileTypeLabel, type PendingFile } from '$lib/utils/pendingAttachment';
+  import {
+    MAX_COMPOSER_ATTACHMENTS,
+    composerAttachmentsTotalBytes,
+    formatMegabytes,
+    hasDescribableImage,
+    pendingFileAttachment,
+    pendingFileTypeLabel,
+    pendingImageAttachment,
+    type PendingComposerAttachment,
+    type PendingFile,
+    type PendingImage,
+  } from '$lib/utils/pendingAttachment';
   import { voiceSendButton } from '$lib/utils/groupRecording';
   import { getVisionConfig, saveVisionConfig } from '$lib/coreService';
   import { imageMbOr } from '$lib/utils/featureKeys';
@@ -15,9 +26,15 @@
 
   // Props (Svelte 5 runes mode)
   let {
-    // Image preview state
+    // Unified multi-attachment composer state (ordered images + files)
+    pendingAttachments = [],
+    onRemovePendingAttachment,
+    onClearAllPendingAttachments,
+    maxAttachments = MAX_COMPOSER_ATTACHMENTS,
+
+    // Legacy single-item props (kept optional for callers)
     pendingImage = null,
-    onClearPendingImage,
+    onClearPendingImage = () => {},
     isGroupChat = false,
     describeForAgents = false,
 
@@ -46,7 +63,7 @@
 
     // The file picked with the paperclip, waiting in the composer for Send
     pendingFile = null,
-    onClearPendingFile,
+    onClearPendingFile = () => {},
     isSendingFile = false,
     filePreparationProgress = null,
     filePreparationCompleted = null,
@@ -61,8 +78,12 @@
     fileOfferToastMessage = '',
     onDismissToast
   }: {
-    pendingImage?: { dataUrl: string; filename: string; sizeBytes: number } | null;
-    onClearPendingImage: () => void;
+    pendingAttachments?: PendingComposerAttachment[];
+    onRemovePendingAttachment?: (id: string) => void;
+    onClearAllPendingAttachments?: () => void;
+    maxAttachments?: number;
+    pendingImage?: PendingImage | null;
+    onClearPendingImage?: () => void;
     isGroupChat?: boolean;
     describeForAgents?: boolean;
     voicePreview?: { blob: Blob; duration: number } | null;
@@ -82,7 +103,7 @@
     onAcceptFile: (remember?: boolean) => void;
     onRejectFile: () => void;
     pendingFile?: PendingFile | null;
-    onClearPendingFile: () => void;
+    onClearPendingFile?: () => void;
     isSendingFile?: boolean;
     filePreparationProgress?: any;
     filePreparationCompleted?: any;
@@ -240,8 +261,17 @@
   let capError = $state('');
   let capSaved = $state(false);
 
+  const effectiveAttachments = $derived.by(() => {
+    if (pendingAttachments && pendingAttachments.length > 0) return pendingAttachments;
+    const legacy: PendingComposerAttachment[] = [];
+    if (pendingImage) legacy.push(pendingImageAttachment(pendingImage, 'legacy-image'));
+    if (pendingFile) legacy.push(pendingFileAttachment(pendingFile, 'legacy-file'));
+    return legacy;
+  });
+  const anyImagePending = $derived(hasDescribableImage(effectiveAttachments));
+
   $effect(() => {
-    if (pendingImage && !capLoaded) void loadCap();
+    if (anyImagePending && !capLoaded) void loadCap();
   });
 
   async function loadCap(): Promise<void> {
@@ -272,77 +302,127 @@
   }
 </script>
 
-<!-- Image Preview Chip -->
-{#if pendingImage}
-  <div class="image-preview-chip">
-    <img src={pendingImage.dataUrl} alt={pendingImage.filename} class="preview-thumbnail" />
-    <div class="preview-info">
-      <span class="preview-filename">{pendingImage.filename}</span>
-      <span class="preview-size">{(pendingImage.sizeBytes / (1024 * 1024)).toFixed(2)} MB</span>
-    </div>
-    <button class="preview-remove" onclick={onClearPendingImage} aria-label="Remove image">✕</button>
-  </div>
-  <div class="image-cap-line">
-    <span>Images are checked against a {maxImageMb} MB cap.</span>
-    <button
-      type="button"
-      class="image-cap-change"
-      onclick={() => { capDraft = maxImageMb; capSaved = false; capError = ''; capEditing = !capEditing; }}
-      aria-expanded={capEditing}
-    >Change</button>
-  </div>
-  {#if capEditing}
-    <div class="image-cap-editor">
-      <label for="image-cap-mb">Max image size (MB)</label>
-      <input id="image-cap-mb" class="image-cap-input" type="number" min="1" step="1" bind:value={capDraft} />
-      <button type="button" class="image-cap-save" onclick={saveCap} disabled={capBusy}>
-        {capBusy ? 'Saving…' : 'Save'}
-      </button>
-      {#if capError}
-        <span class="image-cap-error" role="alert">{capError}</span>
-      {:else if capSaved}
-        <span class="image-cap-saved" role="status">Saved.</span>
-      {/if}
-      <span class="image-cap-note">
-        Checked for every image at once; the gateway's HTTP body limit is fixed when the
-        gateway is built and follows the new value only after the next backend start.
-      </span>
-    </div>
-  {/if}
-  {#if isGroupChat}
-    <label style="display: flex; align-items: center; gap: 8px; margin: 6px 4px 0; font-size: 13px; cursor: pointer;">
-      <input type="checkbox" checked={describeForAgents ?? false} onchange={(e) => onToggleDescribeForAgents?.((e.currentTarget as HTMLInputElement).checked)} />
-      <span>Describe for agents (VL) — agents receive a text description of the image</span>
-    </label>
-  {/if}
-{/if}
+<!-- Ordered Composer Attachments Strip (images & picked files wait together for one Send) -->
+{#if effectiveAttachments.length > 0}
+  <div class="composer-attachments-strip">
+    {#if effectiveAttachments.length > 1}
+      <div class="composer-attachments-summary">
+        <span>
+          {effectiveAttachments.length} / {maxAttachments} attachments • {formatMegabytes(composerAttachmentsTotalBytes(effectiveAttachments))}
+        </span>
+        <button
+          type="button"
+          class="clear-all-btn"
+          onclick={() => {
+            if (onClearAllPendingAttachments) {
+              onClearAllPendingAttachments();
+            } else {
+              onClearPendingImage();
+              onClearPendingFile();
+            }
+          }}
+          disabled={isSendingFile}
+        >Clear all</button>
+      </div>
+    {/if}
 
-<!-- File Chip: a picked file waits here with the words typed below it; Send sends both as one message -->
-{#if pendingFile}
-  <div class="image-preview-chip">
-    <div class="file-chip-icon" aria-hidden="true">{pendingFile.mimeType.startsWith('audio/') ? '🎵' : '📄'}</div>
-    <div class="preview-info">
-      <span class="preview-filename" title={pendingFile.filePath}>{pendingFile.fileName}</span>
-      <span class="preview-size">
-        {formatMegabytes(pendingFile.sizeBytes)} • {pendingFileTypeLabel(pendingFile)}
-        {#if isSendingFile}
-          •
-          {#if filePreparationCompleted}
-            Sending...
-          {:else if filePreparationProgress?.phase === 'hashing_file'}
-            Computing file hash: {filePreparationProgress.percent}%
-          {:else if filePreparationProgress?.phase === 'computing_chunks'}
-            Computing chunk hashes: {filePreparationProgress.percent}%
-          {:else if filePreparationProgress}
-            Preparing file: {filePreparationProgress.percent}%
-          {:else}
-            Preparing...
-          {/if}
-        {/if}
-      </span>
-    </div>
-    <button class="preview-remove" onclick={onClearPendingFile} disabled={isSendingFile} aria-label="Remove file">✕</button>
+    {#each effectiveAttachments as item (item.id)}
+      {#if item.kind === 'image'}
+        <div class="image-preview-chip">
+          <img src={item.image.dataUrl} alt={item.image.filename} class="preview-thumbnail" />
+          <div class="preview-info">
+            <span class="preview-filename">{item.image.filename}</span>
+            <span class="preview-size">{formatMegabytes(item.image.sizeBytes)}</span>
+          </div>
+          <button
+            type="button"
+            class="preview-remove"
+            onclick={() => onRemovePendingAttachment ? onRemovePendingAttachment(item.id) : onClearPendingImage()}
+            disabled={isSendingFile}
+            aria-label={`Remove ${item.image.filename}`}
+          >✕</button>
+        </div>
+      {:else}
+        <div class="image-preview-chip">
+          <div class="file-chip-icon" aria-hidden="true">
+            {item.file.mimeType.startsWith('audio/') ? '🎵' : item.file.mimeType.startsWith('image/') ? '🖼️' : '📄'}
+          </div>
+          <div class="preview-info">
+            <span class="preview-filename" title={item.file.filePath}>{item.file.fileName}</span>
+            <span class="preview-size">
+              {formatMegabytes(item.file.sizeBytes)} • {pendingFileTypeLabel(item.file)}
+              {#if isSendingFile}
+                •
+                {#if filePreparationCompleted}
+                  Sending...
+                {:else if filePreparationProgress?.phase === 'hashing_file'}
+                  Computing file hash: {filePreparationProgress.percent}%
+                {:else if filePreparationProgress?.phase === 'computing_chunks'}
+                  Computing chunk hashes: {filePreparationProgress.percent}%
+                {:else if filePreparationProgress}
+                  Preparing file: {filePreparationProgress.percent}%
+                {:else}
+                  Preparing...
+                {/if}
+              {/if}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="preview-remove"
+            onclick={() => onRemovePendingAttachment ? onRemovePendingAttachment(item.id) : onClearPendingFile()}
+            disabled={isSendingFile}
+            aria-label={`Remove ${item.file.fileName}`}
+          >✕</button>
+        </div>
+      {/if}
+    {/each}
   </div>
+
+  {#if anyImagePending}
+    <div class="image-cap-line">
+      <span>Images are checked against a {maxImageMb} MB cap.</span>
+      <button
+        type="button"
+        class="image-cap-change"
+        onclick={() => { capDraft = maxImageMb; capSaved = false; capError = ''; capEditing = !capEditing; }}
+        aria-expanded={capEditing}
+      >Change</button>
+    </div>
+    {#if capEditing}
+      <div class="image-cap-editor">
+        <label for="image-cap-mb">Max image size (MB)</label>
+        <input id="image-cap-mb" class="image-cap-input" type="number" min="1" step="1" bind:value={capDraft} />
+        <button type="button" class="image-cap-save" onclick={saveCap} disabled={capBusy}>
+          {capBusy ? 'Saving…' : 'Save'}
+        </button>
+        {#if capError}
+          <span class="image-cap-error" role="alert">{capError}</span>
+        {:else if capSaved}
+          <span class="image-cap-saved" role="status">Saved.</span>
+        {/if}
+        <span class="image-cap-note">
+          Checked for every image at once; the gateway's HTTP body limit is fixed when the
+          gateway is built and follows the new value only after the next backend start.
+        </span>
+      </div>
+    {/if}
+    {#if isGroupChat || isAgentChat}
+      <label
+        style="display: flex; align-items: center; gap: 8px; margin: 6px 4px 0; font-size: 13px; cursor: pointer;"
+        title={isAgentChat
+          ? 'Analyze images with this node’s vision model and attach text descriptions (helpful when the agent has no native vision)'
+          : 'Analyze images with this node’s vision model and include text descriptions for group agents'}
+      >
+        <input type="checkbox" checked={describeForAgents ?? false} onchange={(e) => onToggleDescribeForAgents?.((e.currentTarget as HTMLInputElement).checked)} />
+        <span>
+          {isAgentChat
+            ? 'Describe for agent (VL) — attach vision model text description for each image'
+            : 'Describe for agents (VL) — agents receive a text description of each image'}
+        </span>
+      </label>
+    {/if}
+  {/if}
 {/if}
 
 <!-- Voice Preview Chip (v0.13.0+) -->
@@ -579,6 +659,39 @@
     flex-basis: 100%;
     font-size: 0.75rem;
     color: #888;
+  }
+
+  .composer-attachments-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    margin-bottom: 0.35rem;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+
+  .composer-attachments-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.78rem;
+    color: #555;
+    padding: 0.15rem 0.25rem;
+  }
+
+  .clear-all-btn {
+    border: none;
+    background: transparent;
+    color: #c62828;
+    font-size: 0.78rem;
+    cursor: pointer;
+    padding: 0.1rem 0.3rem;
+    text-decoration: underline;
+  }
+
+  .clear-all-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   .image-preview-chip:hover {

@@ -34,6 +34,58 @@ export const filePreparationStarted = writable<FilePreparationStartedEvent | nul
 export const filePreparationProgress = writable<FilePreparationProgressEvent | null>(null);
 export const filePreparationCompleted = writable<FilePreparationCompletedEvent | null>(null);
 
+export interface FilePreparationState {
+    started: FilePreparationStartedEvent | null;
+    progress: FilePreparationProgressEvent | null;
+    completed: FilePreparationCompletedEvent | null;
+}
+
+export function applyFilePreparationEvent(
+    current: Map<string, FilePreparationState>,
+    kind: 'started' | 'progress' | 'completed',
+    payload: any,
+    fallbackChatId?: string | null,
+): Map<string, FilePreparationState> {
+    const chatId = (typeof payload?.conversation_id === 'string' && payload.conversation_id)
+        ? payload.conversation_id
+        : (fallbackChatId || '');
+    if (!chatId) return current;
+    const prev = current.get(chatId) ?? { started: null, progress: null, completed: null };
+    const nextEntry: FilePreparationState =
+        kind === 'started'
+            ? { started: payload, progress: null, completed: null }
+            : kind === 'progress'
+                ? { ...prev, progress: payload }
+                : { ...prev, completed: payload };
+    const next = new Map(current);
+    next.set(chatId, nextEntry);
+    return next;
+}
+
+export function clearFilePreparationEntry(
+    current: Map<string, FilePreparationState>,
+    chatId: string | null | undefined,
+): Map<string, FilePreparationState> {
+    if (!chatId || !current.has(chatId)) return current;
+    const next = new Map(current);
+    next.delete(chatId);
+    return next;
+}
+
+export const filePreparationByChat = writable<Map<string, FilePreparationState>>(new Map());
+
+export function recordFilePreparationEvent(
+    kind: 'started' | 'progress' | 'completed',
+    payload: any,
+    fallbackChatId?: string | null,
+): void {
+    filePreparationByChat.update((m) => applyFilePreparationEvent(m, kind, payload, fallbackChatId));
+}
+
+export function clearFilePreparationForChat(chatId: string | null | undefined): void {
+    filePreparationByChat.update((m) => clearFilePreparationEntry(m, chatId));
+}
+
 // --- Command functions ---
 // sendCommand is passed in as a parameter to avoid circular imports.
 type SendCommandFn = (command: string, payload?: any) => Promise<any> | boolean;

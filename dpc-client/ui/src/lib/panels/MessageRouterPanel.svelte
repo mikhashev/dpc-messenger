@@ -22,6 +22,7 @@
     fileRequestStatus,
   } from '$lib/coreService';
   import { patchAttachmentsById } from '$lib/utils/attachmentRequest';
+  import { mergeBundleAttachment, reconcileOwnPendingBubble, tagInitialBundleAttachments } from '$lib/utils/liveBundleMerge';
   import { applyAiQueryResponse, chatForAiQueryResponse, showsAiQueryAnswer } from '$lib/utils/aiQueryResponse';
   import { get } from 'svelte/store';
   import { showNotificationIfBackground } from '$lib/notificationService';
@@ -80,6 +81,36 @@
     });
   }
 
+  function mergeLiveAttachmentsIntoExisting(chatId: string, msg: any): boolean {
+    if (!msg?.message_id || !Array.isArray(msg.attachments) || msg.attachments.length === 0) {
+      return false;
+    }
+    const hist = get(chatHistories).get(chatId);
+    if (!hist) return false;
+    const at = hist.findIndex((m: any) => m.id === msg.message_id);
+    if (at < 0) return false;
+
+    const existing = hist[at];
+    const incomingIdx = Number.isInteger(msg.attachment_index) ? Number(msg.attachment_index) : undefined;
+    const currentAtts = mergeBundleAttachment(existing.attachments, msg.attachments, incomingIdx);
+
+    const updated = hist.slice();
+    updated[at] = {
+      ...existing,
+      ...(msg.text && !existing.text ? { text: msg.text } : {}),
+      ...(msg.msg_index !== undefined && existing.msg_index === undefined ? { msg_index: msg.msg_index } : {}),
+      attachments: currentAtts,
+      pending: false,
+      describing: false,
+    };
+    chatHistories.update(h => {
+      const newMap = new Map(h);
+      newMap.set(chatId, updated);
+      return newMap;
+    });
+    return true;
+  }
+
   // A file event for a message already on screen completes that bubble (a file
   // this node requested completes the record it was requested for). True when it
   // did; the caller then appends nothing.
@@ -116,33 +147,45 @@
     if ($p2pMessages) {
       const msg = $p2pMessages;
       const messageId = msg.message_id || `${msg.sender_node_id}-${msg.text}`;
-      const completed = msg.sender_node_id !== "user" && msg.message_id
+      const p2pChatId = msg.sender_node_id === "user" ? (msg.conversation_id || activeChatId) : msg.sender_node_id;
+      const mergedLive = msg.sender_node_id !== "user"
+        && msg.merge_attachment === true
+        && mergeLiveAttachmentsIntoExisting(p2pChatId, msg);
+      const completed = !mergedLive && msg.sender_node_id !== "user" && msg.message_id
         && completeBubbleInPlace(msg.sender_node_id, msg.message_id, msg.attachments, msg.attachment_index);
 
-      if (!completed && !processedMessageIds.has(messageId)) {
+      if (!mergedLive && !completed && !processedMessageIds.has(messageId)) {
         processedMessageIds.add(messageId);
 
         const wasNearBottom = isNearBottom(chatWindow);
 
         chatHistories.update(h => {
           const newMap = new Map(h);
-          // For user's own messages (file sends), store in activeChatId
-          // For peer messages, store in sender's node_id
-          const chatId = msg.sender_node_id === "user" ? activeChatId : msg.sender_node_id;
+          const chatId = p2pChatId;
           const hist = newMap.get(chatId) || [];
+          const reconciled = msg.sender_node_id === "user" ? reconcileOwnPendingBubble(hist, msg) : null;
+          if (reconciled) {
+            newMap.set(chatId, reconciled);
+            return newMap;
+          }
+          if (msg.message_id && hist.some((x: any) => x.id === msg.message_id)) {
+            return newMap;
+          }
 
+          const taggedAtts = tagInitialBundleAttachments(msg.attachments, msg.attachment_index);
           const messageData: any = {
             // The id the backend gave this message, so the history backfill
             // can recognise the bubble as the same message rather than
             // drawing the conversation a second time.
             id: liveBubbleId(msg),
+            ...(msg.msg_index !== undefined ? { msg_index: msg.msg_index } : {}),
             sender: msg.sender_node_id,
             senderName: msg.sender_name,
             text: msg.text,
             timestamp: Date.now()
           };
-          if (msg.attachments && msg.attachments.length > 0) {
-            messageData.attachments = msg.attachments;
+          if (taggedAtts && taggedAtts.length > 0) {
+            messageData.attachments = taggedAtts;
           }
           newMap.set(chatId, [...hist, messageData]);
           return newMap;
@@ -243,10 +286,12 @@
     if ($groupFileReceived) {
       const msg = $groupFileReceived;
       const messageId = msg.message_id || `group-file-${msg.group_id}-${Date.now()}`;
-      const completed = !!msg.message_id
+      const mergedLive = msg.merge_attachment === true
+        && mergeLiveAttachmentsIntoExisting(msg.group_id, msg);
+      const completed = !mergedLive && msg.sender_node_id !== 'user' && !!msg.message_id
         && completeBubbleInPlace(msg.group_id, msg.message_id, msg.attachments, msg.attachment_index);
 
-      if (!completed && !processedMessageIds.has(messageId)) {
+      if (!mergedLive && !completed && !processedMessageIds.has(messageId)) {
         processedMessageIds.add(messageId);
 
         const wasNearBottom = isNearBottom(chatWindow);
@@ -254,6 +299,15 @@
         chatHistories.update(h => {
           const newMap = new Map(h);
           const hist = newMap.get(msg.group_id) || [];
+          const reconciled = msg.sender_node_id === 'user' ? reconcileOwnPendingBubble(hist, msg) : null;
+          if (reconciled) {
+            newMap.set(msg.group_id, reconciled);
+            return newMap;
+          }
+          if (msg.message_id && hist.some((x: any) => x.id === msg.message_id)) {
+            return newMap;
+          }
+          const taggedAtts = tagInitialBundleAttachments(msg.attachments, msg.attachment_index);
           const messageData: any = {
             // The id the backend gave this message, so the history backfill
             // can recognise the bubble as the same message rather than
@@ -270,22 +324,10 @@
             // A file this node's agent posted (chat_post_file) is drawn as the agent's.
             ...groupFileAgentFields(msg),
           };
-          if (msg.attachments && msg.attachments.length > 0) {
-            messageData.attachments = msg.attachments;
+          if (taggedAtts && taggedAtts.length > 0) {
+            messageData.attachments = taggedAtts;
           }
-          // Reconcile an optimistic pending bubble (our own image send) by
-          // filename — replace it in place instead of appending a duplicate.
-          const incomingFilename = msg.attachments?.[0]?.filename;
-          const pendingIdx = incomingFilename
-            ? hist.findIndex((x: any) => x.pending && x.attachments?.[0]?.filename === incomingFilename)
-            : -1;
-          if (pendingIdx !== -1) {
-            const next = [...hist];
-            next[pendingIdx] = messageData;
-            newMap.set(msg.group_id, next);
-          } else {
-            newMap.set(msg.group_id, [...hist, messageData]);
-          }
+          newMap.set(msg.group_id, [...hist, messageData]);
           return newMap;
         });
 
