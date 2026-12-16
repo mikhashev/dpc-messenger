@@ -130,3 +130,35 @@ async def test_more_than_the_cap_of_watched_folders_is_refused(tmp_path):
     assert MAX_FOLDERS == 32
     assert code == "too_many_folders"
     assert len(lib.list_folders()) == MAX_FOLDERS
+
+
+async def _refusal(lib, path):
+    with pytest.raises(MusicLibraryError) as err:
+        await lib.add_folder(str(path), scan=False)
+    return str(err.value)
+
+
+@pytest.mark.asyncio
+async def test_each_refusal_says_where_the_files_can_go(tmp_path, monkeypatch):
+    """Mike, 2026-11-29 and 2026-12-16: a folder of listening clips in the DPC temp folder was
+    refused with only the rule; each refusal now names an accepted place (card THE-REFUSAL-OF-A-
+    MUSIC-FOLDER-INSIDE-THE-DPC-HOME-DOES-NOT-SAY-WHERE-TO-PUT-THE-FILES)."""
+    home = tmp_path / "dpc"
+    (home / "temp" / "vocal-bench" / "clips_ab").mkdir(parents=True)
+    lib = _library(home)
+    await lib.open()
+    try:
+        inside = await _refusal(lib, home / "temp" / "vocal-bench" / "clips_ab")
+        dpc_itself = await _refusal(lib, home)
+        around = await _refusal(lib, tmp_path)
+        root = await _refusal(lib, Path(tmp_path.anchor))
+        user_home = await _refusal(lib, Path.home())
+        unc = await _refusal(lib, r"\\server\share\Music")
+    finally:
+        await lib.stop()
+    for msg in (inside, dpc_itself):
+        assert "inside the DPC home" in msg
+        assert str(home / "music") in msg and "outside" in msg, msg
+    for msg in (around, root, user_home):
+        assert "Pick the folder that holds the music" in msg, msg
+    assert "Copy the files to a folder on a local drive" in unc
