@@ -476,6 +476,8 @@ class LlamaServerProvider(DeepSeekProvider):
         self._cot_cache: Dict[str, str] = {}
 
         self._effort_translation_logged = False
+        # Per-call words the template refused, each reported once.
+        self._unaccepted_effort_warned: set = set()
         self._sampling_default_logged = False
 
     @staticmethod
@@ -893,10 +895,31 @@ class LlamaServerProvider(DeepSeekProvider):
     def _template_effort(self, requested: Optional[str]) -> Optional[str]:
         """One header word → one word the template accepts (or `off`, or None).
 
-        A per-call word beats the alias config; None everywhere means nobody
-        said anything and nothing is sent — which the template answers with
-        its own default, `xhigh`."""
-        raw = self._reasoning_effort_raw if requested is None else requested
+        A per-call word beats the alias config; a per-call word the template
+        cannot take falls back to the alias's word from AI Providers, and None
+        everywhere means nothing is sent — which the template answers with its
+        own default. Mike's call, team chat 308, 2026-12-16."""
+        if requested is None:
+            return self._accepted_effort(self._reasoning_effort_raw)
+        word = self._accepted_effort(requested)
+        if word is not None or not str(requested).strip():
+            return word
+        fallback = self._accepted_effort(self._reasoning_effort_raw)
+        said = str(requested).strip().lower()
+        # With no alias word the old path stands: Strata names its default itself.
+        if fallback is None or said in self._unaccepted_effort_warned:
+            return fallback
+        self._unaccepted_effort_warned.add(said)
+        logger.warning(
+            "%s '%s': effort '%s' is not a word this model's template accepts (%s) — "
+            "sending %s, the alias's own setting in AI Providers",
+            type(self).__name__, self.alias, said,
+            "/".join(self._template_efforts), fallback,
+        )
+        return fallback
+
+    def _accepted_effort(self, raw: Optional[str]) -> Optional[str]:
+        """`raw` as a word the template accepts, `off`, or None."""
         word = (raw or "").strip().lower()
         if word == REASONING_OFF:
             return REASONING_OFF
