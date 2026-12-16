@@ -730,7 +730,7 @@ async def _transcribe(runner: Any, job_id: str, engine: Any, wav: Path, melody_o
             if status == "done":
                 break
             if status in ("failed", "cancelled"):
-                raise _JobFailure(engine.with_log_tail(f"{engine.DISPLAY} /transcribe job {eid} {status}"))
+                raise _JobFailure(engine.failure(f"{engine.DISPLAY} /transcribe job {eid} {status}", eid))
             await asyncio.sleep(runner.engine_poll_s)
         _ctype, raw = await engine.fetch_result(eid, None)
         engine_job[0] = None
@@ -1094,7 +1094,7 @@ async def _tokenize(runner: Any, job_id: str, engine: Any, wav: Path, engine_job
             if status == "done":
                 break
             if status in ("failed", "cancelled"):
-                raise _JobFailure(engine.with_log_tail(f"{engine.DISPLAY} /tokenize job {eid} {status}"))
+                raise _JobFailure(engine.failure(f"{engine.DISPLAY} /tokenize job {eid} {status}", eid))
             await asyncio.sleep(runner.engine_poll_s)
         _ctype, raw = await engine.fetch_result(eid, None)
         engine_job[0] = None

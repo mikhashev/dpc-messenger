@@ -75,6 +75,10 @@ from .store import atomic_write_text, music_dir_of
 
 logger = logging.getLogger(__name__)
 
+# A failed job's reason as the engine gave it: kept per engine job until read, bounded.
+_MAX_JOB_ERROR_CHARS = 500
+_MAX_JOB_ERRORS_KEPT = 64
+
 # Its own process group, so CTRL_BREAK_EVENT reaches only the child (as the llama-server
 # supervisor does it).
 CREATION_NEW_PROCESS_GROUP = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
@@ -345,6 +349,9 @@ class SupervisedEngine:
         self._stopping = False
         self._busy = 0
         self._last_used = time.monotonic()
+        # The reason a failed engine job gave in its `GET /job` answer, by engine job id
+        # (yue2.cpp sends `error` since 343c292), taken once by `failure`.
+        self._job_errors: Dict[str, str] = {}
         self._watch_task: Optional[asyncio.Task] = None
         self._idle_task: Optional[asyncio.Task] = None
         self._previous_unloaded_for_start: bool = False
@@ -514,6 +521,11 @@ class SupervisedEngine:
                 return f.read().decode("utf-8", errors="replace").strip()
         except OSError:
             return ""
+
+    def failure(self, message: str, engine_job_id: str) -> str:
+        """`message`, with the reason the engine gave for that failed job, then the log tail."""
+        reason = self._job_errors.pop(str(engine_job_id), None)
+        return self.with_log_tail(f"{message}: {reason}" if reason else message)
 
     def with_log_tail(self, message: str) -> str:
         tail = self.tail_log(600)
@@ -1072,9 +1084,18 @@ class SupervisedEngine:
             raise MusicEngineError("engine_refused", f"GET /job?id={engine_job_id} answered {resp.status_code}: "
                                                      f"{resp.text[:200]}")
         try:
-            return str(resp.json()["status"])
+            data = resp.json()
+            status = str(data["status"])
         except (ValueError, KeyError, TypeError):
             raise MusicEngineError("engine_refused", f"GET /job answered no status: {resp.text[:200]}")
+        reason = data.get("error") if status == "failed" else None
+        if isinstance(reason, str) and reason.strip():
+            # Engine text, shown to the person: one line, no control characters, bounded.
+            line = " ".join("".join(c if c.isprintable() else " " for c in reason).split())
+            self._job_errors[str(engine_job_id)] = line[:_MAX_JOB_ERROR_CHARS]
+            while len(self._job_errors) > _MAX_JOB_ERRORS_KEPT:
+                self._job_errors.pop(next(iter(self._job_errors)))
+        return status
 
     async def fetch_result(self, engine_job_id: str, dest: Optional[Path] = None) -> Tuple[str, Optional[bytes]]:
         """The result of a done job: `(content type, body)`, or `(content type, None)` with

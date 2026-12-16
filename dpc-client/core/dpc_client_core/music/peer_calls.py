@@ -179,7 +179,7 @@ async def _synth_on_a_started_engine(engine: Any, backbone: str, adapters: Any, 
             if status == "done":
                 break
             if status in ("failed", "cancelled"):
-                raise MusicEngineError("engine_failed", engine.with_log_tail(f"yue2.cpp /synth job {eid} {status}"))
+                raise MusicEngineError("engine_failed", engine.failure(f"yue2.cpp /synth job {eid} {status}", eid))
             if loop.time() > deadline:
                 raise asyncio.TimeoutError(f"yue2.cpp /synth job {eid} did not finish within {timeout_s:g} s")
             await asyncio.sleep(poll_s)

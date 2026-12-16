@@ -1224,7 +1224,7 @@ class MusicJobRunner:
             if status == "done":
                 break
             if status in ("failed", "cancelled"):
-                raise _JobFailure(engine.with_log_tail(f"{engine.DISPLAY} {path} job {eid} {status}"))
+                raise _JobFailure(engine.failure(f"{engine.DISPLAY} {path} job {eid} {status}", eid))
             if loop.time() > deadline:
                 await engine.cancel(eid)
                 raise _JobFailure(f"{engine.DISPLAY} {path} job {eid} did not finish within {limit:g} s")
