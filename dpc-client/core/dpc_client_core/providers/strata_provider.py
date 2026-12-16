@@ -170,14 +170,14 @@ class StrataProvider(LlamaServerProvider):
         Strata fills an effort-less request from its own shared Chat settings
         or config (`Service.with_shared`), which DPC does not own; so a call
         that would send no word sends the template's default, the rung
-        `_served_effort` records for it."""
+        `_served_effort` records for it. A template whose default this node cannot
+        read gets no word and a warning: a rung nobody chose (it was `xhigh`, a step
+        above qwen4-35b's own `high`) is not sent in its place."""
         body = super()._build_extra_body(
             reasoning_effort, reasoning_budget_tokens, effective_max_tokens=effective_max_tokens,
         )
         if "chat_template_kwargs" not in body:
-            word = self._template_default
-            if word not in self._template_efforts:
-                word = "xhigh" if "xhigh" in self._template_efforts else None
+            word = self._template_default if self._template_default in self._template_efforts else None
             owner = self._reasoning_effort_raw if reasoning_effort is None else reasoning_effort
             owner = str(owner or "").strip().lower()
             if owner and not self._dropped_word_warned:
@@ -198,8 +198,8 @@ class StrataProvider(LlamaServerProvider):
                 self._no_effort_word_warned = True
                 logger.warning(
                     "strata '%s': no effort word to send — the template's default (%s) is not "
-                    "among its words (%s, from the %s) and neither is xhigh; Strata fills "
-                    "these calls from its own shared settings, and the usage row cannot name the rung",
+                    "among its words (%s, from the %s); Strata fills these calls from its own "
+                    "shared settings, and the usage row cannot name the rung",
                     self.alias, self._template_default or "unset",
                     "/".join(self._template_efforts), self._template_efforts_source,
                 )

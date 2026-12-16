@@ -147,30 +147,50 @@ describe('Strata alias-level reasoning effort and max_tokens fields', () => {
   it('the empty select says what is sent, and the help says what unset means', () => {
     const b = block('strata-reasoning-effort');
     expect(b).toContain("Not set — the chat template's default is sent");
+    expect(b).toContain('Not set — no word is sent');
     expect(b).toContain('<p class="help-text">');
     expect(block('strata-max-tokens')).toContain('Empty sends');
   });
 
-  it('the effort list is the chat template words, pinned to the backend TEMPLATE_EFFORTS', () => {
-    const backend = py.match(/^TEMPLATE_EFFORTS = \(([^)]*)\)/m);
-    expect(backend, 'TEMPLATE_EFFORTS is in the backend').not.toBeNull();
-    const words = [...backend![1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
-    const ui = src.match(/const STRATA_EFFORTS = \[([^\]]*)\];/);
-    expect(ui, 'STRATA_EFFORTS is in the script').not.toBeNull();
-    expect([...ui![1].matchAll(/'([^']+)'/g)].map((x) => x[1])).toEqual(words);
-    expect(block('strata-reasoning-effort')).toContain('strataEffortOptions(sp.reasoning_effort)');
-    expect(block('strata-reasoning-effort')).not.toContain('effortOptions(effortWords');
+  it("the effort list is the words the backend read from the alias's chat template, never a fixed list", () => {
+    // Mike's call, DPC Project team chat 292: a list written for an earlier model
+    // offered `medium` to a model that refuses it.
+    expect(src).not.toMatch(/const STRATA_EFFORTS = /);
+    const b = block('strata-reasoning-effort');
+    expect(b).toContain('strataEffortOptions(effortWords, editedConfig.providers[i].alias, sp.reasoning_effort)');
+    expect(b).not.toContain('effortOptions(effortWords, editedConfig.providers[i].alias, editedConfig');
+    const start = src.indexOf('id="strata-reasoning-effort-{i}"');
+    const section = src.slice(start, src.indexOf('id="strata-max-tokens-{i}"', start));
+    expect(section).toContain('The effort words were not read from this model\'s chat template');
+    expect(section).toContain('.error ??');
   });
 
-  it('a saved word outside the list stays selectable, off is not duplicated', () => {
-    const run = script('strataEffortOptions', ['current'], ['STRATA_EFFORTS']);
-    const opts = (cur?: string) => run(['low', 'medium', 'xhigh'], cur) as { value: string; label: string }[];
-    expect(opts().map((o) => o.value)).toEqual(['low', 'medium', 'xhigh']);
-    expect(opts('high').map((o) => o.value)).toEqual(['low', 'medium', 'xhigh', 'high']);
-    expect(opts('off').map((o) => o.value)).toEqual(['low', 'medium', 'xhigh']);
-    expect(opts('medium').map((o) => o.value)).toEqual(['low', 'medium', 'xhigh']);
-    expect(opts('max').at(-1)!.label).toContain('as xhigh');
-    expect(opts('loud').at(-1)!.label).toContain('refused on save');
+  it('a model\'s own words are offered, a saved word outside them stays, nothing is offered when none were read', () => {
+    const run = script('strataEffortOptions', ['allWords', 'alias', 'current'], []);
+    const words = {
+      qwen4: { words: ['xhigh', 'high', 'low', 'off'], default: 'high' },
+      qwen38: { words: ['xhigh', 'medium', 'low'], default: 'xhigh' },
+      unread: { words: null, default: null, error: 'the chat template names no effort words' },
+    };
+    const opts = (alias: string, cur?: string) => run(words, alias, cur) as { value: string; label: string }[];
+    expect(opts('qwen4').map((o) => o.value)).toEqual(['xhigh', 'high', 'low']);
+    expect(opts('qwen4').find((o) => o.value === 'high')!.label).toContain('default for this model');
+    expect(opts('qwen38').map((o) => o.value)).toEqual(['xhigh', 'medium', 'low']);
+    expect(opts('qwen4', 'medium').map((o) => o.value)).toEqual(['xhigh', 'high', 'low', 'medium']);
+    expect(opts('qwen4', 'medium').at(-1)!.label).toContain('refused on save');
+    expect(opts('qwen38', 'max').at(-1)!.label).toContain('as xhigh');
+    expect(opts('qwen4', 'off').map((o) => o.value)).toEqual(['xhigh', 'high', 'low']);
+    expect(opts('unread')).toEqual([]);
+    expect(opts('unread', 'low').map((o) => o.value)).toEqual(['low']);
+    // Unread words judge nothing (Anti's review, team chat 297): no "refused on save".
+    expect(opts('unread', 'low')[0].label).toContain('not checked');
+    expect(opts('unread', 'low')[0].label).not.toContain('refused on save');
+    expect(opts('missing', 'low')[0].label).toContain('not checked');
+  });
+
+  it('a save reads the effort words again, so a new or repaired alias is not judged by stale ones', () => {
+    const save = src.slice(src.indexOf('async function doSave'), src.indexOf('async function doSave') + 4000);
+    expect(save).toContain('refreshEffortWords()');
   });
 
   it('an emptied effort or ceiling deletes the key instead of writing "" or 0', () => {

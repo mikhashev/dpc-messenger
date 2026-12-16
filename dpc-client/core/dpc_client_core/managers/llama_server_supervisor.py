@@ -2382,7 +2382,13 @@ def gguf_effort_dictionary(path: str) -> Optional[Tuple[Tuple[str, ...], Optiona
 
 
 _EFFORT_GUARD = re.compile(r"reasoning_effort\s+not\s+in\s*\(([^)]*)\)")
-_EFFORT_DEFAULT = re.compile(r"reasoning_effort\s*\|\s*default\(\s*'([^']+)'")
+# The default a template applies to a call with no word, in either spelling a
+# template uses: `reasoning_effort | default('xhigh')` (qwen3.8-flash-next) or
+# `... reasoning_effort if reasoning_effort is not none else 'high'` (qwen4-35b).
+_EFFORT_DEFAULT = re.compile(
+    r"""reasoning_effort\s*\|\s*default\(\s*['"]([^'"]+)['"]"""
+    r"""|reasoning_effort\s+if\s+reasoning_effort\s+is\s+not\s+none\s+else\s+['"]([^'"]+)['"]"""
+)
 
 
 def effort_dictionary_of(template: str) -> Optional[Tuple[Tuple[str, ...], Optional[str]]]:
@@ -2394,7 +2400,7 @@ def effort_dictionary_of(template: str) -> Optional[Tuple[Tuple[str, ...], Optio
     if not words:
         return None
     default = _EFFORT_DEFAULT.search(template)
-    return words, (default.group(1) if default else None)
+    return words, ((default.group(1) or default.group(2)) if default else None)
 
 
 def _gguf_attention_kv_dims(path: str) -> Optional[Tuple[int, int]]:

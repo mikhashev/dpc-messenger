@@ -1176,7 +1176,7 @@
     aliasTouched = newProvider.alias.trim() !== '';
   }
 
-  let effortWords: Record<string, { words: string[]; default: string | null }> = {};
+  let effortWords: Record<string, { words: string[] | null; default: string | null; error?: string }> = {};
 
   const FLEET_EFFORTS = ['low', 'medium', 'high', 'max'];
 
@@ -1198,30 +1198,43 @@
     }));
   }
 
-  // The words a Strata chat template takes. The backend reads them from a GGUF
-  // (`effort_words`, keyed by gguf_path), which a Strata alias has none of, so
-  // this mirrors `TEMPLATE_EFFORTS` in llamacpp_server_provider.py; a test pins
-  // the two equal. `high` and `max` reach the engine as `xhigh`, so they are not
-  // offered as separate rungs.
-  const STRATA_EFFORTS = ['low', 'medium', 'xhigh'];
+  // The words a Strata alias's chat template takes, as the backend read them from
+  // that template (`effort_words[alias]`, with `error` when it could not). No list
+  // is kept here: one written for an earlier model offered `medium` to a model that
+  // refuses it (Mike's call, DPC Project team chat 292).
 
-  /** The Strata list. A stored value outside it (an old `high`) stays on the
-   *  list so opening the form cannot silently clear it. */
-  function strataEffortOptions(current?: string) {
-    const words = current && current !== 'off' && !STRATA_EFFORTS.includes(current)
-      ? [...STRATA_EFFORTS, current]
-      : STRATA_EFFORTS;
+  /** The model's own words, `off` aside; a stored value outside them stays on the list
+   *  so opening the form cannot silently clear it. Empty when the words were not read. */
+  function strataEffortOptions(allWords: typeof effortWords, alias: string, current?: string) {
+    const read = Array.isArray(allWords[alias]?.words);
+    const known = (allWords[alias]?.words ?? []).filter((w) => w !== 'off');
+    const fallback = allWords[alias]?.default;
+    const words = current && current !== 'off' && !known.includes(current)
+      ? [...known, current]
+      : known;
     return words.map((w) => ({
       value: w,
-      label: w + (STRATA_EFFORTS.includes(w) ? ''
-        : w === 'high' || w === 'max' ? ' — sent to the engine as xhigh'
-        : ' — not a word of the template, refused on save'),
+      label: w + (w === fallback ? ' — default for this model' : '')
+        + (known.includes(w) ? ''
+          // Unread words judge nothing: the save does not check a word then either.
+          : !read ? ' — not checked, the template was not read'
+          : (w === 'high' || w === 'max') && known.includes('xhigh') ? ' — sent to the engine as xhigh'
+          : ' — not a word of this model, refused on save'),
     }));
   }
 
   // Load config when modal opens
   $: if (open && !config) {
     loadConfig();
+  }
+
+  async function refreshEffortWords() {
+    try {
+      const result = await sendCommand('get_providers_config', {});
+      if (result.status === 'success') effortWords = result.effort_words || {};
+    } catch (error) {
+      console.error('Error reloading effort words:', error);
+    }
   }
 
   async function loadConfig() {
@@ -1336,6 +1349,9 @@
 
         // Update the displayed config
         config = JSON.parse(JSON.stringify(editedConfig));
+        // A saved alias may name another template now (a new alias, a fixed install
+        // path): its effort words are read again, not kept from when the window opened.
+        void refreshEffortWords();
 
         // Exit edit mode
         editMode = false;
@@ -3112,7 +3128,7 @@
                           unset and nothing is sent, and the model applies its own default.
                           {#if effortWords[editedConfig.providers[i].alias]}
                             This model's chat template accepts
-                            <code>{effortWords[editedConfig.providers[i].alias].words.join(', ')}</code>
+                            <code>{effortWords[editedConfig.providers[i].alias].words?.join(', ')}</code>
                             {#if effortWords[editedConfig.providers[i].alias].default}
                               and defaults to
                               <code>{effortWords[editedConfig.providers[i].alias].default}</code>
@@ -3866,19 +3882,39 @@
                           value={sp.reasoning_effort ?? ''}
                           on:change={(e) => setStr(i, 'reasoning_effort', e.currentTarget.value)}
                         >
-                          <option value="">Not set — the chat template's default is sent</option>
+                          <option value="">{effortWords[editedConfig.providers[i].alias]?.default
+                            ? "Not set — the chat template's default is sent"
+                            : 'Not set — no word is sent'}</option>
                           <option value="off">Off</option>
-                          {#each strataEffortOptions(sp.reasoning_effort) as w}
+                          {#each strataEffortOptions(effortWords, editedConfig.providers[i].alias, sp.reasoning_effort) as w}
                             <option value={w.value}>{w.label}</option>
                           {/each}
                         </select>
-                        <p class="help-text">
-                          The level this alias asks for when neither the chat nor the agent named one. Unset
-                          still sends a word: Strata would fill a request without one from its own shared
-                          settings, so DPC sends the chat template's default rung (<code>xhigh</code> when the
-                          template names none). The list is the words of Strata's chat template. A word the
-                          template refuses is refused on save.
-                        </p>
+                        {#if effortWords[editedConfig.providers[i].alias]?.words}
+                          <p class="help-text">
+                            The level this alias asks for when neither the chat nor the agent named one.
+                            This model's chat template accepts
+                            <code>{effortWords[editedConfig.providers[i].alias].words?.join(', ')}</code>
+                            {#if effortWords[editedConfig.providers[i].alias].default}
+                              and defaults to <code>{effortWords[editedConfig.providers[i].alias].default}</code>
+                            {/if}
+                            — read from the template, and the list above offers exactly those.
+                            {#if effortWords[editedConfig.providers[i].alias].default}
+                              Unset sends the template's default;
+                            {:else}
+                              The template names no default DPC can read, so unset sends no word and Strata fills
+                              the call from its own shared settings;
+                            {/if}
+                            a word the template refuses is refused on save.
+                          </p>
+                        {:else}
+                          <p class="help-text warn">
+                            The effort words were not read from this model's chat template
+                            ({effortWords[editedConfig.providers[i].alias]?.error ?? 'nothing was reported for this alias yet'}).
+                            No list is offered, and a call that names no word, or one the model refuses, goes
+                            out with no word: Strata then fills it from its own shared settings.
+                          </p>
+                        {/if}
                       </div>
 
                       <div class="form-group">

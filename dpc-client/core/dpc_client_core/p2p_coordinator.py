@@ -37,6 +37,11 @@ from .guest_vendor_quota import guest_vendor_quota_refusal
 
 logger = logging.getLogger(__name__)
 
+# How deep each effort word thinks, shallow to deep. Chat templates list their
+# words in any order (qwen4-35b: xhigh, high, low, off), so a rank is never read
+# from a template's listing.
+_RUNG_DEPTH = {"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
+
 #: What a row this door writes says about who called, and the word the daily
 #: ceiling counts under. One constant for the writer and the counter: a quota
 #: that summed a different word from the one `_record_peer_call` writes would
@@ -451,16 +456,23 @@ class P2PCoordinator:
     def _lower_rung(wanted: str, cap: str, words: Optional[List[str]]) -> Optional[str]:
         """The lower of two rungs, or None when the two cannot be ranked.
 
-        The alias's own ladder first, in the order its model named it; the shared
-        scale otherwise, which is where `xhigh` and `max` meet. Neither: a ceiling
-        this node cannot apply, which is not an open door.
+        Two words of the alias's own ladder are ranked by depth, never by the order
+        the template lists them: both live templates list theirs deepest first
+        (`xhigh, high, low, off`), and reading that as shallow-to-deep let a peer
+        past this node's cap. Any two words of known depth rank the same way; the
+        shared scale only for the rest. Neither: a ceiling this node cannot apply,
+        which is not an open door.
         """
         from .providers.base import REASONING_EFFORTS, REASONING_OFF, normalize_reasoning_effort
 
         if words:
-            ladder = (REASONING_OFF,) + tuple(words)
-            if wanted in ladder and cap in ladder:
-                return wanted if ladder.index(wanted) <= ladder.index(cap) else cap
+            ladder = {REASONING_OFF, *words}
+            if wanted in ladder and cap in ladder and wanted in _RUNG_DEPTH and cap in _RUNG_DEPTH:
+                return wanted if _RUNG_DEPTH[wanted] <= _RUNG_DEPTH[cap] else cap
+        # Two words of known depth rank by depth here too: the shared scale folds
+        # `xhigh` into `high`, which would let `xhigh` pass a `high` cap as a tie.
+        if wanted in _RUNG_DEPTH and cap in _RUNG_DEPTH:
+            return wanted if _RUNG_DEPTH[wanted] <= _RUNG_DEPTH[cap] else cap
         shared = (REASONING_OFF,) + REASONING_EFFORTS
         low, high = normalize_reasoning_effort(wanted), normalize_reasoning_effort(cap)
         if low is None or high is None:
