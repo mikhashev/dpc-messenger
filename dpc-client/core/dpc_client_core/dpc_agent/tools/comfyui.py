@@ -1005,6 +1005,25 @@ def cancel_comfyui_jobs_of_stopped_turn(ctx: Optional[ToolContext], turn_id: str
     return count
 
 
+def _owner_stop_tool_message(job: Any) -> str:
+    """Tool answer matching the owner-stop wake prompt so waiting calls do not auto-resubmit."""
+    jid = getattr(job, "job_id", "") or ""
+    suffix = f"; job_id={jid}" if jid else ""
+    return (
+        f"Cancelled by the owner (Stop ComfyUI{suffix}). "
+        "The owner stopped this ComfyUI render from DPC. Do not re-submit it automatically; "
+        "report the stop to the user."
+    )
+
+
+def _is_owner_stopped_job(job: Any) -> bool:
+    return job is not None and (
+        getattr(job, "cancelled_by", None) == "owner"
+        or bool(getattr(job, "_owner_stop_requested", False))
+        or bool(getattr(job, "_owner_stop_sent", False))
+    )
+
+
 def _terminal_job_message(job: Any) -> Optional[str]:
     """Format terminal ComfyUIJob state (`done` / `failed` / `cancelled`), or None if unfinished."""
     state = getattr(job, "state", None)
@@ -1016,6 +1035,8 @@ def _terminal_job_message(job: Any) -> Optional[str]:
     if state == "failed":
         return f"Error: {getattr(job, 'error', None) or 'ComfyUI job failed.'}"
     if state == "cancelled":
+        if getattr(job, "cancelled_by", None) == "owner":
+            return _owner_stop_tool_message(job)
         return f"Cancelled: {getattr(job, 'error', None) or 'cancelled before execution.'}"
     return None
 
@@ -1318,6 +1339,10 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                     stop_event=getattr(ctx, "turn_stop_event", None),
                     kill_event=getattr(ctx, "turn_kill_event", None),
                 )
+                owner_kw = _job_owner_kwargs(ctx)
+                if job.state == "cancelled" and job.cancelled_by == "owner":
+                    coordinator.mark_job_observed(job.job_id, **owner_kw)
+                    return _owner_stop_tool_message(job)
                 if job.prompt_id:
                     return (
                         f"Queued. prompt_id={job.prompt_id} (job_id={job.job_id}). "
@@ -1325,7 +1350,6 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                         + effective_params
                         + warnings_suffix
                     )
-                owner_kw = _job_owner_kwargs(ctx)
                 if job.state == "failed":
                     coordinator.mark_job_observed(job.job_id, **owner_kw)
                     if str(job.error or "").startswith("ComfyUI unreachable"):
@@ -1695,6 +1719,12 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
                 while time.monotonic() < deadline:
                     if _turn_stopped(ctx):
                         return "Stopped while waiting for ComfyUI."
+                    if job is not None:
+                        terminal = _terminal_job_message(job)
+                        if terminal is not None:
+                            if coordinator is not None and is_owner:
+                                coordinator.mark_job_observed(job.job_id, **owner_kw)
+                            return terminal
 
                     resp = await client.get(f"{api_url.rstrip('/')}/history/{resolved_id}")
                     resp.raise_for_status()
@@ -1706,6 +1736,20 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
 
                         if status_str == "error":
                             msgs = status_info.get("messages", [])
+                            interrupted = any(
+                                isinstance(m, list) and m and m[0] == "execution_interrupted"
+                                for m in msgs
+                            )
+                            if interrupted and _is_owner_stopped_job(job):
+                                if is_owner and getattr(job, "state", None) in _UNFINISHED_STATES:
+                                    job.state = "cancelled"
+                                    job.cancelled_by = "owner"
+                                    job.external_cancel = False
+                                    job.error = "Cancelled by the owner (Stop ComfyUI)."
+                                    job.finished_at = time.time()
+                                if coordinator is not None and job is not None and is_owner:
+                                    coordinator.mark_job_observed(job.job_id, **owner_kw)
+                                return _owner_stop_tool_message(job)
                             if coordinator is not None and job is not None and is_owner:
                                 coordinator.mark_job_observed(job.job_id, **owner_kw)
                             return f"Error: workflow failed: {msgs}"
@@ -1725,6 +1769,16 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
                     else:
                         in_queue = await _is_prompt_in_queue(client, api_url, resolved_id)
                         if in_queue is False:
+                            if _is_owner_stopped_job(job):
+                                if is_owner and getattr(job, "state", None) in _UNFINISHED_STATES:
+                                    job.state = "cancelled"
+                                    job.cancelled_by = "owner"
+                                    job.external_cancel = False
+                                    job.error = "Cancelled by the owner (Stop ComfyUI)."
+                                    job.finished_at = time.time()
+                                if coordinator is not None and job is not None and is_owner:
+                                    coordinator.mark_job_observed(job.job_id, **owner_kw)
+                                return _owner_stop_tool_message(job)
                             if (
                                 is_owner
                                 and job is not None

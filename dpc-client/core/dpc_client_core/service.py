@@ -15193,19 +15193,24 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "command": answer["command"], "truncated": answer["truncated"]}
 
     @slow_command
-    async def stop_local_engine(self, alias: str = "", timeout: Optional[float] = None) -> Dict[str, Any]:
+    async def stop_local_engine(
+        self, alias: str = "", timeout: Optional[float] = None, force: bool = False,
+    ) -> Dict[str, Any]:
         """Stop a local engine's child by hand to free the card (ADR-044 point 4).
 
         Slow: the drain lets a running generation finish first; `timeout` bounds that wait (0: the
-        Agent map's Kill, which cuts a running generation, Mike's call 2026-12-12). `live_saved` is what the
-        drain's own save outcome (`outcome`, `bytes`, `ms`, `reason`, the shape of
+        Agent map's Kill, which cuts a running generation, Mike's call 2026-12-12). `force=True`
+        requests a forced stop on busy leases that support it (e.g. ComfyUI). `live_saved` is what
+        the drain's own save outcome (`outcome`, `bytes`, `ms`, `reason`, the shape of
         `last_swap.live_saved`), or null when nothing live was saved or saving is off."""
         from dpc_client_core.managers.llama_server_supervisor import CardHeldError
         from dpc_client_core.providers.llamacpp_server_provider import stop_local_engine_with_live_saved
         if not alias:
             return {"status": "error", "message": "alias required"}
         try:
-            stopped, live_saved = await stop_local_engine_with_live_saved(alias, timeout)
+            stopped, live_saved = await stop_local_engine_with_live_saved(
+                alias, timeout, force=bool(force),
+            )
         except CardHeldError as exc:
             logger.info("stop_local_engine refused for alias=%s: %s", alias, exc)
             return {"status": "error", "message": str(exc)}

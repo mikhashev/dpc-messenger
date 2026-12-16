@@ -16,6 +16,7 @@ export interface CardHolder {
     state: string;
     busy: boolean;
     purpose: string | null;
+    uses?: string[];
     agent_id: string | null;
     conversation_id: string | null;
     peer_id?: string | null;
@@ -138,6 +139,8 @@ export interface CardHolderLine {
     musicEngine: string | null;
     /** Show a warning before stopping a busy holder or external render that may keep VRAM. */
     warnMemory: boolean;
+    /** Warning text displayed while stop confirmation is armed. */
+    warnText: string;
 }
 
 export interface CardWaiterLine {
@@ -224,6 +227,10 @@ export function cardLeaseView(snap: CardLeaseSnapshot | null, nowMs: number,
     const holders = snap.holders.map((h): CardHolderLine => {
         const name = h.display || h.client;
         const isMusic = h.kind === 'music';
+        const uses = Array.isArray(h.uses) && h.uses.length > 0
+            ? h.uses
+            : (h.purpose ? [h.purpose] : []);
+        const hasOutsideUse = uses.some((u) => /not queued through dpc/i.test(u));
         return {
             key: h.client,
             client: h.client,
@@ -242,6 +249,13 @@ export function cardLeaseView(snap: CardLeaseSnapshot | null, nowMs: number,
             stopCommand: isMusic ? 'stop_music_engine' : 'stop_local_engine',
             musicEngine: isMusic ? h.client.replace(/^music:/, '') : null,
             warnMemory: h.busy || h.kind === 'external',
+            warnText: h.kind === 'external' && h.busy && hasOutsideUse
+                ? "ComfyUI is running a render started outside DPC (in ComfyUI's own UI). DPC cannot stop outside renders; stop it in ComfyUI's UI or wait for it to finish."
+                : h.kind === 'external' && h.busy
+                    ? 'Confirming interrupts the running ComfyUI render — work in progress is lost — and frees the card; queued renders stay queued and will start next if nothing else waits for the card.'
+                    : h.kind === 'external'
+                        ? "Unloads ComfyUI models from GPU memory; any render started outside DPC in ComfyUI's own UI cannot be stopped here."
+                        : 'A running render or job may still hold GPU memory until it stops or finishes (and busy music jobs will be cancelled).',
         };
     });
     const waiters = snap.waiters.map((w, i): CardWaiterLine => {

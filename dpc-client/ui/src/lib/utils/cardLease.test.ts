@@ -369,3 +369,51 @@ describe('empty Waiting line in CARD QUEUE', () => {
         expect(mapSrc).toContain('{card.emptyWaitersLine}');
     });
 });
+
+describe('ComfyUI holder stop warning and force option', () => {
+    it('warns of lost render progress on a busy external ComfyUI holder while preserving queue notice', () => {
+        const busyComfy = holder({
+            client: 'external:comfyui-local', display: 'ComfyUI', kind: 'external', engine: 'comfyui', busy: true,
+        });
+        const outsideComfy = holder({
+            client: 'external:comfyui-local', display: 'ComfyUI', kind: 'external', engine: 'comfyui', busy: true,
+            purpose: '1 job not queued through DPC', uses: ['1 job not queued through DPC'],
+        });
+        const outsidePurposeOnly = holder({
+            client: 'external:comfyui-local', display: 'ComfyUI', kind: 'external', engine: 'comfyui', busy: true,
+            purpose: '2 jobs not queued through DPC',
+        });
+        const idleComfy = holder({
+            client: 'external:comfyui-local', display: 'ComfyUI', kind: 'external', engine: 'comfyui', busy: false,
+        });
+        const musicBusy = holder({
+            client: 'music:yue2', display: 'yue2.cpp', kind: 'music', engine: 'yue2.cpp', busy: true,
+        });
+
+        const busyView = cardLeaseView(snap({ holders: [busyComfy] }), NOW)!;
+        expect(busyView.holders[0].warnMemory).toBe(true);
+        expect(busyView.holders[0].warnText).toContain('interrupts the running ComfyUI render');
+        expect(busyView.holders[0].warnText).toContain('work in progress is lost');
+        expect(busyView.holders[0].warnText).toContain('queued renders stay queued');
+        expect(busyView.holders[0].warnText).toContain('will start next');
+
+        for (const ext of [outsideComfy, outsidePurposeOnly]) {
+            const outsideView = cardLeaseView(snap({ holders: [ext] }), NOW)!;
+            expect(outsideView.holders[0].warnMemory).toBe(true);
+            expect(outsideView.holders[0].warnText).toContain('DPC cannot stop outside renders');
+            expect(outsideView.holders[0].warnText).not.toContain('interrupts the running ComfyUI render');
+        }
+
+        const idleView = cardLeaseView(snap({ holders: [idleComfy] }), NOW)!;
+        expect(idleView.holders[0].warnMemory).toBe(true);
+        expect(idleView.holders[0].warnText).toContain('outside DPC');
+
+        const musicView = cardLeaseView(snap({ holders: [musicBusy] }), NOW)!;
+        expect(musicView.holders[0].warnText).toContain('busy music jobs will be cancelled');
+    });
+
+    it('wires AgentMap.svelte to pass force: h.busy for external holders and render h.warnText', () => {
+        expect(mapSrc).toContain("h.kind === 'external' ? { alias: h.client, force: h.busy } : { alias: h.client }");
+        expect(mapSrc).toContain('{h.warnText}');
+    });
+});

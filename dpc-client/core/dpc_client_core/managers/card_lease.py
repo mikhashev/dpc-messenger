@@ -311,7 +311,8 @@ class CardLease:
                  shares_with: Optional[Callable[["CardLease"], bool]] = None,
                  eta_s: Callable[[], Optional[float]] = lambda: None,
                  stop_hint: str = "",
-                 yield_bound_s: Optional[float] = None):
+                 yield_bound_s: Optional[float] = None,
+                 on_force_stop: Optional[Callable[[str, Optional[float]], Awaitable[bool]]] = None):
         if not holder or not isinstance(holder, str):
             raise ValueError(f"a card lease needs a holder name, not {holder!r}")
         if yield_cost not in _YIELD_COSTS:
@@ -333,6 +334,7 @@ class CardLease:
             raise ValueError(f"yield_bound_s is seconds above 0, or None for none, never {yield_bound_s!r}")
         self.yield_bound_s = None if yield_bound_s is None else float(yield_bound_s)
         self._on_yield = on_yield
+        self._on_force_stop = on_force_stop
         # Whether this lease waits for a busy supervisor and swaps an idle one out by the owner-start
         # rule, with the swap on (section 2.2 item 12; ADR-052 section 3.2 builds music engines with
         # True, Mike #70; Whisper too since S3b, item 1a decided 2026-11-23). False: it waits for a
@@ -794,15 +796,18 @@ class CardLease:
         self._on_yield = on_yield
 
     @_sup.on_the_owner_loop
-    async def let_go_by_hand(self, why: str, bound: Optional[float] = None) -> bool:
-        """A person's Stop: an idle lease lets go now, a busy one raises `LeaseBusy` naming its uses.
-        `bound` is seconds to wait for the yield (None: until it ends). True when the card was let
-        go (or nothing was loaded); False when the client refused or could not, nothing is granted,
-        or `bound` ran out first (the yield goes on and the lease stays marked until it ends: the
-        caller may ask again or look at the state)."""
+    async def let_go_by_hand(self, why: str, bound: Optional[float] = None, *, force: bool = False) -> bool:
+        """A person's Stop: an idle lease lets go now; a busy one invokes `on_force_stop` when
+        `force=True` (if provided) or raises `LeaseBusy` naming its uses. `bound` is seconds to wait
+        for the yield (None: until it ends). True when the card was let go (or nothing was loaded);
+        False when the client refused or could not, nothing is granted, or `bound` ran out first
+        (the yield goes on and the lease stays marked until it ends: the caller may ask again or
+        look at the state)."""
         if not self._granted:
             return False
         if not self._draining and self._busy_for_the_card(self.state):
+            if force and self._on_force_stop is not None:
+                return bool(await self._on_force_stop(why, bound))
             raise LeaseBusy(f"{self.display} is busy with {self.who_uses()}", self.alias, self.ENGINE)
         deadline = None if bound is None else _clock() + bound
         try:

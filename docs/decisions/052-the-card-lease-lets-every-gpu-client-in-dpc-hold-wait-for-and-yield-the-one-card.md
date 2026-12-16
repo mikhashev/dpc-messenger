@@ -3921,3 +3921,26 @@ ADR-054 Q7's words (#115, #125, #126, #128) with no GLOSSARY row yet (Q4).
   for a supervisor. Bad: the owner's next job may find the engine on other adapters and restart. (b)
   Never: the peer waits for the idle stop (up to 300 s). Good: the owner's warm engine is never
   touched. Bad: up to 5 minutes lost per call. **Pick: (a).**
+
+## Amendment, 2026-12-16 — forced Stop by hand on a busy lease with an owner-stop hook
+
+**Decision (backlog card STOP-COMFYUI-ON-THE-AGENT-MAP-ARMS-A-CONFIRMATION-AND-THEN-REFUSES-A-BUSY-COMFYUI-SO-A-RENDER-CANNOT-BE-STOPPED-FROM-DPC, team chat #283 / #298 / #302).**
+Section 2.2 item 8 is amended so a person's confirmed Stop (`stop_local_engine(..., force=True)`) on a
+busy lease registered with an `on_force_stop` hook (`CardLease(..., on_force_stop=...)`) calls that
+hook instead of raising `LeaseBusy` unconditionally:
+
+- **ComfyUI (`external:comfyui-local`)** registers `_force_stop_by_owner`. When `force=True` on a
+  busy holder (as sent by the Agent map once the owner confirms), it first refuses outside renders
+  not queued through DPC (`LeaseBusy`, naming `"not queued through DPC"`), then cancels a
+  pre-submission DPC job synchronously or targets only DPC's prompt in ComfyUI (`POST /queue`
+  `{"delete": [prompt_id]}` when pending; else tries atomic `POST /api/jobs/{prompt_id}/cancel` and
+  falls back to a single `POST /interrupt {"prompt_id": ...}` on ComfyUI ≥ `MIN_COMFYUI_VERSION`
+  0.3.57, refusing older or unknown ComfyUI versions before issuing any write rather than risking a
+  global `/interrupt`). It marks the job `cancelled_by="owner"`, wakes the owning agent with
+  `reason="job_interrupted"` (or `"job_failed"` if the same wake batch also carries a failed job)
+  naming the owner stop and instructing not to re-submit it, waits for the open lease use to close,
+  and releases the card via `give_up_for` (`POST /free`) while preserving already-queued DPC jobs in
+  DPC's queue.
+- **Unchanged holders and non-forced calls:** `force=False` and leases without `on_force_stop`
+  (Whisper, music engines, embedding/NER) continue to raise `LeaseBusy` when busy; supervised
+  inference engines (`llama-server`, Strata) ignore `force` and still run `stop_by_hand`.

@@ -279,7 +279,7 @@
     try {
       const r: any = h.stopCommand === 'stop_music_engine'
         ? await sendCommand('stop_music_engine', h.musicEngine ? { engine: h.musicEngine, force: h.busy } : { force: h.busy })
-        : await sendCommand('stop_local_engine', { alias: h.client });
+        : await sendCommand('stop_local_engine', h.kind === 'external' ? { alias: h.client, force: h.busy } : { alias: h.client });
       if (r && typeof r === 'object' && r.status === 'error') {
         cardActionError = r.message || `${h.stopLabel} failed`;
       } else if (r === false) {
@@ -657,7 +657,7 @@
               </div>
               {#if cardStopArmed === h.client}
                 <div class="limit-warning small">
-                  A running render or job may still hold GPU memory until it stops or finishes (and busy music jobs will be cancelled).
+                  {h.warnText}
                 </div>
               {/if}
             {/each}

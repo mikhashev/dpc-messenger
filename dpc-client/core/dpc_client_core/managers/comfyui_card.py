@@ -402,11 +402,15 @@ class ComfyUIJob:
     wake_notified: bool = False
     result_observed: bool = False
     external_cancel: bool = False
+    cancelled_by: Optional[str] = None
     quiet_notify_on_done: bool = False
     wake_state: Optional[str] = None
     wake_depth: int = 0
     active_waiters: int = 0
     _reattach_poll: bool = False
+    _owner_stop_requested: bool = False
+    _owner_stop_sent: bool = False
+    _owner_interrupt_sent_for: Optional[str] = None
     ready_event: asyncio.Event = field(default_factory=asyncio.Event)
 
     def __post_init__(self) -> None:
@@ -461,6 +465,7 @@ class ComfyUIJob:
             "wake_notified": bool(self.wake_notified),
             "result_observed": bool(self.result_observed),
             "external_cancel": bool(self.external_cancel),
+            "cancelled_by": self.cancelled_by,
             "quiet_notify_on_done": bool(self.quiet_notify_on_done),
             "wake_state": self.wake_state if self.wake_state in _VALID_WAKE_STATES else "none",
             "wake_depth": max(0, int(self.wake_depth or 0)),
@@ -522,6 +527,7 @@ class ComfyUIJob:
             wake_notified=bool(data.get("wake_notified", False)),
             result_observed=bool(data.get("result_observed", False)),
             external_cancel=bool(data.get("external_cancel", False)),
+            cancelled_by=_safe_opt_str(data.get("cancelled_by"), max_len=40),
             quiet_notify_on_done=bool(data.get("quiet_notify_on_done", False)),
             wake_state=wake_state,
             wake_depth=max(0, _safe_int(data.get("wake_depth"), 0)),
@@ -542,6 +548,7 @@ class ComfyUIWakeJobSummary:
     state: str
     outputs: List[str] = field(default_factory=list)
     error: Optional[str] = None
+    cancelled_by: Optional[str] = None
 
 
 @dataclass
@@ -571,6 +578,7 @@ def _summarize_job(job: ComfyUIJob) -> ComfyUIWakeJobSummary:
         state=job.state,
         outputs=list(job.outputs),
         error=job.error,
+        cancelled_by=job.cancelled_by,
     )
 
 
@@ -584,9 +592,19 @@ def _sanitize_untrusted(text: Any, *, max_len: int) -> Optional[str]:
 
 def format_comfyui_wake_prompt(event: ComfyUIWakeEvent) -> str:
     """Build the automatic wake prompt delivered to the agent."""
+    cancelled_jobs = [j for j in event.jobs if j.state == "cancelled"]
+    has_owner_stop = any(j.cancelled_by == "owner" for j in cancelled_jobs)
+    only_owner_stops = has_owner_stop and all(j.cancelled_by == "owner" for j in cancelled_jobs)
+    interrupted_header = (
+        "ComfyUI wake-up: a ComfyUI render was stopped by the owner."
+        if only_owner_stops
+        else "ComfyUI wake-up: a ComfyUI render was interrupted or stopped by the owner."
+        if has_owner_stop
+        else "ComfyUI wake-up: a ComfyUI render was interrupted or disappeared from the server."
+    )
     header_map = {
         "job_failed": "ComfyUI wake-up: a ComfyUI render failed.",
-        "job_interrupted": "ComfyUI wake-up: a ComfyUI render was interrupted or disappeared from the server.",
+        "job_interrupted": interrupted_header,
         "startup_reconciled": "ComfyUI wake-up (after DPC restart): reconciled your ComfyUI render queue status.",
         "queue_complete": (
             "ComfyUI wake-up: your queued ComfyUI render is complete."
@@ -625,6 +643,9 @@ def format_comfyui_wake_prompt(event: ComfyUIWakeEvent) -> str:
                 )
             else:
                 short_lines.append(job_lines[-1])
+        elif j.state == "cancelled" and j.cancelled_by == "owner":
+            job_lines.append(f"{prefix}: cancelled by the owner (Stop ComfyUI)")
+            short_lines.append(job_lines[-1])
         elif j.error:
             safe_err = _sanitize_untrusted(j.error, max_len=MAX_WAKE_ERROR_LEN) or "error"
             job_lines.append(
@@ -645,10 +666,24 @@ def format_comfyui_wake_prompt(event: ComfyUIWakeEvent) -> str:
         label = _sanitize_untrusted(j.workflow_label, max_len=120) or "workflow"
         remaining_lines.append(f"  - {j.job_id} ([UNTRUSTED label={label}]): {j.state}")
 
-    if any(j.state == "failed" for j in event.jobs):
+    has_failed = any(j.state == "failed" for j in event.jobs)
+    has_owner_stop = any(j.state == "cancelled" and j.cancelled_by == "owner" for j in event.jobs)
+    if has_failed and has_owner_stop:
+        footer = (
+            "Report the failure to the user (call comfyui_diagnose with the prompt_id if you need details) "
+            "and let them know what finished or still remains. "
+            "The owner also stopped a ComfyUI render from DPC. Do not re-submit it automatically; "
+            "report the stop and any remaining queued jobs to the user."
+        )
+    elif has_failed:
         footer = (
             "Report the failure to the user (call comfyui_diagnose with the prompt_id if you need details) "
             "and let them know what finished or still remains."
+        )
+    elif has_owner_stop:
+        footer = (
+            "The owner stopped this ComfyUI render from DPC. Do not re-submit it automatically; "
+            "report the stop and any remaining queued jobs to the user."
         )
     elif any(j.state == "cancelled" for j in event.jobs):
         footer = "Inform the user of the interrupted/restarted job status and any completed outputs."
@@ -801,17 +836,22 @@ def _set_event_threadsafe(ev: asyncio.Event, loop: Optional[asyncio.AbstractEven
     ev.set()
 
 
-def _queue_has_prompt(queue_data: Any, prompt_id: str) -> bool:
-    if not isinstance(queue_data, dict):
-        return False
-    for section in ("queue_running", "queue_pending"):
+def _queue_prompt_location(queue_data: Any, prompt_id: str) -> Optional[str]:
+    """Return `'running'` or `'pending'` if `prompt_id` appears in `/queue`, else `None`."""
+    if not isinstance(queue_data, dict) or not prompt_id:
+        return None
+    for section, where in (("queue_running", "running"), ("queue_pending", "pending")):
         entries = queue_data.get(section)
         if not isinstance(entries, list):
             continue
         for item in entries:
             if isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[1]) == prompt_id:
-                return True
-    return False
+                return where
+    return None
+
+
+def _queue_has_prompt(queue_data: Any, prompt_id: str) -> bool:
+    return _queue_prompt_location(queue_data, prompt_id) is not None
 
 
 def _queue_rows(queue_data: Any) -> List[Tuple[str, str, Optional[str], Any]]:
@@ -1114,6 +1154,14 @@ class ComfyUICardCoordinator:
         self._outside_use: Any = None
         self._outside_card_wait: Optional[List[str]] = None
         self._outside_changed: Optional[asyncio.Event] = None
+        self._lease_job: Optional[ComfyUIJob] = None
+        self._lease_use_ended: Optional[asyncio.Event] = None
+        self._lease_use_ended_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._poll_wakeup: Optional[asyncio.Event] = None
+        self._poll_wakeup_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._owner_stop_in_progress: bool = False
+        self._owner_stop_done: Optional[asyncio.Event] = None
+        self._owner_stop_done_loop: Optional[asyncio.AbstractEventLoop] = None
 
         self.card_lease = CardLease(
             holder,
@@ -1127,6 +1175,7 @@ class ComfyUICardCoordinator:
             stop_hint="ComfyUI holds the card; it yields between renders via POST /free.",
             yield_bound_s=float(vram_free_timeout_s) + 5.0,
             eta_s=self._current_eta_s,
+            on_force_stop=self._force_stop_by_owner,
         )
 
     def _effective_state_path(self) -> Optional[Path]:
@@ -1917,6 +1966,34 @@ class ComfyUICardCoordinator:
             self._card_op_lock_loop = loop
         return self._card_op_lock
 
+    def _loop_bound_event(self, attr: str, *, initially_set: bool = False) -> asyncio.Event:
+        """Return a loop-bound `asyncio.Event`, re-creating it cleanly across test loops."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._loop
+        ev_attr = f"_{attr}"
+        loop_attr = f"_{attr}_loop"
+        ev = self.__dict__.get(ev_attr)
+        ev_loop = self.__dict__.get(loop_attr)
+        if ev is None or (loop is not None and ev_loop is not loop):
+            ev = asyncio.Event()
+            if initially_set:
+                ev.set()
+            self.__dict__[ev_attr] = ev
+            self.__dict__[loop_attr] = loop
+        return ev
+
+    async def _sleep_poll(self, delay_s: float) -> None:
+        """Sleep `delay_s` between polls unless woken early by owner stop."""
+        ev = self._loop_bound_event("poll_wakeup")
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=delay_s)
+        except asyncio.TimeoutError:
+            return
+        finally:
+            ev.clear()
+
     def _notify_vram_stuck(self, payload: Dict[str, Any]) -> None:
         """Notify registered owner listeners when VRAM release or wake delivery fails."""
         for cb in (self._on_vram_stuck, _vram_stuck_listener):
@@ -2121,6 +2198,7 @@ class ComfyUICardCoordinator:
             and not self._pending
             and self._active_job is None
             and not self._waking_keys
+            and not self._owner_stop_in_progress
             and self._idle_task is None
             and not self._shutting_down
         ):
@@ -2137,6 +2215,8 @@ class ComfyUICardCoordinator:
         current = asyncio.current_task()
         try:
             while self._pending and not self._shutting_down:
+                while self._owner_stop_in_progress and not self._shutting_down:
+                    await self._loop_bound_event("owner_stop_done", initially_set=True).wait()
                 # N12: let a local wake that waited behind a cloud clip free VRAM before the next clip starts.
                 slot_deadline = time.monotonic() + self._free_done_wait_timeout_s()
                 while (
@@ -2243,6 +2323,7 @@ class ComfyUICardCoordinator:
                 and self._active_job is None
                 and not self._waking_keys
                 and not self._shutting_down
+                and not self._owner_stop_in_progress
                 and self.card_lease.granted
                 and self._idle_task is None
             ):
@@ -2311,7 +2392,9 @@ class ComfyUICardCoordinator:
 
         urgent_failed = [j for j in terminal if j.state == "failed"]
         urgent_interrupted = [
-            j for j in terminal if j.state == "cancelled" and j.external_cancel
+            j
+            for j in terminal
+            if j.state == "cancelled" and (j.external_cancel or j.cancelled_by == "owner")
         ]
         if unfinished:
             if not (urgent_failed or urgent_interrupted) or key in self._urgent_wake_sent_keys:
@@ -3094,6 +3177,16 @@ class ComfyUICardCoordinator:
             await asyncio.sleep(self._poll_s)
         return False
 
+    def _cancel_queued_before_submit(self, job: ComfyUIJob, default_error: str) -> None:
+        if job.state == "queued":
+            job.state = "cancelled"
+            if job._owner_stop_requested or job._owner_stop_sent:
+                job.cancelled_by = "owner"
+                job.error = "Cancelled by the owner (Stop ComfyUI)."
+            else:
+                job.error = default_error
+            job.finished_at = time.time()
+
     async def _run_one_job(self, job: ComfyUIJob) -> None:
         wait_cancelled_by_check = False
         reattach = bool(job._reattach_poll)
@@ -3139,59 +3232,59 @@ class ComfyUICardCoordinator:
                     await self._wait_handoff_if_active(job=job)
                 # Never await card_lease.use while holding a coordinator lock (ADR-052 invariant).
                 deferred_for_handoff = False
-                async with self.card_lease.use(
-                    f"comfyui job {job.job_id}",
-                    wait_s=None,
-                    check=check,
-                    on_wait=on_wait,
-                ):
-                    job.card_wait = None
-                    job.state_reason = None
-                    if job.state != expected_state or self._shutting_down:
-                        if job.state == "queued":
-                            job.state = "cancelled"
-                            job.error = "Cancelled before ComfyUI submission."
-                            job.finished_at = time.time()
-                        job.ready_event.set()
-                        return
-                    if not reattach and not await self._ensure_other_warm_urls_cleared(job, api_url):
-                        job.card_wait = None
-                        job.state_reason = None
-                        if job.state == "queued":
-                            job.state = "cancelled"
-                            job.error = (
-                                "Cancelled on shutdown."
-                                if self._shutting_down
-                                else "Cancelled before ComfyUI submission."
-                            )
-                            job.finished_at = time.time()
-                        job.ready_event.set()
-                        return
-                    if self._vram_free_before_use is None:
-                        self._vram_free_before_use = await self._read_vram_free(while_stopping=False)
-                    # Serialize transition into active execution against concurrent /free cleanup
-                    # and recheck wake handoff (a waiting job could enter card_lease.use right before
-                    # /free armed handoff).
-                    async with self._get_card_op_lock():
-                        if job.state != expected_state or self._shutting_down:
-                            if job.state == "queued":
-                                job.state = "cancelled"
-                                job.error = "Cancelled before ComfyUI submission."
-                                job.finished_at = time.time()
-                            job.ready_event.set()
-                            return
-                        if (not reattach) and self._is_handoff_active():
-                            deferred_for_handoff = True
-                        else:
-                            self._active_job = job
-                    if not deferred_for_handoff:
+                try:
+                    async with self.card_lease.use(
+                        f"comfyui job {job.job_id}",
+                        wait_s=None,
+                        check=check,
+                        on_wait=on_wait,
+                    ):
+                        self._lease_job = job
+                        self._loop_bound_event("lease_use_ended", initially_set=True).clear()
                         try:
-                            if reattach:
-                                await self._resume_reattached_job(job, api_url)
-                            else:
-                                await self._submit_and_poll(job, api_url)
+                            job.card_wait = None
+                            job.state_reason = None
+                            if job.state != expected_state or self._shutting_down:
+                                self._cancel_queued_before_submit(
+                                    job, "Cancelled before ComfyUI submission."
+                                )
+                                job.ready_event.set()
+                                return
+                            if not reattach and not await self._ensure_other_warm_urls_cleared(job, api_url):
+                                job.card_wait = None
+                                job.state_reason = None
+                                self._cancel_queued_before_submit(
+                                    job,
+                                    "Cancelled on shutdown."
+                                    if self._shutting_down
+                                    else "Cancelled before ComfyUI submission.",
+                                )
+                                job.ready_event.set()
+                                return
+                            if self._vram_free_before_use is None:
+                                self._vram_free_before_use = await self._read_vram_free(while_stopping=False)
+                            async with self._get_card_op_lock():
+                                if job.state != expected_state or self._shutting_down:
+                                    self._cancel_queued_before_submit(
+                                        job, "Cancelled before ComfyUI submission."
+                                    )
+                                    job.ready_event.set()
+                                    return
+                                if (not reattach) and self._is_handoff_active():
+                                    deferred_for_handoff = True
+                                else:
+                                    self._active_job = job
+                            if not deferred_for_handoff:
+                                if reattach:
+                                    await self._resume_reattached_job(job, api_url)
+                                else:
+                                    await self._submit_and_poll(job, api_url)
                         finally:
                             self._active_job = None
+                            self._lease_job = None
+                finally:
+                    self._lease_job = None
+                    self._loop_bound_event("lease_use_ended", initially_set=True).set()
                 if deferred_for_handoff:
                     if (
                         self.card_lease.granted
@@ -3234,7 +3327,12 @@ class ComfyUICardCoordinator:
             job.ready_event.set()
             self._notify_job_failed(job)
         finally:
-            if not self._pending and self.card_lease.granted and not self._shutting_down:
+            if (
+                not self._pending
+                and self.card_lease.granted
+                and not self._shutting_down
+                and not self._owner_stop_in_progress
+            ):
                 if not self._warm_urls and not self._warm_loaded:
                     # Nothing was ever submitted or loaded onto the card.
                     self._vram_free_before_use = None
@@ -3265,8 +3363,13 @@ class ComfyUICardCoordinator:
             )
             if interrupted:
                 job.state = "cancelled"
-                job.external_cancel = True
-                job.error = "Workflow execution interrupted in ComfyUI."
+                if job._owner_stop_requested or job._owner_stop_sent:
+                    job.cancelled_by = "owner"
+                    job.external_cancel = False
+                    job.error = "Cancelled by the owner (Stop ComfyUI)."
+                else:
+                    job.external_cancel = True
+                    job.error = "Workflow execution interrupted in ComfyUI."
             else:
                 job.state = "failed"
                 job.error = _extract_history_error(msgs)
@@ -3306,10 +3409,7 @@ class ComfyUICardCoordinator:
     async def _submit_and_poll(self, job: ComfyUIJob, api_url: str) -> None:
         client = self._client_getter()
         if job.state != "queued" or self._shutting_down:
-            if job.state == "queued":
-                job.state = "cancelled"
-                job.error = "Cancelled before ComfyUI submission."
-                job.finished_at = time.time()
+            self._cancel_queued_before_submit(job, "Cancelled before ComfyUI submission.")
             job.ready_event.set()
             return
         # Re-check against live /object_info right before POST /prompt: a job queued during cold
@@ -3320,10 +3420,7 @@ class ComfyUICardCoordinator:
             client, api_url, job.workflow_api, allow_fetch=True
         )
         if job.state != "queued" or self._shutting_down:
-            if job.state == "queued":
-                job.state = "cancelled"
-                job.error = "Cancelled before ComfyUI submission."
-                job.finished_at = time.time()
+            self._cancel_queued_before_submit(job, "Cancelled before ComfyUI submission.")
             job.ready_event.set()
             return
         if val_err is not None:
@@ -3407,6 +3504,8 @@ class ComfyUICardCoordinator:
         job.started_at = time.time()
         self._save_state()
         job.ready_event.set()
+        if job._owner_stop_requested:
+            await self._stop_prompt_in_comfyui(api_url, job.prompt_id, job=job)
 
         await self._poll_running_job(client, job, api_url)
 
@@ -3518,6 +3617,10 @@ class ComfyUICardCoordinator:
                         job.started_at = time.time()
                     self._save_state()
                     job.ready_event.set()
+                    if job._owner_stop_requested:
+                        await self._stop_prompt_in_comfyui(
+                            api_url, matched_pid, job=job, queue_data=qdata
+                        )
                     await self._poll_running_job(client, job, api_url)
                     return
 
@@ -3626,7 +3729,7 @@ class ComfyUICardCoordinator:
                     self._notify_job_failed(job)
                     return
 
-            await asyncio.sleep(self._poll_s)
+            await self._sleep_poll(self._poll_s)
 
         if self._shutting_down and job.state == "running":
             job.state = "cancelled"
@@ -3709,6 +3812,8 @@ class ComfyUICardCoordinator:
         last_err = ""
 
         while not self._shutting_down:
+            if job.state in _TERMINAL_STATES:
+                return
             hist_ok = False
             queue_ok = False
             poll_connect_only = True
@@ -3782,7 +3887,10 @@ class ComfyUICardCoordinator:
                     queue_last_err = ""
                     if not _queue_has_prompt(qdata, job.prompt_id):
                         missing_polls += 1
-                        if missing_polls >= 2:
+                        missing_threshold = (
+                            1 if (job._owner_stop_requested or job._owner_stop_sent) else 2
+                        )
+                        if missing_polls >= missing_threshold:
                             # Re-check /history once in case completion landed between polls.
                             try:
                                 recheck = await client.get(
@@ -3800,12 +3908,21 @@ class ComfyUICardCoordinator:
                             except Exception:
                                 pass
                             job.state = "cancelled"
-                            job.external_cancel = True
-                            job.error = "Job cancelled or cleared from ComfyUI queue (cancelled or ComfyUI restarted)."
+                            if job._owner_stop_requested or job._owner_stop_sent:
+                                job.cancelled_by = "owner"
+                                job.external_cancel = False
+                                job.error = "Cancelled by the owner (Stop ComfyUI)."
+                            else:
+                                job.external_cancel = True
+                                job.error = "Job cancelled or cleared from ComfyUI queue (cancelled or ComfyUI restarted)."
                             job.finished_at = time.time()
                             return
                     else:
                         missing_polls = 0
+                        if job._owner_stop_requested:
+                            await self._stop_prompt_in_comfyui(
+                                api_url, job.prompt_id, job=job, queue_data=qdata
+                            )
                 else:
                     queue_silent_polls += 1
                     now = time.monotonic()
@@ -3906,7 +4023,7 @@ class ComfyUICardCoordinator:
                     self._notify_job_failed(job)
                     return
 
-            await asyncio.sleep(self._poll_s)
+            await self._sleep_poll(self._poll_s)
 
         if self._shutting_down and job.state == "running":
             job.state = "cancelled"
@@ -4221,6 +4338,307 @@ class ComfyUICardCoordinator:
         if busy_urls:
             return "refused"
         return "let_go"
+
+    async def _read_comfyui_version(
+        self, api_url: str
+    ) -> Tuple[Optional[Tuple[int, int, int]], Optional[str]]:
+        """Read `system.comfyui_version` from `GET {api_url}/system_stats`."""
+        from ..dpc_agent.tools.comfyui import _version_tuple
+
+        base = (api_url or "").rstrip("/")
+        if not base or not is_local_comfyui_url(base):
+            return None, None
+        client = self._client_getter()
+        try:
+            resp = await client.get(f"{base}/system_stats", timeout=3.0)
+        except Exception:
+            return None, None
+        if resp.status_code != 200:
+            return None, None
+        try:
+            data = resp.json()
+        except Exception:
+            return None, None
+        sys_info = data.get("system") if isinstance(data, dict) else None
+        raw = sys_info.get("comfyui_version") if isinstance(sys_info, dict) else None
+        raw_str = str(raw).strip() if raw is not None else ""
+        return _version_tuple(raw_str), (raw_str or None)
+
+    async def _post_queue_delete(self, api_url: str, prompt_id: str) -> bool:
+        """Delete pending prompt `prompt_id` from local ComfyUI's queue via `POST /queue`."""
+        base = (api_url or "").rstrip("/")
+        if not base or not prompt_id or not is_local_comfyui_url(base):
+            return False
+        client = self._client_getter()
+        try:
+            resp = await client.post(
+                f"{base}/queue", json={"delete": [prompt_id]}, timeout=10.0
+            )
+        except Exception as exc:
+            logger.warning("ComfyUI POST %s/queue delete failed for prompt %s: %s", base, prompt_id, exc)
+            return False
+        if resp.status_code >= 400:
+            logger.warning(
+                "ComfyUI POST %s/queue delete returned HTTP %s for prompt %s",
+                base,
+                resp.status_code,
+                prompt_id,
+            )
+            return False
+        logger.info("ComfyUI POST %s/queue delete requested for prompt %s", base, prompt_id)
+        return True
+
+    async def _post_job_cancel(self, api_url: str, prompt_id: str) -> Optional[bool]:
+        """Try ComfyUI >= 0.38 atomic `POST /api/jobs/{prompt_id}/cancel`.
+
+        Returns `True` on success, `None` on HTTP 404/405 so older servers fall back to
+        `/queue` delete + `/interrupt`, or `False` on other error.
+        """
+        base = (api_url or "").rstrip("/")
+        if not base or not prompt_id or not is_local_comfyui_url(base):
+            return False
+        client = self._client_getter()
+        try:
+            resp = await client.post(f"{base}/api/jobs/{prompt_id}/cancel", timeout=10.0)
+        except Exception as exc:
+            logger.debug("ComfyUI POST %s/api/jobs/%s/cancel failed: %s", base, prompt_id, exc)
+            return False
+        if resp.status_code in (404, 405):
+            return None
+        if resp.status_code >= 400:
+            logger.warning(
+                "ComfyUI POST %s/api/jobs/%s/cancel returned HTTP %s",
+                base,
+                prompt_id,
+                resp.status_code,
+            )
+            return False
+        logger.info("ComfyUI POST %s/api/jobs/%s/cancel succeeded", base, prompt_id)
+        return True
+
+    async def _post_interrupt(self, api_url: str, prompt_id: str) -> bool:
+        """Ask local ComfyUI to stop the running prompt `prompt_id` via `POST /interrupt`."""
+        base = (api_url or "").rstrip("/")
+        if not base or not prompt_id or not is_local_comfyui_url(base):
+            return False
+        client = self._client_getter()
+        try:
+            resp = await client.post(
+                f"{base}/interrupt", json={"prompt_id": prompt_id}, timeout=10.0
+            )
+        except Exception as exc:
+            logger.warning("ComfyUI POST %s/interrupt failed for prompt %s: %s", base, prompt_id, exc)
+            return False
+        if resp.status_code >= 400:
+            logger.warning(
+                "ComfyUI POST %s/interrupt returned HTTP %s for prompt %s",
+                base,
+                resp.status_code,
+                prompt_id,
+            )
+            return False
+        logger.info("ComfyUI POST %s/interrupt requested for prompt %s", base, prompt_id)
+        return True
+
+    async def _stop_prompt_in_comfyui(
+        self,
+        api_url: str,
+        prompt_id: str,
+        *,
+        job: Optional[ComfyUIJob] = None,
+        queue_data: Any = None,
+        allow_version_refusal: bool = False,
+    ) -> bool:
+        """Stop only `prompt_id` (pending queue delete, else atomic cancel or single /interrupt >= MIN_COMFYUI_VERSION)."""
+        from ..dpc_agent.tools.comfyui import MIN_COMFYUI_VERSION, _version_tuple
+        from .card_lease import LeaseBusy
+
+        base = (api_url or "").rstrip("/")
+        if not base or not prompt_id or not is_local_comfyui_url(base):
+            return False
+
+        where: Optional[str] = None
+        if queue_data is not None:
+            where = _queue_prompt_location(queue_data, prompt_id)
+        else:
+            client = self._client_getter()
+            try:
+                q_resp = await client.get(f"{base}/queue", timeout=5.0)
+                if q_resp.status_code == 200:
+                    parsed = q_resp.json()
+                    where = _queue_prompt_location(parsed, prompt_id)
+            except Exception:
+                where = None
+
+        if where == "pending":
+            ok = await self._post_queue_delete(base, prompt_id)
+            if ok and job is not None:
+                job._owner_stop_sent = True
+            return ok
+
+        ver, raw_ver = await self._read_comfyui_version(base)
+        min_ver = _version_tuple(MIN_COMFYUI_VERSION)
+        if ver is None or (min_ver is not None and ver < min_ver):
+            if allow_version_refusal:
+                raise LeaseBusy(
+                    f"{self.card_lease.display} cannot stop only DPC's running render on ComfyUI "
+                    f"{raw_ver or 'unknown'} (requires ComfyUI >= {MIN_COMFYUI_VERSION} for prompt-scoped /interrupt)",
+                    self.card_lease.alias,
+                    self.card_lease.ENGINE,
+                )
+            logger.warning(
+                "ComfyUI %s (%s) is below >= %s; skipping /interrupt for prompt %s",
+                base,
+                raw_ver or "unknown",
+                MIN_COMFYUI_VERSION,
+                prompt_id,
+            )
+            return False
+
+        if where is None and job is not None and not job.prompt_id:
+            # POST /prompt is still in flight and not yet in /queue; wait for its prompt_id
+            # before issuing /interrupt so we never fire into an empty queue slot.
+            return False
+
+        if job is not None and job._owner_interrupt_sent_for == prompt_id:
+            return True
+
+        cancel_res = await self._post_job_cancel(base, prompt_id)
+        if cancel_res is True:
+            if job is not None:
+                job._owner_stop_sent = True
+                job._owner_interrupt_sent_for = prompt_id
+            return True
+
+        if where is None:
+            del_ok = await self._post_queue_delete(base, prompt_id)
+            if del_ok and job is not None:
+                job._owner_stop_sent = True
+
+        int_ok = await self._post_interrupt(base, prompt_id)
+        if int_ok and job is not None:
+            job._owner_stop_sent = True
+            job._owner_interrupt_sent_for = prompt_id
+        return int_ok
+
+    async def _force_stop_by_owner(self, why: str, bound: Optional[float]) -> bool:
+        """Interrupt/delete DPC's running or queued-in-ComfyUI render and release the card lease."""
+        from .card_lease import LeaseBusy
+
+        def _outside_suffix(who_text: str) -> str:
+            return "" if "not queued through dpc" in who_text.lower() else " (not queued through DPC)"
+
+        deadline = None if bound is None else _sup._swap_clock() + max(0.0, float(bound))
+        done_ev = self._loop_bound_event("owner_stop_done", initially_set=True)
+        if self._owner_stop_in_progress:
+            try:
+                if deadline is None:
+                    await done_ev.wait()
+                else:
+                    await asyncio.wait_for(done_ev.wait(), max(0.0, deadline - _sup._swap_clock()))
+            except asyncio.TimeoutError:
+                return False
+            return not self.card_lease.granted
+
+        if self._outside_jobs or self._outside_use is not None:
+            who = self.card_lease.who_uses()
+            raise LeaseBusy(
+                f"{self.card_lease.display} is busy with {who}{_outside_suffix(who)}",
+                self.card_lease.alias,
+                self.card_lease.ENGINE,
+            )
+
+        job = self._active_job or self._lease_job
+        if job is None:
+            if self.card_lease.granted and not self.card_lease._busy_for_the_card(self.card_lease.state):
+                try:
+                    outcome = await self.card_lease.give_up_for(why, deadline)
+                except asyncio.TimeoutError:
+                    return False
+                return outcome in ("let_go", "nothing_to_give") or not self.card_lease.granted
+            who = self.card_lease.who_uses()
+            raise LeaseBusy(
+                f"{self.card_lease.display} is busy with {who}",
+                self.card_lease.alias,
+                self.card_lease.ENGINE,
+            )
+
+        self._owner_stop_in_progress = True
+        done_ev.clear()
+        try:
+            job._owner_stop_requested = True
+            if job.state == "queued" and not job.prompt_id and not job.requested_prompt_id:
+                job.state = "cancelled"
+                job.cancelled_by = "owner"
+                job._owner_stop_sent = True
+                job.error = "Cancelled by the owner (Stop ComfyUI)."
+                job.finished_at = time.time()
+                _set_event_threadsafe(job.ready_event, self._loop)
+                self._save_state()
+            else:
+                pid = job.prompt_id or job.requested_prompt_id
+                api_url = (job.api_url or "").rstrip("/")
+                if pid and api_url:
+                    try:
+                        await self._stop_prompt_in_comfyui(
+                            api_url, pid, job=job, allow_version_refusal=True
+                        )
+                    except LeaseBusy:
+                        if job.state in ("queued", "running"):
+                            job._owner_stop_requested = False
+                        raise
+                self._loop_bound_event("poll_wakeup").set()
+
+            while self._lease_job is not None or self._active_job is not None:
+                ended_ev = self._loop_bound_event("lease_use_ended", initially_set=True)
+                try:
+                    if deadline is None:
+                        await ended_ev.wait()
+                    else:
+                        rem = deadline - _sup._swap_clock()
+                        if rem <= 0.0:
+                            if job.state in ("queued", "running"):
+                                job._owner_stop_requested = False
+                            return False
+                        await asyncio.wait_for(ended_ev.wait(), rem)
+                except asyncio.TimeoutError:
+                    if job.state in ("queued", "running"):
+                        job._owner_stop_requested = False
+                    return False
+
+            if self.card_lease.granted and (
+                self._outside_jobs
+                or self._outside_use is not None
+                or (
+                    not self.card_lease._draining
+                    and self.card_lease._busy_for_the_card(self.card_lease.state)
+                )
+            ):
+                who = self.card_lease.who_uses()
+                if self._outside_jobs or self._outside_use is not None:
+                    msg = (
+                        f"DPC's ComfyUI render was stopped, but {self.card_lease.display} "
+                        f"is still busy with {who}{_outside_suffix(who)}"
+                    )
+                else:
+                    msg = (
+                        f"DPC's ComfyUI render was stopped, but {self.card_lease.display} "
+                        f"is still busy with {who}"
+                    )
+                raise LeaseBusy(msg, self.card_lease.alias, self.card_lease.ENGINE)
+
+            if not self.card_lease.granted:
+                return True
+            try:
+                outcome = await self.card_lease.give_up_for(why, deadline)
+            except asyncio.TimeoutError:
+                return False
+            return outcome in ("let_go", "nothing_to_give") or not self.card_lease.granted
+        finally:
+            self._owner_stop_in_progress = False
+            done_ev.set()
+            if self.card_lease.granted:
+                self._ensure_idle_unload_if_stranded()
 
     async def _yield_card(self, why: str) -> YieldOutcome:
         async with self._get_card_op_lock():
