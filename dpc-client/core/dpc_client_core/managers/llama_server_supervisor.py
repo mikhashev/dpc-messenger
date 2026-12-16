@@ -2323,6 +2323,62 @@ def run_configs_in(folder: Path) -> List[str]:
     return [str(Path(os.path.abspath(directory / n))) for n in names]
 
 
+_MAX_GGUF_STR_BYTES = 16 * 1024 * 1024
+
+
+def gguf_chat_template(path: str) -> Optional[str]:
+    """Return `tokenizer.chat_template` from GGUF file `path`, or None if absent.
+
+    Raises OSError when `path` cannot be opened/read and ValueError when `path` is not a
+    supported GGUF >= 2 file or its header is truncated/malformed.
+    """
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("empty GGUF path")
+
+    with open(path, "rb") as f:
+        def read_exact(n_bytes: int) -> bytes:
+            data = f.read(n_bytes)
+            if len(data) != n_bytes:
+                raise ValueError("truncated GGUF header")
+            return data
+
+        def read_str() -> str:
+            n = struct.unpack("<Q", read_exact(8))[0]
+            if n > _MAX_GGUF_STR_BYTES:
+                raise ValueError(f"GGUF string length {n} exceeds limit")
+            return read_exact(n).decode("utf-8", errors="replace")
+
+        if read_exact(4) != b"GGUF":
+            raise ValueError("not a GGUF file (bad magic)")
+        version = struct.unpack("<I", read_exact(4))[0]
+        if version < 2:
+            raise ValueError(f"unsupported GGUF version {version}")
+        _, n_kv = struct.unpack("<QQ", read_exact(16))
+
+        for _ in range(n_kv):
+            key = read_str()
+            t = struct.unpack("<I", read_exact(4))[0]
+            if t == 8:
+                value = read_str()
+                if key == "tokenizer.chat_template":
+                    return value or None
+            elif t == 9:
+                et = struct.unpack("<I", read_exact(4))[0]
+                cnt = struct.unpack("<Q", read_exact(8))[0]
+                if et == 8:
+                    for _ in range(cnt):
+                        read_str()
+                elif et in _GGUF_VALUE_SIZES:
+                    f.seek(_GGUF_VALUE_SIZES[et] * cnt, 1)
+                else:
+                    raise ValueError(f"unknown GGUF array element type {et}")
+            elif t in _GGUF_VALUE_SIZES:
+                f.seek(_GGUF_VALUE_SIZES[t], 1)
+            else:
+                raise ValueError(f"unknown GGUF value type {t}")
+    return None
+
+
 def gguf_effort_dictionary(path: str) -> Optional[Tuple[Tuple[str, ...], Optional[str]]]:
     """(words the chat template accepts, the word it defaults to), or None.
 
@@ -2332,40 +2388,7 @@ def gguf_effort_dictionary(path: str) -> Optional[Tuple[Tuple[str, ...], Optiona
     guards the value names its own vocabulary in the guard.
     """
     try:
-        with open(path, "rb") as f:
-            if f.read(4) != b"GGUF":
-                return None
-            if struct.unpack("<I", f.read(4))[0] < 2:
-                return None
-            _, n_kv = struct.unpack("<QQ", f.read(16))
-
-            def read_str():
-                n = struct.unpack("<Q", f.read(8))[0]
-                return f.read(n).decode("utf-8", errors="replace")
-
-            template = None
-            for _ in range(n_kv):
-                key = read_str()
-                t = struct.unpack("<I", f.read(4))[0]
-                if t == 8:
-                    value = read_str()
-                    if key == "tokenizer.chat_template":
-                        template = value
-                        break
-                elif t == 9:
-                    et = struct.unpack("<I", f.read(4))[0]
-                    cnt = struct.unpack("<Q", f.read(8))[0]
-                    if et == 8:
-                        for _ in range(cnt):
-                            read_str()
-                    elif et in _GGUF_VALUE_SIZES:
-                        f.seek(_GGUF_VALUE_SIZES[et] * cnt, 1)
-                    else:
-                        return None
-                elif t in _GGUF_VALUE_SIZES:
-                    f.seek(_GGUF_VALUE_SIZES[t], 1)
-                else:
-                    return None
+        template = gguf_chat_template(path)
     except Exception as e:
         logger.warning("effort dictionary unreadable in %s: %s", path, e)
         return None

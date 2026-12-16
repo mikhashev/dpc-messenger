@@ -3955,19 +3955,19 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         }
 
     def _effort_words_by_alias(self, config: Dict[str, Any]) -> Dict[str, Any]:
-        """{alias: {words, default}} for every alias whose model names them.
-
-        A Strata alias's words come from its chat template; when that template cannot be
-        read or names no words, its entry says why (`words` None, `error`), so the providers
-        editor can warn in the alias's own form instead of offering a list nobody read
-        (Mike's call, DPC Project team chat 292)."""
-        from .managers.llama_server_supervisor import effort_dictionary_of, gguf_effort_dictionary
+        """{alias: {words, default}} for Strata and llama.cpp aliases, or `{words: None, default: None, error}`
+        when an alias's chat template cannot be read or names no effort words (Mike's calls, DPC
+        Project team chat 292 and 310)."""
+        from .managers.llama_server_supervisor import effort_dictionary_of, gguf_chat_template
         from .managers.strata_supervisor import strata_chat_template
 
         out: Dict[str, Any] = {}
         for entry in config.get("providers", []) or []:
             alias = entry.get("alias")
-            if alias and entry.get("type") == "strata":
+            if not alias:
+                continue
+            ptype = entry.get("type")
+            if ptype == "strata":
                 try:
                     found = effort_dictionary_of(strata_chat_template(entry))
                 except (OSError, ValueError, TypeError, AttributeError) as e:
@@ -3982,12 +3982,28 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                   "error": "the chat template names no effort words"}
                 continue
             path = entry.get("gguf_path")
-            if not alias or not path:
+            if ptype != "llamacpp_server" and not path:
                 continue
-            dictionary = gguf_effort_dictionary(path)
-            if dictionary:
-                words, default = dictionary
+            if not path:
+                out[alias] = {"words": None, "default": None, "error": "no GGUF path is set"}
+                continue
+            try:
+                template = gguf_chat_template(path)
+            except (OSError, ValueError, TypeError, AttributeError) as e:
+                out[alias] = {"words": None, "default": None,
+                              "error": f"the chat template could not be read: {e}"}
+                continue
+            if not template:
+                out[alias] = {"words": None, "default": None,
+                              "error": "the GGUF file contains no chat template"}
+                continue
+            found = effort_dictionary_of(template)
+            if found:
+                words, default = found
                 out[alias] = {"words": list(words), "default": default}
+            else:
+                out[alias] = {"words": None, "default": None,
+                              "error": "the chat template names no effort words"}
         return out
 
     async def get_providers_list(self) -> Dict[str, Any]:

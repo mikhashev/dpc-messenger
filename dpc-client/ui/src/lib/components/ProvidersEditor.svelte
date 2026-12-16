@@ -3122,11 +3122,11 @@
                             <option value={w.value}>{w.label}</option>
                           {/each}
                         </select>
-                        <p class="help-text">
-                          The level this alias asks for when neither the chat nor the agent
-                          named one — the last say before the model's own default. Leave it
-                          unset and nothing is sent, and the model applies its own default.
-                          {#if effortWords[editedConfig.providers[i].alias]}
+                        {#if effortWords[editedConfig.providers[i].alias]?.words}
+                          <p class="help-text">
+                            The level this alias asks for when neither the chat nor the agent
+                            named one — the last say before the model's own default. Leave it
+                            unset and nothing is sent, and the model applies its own default.
                             This model's chat template accepts
                             <code>{effortWords[editedConfig.providers[i].alias].words?.join(', ')}</code>
                             {#if effortWords[editedConfig.providers[i].alias].default}
@@ -3138,12 +3138,16 @@
                             scale — a chat header, an agent's own setting — is folded onto
                             the nearest rung this model has, or dropped with a warning when
                             it has none.
-                          {:else}
-                            This model names no words of its own, so the list above is the
-                            shared scale and the provider folds it onto whatever its model
-                            can do.
-                          {/if}
-                        </p>
+                          </p>
+                        {:else}
+                          <p class="help-text warn">
+                            The effort words were not read from this model's chat template
+                            ({effortWords[editedConfig.providers[i].alias]?.error ?? 'nothing was reported for this alias yet'}).
+                            The list above is the shared scale, and the provider folds it onto
+                            whatever its model can do (leave unset and nothing is sent, so the
+                            model applies its own default).
+                          </p>
+                        {/if}
                       </div>
 
                       <div class="form-group">
