@@ -1,4 +1,10 @@
-"""Sleep asked for a budget and never for a depth, so both its calls thought at the template's own rung.
+"""Sleep's calls carry a thinking budget, and their depth is the sleep model's own setting.
+
+Since team chat 292 (Mike, 2026-12-16) the depth is not a word fixed here: both
+calls run at the effort the owner set for the sleep alias in AI Providers. Words
+fixed on 2026-08-21 for that day's local model (synthesis `medium`) reached a
+later model without `medium` and ran at its top rung. What follows is why the
+budget stays.
 
 2026-08-21, one group sleep, three failures on the local model and every usage
 line reading `effort=server-default`:
@@ -21,11 +27,9 @@ from pathlib import Path
 
 import pytest
 
-from dpc_client_core.providers.base import REASONING_EFFORTS
+from dpc_client_core.dpc_agent import sleep_pipeline as sleep_mod
 from dpc_client_core.dpc_agent.sleep_pipeline import (
-    ANALYSIS_EFFORT,
     ANALYSIS_THINKING_BUDGET_TOKENS,
-    SYNTHESIS_EFFORT,
     _analysis_request_limits,
     _analyze_single_session,
     _synthesis_request_limits,
@@ -64,24 +68,19 @@ def one_session(tmp_path: Path):
     }
 
 
-class TestBothCallsNameADepth:
+class TestNeitherCallNamesADepthOfItsOwn:
 
-    def test_the_synthesis_asks_for_one(self):
-        assert _synthesis_request_limits(WINDOW)["reasoning_effort"] in REASONING_EFFORTS
+    def test_the_synthesis_sends_no_effort_word(self):
+        assert "reasoning_effort" not in _synthesis_request_limits(WINDOW)
 
-    def test_the_session_analysis_asks_for_one(self):
-        assert _analysis_request_limits()["reasoning_effort"] in REASONING_EFFORTS
+    def test_the_session_analysis_sends_no_effort_word(self):
+        assert "reasoning_effort" not in _analysis_request_limits()
 
-    def test_neither_asks_for_the_deepest_rung(self):
-        """`server-default` was the deepest rung on this model — that is the
-        state being left, so landing back on it is the failure to catch."""
-        assert SYNTHESIS_EFFORT not in ("high", "max")
-        assert ANALYSIS_EFFORT not in ("high", "max")
-
-    def test_a_summary_does_not_think_deeper_than_the_synthesis(self):
-        """One session into a fixed schema is not a reasoning task; a hundred
-        of them into a brief is the closest thing here to one."""
-        assert REASONING_EFFORTS.index(ANALYSIS_EFFORT) <= REASONING_EFFORTS.index(SYNTHESIS_EFFORT)
+    def test_no_effort_constant_is_left_to_override_the_alias(self):
+        """The neighbour of the two above: a constant that came back would be read
+        by the next caller that imports it."""
+        assert not hasattr(sleep_mod, "SYNTHESIS_EFFORT")
+        assert not hasattr(sleep_mod, "ANALYSIS_EFFORT")
 
 
 class TestTheAnalysisCallCarriesACapItNeverHad:
@@ -111,7 +110,7 @@ class TestTheLimitsReachTheCall:
 
         assert len(manager.calls) == 1
         sent = manager.calls[0]
-        assert sent["reasoning_effort"] == ANALYSIS_EFFORT
+        assert "reasoning_effort" not in sent
         assert sent["reasoning_budget_tokens"] == ANALYSIS_THINKING_BUDGET_TOKENS
         assert sent["provider_alias"] == "local"
 

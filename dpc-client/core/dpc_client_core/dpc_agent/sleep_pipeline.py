@@ -365,18 +365,12 @@ SYNTHESIS_OUTPUT_RESERVE_MAX = 16384
 # also the ones whose alias already carries a 65 536-token ceiling.
 SYNTHESIS_THINKING_SHARE = 0.25
 
-# The word, not only the budget. A clamp keeps the think block inside the output
-# window; it cannot stop a model from ending its answer early, and on 2026-08-21
-# one did exactly that — a well-formed brief cut mid-string at `finish=stop`
-# with 11 217 tokens of its ceiling unused. Nothing but an effort word reaches
-# that mode. Until then every sleep call carried no effort at all and ran on the
-# chat template's own default, which on the local model is its deepest rung.
-#
-# Synthesis reasons across a hundred sessions and keeps a middle rung. A
-# per-session summary into a fixed schema is not a reasoning task and takes the
-# lowest one.
-SYNTHESIS_EFFORT = "medium"
-ANALYSIS_EFFORT = "low"
+# No effort word of its own: both sleep calls run at the effort the owner set for
+# the sleep model in AI Providers (the alias's `reasoning_effort`), or the model's
+# own default when none is set (Mike's call, DPC Project team chat 292). Words fixed
+# here on 2026-08-21 for the local model of that day (synthesis `medium`, analysis
+# `low`) reached a later model whose template has no `medium`, and it ran the
+# synthesis at its top rung.
 
 # The same quarter-share the synthesis gives its think block, against the ceiling
 # the analysis call actually has. That call asked for nothing at all, so it ran on
@@ -423,7 +417,6 @@ def _synthesis_request_limits(context_window: int) -> Dict[str, Any]:
     return {
         "max_tokens": reserve,
         "reasoning_budget_tokens": max(1, int(reserve * SYNTHESIS_THINKING_SHARE)),
-        "reasoning_effort": SYNTHESIS_EFFORT,
     }
 
 
@@ -432,7 +425,6 @@ def _analysis_request_limits() -> Dict[str, Any]:
     the ceiling, and this call's failure was the think block inside it."""
     return {
         "reasoning_budget_tokens": ANALYSIS_THINKING_BUDGET_TOKENS,
-        "reasoning_effort": ANALYSIS_EFFORT,
     }
 
 

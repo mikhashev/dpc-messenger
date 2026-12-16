@@ -296,10 +296,11 @@ async def test_the_ceiling_is_a_share_of_the_prompt_limit_less_the_map_template(
     map_template = len(_month_summary_prompt("0000-00", 1, 1, []))
     assert _info(result)["month_summaries"]["ceiling_tokens"] == int(
         MONTH_SUMMARY_CEILING_SHARE * (limit - map_template))
-    # Each call is sent with the synthesis's own answer room and effort.
+    # Each call is sent with the synthesis's own answer room, and with no effort word
+    # of its own: the sleep alias's effort from AI Providers applies (team chat 292).
     _, _, kwargs = manager.months[0]
     assert kwargs["max_tokens"] == sleep_mod._synthesis_output_reserve(20_000)
-    assert kwargs["reasoning_effort"] == sleep_mod.SYNTHESIS_EFFORT
+    assert "reasoning_effort" not in kwargs
 
 
 @pytest.mark.asyncio
