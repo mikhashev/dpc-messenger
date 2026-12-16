@@ -43,6 +43,10 @@ export interface MusicSettings {
     stream_ranges_linux: boolean;
     stream_port: number;
     poll_interval_s: number;
+    // vocal separator (Mel-Band RoFormer isolated venv)
+    vocal_separator_python: string;
+    vocal_separator_models_dir: string;
+    vocal_separator_device: string;
 }
 
 /** The backbones the reader knows (`music/job_schemas.py` YUE2_BACKBONES). */
@@ -50,6 +54,9 @@ export const YUE2_BACKBONES: readonly string[] = ['stock', 'rs-tw'];
 
 /** The `--device` spellings the engines document; '' = the engine picks the best device. */
 export const ENGINE_DEVICES: readonly string[] = ['', 'CUDA0', 'Vulkan0', 'MTL0', 'CPU'];
+
+/** Vocal separator device options (`auto`, `cuda`, `mps`, `cpu`). */
+export const VOCAL_SEPARATOR_DEVICES: readonly string[] = ['auto', 'cuda', 'mps', 'cpu'];
 
 /** The reader's own defaults, shown while the form waits for the command's answer. */
 export function emptyMusicSettings(): MusicSettings {
@@ -62,6 +69,7 @@ export function emptyMusicSettings(): MusicSettings {
         agent_queue_max: 2, turn_jobs_max: 1, describe_alias: 'auto',
         auto_align_lyrics: true, lrclib_enabled: true,
         export_dir: '', stream_ranges_linux: true, stream_port: 9996, poll_interval_s: 60,
+        vocal_separator_python: '', vocal_separator_models_dir: '', vocal_separator_device: 'auto',
     };
 }
 
@@ -108,6 +116,11 @@ export function normaliseMusicSettings(data: any): MusicSettings {
         stream_ranges_linux: flag('stream_ranges_linux', base.stream_ranges_linux),
         stream_port: figure('stream_port', base.stream_port, 1),
         poll_interval_s: figure('poll_interval_s', base.poll_interval_s, 0.1),
+        vocal_separator_python: text('vocal_separator_python', base.vocal_separator_python),
+        vocal_separator_models_dir: text('vocal_separator_models_dir', base.vocal_separator_models_dir),
+        vocal_separator_device: VOCAL_SEPARATOR_DEVICES.includes(text('vocal_separator_device', base.vocal_separator_device).toLowerCase())
+            ? text('vocal_separator_device', base.vocal_separator_device).toLowerCase()
+            : base.vocal_separator_device,
     };
 }
 

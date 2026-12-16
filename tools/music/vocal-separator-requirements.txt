@@ -1,0 +1,10 @@
+# Pinned runtime packages for DPC Music Player's isolated vocal separator venv
+# (`tools/music/install_vocal_separator.py` -> <dpc home>/engines/vocal-separator/.venv).
+# Kept separate from dpc-client/core/.venv because audio-separator 0.49.1 pulls librosa 1.x,
+# numpy 2.x, and CUDA 13 onnxruntime-gpu/torch builds.
+
+audio-separator==0.49.1
+audioread==3.1.0
+numpy==2.5.5
+scipy==1.18.1
+soundfile==0.14.0

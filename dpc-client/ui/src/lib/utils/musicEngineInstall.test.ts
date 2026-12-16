@@ -38,9 +38,10 @@ describe('what the engine card offers for a not-installed engine', () => {
 
 describe('the music model downloads the consent panel asks again on each press', () => {
     it('both engines, and nothing else', () => {
-        expect([...MUSIC_MODEL_DOWNLOADS]).toEqual(['yue2-models', 'acestep-models']);
+        expect([...MUSIC_MODEL_DOWNLOADS]).toEqual(['yue2-models', 'acestep-models', 'vocal-separator-models']);
         expect(isMusicModelDownload('yue2-models')).toBe(true);
         expect(isMusicModelDownload('acestep-models')).toBe(true);
+        expect(isMusicModelDownload('vocal-separator-models')).toBe(true);
         expect(isMusicModelDownload('strata-model')).toBe(false);
         expect(isMusicModelDownload('yue2')).toBe(false);
         expect(isMusicModelDownload(null)).toBe(false);

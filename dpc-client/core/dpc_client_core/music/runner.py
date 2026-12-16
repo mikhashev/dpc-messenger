@@ -147,6 +147,7 @@ import mmap
 import os
 import re
 import secrets
+import shutil
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -160,6 +161,7 @@ from . import provenance as prov
 from . import region_edit as re_
 from . import similar as song_jobs
 from . import vocal_language
+from . import vocal_separator as vs
 from .acestep import MODEL_FILES
 from .audio_tags import AlreadyTagged, TagError, flac_add_comments, flac_read_comments
 from .engine_base import MusicEngineError
@@ -178,6 +180,7 @@ LM_RESULT_PAYLOAD = "lm.result.json"
 SYNTH_PAYLOAD = "synth.request.json"
 REMOTE_CALL_PAYLOAD = "remote_call.request.json"   # a job on another node: the typed call it sends (ADR-054 S2)
 EDIT_PAYLOAD = "edit.request.json"
+SEPARATION_PAYLOAD = "separate.json"
 SOURCE_PEAKS_PAYLOAD = "source.peaks.json"   # the source's one measurement, kept with the job (follow-up 22)
 EDIT_SCHEMA = "dpc.region-edit/1"
 SIDECAR_SCHEMA = "dpc.take-sidecar/1"
@@ -629,6 +632,7 @@ class MusicJobRunner:
         transcribe_needs_card: Optional[Callable[[], Any]] = None,
         remote_engine: Optional[Callable[[str], Any]] = None,
         remote_busy_pause_s: float = DEFAULT_REMOTE_BUSY_PAUSE_S,
+        vocal_separator: Optional[Any] = None,
     ):
         self.store = store
         self.remote_busy_pause_s = remote_busy_pause_s
@@ -637,6 +641,7 @@ class MusicJobRunner:
         self._remote_engine = remote_engine
         # A `MusicEngines`, a mapping of engine word to supervisor, or one supervisor.
         self.engines = MusicEngines.of(engines)
+        self._vocal_separator = vocal_separator
         self._library = library
         self.generated_root = music_dir_of(dpc_home) / "generated"
         self._convert = converter or ffmpeg_converter()
@@ -784,25 +789,28 @@ class MusicJobRunner:
         return False
 
     def has_pending_card_jobs(self) -> bool:
-        """True when a job of this node's own engines is queued or running: a job whose engine step
-        runs on another node (`compute`) does not hold this node's card (ADR-054 S2)."""
-        def local(job: Optional[Mapping[str, Any]]) -> bool:
-            return job is not None and not job.get("compute")
+        """True when a job of this node's own GPU engines is queued or running."""
+        def local_card(job: Optional[Mapping[str, Any]]) -> bool:
+            if job is None or job.get("compute"):
+                return False
+            if job.get("type") == js.SEPARATE_VOCALS:
+                return self._vocal_separator is not None and bool(self._vocal_separator.uses_gpu())
+            return True
         if self.current_job_id is not None:
             try:
-                if local(self.store.get_job(self.current_job_id)):
+                if local_card(self.store.get_job(self.current_job_id)):
                     return True
             except MusicJobError:
                 pass
-        return any(local(job) and self.runs(job) and job.get("id") not in self._skipped
+        return any(local_card(job) and self.runs(job) and job.get("id") not in self._skipped
                    for job in self.store.list_jobs(states=[js.QUEUED, js.RUNNING]))
 
     @staticmethod
     def runs(job: Mapping[str, Any]) -> bool:
         """Whether this runner runs a job of this kind: `generate_from_text`, the song types
-        (`job_schemas.SONG_TYPES`, `similar.py`), and an `edit` with a built action
+        (`job_schemas.SONG_TYPES`, `similar.py`), `separate_vocals`, and an `edit` with a built action
         (`region_edit.BUILT_ACTIONS`)."""
-        return job.get("type") in (js.GENERATE_FROM_TEXT,) + js.SONG_TYPES or (
+        return job.get("type") in (js.GENERATE_FROM_TEXT, js.SEPARATE_VOCALS) + js.SONG_TYPES or (
             job.get("type") == "edit" and job.get("action") in re_.BUILT_ACTIONS)
 
     def _next_queued(self) -> Optional[str]:
@@ -921,6 +929,9 @@ class MusicJobRunner:
         async with async_log_operation_resources("music_job", f"{job_id}:{job['type']}"):
             if job["type"] == "edit":
                 await self._run_edit(job)
+                return
+            if job["type"] == js.SEPARATE_VOCALS:
+                await self._run_separate_vocals(job)
                 return
             if job["type"] in js.SONG_TYPES:
                 await song_jobs.run_song_job(self, job)
@@ -2045,6 +2056,210 @@ class MusicJobRunner:
                 pass
             except OSError:
                 logger.warning("music: could not remove %s", spliced, exc_info=True)
+
+    # -- vocal separation (Mel-Band RoFormer, isolated worker) ---------------------------------
+
+    async def _run_separate_vocals(self, job: dict) -> None:
+        job_id, params = job["id"], job["params"]
+        sep = self._vocal_separator
+        if sep is None:
+            await self._refuse(job_id, "vocal separator is not set up in this DPC")
+            return
+        problem = await asyncio.to_thread(sep.installed_problem)
+        if problem:
+            await self._refuse(job_id, problem)
+            return
+
+        library = await self._library()
+        try:
+            entry = library.get_entry(job["track_id"])
+        except Exception:
+            await self._refuse(job_id, f"the track {job['track_id']} is no longer in the library")
+            return
+        if (entry.get("source") or {}).get("kind") == "web":
+            await self._refuse(job_id, "a web track's file cannot be separated (no local audio file)")
+            return
+        path = library.get_track_path(job["track_id"])
+        if path is None or not Path(path).is_file():
+            await self._refuse(job_id, "the track's file is missing; relink or rescan it and propose again")
+            return
+        want = params.get("source_content_hash")
+        if want and entry.get("content_hash") and entry["content_hash"] != want:
+            await self._refuse(job_id, "hash_mismatch: the track's file changed since the job was proposed")
+            return
+        expected_hash = want or entry.get("content_hash")
+        if expected_hash and hasattr(library, "content_hash_of"):
+            try:
+                actual_hash = await library.content_hash_of(Path(path))
+            except OSError as exc:
+                await self._refuse(job_id, f"the track's file cannot be read to check its hash: {exc}")
+                return
+            if actual_hash != expected_hash:
+                await self._refuse(job_id, "hash_mismatch: the track's file holds other audio than when proposed")
+                return
+
+        if not any(p["name"] == SEPARATION_PAYLOAD for p in job.get("payloads") or []):
+            payload_obj = {
+                "source_track_id": job["track_id"],
+                "model": vs.MODEL_FILENAME,
+                "device": sep.config.device,
+            }
+            payload_bytes = json.dumps(payload_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            await self._call(self.store.write_payload, job_id, SEPARATION_PAYLOAD, payload_bytes, endpoint=None)
+            self._emit(await self._get(job_id))
+
+        parent_take = await self._call(self.store.find_take_by_library_track, job["track_id"])
+        parent = {
+            "library_track_id": job["track_id"],
+            "content_hash": entry.get("content_hash"),
+            "parent_file_sha256": entry.get("content_hash"),
+            "version_id": job.get("base_version_id"),
+            "take_id": (parent_take or {}).get("id"),
+            "job_id": (parent_take or {}).get("job_id") or ((entry.get("source") or {}).get("lineage") or {}).get("job_id"),
+            "licence_key": (entry.get("provenance") or {}).get("licence_key"),
+        }
+
+        out_dir = self.generated_root / job_id
+        work_dir = out_dir / "stems.part"
+        shown = _CardWait(self, job_id, sep.card_lease) if sep.uses_gpu() else None
+        try:
+            async with sep.in_use(
+                f"music job {job_id}",
+                wait_s=None,
+                check=self._card_check(job_id),
+                on_wait=shown,
+                expected_s=vs.EXPECTED_DURATION_S,
+            ):
+                if shown is not None:
+                    await shown.settled()
+                if not await self._edit_start(job_id):
+                    return
+                self.current_engine = vs.ENGINE_ID
+                try:
+                    await self._progress(job_id, 0.1)
+                    res = await sep.separate(Path(path), work_dir, check=lambda: self._check(job_id))
+                    await self._progress(job_id, 0.7)
+
+                    source_job = await self._get(job_id) or job
+                    payloads = {p["name"]: p["sha256"] for p in source_job.get("payloads") or []}
+                    identity = {
+                        "engine": vs.ENGINE_ID,
+                        "version": res.engine_version,
+                        "server_args": {"device": res.device_used},
+                        "models": {
+                            "separator": {
+                                "file": res.model_file,
+                                "sha256": res.model_sha256,
+                                "bytes": res.model_bytes,
+                                "size_bytes": res.model_bytes,
+                                "source_url": vs.MODEL_SOURCE_URL,
+                                "licence_url": vs.MODEL_LICENCE_URL,
+                                "licence": vs.MODEL_LICENCE,
+                            },
+                        },
+                        "build_note": "isolated Python venv (audio-separator + PyTorch), no C++ build.json",
+                    }
+                    base_title = " ".join(str(entry.get("title") or params.get("source_title") or "track").split())[:60]
+                    src_dur = params.get("source_duration_s") or entry.get("duration_s")
+                    slug = slug_of(f"{base_title}-stems")
+                    qa_override = (
+                        {"requested_s": float(src_dur), "length_mode": LENGTH_SAME}
+                        if isinstance(src_dur, (int, float)) and not isinstance(src_dur, bool) and src_dur > 0
+                        else None
+                    )
+                    stems = (
+                        (1, js.STEM_VOCAL, res.vocal_wav),
+                        (2, js.STEM_ACCOMPANIMENT, res.accompaniment_wav),
+                    )
+                    for variant, stem_name, wav_path in stems:
+                        await self._check(job_id)
+
+                        def make_record(facts: Dict[str, Any], *, _v: int = variant, _s: str = stem_name) -> Dict[str, Any]:
+                            return prov.build_vocal_separation_record(
+                                job_id=job_id,
+                                variant=_v,
+                                stem=_s,
+                                identity=identity,
+                                parent=parent,
+                                payloads=payloads,
+                                requested_by=source_job.get("requested_by"),
+                                job_request=source_job.get("request"),
+                                **{
+                                    k: facts[k]
+                                    for k in (
+                                        "created_at",
+                                        "duration_received_s",
+                                        "loudness",
+                                        "device",
+                                        "engine_output",
+                                        "postprocess",
+                                        "output",
+                                    )
+                                },
+                            )
+
+                        take_title = f"{base_title} ({stem_name})"
+                        await self._store_take(
+                            job_id,
+                            {"style": base_title, "duration_s": src_dur},
+                            out_dir,
+                            slug,
+                            variant,
+                            wav_path,
+                            0,
+                            wav_path.stat().st_size,
+                            latent_sha=None,
+                            provenance=make_record,
+                            artist="DPC (vocal separation)",
+                            comment=f"Vocal separation ({stem_name}) of library track {job['track_id']}; job {job_id}",
+                            tags={
+                                "DPC_STEM": stem_name,
+                                "DPC_DERIVED_FROM": str(entry.get("content_hash") or ""),
+                            },
+                            record={
+                                "task_type": "separate_vocals",
+                                "relation": "vocal_separation",
+                                "stem": stem_name,
+                                "parent": parent,
+                                "payloads": payloads,
+                            },
+                            take={
+                                "seed": None,
+                                "synth_batch_size": None,
+                                "synth_batch_index": None,
+                                "payload": SEPARATION_PAYLOAD,
+                                "engine": vs.ENGINE_ID,
+                                "duration_requested_s": src_dur,
+                                "stem": stem_name,
+                            },
+                            title=take_title,
+                            lineage={
+                                "relation": "vocal_separation",
+                                "variant": variant,
+                                "stem": stem_name,
+                                "source_track_id": job["track_id"],
+                            },
+                            qa_override=qa_override,
+                        )
+                        await self._progress(job_id, 0.7 + 0.15 * variant)
+                    await self._check(job_id)
+                    await self._change(self.store.finish_job, job_id, None)
+                except _Cancelled:
+                    logger.info("music: separate_vocals job %s cancelled", job_id)
+                except (_JobFailure, MusicEngineError, MusicJobError) as exc:
+                    reason = exc.message if hasattr(exc, "message") else str(exc)
+                    logger.warning("music: separate_vocals job %s failed: %s", job_id, reason)
+                    if not await self._cancelled(job_id):
+                        await self._fail(job_id, reason)
+        except _Cancelled:
+            if shown is not None:
+                await shown.settled()
+            logger.info("music: separate_vocals job %s cancelled while waiting for the card", job_id)
+        finally:
+            if shown is not None:
+                await shown.settled()
+            if work_dir.exists():
+                await asyncio.to_thread(shutil.rmtree, work_dir, True)
 
     def _retime_lyrics_after(self, base_track_id: str, region_s: Tuple[float, float]):
         """The hook that gives a cut-with-shift take the base's lyrics re-timed (decision 27)."""

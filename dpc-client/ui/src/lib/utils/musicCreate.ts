@@ -132,6 +132,7 @@ export interface MusicTake {
     qc?: TakeQc | null;
     engine?: string | null;
     lm_seed?: number | null;
+    stem?: 'vocal' | 'accompaniment' | string | null;
 }
 
 export type EngineState = 'not_built' | 'not_installed' | 'stopped' | 'starting' | 'running' | 'error';
@@ -225,6 +226,7 @@ export function programMissingText(label: string): string {
 export interface MusicCapabilities {
     engine?: MusicEngine;
     engines?: Record<string, EngineInfo>;
+    vocal_separator?: EngineInfo | null;
     default_engine?: string;
     configured_default_engine?: string;
     default_engine_fallback_reason?: string | null;
@@ -1159,6 +1161,7 @@ function clock(seconds: number): string {
 export function takeInfo(take: MusicTake): string {
     const parts: string[] = [];
     if (take.engine) parts.push(take.engine);
+    if (take.stem) parts.push(take.stem);
     if (typeof take.seed === 'number') parts.push(`seed ${take.seed}`);
     if (typeof take.lm_seed === 'number' && take.lm_seed !== take.seed) parts.push(`lm_seed ${take.lm_seed}`);
     parts.push(`variant ${take.variant}`);

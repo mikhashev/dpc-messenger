@@ -405,6 +405,8 @@ def _take_line(take: Dict[str, Any], source_lufs: Optional[float] = None) -> str
     parts = [f"take {take.get('take_id')}"]
     if take.get("variant") is not None:
         parts.append(f"variant {take['variant']}")
+    if take.get("stem"):
+        parts.append(f"stem {take['stem']}")
     if take.get("duration_s") is not None:
         parts.append(f"{float(take['duration_s']):.1f} s of audio")
     loud = take.get("loudness") or {}
@@ -437,7 +439,7 @@ def _takes_lines(ctx: ToolContext, take_ids: Iterable[str], source_lufs: Optiona
 
 # The job types whose takes were made from a library track: the A/B review's "Source" (the UI's
 # `jobSourceTrackId`, musicCreate.ts).
-_SOURCE_JOB_TYPES = frozenset({"edit", *js.SONG_TYPES})
+_SOURCE_JOB_TYPES = frozenset({"edit", js.SEPARATE_VOCALS, *js.SONG_TYPES})
 
 
 def _source_track_id(job: Dict[str, Any]) -> Optional[str]:
@@ -552,6 +554,7 @@ def music_capabilities(ctx: ToolContext) -> str:
         "edit_limits": (report.get("limits") or {}).get("edit"),
         "song_jobs": {t: (report.get("job_types") or {}).get(t) for t in js.SONG_TYPES},
         "song_limits": (report.get("limits") or {}).get("song"),
+        "separate_vocals": (report.get("job_types") or {}).get(js.SEPARATE_VOCALS),
     }
     return json.dumps(view, ensure_ascii=False, default=str)
 
@@ -657,6 +660,36 @@ def _song_split(params: Dict[str, Any]) -> tuple:
     if not isinstance(tid, str) or not tid:
         return {}, rest, "params.track_id (the source: a library track id, see music_list_library) is required"
     return {"track_id": tid}, rest, None
+
+
+def _separate_split(params: Dict[str, Any]) -> tuple:
+    if "variants" in params:
+        return {}, dict(params), "separate_vocals takes no variants (it always outputs vocal and accompaniment stems)"
+    rest = {k: v for k, v in params.items() if k != "track_id"}
+    tid = params.get("track_id")
+    if not isinstance(tid, str) or not tid:
+        return {}, rest, "params.track_id (a local library track id, see music_list_library) is required"
+    return {"track_id": tid}, rest, None
+
+
+def _separate_about(params: Dict[str, Any], *, on_gpu: bool = True) -> str:
+    title = params.get("source_title") or params.get("source_track_id")
+    tid = params.get("source_track_id")
+    where = "on the GPU" if on_gpu else "on the CPU (no GPU card lease)"
+    return (f"Run vocal separation {where}: separate \"{title}\" (library track {tid}) into "
+            "2 lossless FLAC takes (vocal + accompaniment, Mel-Band RoFormer, MIT)")
+
+
+def _separate_parts(params: Dict[str, Any], *, on_gpu: bool = True) -> Dict[str, Any]:
+    return {
+        "type": js.SEPARATE_VOCALS,
+        "source_track_id": params.get("source_track_id"),
+        "source_title": params.get("source_title"),
+        "variants": 2,
+        "stems": list(js.STEMS),
+        "engine": "audio-separator",
+        "uses_gpu": on_gpu,
+    }
 
 
 def _song_about(job_type: str, params: Dict[str, Any]) -> str:
@@ -772,8 +805,9 @@ def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, param
                       title: Optional[str] = None, compute: Any = None) -> str:
     """Propose one music job, after the person approves it. `compute` runs it on an engine another
     node shares (a `compute_sources` entry, ADR-054 Amendment 1): the same card asks the person."""
-    if type not in (js.GENERATE_FROM_TEXT, EDIT) + js.SONG_TYPES:
-        return (f"⚠️ music_propose_job: type must be one of {', '.join((js.GENERATE_FROM_TEXT, EDIT) + js.SONG_TYPES)}; "
+    if type not in (js.GENERATE_FROM_TEXT, EDIT, js.SEPARATE_VOCALS) + js.SONG_TYPES:
+        return (f"⚠️ music_propose_job: type must be one of "
+                f"{', '.join((js.GENERATE_FROM_TEXT, EDIT, js.SEPARATE_VOCALS) + js.SONG_TYPES)}; "
                 "nothing was proposed.")
     if isinstance(compute, str):
         try:
@@ -833,6 +867,10 @@ def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, param
             return f"⚠️ music_propose_job: {problem}; nothing was proposed."
     elif type in js.SONG_TYPES:
         edit_args, params, problem = _song_split(params)
+        if problem:
+            return f"⚠️ music_propose_job: {problem}; nothing was proposed."
+    elif type == js.SEPARATE_VOCALS:
+        edit_args, params, problem = _separate_split(params)
         if problem:
             return f"⚠️ music_propose_job: {problem}; nothing was proposed."
     who = _requested_by(ctx)
@@ -922,6 +960,13 @@ def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, param
         card = {"cost": GPU_CARD_COST_LINE} if edit_args["action"] in re_.REPAINT_ACTIONS else {}
     elif type in js.SONG_TYPES:
         about, parts, card = _song_about(type, final), _song_parts(type, final), {"cost": GPU_CARD_COST_LINE}
+    elif type == js.SEPARATE_VOCALS:
+        cfg = _service_call(ctx, "get_music_settings")
+        dev = str((cfg.get("vocal_separator_device") if isinstance(cfg, dict) else None) or "auto").strip().lower()
+        on_gpu = dev != "cpu"
+        about = _separate_about(final, on_gpu=on_gpu)
+        parts = _separate_parts(final, on_gpu=on_gpu)
+        card = {"cost": GPU_CARD_COST_LINE} if on_gpu else {}
     else:
         about, parts, card = _approval_about(type, final), _approval_parts(type, final), {"cost": GPU_CARD_COST_LINE}
     if compute is not None:
@@ -1864,14 +1909,16 @@ def get_tools() -> List[ToolEntry]:
                {}, [], music_capabilities),
         _entry("music_propose_job",
                "Propose ONE music job: a new song (type generate_from_text), a region edit of a library "
-               "track (type edit), or a new song from a library track: same style (generate_similar), a cover "
-               "(cover) or a song from its lyrics (generate_from_lyrics). The person is asked to "
+               "track (type edit), vocal/accompaniment stem separation of a local library track (type "
+               "separate_vocals), or a new song from a library track: same style (generate_similar), a "
+               "cover (cover) or a song from its lyrics (generate_from_lyrics). The person is asked to "
                "approve it first; refused, no job is made. One job per turn: a repeat in the same turn "
                "returns the turn's job. On a local model the job starts only after this turn ends: do "
                "not wait for it, schedule a check_back with task_data {\"music_job_id\": ...}." + CHECK_BACK_ONLY_LINE
                + " How-to: docs/agent/DPC_AGENT_MUSIC.md.",
-               {"type": {"type": "string", "enum": [js.GENERATE_FROM_TEXT, EDIT, *js.SONG_TYPES],
+               {"type": {"type": "string", "enum": [js.GENERATE_FROM_TEXT, EDIT, js.SEPARATE_VOCALS, *js.SONG_TYPES],
                          "description": "generate_from_text (a new song), edit (a region of a library track), "
+                                        "separate_vocals (split a local library track into vocal and accompaniment FLAC stems), "
                                         "generate_similar, cover or generate_from_lyrics (a new song from a "
                                         "library track)."},
                 "params": {"type": "object",
@@ -1918,6 +1965,8 @@ def get_tools() -> List[ToolEntry]:
                                           "with no lyrics: the engine writes them) and the person did not say a "
                                           "language, ask them which one before proposing; left out there, DPC "
                                           "takes the source track's language if it knows it. "
+                                          "separate_vocals: track_id (required, a local library track id); takes no "
+                                          "variants (always outputs vocal and accompaniment FLAC stems via Mel-Band RoFormer). "
                                           "Params core would refuse are refused before the person is asked."},
                 "idempotency_key": {"type": "string",
                                     "description": "Optional; the default comes from the turn."},

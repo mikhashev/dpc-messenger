@@ -134,12 +134,15 @@ TAKE_ID_RE = re.compile(r"^tak_[0-9a-f]{16}$")
 
 JOB_TYPES = (
     "edit", "generate_similar", "cover", "generate_from_lyrics", "transcribe", "qc",
-    "generate_from_melody", "voice_clone", "generate_from_text",
+    "generate_from_melody", "voice_clone", "generate_from_text", "separate_vocals",
 )
 GENERATE_FROM_TEXT = "generate_from_text"
+SEPARATE_VOCALS = "separate_vocals"
 # Job types whose results are new-track takes chosen by the person's A/B (SPEC §5).
 NEW_TRACK_TYPES = ("generate_similar", "generate_from_lyrics", "cover", "generate_from_melody",
-                   "voice_clone", "generate_from_text")
+                   "voice_clone", "generate_from_text", "separate_vocals")
+STEM_VOCAL, STEM_ACCOMPANIMENT = "vocal", "accompaniment"
+STEMS = (STEM_VOCAL, STEM_ACCOMPANIMENT)
 
 QUEUED, RUNNING, REVIEW = "queued", "running", "review"
 ACCEPTED, REJECTED, FAILED, CANCELLED, UNSUPPORTED = "accepted", "rejected", "failed", "cancelled", "unsupported"
@@ -287,7 +290,7 @@ SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 _TAKE_REQUIRED = ("schema", "id", "kind", "job_id", "track_id", "base_version_id", "region", "file", "qa", "decision")
 _TAKE_KEYS = set(_TAKE_REQUIRED) | {
-    "variant", "source_track_id", "title", "qc", "simulated", "created_at",
+    "variant", "source_track_id", "title", "qc", "simulated", "created_at", "stem",
     # extensions, see the module docstring
     "seed", "synth_batch_size", "synth_batch_index", "payload", "duration_requested_s",
     "library_track_id", "reason_text", "reason_class", "decided_at", "loudness",
@@ -1418,6 +1421,55 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
     return out
 
 
+_SEPARATE_VOCALS_SOURCE_KINDS = ("local",)
+_SEPARATE_VOCALS_KEYS = ("source_track_id", "source_kind", "source_title", "source_content_hash", "source_duration_s")
+
+
+def normalize_params_separate_vocals(params: Any, *, track_id: Optional[str] = None,
+                                     source: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """Normalize params for a `separate_vocals` job (always 2 stems: vocal and accompaniment)."""
+    if not isinstance(params, Mapping):
+        raise ParamsError("params", "params must be an object")
+    if "variants" in params:
+        raise ParamsError("variants", "separate_vocals takes no variants: it always produces vocal and accompaniment stems")
+    extra = sorted(set(params) - set(_SEPARATE_VOCALS_KEYS))
+    if extra:
+        raise ParamsError(extra[0], f"unknown param(s) for separate_vocals: {', '.join(extra)}")
+    tid = params.get("source_track_id", track_id)
+    if track_id is not None and tid != track_id:
+        raise ParamsError("source_track_id", "source_track_id must be the job's track_id")
+    if not _is_str(tid) or not tid:
+        raise ParamsError("source_track_id", "a separate_vocals job needs its source track (track_id)")
+    facts = dict(source) if isinstance(source, Mapping) else {
+        "kind": params.get("source_kind"),
+        "content_hash": params.get("source_content_hash"),
+        "duration_s": params.get("source_duration_s"),
+        "title": params.get("source_title"),
+    }
+    kind = facts.get("kind")
+    if kind not in _SEPARATE_VOCALS_SOURCE_KINDS:
+        raise ParamsError("source_kind", "separate_vocals only works on local tracks")
+    if source is not None and params.get("source_kind") not in (None, kind):
+        raise ParamsError("source_kind", f"the source track is a {kind} track, not {params.get('source_kind')!r}")
+    title, ch, dur = facts.get("title"), facts.get("content_hash"), facts.get("duration_s")
+    return {
+        "source_track_id": tid,
+        "source_kind": kind,
+        "source_title": " ".join(title.split())[:200] if _is_str(title) and title.strip() else tid,
+        "source_content_hash": ch if _is_str(ch) and ch else None,
+        "source_duration_s": float(dur) if _is_number(dur) and dur > 0 else None,
+    }
+
+
+def check_params_separate_vocals(params: Any) -> Optional[str]:
+    """Why stored `separate_vocals` params are not normalized, or None."""
+    try:
+        normalized = normalize_params_separate_vocals(params)
+    except ParamsError as exc:
+        return exc.message
+    return None if normalized == dict(params) else "params of separate_vocals must carry every key, normalized"
+
+
 def check_params_song(job_type: str, params: Any, *, check_context: bool = True) -> Optional[str]:
     """Why stored song-job params are not a normalized record, or None (`validate_job`)."""
     try:
@@ -1562,6 +1614,11 @@ def validate_job(job: Any) -> None:
                 f"a {job['type']} job has string track_id and base_version_id")
     if job["type"] in SONG_TYPES:
         problem = check_params_song(job["type"], job["params"], check_context=False)
+        _expect(s, problem is None, f"params: {problem}")
+        _expect(s, job["params"].get("source_track_id") == job["track_id"],
+                "params.source_track_id must be the job's track_id")
+    elif job["type"] == SEPARATE_VOCALS:
+        problem = check_params_separate_vocals(job["params"])
         _expect(s, problem is None, f"params: {problem}")
         _expect(s, job["params"].get("source_track_id") == job["track_id"],
                 "params.source_track_id must be the job's track_id")
@@ -1751,6 +1808,8 @@ def validate_take(take: Any) -> None:
     for k in ("library_track_id", "decided_at", "created_at"):
         if k in take:
             _expect(s, take[k] is None or _is_str(take[k]), f"'{k}' must be a string or null")
+    if "stem" in take:
+        _expect(s, take["stem"] is None or take["stem"] in STEMS, f"'stem' must be one of {STEMS} or null")
     if "simulated" in take:
         _expect(s, isinstance(take["simulated"], bool), "'simulated' must be a boolean")
     if take.get("loudness") is not None:

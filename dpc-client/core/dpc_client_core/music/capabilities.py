@@ -244,6 +244,7 @@ class MusicCapabilities:
 
     def __init__(self, engine_probe: Optional[EngineProbe] = None, *,
                  engines: Optional[Mapping[str, Any]] = None,
+                 vocal_separator: Optional[Any] = None,
                  default_engine: str = js.DEFAULT_FROM_TEXT_ENGINE,
                  default_engine_source: Optional[Callable[[], str]] = None,
                  ffmpeg_probe: Optional[Callable[[], bool]] = None,
@@ -252,6 +253,7 @@ class MusicCapabilities:
         # The describer of a same-style song (`describe.py`): `{status, alias, reason}`; none without a probe.
         self._describer_probe = describer_probe
         self._engines: Dict[str, Any] = dict(engines or {})
+        self._vocal_separator = vocal_separator
         self._configured_default_engine = (
             default_engine if default_engine in js.FROM_TEXT_ENGINES else js.DEFAULT_FROM_TEXT_ENGINE
         )
@@ -554,12 +556,28 @@ class MusicCapabilities:
             "web_source_audio": web_sources.integration_status(),
         }
 
+    def _vocal_separator_status(self) -> EngineStatus:
+        if self._vocal_separator is None:
+            return EngineStatus(state="not_built", reason="vocal separator adapter not built", key="vocal_separator")
+        probe = self._vocal_separator.status if hasattr(self._vocal_separator, "status") else self._vocal_separator
+        return self._safe(probe, "vocal_separator")
+
+    def separate_vocals_status(self) -> Dict[str, str]:
+        if not self._ffmpeg():
+            return {"status": UNSUPPORTED, "reason": "ffmpeg is not installed"}
+        st = self._vocal_separator_status()
+        if not st.available:
+            return {"status": UNSUPPORTED, "reason": st.reason}
+        return {"status": SUPPORTED, "reason": f"{st.name}: {st.reason}"}
+
     def job_type_status(self, job_type: str, engine: Optional[EngineStatus] = None,
                         params: Optional[Mapping[str, Any]] = None, action: Optional[str] = None) -> Dict[str, str]:
         """`{status, reason}` of one job type; for `generate_from_text` with `params`, of
         the engine they name; for `edit` with `action`, of that action."""
         if job_type == "edit":
             return self._edit_status(action)
+        if job_type == js.SEPARATE_VOCALS:
+            return self.separate_vocals_status()
         if job_type == js.GENERATE_FROM_TEXT:
             if engine is not None:
                 return self._from_text_status(engine)
@@ -756,6 +774,24 @@ class MusicCapabilities:
                 **self._form_info(k),
                 **self._install_info(k),
             }
+        vocal_separator_entry: Optional[Dict[str, Any]] = None
+        if self._vocal_separator is not None:
+            vs_st = self._vocal_separator_status()
+            vs_info: Dict[str, Any] = {}
+            info_fn = getattr(self._vocal_separator, "install_info", None)
+            if callable(info_fn):
+                try:
+                    vs_info = {"install": dict(info_fn())}
+                except Exception:
+                    logger.warning("music: reading the vocal_separator install info failed", exc_info=True)
+            vocal_separator_entry = {
+                **vs_st.as_dict(),
+                "key": "vocal_separator",
+                "default": False,
+                "configured_default": False,
+                "licence": {"key": "mit", "non_commercial": False},
+                **vs_info,
+            }
         dmin, dmax, ddefault = js.DURATION_LIMITS[effective_default]
         actions = self.action_statuses(statuses.get(js.ENGINE_ACESTEP))
         job_types = {t: dict(from_text) if t == js.GENERATE_FROM_TEXT
@@ -767,6 +803,7 @@ class MusicCapabilities:
             "backend": {"id": BACKEND_ID, "connected": True, "simulated": False},
             "engine": default.as_dict(),
             "engines": engines,
+            **({"vocal_separator": vocal_separator_entry} if vocal_separator_entry is not None else {}),
             "default_engine": effective_default,
             "configured_default_engine": configured_default,
             "default_engine_fallback_reason": fallback_reason,

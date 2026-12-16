@@ -97,6 +97,7 @@ missing; do not propose a job for that engine (see "Errors").
 | `generate_similar` | A new song in the style of a library track | `track_id`, `caption`, `keep`, `lyrics_mode`; on `yue2` also `source_section`, `keep_from_source`, `section_words_first` (true by default: the words Whisper hears in the section are sung before the lyrics; each take is cut where the lyrics' first line begins and the takes are ranked by how many of their words are heard) |
 | `cover` | Same melody, new arrangement | `track_id`, `caption` (the target style, required), `lyrics_mode` |
 | `generate_from_lyrics` | A new song from a track's lyrics | `track_id`, `caption` |
+| `separate_vocals` | Vocal and accompaniment FLAC stems of a local track | `track_id` (required, local library track id; no `variants`) |
 
 Limits worth knowing before you ask:
 

@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 182 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 185 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -1010,6 +1010,9 @@ An empty default means the key is written blank and the feature stays off until 
 | `turn_jobs_max` | `1` | An agent's music jobs per turn, read at every propose |
 | `describe_alias` | `auto` | The provider that describes a same-style song's source (auto = music_flamingo when loaded; none = off) |
 | `export_dir` | *(empty)* | The MP3/Opus export root. Empty = <DPC home>/exports/music; an absolute path, never a filesystem root |
+| `vocal_separator_python` | *(empty)* | The Python executable inside the isolated vocal-separator venv. Empty = <DPC home>/engines/vocal-separator/.venv/(Scripts/python.exe\|bin/python) |
+| `vocal_separator_models_dir` | *(empty)* | The Mel-Band RoFormer checkpoint folder. Empty = <DPC home>/models/music/vocal-separator |
+| `vocal_separator_device` | `auto` | Vocal separation device: auto, cuda, mps, or cpu (cpu skips GPU card lease) |
 
 #### `[oauth]`
 

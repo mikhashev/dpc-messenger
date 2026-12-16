@@ -593,6 +593,7 @@
           <div class="take-head">
             <span class="take-letter">{takeLetter(i)}</span>
             <span class="track-title">{t.title}</span>
+            {#if t.stem}<span class="tag stem">{t.stem === 'vocal' ? 'Vocal' : t.stem === 'accompaniment' ? 'Accompaniment' : t.stem}</span>{/if}
             {#if t.decision !== 'pending'}<span class="tag" class:warn={t.decision === 'rejected'}>{takeDecisionText(t)}</span>{/if}
             {#if lm.matched && (lm.db[i] ?? 0) <= -0.05}<span class="tag">{formatDb(lm.db[i])} dB</span>{/if}
             <span class="tag qa" class:ok={qa.kind === 'passed'} class:warn={qa.kind === 'failed'} title={qa.details.join(' | ')}>{qa.label}</span>

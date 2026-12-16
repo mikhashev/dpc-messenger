@@ -150,7 +150,7 @@ NON_COMMERCIAL_LICENCES = frozenset({"cc-by-nc-4.0", "cc-by-nc-sa-4.0"})
 # backbone is Ruach Studio's finetune, CC BY-NC-SA 4.0 (yue2-cpp/trial.md), the instrumental adapter
 # `ar_lora_inst_v3abc` is CC BY-NC 4.0 (its README, ADR-051 D17; `yue2.py`). Nothing else has a source here:
 # the VAE and the Ruach voice adapters are `unknown`.
-_ENGINE_CODE_LICENCE = {"acestep.cpp": "mit", "yue2.cpp": "mit"}
+_ENGINE_CODE_LICENCE = {"acestep.cpp": "mit", "yue2.cpp": "mit", "audio-separator": "mit"}
 _ACESTEP_WEIGHTS_LICENCE = "mit"
 _YUE2_BACKBONE_LICENCE = {"stock": "cc-by-nc-4.0", "rs-tw": "cc-by-nc-sa-4.0"}
 INSTRUMENTAL_ADAPTER_NAME = "YuE2-instrumental-cot-full-loras"
@@ -182,6 +182,12 @@ def licence_record(engine: str, *, backbone: Optional[str] = None, adapters: Any
         for adapter in adapters or ():
             if isinstance(adapter, Mapping):
                 parts.append({"role": "adapter", "name": str(adapter.get("name")), "licence": _adapter_licence(adapter)})
+    elif engine == "audio-separator":
+        parts.append({
+            "role": "weights",
+            "name": "Mel-Band RoFormer (KimberleyJSN/melbandroformer)",
+            "licence": "mit",
+        })
     else:
         parts.append({"role": "weights", "name": f"{engine} models", "licence": LICENCE_UNKNOWN})
     keys = {p["licence"] for p in parts}
@@ -319,8 +325,17 @@ def _models_list(models: Optional[Mapping[str, Any]]) -> Any:
     out = []
     for role, m in models.items():
         m = m if isinstance(m, Mapping) else {}
-        out.append({"role": role, "file": m.get("file"), "sha256": _ns(m.get("sha256")), "bytes": _ns(m.get("bytes")),
-                    **({"choice": m["choice"]} if m.get("choice") else {})})
+        entry: Dict[str, Any] = {
+            "role": role,
+            "file": m.get("file"),
+            "sha256": _ns(m.get("sha256")),
+            "bytes": _ns(m.get("bytes")),
+            **({"choice": m["choice"]} if m.get("choice") else {}),
+        }
+        for extra in ("source_url", "licence_url", "licence", "size_bytes", "revision"):
+            if extra in m and m[extra] is not None:
+                entry[extra] = m[extra]
+        out.append(entry)
     return out
 
 
@@ -660,14 +675,16 @@ def build_yue2_record(*, job_id: str, variant: int, created_at: str, params: Map
 
 
 
-def _with_parent_licence(licence: Dict[str, Any], parent_key: Optional[str]) -> Dict[str, Any]:
-    """An edit inherits its base's licence: each part of the base's key becomes a `parent` component
-    (`unknown` when the base has no record), and the key and `non_commercial` are recomputed."""
+def _with_parent_licence(licence: Dict[str, Any], parent_key: Optional[str],
+                         *, parent_name: str = "the edited track") -> Dict[str, Any]:
+    """An edit or derived stem inherits its base's licence: each part of the base's key becomes a
+    `parent` component (`unknown` when the base has no record), and the key and `non_commercial` are
+    recomputed."""
     parts = list(licence["components"])
     keys = [k for k in str(parent_key).split("+") if k] if isinstance(parent_key, str) and \
         _LICENCE_KEY_RE.match(parent_key) else [LICENCE_UNKNOWN]
     for k in keys:
-        parts.append({"role": "parent", "name": "the edited track", "licence": k})
+        parts.append({"role": "parent", "name": parent_name, "licence": k})
     found = {p["licence"] for p in parts}
     nc: Optional[bool] = True if found & NON_COMMERCIAL_LICENCES else (None if LICENCE_UNKNOWN in found else False)
     return {"key": "+".join(sorted(found)), "non_commercial": nc, "components": parts}
@@ -744,6 +761,54 @@ def build_edit_record(*, job_id: str, variant: int, created_at: str, action: str
         "relation": "region_edit",
         "parents": [edit_parent(parent, action, edit)],
         "edit": dict(edit),
+        **_chain(engine_output, postprocess, output),
+    })
+    return rec
+
+
+def build_vocal_separation_record(*, job_id: str, variant: int, stem: str, created_at: str,
+                                  identity: Mapping[str, Any], parent: Mapping[str, Any],
+                                  duration_received_s: Optional[float],
+                                  loudness: Optional[Mapping[str, Any]],
+                                  engine_output: Mapping[str, Any],
+                                  postprocess: Mapping[str, Any],
+                                  output: Mapping[str, Any],
+                                  payloads: Optional[Mapping[str, str]] = None,
+                                  device: Optional[Mapping[str, Any]] = None,
+                                  requested_by: Optional[Mapping[str, Any]] = None,
+                                  job_request: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """The `mp.provenance/1` record of one separated vocal or accompaniment stem."""
+    engine = str(identity.get("engine") or "audio-separator")
+    rec = _base(engine=engine, job_id=job_id, variant=variant, created_at=created_at, identity=identity,
+                device=device, payloads=payloads)
+    _add_request_provenance(rec, requested_by, job_request)
+    rec["licence"] = _with_parent_licence(
+        licence_record(engine),
+        parent.get("licence_key"),
+        parent_name="the separated track",
+    )
+    take_id, library_id = parent.get("take_id"), parent.get("library_track_id")
+    node = take_id if isinstance(take_id, str) and take_id else (f"source:{library_id}" if library_id else NOT_STORED)
+    parent_sha = parent.get("parent_file_sha256") or parent.get("content_hash")
+    parent_entry = {
+        "id": node,
+        "edge_kind": "derive",
+        "op": "separate_vocals",
+        "library_track_id": library_id,
+        "content_hash": parent.get("content_hash"),
+        "parent_file_sha256": parent_sha,
+        "version_id": parent.get("version_id"),
+        "take_id": take_id,
+        "job_id": parent.get("job_id"),
+        "licence_key": parent.get("licence_key"),
+    }
+    rec.update({
+        "task_type": "separate_vocals",
+        "relation": "vocal_separation",
+        "stem": stem,
+        "parents": [parent_entry],
+        "duration_received_s": duration_received_s,
+        "loudness": dict(loudness) if loudness else NOT_STORED,
         **_chain(engine_output, postprocess, output),
     })
     return rec

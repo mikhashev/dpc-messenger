@@ -307,6 +307,8 @@ _PERCENT_LITERAL_KEYS: FrozenSet[tuple] = frozenset({
     ('music', 'yue2_instrumental_adapter'),  # set_music_settings
     ('music', 'describe_alias'),           # set_music_settings
     ('music', 'export_dir'),               # set_music_settings
+    ('music', 'vocal_separator_python'),   # set_music_settings (the path parameters)
+    ('music', 'vocal_separator_models_dir'),  # set_music_settings (the path parameters)
     ('knowledge', 'cold_fallback_provider'),  # set_knowledge_extraction_settings
     ('voice_messages', 'mime_types'),      # set_voice_messages_settings
     ('voice_messages', 'default_codec'),   # set_voice_messages_settings
@@ -764,7 +766,10 @@ class Settings:
             'agent_queue_max': '2',  # An agent's music jobs queued or running at once, read at every propose
             'turn_jobs_max': '1',  # An agent's music jobs per turn, read at every propose
             'describe_alias': 'auto',  # The provider that describes a same-style song's source (auto = music_flamingo when loaded; none = off)
-            'export_dir': ''  # The MP3/Opus export root. Empty = <DPC home>/exports/music; an absolute path, never a filesystem root
+            'export_dir': '',  # The MP3/Opus export root. Empty = <DPC home>/exports/music; an absolute path, never a filesystem root
+            'vocal_separator_python': '',  # The Python executable inside the isolated vocal-separator venv. Empty = <DPC home>/engines/vocal-separator/.venv/(Scripts/python.exe|bin/python)
+            'vocal_separator_models_dir': '',  # The Mel-Band RoFormer checkpoint folder. Empty = <DPC home>/models/music/vocal-separator
+            'vocal_separator_device': 'auto'  # Vocal separation device: auto, cuda, mps, or cpu (cpu skips GPU card lease)
         }
 
         self._config['conversations'] = {
@@ -2066,6 +2071,10 @@ class Settings:
             "stream_ranges_linux": self._music_form_flag('stream_ranges_linux', True),
             "stream_port": self._music_form_port('stream_port', 9996),
             "poll_interval_s": self._music_form_seconds('poll_interval_s', 60.0),
+            # vocal separator (Mel-Band RoFormer isolated venv)
+            "vocal_separator_python": self._music_form_text('vocal_separator_python'),
+            "vocal_separator_models_dir": self._music_form_text('vocal_separator_models_dir'),
+            "vocal_separator_device": self._music_form_text('vocal_separator_device') or 'auto',
         }
 
     def set_music_settings(
@@ -2081,6 +2090,9 @@ class Settings:
         lrclib_enabled: Optional[bool] = None, export_dir: Optional[str] = None,
         stream_ranges_linux: Optional[bool] = None, stream_port: Optional[int] = None,
         poll_interval_s: Optional[float] = None,
+        vocal_separator_python: Optional[str] = None,
+        vocal_separator_models_dir: Optional[str] = None,
+        vocal_separator_device: Optional[str] = None,
     ) -> None:
         """Write the `[music]` keys the two music forms cover; a left-out key keeps its
         stored value.
@@ -2103,11 +2115,20 @@ class Settings:
         values: Dict[str, str] = {}
         for key, given in (('acestep_binary', acestep_binary), ('acestep_models_dir', acestep_models_dir),
                            ('yue2_binary', yue2_binary), ('yue2_models_dir', yue2_models_dir),
-                           ('yue2_adapters_dir', yue2_adapters_dir)):
+                           ('yue2_adapters_dir', yue2_adapters_dir),
+                           ('vocal_separator_python', vocal_separator_python),
+                           ('vocal_separator_models_dir', vocal_separator_models_dir)):
             if given is not None:
                 if not isinstance(given, str):
                     raise ValueError(f"music.{key} must be a path (empty = the default).")
                 values[key] = given.strip()
+        if vocal_separator_device is not None:
+            if not isinstance(vocal_separator_device, str):
+                raise ValueError("music.vocal_separator_device must be auto, cuda, mps, cpu, or empty.")
+            norm_dev = vocal_separator_device.strip().lower()
+            if norm_dev not in ('', 'auto', 'cuda', 'gpu', 'mps', 'cpu'):
+                raise ValueError("music.vocal_separator_device must be auto, cuda, mps, cpu, or empty.")
+            values['vocal_separator_device'] = norm_dev or 'auto'
         for key, given in (('acestep_port', acestep_port), ('yue2_port', yue2_port),
                            ('stream_port', stream_port)):
             if given is not None:

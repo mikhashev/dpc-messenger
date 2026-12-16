@@ -100,6 +100,7 @@
   } from '$lib/services/musicJobs';
   import {
     ENGINE_DEVICES,
+    VOCAL_SEPARATOR_DEVICES,
     YUE2_BACKBONES,
     emptyMusicSettings,
     type MusicSettings,
@@ -200,6 +201,22 @@
       if (!a.ok) engineError = a.message;
     } finally {
       installBusy = false;
+    }
+  }
+
+  let sepInstallBusy = $state(false);
+  let sepInstallError = $state('');
+  let vsEngine = $derived(caps?.vocal_separator ?? null);
+  let vsInstallOffer = $derived(engineInstallOffer(vsEngine, vsEngine));
+
+  async function installSeparatorModelFiles() {
+    sepInstallBusy = true;
+    sepInstallError = '';
+    try {
+      const a = await installEngineModelFiles('vocal_separator');
+      if (!a.ok) sepInstallError = a.message;
+    } finally {
+      sepInstallBusy = false;
     }
   }
 
@@ -505,6 +522,36 @@
           </select>
         </div>
       </div>
+      <div class="form-row">
+        <div class="field">
+          <label class="field-label" for="ms-vs-python">Vocal separator Python</label>
+          <input id="ms-vs-python" class="text-input" type="text" placeholder="(~/.dpc/engines/vocal-separator/.venv/...)" bind:value={settingsDraft.vocal_separator_python} />
+        </div>
+        <div class="field">
+          <label class="field-label" for="ms-vs-models">Vocal separator checkpoint folder</label>
+          <input id="ms-vs-models" class="text-input" type="text" placeholder="(~/.dpc/models/music/vocal-separator)" bind:value={settingsDraft.vocal_separator_models_dir} />
+        </div>
+        <div class="field">
+          <label class="field-label" for="ms-vs-device">Vocal separator device</label>
+          <select id="ms-vs-device" class="list-select" bind:value={settingsDraft.vocal_separator_device}>
+            {#each VOCAL_SEPARATOR_DEVICES as d (d)}
+              <option value={d}>{d}</option>
+            {/each}
+          </select>
+          <span class="muted tiny">cpu skips GPU card lease</span>
+        </div>
+      </div>
+      {#if vsInstallOffer?.kind === 'model_files'}
+        <div class="form-row" data-install-vocal-separator-files>
+          <button type="button" class="small-btn" onclick={installSeparatorModelFiles} disabled={sepInstallBusy}>
+            {sepInstallBusy ? 'Asking…' : 'Install model files (Vocal separator)'}
+          </button>
+          <span class="muted tiny">downloads Mel-Band RoFormer weights (~871 MB, MIT) after you agree</span>
+        </div>
+      {:else if vsInstallOffer?.kind === 'program_missing'}
+        <p class="muted tiny">Vocal separator venv missing — run <code>tools/music/install_vocal_separator.py</code> first, then download model files.</p>
+      {/if}
+      {#if sepInstallError}<p class="field-error" role="alert">{sepInstallError}</p>{/if}
       <div class="form-row">
         <div class="field">
           <label class="field-label" for="ms-agent-queue">Agent queue max</label>

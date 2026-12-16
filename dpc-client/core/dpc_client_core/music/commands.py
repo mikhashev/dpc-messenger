@@ -158,6 +158,7 @@ from .spectrogram import check_window, get_spectrogram, grid_report, load_grid
 from .runner import MusicJobRunner
 from . import describe as mp_describe
 from .stream import DEFAULT_STREAM_PORT, MusicStreamServer
+from .vocal_separator import VocalSeparator, read_config as read_vocal_separator_config
 from .yue2 import Yue2Server, read_config as read_yue2_config, scan_adapters
 
 LOCAL_WHISPER_TYPE = "local_whisper"
@@ -449,6 +450,7 @@ class MusicCommandsMixin:
     _music_jobs_instance: Optional[MusicJobStore] = None
     _music_jobs_lock: Optional[asyncio.Lock] = None
     _music_engines_instance: Optional[MusicEngines] = None
+    _vocal_separator_instance: Optional[VocalSeparator] = None
     _music_runner_instance: Optional[MusicJobRunner] = None
 
     def _music_positive_int(self, key: str, default: int) -> int:
@@ -1067,8 +1069,10 @@ class MusicCommandsMixin:
         async with self._music_jobs_lock:
             if self._music_jobs_instance is None:
                 engines = self._music_engine_set()
+                vs = self._music_vocal_separator()
                 store = MusicJobStore(self.settings.dpc_home_dir,
                                       capabilities=MusicCapabilities(engines=dict(engines.items()),
+                                                                     vocal_separator=vs,
                                                                      default_engine=engines.default,
                                                                      default_engine_source=self._music_default_engine,
                                                                      describer_probe=self._music_describer_status))
@@ -1096,6 +1100,20 @@ class MusicCommandsMixin:
                                                  on_change=self._music_engine_changed),
             }, default=self._music_default_engine())
         return self._music_engines_instance
+
+    def _music_vocal_separator(self) -> VocalSeparator:
+        if self._vocal_separator_instance is None:
+            home = self.settings.dpc_home_dir
+
+            def vs_config():
+                return read_vocal_separator_config(self.settings.get, home)
+
+            self._vocal_separator_instance = VocalSeparator(
+                vs_config(),
+                dpc_home=home,
+                config_source=vs_config,
+            )
+        return self._vocal_separator_instance
 
     def _music_engine(self, engine: Any = None) -> Any:
         """One engine's supervisor: `engine` is `yue2` or `acestep`, None the default
@@ -1154,7 +1172,8 @@ class MusicCommandsMixin:
                     auto_align_needs_card=self._music_auto_align_needs_card,
                     transcribe=self._music_transcribe_for_same_style,
                     transcribe_needs_card=self._music_transcribe_needs_card,
-                    remote_engine=self._music_remote_engine)
+                    remote_engine=self._music_remote_engine,
+                    vocal_separator=self._music_vocal_separator())
             self._music_runner_instance.start()
         except Exception:
             logger.exception("music: the job runner did not start")
@@ -1195,6 +1214,8 @@ class MusicCommandsMixin:
             await runner.stop()
         if self._music_engines_instance is not None:
             await self._music_engines_instance.shutdown()
+        if self._vocal_separator_instance is not None:
+            await self._vocal_separator_instance.shutdown()
 
     def _music_engine_job(self, key: str) -> Optional[str]:
         """The job the runner is running on engine `key`, or None."""
@@ -1385,6 +1406,8 @@ class MusicCommandsMixin:
                     **{k: v for k, v in config.items() if k != "status"})
             except (ValueError, TypeError) as exc:
                 raise MusicJobError("invalid_params", str(exc), field="config") from exc
+            if self._vocal_separator_instance is not None and not self._vocal_separator_instance.alive():
+                self._vocal_separator_instance.reload_config()
             return {"status": "ok", "message": "Music settings saved.",
                     **await asyncio.to_thread(getter)}
         except Exception as exc:
@@ -1473,7 +1496,7 @@ class MusicCommandsMixin:
         "already downloading" answer. The engine program itself is not downloaded here."""
         from ..managers import music_model_fetcher
         try:
-            chosen = self._music_engine(engine)
+            chosen = self._music_vocal_separator() if engine == "vocal_separator" else self._music_engine(engine)
             models = music_model_fetcher.for_engine(chosen.KEY)
             name = models.DOWNLOAD_NAME
             service = self.model_download_service
@@ -2015,6 +2038,9 @@ class MusicCommandsMixin:
                 source = await self._music_edit_source(strs.get("track_id"))
                 strs["base_version_id"] = strs.get("base_version_id") or ORIGINAL_VERSION_ID
                 params = await self._music_song_params(job_type, params, strs.get("track_id"))
+            elif job_type == js.SEPARATE_VOCALS:
+                source = await self._music_edit_source(strs.get("track_id"))
+                strs["base_version_id"] = strs.get("base_version_id") or ORIGINAL_VERSION_ID
             remote = {"compute": compute, "compute_check": self._music_compute_check(compute)} if compute is not None else {}
             job = await asyncio.to_thread(lambda: store.create_job(
                 job_type, params, region=region, requested_by=requested_by, request=request, source=source,
@@ -2076,6 +2102,10 @@ class MusicCommandsMixin:
                 edit = {"track_id": tid, "base_version_id": ORIGINAL_VERSION_ID,
                         "source": await self._music_edit_source(tid)}
                 params = await self._music_song_params(job_type, params, tid)
+            elif job_type == js.SEPARATE_VOCALS:
+                tid = _opt_str(track_id, "track_id", "invalid_params")
+                edit = {"track_id": tid, "base_version_id": ORIGINAL_VERSION_ID,
+                        "source": await self._music_edit_source(tid)}
             answer = await asyncio.to_thread(lambda: store.check_job(
                 job_type, params, idempotency_key=key, requested_by=requested_by, request=request,
                 agent_queue_max=queue_max, turn_jobs_max=turn_max, **edit))
@@ -2180,7 +2210,7 @@ class MusicCommandsMixin:
             return {"status": "ok", "take": {
                 "take_id": take["id"], "job_id": take["job_id"], "track_id": take.get("track_id"),
                 "library_track_id": take.get("library_track_id"), "library_hidden": library_hidden,
-                "kind": take["kind"],
+                "kind": take["kind"], "stem": take.get("stem"),
                 "variant": take.get("variant"), "state": take["decision"], "job_state": job_state,
                 "path": str(path) if path is not None else None, "file_exists": exists,
                 "duration_s": file.get("duration_s"), "sample_rate": file.get("sample_rate"),

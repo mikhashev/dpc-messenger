@@ -706,6 +706,24 @@ class MusicJobStore:
                 elif job_type in js.SONG_TYPES:
                     params = self._song_params(job_type, params, track_id, source)
                     prompt = params["caption"]
+                elif job_type == js.SEPARATE_VOCALS:
+                    if not isinstance(source, Mapping):
+                        raise MusicJobError(
+                            "invalid_source",
+                            "a separate_vocals job needs the library track it separates (track_id)",
+                            field="track_id",
+                        )
+                    if source.get("kind") == "web":
+                        raise MusicJobError(
+                            "listen_only_source",
+                            "a web track's file cannot be separated (no local audio file): download or record it locally first",
+                            field="track_id",
+                        )
+                    try:
+                        params = js.normalize_params_separate_vocals(params, track_id=track_id, source=source)
+                    except js.ParamsError as exc:
+                        raise MusicJobError("invalid_params", exc.message, field=exc.field)
+                    prompt = params["source_title"]
 
             if is_agent and idempotency_key is None and requester.get("turn_id") is not None:
                 idempotency_key = self._derived_key(
@@ -1246,6 +1264,7 @@ class MusicJobStore:
         qa: Optional[Mapping[str, Any]] = None,
         qa_report: Optional[Mapping[str, Any]] = None,
         duration_requested_s: Optional[float] = None,
+        stem: Optional[str] = None,
     ) -> dict:
         """Record a finished take of a running job. A `generate_from_text` take is a `new_track` take; a
         built `edit` job's take (`region_edit`) is an `edit` take of the job's track, version and region,
@@ -1264,10 +1283,11 @@ class MusicJobStore:
             if job["state"] != js.RUNNING:
                 raise MusicJobError("illegal_transition", f"job {job_id} is {job['state']}; takes arrive while it runs")
             is_edit = job["type"] == "edit" and job.get("action") in re_.BUILT_ACTIONS
-            if job["type"] != js.GENERATE_FROM_TEXT and job["type"] not in js.SONG_TYPES and not is_edit:
+            is_sep = job["type"] == js.SEPARATE_VOCALS
+            if job["type"] != js.GENERATE_FROM_TEXT and job["type"] not in js.SONG_TYPES and not is_edit and not is_sep:
                 raise MusicJobError("invalid_type", f"takes of {job['type']} jobs are not built")
             takes = self._takes[job_id]
-            wanted = job["params"]["takes"] if is_edit else job["params"]["variants"]
+            wanted = job["params"]["takes"] if is_edit else 2 if is_sep else job["params"]["variants"]
             if isinstance(variant, bool) or not isinstance(variant, int) or not 1 <= variant <= wanted:
                 raise MusicJobError("invalid_params", f"variant must be from 1 to {wanted}", field="variant")
             if any(t["variant"] == variant for t in takes):
@@ -1286,7 +1306,7 @@ class MusicJobStore:
                 "job_id": job_id,
                 "track_id": job["track_id"] if is_edit else None,
                 "base_version_id": job["base_version_id"] if is_edit else None,
-                "source_track_id": job["track_id"] if is_edit or job["type"] in js.SONG_TYPES else None,
+                "source_track_id": job["track_id"] if is_edit or is_sep or job["type"] in js.SONG_TYPES else None,
                 "title": title,
                 "region": dict(job["region"]) if is_edit else None,
                 "file": file,
@@ -1300,7 +1320,7 @@ class MusicJobStore:
                 "synth_batch_index": synth_batch_index,
                 "payload": payload,
                 "duration_requested_s": (duration_requested_s if duration_requested_s is not None
-                                         else job["params"].get("source_duration_s") if is_edit
+                                         else job["params"].get("source_duration_s") if (is_edit or is_sep)
                                          else job["params"]["duration_s"]),
                 "library_track_id": library_track_id,
                 "reason_text": None,
@@ -1310,7 +1330,9 @@ class MusicJobStore:
                 "engine": engine,
                 "lm_seed": lm_seed,
             }
-            for k in ("seed", "synth_batch_size", "synth_batch_index"):
+            if stem is not None:
+                take["stem"] = stem
+            for k in ("seed", "synth_batch_size", "synth_batch_index", "duration_requested_s"):
                 if take[k] is None:
                     del take[k]
             # Advisory length check (acestep: codes x 0.2 s); absent when the engine has no such window.

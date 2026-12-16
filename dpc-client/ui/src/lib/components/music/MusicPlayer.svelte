@@ -76,7 +76,9 @@
   } from '$lib/services/musicExports';
   import {
     loadMusicSettings,
+    musicJobs,
     musicSettings,
+    proposeSeparateVocals,
     saveMusicSettingsForm,
   } from '$lib/services/musicJobs';
   import { emptyMusicSettings, type MusicSettings } from '$lib/utils/musicSettings';
@@ -800,6 +802,39 @@
     view = 'listen';
     similarMode = mode;
   }
+
+  let sepBusy = $state(false);
+  let sepError = $state('');
+  let sepCap = $derived($musicJobs.capabilities?.job_types?.separate_vocals);
+  let sepDisabled = $derived(
+    !cur || cur.source?.kind === 'web' || sepBusy || (sepCap !== undefined && sepCap.status !== 'supported')
+  );
+  let sepTitle = $derived(
+    !cur
+      ? 'Pick a track first'
+      : cur.source?.kind === 'web'
+        ? 'Vocal separation needs a local audio file (not a web stream)'
+        : sepCap && sepCap.status !== 'supported'
+          ? sepCap.reason
+          : 'Separate vocals and accompaniment into 2 FLAC stems (Mel-Band RoFormer)'
+  );
+
+  async function separateVocals() {
+    if (!cur || sepDisabled) return;
+    sepBusy = true;
+    sepError = '';
+    try {
+      const a = await proposeSeparateVocals(cur.id);
+      if (!a.ok) {
+        sepError = a.message;
+        return;
+      }
+      if (minimised) toggleMinimised();
+      view = 'create';
+    } finally {
+      sepBusy = false;
+    }
+  }
   let curComments = $derived($musicComments[cur?.id ?? ''] ?? []);
   $effect(() => {
     ensureComments(cur?.id);
@@ -1219,9 +1254,12 @@
                       title="A new song in the style of this track">Same style…</button>
                     <button type="button" class="small-btn" onclick={() => openSimilar('cover')}
                       title="The same melody and lyrics, a new arrangement">Cover…</button>
+                    <button type="button" class="small-btn" onclick={separateVocals}
+                      disabled={sepDisabled} title={sepTitle}>{sepBusy ? 'Separating…' : 'Separate vocals'}</button>
                   </span>
                 {/if}
               </div>
+              {#if sepError}<p class="field-error" role="alert">{sepError}</p>{/if}
               {#if curProblem}<p class="muted small">{curProblem.reason}</p>{/if}
               <div class="seek-row">
                 <span class="time">{formatTime(loaded ? p.currentTime : 0)}</span>

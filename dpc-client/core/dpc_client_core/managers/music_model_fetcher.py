@@ -88,6 +88,8 @@ YUE2_REPO = "Serveurperso/YuE2-GGUF"
 YUE2_REVISION = "e630f2b8f6aedf8254c3186438633c1b5eeaf80a"
 ACESTEP_REPO = "Serveurperso/ACE-Step-1.5-GGUF"
 ACESTEP_REVISION = "666ac70204440867d8c01ba4b119cc79c95b370a"
+VOCAL_SEPARATOR_REPO = "KimberleyJSN/melbandroformer"
+VOCAL_SEPARATOR_REVISION = "ac9b0614ab3cd7f77219e18ba494dfd93956c348"
 
 YUE2_FILES: Tuple[PinnedFile, ...] = (
     PinnedFile(YUE2_REPO, YUE2_REVISION, "YuE2-3B-Q8_0.gguf", "serveurperso/YuE2-3B-Q8_0.gguf",
@@ -105,6 +107,18 @@ ACESTEP_FILES: Tuple[PinnedFile, ...] = (
                784144960, "972f23255e46adfe744a0eb9a0039f3c63988f65753b0968d776e8b27168c321", "text_encoder"),
     PinnedFile(ACESTEP_REPO, ACESTEP_REVISION, "vae-BF16.gguf", "vae-BF16.gguf",
                337420928, "0599862ac5d15cd308e1d2e368373aea6c02e25ebd1737ad4a4562a0901b0ef8", "vae"),
+)
+
+VOCAL_SEPARATOR_FILES: Tuple[PinnedFile, ...] = (
+    PinnedFile(
+        VOCAL_SEPARATOR_REPO,
+        VOCAL_SEPARATOR_REVISION,
+        "MelBandRoformer.ckpt",
+        "vocals_mel_band_roformer.ckpt",
+        913106900,
+        "87201f4d31afb5bc79993230fc49446918425574db48c01c405e44f365c7559e",
+        "vocal_separator",
+    ),
 )
 
 
@@ -294,6 +308,8 @@ class MusicModelSet:
         home = Path(settings.dpc_home_dir)
         if self.ENGINE == "yue2":
             from ..music.yue2 import read_config
+        elif self.ENGINE == "vocal_separator":
+            from ..music.vocal_separator import read_config
         else:
             from ..music.acestep import read_config
         return {"models_dir": str(read_config(settings.get, home).models_dir)}
@@ -405,9 +421,25 @@ ACESTEP_MODELS = MusicModelSet(
     models_subdir=("ace-step",),
 )
 
-SETS: Dict[str, MusicModelSet] = {"yue2": YUE2_MODELS, "acestep": ACESTEP_MODELS}
+VOCAL_SEPARATOR_MODELS = MusicModelSet(
+    engine="vocal_separator",
+    download_name="vocal-separator-models",
+    purpose="Separating a track into vocal and accompaniment stems with Mel-Band RoFormer",
+    consequence="Separate vocals stays not installed in the Music Player until the Mel-Band RoFormer checkpoint is downloaded.",
+    licence={"key": "mit",
+             "url": f"https://huggingface.co/{VOCAL_SEPARATOR_REPO}/blob/{VOCAL_SEPARATOR_REVISION}/README.md",
+             "note": "MIT: commercial use allowed"},
+    files=VOCAL_SEPARATOR_FILES,
+    models_subdir=("vocal-separator",),
+)
+
+SETS: Dict[str, MusicModelSet] = {
+    "yue2": YUE2_MODELS,
+    "acestep": ACESTEP_MODELS,
+    "vocal_separator": VOCAL_SEPARATOR_MODELS,
+}
 
 
 def for_engine(engine: str) -> MusicModelSet:
-    """The model set of engine `yue2` or `acestep`; KeyError for anything else."""
+    """The model set of engine `yue2`, `acestep` or `vocal_separator`; KeyError for anything else."""
     return SETS[engine]
