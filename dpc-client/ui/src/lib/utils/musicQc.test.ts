@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { backfillProblem, judgeOffered, lastAttemptLine, measureQaOffered, orderTakes, qcIssueCount, qcLine, qcUnavailableText, type TakeQc } from './musicQc';
+import { backfillProblem, judgeOffered, lastAttemptLine, lyricsHeardLine, measureQaOffered, orderTakes, qcIssueCount, qcLine, qcUnavailableText, type TakeQc } from './musicQc';
 
 const done = (over: Partial<TakeQc> = {}): TakeQc => ({
     judge: { status: 'done', model: 'flamingo', alias: 'music_flamingo', error: null },
@@ -103,5 +103,28 @@ describe('lastAttemptLine and qcUnavailableText (follow-up 16, Zcode #188 findin
         expect(qcUnavailableText('not_found: no job')).toBe('QC info unavailable: not_found: no job');
         expect(qcUnavailableText('  ')).toBe('QC info unavailable: no reason given');
         expect(qcUnavailableText(null)).toBe('QC info unavailable: no reason given');
+    });
+});
+
+describe('lyricsHeardLine', () => {
+    it('says the share of the lyrics heard, never rounded up, with the counts', () => {
+        expect(lyricsHeardLine({ lyrics_heard: { status: 'measured', value: 0.9999, heard: 44, total: 45 } }))
+            .toBe('Lyrics heard 99% (44 of 45 words)');
+        expect(lyricsHeardLine({ lyrics_heard: { status: 'measured', value: 1, heard: 45, total: 45 } }))
+            .toBe('Lyrics heard 100% (45 of 45 words)');
+        expect(lyricsHeardLine({ lyrics_heard: { status: 'measured', value: 0 } })).toBe('Lyrics heard 0%');
+    });
+
+    it('says why when it was not measured, and nothing for a take without it', () => {
+        expect(lyricsHeardLine({ lyrics_heard: { status: 'not_measured', reason: 'this DPC has no local Whisper' } }))
+            .toBe('Lyrics heard: not measured (this DPC has no local Whisper)');
+        expect(lyricsHeardLine({})).toBeNull();
+        expect(lyricsHeardLine(null)).toBeNull();
+    });
+
+    it('orders the takes by the core order when ranking is on by the words heard', () => {
+        const takes = [{ id: 'a', variant: 1 }, { id: 'b', variant: 2 }];
+        expect(orderTakes(takes, { ranking: { status: 'on', by: 'lyrics_heard' }, order: ['b', 'a'] }).map(t => t.id))
+            .toEqual(['b', 'a']);
     });
 });

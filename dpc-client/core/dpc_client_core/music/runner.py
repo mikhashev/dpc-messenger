@@ -625,6 +625,8 @@ class MusicJobRunner:
         describer: Optional[Callable[[Path, Optional[str], float, Path], Awaitable[Dict[str, Any]]]] = None,
         auto_align: Optional[Callable[..., Awaitable[Any]]] = None,
         auto_align_needs_card: Optional[Callable[[], Any]] = None,
+        transcribe: Optional[Callable[[Path, Optional[str]], Awaitable[Dict[str, Any]]]] = None,
+        transcribe_needs_card: Optional[Callable[[], Any]] = None,
         remote_engine: Optional[Callable[[str], Any]] = None,
         remote_busy_pause_s: float = DEFAULT_REMOTE_BUSY_PAUSE_S,
     ):
@@ -650,6 +652,11 @@ class MusicJobRunner:
         self._lyrics_save = lyrics_save
         self._auto_align = auto_align
         self._auto_align_needs_card = auto_align_needs_card
+        # DPC's local Whisper on one file, `(path, language or None)` to its result with word times
+        # (`MusicCommandsMixin._music_transcribe_for_same_style`): what a same-style job hears of its section and its
+        # takes (`similar.py`, `_transcribe_in_the_jobs_use`); None: nothing is heard, and the record says so.
+        self._transcribe = transcribe
+        self._transcribe_needs_card = transcribe_needs_card
         # A same-style song's describer (`similar._describe_for_job`, `describe.py`): `(source, content hash, seconds,
         # work dir)` to a description record; None runs none (the record says so).
         self._describer = describer
@@ -1384,55 +1391,90 @@ class MusicJobRunner:
         # minutes, far above what the trial card measured, so it only ever catches a stuck engine. It is
         # independent of the ETA the queue shows (`job_schemas.yue2_wall_s`); do not tighten it to that.
         timeout_s = max(self.engine_job_timeout_s, float(params["duration_s"]) * 6 + 300)
-        for index in range(variants):
-            variant = index + 1
-            await self._check(job_id)
-            name = yue2_request_name(variant)
-            body = await self._call(self.store.read_payload, job_id, name)
-            multipart = out_dir / f"synth.v{variant}.multipart.part"
-            try:
-                ctype, _ = await self._engine_job(job_id, engine, "/synth", body, engine_job, dest=multipart,
-                                                  timeout_s=timeout_s)
+        # A same-style job with lyrics hears its takes before it stores them (`similar.hear_takes`): every answer is
+        # kept on disk until the last is made, then Whisper hears them on the job's card and each is stored.
+        dress = self._song_dress.get(job_id)
+        hear = getattr(dress, "hear_takes", None) if dress is not None else None
+        kept: List[Tuple[int, Path, int, int, Dict[str, Any]]] = []
+        try:
+            for index in range(variants):
+                await self._yue2_variant(job_id, params, out_dir, slug, index, variants, seed, engine, engine_job,
+                                         identity, timeout_s, kept if hear is not None else None)
+            if hear is not None and kept:
                 await self._check(job_id)
-                parts = await asyncio.to_thread(split_multipart_file, multipart, multipart_boundary(ctype))
-                replays = [(h, s, e) for h, s, e in parts if "application/json" in h.lower()]
-                audio = [(h, s, e) for h, s, e in parts if "audio/" in h.lower()]
-                latents = [(h, s, e) for h, s, e in parts if "application/octet-stream" in h.lower()]
-                if len(audio) != 1:
-                    raise _JobFailure(f"yue2.cpp returned {len(audio)} audio part(s) for one song at batch 1 "
-                                      f"(variant {variant})")
-                replay_raw = b""
-                replay: Dict[str, Any] = {}
-                if replays:
-                    replay_raw = await asyncio.to_thread(_read_range, multipart, replays[0][1], replays[0][2])
-                    try:
-                        loaded = json.loads(replay_raw.decode("utf-8"))
-                        replay = loaded if isinstance(loaded, dict) else {}
-                    except (ValueError, UnicodeDecodeError):
-                        logger.warning("music: the replay request of variant %s of job %s is not JSON",
-                                       variant, job_id)
-                    await self._call(self.store.write_payload, job_id, yue2_result_name(variant), replay_raw,
-                                     endpoint="/synth")
-                latent_sha = None
-                if latents:
-                    latent_sha = await asyncio.to_thread(_range_sha256, multipart, latents[0][1], latents[0][2])
-                job = await self._get(job_id)
-                payloads = {p["name"]: p["sha256"] for p in (job or {}).get("payloads") or []}
-                sent = json.loads(body.decode("utf-8"))
-                await self._yue2_take(job_id, params, out_dir, slug, multipart, audio[0][1], audio[0][2], variant,
-                                      seed, sent, replay, replay_raw, payloads, identity, latent_sha,
-                                      engine_choice=(job or {}).get("engine_choice"),
-                                      title=take_title_of(job, variant, variants, "") or None,
-                                      requested_by=(job or {}).get("requested_by"),
-                                      job_request=(job or {}).get("request"))
-            finally:
+                await hear(self, job_id, engine, [(v, mp, a, b) for v, mp, a, b, _ in kept])
+                for variant, _mp, _a, _b, take_args in kept:
+                    await self._check(job_id)
+                    await self._yue2_take(**take_args)
+                await song_jobs.record_heard(self, job_id)
+        finally:
+            for _v, mp, _a, _b, _args in kept:
+                try:
+                    mp.unlink()
+                except OSError:
+                    pass
+        await self._check(job_id)
+        await self._complete_generation(job_id)
+
+    async def _yue2_variant(self, job_id: str, params: Mapping[str, Any], out_dir: Path, slug: str, index: int,
+                            variants: int, seed: int, engine: Any, engine_job: List[Optional[str]],
+                            identity: Dict[str, Any], timeout_s: float,
+                            kept: Optional[List[Tuple[int, Path, int, int, Dict[str, Any]]]]) -> None:
+        """One variant's `/synth` and its take; with `kept`, the answer stays on disk and the take's arguments are
+        added to it, to be stored once every take is heard (`_produce_yue2`)."""
+        variant = index + 1
+        await self._check(job_id)
+        name = yue2_request_name(variant)
+        body = await self._call(self.store.read_payload, job_id, name)
+        multipart = out_dir / f"synth.v{variant}.multipart.part"
+        keep = False
+        try:
+            ctype, _ = await self._engine_job(job_id, engine, "/synth", body, engine_job, dest=multipart,
+                                              timeout_s=timeout_s)
+            await self._check(job_id)
+            parts = await asyncio.to_thread(split_multipart_file, multipart, multipart_boundary(ctype))
+            replays = [(h, s, e) for h, s, e in parts if "application/json" in h.lower()]
+            audio = [(h, s, e) for h, s, e in parts if "audio/" in h.lower()]
+            latents = [(h, s, e) for h, s, e in parts if "application/octet-stream" in h.lower()]
+            if len(audio) != 1:
+                raise _JobFailure(f"yue2.cpp returned {len(audio)} audio part(s) for one song at batch 1 "
+                                  f"(variant {variant})")
+            replay_raw = b""
+            replay: Dict[str, Any] = {}
+            if replays:
+                replay_raw = await asyncio.to_thread(_read_range, multipart, replays[0][1], replays[0][2])
+                try:
+                    loaded = json.loads(replay_raw.decode("utf-8"))
+                    replay = loaded if isinstance(loaded, dict) else {}
+                except (ValueError, UnicodeDecodeError):
+                    logger.warning("music: the replay request of variant %s of job %s is not JSON",
+                                   variant, job_id)
+                await self._call(self.store.write_payload, job_id, yue2_result_name(variant), replay_raw,
+                                 endpoint="/synth")
+            latent_sha = None
+            if latents:
+                latent_sha = await asyncio.to_thread(_range_sha256, multipart, latents[0][1], latents[0][2])
+            job = await self._get(job_id)
+            payloads = {p["name"]: p["sha256"] for p in (job or {}).get("payloads") or []}
+            sent = json.loads(body.decode("utf-8"))
+            take_args = dict(job_id=job_id, params=params, out_dir=out_dir, slug=slug, multipart=multipart,
+                             start=audio[0][1], end=audio[0][2], variant=variant, seed=seed, sent=sent,
+                             replay=replay, replay_raw=replay_raw, payloads=payloads, identity=identity,
+                             latent_sha=latent_sha, engine_choice=(job or {}).get("engine_choice"),
+                             title=take_title_of(job, variant, variants, "") or None,
+                             requested_by=(job or {}).get("requested_by"), job_request=(job or {}).get("request"))
+            if kept is not None:
+                kept.append((variant, multipart, audio[0][1], audio[0][2], take_args))
+                keep = True
+            else:
+                await self._yue2_take(**take_args)
+        finally:
+            if not keep:
                 try:
                     multipart.unlink()
                 except OSError:
                     pass
-            await self._progress(job_id, round(0.1 + 0.9 * variant / variants, 4))
-        await self._check(job_id)
-        await self._complete_generation(job_id)
+        await self._progress(job_id, round(0.1 + 0.9 * variant / variants, 4))
 
     async def _yue2_take(self, job_id: str, params: Mapping[str, Any], out_dir: Path, slug: str, multipart: Path,
                          start: int, end: int, variant: int, seed: int, sent: Mapping[str, Any],
@@ -2176,6 +2218,53 @@ class MusicJobRunner:
             self.aligning_engine = None
             self._idle_align = [(jid, items) for jid, items in self._idle_align if items]
 
+    async def _transcribe_in_the_jobs_use(self, job_id: str, engine: Any, paths: List[Path],
+                                          language: Optional[str] = None) -> Optional[List[Any]]:
+        """DPC's local Whisper (`transcribe`) on each of `paths`, while the card is still the job's: when Whisper asks
+        for the card, the engine is stopped with the grant kept and Whisper is granted beside it
+        (`card_lease.ask_beside`), as `_align_in_the_jobs_use` does, and the next `_start_engine` loads the engine
+        again. One answer per path, the result or the exception it raised; None when this runner has no Whisper. A
+        cancel between files stops it."""
+        if self._transcribe is None:
+            return None
+        probe = self._transcribe_needs_card
+        needs = False
+        if callable(probe):
+            try:
+                res = await asyncio.to_thread(probe)
+                needs = bool(await res) if inspect.isawaitable(res) else bool(res)
+            except Exception:
+                logger.debug("music: checking whether Whisper needs the card failed", exc_info=True)
+                needs = True
+        from ..managers import card_lease
+
+        lease = getattr(engine, "card_lease", None)
+        out: List[Any] = []
+        try:
+            beside = contextlib.nullcontext()
+            if needs and lease is not None:
+                self.aligning_engine = engine.KEY
+                if engine.alive():
+                    await engine.stop("swap", keep_the_card=True)
+                if engine.alive():
+                    failure = MusicEngineError("engine_busy", f"{engine.DISPLAY} did not stop for Whisper")
+                    return [failure for _ in paths]
+                if lease.granted:
+                    beside = card_lease.ask_beside(lease)
+            with beside:
+                for path in paths:
+                    await self._check(job_id)
+                    try:
+                        out.append(await self._transcribe(path, language))
+                    except (asyncio.CancelledError, _Cancelled):
+                        raise
+                    except Exception as exc:
+                        logger.warning("music: Whisper on %s of job %s failed: %s", path.name, job_id, exc)
+                        out.append(exc)
+        finally:
+            self.aligning_engine = None
+        return out
+
     async def _the_next_job_will_align(self, job_id: str) -> bool:
         """True when nobody waits for the card and a queued job will come to `_align_in_the_jobs_use`:
         the takes are left to it, and the engine is not stopped between the two jobs."""
@@ -2287,7 +2376,7 @@ class MusicJobRunner:
             title = f"{style[:60]} (v{variant})" if style else f"Generated take v{variant}"
 
         length_take: Dict[str, Any] = {}
-        cut_s = getattr(dress, "prompt_cut_s", None) if dress is not None else None
+        cut_s = dress.cut_s_for(variant) if dress is not None and hasattr(dress, "cut_s_for") else None
         if cut_s:
             # A same-style take on yue2.cpp opens with the source's section, rendered: cut off before anything is
             # measured or stored (`similar.cut_head`).

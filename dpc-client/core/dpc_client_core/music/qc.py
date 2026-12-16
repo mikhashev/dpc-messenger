@@ -47,7 +47,9 @@ path (CC's choice, recorded in ADR-051's QC row).
 **Ranking** (SPEC §12 decisions 12 and 26, Mike 2026-11-20): off by default. `ranking_state` is
 `on` only when a judge alias is configured (`[music] qc_judge_alias`) and the setting enables it
 (`[music] qc_ranking`, default false); then `rank_takes` orders judged takes by `scores.overall`
-and leaves unjudged ones after them in variant order. Off, the order is the variant order.
+and leaves unjudged ones after them in variant order. Off, the order is the variant order. A same-style job on
+yue2.cpp is ranked by its takes' `lyrics_heard`, the share of the lyric's words Whisper heard in each, whatever the
+judge setting (`ranking_state_for`; Mike's call, DPC Project team chat 410, 2026-12-17).
 
 **Flows.** A job type maps to its rubric's flow (`FLOW_OF_JOB_TYPE`). `generate_from_text` has no
 row in the SPEC's table; CC reads it as the `lyrics` flow (style plus lyrics into a new song).
@@ -94,6 +96,7 @@ ISSUE_KINDS = ("seam", "style_break", "artifact", "style_drift", "melody_drift",
                "structure", "vocal_clarity", "pronunciation", "hole")
 
 RANKING_ON, RANKING_OFF = "on", "off"
+RANKED_BY_LYRICS_HEARD = "lyrics_heard"
 JUDGE_MAX_TOKENS = 1024                # the marker path: free text, so the ceiling is generous
 MAX_PROMPT_LYRICS_CHARS = 2000
 MAX_ERROR_CHARS = 500
@@ -231,10 +234,13 @@ def _stage_two(judge: Mapping[str, Any], previous: Optional[Mapping[str, Any]], 
 def assemble(take: Mapping[str, Any], job: Mapping[str, Any], *,
              lyrics_wer: Optional[Mapping[str, Any]] = None,
              judge: Optional[Mapping[str, Any]] = None,
-             keep_judge: bool = True) -> Dict[str, Any]:
+             keep_judge: bool = True,
+             lyrics_heard: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """The take's `mp.qc/1`, validated. Stage 1 from `take.qa` and `take.qa_report`; `lyrics_wer`
     the entry `lyrics_wer_entry` made (else not measured); `judge` a `judge_take` result, else the
-    take's earlier judge result when `keep_judge` (a refresh of stage 1 keeps it), else absent."""
+    take's earlier judge result when `keep_judge` (a refresh of stage 1 keeps it), else absent;
+    `lyrics_heard` a same-style take's share of the lyric's words heard (`similar.lyrics_heard_entry`),
+    else the one the take's QC already holds (measured once, when the take was made)."""
     flow = flow_of(job)
     deterministic = dict(take["qa"]) if isinstance(take.get("qa"), Mapping) else None
     wer = dict(lyrics_wer) if lyrics_wer is not None else _not_measured(
@@ -254,6 +260,10 @@ def assemble(take: Mapping[str, Any], job: Mapping[str, Any], *,
         "caveat": CAVEAT,
         "assembled_at": _now(),
     }
+    previous = take.get("qc") if isinstance(take.get("qc"), Mapping) else {}
+    heard = lyrics_heard if lyrics_heard is not None else previous.get("lyrics_heard")
+    if isinstance(heard, Mapping):
+        record["lyrics_heard"] = dict(heard)
     if take.get("simulated"):
         record["simulated"] = True
     js.check_qc(record)
@@ -657,12 +667,39 @@ def ranking_state(judge_alias: Optional[str], enabled: bool) -> Dict[str, Any]:
                                             "follow in variant order"}
 
 
+def lyrics_heard_of(take: Mapping[str, Any]) -> Optional[float]:
+    """A take's measured share of the lyric's words heard (`qc.lyrics_heard`), or None."""
+    heard = (take.get("qc") or {}).get("lyrics_heard") if isinstance(take.get("qc"), Mapping) else None
+    if not isinstance(heard, Mapping) or heard.get("status") != "measured":
+        return None
+    value = heard.get("value")
+    return float(value) if _number(value) else None
+
+
+def ranking_state_for(takes: Iterable[Mapping[str, Any]], judge_alias: Optional[str],
+                      enabled: bool) -> Dict[str, Any]:
+    """The ranking state of one job's takes: by the share of the lyric's words heard when a take of it carries one
+    (a same-style job on yue2.cpp; Mike's call, DPC Project team chat 410, 2026-12-17: such takes are ranked by it,
+    whatever the judge setting), else `ranking_state`."""
+    if any(lyrics_heard_of(t) is not None for t in takes):
+        return {"status": RANKING_ON, "by": RANKED_BY_LYRICS_HEARD,
+                "reason": "ranked by the share of the lyrics' words Whisper heard in each take; takes it could not "
+                          "hear follow in variant order"}
+    return ranking_state(judge_alias, enabled)
+
+
 def rank_takes(takes: Iterable[Mapping[str, Any]], state: Mapping[str, Any]) -> List[str]:
-    """Take ids in display order: variant order when ranking is off; when on, judged takes by
-    `scores.overall` (highest first, ties in variant order), then the rest in variant order."""
+    """Take ids in display order: variant order when ranking is off; when on by the words heard
+    (`ranking_state_for`), takes by their share (highest first, ties in variant order), then the rest;
+    when on by the judge, judged takes by `scores.overall` (highest first, ties in variant order), then
+    the rest in variant order."""
     ordered = sorted(takes, key=lambda t: t.get("variant") or 0)
     if state.get("status") != RANKING_ON:
         return [t["id"] for t in ordered]
+    if state.get("by") == RANKED_BY_LYRICS_HEARD:
+        heard = [t for t in ordered if lyrics_heard_of(t) is not None]
+        heard.sort(key=lambda t: -lyrics_heard_of(t))
+        return [t["id"] for t in heard] + [t["id"] for t in ordered if lyrics_heard_of(t) is None]
 
     def overall(t: Mapping[str, Any]) -> Optional[float]:
         qc = t.get("qc") or {}

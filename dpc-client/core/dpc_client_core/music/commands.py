@@ -615,6 +615,7 @@ class MusicCommandsMixin:
         respect_size_limit: bool = True,
         non_evicting: bool = False,
         declared_s: Optional[float] = None,
+        language: Optional[str] = None,
     ) -> Dict[str, Any]:
         alias = getattr(provider, "alias", None) or LOCAL_WHISPER_TYPE
         try:
@@ -688,6 +689,8 @@ class MusicCommandsMixin:
             "text": card_wait_words(estimate), "behind": list(estimate.get("behind") or []),
             "wait_s": estimate.get("wait_s"), "known": bool(estimate.get("known"))})
         ask["with_detail"] = True  # word timestamps and the backend's hallucination options; see lyrics_filter
+        if language:
+            ask["language"] = language   # this call only (`transcribe`); None keeps the provider's own
         try:
             # A model this run loads is released when the run ends (decided under the
             # provider's lock); a warm one stays, and the idle timer frees it in time.
@@ -737,6 +740,29 @@ class MusicCommandsMixin:
             trigger_download=True,
             respect_size_limit=False,
         )
+
+    async def _music_transcribe_for_same_style(self, path: Path, language: Optional[str] = None) -> Dict[str, Any]:
+        """The runner's Whisper for a same-style job on yue2.cpp (`similar.py`: the section's windows and each take
+        after its section): DPC's local Whisper only, never a remote or cloud provider (the source's audio stays on
+        this machine), with word times, the way Transcribe calls it (it loads, holds the card and unloads); a model
+        not downloaded yet asks for the download and this call fails, which the job records. Inside the job's own
+        use of the card (`runner._transcribe_in_the_jobs_use`)."""
+        whisper = self._music_pick_local_whisper()
+        if whisper is None:
+            raise MusicLibraryError("transcription_unavailable",
+                                    "same style hears its section and takes with a local Whisper provider only")
+        return await self._music_run_local_whisper(whisper, path, purpose="music Same style", bound_s=None,
+                                                   trigger_download=True, respect_size_limit=False,
+                                                   language=language)
+
+    def _music_transcribe_needs_card(self) -> bool:
+        """True when the runner's Whisper (`_music_transcribe_for_same_style`) would ask for the GPU card. Blocking."""
+        whisper = self._music_pick_local_whisper()
+        if whisper is None:
+            return False
+        from ..providers.whisper_provider import LocalWhisperProvider, asks_for_the_card
+
+        return isinstance(whisper, LocalWhisperProvider) and asks_for_the_card(whisper)
 
     def _music_auto_align_enabled(self) -> bool:
         fn = getattr(self.settings, "get_music_auto_align_lyrics", None)
@@ -1126,6 +1152,8 @@ class MusicCommandsMixin:
                     lyrics_save=self._music_save_take_lyrics, describer=self._music_describe_for_job,
                     auto_align=self._music_auto_align_take,
                     auto_align_needs_card=self._music_auto_align_needs_card,
+                    transcribe=self._music_transcribe_for_same_style,
+                    transcribe_needs_card=self._music_transcribe_needs_card,
                     remote_engine=self._music_remote_engine)
             self._music_runner_instance.start()
         except Exception:
@@ -1388,8 +1416,9 @@ class MusicCommandsMixin:
                                                       f"{running_backbone} backbone; cancel it first")
             if getattr(self._music_runner_instance, "aligning_engine", None) == chosen.KEY:
                 # The job keeps this engine's grant for Whisper: a start now would load beside it.
-                raise MusicEngineError("engine_busy", f"lyrics are being aligned on {chosen.DISPLAY}'s card; "
-                                                      "start it when that is done")
+                raise MusicEngineError("engine_busy", f"Whisper is hearing a music job's takes on {chosen.DISPLAY}'s "
+                                                      "card (lyrics aligned, or a same-style job's words); start it "
+                                                      "when that is done")
             engines = self._music_engine_set()
             # The other music engine first, as a check only: a busy one refuses (`engine_busy`); an
             # idle one is left running, and stopped below once the card is granted, so a start refused

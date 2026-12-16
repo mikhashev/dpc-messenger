@@ -20,7 +20,9 @@
   scores and issues once a judge has run. **Judge** (only when the core has a judge alias configured,
   `get_music_job_qc.judge_alias`) asks the audio judge on demand; **Measure QA** measures stage 1 for a
   take that is "not measured" (a take made before QA). Takes are shown in the core's display order only
-  when ranking is on, otherwise in variant order. QC is advice: it never blocks Keep or Discard.
+  when ranking is on, otherwise in variant order; a same-style take on yue2 shows the share of the lyrics'
+  words Whisper heard in it (`qc.lyrics_heard`), and that job's takes are ranked by it. QC is advice: it
+  never blocks Keep or Discard.
 
   Keep marks the take accepted, with an optional add-to-playlist (there is no track rename
   in the library yet). Discard and "None of these" need a reason (MusicReasonBox).
@@ -94,7 +96,7 @@
     musicTrackLoudness,
     rejectAllTakes,
   } from '$lib/services/musicJobs';
-  import { judgeOffered, lastAttemptLine, measureQaOffered, orderTakes, qcIssueCount, qcLine, qcUnavailableText } from '$lib/utils/musicQc';
+  import { judgeOffered, lastAttemptLine, lyricsHeardLine, measureQaOffered, orderTakes, qcIssueCount, qcLine, qcUnavailableText } from '$lib/utils/musicQc';
   import MusicReasonBox from './MusicReasonBox.svelte';
   import MusicComments from './MusicComments.svelte';
   import MusicWaveform from './MusicWaveform.svelte';
@@ -610,6 +612,7 @@
             {#if ql.kind === 'done' && t.qc?.reasons}<p class="muted tiny qc-reasons">{t.qc.reasons}</p>{/if}
             {#if lastAttemptLine(t.qc)}<p class="muted tiny qc-attempt">{lastAttemptLine(t.qc)}</p>{/if}
           {/if}
+          {#if lyricsHeardLine(t.qc)}<p class="muted tiny" title={t.qc?.lyrics_heard?.reason ?? ''}>{lyricsHeardLine(t.qc)}</p>{/if}
           <p class="muted tiny">{takeInfo(t)}</p>
           {#if judgeOffered(jobQc) || measureQaOffered(qa.kind)}
             <div class="take-actions qc-actions">

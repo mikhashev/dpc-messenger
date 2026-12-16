@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
     MISSING_LYRICS,
     applyDescription,
+    buildSimilarRequest,
     captionFromKeep,
     defaultCoverEngine,
     defaultEngine,
@@ -143,7 +144,8 @@ describe('the generate-similar dialog', () => {
         f.durationS = '60';
         const v = validateSimilarForm(f);
         expect(v).toEqual({ ok: true, type: 'generate_similar', trackId: 'trk_1', params: {
-            caption: '96 BPM', variants: 2, engine: 'yue2', source_section: { start_s: 0, end_s: 30 }, duration_s: 60,
+            caption: '96 BPM', variants: 2, engine: 'yue2', source_section: { start_s: 0, end_s: 30 },
+            section_words_first: true, duration_s: 60,
             keep: { bpm: 96 }, lyrics_mode: 'none', keep_from_source: ['genre', 'mood', 'vocals'] } });
         const empty = { ...emptySimilarForm(local), keep: { genre: false, bpm: false, key: false, timesig: false, mood: false,
                                                             structure: true, vocals: false } };
@@ -151,6 +153,20 @@ describe('the generate-similar dialog', () => {
         expect(e.ok && e.params.caption).toBe('');
         expect(e.ok && 'keep_from_source' in e.params).toBe(false);          // structure is not the describer's
         expect(validateSimilarForm({ ...empty, engine: 'acestep' }).ok).toBe(false);
+    });
+
+    it('sends the section-words switch on yue2 same style, on by default, and off when unchecked; never on acestep', () => {
+        const f = { ...emptySimilarForm(local), caption: 'folk', captionEdited: true };
+        expect(f.sectionWordsFirst).toBe(true);
+        const on = validateSimilarForm(f);
+        expect(on.ok && on.params.section_words_first).toBe(true);
+        const off = validateSimilarForm({ ...f, sectionWordsFirst: false });
+        expect(off.ok && off.params.section_words_first).toBe(false);
+        expect(off.ok && buildSimilarRequest({ ...f, sectionWordsFirst: false }, off.params).form?.section_words_first).toBe(false);
+        const ace = validateSimilarForm({ ...f, engine: 'acestep' });
+        expect(ace.ok && 'section_words_first' in ace.params).toBe(false);
+        const cover = validateSimilarForm({ ...emptySimilarForm(local, 'cover'), caption: 'bossa', captionEdited: true });
+        expect(cover.ok && 'section_words_first' in cover.params).toBe(false);
     });
 
     it('holds the opening section to 10-60 s of the track and the new part under 360 s with it', () => {
@@ -203,6 +219,7 @@ describe('the generate-similar dialog', () => {
                 variants: 2,
                 engine: 'yue2',
                 source_section: { start_s: 0, end_s: 30 },
+                section_words_first: true,
                 duration_s: 212,
                 keep: { genre: 'kazakh folk', bpm: 128, key: 'D minor', mood: 'wistful', vocals: 'vocals' },
                 lyrics_mode: 'none',

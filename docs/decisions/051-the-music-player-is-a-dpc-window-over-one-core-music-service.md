@@ -1964,3 +1964,33 @@ A-NEW-USER-CANNOT-INSTALL-THE-MUSIC-ENGINES-OR-THEIR-WEIGHTS-FROM-DPC-SO-THE-MUS
 - **Rejected:** (B) building on the person's machine with the upstream scripts, which needs a
   compiler, cmake and a CUDA toolkit a new user does not have; (C) the author's prebuilt
   Windows folder, which is temporary, unpinned and Windows-only.
+
+## Amendment 2026-12-17 — Same style on YuE2 sings the section's words first, cuts each take at the lyrics' first line and ranks the takes by the words heard
+
+Mike's call (DPC Project team chat 410), option (c) of team chat 409, after three rounds of
+measurement (2026-12-16/17; backlog A-YUE2-SAME-STYLE-TAKE-SINGS-ITS-RUSSIAN-LYRICS-IN-NO-RECOGNISABLE-LANGUAGE,
+which also covers A-YUE2-SAME-STYLE-TAKE-STILL-OPENS-WITH-THE-SOURCES-MUSIC-AFTER-ITS-PROMPT-SECTION-IS-CUT).
+The model continues a sung section by singing the section's own words, so row B5's takes sang
+the job's lyrics in no recognisable language; the missing score was not the cause.
+
+- **Guidance.** Every same-style `/synth` carries `cfg_scale` 2.0 (yue2.cpp reads it,
+  `ec23c8f` `src/request.cpp:160`; without it a `cot` off request is guided by 1.01,
+  `src/prompt.h:135`). The sung section stays the opening (default 0-30 s).
+- **`section_words_first`**, a job parameter, on by default: DPC's local Whisper (the provider
+  Transcribe uses, never a remote one) hears the section in windows of at most 12 s, its
+  subtitle-credit hallucinations are dropped (`lyrics_filter`), and the lines heard go first in
+  the lyrics sent under a `[verse]` tag (payload `section_words.result.json`). Off, or no words
+  heard, the lyrics go as they are, and the take's `song.section_words` says which. The form has
+  a checkbox for it and the agent's `music_propose_job` takes the same parameter. A job written
+  before the parameter has no key and runs with it off.
+- **The cut.** Each take is heard by Whisper after its section before it is stored: it is cut
+  0.3 s before the first place where two heard words in a row are two words in a row of the
+  lyrics' first line (a first word more than 2 s before the next one is placed 2 s before it),
+  with the 10 ms fade; nothing found, at the section's length. `song.prompt_cut` records the
+  measured cut and `fell_back`.
+- **Ranking.** The share of the lyrics' distinct words Whisper hears in each cut take (case,
+  punctuation and the Russian yo/ye spelling ignored) is the take's QC `lyrics_heard`, in both modes, and the job's takes
+  are shown best first (`qc.ranking_state_for`), whatever the judge setting.
+- Whisper runs inside the job's own use of the card: the engine is stopped with the grant kept
+  and Whisper is granted beside it, as for the auto-align of a vocal take (`runner.py`, step 12).
+- **Not verified live:** the build was tested with fakes for Whisper and the engine only.

@@ -673,6 +673,8 @@ def _song_about(job_type: str, params: Dict[str, Any]) -> str:
         sec = params.get("source_section") or {}
         uses.append(f"its audio codes from {sec.get('start_s', 0):g} to {sec.get('end_s', 0):g} s as the opening "
                     "(cut off each take)")
+        if params.get(js.SECTION_WORDS_FIRST) is True and params.get("lyrics"):
+            uses.append("the words Whisper hears in that opening, sung before the lyrics")
         if not (params.get("caption") or "").strip() or params.get("keep_from_source"):
             uses.append("a description of it by the audio describer")
     elif params.get("reference") == "audio":
@@ -1901,7 +1903,11 @@ def get_tools() -> List[ToolEntry]:
                                           "30 s by default) and is cut off each take, duration_s is the new "
                                           "part, an empty caption leaves the style to the audio describer and "
                                           "keep_from_source [genre, bpm, key, timesig, mood, vocals] asks it "
-                                          "for those values; a cover "
+                                          "for those values; section_words_first (true by default; false sends "
+                                          "the lyrics as they are) puts the words DPC's Whisper hears in the "
+                                          "section before the lyrics, and each take is cut where the lyrics' "
+                                          "first line begins and ranked by how many of their words are heard; "
+                                          "a cover "
                                           "runs on yue2 by default (it needs the lyrics; acestep needs none), "
                                           "is as long as its source, and takes cover_strength (acestep, 0-1) or "
                                           "cot (melody, the default, or full) and vocal_only (yue2). "

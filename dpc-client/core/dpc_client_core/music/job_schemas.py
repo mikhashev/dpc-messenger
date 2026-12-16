@@ -103,8 +103,10 @@ record without them is valid against both shapes:
   beside `model`, `runtime` and `rubric`, and `model`/`runtime` are null while no judge ran;
   `scores` and `confidence` are null unless the judge is `done`; `stage1` is the stage-1
   summary (`qa.qa_summary`); `lyrics_wer` the advisory WER entry (`status` measured or
-  not_measured, never a gate); `caveat` the line the UI shows; `assembled_at`. QC never accepts
-  or rejects a take: no key here is a decision.
+  not_measured, never a gate); `lyrics_heard` the share of the job's lyric words Whisper heard in
+  a same-style take on yue2.cpp (`status` measured or not_measured; `value` 0-1; the takes of such a
+  job are ranked by it, Mike's call, DPC Project team chat 410, 2026-12-17); `caveat` the line the UI
+  shows; `assembled_at`. QC never accepts or rejects a take: no key here is a decision.
 - `mp.take/1`: `loudness`, `{lufs_i, lra, true_peak_dbtp, measured_by, measured_at}` or
   null: the ffmpeg ebur128 measurement the level-matched A/B needs (decision 37,
   `loudness.py`). It is not `qa`, because a loudness-only record is not a valid `mp.qa/1`
@@ -319,11 +321,13 @@ QC_SCORE_KEYS = ("style_match", "mood", "vocal_clarity", "artifacts", "structure
 JUDGE_ABSENT, JUDGE_DONE, JUDGE_FAILED = "absent", "done", "failed"
 JUDGE_STATUSES = (JUDGE_ABSENT, JUDGE_DONE, JUDGE_FAILED)
 _QC_REQUIRED = ("schema", "take_id", "flow", "deterministic", "judge", "scores", "issues", "reasons", "confidence")
-_QC_KEYS = set(_QC_REQUIRED) | {"simulated", "stage1", "lyrics_wer", "caveat", "assembled_at", "last_attempt"}
+_QC_KEYS = set(_QC_REQUIRED) | {"simulated", "stage1", "lyrics_wer", "lyrics_heard", "caveat", "assembled_at",
+                                 "last_attempt"}
 _QC_ATTEMPT_KEYS = {"status", "error", "at", "alias"}
 _QC_JUDGE_KEYS = {"status", "model", "runtime", "rubric", "alias", "error", "judged_at"}
 _QC_ISSUE_KEYS = {"t_start", "t_end", "kind", "note", "expected_pronunciation"}
 _QC_WER_KEYS = {"status", "value", "raw", "reason", "advisory", "transcription"}
+_QC_HEARD_KEYS = {"status", "value", "heard", "total", "reason", "advisory", "transcription"}
 
 
 class ParamsError(ValueError):
@@ -964,7 +968,13 @@ _SONG_COVER_KEYS = ("kept", "melody_source", "cover_strength", "vocal_only", "ly
 # section + `duration_s` and cuts the section off each take (`similar._same_style_on_yue2`); `duration_s` is the
 # length of the new part. `keep_from_source` names the kept attributes whose value the describer fills (a Keep box
 # checked with no value typed). The section and the target together stay under yue2.cpp's 9000-frame semantic cap.
-_SONG_SIMILAR_YUE2_KEYS = ("source_section", "keep_from_source")
+# `section_words_first` (Mike's call, DPC Project team chat 410, 2026-12-17; on by default): Whisper's words of the
+# section open the lyrics sent, under a `[verse]` tag, so the model sings the section's own words there and goes on
+# to the job's lines (`similar._section_words`). A record written before the switch has no key, reads as written and
+# runs with it off (`check_params_song`, `similar.section_words_first_of`).
+_SONG_SIMILAR_YUE2_KEYS = ("source_section", "keep_from_source", "section_words_first")
+SECTION_WORDS_FIRST = "section_words_first"
+SECTION_WORDS_FIRST_DEFAULT = True
 SIMILAR_SECTION_MIN_S = 10.0
 SIMILAR_SECTION_MAX_S = 60.0
 SIMILAR_SECTION_DEFAULT_S = 30.0
@@ -1269,6 +1279,18 @@ def _keep_from_source(raw: Any, keep: Mapping[str, Any]) -> List[str]:
     return [k for k in KEEP_KEYS if k in raw]
 
 
+def _section_words_first(raw: Any) -> bool:
+    """Same style on yue2.cpp's `section_words_first`: true or false, the words `true` / `false` in any case (an
+    agent's tool call may send them as text), `SECTION_WORDS_FIRST_DEFAULT` when left out."""
+    if raw is None:
+        return SECTION_WORDS_FIRST_DEFAULT
+    if isinstance(raw, bool):
+        return raw
+    if _is_str(raw) and raw.strip().lower() in ("true", "false"):
+        return raw.strip().lower() == "true"
+    raise ParamsError(SECTION_WORDS_FIRST, f"{SECTION_WORDS_FIRST} must be true or false, got {raw!r}")
+
+
 def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str] = None,
                           source: Optional[Mapping[str, Any]] = None, check_context: bool = True) -> Dict[str, Any]:
     """The params of a `generate_similar`, `cover` or `generate_from_lyrics` job with every key filled
@@ -1354,6 +1376,7 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
         out["source_section"] = _similar_section(params.get("source_section"), out["source_duration_s"])
         section_s = round(out["source_section"]["end_s"] - out["source_section"]["start_s"], 3)
         out["keep_from_source"] = _keep_from_source(params.get("keep_from_source"), out["keep"])
+        out[SECTION_WORDS_FIRST] = _section_words_first(params.get(SECTION_WORDS_FIRST))
     out["duration_s"] = _song_duration(job_type, engine, params, out["source_duration_s"],
                                        sent_bytes + YUE2_COVER_TEMPO_RESERVE_BYTES, section_s=section_s,
                                        check_context=check_context)
@@ -1401,6 +1424,8 @@ def check_params_song(job_type: str, params: Any, *, check_context: bool = True)
         normalized = normalize_params_song(job_type, params, check_context=check_context)
     except ParamsError as exc:
         return exc.message
+    if isinstance(params, Mapping) and SECTION_WORDS_FIRST not in params:
+        normalized.pop(SECTION_WORDS_FIRST, None)     # a same-style record written before the switch (2026-12-17)
     return None if normalized == dict(params) else f"params of {job_type} must carry every key, normalized"
 
 
@@ -1915,6 +1940,17 @@ def check_qc(qc: Any, schema: str = TAKE) -> None:
         if wer.get("status") == "measured":
             _expect(schema, _is_number(wer.get("value")) and 0 <= wer["value"] <= 1,
                     "'qc.lyrics_wer.value' must be a number from 0 to 1")
+    if "lyrics_heard" in qc:
+        heard = qc["lyrics_heard"]
+        _expect(schema, isinstance(heard, Mapping) and set(heard) <= _QC_HEARD_KEYS,
+                f"'qc.lyrics_heard' keys must be within {sorted(_QC_HEARD_KEYS)}")
+        _expect(schema, heard.get("status") in ("measured", GATE_NOT_MEASURED),
+                "'qc.lyrics_heard.status' must be 'measured' or 'not_measured'")
+        if heard.get("status") == "measured":
+            _expect(schema, _is_number(heard.get("value")) and 0 <= heard["value"] <= 1,
+                    "'qc.lyrics_heard.value' must be a number from 0 to 1")
+            for k in ("heard", "total"):
+                _expect(schema, _is_int(heard.get(k)) and heard[k] >= 0, f"'qc.lyrics_heard.{k}' must be a count")
     for k in ("caveat", "assembled_at"):
         if k in qc:
             _expect(schema, _is_str(qc[k]) and bool(qc[k]), f"'qc.{k}' must be text")

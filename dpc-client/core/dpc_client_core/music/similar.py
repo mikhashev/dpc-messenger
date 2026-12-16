@@ -30,12 +30,27 @@ run (`listen_only_source`, `track_not_ready`, `missing_lyrics`).
   payload `tokenize.result.json` and kept by the audio's hash. Each variant's `/synth` carries the merged style,
   the lyrics as on the from-text path, the codes as `source_tokens` with the section as `source_start` /
   `source_end` (`params.source_section`, the first 30 s by default), `cot` off (a continuation without a score
-  renders without one) and `duration` = section + the new part (yue2.cpp counts the section in the length,
-  src/pipeline.h:378-385). The section opens each take and is rendered in it in the model's own sound, so it is
-  cut off sample-exactly before the take is stored (`SongDress.prompt_cut_s`: the first section x sample-rate
-  frames, then a `PROMPT_CUT_FADE_MS` fade-in), and stage-1 QA measures the cut take against the new part's
-  length (a cap, as every yue2 take). Whether the source's sound carries into the continuation is not verified
-  (re-rendering a recording's codes comes out in the model's own voice: ai-studio research-singing-voice.md).
+  renders without one), `cfg_scale` `SIMILAR_CFG_SCALE` and `duration` = section + the new part (yue2.cpp counts
+  the section in the length, src/pipeline.h:378-385). The section opens each take and is rendered in it in the
+  model's own sound, so it is cut off before the take is stored, then a `PROMPT_CUT_FADE_MS` fade-in; stage-1 QA
+  measures the cut take against the new part's length (a cap, as every yue2 take). Whether the source's sound
+  carries into the continuation is not verified (re-rendering a recording's codes comes out in the model's own
+  voice: ai-studio research-singing-voice.md).
+
+  **The section's words and the cut at our first line** (Mike's call, DPC Project team chat 410, 2026-12-17, after
+  three rounds of measurement on 2026-12-16/17: the model continues a sung section by singing the section's own
+  words, so a take sang the job's lyrics in no recognisable language). Each `/synth` carries `cfg_scale` 2.0
+  (yue2.cpp's own is 1.01 with `cot` off, ec23c8f src/prompt.h:135). With `section_words_first` (on by default) DPC's
+  local Whisper hears the section in windows of at most `SECTION_WINDOW_MAX_S` (one 30 s window heard only the
+  first two words), drops its subtitle-credit hallucinations (`lyrics_filter.drop_reason`) and puts the lines it
+  heard first in the lyrics sent, under a `[verse]` tag (`_section_words`, payload `section_words.result.json`); no
+  words heard, the lyrics go as they are, and the take's `song.section_words` says so. When the job has lyrics,
+  every take is heard by Whisper after its section before it is stored (`hear_takes`): it is cut where the job's
+  first line begins (`measured_cut`: the first two heard words in a row that are two words in a row of the first
+  line, `FIRST_LINE_LEAD_S` before it, a first word more than `FIRST_LINE_MAX_GAP_S` before the next placed that
+  far before it), else at the section's length, and `song.prompt_cut` records which; the share of the lyric's
+  distinct words heard in the cut take is its QC `lyrics_heard`, and the job's takes are ranked by it
+  (`qc.rank_takes`). Whisper runs inside the job's own use of the card (`runner._transcribe_in_the_jobs_use`).
 - `cover` on acestep.cpp: `task_type: cover`, the source as the `audio` part of one `/synth` with every
   variant, no LM (`run_cover`: the source is VAE-encoded and degraded by an FSQ round trip, the caption
   steers the style); `cover_strength` is `audio_cover_strength`. The take is as long as the source.
@@ -73,6 +88,7 @@ import logging
 import math
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -80,7 +96,9 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from . import cover_score as cs
 from . import describe
 from . import job_schemas as js
+from . import lyrics_filter
 from . import provenance as prov
+from . import qc as qc_
 from . import vocal_language
 from . import web_sources
 from .acestep import MODEL_FILES
@@ -111,6 +129,24 @@ TEMP_PARTS = (SOURCE_PART, LEVELLED_PART, MULTIPART_PART)
 # One yue2.cpp `/synth` answer on disk while it is split into its take (`MusicJobRunner._produce_yue2`); a hard kill
 # in the middle leaves it, and it is large. Matched by this exact shape only, never by `*.part`.
 SYNTH_VARIANT_PART = re.compile(r"synth\.v[0-9]+\.multipart\.part")
+# What Whisper hears of a same-style job: a window of the section, the new part of a take (mono WAVs, removed once
+# heard). Matched by these exact shapes only.
+HEARD_PART = re.compile(r"(section\.w[0-9]+|take\.v[0-9]+)\.heard\.wav\.part")
+# Same style on yue2.cpp's guidance (Mike's call, DPC Project team chat 410, 2026-12-17): yue2.cpp reads `cfg_scale`
+# (ec23c8f src/request.cpp:160) and, without it, guides a `cot` off request by 1.01 (src/prompt.h:135,
+# src/pipeline.h:513). 2.0 was in every take Mike liked in the 2026-12-16/17 rounds.
+SIMILAR_CFG_SCALE = 2.0
+SECTION_WORDS_PAYLOAD = "section_words.result.json"
+# Whisper hears the section in equal windows of at most this many seconds: one 30 s window of a sung section heard only
+# its first two words, windows of 10-15 s its five lines (2026-12-16).
+SECTION_WINDOW_MAX_S = 12.0
+# The cut at our first line: this far before the first word of it, and a first word more than `FIRST_LINE_MAX_GAP_S`
+# before the next one (Whisper stamps a chunk's first word at the chunk's start, whatever the gap) is placed that far
+# before the next word (the round-3 script, 2026-12-17).
+FIRST_LINE_LEAD_S = 0.3
+FIRST_LINE_MAX_GAP_S = 2.0
+# `cut_head` keeps at least a second; a cut at our first line that would keep less falls back to the section's length.
+CUT_MIN_LEFT_S = 1.0
 SOURCE_FORMAT = "wav, PCM 24-bit, 48 kHz, stereo (DPC's ffmpeg decode of the source)"
 INSTRUMENTAL_LYRICS = "[Instrumental]"
 TITLE_PREFIX = {js.GENERATE_SIMILAR: "Same style as", js.COVER: "Cover of",
@@ -247,7 +283,8 @@ def build_yue2_song_body(params: Mapping[str, Any], seed: int, abc: Optional[str
                          source_s: Optional[float] = None, source_tokens: Optional[str] = None) -> bytes:
     """One variant's yue2.cpp `/synth` body: the from-text body; a cover's score as `abc`, its style and lyrics
     as prepared against the score (`_cover_on_yue2`), and its length from the source (`yue2_cover_length`); a
-    same-style song's codes as `source_tokens` with its section and the new part's floor (`_same_style_on_yue2`)."""
+    same-style song's codes as `source_tokens` with its section, the new part's floor and `SIMILAR_CFG_SCALE`, and
+    its lyrics with the section's words first when there are some (`_same_style_on_yue2`)."""
     from .runner import build_yue2_body
     req = json.loads(build_yue2_body(text_view(params, style), seed).decode("utf-8"))
     if abc is not None:
@@ -261,7 +298,7 @@ def build_yue2_song_body(params: Mapping[str, Any], seed: int, abc: Optional[str
     if source_tokens is not None:
         sec = params["source_section"]
         req.update({"source_tokens": source_tokens, "source_start": float(sec["start_s"]),
-                    "source_end": float(sec["end_s"]), "cot": "off",
+                    "source_end": float(sec["end_s"]), "cot": "off", "cfg_scale": SIMILAR_CFG_SCALE,
                     "semantic_sampling": {"min_tokens": int(min(SIMILAR_MIN_NEW_S, params["duration_s"])
                                                             * js.YUE2_FRAME_RATE)}})
     return json.dumps(req, ensure_ascii=False).encode("utf-8")
@@ -284,8 +321,15 @@ class SongDress:
     # A cover's QA terms (`runner._measure_qa`): the source's length, mode `same`, the engine's tolerance.
     qa_override: Optional[Dict[str, Any]] = None
     # A same-style take on yue2.cpp: the seconds of its opening section, cut off before it is stored
-    # (`runner._store_take`, `cut_head`).
+    # (`runner._store_take`, `cut_head`), unless `cuts` holds the cut measured for the variant.
     prompt_cut_s: Optional[float] = None
+    # variant -> the take's `song.prompt_cut` as measured at our first line (`hear_takes`, `measured_cut`).
+    cuts: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+    # variant -> the take's QC `lyrics_heard` (`lyrics_heard_entry`), stored once the take is (`record_heard`).
+    heard: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+    # A same-style job with lyrics: `(runner, job_id, engine, [(variant, multipart, start, end)])` heard before its
+    # takes are stored (`runner._produce_yue2` keeps each answer until all are made); None stores each take at once.
+    hear_takes: Optional[Callable[..., Any]] = None
     # The style the engine got when it is not the caption (a same-style song's merged style): the take's title,
     # lineage and file tags follow it.
     style_sent: Optional[str] = None
@@ -295,6 +339,20 @@ class SongDress:
     @property
     def relation(self) -> str:
         return js.SONG_RELATIONS[self.job_type]
+
+    def cut_s_for(self, variant: int) -> Optional[float]:
+        """The seconds cut off the head of take `variant`: measured at our first line, else the section's length."""
+        measured = self.cuts.get(variant)
+        if measured and isinstance(measured.get("cut_s"), (int, float)):
+            return float(measured["cut_s"])
+        return self.prompt_cut_s
+
+    def song_for(self, variant: int) -> Dict[str, Any]:
+        """The take's `song` block: the job's, with the take's own `prompt_cut` when it was measured."""
+        song = dict(self.song)
+        if variant in self.cuts:
+            song["prompt_cut"] = {**dict(song.get("prompt_cut") or {}), **self.cuts[variant]}
+        return song
 
     def title(self, variant: int) -> str:
         if self.request_title:
@@ -307,18 +365,22 @@ class SongDress:
                 "caption": self.style_sent if self.style_sent is not None else caption_sent(self.params),
                 "engine": ENGINE_IDS[self.params["engine"]]}
 
-    def patch(self, rec: Dict[str, Any]) -> Dict[str, Any]:
+    def patch(self, rec: Dict[str, Any], variant: int = 1) -> Dict[str, Any]:
         rec["relation"] = self.relation
         rec["parents"] = [dict(self.parent)]
         rec["task_type"] = TASK_TYPE[self.job_type]
-        if self.prompt_cut_s:
+        cut_s = self.cut_s_for(variant)
+        if cut_s:
             # The file is the new part: the length asked of it is the new part's, and the replay codes are the
             # whole render, its opening section included.
             rec["duration_requested_s"] = self.params["duration_s"]
+            what = (f"its {cut_s:g} s opening section (the source's own codes)" if cut_s == self.prompt_cut_s else
+                    f"its first {cut_s:g} s (the {self.prompt_cut_s or 0:g} s opening section, the source's own codes, and "
+                    "what was sung before the lyrics' first line)")
             rec["record_notes"] = list(rec.get("record_notes") or []) + [
-                f"the file is the take with its {self.prompt_cut_s:g} s opening section (the source's own codes) cut "
-                "off; semantic_tokens replay the whole render, the section included"]
-        rec["song"] = dict(self.song)
+                f"the file is the take with {what} cut off; semantic_tokens replay the whole render, the section "
+                "included"]
+        rec["song"] = self.song_for(variant)
         payloads = dict(rec.get("payloads") or {})
         if self.song_payload_sha:
             payloads[SONG_PAYLOAD] = self.song_payload_sha
@@ -335,9 +397,9 @@ class SongDress:
     def apply(self, variant: int, title: Optional[str], lineage: Optional[Dict[str, Any]],
               provenance: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]],
               record: Mapping[str, Any]) -> Tuple[str, Dict[str, Any], Optional[Callable], Dict[str, Any]]:
-        make = None if provenance is None else (lambda facts: self.patch(provenance(facts)))
+        make = None if provenance is None else (lambda facts: self.patch(provenance(facts), variant))
         side = {**dict(record), "relation": self.relation, "parents": [dict(self.parent)],
-                "task_type": TASK_TYPE[self.job_type], "song": dict(self.song)}
+                "task_type": TASK_TYPE[self.job_type], "song": self.song_for(variant)}
         return self.title(variant), self.lineage(variant), make, side
 
 
@@ -355,7 +417,8 @@ class _Prepared:
 
 
 def sweep_temp_parts(generated_root: Path, active: Optional[set] = None) -> List[Path]:
-    """Remove song jobs' temp files (`TEMP_PARTS` and a yue2 `synth.v<n>.multipart.part`, by name only) left in
+    """Remove song jobs' temp files (`TEMP_PARTS`, a yue2 `synth.v<n>.multipart.part` and what Whisper hears,
+    `HEARD_PART`, by name only) left in
     `generated/<job>/` by a crash, except under the jobs in `active`; the removed paths."""
     removed: List[Path] = []
     try:
@@ -366,7 +429,8 @@ def sweep_temp_parts(generated_root: Path, active: Optional[set] = None) -> List
         if active and folder.name in active:
             continue
         try:
-            names = [n for n in os.listdir(folder) if n in TEMP_PARTS or SYNTH_VARIANT_PART.fullmatch(n)]
+            names = [n for n in os.listdir(folder)
+                     if n in TEMP_PARTS or SYNTH_VARIANT_PART.fullmatch(n) or HEARD_PART.fullmatch(n)]
         except OSError:
             continue
         for name in names:
@@ -875,15 +939,16 @@ def check_cover_context(params: Mapping[str, Any], source_s: float, style: Optio
     return numbers
 
 
-def check_song_context(params: Mapping[str, Any], style: Optional[str] = None) -> Dict[str, int]:
+def check_song_context(params: Mapping[str, Any], style: Optional[str] = None,
+                       lyrics: Optional[str] = None) -> Dict[str, int]:
     """The door's context check of a new song on yue2.cpp (`generate_from_lyrics`, `generate_similar`) again
     before its `/synth` bodies are written: the text as the body carries it (`text_view`, with a same-style song's
-    merged `style`), the frames its `duration_s` cap lets run (a same-style song's section with its new part: the
-    section is in the prompt and the rest is the budget) and the end token, no score. `context_exceeded` with the
-    numbers otherwise."""
+    merged `style` and, given, the `lyrics` it sends: the section's words first), the frames its `duration_s` cap
+    lets run (a same-style song's section with its new part: the section is in the prompt and the rest is the
+    budget) and the end token, no score. `context_exceeded` with the numbers otherwise."""
     from .runner import _JobFailure
     view = text_view(params, style)
-    sent = len(js.song_text_sent(view["style"], view["lyrics"]).encode("utf-8"))
+    sent = len(js.song_text_sent(view["style"], lyrics if lyrics is not None else view["lyrics"]).encode("utf-8"))
     numbers = js.yue2_song_context(sent, float(view["duration_s"]))
     if numbers["left"] < 0:
         raise _JobFailure(f"context_exceeded: the text is {sent} bytes, about {numbers['prompt_tokens_est']} tokens, and "
@@ -1152,13 +1217,22 @@ async def _source_codes(runner: Any, job: dict, prepared: _Prepared, engine: Any
 
 async def _same_style_on_yue2(runner: Any, job: dict, prepared: _Prepared, engine: Any,
                               engine_job: List[Optional[str]]) -> None:
-    """The source's codes (`/tokenize`, once per decoded audio), each variant's `/synth` opening on the section with
-    the merged style, then the from-text yue2 path; `_store_take` cuts the section off each take (module
-    docstring)."""
+    """The section's words (`_section_words`, before the engine is up: Whisper is granted the job's card while the
+    engine is down), the source's codes (`/tokenize`, once per decoded audio), each variant's `/synth` opening on the
+    section with the merged style, then the from-text yue2 path; each take is heard and cut at our first line before
+    it is stored (`hear_takes`), its share of our words recorded and the takes ranked by it (`record_heard`), else
+    `_store_take` cuts the section off (module docstring)."""
     from .runner import _JobFailure, variant_seed, yue2_request_name
     job_id, params = job["id"], job["params"]
     backbone = params.get("backbone") or js.YUE2_BACKBONE_DEFAULT
     await runner._progress(job_id, 0.02)
+    names = {yue2_request_name(i + 1) for i in range(int(params["variants"]))}
+    have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
+    words_first: Optional[str] = None
+    if names - have or SECTION_WORDS_PAYLOAD in have:      # a kept payload is read again, never heard twice
+        words_first, words_said = await _section_words(runner, job, prepared, engine)
+    else:
+        words_said = {"status": "unchanged", "reason": "the job's requests were written before this run"}
     await runner._start_engine(job_id, js.ENGINE_YUE2, engine, backbone=backbone, adapters=[])
     problem = getattr(engine, "tokenizer_problem", lambda: "the supervisor does not report an audio tokenizer")()
     if problem:
@@ -1176,13 +1250,23 @@ async def _same_style_on_yue2(runner: Any, job: dict, prepared: _Prepared, engin
                           f"({len(codes) / js.YUE2_FRAME_RATE:g} s at {js.YUE2_FRAME_RATE} a second)")
     tokens = ",".join(str(c) for c in codes)
     style = prepared.style if prepared.style is not None else caption_sent(params)
-    context = check_song_context(params, style)
+    try:
+        context = check_song_context(params, style, words_first)
+    except _JobFailure:
+        if words_first is None:
+            raise
+        # The section's words are what overflows: the lyrics go as they are, said why.
+        context = check_song_context(params, style)
+        words_first = None
+        words_said = {**words_said, "status": "dropped",
+                      "reason": "with the section's words first the text did not fit yue2.cpp's context; the lyrics "
+                                "are sent as they are"}
     have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
     for index in range(int(params["variants"])):
         name = yue2_request_name(index + 1)
         if name not in have:
             body = build_yue2_song_body(params, variant_seed(prepared.seed, index), style=style,
-                                        source_tokens=tokens)
+                                        lyrics=words_first, source_tokens=tokens)
             await runner._call(runner.store.write_payload, job_id, name, body, endpoint="/synth")
     now = await runner._get(job_id)
     sha = next((p["sha256"] for p in (now or {}).get("payloads") or [] if p["name"] == TOKENIZE_PAYLOAD), None)
@@ -1193,8 +1277,392 @@ async def _same_style_on_yue2(runner: Any, job: dict, prepared: _Prepared, engin
                      "kept_across_jobs": cached, "by": "yue2.cpp POST /tokenize (the audio tokenizer, --tokenizer)"}
     song["prompt_cut"] = {"cut": True, "section_s": section_s_of(params), "fade_in_ms": PROMPT_CUT_FADE_MS,
                           "at": "the section's length x the take's sample rate, in whole samples"}
+    song["cfg_scale"] = SIMILAR_CFG_SCALE
+    song["section_words"] = words_said
+    now = await runner._get(job_id)
+    sha = next((p["sha256"] for p in (now or {}).get("payloads") or [] if p["name"] == SECTION_WORDS_PAYLOAD), None)
+    if sha:
+        prepared.dress.extra_payloads[SECTION_WORDS_PAYLOAD] = sha
+    if lyric_words(params.get("lyrics")):
+        prepared.dress.hear_takes = hear_takes
+    else:
+        song["prompt_cut"]["why_not_measured"] = "the job has no lyrics, so there is no first line to cut at"
     song["length"] = {"section_s": section_s_of(params), "new_part_s": float(params["duration_s"]),
                       "duration_sent_s": round(float(params["duration_s"]) + section_s_of(params), 3),
                       "context": context}
     await runner._progress(job_id, 0.1)
     await runner._produce_yue2(job_id, text_view(params, style), prepared.seed, engine, engine_job)
+
+
+# -- same style on yue2.cpp: the section's words, the cut at our first line, the words heard -------------------
+
+
+def section_words_first_of(params: Mapping[str, Any]) -> bool:
+    """Whether a same-style job puts the section's words first: its `section_words_first`; a record written before
+    the switch has no key and runs as it was proposed, without them."""
+    return params.get(js.SECTION_WORDS_FIRST) is True
+
+
+_WORD_RE = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
+_TAG_RE = re.compile(r"\[[^\]]*\]")
+# The stress marks a lyric may carry (U+0301, U+0300: `lyrics_prep`), taken out before words are read; every other
+# mark stays, so a short i (U+0439) is not read as i, as `qc.lyrics_words`' WER does.
+_STRESS = dict.fromkeys((0x0301, 0x0300), None)
+
+
+def words_of(text: str) -> List[str]:
+    """The words of a text as the lyrics and Whisper are compared: section tags dropped, stress marks taken out, lower
+    case, yo read as ye (U+0451 as U+0435), punctuation gone."""
+    text = unicodedata.normalize("NFD", _TAG_RE.sub(" ", str(text or ""))).translate(_STRESS)
+    text = unicodedata.normalize("NFC", text).lower().replace("\u0451", "\u0435").replace("+", "")
+    return [w.replace("\u2019", "'") for w in _WORD_RE.findall(text)]
+
+
+def sung_lines(lines: Any) -> List[str]:
+    """The lines of a lyric that are sung: not a section tag or a stage note (`_timed_rows`' rule), with a word."""
+    out: List[str] = []
+    for line in lines or []:
+        s = str(line).strip()
+        if s and s[0] not in "([" and words_of(s):
+            out.append(s)
+    return out
+
+
+def lyric_words(lines: Any) -> List[str]:
+    """The distinct words of a lyric's sung lines, in `words_of`' form (case, stress marks, punctuation and yo/ye do
+    not count), in order of first use."""
+    seen: Dict[str, None] = {}
+    for line in sung_lines(lines):
+        for w in words_of(line):
+            seen.setdefault(w, None)
+    return list(seen)
+
+
+def opening_words(lines: Any) -> List[str]:
+    """The words our first line is found by in a take: the first sung line's, with the next lines' while there are
+    fewer than two (a line of one word has no pair to find)."""
+    words: List[str] = []
+    for line in sung_lines(lines):
+        words += words_of(line)
+        if len(words) >= 2:
+            break
+    return words
+
+
+def _finite(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def heard_words(result: Mapping[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
+    """The words Whisper heard (`result` as DPC's local Whisper answers with word times), each `{word, start}` in
+    `words_of`' form (one heard token may give two), without those inside a segment `lyrics_filter.drop_reason`
+    drops (subtitle credits, sign-offs, loops); and how many segments were dropped."""
+    raw: List[Dict[str, Any]] = []
+    for w in result.get("words") or []:
+        if not isinstance(w, Mapping):
+            continue
+        start = _finite(w.get("start"))
+        end = _finite(w.get("end"))
+        text = str(w.get("word") or "").strip()
+        if text and start is not None and (not raw or start >= raw[-1]["start"]):
+            raw.append({"word": text, "start": start, "end": end if end is not None and end >= start else start})
+    segments = [s for s in result.get("segments") or [] if isinstance(s, Mapping)]
+    if not segments and raw:
+        segments = lyrics_filter.segments_from_words(raw)
+    spans: List[Tuple[float, float]] = []
+    for seg in segments:
+        a, b = _finite(seg.get("start")), _finite(seg.get("end"))
+        if a is not None and lyrics_filter.drop_reason(dict(seg)) is not None:
+            spans.append((a - 0.05, (b if b is not None and b > a else a) + 0.05))
+    dropped = sum(1 for seg in segments if lyrics_filter.drop_reason(dict(seg)) is not None)
+    out: List[Dict[str, Any]] = []
+    for w in raw:
+        if any(a <= w["start"] < b for a, b in spans):
+            continue
+        out.extend({"word": token, "start": w["start"]} for token in words_of(w["word"]))
+    return out, dropped
+
+
+def first_line_at(words: List[Mapping[str, Any]], opening: List[str]) -> Tuple[Optional[float], Dict[str, Any]]:
+    """Where our first line begins among `words` (`heard_words`), in their seconds, or None: the first two heard words
+    in a row that are two words in a row of `opening`, stepped back to where the line's first word should be when the
+    pair is a later one of the line, and a first word more than `FIRST_LINE_MAX_GAP_S` before the next one placed that
+    far before it. With what was heard there."""
+    pairs: Dict[Tuple[str, str], int] = {}
+    for k in range(len(opening) - 1):
+        pairs.setdefault((opening[k], opening[k + 1]), k)
+    for i in range(len(words) - 1):
+        k = pairs.get((words[i]["word"], words[i + 1]["word"]))
+        if k is None:
+            continue
+        s = max(i - k, 0)
+        t = float(words[s]["start"])
+        said: Dict[str, Any] = {"words_heard": [w["word"] for w in words[max(0, s - 3):i + 4]],
+                                "pair": [words[i]["word"], words[i + 1]["word"]], "stepped_back_words": i - s}
+        after = float(words[s + 1]["start"])
+        if after - t > FIRST_LINE_MAX_GAP_S:
+            said["first_word_heard_at_s"] = round(t, 3)
+            t = after - FIRST_LINE_MAX_GAP_S
+        return t, said
+    return None, {"words_heard": [w["word"] for w in words[:8]]}
+
+
+def measured_cut(section_s: float, new_s: float, words: List[Mapping[str, Any]],
+                 opening: List[str]) -> Dict[str, Any]:
+    """A take's `song.prompt_cut` measured on the `new_s` seconds after its `section_s` section, where Whisper heard
+    `words` (their times from the section's end): cut `FIRST_LINE_LEAD_S` before our first line (`first_line_at`), else
+    at the section's length, said with `fell_back` and the reason. `from_s` is where the counted words start."""
+    base = {"cut": True, "section_s": section_s, "fade_in_ms": PROMPT_CUT_FADE_MS}
+    t, said = first_line_at(words, opening)
+    if t is None:
+        return {**base, "cut_s": section_s, "fell_back": True, "from_s": 0.0, "heard": said,
+                "at": "the section's length: the lyrics' first line was not heard in the take",
+                "by": "Whisper word times on the take after its section"}
+    rel = max(0.0, t - FIRST_LINE_LEAD_S)
+    if new_s - rel < CUT_MIN_LEFT_S:
+        return {**base, "cut_s": section_s, "fell_back": True, "from_s": 0.0, "heard": said,
+                "first_line_at_s": round(section_s + t, 3),
+                "at": "the section's length: a cut at the lyrics' first line would leave less than a second",
+                "by": "Whisper word times on the take after its section"}
+    return {**base, "cut_s": round(section_s + rel, 3), "fell_back": False, "from_s": round(rel, 3), "heard": said,
+            "first_line_at_s": round(section_s + t, 3), "lead_s": FIRST_LINE_LEAD_S,
+            "at": f"{FIRST_LINE_LEAD_S:g} s before the lyrics' first line",
+            "by": "Whisper word times on the take after its section"}
+
+
+def lyrics_heard_entry(words: List[Mapping[str, Any]], lyric: List[str], from_s: float,
+                       transcription: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """The take's QC `lyrics_heard`: the share of the lyric's distinct words (`lyric_words`) among the words heard at
+    or after `from_s` (the cut), measured; never a gate."""
+    wanted = set(lyric)
+    heard = {w["word"] for w in words if float(w["start"]) >= from_s - 1e-6} & wanted
+    entry: Dict[str, Any] = {"status": "measured", "value": round(len(heard) / len(wanted), 4) if wanted else 0.0,
+                             "heard": len(heard), "total": len(wanted), "advisory": True,
+                             "reason": "the share of the lyrics' distinct words Whisper heard in the cut take; the "
+                                       "job's takes are ranked by it, never gated"}
+    if transcription:
+        entry["transcription"] = dict(transcription)
+    return entry
+
+
+def lyrics_heard_not_measured(reason: str) -> Dict[str, Any]:
+    return {"status": js.GATE_NOT_MEASURED, "value": None, "reason": reason, "advisory": True}
+
+
+def section_windows(section_s: float) -> List[Tuple[float, float]]:
+    """The section in equal windows of at most `SECTION_WINDOW_MAX_S`, in seconds from its start."""
+    n = max(1, math.ceil(float(section_s) / SECTION_WINDOW_MAX_S - 1e-9))
+    step = float(section_s) / n
+    return [(round(i * step, 3), round((i + 1) * step if i < n - 1 else float(section_s), 3)) for i in range(n)]
+
+
+def section_lines(results: List[Any]) -> Tuple[List[str], int]:
+    """The lines Whisper heard in the section's windows (each a result, or an exception for a window that failed), as
+    lyric lines: `lyrics_filter.clean_transcript`'s segments, a window whose every segment is a hallucination giving
+    none, brackets taken out (yue2.cpp reads them as tags); and how many segments were dropped."""
+    lines: List[str] = []
+    dropped = 0
+    for result in results:
+        if not isinstance(result, Mapping):
+            continue
+        cleaned, report = lyrics_filter.clean_transcript(dict(result))
+        segments = [s for s in cleaned.get("segments") or [] if isinstance(s, Mapping)]
+        if report.get("kept_raw"):
+            dropped += len(segments)
+            continue
+        dropped += int(report.get("dropped") or 0)
+        texts = [str(s.get("text") or "") for s in segments]
+        if not segments and not lyrics_filter.is_hallucination_text(str(cleaned.get("text") or "")):
+            texts = [str(cleaned.get("text") or "")]
+        for text in texts:
+            text = " ".join(text.replace("[", " ").replace("]", " ").split())
+            if text and words_of(text):
+                lines.append(text)
+    return lines, dropped
+
+
+def words_first_lyrics(lines: List[str], lyrics: str) -> str:
+    """The lyrics sent with the section's own words first: a `[verse]` of the lines heard, then the job's lyrics."""
+    return "[verse]\n" + "\n".join(lines) + "\n\n" + lyrics
+
+
+def _write_mono(source: Path, start: int, end: Optional[int], pieces: List[Tuple[Path, float, Optional[float]]]) -> List[float]:
+    """Each `(dest, from_s, to_s)` of the WAV at `source[start:end]` as a mono 24-bit WAV; their seconds. Blocking."""
+    from . import region_edit as re_
+    pcm = re_.read_pcm(source, start, end)
+    out: List[float] = []
+    for dest, a_s, b_s in pieces:
+        a = max(0, min(pcm.frames, int(round(a_s * pcm.rate))))
+        b = pcm.frames if b_s is None else max(a, min(pcm.frames, int(round(b_s * pcm.rate))))
+        mono = pcm.data[a:b].mean(axis=1, keepdims=True)
+        re_.write_wav_s24(dest, [mono], rate=pcm.rate, channels=1)
+        out.append((b - a) / pcm.rate)
+    return out
+
+
+def _unlink(paths: List[Path]) -> None:
+    for p in paths:
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("music: could not remove %s", p, exc_info=True)
+
+
+def _transcription_of(results: List[Any]) -> Optional[Dict[str, Any]]:
+    for r in results:
+        if isinstance(r, Mapping):
+            return {"provider": r.get("provider"), "model": r.get("model"), "language": r.get("language")}
+    return None
+
+
+def _failures_of(results: Optional[List[Any]]) -> List[str]:
+    return [f"{type(r).__name__}: {getattr(r, 'message', None) or r}"[:300] for r in results or []
+            if isinstance(r, BaseException)]
+
+
+async def _section_words(runner: Any, job: dict, prepared: _Prepared, engine: Any) -> Tuple[Optional[str], Dict[str, Any]]:
+    """The lyrics a same-style job sends with the section's own words first, or None to send its lyrics as they are;
+    and the take's `song.section_words`. Whisper hears the section once per job (payload `section_words.result.json`,
+    read again by a resumed job); no words heard, no Whisper, or a failure: the lyrics go as they are, said why."""
+    job_id, params = job["id"], job["params"]
+    if not section_words_first_of(params):
+        return None, {"status": "off", "reason": "section_words_first is off: the lyrics are sent as they are"}
+    if not lyric_words(params.get("lyrics")):
+        return None, {"status": "skipped", "reason": "the job has no lyrics to put the section's words before"}
+    have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
+    if SECTION_WORDS_PAYLOAD in have:
+        try:
+            doc = json.loads((await runner._call(runner.store.read_payload, job_id, SECTION_WORDS_PAYLOAD))
+                             .decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            doc = {"status": "failed", "reason": "the stored section words are not JSON", "lines": []}
+    else:
+        doc = await _hear_section(runner, job_id, params, prepared, engine)
+        body = json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8")
+        await runner._call(runner.store.write_payload, job_id, SECTION_WORDS_PAYLOAD, body, endpoint=None)
+    lines = [str(x) for x in doc.get("lines") or [] if isinstance(x, str) and x.strip()]
+    said = {k: doc[k] for k in ("status", "reason", "windows_s", "dropped", "transcription") if k in doc}
+    said["payload"] = SECTION_WORDS_PAYLOAD
+    if doc.get("status") != "done" or not lines:
+        said["status"] = doc.get("status") if doc.get("status") != "done" else "none_heard"
+        said.setdefault("reason", "Whisper heard no words in the section")
+        said["reason"] = f"{said['reason']}; the lyrics are sent as they are"
+        return None, said
+    said["lines"] = len(lines)
+    return words_first_lyrics(lines, lyrics_text(params) or ""), said
+
+
+async def _hear_section(runner: Any, job_id: str, params: Mapping[str, Any], prepared: _Prepared,
+                        engine: Any) -> Dict[str, Any]:
+    """Whisper on the section in windows (`section_windows`): the payload `section_words.result.json`."""
+    if prepared.source_wav is None or getattr(runner, "_transcribe", None) is None:
+        return {"status": "skipped", "lines": [], "reason": "this DPC has no local Whisper to hear the section"}
+    sec = params["source_section"]
+    start_s = float(sec["start_s"])
+    windows = section_windows(section_s_of(params))
+    out_dir = runner.generated_root / job_id
+    paths = [out_dir / f"section.w{i + 1}.heard.wav.part" for i in range(len(windows))]
+    try:
+        await asyncio.to_thread(_write_mono, prepared.source_wav, 0, None,
+                                [(p, start_s + a, start_s + b) for p, (a, b) in zip(paths, windows)])
+        results = await runner._transcribe_in_the_jobs_use(job_id, engine, paths)
+    except (OSError, ValueError) as exc:
+        return {"status": "failed", "lines": [], "reason": f"the section could not be written for Whisper: {exc}"[:300]}
+    finally:
+        await asyncio.to_thread(_unlink, paths)
+    if results is None:
+        return {"status": "skipped", "lines": [], "reason": "this DPC has no local Whisper to hear the section"}
+    lines, dropped = section_lines(results)
+    doc: Dict[str, Any] = {"status": "done", "lines": lines, "dropped": dropped,
+                           "windows_s": [[round(start_s + a, 3), round(start_s + b, 3)] for a, b in windows],
+                           "texts": [str(r.get("text") or "").strip() if isinstance(r, Mapping) else None
+                                     for r in results],
+                           "by": f"DPC's local Whisper, windows of at most {SECTION_WINDOW_MAX_S:g} s, the subtitle "
+                                 "credits and sign-offs dropped (lyrics_filter)"}
+    transcription = _transcription_of(results)
+    if transcription:
+        doc["transcription"] = transcription
+    failures = _failures_of(results)
+    if failures:
+        doc["failures"] = failures
+        if len(failures) == len(results):
+            doc["status"] = "failed"
+            doc["reason"] = f"Whisper failed on the section: {failures[0]}"
+    if doc["status"] == "done" and not lines:
+        doc["reason"] = "Whisper heard no words in the section"
+    return doc
+
+
+async def hear_takes(runner: Any, job_id: str, engine: Any, items: List[Tuple[int, Path, int, int]]) -> None:
+    """Each take of a same-style job heard by Whisper after its section, before it is stored: its cut at our first line
+    (`measured_cut`, into `dress.cuts`) and the share of our words heard after the cut (`lyrics_heard_entry`, into
+    `dress.heard`). Without Whisper, or when a take cannot be heard, the take is cut at the section's length and its
+    share is not measured, said why."""
+    dress = runner._song_dress.get(job_id)
+    if dress is None:
+        return
+    params = dress.params
+    section_s = float(dress.prompt_cut_s or 0.0)
+    lyric = lyric_words(params.get("lyrics"))
+    opening = opening_words(params.get("lyrics"))
+    language = vocal_language.of_text(lyrics_text(params) or "")
+    out_dir = runner.generated_root / job_id
+    paths = [out_dir / f"take.v{variant}.heard.wav.part" for variant, *_ in items]
+    lengths: List[Optional[float]] = []
+    try:
+        for (variant, multipart, start, end), path in zip(items, paths):
+            try:
+                lengths.append((await asyncio.to_thread(_write_mono, multipart, start, end,
+                                                        [(path, section_s, None)]))[0])
+            except (OSError, ValueError) as exc:
+                logger.warning("music: take %s of job %s could not be written for Whisper: %s", variant, job_id, exc)
+                lengths.append(None)
+        heard = [p for p, n in zip(paths, lengths) if n is not None]
+        results = await runner._transcribe_in_the_jobs_use(job_id, engine, heard, language) if heard else []
+    finally:
+        await asyncio.to_thread(_unlink, paths)
+    answers = iter(results or [])
+    for (variant, *_rest), new_s in zip(items, lengths):
+        result = next(answers, None) if new_s is not None and results is not None else None
+        if not isinstance(result, Mapping):
+            why = ("this DPC has no local Whisper" if results is None else
+                   "the take could not be written for Whisper" if new_s is None else
+                   f"Whisper failed on the take: {_failures_of([result])[0] if result is not None else 'no answer'}")
+            dress.cuts[variant] = {"cut": True, "section_s": section_s, "cut_s": section_s, "fell_back": True,
+                                   "fade_in_ms": PROMPT_CUT_FADE_MS, "at": f"the section's length: {why}"}
+            dress.heard[variant] = lyrics_heard_not_measured(why)
+            continue
+        words, dropped = heard_words(result)
+        cut = measured_cut(section_s, float(new_s), words, opening)
+        if dropped:
+            cut["segments_dropped"] = dropped
+        if language:
+            cut["language"] = language
+        dress.cuts[variant] = cut
+        dress.heard[variant] = lyrics_heard_entry(words, lyric, float(cut["from_s"]),
+                                                  {"provider": result.get("provider"), "model": result.get("model")})
+
+
+async def record_heard(runner: Any, job_id: str) -> None:
+    """Each stored take's QC `lyrics_heard` (`dress.heard`), the job's takes then ranked by it (`qc.rank_takes`). A QC
+    that cannot be written is logged; the take stays."""
+    dress = runner._song_dress.get(job_id)
+    if dress is None or not dress.heard:
+        return
+    job = await runner._get(job_id)
+    takes = await runner._call(runner.store.list_takes, job_id)
+    for take in takes:
+        entry = dress.heard.get(take.get("variant"))
+        if entry is None:
+            continue
+        try:
+            record = qc_.assemble(take, job, lyrics_heard=entry)
+            await runner._call(runner.store.set_take_qc, take["id"], record)
+        except Exception:
+            logger.warning("music: the words heard in take %s of job %s were not recorded", take.get("id"), job_id,
+                           exc_info=True)
+    runner._emit(await runner._get(job_id))

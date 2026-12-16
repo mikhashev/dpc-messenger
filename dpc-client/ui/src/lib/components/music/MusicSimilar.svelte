@@ -32,6 +32,8 @@
     KEEP_LABELS,
     REFERENCE_NOTE,
     SECTION,
+    SECTION_WORDS_FIRST_LABEL,
+    SECTION_WORDS_FIRST_NOTE,
     YUE2_COVER_CAVEATS,
     YUE2_SAME_STYLE_NOTE,
     applyDescription,
@@ -231,7 +233,13 @@
                            : `Select ${SECTION.min}–${SECTION.max} s on the waveform to use it`}>Use selection</button>
       {/if}
     </div>
-    {#if yue2Same}<p class="muted tiny">{YUE2_SAME_STYLE_NOTE}</p>{/if}
+    {#if yue2Same}
+      <p class="muted tiny">{YUE2_SAME_STYLE_NOTE}</p>
+      <label class="words-first" title={SECTION_WORDS_FIRST_NOTE}>
+        <input type="checkbox" bind:checked={form.sectionWordsFirst} />
+        <span class="small">{SECTION_WORDS_FIRST_LABEL}</span>
+      </label>
+    {/if}
     <div class="form-row">
       <button type="button" class="small-btn" onclick={describe} disabled={describing || !describer.ok}
         title={describer.ok ? `Ask ${describer.alias} to describe this track and fill the fields` : describer.reason}>
@@ -412,6 +420,7 @@
   .switch button.on { background: #1f3a5f; color: #ffffff; }
   .keep { display: flex; flex-direction: column; gap: 4px; border: 0; padding: 0; margin: 0; }
   .keep-row { display: grid; grid-template-columns: auto 140px minmax(0, 1fr); align-items: center; gap: 8px; }
+  .words-first { display: flex; align-items: center; gap: 8px; }
   .keep-name { white-space: nowrap; }
   .form-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
   .field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }

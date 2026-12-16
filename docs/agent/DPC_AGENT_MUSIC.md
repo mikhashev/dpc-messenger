@@ -94,7 +94,7 @@ missing; do not propose a job for that engine (see "Errors").
 |---|---|---|
 | `generate_from_text` | A new song | `style` (required), `lyrics` (with `[verse]` / `[chorus]` tags; `null` for an instrumental), `variants` 1-4, `duration_s`, `engine`, `seed`, `vocal_language`; on `yue2` also `backbone`, `cot`, `adapters` (below) |
 | `edit` | Takes that change one region of a library track | `track_id`, `action`, `region` {`t_start`, `t_end`} in seconds, `text` (what is wrong there) |
-| `generate_similar` | A new song in the style of a library track | `track_id`, `caption`, `keep`, `lyrics_mode` |
+| `generate_similar` | A new song in the style of a library track | `track_id`, `caption`, `keep`, `lyrics_mode`; on `yue2` also `source_section`, `keep_from_source`, `section_words_first` (true by default: the words Whisper hears in the section are sung before the lyrics; each take is cut where the lyrics' first line begins and the takes are ranked by how many of their words are heard) |
 | `cover` | Same melody, new arrangement | `track_id`, `caption` (the target style, required), `lyrics_mode` |
 | `generate_from_lyrics` | A new song from a track's lyrics | `track_id`, `caption` |
 

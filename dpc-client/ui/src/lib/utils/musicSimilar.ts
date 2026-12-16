@@ -46,9 +46,14 @@ export const REFERENCE_NOTE =
     "The source's audio goes to acestep.cpp as a timbre reference; whether it steers the style beyond timbre is not verified.";
 /** Same style on yue2.cpp (core similar.py `_same_style_on_yue2`): what goes in and what is not known. */
 export const YUE2_SAME_STYLE_NOTE =
-    "YuE2 opens on the chosen section of this track's own audio codes and writes on from it; the section is cut off " +
-    "each take, so Duration is the new part. Whether the track's sound carries into the new part is not verified " +
-    "(unverified).";
+    "YuE2 opens on the chosen section of this track's own audio codes and writes on from it; each take is cut where " +
+    "the lyrics' first line begins (else at the section's end), so Duration is the new part. Whether the track's " +
+    "sound carries into the new part is not verified (unverified).";
+/** The `section_words_first` checkbox of same style on yue2 (core similar.py, Mike's call 2026-12-17). */
+export const SECTION_WORDS_FIRST_LABEL = "Put the section's own words first";
+export const SECTION_WORDS_FIRST_NOTE =
+    "Whisper hears the words sung in the opening section and puts them before your lyrics, so the take sings them " +
+    "there and then your lines; off, your lyrics are sent as they are. Needs a local Whisper provider.";
 export const DESCRIBE_NOTE =
     'Leave the style empty, or a checked Keep value empty, and the describer fills it from the track; what you type wins.';
 /** The Keep attributes the describer can fill (core job_schemas.KEEP_FROM_SOURCE_KEYS); it does not hear structure. */
@@ -82,6 +87,9 @@ export interface SimilarForm {
     /** Same style on yue2: the opening section of the source, in seconds (text fields). */
     sectionStart: string;
     sectionEnd: string;
+    /** Same style on yue2: the job's `section_words_first`, on by default (core similar.py): Whisper's words of the
+     *  opening section go first in the lyrics sent, so the take sings them there and then the job's own lines. */
+    sectionWordsFirst: boolean;
     coverScore: CoverScore;
     coverLyrics: 'reuse' | 'none';
     coverStrength: number;
@@ -102,7 +110,7 @@ export function emptySimilarForm(source: SongSource, mode: SongMode = 'same_styl
     return {
         mode, title: '', source, keep: { ...KEEP_DEFAULT }, keepValues, caption: '', captionEdited: false, lyricsMode: 'none',
         lyricsTheme: '', reference: 'description', engine: 'yue2', engineChosen: false, coverScore: 'melody',
-        coverLyrics: 'reuse', coverStrength: 1, sectionStart: '0', sectionEnd: String(end),
+        coverLyrics: 'reuse', coverStrength: 1, sectionStart: '0', sectionEnd: String(end), sectionWordsFirst: true,
         variants: 2, durationS: String(Math.min(Math.max(d, DURATION.acestep.min), DURATION.acestep.max)),
         vocalLanguage: '',
     };
@@ -284,6 +292,7 @@ export function validateSimilarForm(form: SimilarForm): SimilarValidation {
             params.source_section = { start_s: a, end_s: b };
             sectionS = b - a;
         }
+        params.section_words_first = form.sectionWordsFirst !== false;
     }
     // A cover is as long as its source on both engines: it sends no duration. Same style on yue2: the new part.
     if (form.mode !== 'cover') {
@@ -334,6 +343,7 @@ export function buildSimilarRequest(form: SimilarForm, params: Record<string, un
     if (params.keep !== undefined) payloadForm.keep = params.keep;
     if (params.keep_from_source !== undefined) payloadForm.keep_from_source = params.keep_from_source;
     if (params.source_section !== undefined) payloadForm.source_section = params.source_section;
+    if (params.section_words_first !== undefined) payloadForm.section_words_first = params.section_words_first;
     if (params.reference !== undefined) payloadForm.reference = params.reference;
     if (params.cot !== undefined) payloadForm.cot = params.cot;
     if (params.vocal_only !== undefined) payloadForm.vocal_only = params.vocal_only;

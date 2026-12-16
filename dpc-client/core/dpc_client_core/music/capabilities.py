@@ -545,7 +545,9 @@ class MusicCapabilities:
                            "section_s": {"min": js.SIMILAR_SECTION_MIN_S, "max": js.SIMILAR_SECTION_MAX_S,
                                          "default": js.SIMILAR_SECTION_DEFAULT_S},
                            "max_total_s": js.SIMILAR_YUE2_MAX_TOTAL_S,
-                           "keep_from_source": list(js.KEEP_FROM_SOURCE_KEYS)},
+                           "keep_from_source": list(js.KEEP_FROM_SOURCE_KEYS),
+                           # yue2 only: the words Whisper hears in the section sung before the lyrics (similar.py)
+                           "section_words_first_default": js.SECTION_WORDS_FIRST_DEFAULT},
             # The describer (`describe.py`): it describes the source, never ranks a take.
             "describe": self.describer_status(),
             # A web track's audio (a cover, an audio reference): the streaming integration (music/web_sources.py).
