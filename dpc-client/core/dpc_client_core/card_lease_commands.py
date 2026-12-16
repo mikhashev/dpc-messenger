@@ -13,7 +13,18 @@ stops: the file CC reads, `<dpc home>/state/card_lease.json`, and the push to th
 import logging
 from typing import Any, Dict, Optional
 
+from .local_api import slow_command
+
 logger = logging.getLogger(__name__)
+
+
+def _comfyui_waiting_jobs() -> list:
+    """DPC's ComfyUI jobs not yet handed to ComfyUI (`waiting_jobs_view`); none when no ComfyUI
+    job was ever queued, without making the coordinator."""
+    from .managers import comfyui_card
+
+    coordinator = comfyui_card._coordinator
+    return coordinator.waiting_jobs_view() if coordinator is not None else []
 
 
 class CardLeaseCommandsMixin:
@@ -23,11 +34,13 @@ class CardLeaseCommandsMixin:
 
     async def get_card_lease_status(self) -> Dict[str, Any]:
         """Who holds the GPU card, who waits for it in order, and the last few grants and releases:
-        `card_lease.queue_snapshot()` with `status: "success"`. Read-only; it waits for nothing."""
+        `card_lease.queue_snapshot()` with `status: "success"`, and `comfyui_waiting`, DPC's ComfyUI
+        jobs not yet handed to ComfyUI. Read-only; it waits for nothing."""
         from .managers import card_lease
 
         try:
-            return {"status": "success", **card_lease.queue_snapshot()}
+            return {"status": "success", **card_lease.queue_snapshot(),
+                    "comfyui_waiting": _comfyui_waiting_jobs()}
         except Exception as exc:
             logger.error("get_card_lease_status failed: %s", exc, exc_info=True)
             return {"status": "error", "message": f"The card queue could not be read: {exc}"}
@@ -52,6 +65,29 @@ class CardLeaseCommandsMixin:
         except Exception as exc:
             logger.error("take_out_of_card_queue failed: %s", exc, exc_info=True)
             return {"status": "error", "message": f"Could not take waiter out of card queue: {exc}"}
+
+    @slow_command
+    async def cancel_comfyui_job(self, job_id: str = "", all_queued: bool = False) -> Dict[str, Any]:
+        """The owner's Cancel of DPC's ComfyUI job `job_id`, or of every job not yet handed to
+        ComfyUI (`all_queued`), from the Agent map's card queue (`cancelled_by: owner`). A job
+        already in ComfyUI is left running and answered `in_comfyui`: Stop ComfyUI, with its
+        confirmation, stops a render (Mike, team chat 361)."""
+        from .managers.comfyui_card import get_comfyui_coordinator
+
+        if isinstance(all_queued, str):
+            all_queued = all_queued.strip().lower() in ("true", "1", "yes")
+        if not isinstance(all_queued, bool):
+            return {"status": "error", "message": "all_queued must be true or false"}
+        job_id = job_id.strip() if isinstance(job_id, str) else ""
+        if not job_id and not all_queued:
+            return {"status": "error", "message": "job_id or all_queued required"}
+        try:
+            result = await get_comfyui_coordinator().cancel_jobs(
+                "owner", [job_id] if job_id else [], all_queued=all_queued, queued_only=True)
+        except Exception as exc:
+            logger.error("cancel_comfyui_job failed: %s", exc, exc_info=True)
+            return {"status": "error", "message": f"Could not cancel the ComfyUI job: {exc}"}
+        return {"status": "success", **result, "comfyui_waiting": _comfyui_waiting_jobs()}
 
     def _start_card_lease_state(self) -> None:
         """Begin writing the queue file and pushing the queue to the UI, on the running loop. A

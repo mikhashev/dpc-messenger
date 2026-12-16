@@ -2,7 +2,12 @@ import { describe, it, expect } from 'vitest';
 import { get } from 'svelte/store';
 import {
     CARD_STALE_AFTER_MS,
+    COMFYUI_HOLDER,
     cardLeaseView,
+    comfyuiCancelRefusal,
+    comfyuiWaitingLines,
+    comfyuiWaitingOf,
+    type ComfyUIWaitingJob,
     cardStaleWords,
     cardWaitNote,
     clockOfSeconds,
@@ -15,7 +20,14 @@ import {
 } from './cardLease';
 import { buildAgentMap } from './agentMap';
 import { applyTurnSnapshot, type AgentTurnStates } from './agentTurnNotice';
-import { cardLease, cardLeaseFreshAt, forgetCardLease, onCardLeaseUpdated } from '../services/cardLease';
+import {
+    cardLease,
+    cardLeaseFreshAt,
+    comfyuiWaiting,
+    forgetCardLease,
+    onCardLeaseUpdated,
+    onComfyUIWaiting,
+} from '../services/cardLease';
 import mapSrc from '../components/AgentMap.svelte?raw';
 import coreSrc from '../coreService.ts?raw';
 
@@ -416,4 +428,90 @@ describe('ComfyUI holder stop warning and force option', () => {
         expect(mapSrc).toContain("h.kind === 'external' ? { alias: h.client, force: h.busy } : { alias: h.client }");
         expect(mapSrc).toContain('{h.warnText}');
     });
+});
+
+describe("DPC's queued ComfyUI jobs under the ComfyUI holder row", () => {
+    function job(over: Partial<ComfyUIWaitingJob> = {}): ComfyUIWaitingJob {
+        return {
+            position: 1, job_id: 'comfy_aaaaaaaaaaaa', workflow_label: 'v4_S4.json', agent_id: 'agent_forge',
+            conversation_id: 'group-1', state_reason: 'waiting for the card: ComfyUI hold it', created_at: NOW_S - 125,
+            ...over,
+        };
+    }
+    const agentName = (id: string) => (id === 'agent_forge' ? 'Forge' : id);
+    const chatName = (id: string) => (id === 'group-1' ? 'AI Studio' : id);
+
+    it('names a job by its workflow label, keeps its id, says for whom, where, since when and why', () => {
+        const [line] = comfyuiWaitingLines([job()], NOW, agentName, chatName);
+        expect(line).toMatchObject({
+            jobId: 'comfy_aaaaaaaaaaaa', position: 1, name: 'v4_S4.json',
+            purpose: 'comfy_aaaaaaaaaaaa · for Forge · in AI Studio',
+            waited: 'queued 2 min 5 s', note: 'waiting for the card: ComfyUI hold it',
+        });
+    });
+
+    it('falls back to the job id with no label, and says nothing it does not know', () => {
+        for (const label of ['', '   ']) {
+            const [line] = comfyuiWaitingLines(
+                [job({ workflow_label: label, agent_id: null, conversation_id: null, state_reason: null })], NOW);
+            expect(line.name).toBe('comfy_aaaaaaaaaaaa');
+            expect(line.purpose).toBe('');
+            expect(line.note).toBe('');
+        }
+        const [noTime] = comfyuiWaitingLines([job({ created_at: Number.NaN })], NOW);
+        expect(noTime.waited).toBe('');
+        expect(comfyuiWaitingLines(null, NOW)).toEqual([]);
+    });
+
+    it('keys two rows of one id apart and keeps the order sent', () => {
+        const lines = comfyuiWaitingLines([job({ position: 1 }), job({ position: 2, job_id: 'comfy_bbbbbbbbbbbb' })], NOW);
+        expect(lines.map((l) => l.position)).toEqual([1, 2]);
+        expect(new Set(lines.map((l) => l.key)).size).toBe(2);
+    });
+
+    it('takes the list from a read or a cancel answer and never from a pushed snapshot', () => {
+        forgetCardLease();
+        expect(comfyuiWaitingOf(snap())).toBeNull();
+        expect(comfyuiWaitingOf({ comfyui_waiting: [job(), { nope: 1 }, null] })).toEqual([job()]);
+        onCardLeaseUpdated({ status: 'success', ...snap({ updated_at: 10 }), comfyui_waiting: [job()] }, NOW);
+        expect(get(comfyuiWaiting)).toEqual([job()]);
+        onCardLeaseUpdated(snap({ updated_at: 20 }), NOW);
+        expect(get(comfyuiWaiting)).toEqual([job()]);
+        onComfyUIWaiting({ status: 'success', cancelled: [{ job_id: 'comfy_aaaaaaaaaaaa' }], comfyui_waiting: [] });
+        expect(get(comfyuiWaiting)).toEqual([]);
+        onComfyUIWaiting({ status: 'error', message: 'down' });
+        expect(get(comfyuiWaiting)).toEqual([]);
+        forgetCardLease();
+    });
+
+    it('says which jobs a cancel did not take out, and why', () => {
+        expect(comfyuiCancelRefusal({ status: 'success', cancelled: [{ job_id: 'x' }], not_cancelled: [] })).toBe('');
+        expect(comfyuiCancelRefusal(null)).toBe('');
+        expect(comfyuiCancelRefusal({ not_cancelled: [
+            { job_id: 'comfy_a', reason: 'finished' },
+            { job_id: 'comfy_b', reason: 'cannot_stop', message: 'ComfyUI 0.3.50 is too old' },
+        ] })).toBe('comfy_a was not cancelled: it had already finished. comfy_b was not cancelled: ComfyUI 0.3.50 is too old.');
+    });
+
+    it('wires AgentMap.svelte: the list under the ComfyUI holder, a Cancel per job, Cancel all queued armed first', () => {
+        expect(COMFYUI_HOLDER).toBe('external:comfyui-local');
+        expect(mapSrc).toContain("sendCommand('cancel_comfyui_job', line ? { job_id: line.jobId } : { all_queued: true })");
+        expect(mapSrc).toContain('{#if h.client === COMFYUI_HOLDER && comfyWaiting.length > 0}');
+        expect(mapSrc).toContain('{#if !comfyUnderHolder && comfyWaiting.length > 0}');
+        expect(mapSrc).toContain('Cancel all queued');
+        expect(mapSrc).toContain('Confirm Cancel all queued');
+        expect(mapSrc).toContain("logAction(line ? 'card_comfyui_cancel' : 'card_comfyui_cancel_all'");
+        expect(mapSrc).toContain("logAction('card_comfyui_cancel_all', COMFYUI_HOLDER, event, 'arm')");
+        expect(mapSrc).toContain('onComfyUIWaiting(r)');
+        expect(mapSrc.indexOf('{#snippet comfyQueue()}')).toBeLessThan(mapSrc.indexOf('class="card-block"'));
+    });
+});
+
+describe('an armed "Cancel all queued" (Anti\'s review)', () => {
+  it('is disarmed when the list empties or the map closes, so a later list needs two presses again', () => {
+    const effect = mapSrc.match(/\$effect\(\(\) => \{\s*if \(([^)]*\)?[^)]*)\) comfyCancelAllArmed = false;/);
+    expect(effect, 'the disarming effect is in AgentMap.svelte').not.toBeNull();
+    expect(effect![1]).toContain('!active');
+    expect(effect![1]).toContain('comfyWaiting.length === 0');
+  });
 });

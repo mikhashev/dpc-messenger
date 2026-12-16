@@ -24,7 +24,7 @@ FLAGGED = {
     "music_list_takes", "music_list_library", "music_get_lyrics", "music_describe_track",
     "music_playlist_add", "music_inspect_track", "music_get_lineage",
     "comfyui_submit", "comfyui_check", "comfyui_wait", "comfyui_capabilities",
-    "comfyui_progress", "comfyui_convert", "comfyui_diagnose",
+    "comfyui_progress", "comfyui_convert", "comfyui_diagnose", "comfyui_cancel_job",
     "chat_post_file",
     "execute_skill", "import_skill_from_agent", "register_task_type", "unregister_task_type",
     "describe_image", "transcribe_audio_file",

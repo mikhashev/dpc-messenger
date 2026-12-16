@@ -53,7 +53,9 @@ async def test_it_answers_the_snapshot_with_a_success_status(tmp_path):
     held = await svc.get_card_lease_status()
 
     assert held["holder"]["client"] == "whisper:turbo" and held["free"] is False
-    assert {k: v for k, v in held.items() if k not in ("status", "updated_at", "updated_at_iso")} == {
+    assert isinstance(held["comfyui_waiting"], list)
+    assert {k: v for k, v in held.items()
+            if k not in ("status", "updated_at", "updated_at_iso", "comfyui_waiting")} == {
         k: v for k, v in card_lease.queue_snapshot().items() if k not in ("updated_at", "updated_at_iso")}
     json.dumps(held)
 

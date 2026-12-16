@@ -5,18 +5,35 @@
 // says the block is stale when none came for a while (follow-up 14, Zcode #176).
 
 import { writable } from 'svelte/store';
-import { isCardLeaseSnapshot, newerSnapshot, type CardLeaseSnapshot } from '../utils/cardLease';
+import {
+    comfyuiWaitingOf,
+    isCardLeaseSnapshot,
+    newerSnapshot,
+    type CardLeaseSnapshot,
+    type ComfyUIWaitingJob,
+} from '../utils/cardLease';
 
 export const cardLease = writable<CardLeaseSnapshot | null>(null);
 export const cardLeaseFreshAt = writable<number | null>(null);
+/** DPC's ComfyUI jobs not yet handed to ComfyUI: only reads and cancels carry the list, so a
+ *  pushed snapshot leaves it as it is. */
+export const comfyuiWaiting = writable<ComfyUIWaitingJob[]>([]);
 
 export function onCardLeaseUpdated(payload: unknown, nowMs: number = Date.now()): void {
     cardLease.update((current) => newerSnapshot(current, payload));
     if (isCardLeaseSnapshot(payload)) cardLeaseFreshAt.set(nowMs);
+    onComfyUIWaiting(payload);
+}
+
+/** Take the `comfyui_waiting` list of a read or of a cancel's answer; anything else changes nothing. */
+export function onComfyUIWaiting(payload: unknown): void {
+    const list = comfyuiWaitingOf(payload);
+    if (list !== null) comfyuiWaiting.set(list);
 }
 
 /** After a reconnect the events in between are lost: the next read seeds again. */
 export function forgetCardLease(): void {
     cardLease.set(null);
     cardLeaseFreshAt.set(null);
+    comfyuiWaiting.set([]);
 }

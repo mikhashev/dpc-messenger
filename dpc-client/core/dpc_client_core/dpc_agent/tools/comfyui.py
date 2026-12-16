@@ -1007,21 +1007,49 @@ def cancel_comfyui_jobs_of_stopped_turn(ctx: Optional[ToolContext], turn_id: str
 
 def _owner_stop_tool_message(job: Any) -> str:
     """Tool answer matching the owner-stop wake prompt so waiting calls do not auto-resubmit."""
+    from ...managers.comfyui_card import owner_cancel_words
+
     jid = getattr(job, "job_id", "") or ""
     suffix = f"; job_id={jid}" if jid else ""
     return (
-        f"Cancelled by the owner (Stop ComfyUI{suffix}). "
+        f"Cancelled by the owner ({owner_cancel_words(getattr(job, 'error', None))}{suffix}). "
         "The owner stopped this ComfyUI render from DPC. Do not re-submit it automatically; "
         "report the stop to the user."
     )
 
 
-def _is_owner_stopped_job(job: Any) -> bool:
+def _agent_cancel_tool_message(job: Any) -> str:
+    jid = getattr(job, "job_id", "") or ""
+    return f"Cancelled by you (comfyui_cancel_job; job_id={jid})."
+
+
+def _is_stopped_from_dpc(job: Any) -> bool:
+    """Whether the owner or the job's agent asked DPC to stop `job`."""
     return job is not None and (
-        getattr(job, "cancelled_by", None) == "owner"
+        getattr(job, "cancelled_by", None) in ("owner", "agent")
         or bool(getattr(job, "_owner_stop_requested", False))
         or bool(getattr(job, "_owner_stop_sent", False))
     )
+
+
+def _cancel_all_flag(value: Any) -> bool:
+    """`all_queued` as the model may send it: a bool, or "true" / "1" / "yes"."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return value is True
+
+
+def _end_stopped_from_dpc(job: Any, may_write: bool) -> str:
+    """The answer for a job DPC was asked to stop and that ComfyUI ended; `may_write` (the
+    caller owns the job) records the end if the coordinator has not yet."""
+    from ...managers.comfyui_card import _mark_cancelled_from_dpc
+
+    if may_write and getattr(job, "state", None) in _UNFINISHED_STATES:
+        _mark_cancelled_from_dpc(job)
+    # Before the coordinator records the end, the stop's asker says who (Anti's review).
+    if (getattr(job, "cancelled_by", None) or getattr(job, "_stop_requested_by", None)) == "agent":
+        return _agent_cancel_tool_message(job)
+    return _owner_stop_tool_message(job)
 
 
 def _terminal_job_message(job: Any) -> Optional[str]:
@@ -1037,6 +1065,8 @@ def _terminal_job_message(job: Any) -> Optional[str]:
     if state == "cancelled":
         if getattr(job, "cancelled_by", None) == "owner":
             return _owner_stop_tool_message(job)
+        if getattr(job, "cancelled_by", None) == "agent":
+            return _agent_cancel_tool_message(job)
         return f"Cancelled: {getattr(job, 'error', None) or 'cancelled before execution.'}"
     return None
 
@@ -1079,8 +1109,9 @@ def _gated_file(ctx: ToolContext, path: str, write: bool) -> pathlib.Path:
 # ComfyUI queue, history and server log are not shown, whoever asks and whatever the chat's
 # audience mark says. A job started in this chat stays checkable by its id.
 _ROOM_CLOSED_TOOLS = frozenset({"comfyui_check", "comfyui_wait", "comfyui_capabilities",
-                                "comfyui_diagnose"})
-_ROOM_OWN_JOB_TOOLS = frozenset({"comfyui_check", "comfyui_wait", "comfyui_diagnose"})
+                                "comfyui_diagnose", "comfyui_cancel_job"})
+_ROOM_OWN_JOB_TOOLS = frozenset({"comfyui_check", "comfyui_wait", "comfyui_diagnose",
+                                 "comfyui_cancel_job"})
 
 
 def _job_of_this_chat(ctx: ToolContext, prompt_id: str, api_url: str) -> bool:
@@ -1107,9 +1138,10 @@ def _room_refusal(ctx: ToolContext, tool: str, prompt_id: str = "",
     if tool in _ROOM_OWN_JOB_TOOLS and _job_of_this_chat(ctx, prompt_id, api_url):
         return None
     log.info("%s refused: a node that is not the owner's is in this room", tool)
+    verb = "cancelled" if tool == "comfyui_cancel_job" else "checked"
     return (f"⚠️ {tool} was not run: another person's node is in this chat, and the owner's "
             f"ComfyUI queue, history and server log are not shown here, whoever asks. A job "
-            f"started in this chat can be checked by its id.")
+            f"started in this chat can be {verb} by its id.")
 
 
 async def _is_prompt_in_queue(client: httpx.AsyncClient, api_url: str, prompt_id: str) -> Optional[bool]:
@@ -1740,16 +1772,11 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
                                 isinstance(m, list) and m and m[0] == "execution_interrupted"
                                 for m in msgs
                             )
-                            if interrupted and _is_owner_stopped_job(job):
-                                if is_owner and getattr(job, "state", None) in _UNFINISHED_STATES:
-                                    job.state = "cancelled"
-                                    job.cancelled_by = "owner"
-                                    job.external_cancel = False
-                                    job.error = "Cancelled by the owner (Stop ComfyUI)."
-                                    job.finished_at = time.time()
+                            if interrupted and _is_stopped_from_dpc(job):
+                                answer = _end_stopped_from_dpc(job, is_owner)
                                 if coordinator is not None and job is not None and is_owner:
                                     coordinator.mark_job_observed(job.job_id, **owner_kw)
-                                return _owner_stop_tool_message(job)
+                                return answer
                             if coordinator is not None and job is not None and is_owner:
                                 coordinator.mark_job_observed(job.job_id, **owner_kw)
                             return f"Error: workflow failed: {msgs}"
@@ -1769,16 +1796,11 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
                     else:
                         in_queue = await _is_prompt_in_queue(client, api_url, resolved_id)
                         if in_queue is False:
-                            if _is_owner_stopped_job(job):
-                                if is_owner and getattr(job, "state", None) in _UNFINISHED_STATES:
-                                    job.state = "cancelled"
-                                    job.cancelled_by = "owner"
-                                    job.external_cancel = False
-                                    job.error = "Cancelled by the owner (Stop ComfyUI)."
-                                    job.finished_at = time.time()
+                            if _is_stopped_from_dpc(job):
+                                answer = _end_stopped_from_dpc(job, is_owner)
                                 if coordinator is not None and job is not None and is_owner:
                                     coordinator.mark_job_observed(job.job_id, **owner_kw)
-                                return _owner_stop_tool_message(job)
+                                return answer
                             if (
                                 is_owner
                                 and job is not None
@@ -1816,6 +1838,98 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
 
     future = asyncio.run_coroutine_threadsafe(_wait(), loop)
     return future.result(timeout=timeout + 10)
+
+
+_CANCEL_REFUSED_WORDS = {
+    "empty_id": "no id was given",
+    "unknown": ("no job of yours in this chat has this id (only jobs you queued through DPC in "
+                "this chat can be cancelled)"),
+    "not_yours": ("no job of yours in this chat has this id (only jobs you queued through DPC in "
+                  "this chat can be cancelled)"),
+}
+
+
+def _cancel_answer(result: Dict[str, Any], terminal_words: Dict[str, str], all_queued: bool) -> str:
+    """The tool's answer from `ComfyUICardCoordinator.cancel_jobs`: what was cancelled, what not, why."""
+    from ...managers.comfyui_card import CANCEL_RUNNING_WAIT_S
+
+    done = result.get("cancelled") or []
+    refused = result.get("not_cancelled") or []
+    lines: List[str] = []
+    if done:
+        lines.append(f"Cancelled {len(done)} job(s): "
+                     + ", ".join(f"{r['job_id']} (was {r.get('was')})" for r in done)
+                     + ". You get no wake for them; do not re-submit unless the person asks.")
+    elif all_queued and not refused:
+        lines.append("Nothing to cancel: none of your jobs in this chat is still queued in DPC.")
+    if refused:
+        lines.append("Not cancelled:")
+    for r in refused:
+        jid = r.get("job_id") or "(none)"
+        reason = r.get("reason", "")
+        if reason == "finished":
+            why = f"already finished: {terminal_words.get(jid, r.get('state'))}"
+        elif reason == "cannot_stop":
+            why = f"ComfyUI cannot stop only this render: {r.get('message', '')}"
+        elif reason == "stopping":
+            why = (f"the stop was sent and ComfyUI had not ended it after {int(CANCEL_RUNNING_WAIT_S)} s; "
+                   f"check it with comfyui_check")
+        else:
+            why = _CANCEL_REFUSED_WORDS.get(reason, reason)
+        lines.append(f"- {jid}: {why}")
+    return "\n".join(lines)
+
+
+def comfyui_cancel_job(ctx: ToolContext, prompt_id: str = "", all_queued: Any = False,
+                       api_url: str = "") -> str:
+    """Cancel a ComfyUI job this agent queued through DPC in this chat, or all of them still queued."""
+    api_url = _resolve_api_url(api_url)
+    all_queued = _cancel_all_flag(all_queued)
+    # "All queued" names no job of this chat, so a room with another person's node refuses it
+    # even when an id of this chat rides along (ADR-049 Decision 9; Anti's review).
+    room = _room_refusal(ctx, "comfyui_cancel_job", "" if all_queued else str(prompt_id or ""), api_url)
+    if room:
+        return room
+    from ...managers.comfyui_card import is_local_comfyui_url
+
+    if not is_local_comfyui_url(api_url):
+        return (f"Not cancelled: {api_url} is not this node's ComfyUI, and only jobs queued through "
+                f"DPC on this node's own ComfyUI can be cancelled.")
+    ident = str(prompt_id or "").strip()
+    if not ident and not all_queued:
+        return ("Error: nothing was cancelled. Pass prompt_id (the job_id comfy_... or prompt_id "
+                "comfyui_submit gave), or all_queued=true for all your jobs still queued in DPC.")
+    loop = ctx.agent_event_loop
+    if loop is None:
+        return "Error: no event loop available (agent_event_loop not set)."
+    owner_kw = _job_owner_kwargs(ctx)
+
+    async def _cancel() -> str:
+        from ...managers.comfyui_card import get_comfyui_coordinator
+
+        coordinator = get_comfyui_coordinator()
+        result = await coordinator.cancel_jobs(
+            "agent", [ident] if ident else [], all_queued=bool(all_queued), **owner_kw)
+        terminal_words: Dict[str, str] = {}
+        for row in result.get("not_cancelled") or []:
+            job = coordinator.get_job(row.get("job_id") or "") if row.get("reason") == "finished" else None
+            if job is not None:
+                terminal_words[row["job_id"]] = _terminal_job_message(job) or job.state
+                coordinator.mark_job_observed(job.job_id, **owner_kw)
+        return _cancel_answer(result, terminal_words, bool(all_queued))
+
+    import concurrent.futures
+
+    try:
+        return asyncio.run_coroutine_threadsafe(_cancel(), loop).result(timeout=25)
+    except concurrent.futures.TimeoutError:
+        # The cancel goes on after this answer (Zcode's review): say so, not a bare TimeoutError.
+        log.warning("comfyui_cancel_job: no answer within 25 s; the cancel goes on")
+        return ("The cancel is still going on: ComfyUI did not answer within 25 s. Call comfyui_check "
+                "with the id before you submit the job again.")
+    except Exception as e:
+        log.warning("comfyui_cancel_job failed: %s", e)
+        return f"Error: {e or type(e).__name__}"
 
 
 def _queue_item_label(item) -> tuple:
@@ -3079,6 +3193,51 @@ def get_tools() -> List[ToolEntry]:
             owner_approval_for_others=True,  # ADR-053: was owner_only (ADR-051 D43)
         ),
         ToolEntry(
+            name="comfyui_cancel_job",
+            schema={
+                "name": "comfyui_cancel_job",
+                "description": (
+                    "Cancel a ComfyUI job you queued through DPC in this chat: by its id, or all of "
+                    "your jobs still queued in DPC (all_queued=true). A job still waiting in DPC's "
+                    "card queue is taken out at once; one already in ComfyUI is stopped by its own "
+                    "prompt_id only, never anything else on the server. Only your own jobs from "
+                    "this chat: another agent's job, a job from another chat and a job not queued "
+                    "through DPC are never touched. The answer lists what was cancelled and what "
+                    "was not, and why. You get no wake for a job you cancelled."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "prompt_id": {
+                            "type": "string",
+                            "description": "The job_id (comfy_...) or prompt_id returned by comfyui_submit.",
+                        },
+                        "all_queued": {
+                            "type": "boolean",
+                            "description": (
+                                "Cancel all your jobs of this chat still queued in DPC (not yet "
+                                "handed to ComfyUI); a running render is left alone."
+                            ),
+                        },
+                        "api_url": {
+                            "type": "string",
+                            "description": api_url_doc,
+                        },
+                    },
+                    "required": [],
+                },
+            },
+            handler=comfyui_cancel_job,
+            is_code_tool=False,
+            timeout_sec=30,
+            is_core=False,
+            # Mike's call, DPC Project team chat 309, 2026-12-16: on by default, an exception to
+            # the S148 rule. It touches only the calling agent's own jobs in its own chat, so an
+            # agent can take back its own mistake at once.
+            default_enabled=True,
+            owner_approval_for_others=True,  # ADR-053, as its siblings
+        ),
+        ToolEntry(
             name="comfyui_capabilities",
             schema={
                 "name": "comfyui_capabilities",
@@ -3307,8 +3466,9 @@ def _comfyui_approval(name: str = "", cost: str = ""):
     def check(ctx: ToolContext, args: Dict[str, Any]):
         from ..owner_approval import Ask, Refuse, default_details
         # The room before any card: a card would ask the owner for what is not shown here.
-        refusal = (_room_refusal(ctx, name, str(args.get("prompt_id") or ""),
-                                 _resolve_api_url(args.get("api_url")))
+        room_id = ("" if name == "comfyui_cancel_job" and _cancel_all_flag(args.get("all_queued"))
+                   else str(args.get("prompt_id") or ""))
+        refusal = (_room_refusal(ctx, name, room_id, _resolve_api_url(args.get("api_url")))
                    or _comfyui_foreign_refusal(ctx, args))
         if refusal:
             return Refuse(refusal)

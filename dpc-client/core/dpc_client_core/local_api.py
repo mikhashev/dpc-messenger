@@ -138,6 +138,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     # The card lease's queue (ADR-052): who holds the GPU card, who waits, the last few grants
     "get_card_lease_status",
     "take_out_of_card_queue",
+    # DPC's own ComfyUI jobs, by the owner from the card queue (cancelled_by: owner)
+    "cancel_comfyui_job",
     "stop_local_engine",
     "strata_reset_failure",
     # The model files folder: where the local engines keep their model files

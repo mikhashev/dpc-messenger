@@ -26,6 +26,8 @@ table is in [DPC_AGENT_GUIDE.md](DPC_AGENT_GUIDE.md#comfyui-tools-phase-1-forge-
 ## 1. Turning it on (owner)
 
 Every ComfyUI tool is opt-in (`default_enabled=False`), so a fresh agent cannot render anything.
+The one exception is `comfyui_cancel_job`, on by default (Mike's call, DPC Project team chat 309): it
+touches only the agent's own jobs of its own chat, so an agent can take back its own mistake at once.
 
 1. In **Background Models -> ComfyUI** set ComfyUI's folder and its Python (`[comfyui]
    install_dir`, `python`), and DPC starts it on demand; or start ComfyUI yourself and check that it
@@ -63,6 +65,7 @@ an approval card first ([ADR-053](../decisions/053-who-asked-decides-what-an-age
 | `comfyui_submit` | `workflow` (file name or absolute path) or `workflow_json` (API-format dict); `prompt`; `save_prefix`; `api_url`; or `batch` (a list of such graphs, at most 64) | `Queued. prompt_id=... (job_id=...)`, or `Queued for GPU card (job_id=...)`; for a batch one line per graph |
 | `comfyui_check` | `prompt_id` (a `prompt_id` or a `comfy_...` `job_id`) | one status line, instantly |
 | `comfyui_wait` | `prompt_id`; `timeout` (30-600 s, default 300) | the final line, or `Still rendering after ...` |
+| `comfyui_cancel_job` | `prompt_id` (a `prompt_id` or a `comfy_...` `job_id`); or `all_queued: true` | `Cancelled N job(s): comfy_... (was queued)`, then `Not cancelled:` with one line per job and why (section 4) |
 | `comfyui_capabilities` | none; or `node_class` (a class name, up to 4 separated by commas, or a category name); or `model_folder` (e.g. `loras`) | without arguments: the instance's state, `Queue: running=N, pending=M (DPC's: A, not queued through DPC: B)` with one line per job, the version and the minimum DPC relies on, node types by category with totals, model files by folder with counts, the saved workflows, the cloud nodes present and the limits; with an argument only that detail (section 3.1) |
 | `comfyui_progress` | `timeout` (3-60 s, default 10) | `step 12/30`, seconds per step and an ETA |
 | `comfyui_diagnose` | `prompt_id` (a `prompt_id` or a `comfy_...` `job_id`; default: the latest run); `include_logs`; `log_keyword` | status, duration, failed node, exception, traceback; for a DPC job from DPC's saved record, without starting a stopped ComfyUI |
@@ -266,6 +269,22 @@ one job at a time behind a **card lease** named `external:comfyui-local`:
   them. Your own jobs posted this way get no wake and no `job_id`: use `comfyui_submit`.
 - A job still waiting is cancelled by the person's Stop or Kill of the turn; a running one is left
   alone.
+- **You take your own job out** with `comfyui_cancel_job`: by its id, or `all_queued: true` for all
+  your jobs of this chat still queued in DPC (a running render is left alone then). A job still
+  queued in DPC is taken out at once and never reaches ComfyUI. A job already in ComfyUI (named by
+  its id) is stopped by its own `prompt_id` only, as the owner's Stop below; the answer waits up to
+  10 s for it to end. Only your own jobs of this chat: another agent's job, one of another chat and
+  one not queued through DPC all answer `no job of yours in this chat has this id`. The job ends
+  `cancelled` with `cancelled_by: agent`, and you get no wake for it.
+- **The person's Cancel in the card queue.** On the Agent map the ComfyUI row of the CARD QUEUE
+  lists DPC's ComfyUI jobs not yet handed to ComfyUI, each with **Cancel**, and **Cancel all
+  queued** (confirmed by a second press), for every agent. Such a job ends `cancelled` with
+  `cancelled_by: owner`, and you are woken once per chat for the whole batch: `cancelled by the
+  owner (Cancel in the Agent map's card queue)` and not to re-submit it. A job that reached
+  ComfyUI between two reads of the list is left running (the answer says `in_comfyui`): only
+  Stop ComfyUI, with its confirmation, ends a render the person started from the map (Mike's
+  call, DPC Project team chat 361). When nothing of DPC's is left queued, the card goes to
+  whoever waits for it.
 - **The owner's Stop ComfyUI** on the Agent map, confirmed while ComfyUI is busy with a DPC job,
   takes that job out: a prompt still pending in ComfyUI's queue is deleted from it, a running one is
   cancelled by its own `prompt_id` (only on ComfyUI 0.3.57 or newer, the minimum above; an older or
@@ -306,7 +325,8 @@ Decision 9), the owner's ComfyUI queue, history and server log are not shown, wh
 - `comfyui_capabilities` refuses: `⚠️ comfyui_capabilities was not run: another person's node is
   in this chat ...`.
 - `comfyui_check`, `comfyui_wait` and `comfyui_diagnose` answer only for a job you started in this
-  chat, by its id; `comfyui_diagnose` leaves the server log out.
+  chat, by its id; `comfyui_diagnose` leaves the server log out. `comfyui_cancel_job` cancels such a
+  job by its id; `all_queued` is refused there.
 - `comfyui_progress` shows steps only when the running job was started in this chat; otherwise
   `⚠️ comfyui_progress was not shown: ...`.
 - A refusal comes before any approval card.
@@ -319,7 +339,7 @@ else is in the owner's queue.
 ## 6. Timeouts and `TOOL_TIMEOUT`
 
 Each call has its own limit: submit 45 s, check 15 s, capabilities 45 s, progress 80 s, convert
-120 s, diagnose 30 s, wait 610 s. A call that runs past it returns
+120 s, diagnose 30 s, cancel 30 s, wait 610 s. A call that runs past it returns
 
 `⚠️ TOOL_TIMEOUT (comfyui_submit): exceeded 45s limit. The outcome is UNKNOWN ...`
 
@@ -347,6 +367,12 @@ if it brings nothing and the queue shows no job.
 | `Queued for GPU card (job_id=...; waiting for the card: ... hold it)` | Another engine holds the card. This is waiting, not an error; end the turn. `card_status` shows who. |
 | `Error: ComfyUI workflow failed: node=<type>#<id>: <exception> ...` | The run failed in a node (out of memory, for example). Call `comfyui_diagnose` once with the `prompt_id`; do not loop. Out of memory: smaller size or fewer frames, then resubmit. |
 | `Cancelled by the owner (Stop ComfyUI; job_id=...). ... Do not re-submit it automatically ...` | The owner stopped this render from DPC (section 4). Tell the person; resubmit only if asked. |
+| `Cancelled by the owner (Cancel in the Agent map's card queue; job_id=...). ...` | The owner took this queued job out (section 4). Tell the person; resubmit only if asked. |
+| `Cancelled by you (comfyui_cancel_job; job_id=...).` | You cancelled it yourself. Nothing to do. |
+| `comfyui_cancel_job`: `no job of yours in this chat has this id ...` | The id is not one of your jobs queued through DPC in this chat (another agent's, another chat's, not queued through DPC, or unknown). Nothing was touched. |
+| `comfyui_cancel_job`: `already finished: ...` | The job had ended before the cancel; the rest of the line is its result. |
+| `comfyui_cancel_job`: `ComfyUI cannot stop only this render: ...` | ComfyUI is older than 0.3.57 or its version is unknown, so DPC will not interrupt it; the render goes on. Tell the person. |
+| `comfyui_cancel_job`: `the stop was sent and ComfyUI had not ended it after 10 s ...` | The stop is on its way; check once with `comfyui_check`, do not loop. |
 | `Graph validation failed (nothing queued; no defaults were filled): ...` | A node lacks a required input (section 3.2). Nothing ran; fix the graph and submit again. |
 | `Error: prompt disappeared from ComfyUI queue (cancelled or server restarted).` / `Cancelled: ...` | Someone cancelled it in ComfyUI, or ComfyUI restarted. Tell the person; resubmit only if asked. |
 | `Done but no output files found in workflow result.` | The graph has no save node. Add one. |
@@ -369,7 +395,11 @@ agent to do except say so. A failed render also raises a toast for the owner.
 - **No tool returns a file's location**, and nothing copies a render into your sandbox.
 - **Only the prompt and the file prefix are set by the tool.** Anything else means a changed
   `workflow_json` or file.
-- **No wake for a remote server**, and no card queue for it.
+- **No wake for a remote server**, and no card queue for it; `comfyui_cancel_job` takes out only
+  jobs queued through DPC on this node's own ComfyUI.
+- **An agent cannot cancel another agent's job**, nor its own from another chat; the person can,
+  from the Agent map's card queue.
+- **A job not queued through DPC cannot be cancelled from DPC** (section 4).
 - **The owner's queue is not shown beside another person's node** (section 5).
 
 ---

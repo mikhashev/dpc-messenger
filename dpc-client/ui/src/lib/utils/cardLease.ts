@@ -299,6 +299,84 @@ export function cardLeaseView(snap: CardLeaseSnapshot | null, nowMs: number,
              stale: cardStaleWords(freshAtMs, nowMs) };
 }
 
+/** The card lease DPC's own ComfyUI jobs run under (`ComfyUICardCoordinator`). */
+export const COMFYUI_HOLDER = 'external:comfyui-local';
+
+/** One of DPC's ComfyUI jobs not yet handed to ComfyUI: `comfyui_waiting` in the answers of
+ *  `get_card_lease_status` and `cancel_comfyui_job` (`ComfyUICardCoordinator.waiting_jobs_view`). */
+export interface ComfyUIWaitingJob {
+    position: number;
+    job_id: string;
+    workflow_label: string;
+    agent_id: string | null;
+    conversation_id: string | null;
+    state_reason: string | null;
+    /** Epoch seconds the job was queued. */
+    created_at: number;
+}
+
+export interface ComfyUIWaitingLine {
+    key: string;
+    jobId: string;
+    position: number;
+    /** The workflow label when the job has one, else its job id. */
+    name: string;
+    /** `comfy_… · for Forge · in DPC Project`: the job id stays when the label is the name. */
+    purpose: string;
+    /** `queued 2 min 3 s`. */
+    waited: string;
+    /** Why it waits, as the backend says it (`waiting for the card: …`); '' when it says nothing. */
+    note: string;
+}
+
+/** The `comfyui_waiting` list of an answer, or null when the answer carries none (a pushed
+ *  `card_lease_updated` never does, an older backend neither). */
+export function comfyuiWaitingOf(payload: unknown): ComfyUIWaitingJob[] | null {
+    const list = (payload as { comfyui_waiting?: unknown } | null)?.comfyui_waiting;
+    if (!Array.isArray(list)) return null;
+    return list.filter((row): row is ComfyUIWaitingJob =>
+        !!row && typeof row === 'object' && typeof (row as ComfyUIWaitingJob).job_id === 'string');
+}
+
+/** The ComfyUI holder row's list of DPC's queued jobs, each with its own Cancel. */
+export function comfyuiWaitingLines(rows: ComfyUIWaitingJob[] | null | undefined, nowMs: number,
+                                    agentName: AgentName = (id) => id,
+                                    chatName: ChatName = (id) => id): ComfyUIWaitingLine[] {
+    return (rows ?? []).map((row, i): ComfyUIWaitingLine => {
+        const label = (row.workflow_label || '').trim();
+        return {
+            key: `${row.job_id}#${i}`,
+            jobId: row.job_id,
+            position: typeof row.position === 'number' ? row.position : i + 1,
+            name: label || row.job_id,
+            purpose: join(label ? row.job_id : '', ...attributionParts(row, agentName, chatName)),
+            waited: typeof row.created_at === 'number' && Number.isFinite(row.created_at)
+                ? `queued ${formatWait((nowMs - row.created_at * 1000) / 1000)}` : '',
+            note: row.state_reason || '',
+        };
+    });
+}
+
+interface ComfyUICancelRow { job_id?: string; reason?: string; message?: string }
+
+/** What the card queue says after `cancel_comfyui_job` about the jobs it did not cancel; '' when
+ *  every job named was cancelled. */
+export function comfyuiCancelRefusal(answer: unknown): string {
+    const rows = (answer as { not_cancelled?: ComfyUICancelRow[] } | null)?.not_cancelled;
+    if (!Array.isArray(rows) || rows.length === 0) return '';
+    const words = (r: ComfyUICancelRow): string => {
+        switch (r.reason) {
+            case 'finished': return 'it had already finished';
+            case 'stopping': return 'the stop was sent and ComfyUI has not ended it yet';
+            case 'cannot_stop': return r.message || 'ComfyUI cannot stop only this render';
+            case 'unknown': return 'DPC no longer has this job';
+            case 'in_comfyui': return 'it is already in ComfyUI; Stop ComfyUI stops it';
+            default: return r.reason || 'not cancelled';
+        }
+    };
+    return rows.map((r) => `${r.job_id || 'A job'} was not cancelled: ${words(r)}.`).join(' ');
+}
+
 /** What an agent's NOW line adds when its turn waits for the card: its place in the line and what it
  *  stands behind; empty when the snapshot has no request of that agent (an older backend, or the
  *  wait ended since the turn's last update). */

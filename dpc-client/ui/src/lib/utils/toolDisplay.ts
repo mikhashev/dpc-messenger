@@ -42,6 +42,8 @@ const jobArg = (input: string) => extractFirst(input, 'job_id');
 const trackArg = (input: string) => extractFirst(input, 'track_id');
 const trackOrTakeArg = (input: string) => extractFirst(input, 'track_id') || extractFirst(input, 'take_id');
 const comfyuiCapsArg = (input: string) => extractFirst(input, 'node_class') || extractFirst(input, 'model_folder');
+const comfyuiJobArg = (input: string) =>
+    extractFirst(input, 'prompt_id') || (String(extractFirst(input, 'all_queued')) === 'true' ? 'all queued' : '');
 // music_propose_job nests its style under params; the style is what a person recognises.
 const styleArg = (input: string) => {
     try {
@@ -117,6 +119,7 @@ const TOOL_DISPLAY: Record<string, ToolDisplayEntry> = {
     comfyui_submit:       { label: 'ComfyUI submit',       category: 'comfyui' },
     comfyui_check:        { label: 'ComfyUI check',        category: 'comfyui' },
     comfyui_wait:         { label: 'ComfyUI wait',         category: 'comfyui' },
+    comfyui_cancel_job:   { label: 'ComfyUI cancel job',   category: 'comfyui', argExtract: comfyuiJobArg },
     comfyui_capabilities: { label: 'ComfyUI capabilities', category: 'comfyui', argExtract: comfyuiCapsArg },
     comfyui_queue_status: { label: 'ComfyUI queue',        category: 'comfyui' }, // legacy (merged into comfyui_capabilities in ADR-057 S2a; kept for historical traces)
     comfyui_progress:     { label: 'ComfyUI progress',     category: 'comfyui' },

@@ -13,7 +13,9 @@
   since when, and who waits, in order, with the lease's own estimate. It reads
   get_card_lease_status with each list_processes read, and the backend pushes
   card_lease_updated at every change (services/cardLease.ts); its lines are built in
-  utils/cardLease.ts.
+  utils/cardLease.ts. Under the ComfyUI holder row (or on its own when ComfyUI does not hold the
+  card) it lists DPC's ComfyUI jobs not yet handed to ComfyUI, each with a Cancel, and a Cancel
+  all queued armed by a first press (cancel_comfyui_job).
 
   A window the viewer can drag by its header, resize by the corner handle and
   minimise to the header bar; its box and the minimised flag are remembered in
@@ -24,11 +26,21 @@
   import { untrack } from 'svelte';
   import { sendCommand, groupChats, nodeStatus } from '$lib/coreService';
   import { agentTurns, agentsList } from '$lib/services/agents';
-  import { cardLease, cardLeaseFreshAt, onCardLeaseUpdated } from '$lib/services/cardLease';
   import {
+    cardLease,
+    cardLeaseFreshAt,
+    comfyuiWaiting,
+    onCardLeaseUpdated,
+    onComfyUIWaiting,
+  } from '$lib/services/cardLease';
+  import {
+    COMFYUI_HOLDER,
     cardLeaseView,
+    comfyuiCancelRefusal,
+    comfyuiWaitingLines,
     type CardHolderLine,
     type CardWaiterLine,
+    type ComfyUIWaitingLine,
   } from '$lib/utils/cardLease';
   import { logAction } from '$lib/utils/actionLog';
   import {
@@ -258,6 +270,8 @@
     resolveChatName,
   ));
   let selected = $derived(map.agents.find(a => a.agent_id === pickSelected(map, selectedId)) ?? null);
+  let comfyWaiting = $derived(comfyuiWaitingLines($comfyuiWaiting, now, resolveAgentName, resolveChatName));
+  let comfyUnderHolder = $derived(!!card?.holders.some((h) => h.client === COMFYUI_HOLDER));
 
   // CARD QUEUE control state: pending IPC key, armed warning for busy/external holder, and inline error.
   let cardBusyKey = $state<string | null>(null);
@@ -331,6 +345,46 @@
   function cancelKill(d: MapProcessDetail, event?: Event) {
     logAction('process_kill_cancel', String(d.pid), event);
     if (killArmed === d.key) killArmed = null;
+  }
+
+  // DPC's queued ComfyUI jobs: Cancel one at a press; Cancel all queued is armed by the first press.
+  let comfyCancelAllArmed = $state(false);
+  // An armed "Cancel all queued" does not outlive the list it was armed for, nor the open map.
+  $effect(() => {
+    if (!active || comfyWaiting.length === 0) comfyCancelAllArmed = false;
+  });
+
+  async function cancelComfyJob(line: ComfyUIWaitingLine | null, event?: Event) {
+    if (cardBusyKey) return;
+    if (!line && !comfyCancelAllArmed) {
+      logAction('card_comfyui_cancel_all', COMFYUI_HOLDER, event, 'arm');
+      comfyCancelAllArmed = true;
+      cardActionError = '';
+      return;
+    }
+    logAction(line ? 'card_comfyui_cancel' : 'card_comfyui_cancel_all', line ? line.jobId : COMFYUI_HOLDER, event);
+    comfyCancelAllArmed = false;
+    cardActionError = '';
+    cardBusyKey = line ? `comfy:${line.jobId}` : 'comfy:all';
+    try {
+      const r: any = await sendCommand('cancel_comfyui_job', line ? { job_id: line.jobId } : { all_queued: true });
+      if (r?.status === 'success') {
+        onComfyUIWaiting(r);
+        cardActionError = comfyuiCancelRefusal(r);
+        await refreshCard();
+      } else {
+        cardActionError = r?.message || (r === false ? 'Not connected to backend.' : 'Could not cancel the ComfyUI job.');
+      }
+    } catch (e: any) {
+      cardActionError = e?.message || 'Could not cancel the ComfyUI job.';
+    } finally {
+      cardBusyKey = null;
+    }
+  }
+
+  function keepComfyJobs(event?: Event) {
+    logAction('card_comfyui_cancel_all_keep', COMFYUI_HOLDER, event);
+    comfyCancelAllArmed = false;
   }
 
   async function takeOutWaiter(w: CardWaiterLine, event?: Event) {
@@ -603,6 +657,53 @@
         </div>
       {/if}
 
+      {#snippet comfyQueue()}
+        <div class="card-sub" aria-label="DPC's ComfyUI jobs not yet handed to ComfyUI">
+          <span class="muted small">Queued in DPC · {comfyWaiting.length}</span>
+          {#each comfyWaiting as j (j.key)}
+            <div class="card-row">
+              <span class="card-position">{j.position}.</span>
+              <span class="card-name">{j.name}</span>
+              {#if j.purpose}<span>{j.purpose}</span>{/if}
+              {#if j.waited || j.note}
+                <span class="muted small">{j.waited}{#if j.waited && j.note} · {/if}{j.note}</span>
+              {/if}
+              <button
+                type="button"
+                class="limit-button"
+                disabled={cardBusyKey !== null}
+                onclick={(e) => cancelComfyJob(j, e)}
+              >
+                {cardBusyKey === `comfy:${j.jobId}` ? 'Cancelling…' : 'Cancel'}
+              </button>
+            </div>
+          {/each}
+          <div class="card-row">
+            {#if comfyCancelAllArmed}
+              <button
+                type="button"
+                class="limit-button card-action-warn"
+                disabled={cardBusyKey !== null}
+                onclick={(e) => cancelComfyJob(null, e)}
+              >
+                {cardBusyKey === 'comfy:all' ? 'Cancelling…' : `Confirm Cancel all queued (${comfyWaiting.length})`}
+              </button>
+              <button type="button" class="limit-button" disabled={cardBusyKey !== null} onclick={(e) => keepComfyJobs(e)}>
+                Keep them
+              </button>
+            {:else}
+              <button type="button" class="limit-button" disabled={cardBusyKey !== null} onclick={(e) => cancelComfyJob(null, e)}>
+                Cancel all queued
+              </button>
+            {/if}
+          </div>
+          {#if comfyCancelAllArmed}
+            <div class="limit-warning small">
+              Cancels every ComfyUI job still queued in DPC, for every agent; each agent is told once per chat that you cancelled its jobs. A render already running in ComfyUI is left alone (Stop ComfyUI stops it).
+            </div>
+          {/if}
+        </div>
+      {/snippet}
       {#if card}
         <div class="card-block" aria-label="GPU card queue">
           <div class="card-head">
@@ -660,7 +761,14 @@
                   {h.warnText}
                 </div>
               {/if}
+              {#if h.client === COMFYUI_HOLDER && comfyWaiting.length > 0}
+                {@render comfyQueue()}
+              {/if}
             {/each}
+          {/if}
+          {#if !comfyUnderHolder && comfyWaiting.length > 0}
+            <span class="muted small">ComfyUI</span>
+            {@render comfyQueue()}
           {/if}
           {#if card.waiters.length > 0}
             <span class="muted small">Waiting · first served first</span>
@@ -1048,6 +1156,7 @@
   .card-position { color: #f0c674; min-width: 1.4em; }
   .card-time { font-variant-numeric: tabular-nums; margin-right: 6px; }
   .card-recent summary { cursor: pointer; }
+  .card-sub { display: flex; flex-direction: column; gap: 4px; margin-left: 18px; }
   .memory-source { font-size: 13px; color: var(--text-secondary, #a9b0bb); }
   .bar-note { font-size: 12px; color: var(--text-secondary, #a9b0bb); opacity: 0.8; }
 

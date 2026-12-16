@@ -92,6 +92,14 @@ _TERMINAL_STATES = frozenset({"done", "failed", "cancelled"})
 _VALID_STATES = frozenset({"queued", "running", "done", "failed", "cancelled"})
 _VALID_WAKE_STATES = frozenset({"none", "pending", "dispatching", "notified"})
 _STATE_VERSION = 1
+# The error a job cancelled from DPC carries, by who asked (`cancelled_by`) and how: the owner's
+# Stop ComfyUI on the Agent map, the owner's Cancel in its card queue, or the agent's own
+# `comfyui_cancel_job` (A-COMFYUI-JOB-QUEUED-IN-DPC-CANNOT-BE-TAKEN-OUT, Mike 2026-12-16).
+OWNER_STOP_ERROR = "Cancelled by the owner (Stop ComfyUI)."
+OWNER_QUEUE_CANCEL_ERROR = "Cancelled by the owner (Cancel in the Agent map's card queue)."
+AGENT_CANCEL_ERROR = "Cancelled by its agent (comfyui_cancel_job)."
+# How long `cancel_jobs` waits for a job already in ComfyUI to end after its prompt-scoped stop.
+CANCEL_RUNNING_WAIT_S = 10.0
 
 WakeKey = Tuple[str, str, str, str, str, str]
 
@@ -408,9 +416,14 @@ class ComfyUIJob:
     wake_depth: int = 0
     active_waiters: int = 0
     _reattach_poll: bool = False
+    # A prompt-scoped stop asked from DPC, sent to ComfyUI. Named for the owner's Stop ComfyUI,
+    # which came first; `cancel_jobs` sets them for the agent's own cancel too, and
+    # `_stop_requested_by` / `_stop_error` say who asked (None: the owner's Stop).
     _owner_stop_requested: bool = False
     _owner_stop_sent: bool = False
     _owner_interrupt_sent_for: Optional[str] = None
+    _stop_requested_by: Optional[str] = None
+    _stop_error: Optional[str] = None
     ready_event: asyncio.Event = field(default_factory=asyncio.Event)
 
     def __post_init__(self) -> None:
@@ -582,6 +595,38 @@ def _summarize_job(job: ComfyUIJob) -> ComfyUIWakeJobSummary:
     )
 
 
+def _stopped_from_dpc(job: ComfyUIJob) -> bool:
+    """Whether a prompt-scoped stop of `job` was asked from DPC (the owner's or its agent's)."""
+    return bool(job._owner_stop_requested or job._owner_stop_sent)
+
+
+def _mark_seen_by_its_agent(job: ComfyUIJob) -> None:
+    """No wake for `job`: its agent already knows how it ended (it cancelled it itself)."""
+    job.result_observed = True
+    job.wake_requested = False
+    job.wake_state = "none"
+
+
+def _mark_cancelled_from_dpc(job: ComfyUIJob) -> None:
+    """End `job` cancelled by whoever asked DPC to stop it: the owner (a wake follows) or its
+    own agent (no wake, `cancelled_by: agent`)."""
+    by = job._stop_requested_by or "owner"
+    job.state = "cancelled"
+    job.cancelled_by = by
+    job.external_cancel = False
+    job.error = job._stop_error or OWNER_STOP_ERROR
+    job.finished_at = time.time()
+    if by == "agent":
+        _mark_seen_by_its_agent(job)
+
+
+def owner_cancel_words(error: Optional[str]) -> str:
+    """How the owner cancelled a job, for the wake and the agent's answers."""
+    if error == OWNER_QUEUE_CANCEL_ERROR:
+        return "Cancel in the Agent map's card queue"
+    return "Stop ComfyUI"
+
+
 def _sanitize_untrusted(text: Any, *, max_len: int) -> Optional[str]:
     """Sanitize untrusted server/label text and neutralize square brackets inside [UNTRUSTED ...]."""
     cleaned = _sanitize_text(text, max_len=max_len)
@@ -644,7 +689,7 @@ def format_comfyui_wake_prompt(event: ComfyUIWakeEvent) -> str:
             else:
                 short_lines.append(job_lines[-1])
         elif j.state == "cancelled" and j.cancelled_by == "owner":
-            job_lines.append(f"{prefix}: cancelled by the owner (Stop ComfyUI)")
+            job_lines.append(f"{prefix}: cancelled by the owner ({owner_cancel_words(j.error)})")
             short_lines.append(job_lines[-1])
         elif j.error:
             safe_err = _sanitize_untrusted(j.error, max_len=MAX_WAKE_ERROR_LEN) or "error"
@@ -1584,8 +1629,183 @@ class ComfyUICardCoordinator:
         return rows
 
     def waiting_jobs(self) -> List[ComfyUIJob]:
-        """DPC's jobs still in its own card queue (not yet handed to ComfyUI), in order."""
-        return [job for job in list(self._pending) if job.state == "queued"]
+        """DPC's jobs not yet handed to ComfyUI, in order, the one the worker took and that waits
+        for the card included."""
+        jobs = [job for job in list(self._jobs_by_id.values()) if job.state == "queued"]
+        return sorted(jobs, key=lambda j: j.created_at)
+
+    def waiting_jobs_view(self) -> List[Dict[str, Any]]:
+        """`waiting_jobs` as plain rows for the owner's Agent map (it names agents and chats)."""
+        return [
+            {
+                "position": i,
+                "job_id": job.job_id,
+                "workflow_label": job.workflow_label or "",
+                "agent_id": job.agent_id or None,
+                "conversation_id": job.conversation_id or None,
+                "state_reason": job.state_reason,
+                "created_at": job.created_at,
+            }
+            for i, job in enumerate(self.waiting_jobs(), start=1)
+        ]
+
+    @staticmethod
+    def _cancel_row(job: ComfyUIJob, was: str, reason: str = "", message: str = "") -> Dict[str, Any]:
+        row: Dict[str, Any] = {
+            "job_id": job.job_id,
+            "prompt_id": job.prompt_id,
+            "workflow_label": job.workflow_label or "",
+            "agent_id": job.agent_id or None,
+            "conversation_id": job.conversation_id or None,
+            "was": was,
+            "state": job.state,
+        }
+        if reason:
+            row["reason"] = reason
+        if message:
+            row["message"] = message
+        return row
+
+    @_sup.on_the_owner_loop
+    async def cancel_jobs(
+        self,
+        by: str,
+        job_ids: Any = (),
+        *,
+        all_queued: bool = False,
+        agent_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        asker: Any = _UNSET,
+        wait_s: float = CANCEL_RUNNING_WAIT_S,
+        queued_only: bool = False,
+    ) -> Dict[str, Any]:
+        """Cancel the DPC jobs `job_ids` names (job_id or prompt id) and, with `all_queued`, every
+        job not yet handed to ComfyUI, as `by` (`owner` / `agent`, kept in `cancelled_by`). The
+        scope arguments limit it to one caller's jobs (`_caller_owns_job`); the owner passes none.
+
+        A queued job ends at once; one in ComfyUI is stopped by its own prompt id, waited for up to
+        `wait_s`. The owner's cancel wakes the agent once per chat; the agent's own is observed.
+        A row not cancelled says why: `empty_id`, `unknown`, `not_yours`, `finished`,
+        `cannot_stop` (with ComfyUI's `message`), `stopping` (sent, not ended in `wait_s`) or, with
+        `queued_only`, `in_comfyui` (already handed to ComfyUI: left running, Stop ComfyUI stops it)."""
+        from .card_lease import LeaseBusy
+
+        if by not in ("owner", "agent"):
+            raise ValueError(f"a ComfyUI job is cancelled by 'owner' or 'agent', not {by!r}")
+        error = AGENT_CANCEL_ERROR if by == "agent" else OWNER_QUEUE_CANCEL_ERROR
+        if isinstance(job_ids, str):
+            job_ids = [job_ids]
+        scope = {"agent_id": agent_id, "conversation_id": conversation_id, "asker": asker}
+        cancelled: List[Dict[str, Any]] = []
+        not_cancelled: List[Dict[str, Any]] = []
+        targets: List[ComfyUIJob] = []
+        seen: Set[str] = set()
+
+        for raw in list(job_ids or ()):
+            ident = str(raw).strip() if raw is not None else ""
+            if not ident:
+                not_cancelled.append({"job_id": "", "reason": "empty_id"})
+                continue
+            job = self.get_job(ident)
+            if job is None:
+                not_cancelled.append({"job_id": ident, "reason": "unknown"})
+                continue
+            if not self._caller_owns_job(job, **scope):
+                not_cancelled.append({"job_id": ident, "reason": "not_yours"})
+                continue
+            if job.job_id not in seen:
+                seen.add(job.job_id)
+                targets.append(job)
+        if all_queued:
+            for job in self.waiting_jobs():
+                if job.job_id not in seen and self._caller_owns_job(job, **scope):
+                    seen.add(job.job_id)
+                    targets.append(job)
+
+        touched_keys: Set[WakeKey] = set()
+        in_comfyui: List[Tuple[ComfyUIJob, str]] = []
+        # Every job not yet in ComfyUI first, with no await between them, so the worker cannot
+        # start one while another is being stopped and one wake sees them all.
+        for job in targets:
+            was = job.state
+            if was in _TERMINAL_STATES:
+                not_cancelled.append(self._cancel_row(job, was, "finished"))
+                continue
+            if was == "queued" and not job.prompt_id and not job.requested_prompt_id:
+                job._stop_requested_by = by
+                job._stop_error = error
+                job.state_reason = None
+                job.card_wait = None
+                _mark_cancelled_from_dpc(job)
+                _set_event_threadsafe(job.ready_event, self._loop)
+                with contextlib.suppress(ValueError):
+                    self._pending.remove(job)
+                cancelled.append(self._cancel_row(job, was))
+                key = _wake_key(job)
+                if key is not None:
+                    touched_keys.add(key)
+                continue
+            if queued_only:
+                # The person's Cancel acts on what its row says, a job still queued in DPC; a row a
+                # moment stale must not end a render without Stop's confirmation (Mike, team chat 361).
+                not_cancelled.append(self._cancel_row(job, was, "in_comfyui"))
+                continue
+            in_comfyui.append((job, was))
+        if cancelled:
+            self._save_state()
+
+        # A waiter's mark holds the owner's wake until this call has seen how these ended.
+        for job, _was in in_comfyui:
+            job.active_waiters += 1
+        try:
+            for job, was in in_comfyui:
+                prior = (job._owner_stop_requested, job._stop_requested_by, job._stop_error)
+                # An owner's stop already under way stays the owner's: the agent's later cancel
+                # of the same job joins it, it does not take it over (Anti's review).
+                owner_first = _stopped_from_dpc(job) and (job._stop_requested_by or "owner") == "owner"
+                job._owner_stop_requested = True
+                if not (by == "agent" and owner_first):
+                    job._stop_requested_by = by
+                    job._stop_error = error
+                pid = job.prompt_id or job.requested_prompt_id or ""
+                try:
+                    await self._stop_prompt_in_comfyui(
+                        (job.api_url or "").rstrip("/"), pid, job=job, allow_version_refusal=True
+                    )
+                except LeaseBusy as exc:
+                    if job.state not in _TERMINAL_STATES:
+                        job._owner_stop_requested, job._stop_requested_by, job._stop_error = prior
+                    not_cancelled.append(self._cancel_row(job, was, "cannot_stop", str(exc)))
+                    continue
+                self._loop_bound_event("poll_wakeup").set()
+                deadline = time.monotonic() + max(0.0, float(wait_s))
+                while job.state not in _TERMINAL_STATES and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                key = _wake_key(job)
+                if key is not None:
+                    touched_keys.add(key)
+                if job.state == "cancelled" and (job.cancelled_by == by or owner_first):
+                    cancelled.append(self._cancel_row(job, was))
+                elif job.state in _TERMINAL_STATES:
+                    not_cancelled.append(self._cancel_row(job, was, "finished"))
+                else:
+                    not_cancelled.append(self._cancel_row(job, was, "stopping"))
+        finally:
+            for job, _was in in_comfyui:
+                job.active_waiters = max(0, job.active_waiters - 1)
+
+        for key in touched_keys:
+            self._clear_stale_urgent_mark(key)
+        if cancelled or in_comfyui:
+            self._save_state()
+        if not self._shutting_down:
+            for key in touched_keys:
+                if self._has_unobserved_pending_terminal(key) and not self._has_active_waiters_for_key(key):
+                    self._schedule_wake_eval(key)
+        if cancelled:
+            logger.info("ComfyUI: %s cancelled %d job(s): %s", by, len(cancelled),
+                        ", ".join(row["job_id"] for row in cancelled))
+        return {"cancelled": cancelled, "not_cancelled": not_cancelled}
 
     # -- the ComfyUI DPC starts itself (ADR-057 D1, `comfyui_server_supervisor`) --
 
@@ -3179,12 +3399,11 @@ class ComfyUICardCoordinator:
 
     def _cancel_queued_before_submit(self, job: ComfyUIJob, default_error: str) -> None:
         if job.state == "queued":
+            if _stopped_from_dpc(job):
+                _mark_cancelled_from_dpc(job)
+                return
             job.state = "cancelled"
-            if job._owner_stop_requested or job._owner_stop_sent:
-                job.cancelled_by = "owner"
-                job.error = "Cancelled by the owner (Stop ComfyUI)."
-            else:
-                job.error = default_error
+            job.error = default_error
             job.finished_at = time.time()
 
     async def _run_one_job(self, job: ComfyUIJob) -> None:
@@ -3363,10 +3582,8 @@ class ComfyUICardCoordinator:
             )
             if interrupted:
                 job.state = "cancelled"
-                if job._owner_stop_requested or job._owner_stop_sent:
-                    job.cancelled_by = "owner"
-                    job.external_cancel = False
-                    job.error = "Cancelled by the owner (Stop ComfyUI)."
+                if _stopped_from_dpc(job):
+                    _mark_cancelled_from_dpc(job)
                 else:
                     job.external_cancel = True
                     job.error = "Workflow execution interrupted in ComfyUI."
@@ -3908,10 +4125,8 @@ class ComfyUICardCoordinator:
                             except Exception:
                                 pass
                             job.state = "cancelled"
-                            if job._owner_stop_requested or job._owner_stop_sent:
-                                job.cancelled_by = "owner"
-                                job.external_cancel = False
-                                job.error = "Cancelled by the owner (Stop ComfyUI)."
+                            if _stopped_from_dpc(job):
+                                _mark_cancelled_from_dpc(job)
                             else:
                                 job.external_cancel = True
                                 job.error = "Job cancelled or cleared from ComfyUI queue (cancelled or ComfyUI restarted)."
@@ -4567,11 +4782,14 @@ class ComfyUICardCoordinator:
         done_ev.clear()
         try:
             job._owner_stop_requested = True
+            # The owner's Stop is the owner's, whatever an earlier agent cancel of this job set.
+            job._stop_requested_by = None
+            job._stop_error = None
             if job.state == "queued" and not job.prompt_id and not job.requested_prompt_id:
                 job.state = "cancelled"
                 job.cancelled_by = "owner"
                 job._owner_stop_sent = True
-                job.error = "Cancelled by the owner (Stop ComfyUI)."
+                job.error = OWNER_STOP_ERROR
                 job.finished_at = time.time()
                 _set_event_threadsafe(job.ready_event, self._loop)
                 self._save_state()
