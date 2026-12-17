@@ -61,7 +61,7 @@ async def test_a_warm_model_honours_the_language_and_task_of_the_call():
 async def test_auto_means_detect_for_this_call_only():
     p = _hf_provider()
     await p.transcribe("a.wav", language="auto")
-    assert p.calls[0][1] == {"generate_kwargs": {"language": None}}
+    assert p.calls[0][1] == {"generate_kwargs": {"language": None}, "return_language": True}
     assert p.language == "en"
 
 

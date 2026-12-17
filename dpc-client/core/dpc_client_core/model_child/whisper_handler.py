@@ -91,6 +91,59 @@ def segments_from_chunks(
     return segments
 
 
+# transformers' `TO_LANGUAGE_CODE` (4.57.6), copied: this module imports no heavy package at import time (ADR-055 D1).
+_WHISPER_LANGUAGE_CODES = {
+    "english": "en", "chinese": "zh", "german": "de", "spanish": "es", "russian": "ru", "korean": "ko",
+    "french": "fr", "japanese": "ja", "portuguese": "pt", "turkish": "tr", "polish": "pl", "catalan": "ca",
+    "dutch": "nl", "arabic": "ar", "swedish": "sv", "italian": "it", "indonesian": "id", "hindi": "hi",
+    "finnish": "fi", "vietnamese": "vi", "hebrew": "he", "ukrainian": "uk", "greek": "el", "malay": "ms",
+    "czech": "cs", "romanian": "ro", "danish": "da", "hungarian": "hu", "tamil": "ta", "norwegian": "no",
+    "thai": "th", "urdu": "ur", "croatian": "hr", "bulgarian": "bg", "lithuanian": "lt", "latin": "la",
+    "maori": "mi", "malayalam": "ml", "welsh": "cy", "slovak": "sk", "telugu": "te", "persian": "fa",
+    "latvian": "lv", "bengali": "bn", "serbian": "sr", "azerbaijani": "az", "slovenian": "sl", "kannada": "kn",
+    "estonian": "et", "macedonian": "mk", "breton": "br", "basque": "eu", "icelandic": "is", "armenian": "hy",
+    "nepali": "ne", "mongolian": "mn", "bosnian": "bs", "kazakh": "kk", "albanian": "sq", "swahili": "sw",
+    "galician": "gl", "marathi": "mr", "punjabi": "pa", "sinhala": "si", "khmer": "km", "shona": "sn",
+    "yoruba": "yo", "somali": "so", "afrikaans": "af", "occitan": "oc", "georgian": "ka", "belarusian": "be",
+    "tajik": "tg", "sindhi": "sd", "gujarati": "gu", "amharic": "am", "yiddish": "yi", "lao": "lo",
+    "uzbek": "uz", "faroese": "fo", "haitian creole": "ht", "pashto": "ps", "turkmen": "tk", "nynorsk": "nn",
+    "maltese": "mt", "sanskrit": "sa", "luxembourgish": "lb", "myanmar": "my", "tibetan": "bo",
+    "tagalog": "tl", "malagasy": "mg", "assamese": "as", "tatar": "tt", "hawaiian": "haw", "lingala": "ln",
+    "hausa": "ha", "bashkir": "ba", "javanese": "jw", "sundanese": "su", "cantonese": "yue", "burmese": "my",
+    "valencian": "ca", "flemish": "nl", "haitian": "ht", "letzeburgesch": "lb", "pushto": "ps",
+    "panjabi": "pa", "moldavian": "ro", "moldovan": "ro", "sinhalese": "si", "castilian": "es",
+    "mandarin": "zh",
+}
+
+
+def asks_language(call_language: Any) -> bool:
+    """True when this call's language is open (None, "" or "auto"), so the pipeline is asked which one it heard."""
+    return call_language is None or str(call_language).strip().lower() in ("", "auto")
+
+
+def language_code(value: Any) -> str:
+    """The language the way DPC passes it on: Whisper's own full name ("russian", what the HF pipeline's
+    `return_language` answers, `tokenization_whisper._decode_asr`) becomes its code ("ru", what mlx_whisper answers
+    and `music.vocal_language.code_of` reads); a code stays; nothing named is "unknown"."""
+    if not isinstance(value, str) or value.strip().lower() in ("", "unknown", "auto", "none"):
+        return "unknown"
+    name = value.strip().lower()
+    return _WHISPER_LANGUAGE_CODES.get(name, name)
+
+
+def language_of_run(call_language: Any, result: Any, chunks: Any) -> str:
+    """The language of one HF-pipeline run: the one the call fixed, else the first chunk's `language` (asked for
+    with `return_language`), else the result's own, else "unknown"."""
+    if not asks_language(call_language):
+        return language_code(str(call_language))
+    for chunk in chunks or []:
+        if isinstance(chunk, dict) and language_code(chunk.get("language")) != "unknown":
+            return language_code(chunk["language"])
+    if isinstance(result, dict):
+        return language_code(result.get("language"))
+    return "unknown"
+
+
 def words_from_chunks(chunks: Any, duration_seconds: float) -> List[Dict[str, Any]]:
     """Normalise HF pipeline word chunks (`return_timestamps='word'`) into {word, start, end}."""
     parsed: List[tuple] = []
@@ -491,7 +544,7 @@ def _handle_transcribe(params: Dict[str, Any]) -> Dict[str, Any]:
         elapsed = max(0.0, time.monotonic() - t0)
         return {
             "text": (raw.get("text") or "").strip(),
-            "language": raw.get("language", "unknown"),
+            "language": language_code(raw.get("language")),
             "duration": duration_seconds,
             "provider": "local_whisper_mlx",
             "segments": segments_from_mlx(raw.get("segments"), duration_seconds, detail=with_detail),
@@ -532,6 +585,8 @@ def _handle_transcribe(params: Dict[str, Any]) -> Dict[str, Any]:
     pipeline_kwargs: Dict[str, Any] = (
         {"generate_kwargs": call_generate_kwargs} if call_generate_kwargs else {}
     )
+    if asks_language(call_language):
+        pipeline_kwargs["return_language"] = True
 
     t0 = time.monotonic()
     try:
@@ -562,17 +617,11 @@ def _handle_transcribe(params: Dict[str, Any]) -> Dict[str, Any]:
 
     elapsed = max(0.0, time.monotonic() - t0)
     text = (result.get("text") or "").strip()
-    detected_language = "unknown"
     chunks = result.get("chunks")
     chunks_list: List[Any] = []
     if chunks:
         chunks_list = list(chunks) if hasattr(chunks, "__iter__") else [chunks]
-        for chunk in chunks_list:
-            if isinstance(chunk, dict) and chunk.get("language"):
-                detected_language = chunk["language"]
-                break
-    if detected_language == "unknown" and isinstance(result.get("language"), str):
-        detected_language = result["language"]
+    detected_language = language_of_run(call_language, result, chunks_list)
 
     words: List[Dict[str, Any]] = []
     if word_mode:

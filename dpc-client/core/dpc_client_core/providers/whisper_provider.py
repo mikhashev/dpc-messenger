@@ -11,6 +11,9 @@ import weakref
 from typing import Awaitable, Callable, Dict, Any, Optional, List, Set, Tuple
 
 from ..model_child.whisper_handler import (
+    asks_language,
+    language_code,
+    language_of_run,
     open_segment_end as _handler_open_segment_end,
     segments_from_chunks as _handler_segments_from_chunks,
     segments_from_mlx as _handler_segments_from_mlx,
@@ -2923,7 +2926,7 @@ class LocalWhisperProvider(AIProvider):
                 self._note_length_mismatch(audio_s, duration_seconds)
                 self._record_run(duration_seconds, elapsed)
                 text = result.get("text", "").strip()
-                detected_language = result.get("language", "unknown")
+                detected_language = language_code(result.get("language"))
 
                 logger.info(f"MLX transcription completed in {elapsed:.1f}s ({self._realtime_ratio(duration_seconds, elapsed)} real-time): {len(text)} chars")
 
@@ -2985,6 +2988,10 @@ class LocalWhisperProvider(AIProvider):
                 word_mode = bool(with_detail)
                 words_unavailable = False
                 pipeline_kwargs = {"generate_kwargs": call_generate_kwargs} if call_generate_kwargs else {}
+                # An open language is asked of the pipeline: it answers `language` on each chunk (the full
+                # name, "russian"), which `language_of_run` turns into the code the consumers read.
+                if asks_language(call_language):
+                    pipeline_kwargs["return_language"] = True
                 try:
                     result = await asyncio.to_thread(
                         self.pipeline,
@@ -3011,17 +3018,11 @@ class LocalWhisperProvider(AIProvider):
                 self._record_run(duration_seconds, elapsed)
                 text = result.get("text", "").strip()
 
-                detected_language = "unknown"
                 chunks = result.get("chunks")
                 chunks_list: List[Any] = []
                 if chunks:
                     chunks_list = list(chunks) if hasattr(chunks, '__iter__') else [chunks]
-                    for chunk in chunks_list:
-                        if isinstance(chunk, dict) and chunk.get("language"):
-                            detected_language = chunk["language"]
-                            break
-                if detected_language == "unknown" and isinstance(result.get("language"), str):
-                    detected_language = result["language"]
+                detected_language = language_of_run(call_language, result, chunks_list)
 
                 words: List[Dict[str, Any]] = []
                 if word_mode:
