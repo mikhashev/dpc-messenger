@@ -15,12 +15,13 @@ the Chats panel) over **one core music service** ([ADR-051](../decisions/051-the
 The window and your tools call the same service, so a job you propose shows up in the
 person's window, and a track the person has in the library is a track you can name.
 
-Two engines make audio, both started and stopped by DPC on the one GPU card:
+Three engines make songs, all started and stopped by DPC on the one GPU card:
 
 | Engine | Job-param word | Used for |
 |---|---|---|
 | yue2.cpp (YuE2) | `yue2` | Songs from text: the default engine. Also same style and cover |
 | acestep.cpp (ACE-Step) | `acestep` | Songs from text when asked, region repaints (`regenerate_region`, `fix_seam`), and the other engine for same style, cover and lyrics songs |
+| ACE Music V1 Flash on audio.cpp | `acemusic` | Songs from text when asked, only those (no same style, cover or lyrics song yet); offered when the audio.cpp server and its ACE Music package are installed. Its licence asks for the credit "ACE Music" (https://acemusic.ai) wherever its music is made or played: name it when you tell the person about such a song |
 
 What the person sees: a **library** of tracks (watched folders, generated songs, playlists),
 a **Create** view for a song from their own text, an **A/B review** of a job's takes where
@@ -92,7 +93,7 @@ missing; do not propose a job for that engine (see "Errors").
 
 | `type` | Makes | Key params |
 |---|---|---|
-| `generate_from_text` | A new song | `style` (required), `lyrics` (with `[verse]` / `[chorus]` tags; `null` for an instrumental), `variants` 1-4, `duration_s`, `engine`, `seed`, `vocal_language`; on `yue2` also `backbone`, `cot`, `adapters` (below) |
+| `generate_from_text` | A new song | `style` (required), `lyrics` (with `[verse]` / `[chorus]` tags; `null` for an instrumental), `variants` 1-4, `duration_s`, `engine`, `seed`, `vocal_language`; on `yue2` also `backbone`, `cot`, `adapters` (below); on `acemusic` the style and lyrics together are at most 4096 characters |
 | `edit` | Takes that change one region of a library track | `track_id`, `action`, `region` {`t_start`, `t_end`} in seconds, `text` (what is wrong there) |
 | `generate_similar` | A new song in the style of a library track | `track_id`, `caption`, `keep`, `lyrics_mode`; on `yue2` also `source_section`, `keep_from_source`, `section_words_first` (true by default: the words Whisper hears in the section are sung before the lyrics; each take is cut where the lyrics' first line begins and the takes are ranked by how many of their words are heard) |
 | `cover` | Same melody, new arrangement | `track_id`, `caption` (the target style, required), `lyrics_mode` |
@@ -306,7 +307,7 @@ saved or hand-edited lyric, a `.lrc` sidecar, embedded tags, or a cached LRCLIB 
 **never sends a request to the internet** and never transcribes. If there is none you get
 `track <id> has no lyrics.`
 
-For acestep.cpp the language of sung lyrics is a param, `vocal_language` (a code such as `en`
+For acestep.cpp and ACE Music (`acemusic`) the language of sung lyrics is a param, `vocal_language` (a code such as `en`
 or `ru`; a code DPC does not know is refused with the list of accepted ones). Since commit
 `0b3d8633` DPC tells acestep.cpp the language instead of letting its model guess:
 
@@ -314,8 +315,8 @@ or `ru`; a code DPC does not know is refused with the list of accepted ones). Si
 - With no text to read it from (`lyrics_mode: "new"` and no lyrics, where the engine writes
   them), **ask the person which language they want before you propose.** Left out there, DPC
   takes the source track's language if it knows it.
-- It is refused on `yue2` ("vocal_language is an acestep param; yue2.cpp takes no language
-  input") and on an instrumental. Leave it out there.
+- It is refused on `yue2` ("vocal_language is an acestep or acemusic param; yue2.cpp takes no
+  language input") and on an instrumental. Leave it out there.
 
 ---
 
@@ -380,15 +381,17 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   programs are still built by hand. DPC starts and stops them. You cannot install either. Paths:
   [CONFIGURATION.md `[music]`](../CONFIGURATION.md#music). On Linux and macOS acestep.cpp has no
   recipe yet and reports `not_installed`.
-- **Only vocal separation runs on audio.cpp so far.** DPC starts, watches and stops the audio.cpp
+- **Vocal separation and `acemusic` run on audio.cpp so far.** DPC starts, watches and stops the audio.cpp
   server (`audiocpp_server`, [ADR-058](../decisions/058-dpcs-audio-models-run-on-one-engine-audio-cpp.md))
   like the other music engines: it shows in the engine status as `audiocpp`, holds the card as
   `music:audiocpp`, keeps one model loaded, and unloads it when it lets go of the card. A
   `separate_vocals` job runs on it when the server binary and the Mel-Band RoFormer package
   (`Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf` in `audiocpp_models_dir`) are both there,
   always on the card (`vocal_separator_device` does not apply); otherwise it runs on the Python venv
-  as before, and the capability's reason says why. No song job names audio.cpp yet; ACE Music, YuE2
-  and speech to text move to it in later steps. Its keys are `audiocpp_binary`, `audiocpp_port`
+  as before, and the capability's reason says why. A `generate_from_text` job on `acemusic` runs on
+  it with the package `ACE-Music-V1-Flash-GGUF/ace-music-v1-flash-q8_0.gguf`, one request per variant;
+  without the server or the package `acemusic` is `not_installed` and says which. YuE2 and speech to
+  text move to it in later steps. Its keys are `audiocpp_binary`, `audiocpp_port`
   (9993), `audiocpp_idle_stop_s` and `audiocpp_models_dir`
   ([CONFIGURATION.md `[music]`](../CONFIGURATION.md#music)); it takes WAV only at the model's own
   rate, so DPC converts input with ffmpeg first (44.1 kHz stereo for the separator).

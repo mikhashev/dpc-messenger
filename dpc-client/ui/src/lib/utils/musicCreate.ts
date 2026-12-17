@@ -16,9 +16,10 @@
 //   turned up, since `HTMLAudioElement.volume` stops at 1;
 // - the A/B switch keeps the position, clamped to the other take's length;
 // - a Discard or "None of these" needs a reason: text, a class, or both (decision 35);
-// - two engines (decision 40, Mike #198): yue2 (the default) and acestep, each with its own
-//   duration limits; for yue2 the duration is a cap, and the form warns when the cap looks
-//   short for the lyrics (an estimate: ~10 s per sung line plus a ~20 s intro).
+// - three engines (decision 40, Mike #198; ADR-058 decision 4): yue2 (the default), acestep and
+//   acemusic (ACE Music V1 Flash on audio.cpp, new songs from text only, never the default), each
+//   with its own duration limits; for yue2 the duration is a cap, and the form warns when the cap
+//   looks short for the lyrics (an estimate: ~10 s per sung line plus a ~20 s intro).
 
 import { lyricsPrepFor, type LyricsPrepState } from './musicLyricsPrep';
 import type { TakeQc } from './musicQc';
@@ -140,7 +141,7 @@ export type EngineState = 'not_built' | 'not_installed' | 'stopped' | 'starting'
 /** `EngineStatus.as_dict()` (the event) or `SupervisedEngine.details()` (the command). */
 export interface MusicEngine {
     id?: string;
-    /** The job-param word: 'yue2' or 'acestep'. */
+    /** The job-param word: 'yue2', 'acestep' or 'acemusic'. */
     key?: string | null;
     name?: string;
     state: EngineState | string;
@@ -192,6 +193,13 @@ export interface EngineInfo extends MusicEngine {
     /** What the Create panel's install line needs (core `install_info`): whether the engine program
      *  and its model files are here, and the model files' download (`yue2-models`, `acestep-models`). */
     install?: EngineInstall;
+    /** The credit the engine's licence asks the player to show (ACE Music: its section 3). */
+    attribution?: EngineAttribution;
+}
+
+export interface EngineAttribution {
+    text: string;
+    url: string;
 }
 
 export interface EngineInstall {
@@ -265,7 +273,7 @@ export interface ComputeSource {
 }
 
 /** The step an engine generates with on another node (core `GENERATE_STEPS`). */
-const GENERATE_STEPS: Record<EngineKey, string> = { yue2: 'yue2.synth', acestep: 'acestep.generate' };
+const GENERATE_STEPS: Partial<Record<EngineKey, string>> = { yue2: 'yue2.synth', acestep: 'acestep.generate' };
 
 /** The engines Create can run on another node in this version (ADR-054 S2: `yue2.synth` only). */
 export const REMOTE_RUNNABLE_ENGINES: readonly EngineKey[] = ['yue2'];
@@ -284,8 +292,9 @@ export function remoteEngineSources(caps: MusicCapabilities | null | undefined, 
         { node_id: string; label: string; status: PeerStep['status']; state?: string; runnable: boolean }[] {
     const out = [];
     for (const src of caps?.compute_sources ?? []) {
-        if (src?.kind !== 'remote_node') continue;
-        const step = src.steps?.[GENERATE_STEPS[key]];
+        const stepName = GENERATE_STEPS[key];
+        if (src?.kind !== 'remote_node' || !stepName) continue;   // no node shares ACE Music
+        const step = src.steps?.[stepName];
         if (!step || (step.status !== 'shared' && step.status !== 'unavailable')) continue;
         const name = typeof src.name === 'string' && src.name.trim() ? src.name.trim() : src.node_id.slice(0, 20);
         out.push({ node_id: src.node_id, label: name, status: step.status, state: step.state,
@@ -304,7 +313,7 @@ export function parseEngineOption(value: string): { engine: EngineKey; node: str
     const at = value.indexOf('@');
     const word = at < 0 ? value : value.slice(0, at);
     const node = at < 0 ? '' : value.slice(at + 1);
-    return { engine: word === 'acestep' ? 'acestep' : 'yue2', node: node.startsWith('dpc-node-') ? node : null };
+    return { engine: isEngineKey(word) ? word : 'yue2', node: node.startsWith('dpc-node-') ? node : null };
 }
 
 /** The job's `compute` for a form whose engine runs on another node, else undefined. */
@@ -335,7 +344,8 @@ export function remoteSupport(caps: MusicCapabilities | null | undefined, nodeId
     const name = src?.name?.trim() || nodeId.slice(0, 20);
     if (!src) return { supported: false, reason: `node ${name} has not said which music steps it shares` };
     if (!REMOTE_RUNNABLE_ENGINES.includes(key)) return { supported: false, reason: `only YuE2 runs on another node in this version` };
-    const step = src.steps?.[GENERATE_STEPS[key]];
+    const stepName = GENERATE_STEPS[key];
+    const step = stepName ? src.steps?.[stepName] : undefined;
     if (step?.status === 'shared') return { supported: true, reason: '' };
     return { supported: false, reason: step?.status === 'unavailable'
         ? `YuE2 on node ${name} cannot run now (${step.state ?? 'unavailable'})` : `node ${name} does not share YuE2` };
@@ -631,13 +641,44 @@ export function fromTextSupport(caps: MusicCapabilities | null | undefined, engi
 
 // -- engines -------------------------------------------------------------------------
 
-export type EngineKey = 'yue2' | 'acestep';
+export type EngineKey = 'yue2' | 'acestep' | 'acemusic';
 /** Mike #198, 2026-11-21: YuE2 is the default engine. */
 export const DEFAULT_ENGINE: EngineKey = 'yue2';
 export const ENGINE_CHOICES: readonly { key: EngineKey; label: string; detail: string }[] = [
     { key: 'yue2', label: 'YuE2 (yue2.cpp)', detail: 'yue2.cpp · YuE2 3B Q8 · one run per variant · FLAC' },
     { key: 'acestep', label: 'ACE-Step 1.5 (acestep.cpp)', detail: 'acestep.cpp · turbo Q8 · 8 steps · FLAC' },
+    { key: 'acemusic', label: 'ACE Music V1 Flash (audio.cpp)', detail: 'audio.cpp · ACE Music V1 Flash Q8_0 · 15 steps · one run per variant · FLAC' },
 ];
+/** The engines `[music] default_engine` may name: the song jobs' default too, so not ACE Music, which makes
+ *  new songs from text only (core `job_schemas.DEFAULT_ENGINE_CHOICES`). */
+export const DEFAULT_ENGINE_CHOICES = ENGINE_CHOICES.filter(c => c.key !== 'acemusic');
+
+export function isEngineKey(value: unknown): value is EngineKey {
+    return value === 'yue2' || value === 'acestep' || value === 'acemusic';
+}
+
+/** The credit ACE Music's licence asks for where music is made or played (its section 3): a visible
+ *  "ACE Music" link to acemusic.ai, never on hover only. */
+export const ACE_MUSIC_ATTRIBUTION: EngineAttribution = { text: 'ACE Music', url: 'https://acemusic.ai' };
+
+/** The credit an engine's licence asks the player to show, from the report, else the one this build knows;
+ *  null for an engine that asks for none. */
+export function engineAttribution(caps: MusicCapabilities | null | undefined, key: string | null | undefined): EngineAttribution | null {
+    if (!key) return null;
+    const fromCaps = caps?.engines?.[key]?.attribution;
+    if (fromCaps && typeof fromCaps.text === 'string' && /^https:\/\//.test(fromCaps.url ?? '')) return fromCaps;
+    return key === 'acemusic' ? ACE_MUSIC_ATTRIBUTION : null;
+}
+
+/** Whether the Create form shows ACE Music's credit: while it is chosen, and while this node can run it. */
+export function showsAceMusicCredit(caps: MusicCapabilities | null | undefined, selected: string | null | undefined): boolean {
+    return selected === 'acemusic' || !!caps?.engines?.acemusic?.available;
+}
+
+/** The credit a take's job asks for: ACE Music's for a job made on it, else null. */
+export function jobAttribution(job: Pick<MusicJob, 'params'> | null | undefined): EngineAttribution | null {
+    return job?.params?.engine === 'acemusic' ? ACE_MUSIC_ATTRIBUTION : null;
+}
 export const BACKBONE_CHOICES: readonly { key: string; label: string }[] = [
     { key: 'stock', label: 'Stock (m-a-p YuE2 3B)' },
     { key: 'rs-tw', label: 'RS-TW finetune' },
@@ -649,6 +690,7 @@ export const VOICE_NOTE = "Voice adapters are trained on real readers' voices wi
 export const ENGINE_LICENCES: Record<EngineKey, string> = {
     yue2: 'CC BY-NC 4.0 (non-commercial)',
     acestep: 'MIT (commercial OK)',
+    acemusic: 'ACE Music v1 Flash Community License (commercial use conditional, credit required)',
 };
 
 /** The engine the panel starts on: the report's effective default, else yue2. */
@@ -764,6 +806,7 @@ export interface FromTextLimits {
 export const ENGINE_DURATION_LIMITS: Record<EngineKey, { min: number; max: number; default: number }> = {
     yue2: { min: 30, max: 360, default: 180 },
     acestep: { min: 10, max: 600, default: 120 },
+    acemusic: { min: 10, max: 600, default: 120 },
 };
 
 /** The default engine's limits. */
@@ -777,7 +820,7 @@ export const DEFAULT_FROM_TEXT_LIMITS: FromTextLimits = {
  *  with the defaults for what it leaves out. */
 export function limitsFrom(caps: MusicCapabilities | null | undefined, engine?: string): FromTextLimits {
     const l = caps?.limits?.generate_from_text ?? {};
-    const key: EngineKey = engine === 'acestep' || engine === 'yue2' ? engine : defaultEngineOf(caps);
+    const key: EngineKey = isEngineKey(engine) ? engine : defaultEngineOf(caps);
     const pick = <T extends object>(given: any, fallback: T): T =>
         given && typeof given === 'object' ? { ...fallback, ...given } : fallback;
     const perEngine = l.engines?.[key]?.duration_s;
@@ -799,7 +842,7 @@ export interface FromTextForm {
     duration: string | number | null;
     /** Empty: the runner draws one. */
     seed: string | number | null;
-    /** 'yue2' (the default) or 'acestep'; a form without it is yue2. */
+    /** 'yue2' (the default), 'acestep' or 'acemusic'; a form without it is yue2. */
     engine?: EngineKey;
     /** yue2 only: 'stock' or 'rs-tw'. */
     backbone?: string;
@@ -810,15 +853,15 @@ export interface FromTextForm {
     /** The Prepare lyrics check (music/lyrics_prep.py) and the exact text and engine it describes;
      *  it becomes the job's `lyrics_prep` only while those still match (`lyricsPrepFor`). */
     lyricsPrep?: LyricsPrepState | null;
-    /** acestep only, sung lyrics: the job's `vocal_language`; '' leaves it to the core (read from the lyrics,
-     *  else none). */
+    /** acestep and acemusic, sung lyrics: the job's `vocal_language`; '' leaves it to the core (read from the
+     *  lyrics, else none). */
     vocalLanguage?: string;
     /** ADR-054 S2: the node whose engine runs the job, or null/absent for this node's own. */
     computeNode?: string | null;
 }
 
 /** The values of acestep.cpp's `vocal_language` a person can name (core job_schemas.ACESTEP_VOCAL_LANGUAGES
- *  without 'unknown'). yue2.cpp takes no language. */
+ *  without 'unknown'); ACE Music takes the same list. yue2.cpp takes no language. */
 export const VOCAL_LANGUAGES: readonly string[] = [
     'ar', 'az', 'bg', 'bn', 'ca', 'cs', 'da', 'de', 'el', 'en', 'es', 'fa', 'fi', 'fr', 'he', 'hi', 'hr', 'ht', 'hu',
     'id', 'is', 'it', 'ja', 'ko', 'la', 'lt', 'ms', 'ne', 'nl', 'no', 'pa', 'pl', 'pt', 'ro', 'ru', 'sa', 'sk', 'sr',
@@ -829,6 +872,11 @@ export const VOCAL_LANGUAGE_AUTO = 'Auto (read from the lyrics)';
 export const VOCAL_LANGUAGE_AUTO_SOURCE = "Auto (the source track's language, if DPC knows it)";
 
 /** "Russian (ru)" in the interface's English, or the code where the runtime has no name for it. */
+/** Whether an engine takes the person's vocal language (core `check_vocal_language`). */
+export function takesVocalLanguage(engine: string | null | undefined): boolean {
+    return engine === 'acestep' || engine === 'acemusic';
+}
+
 export function vocalLanguageLabel(code: string): string {
     try {
         const name = new Intl.DisplayNames(['en'], { type: 'language' }).of(code);
@@ -868,7 +916,7 @@ export function buildCreateRequest(form: FromTextForm): MusicRequest {
             if (Number.isFinite(vs)) payloadForm.voice_sound = vs;
         }
     }
-    if (engine === 'acestep' && !form.instrumental && form.vocalLanguage) payloadForm.vocal_language = form.vocalLanguage;
+    if (takesVocalLanguage(engine) && !form.instrumental && form.vocalLanguage) payloadForm.vocal_language = form.vocalLanguage;
     const variants = asNumber(form.variants);
     if (Number.isInteger(variants)) payloadForm.variants = variants;
     const duration = asNumber(form.duration);
@@ -943,7 +991,7 @@ export function validateFromTextForm(form: FromTextForm, limits: FromTextLimits 
             } else extra.adapters = [{ name: form.voice, music, sound }];
         }
     }
-    if (engine === 'acestep' && !form.instrumental && form.vocalLanguage) extra.vocal_language = form.vocalLanguage;
+    if (takesVocalLanguage(engine) && !form.instrumental && form.vocalLanguage) extra.vocal_language = form.vocalLanguage;
     if (Object.keys(errors).length) return { ok: false, errors };
     const prep = lyricsPrepFor(form.lyricsPrep, lyrics, engine);
     if (Object.keys(prep).length) extra.lyrics_prep = prep;

@@ -768,7 +768,7 @@ class Settings:
             'audiocpp_binary': '',  # The audio.cpp server (audiocpp_server) DPC starts (ADR-058), a build with the native model manager. Empty = <DPC home>/engines/audio.cpp/v0.9.8-mr3-acemusic/audiocpp_server(.exe); another path is logged as an override
             'audiocpp_port': '9993',  # The loopback port of the audio.cpp server (always 127.0.0.1). 0 = a free port at each start
             'audiocpp_idle_stop_s': '300',  # Stop the audio.cpp server after this many idle seconds; letting go of the card unloads its model earlier. 0 = as soon as a job ends
-            'audiocpp_models_dir': '',  # The audio.cpp model packages folder, one folder per package (the server's models_root). Empty = <DPC home>/models/audio-cpp. Vocal separation runs on audio.cpp when Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf is in it, else on the Python venv (vocal_separator_*)
+            'audiocpp_models_dir': '',  # The audio.cpp model packages folder, one folder per package (the server's models_root). Empty = <DPC home>/models/audio-cpp. Vocal separation runs on audio.cpp when Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf is in it, else on the Python venv (vocal_separator_*); the song engine acemusic is offered when ACE-Music-V1-Flash-GGUF/ace-music-v1-flash-q8_0.gguf is
             'agent_queue_max': '2',  # An agent's music jobs queued or running at once, read at every propose
             'turn_jobs_max': '1',  # An agent's music jobs per turn, read at every propose
             'describe_alias': 'auto',  # The provider that describes a same-style song's source (auto = music_flamingo when loaded; none = off)
@@ -1947,7 +1947,7 @@ class Settings:
         """`[music] default_engine`: configured default engine for new music jobs
         (``'yue2'`` or ``'acestep'``). Invalid or unreadable values fall back to
         ``'yue2'`` with a logged warning."""
-        from .music.job_schemas import DEFAULT_FROM_TEXT_ENGINE, FROM_TEXT_ENGINES
+        from .music.job_schemas import DEFAULT_ENGINE_CHOICES, DEFAULT_FROM_TEXT_ENGINE
         default = _SEEDED_KEYS[('music', 'default_engine')][0]
         try:
             raw = self.get('music', 'default_engine', default)
@@ -1955,22 +1955,23 @@ class Settings:
             logger.warning("[music] default_engine is unreadable (%s); using %s", e, default)
             return DEFAULT_FROM_TEXT_ENGINE
         text = str(raw).strip().lower() if raw is not None else default
-        if text in FROM_TEXT_ENGINES:
+        if text in DEFAULT_ENGINE_CHOICES:
             return text
         logger.warning("[music] default_engine %r is unknown (expected one of %s); using %s",
-                       raw, ", ".join(FROM_TEXT_ENGINES), DEFAULT_FROM_TEXT_ENGINE)
+                       raw, ", ".join(DEFAULT_ENGINE_CHOICES), DEFAULT_FROM_TEXT_ENGINE)
         return DEFAULT_FROM_TEXT_ENGINE
 
     def set_music_default_engine(self, engine: str) -> str:
-        """Write `[music] default_engine` after validating against `FROM_TEXT_ENGINES`.
-        Raises ValueError on an invalid value without modifying config.ini."""
-        from .music.job_schemas import FROM_TEXT_ENGINES
+        """Write `[music] default_engine` after validating against `DEFAULT_ENGINE_CHOICES` (the from-text
+        engines every song job runs on too: not acemusic). Raises ValueError on an invalid value without
+        modifying config.ini."""
+        from .music.job_schemas import DEFAULT_ENGINE_CHOICES
         if not isinstance(engine, str):
-            raise ValueError(f"default_engine must be one of {', '.join(FROM_TEXT_ENGINES)}.")
+            raise ValueError(f"default_engine must be one of {', '.join(DEFAULT_ENGINE_CHOICES)}.")
         chosen = engine.strip().lower()
-        if chosen not in FROM_TEXT_ENGINES:
+        if chosen not in DEFAULT_ENGINE_CHOICES:
             raise ValueError(
-                f"default_engine must be one of {', '.join(FROM_TEXT_ENGINES)}, got {engine!r}."
+                f"default_engine must be one of {', '.join(DEFAULT_ENGINE_CHOICES)}, got {engine!r}."
             )
         self.set('music', 'default_engine', chosen)
         return chosen

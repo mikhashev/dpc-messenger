@@ -78,7 +78,11 @@ def test_the_limits_are_the_slice_one_decisions_per_engine():
     g = limits["generate_from_text"]
     assert g["variants"] == {"min": 1, "max": 4, "default": 2}
     # The top-level duration is the default engine's: yue2 (decision 40), a cap.
-    assert g["engine"] == "yue2" == report["default_engine"] and g["engine_choices"] == ["yue2", "acestep"]
+    assert g["engine"] == "yue2" == report["default_engine"]
+    assert g["engine_choices"] == ["yue2", "acestep", "acemusic"]   # ACE Music on audio.cpp, ADR-058 decision 4
+    acemusic = g["engines"]["acemusic"]
+    assert acemusic["duration_s"] == {"min": 10, "max": 600, "default": 120}
+    assert (acemusic["inference_steps"], acemusic["sampler"], acemusic["job_types"]) == (15, "ab3", ["generate_from_text"])
     assert g["duration_s"] == {"min": 30, "max": 360, "default": 180}
     assert (g["seed"]["min"], g["seed"]["max"]) == (0, 2 ** 32 - 1)
     ace = g["engines"]["acestep"]

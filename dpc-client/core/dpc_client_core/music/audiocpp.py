@@ -5,8 +5,9 @@ audio.cpp (github.com/0xShug0/audio.cpp) is the one engine DPC's audio models mo
 is its supervisor and its calls: one long-lived `audiocpp_server` child per backend, on loopback,
 under the card lease `music:audiocpp`, holding at most one model (`max_loaded_models` 1). Vocal
 separation (`separate_vocals`) runs on it when the Mel-Band RoFormer package is in its models folder
-(`vocal_separation_problem`; the runner falls back to the Python venv otherwise); later slices move
-ACE Music, YuE2 and speech to text here.
+(`vocal_separation_problem`; the runner falls back to the Python venv otherwise), and the `acemusic` song
+engine, ACE Music V1 Flash, when its package is (`ace_music_problem`); later slices move YuE2 and speech to
+text here.
 
 **What is shared.** The child, its log file, the process registry, the stop (CTRL_BREAK_EVENT on
 Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` and the card lease are
@@ -119,6 +120,24 @@ MEL_BAND_ROFORMER_INSTRUMENTAL = "instrumental"
 MEL_BAND_ROFORMER_VRAM_MIB = 1792
 MEL_BAND_ROFORMER_LICENCE = "mit"
 MEL_BAND_ROFORMER_SOURCE_URL = "https://huggingface.co/mlx-community/mel-roformer-mlx"
+
+# ACE Music V1 Flash, the `acemusic` song engine (ADR-058 decision 4; audio.cpp docs/models/ace_music.md): task
+# `gen` (the session refuses any other), a caption and no audio in, 48 kHz stereo out. Request fields: api.md
+# `TaskRequest`. DPC sends the model's own default steps and sampler, so the record says what ran. Q8_0 is the
+# precision the owner chose by ear (ADR-051 amendment of 2026-12-17). VRAM: per the card's brief, unverified here.
+# Licence: docs/model_licenses.md `ace_music` row; its section 3 asks for a visible "ACE Music" link.
+ACE_MUSIC_MODEL_ID = "ace_music"
+ACE_MUSIC_FAMILY = "ace_music"
+ACE_MUSIC_TASK = "gen"
+ACE_MUSIC_NAME = "ACE Music V1 Flash"
+ACE_MUSIC_PACKAGE = Path("ACE-Music-V1-Flash-GGUF") / "ace-music-v1-flash-q8_0.gguf"
+ACE_MUSIC_INFERENCE_STEPS = 15
+ACE_MUSIC_SAMPLER = "ab3"
+ACE_MUSIC_VRAM_MIB = 9523
+ACE_MUSIC_LICENCE = "ace-music-v1-flash-community"
+ACE_MUSIC_LICENCE_URL = "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE"
+ACE_MUSIC_SOURCE_URL = "https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF"
+ACE_MUSIC_ATTRIBUTION = {"text": "ACE Music", "url": "https://acemusic.ai"}
 
 
 # -- settings ----------------------------------------------------------------------
@@ -304,13 +323,21 @@ class AudioCppServer(SupervisedEngine):
         """Why vocal separation cannot run on audio.cpp, without paths (the capability report reaches
         peers), or None when it can: the server binary and the Mel-Band RoFormer package are both here.
         The runner and the capability report both ask this, so they agree on which engine runs it."""
+        return self._package_problem(MEL_BAND_ROFORMER_PACKAGE, "Mel-Band RoFormer")
+
+    def ace_music_problem(self) -> Optional[str]:
+        """Why ACE Music V1 Flash cannot run here, without paths (the capability report reaches peers), or None
+        when it can: the server binary and the ACE Music package are both here. The runner and the capability
+        report both ask this."""
+        return self._package_problem(ACE_MUSIC_PACKAGE, ACE_MUSIC_NAME)
+
+    def _package_problem(self, package: Path, name: str) -> Optional[str]:
         if not self.alive():
             self.reload_config()
         if self.installed_problem():
             return "audio.cpp is not installed"
-        if not self.package_path(MEL_BAND_ROFORMER_PACKAGE).is_file():
-            return (f"audio.cpp has no Mel-Band RoFormer package ({MEL_BAND_ROFORMER_PACKAGE.as_posix()} is not "
-                    "in [music] audiocpp_models_dir)")
+        if not self.package_path(package).is_file():
+            return f"audio.cpp has no {name} package ({package.as_posix()} is not in [music] audiocpp_models_dir)"
         return None
 
     def _end_child(self, proc: Any) -> None:

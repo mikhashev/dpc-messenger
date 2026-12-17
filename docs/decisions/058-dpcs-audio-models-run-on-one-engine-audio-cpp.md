@@ -153,6 +153,19 @@ package by name and sha256, and its MIT weights beside audio.cpp's Apache-2.0. W
 the package the Python venv runs it as before, and the capability's reason says why; with neither, the
 job is refused naming both. The venv stays until THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM.
 
+Slice 3, ACE-MUSIC-V1-FLASH-IS-NOT-IN-THE-MUSIC-PLAYER, built for a new song from text only (cover and
+continuation are a later card): the `generate_from_text` engine `acemusic` (CC's word) loads
+`ACE-Music-V1-Flash-GGUF/ace-music-v1-flash-q8_0.gguf` from `[music] audiocpp_models_dir` as family
+`ace_music`, task `gen`, and runs one `POST /v1/tasks/run` per variant with `text` (the style), `lyrics`,
+`language` (the vocal language when known), `duration_sec`, `seed` (`seed + i`), `num_inference_steps` 15 and
+`options.sampler_mode` `ab3`, under the lease `music:audiocpp`; each 48 kHz WAV becomes a FLAC take whose record
+names the build, the package and its sha256, and the weights' licence `ace-music-v1-flash-community` with the
+credit it asks for. The capability report offers it only with the server and the package, a reason otherwise;
+it is never `[music] default_engine` (the song jobs' default too). Decision 5's credit: a clickable "ACE Music"
+link to acemusic.ai in the Create form while ACE Music is chosen or can run, on its takes in review, in the
+agent's approval card and in README.md; DPC has no About or Credits screen. Settings: none new; the precision
+stays Q8_0 in code until A-MUSIC-ENGINE-LOADS-ONLY-THE-PRECISION-ITS-CODE-NAMES-SO-THE-PERSON-CANNOT-CHOOSE-ANOTHER.
+
 Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
 (this ADR), DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,
 VOCAL-SEPARATION-RUNS-IN-A-PYTHON-VENV-WITH-TORCH-THAT-AUDIO-CPP-MAKES-UNNECESSARY,

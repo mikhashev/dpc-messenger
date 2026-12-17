@@ -2,8 +2,9 @@
 one at a time, oldest first (SPEC §5, §6; §12 decisions 31-35, 40; ADR-051 D30-D32, D35).
 
 A job runs on the engine its params name (`job_schemas.engine_of`): yue2.cpp by default
-(Mike #198), or acestep.cpp. Both share the steps below except where each engine's own
-requests and answers differ; "yue2.cpp" at the end says how it differs. Before an engine
+(Mike #198), acestep.cpp, or ACE Music V1 Flash on the audio.cpp server. They share the steps below
+except where each engine's own requests and answers differ; "yue2.cpp" and "ACE Music" at the end say
+how they differ. Before an engine
 starts, the other music engine is made to leave the card (`MusicEngines.exclusive`: an idle
 one is stopped, a busy one is waited for).
 
@@ -114,6 +115,15 @@ backbone and its sha256, the adapters with the source and both split sha256s and
 strengths, `cot`, and the duration cap beside the received length. Cancel stops between
 variants and cancels the engine's job in flight. A job's engine-job limit grows with the
 cap (about 3.5x real time on the trial card).
+
+**ACE Music** (`acemusic`, ADR-058 decision 4). Refused before the card when audio.cpp or its package is
+missing (`AudioCppServer.ace_music_problem`, what the report says too). Like yue2.cpp, one request per variant
+with seed `seed + i`, every body written as payload `run.v<n>.request.json` before the card wait. The job
+holds audio.cpp's lease `music:audiocpp` with ACE Music's VRAM estimate; the server starts, loads the package
+(family `ace_music`, task `gen`) and answers each `POST /v1/tasks/run` with a 48 kHz stereo WAV, which goes
+the way of every take (FLAC, QA with the duration as an exact length, the record of
+`provenance.build_ace_music_record` with the weights' licence and the credit it asks for). A cancel drops the
+request in flight (the server has no cancel for a run).
 
 **Region edits** (`edit` jobs with a built action, `region_edit.py`; ADR-051 row B4). The same queue,
 oldest first. Before the card: the base track is looked up in the library (gone, missing, or its audio
@@ -364,6 +374,29 @@ def build_lm_body(params: Mapping[str, Any], seed: int) -> bytes:
         "vae": MODEL_FILES["vae"],
     })
     return json.dumps(req, ensure_ascii=False).encode("utf-8")
+
+
+def ace_music_request_name(variant: int) -> str:
+    return f"run.v{variant}.request.json"
+
+
+def build_ace_music_body(params: Mapping[str, Any], seed: int) -> bytes:
+    """One variant's audio.cpp `/v1/tasks/run` body for ACE Music, `{model, request}` (app/server/api.md
+    `NestedRunRequest`; the request's fields are `TaskRequest`'s): the style as `text`, the lyrics as written
+    (none for an instrumental: the model then sings none), `duration_sec`, `seed`, the steps and, in `options`,
+    the sampler; `language` is the vocal language when one is known (`vocal_language_for`), else left to the
+    model's plan and its classifier."""
+    lyrics = params.get("lyrics")
+    req: Dict[str, Any] = {"text": params["style"]}
+    if lyrics is not None:
+        req["lyrics"] = lyrics
+        language = vocal_language_for(params, lyrics)
+        if language and language != js.VOCAL_LANGUAGE_UNKNOWN:
+            req["language"] = language
+    req.update({"duration_sec": float(params["duration_s"]), "seed": seed,
+                "num_inference_steps": ac.ACE_MUSIC_INFERENCE_STEPS,
+                "options": {"sampler_mode": ac.ACE_MUSIC_SAMPLER}})
+    return json.dumps({"model": ac.ACE_MUSIC_MODEL_ID, "request": req}, ensure_ascii=False).encode("utf-8")
 
 
 def yue2_request_name(variant: int) -> str:
@@ -942,6 +975,9 @@ class MusicJobRunner:
             if job.get("compute"):
                 await self._run_remote(job)
                 return
+            if js.engine_of(job["params"]) == js.ENGINE_ACEMUSIC:
+                await self._run_ace_music(job)
+                return
             started = False
             try:
                 while True:
@@ -1069,10 +1105,12 @@ class MusicJobRunner:
                 if await self._cancelled(job_id):
                     return
                 raise
-        self.current_engine = key
+        self.current_engine = ac.KEY if key == js.ENGINE_ACEMUSIC else key
         engine_job: List[Optional[str]] = [None]
         try:
-            if key == js.ENGINE_YUE2:
+            if key == js.ENGINE_ACEMUSIC:
+                await self._produce_ace_music(job_id, job["params"], seed, engine)
+            elif key == js.ENGINE_YUE2:
                 try:
                     await self._produce_yue2(job_id, job["params"], seed, engine, engine_job)
                 except MusicEngineError as exc:
@@ -1382,6 +1420,166 @@ class MusicJobRunner:
                   "engine": identity.get("engine") or "acestep.cpp",
                   "lm_seed": lm_seed if isinstance(lm_seed, int) and not isinstance(lm_seed, bool)
                   and 0 <= lm_seed <= js.LM_SEED_MAX else None})
+
+    # -- ACE Music on audio.cpp: one /v1/tasks/run per variant -------------------------------------
+
+    async def _run_ace_music(self, job: dict) -> None:
+        """A `generate_from_text` job on ACE Music (module docstring): the checks and the payloads before the card,
+        then one use of audio.cpp's lease for the whole job, as `run_job` holds a song engine's."""
+        job_id = job["id"]
+        engine = self.engines.find(ac.KEY)
+        ask = getattr(engine, "ace_music_problem", None)
+        if engine is None or not callable(ask):
+            await self._refuse(job_id, "audio.cpp is not set up in this DPC; ACE Music runs on it")
+            return
+        problem = await asyncio.to_thread(ask)
+        if problem:
+            await self._refuse(job_id, problem)
+            return
+        try:
+            seed = await self._ace_music_payloads(job)
+        except MusicJobError as exc:
+            await self._refuse(job_id, exc.message)
+            return
+        shown = _CardWait(self, job_id, engine.card_lease)
+        try:
+            try:
+                async with engine.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id),
+                                         on_wait=shown, expected_s=js.music_expected_s(job["params"]),
+                                         vram_mib=ac.ACE_MUSIC_VRAM_MIB):
+                    await shown.settled()
+                    await self._run_on_the_card(job_id, job, js.ENGINE_ACEMUSIC, engine, b"", seed)
+                    await self._align_in_the_jobs_use(job_id, engine)
+            except _Cancelled:
+                await shown.settled()
+                self._clear_deferred_align(job_id)
+                logger.info("music: job %s cancelled while it waited for the card", job_id)
+            finally:
+                # A grant with nothing on the card goes back; a running server keeps it until a contender's yield.
+                engine.card_lease.release_when_empty("its job ended with no engine running", holds=engine.alive)
+            await self._finalize_deferred(job_id)
+        finally:
+            self._clear_deferred_align(job_id)
+
+    async def _ace_music_payloads(self, job: dict) -> int:
+        """Every variant's `/v1/tasks/run` body on disk before the card wait (seed `seed + i`), written now or
+        reused from an earlier start so the seeds do not change. Returns the job's seed."""
+        job_id, params = job["id"], job["params"]
+        names = [ace_music_request_name(v) for v in range(1, int(params["variants"]) + 1)]
+        have = {p["name"] for p in job.get("payloads") or []}
+        if names[0] in have:
+            raw = await self._call(self.store.read_payload, job_id, names[0])
+            try:
+                seed = json.loads(raw.decode("utf-8"))["request"]["seed"]
+            except (ValueError, UnicodeDecodeError, KeyError, TypeError):
+                seed = None
+            if isinstance(seed, bool) or not isinstance(seed, int):
+                raise MusicJobError("invalid_payload", f"invalid_payload: stored payload {names[0]!r} has invalid seed")
+        else:
+            seed = params["seed"] if params.get("seed") is not None else int(self._draw_seed())
+        wrote = False
+        for index, name in enumerate(names):
+            if name not in have:
+                await self._call(self.store.write_payload, job_id, name,
+                                 build_ace_music_body(params, variant_seed(seed, index)), endpoint="/v1/tasks/run")
+                wrote = True
+        if wrote:
+            self._emit(await self._get(job_id))
+        return seed
+
+    async def _engine_call(self, job_id: str, call: Awaitable[Any]) -> Any:
+        """Await an audio.cpp call while reading the person's cancel every `engine_poll_s`. A cancel drops the
+        request: the server has no cancel for a run, so it finishes and keeps the model until a contender's
+        yield unloads and stops it."""
+        run = asyncio.ensure_future(call)
+        try:
+            while not run.done():
+                await asyncio.wait({run}, timeout=self.engine_poll_s)
+                if not run.done():
+                    await self._check(job_id)
+        except BaseException:
+            run.cancel()
+            with contextlib.suppress(BaseException):
+                await run
+            raise
+        return run.result()
+
+    async def _produce_ace_music(self, job_id: str, params: Mapping[str, Any], seed: int, engine: Any) -> None:
+        """Start the server, load the ACE Music package, run each variant's stored body and store its WAV as a take."""
+        from .capabilities import ace_music_model_entry
+        variants = int(params["variants"])
+        await self._progress(job_id, 0.05)
+        await self._check(job_id)
+        await self._start_engine(job_id, ac.KEY, engine)
+        package = engine.package_path(ac.ACE_MUSIC_PACKAGE)
+        identity = await asyncio.to_thread(engine.identity, packages={"model": package})
+        model = identity["models"]["model"]
+        model.update({**ace_music_model_entry(model.get("file")), "size_bytes": model.get("bytes")})
+        await self._check(job_id)
+        await self._engine_call(job_id, engine.load_model(ac.ACE_MUSIC_MODEL_ID, package, family=ac.ACE_MUSIC_FAMILY,
+                                                          task=ac.ACE_MUSIC_TASK))
+        await self._progress(job_id, 0.1)
+        out_dir = self.generated_root / job_id
+        await asyncio.to_thread(out_dir.mkdir, parents=True, exist_ok=True)
+        slug = slug_of(job_request_title(await self._get(job_id)) or params.get("style") or "")
+        # A safety net for a stuck server, not an estimate (as for yue2.cpp).
+        timeout_s = max(self.engine_job_timeout_s, float(params["duration_s"]) * 6 + 300)
+        version = identity.get("version") or ""
+        for index in range(variants):
+            variant = index + 1
+            await self._check(job_id)
+            name = ace_music_request_name(variant)
+            sent = json.loads((await self._call(self.store.read_payload, job_id, name)).decode("utf-8"))
+            v_seed = int(sent["request"]["seed"])
+            wav = out_dir / f"run.v{variant}.wav.part"
+            try:
+                await self._engine_call(job_id, engine.run_task(sent["model"], sent["request"], dest=wav,
+                                                                timeout_s=timeout_s))
+                if not wav.is_file():
+                    raise MusicEngineError("engine_refused", f"audio.cpp's ACE Music run answered no audio "
+                                                             f"(variant {variant})")
+                await self._check(job_id)
+                job = await self._get(job_id) or {}
+                payloads = {p["name"]: p["sha256"] for p in job.get("payloads") or []}
+
+                def make_record(facts: Dict[str, Any], *, _sent=sent, _v=variant, _vs=v_seed,
+                                _job=job, _payloads=payloads) -> Dict[str, Any]:
+                    return prov.build_ace_music_record(
+                        job_id=job_id, variant=_v, params=params, identity=identity, sent=_sent, seed=seed,
+                        variant_seed=_vs, payloads=_payloads, engine_choice=_job.get("engine_choice"),
+                        requested_by=_job.get("requested_by"), job_request=_job.get("request"), **facts)
+
+                await self._store_take(
+                    job_id, params, out_dir, slug, variant, wav, 0, wav.stat().st_size, latent_sha=None,
+                    provenance=make_record, title=take_title_of(job, variant, variants, "") or None,
+                    artist="DPC (ACE Music on audio.cpp)",
+                    comment=(f"Generated by DPC with {ac.ACE_MUSIC_NAME} ({ac.ACE_MUSIC_ATTRIBUTION['url']}) on "
+                             f"audio.cpp {version}; job {job_id}, variant {variant}, seed {v_seed}").replace("  ", " "),
+                    tags={"DPC_ENGINE": ac.ENGINE_ID, "DPC_MODEL": ac.ACE_MUSIC_NAME, "DPC_SEED": str(v_seed),
+                          "DPC_SYNTH_BATCH_SIZE": "1", "DPC_SYNTH_BATCH_INDEX": "0"},
+                    record={
+                        "task_type": "text2music",
+                        "engine": {k: identity.get(k) for k in ("engine", "version", "commit", "binaries",
+                                                                "server_args")},
+                        "models": identity.get("models"),
+                        "engine_choice": job.get("engine_choice"),
+                        "payloads": payloads,
+                        "seed": seed,
+                        "variant_seed": v_seed,
+                        "synth_batch_size": 1,
+                        "synth_batch_index": 0,
+                        "request": sent["request"],
+                    },
+                    take={"seed": v_seed, "synth_batch_size": 1, "synth_batch_index": 0, "payload": name,
+                          "engine": ac.ENGINE_ID, "lm_seed": None})
+            finally:
+                try:
+                    wav.unlink()
+                except OSError:
+                    pass
+            await self._progress(job_id, round(0.1 + 0.9 * variant / variants, 4))
+        await self._check(job_id)
+        await self._complete_generation(job_id)
 
     # -- yue2.cpp: one /synth per variant, batch 1 ----------------------------------------
 
@@ -2326,20 +2524,9 @@ class MusicJobRunner:
                                 task=ac.MEL_BAND_ROFORMER_TASK)
         await self._check(job_id)
         await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
-        run = asyncio.ensure_future(engine.run_task(
+        result = await self._engine_call(job_id, engine.run_task(
             ac.MEL_BAND_ROFORMER_MODEL_ID, {}, source=source, rate=ac.MEL_BAND_ROFORMER_RATE,
             channels=ac.MEL_BAND_ROFORMER_CHANNELS, named_dir=work_dir))
-        try:
-            while not run.done():
-                await asyncio.wait({run}, timeout=self.engine_poll_s)
-                if not run.done():
-                    await self._check(job_id)
-        except BaseException:
-            run.cancel()
-            with contextlib.suppress(BaseException):
-                await run
-            raise
-        result = run.result()
         outputs = {str(item.get("id")): item for item in result.get("named_audio_outputs") or []
                    if isinstance(item, dict)}
         found = []

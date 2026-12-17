@@ -584,6 +584,8 @@ def _approval_about(job_type: str, params: Dict[str, Any]) -> str:
     duration = _duration_s(params)
     long = f", {duration:g} s long" if duration else ""
     engine = params.get("engine") or "default engine"
+    if engine == js.ENGINE_ACEMUSIC:   # its licence asks for the credit wherever music is made (section 3)
+        engine = "ACE Music V1 Flash on audio.cpp (ACE Music: https://acemusic.ai)"
     try:
         eta = js.music_expected_s(params)
     except Exception:
@@ -1934,7 +1936,8 @@ def get_tools() -> List[ToolEntry]:
                 "params": {"type": "object",
                            "description": "generate_from_text: style (text, required), lyrics (text with "
                                           "[verse]/[chorus] tags; null for an instrumental), variants (1-4), "
-                                          "duration_s, engine (see music_capabilities), seed, vocal_language (below); on yue2 also "
+                                          "duration_s, engine (yue2, acestep, or acemusic: ACE Music V1 Flash on audio.cpp, new songs "
+                                          "from text only; see music_capabilities), seed, vocal_language (below); on yue2 also "
                                           "backbone (stock by default, or another one music_capabilities "
                                           "lists under engines.yue2.backbones as present), cot (full, melody "
                                           "or off) and adapters ([{name, music, sound}], at most 4, names from "
@@ -1968,7 +1971,7 @@ def get_tools() -> List[ToolEntry]:
                                           "runs on yue2 by default (it needs the lyrics; acestep needs none), "
                                           "is as long as its source, and takes cover_strength (acestep, 0-1) or "
                                           "cot (melody, the default, or full) and vocal_only (yue2). "
-                                          "vocal_language (acestep only, sung lyrics and repaints; refused on yue2 "
+                                          "vocal_language (acestep and acemusic, sung lyrics and repaints; refused on yue2 "
                                           "and on an instrumental): the language sung, a code such as en or ru; "
                                           "left out, DPC reads it from the lyrics text and names none when it "
                                           "cannot tell. When there is no text to read it from (lyrics_mode new "

@@ -5,12 +5,14 @@ the field names of app/server/api.md and errors in its `Error` shape. A run of a
 `asr` answers a transcript; any other answers a short Base64 WAV as `audio` and two `named_audio_outputs`
 (under the mode `separation`, a run of a `sep` model answers as Mel-Band RoFormer does: only the two
 `named_audio_outputs`, `vocals` and `instrumental`, each a short 44.1 kHz stereo WAV whose samples are 1
-and 2, so a test can tell them apart). No GPU, no model is read: a load only checks that the path exists.
+and 2, so a test can tell them apart; under the mode `ace_music`, a run of a `gen` model of family `ace_music`
+answers as ACE Music does: refused without a `text` caption or with audio input, else one `audio`, a 48 kHz
+stereo WAV of `duration_sec` seconds (default 30) whose samples are the seed modulo 1000). No GPU, no model is read: a load only checks that the path exists.
 A run whose `request.audio` names a file has `_input_wav` in its recorded body: the rate and channels
 read from that file's WAV header (null when it is not a WAV).
 
 `FAKE_AUDIOCPP_MODE` (comma-separated): `exit_at_start`, `no_ui_management` (`/health` says false),
-`fail_run` (400 `invalid_request_error`), `busy_run` (503 `server_busy`), `unload_fails` (500),
+`fail_run` (400 `invalid_request_error`), `ace_music` (above), `busy_run` (503 `server_busy`), `unload_fails` (500),
 `separation` (above), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
 other requests meanwhile).
 `FAKE_AUDIOCPP_RECORD`, when set, is a folder where the start (`000-start.json`: argv and the config)
@@ -146,6 +148,16 @@ def main():
                 "named_audio_outputs": [{"id": "vocals", "audio": stem(1), "sample_rate": 44100, "channels": 2},
                                         {"id": "instrumental", "audio": stem(2), "sample_rate": 44100, "channels": 2}],
                 "timing": {"wall_ms": 1.0}})
+        if "ace_music" in modes and registered[model]["family"] == "ace_music":
+            if registered[model]["task"] != "gen":
+                return error(500, "ACE Music requires the gen task", "server_error")
+            if not request.get("text") or audio is not None:
+                return error(400, "ACE Music requires a caption as text and does not accept audio input",
+                             "invalid_request_error")
+            seconds = float(request.get("duration_sec", 30))
+            song = wav16(n=int(round(seconds * 48000)), rate=48000, channels=2, sample=int(request.get("seed", 42)) % 1000)
+            return web.json_response({"audio": base64.b64encode(song).decode("ascii"), "sample_rate": 48000,
+                                      "channels": 2, "timing": {"wall_ms": 1.0}})
         if registered[model]["task"] == "asr":
             return web.json_response({"text": "hello from the fake", "language": request.get("language", "en"),
                                       "timing": {"wall_ms": 1.0, "audio_duration_ms": 10.0, "rtf": 0.1}})

@@ -53,6 +53,7 @@
     jobSourceTrackId,
     ORIGINAL_NAME,
     REGION_CONTEXT_S,
+    jobAttribution,
     jobStateText,
     levelMatch,
     reasonPayload,
@@ -615,6 +616,12 @@
           {/if}
           {#if lyricsHeardLine(t.qc)}<p class="muted tiny" title={t.qc?.lyrics_heard?.reason ?? ''}>{lyricsHeardLine(t.qc)}</p>{/if}
           <p class="muted tiny">{takeInfo(t)}</p>
+          {#if jobAttribution(job)}
+            {@const credit = jobAttribution(job)!}
+            <!-- ACE Music's licence, section 3: a visible, clickable credit where its music is played. -->
+            <p class="tiny take-credit" data-ace-music-credit>Made with
+              <a href={credit.url} target="_blank" rel="noopener noreferrer">{credit.text}</a></p>
+          {/if}
           {#if judgeOffered(jobQc) || measureQaOffered(qa.kind)}
             <div class="take-actions qc-actions">
               {#if measureQaOffered(qa.kind)}
@@ -693,6 +700,8 @@
 </section>
 
 <style>
+  .take-credit { margin: 0; color: #c9d1d9; }
+  .take-credit a { color: #58a6ff; text-decoration: underline; }
   /* The judge line under a take's QA badge (the other review classes live in MusicCreate.svelte). */
   .qc-line { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; margin: 2px 0 0; font-size: 12px; color: #c9d1d9; }
   .qc-line.fail { color: #f0c674; }

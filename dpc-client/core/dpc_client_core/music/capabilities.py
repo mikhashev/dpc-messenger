@@ -21,9 +21,12 @@ starts it when a job runs. The states:
 free is not part of availability: a job on an available engine is queued and waits for
 the card (SPEC decision 32).
 
-**Two engines** (SPEC §12 decision 40, Mike #198): yue2.cpp, the default, and acestep.cpp.
+**Song engines** (SPEC §12 decision 40, Mike #198): yue2.cpp, the default, and acestep.cpp; and
+for a new song from text also ACE Music V1 Flash on the audio.cpp server (`acemusic`, ADR-058 decision
+4), which has no supervisor of its own: its status is audio.cpp's, `not_installed` while the server or
+the ACE Music package is missing (`AudioCppServer.ace_music_problem`, the runner's own check).
 The report keeps `engine` (the default engine's status, for an older reader) and adds
-`engines` (each by its job-param word, `yue2` and `acestep`, with what its form needs:
+`engines` (each by its job-param word, `yue2`, `acestep` and `acemusic`, with what its form needs:
 backbones, adapters found, limits) and `default_engine`. `generate_from_text` is
 `supported` when at least one engine is available; a proposal is checked against the
 engine it names (`unsupported_reason(type, params)`), and its YuE2 backbone and adapters
@@ -75,18 +78,32 @@ AVAILABLE_ENGINE_STATES = frozenset({"stopped", "starting", "running"})
 ENGINE_LICENCE_SUMMARIES: Dict[str, str] = {
     js.ENGINE_ACESTEP: "MIT (commercial OK)",
     js.ENGINE_YUE2: "CC BY-NC 4.0 (non-commercial)",
+    js.ENGINE_ACEMUSIC: "ACE Music v1 Flash Community License (commercial use conditional, credit required)",
 }
+ACE_MUSIC_ENGINE_NAME = "ACE Music V1 Flash (audio.cpp)"
+
+
+def ace_music_model_entry(file: Optional[str] = None) -> Dict[str, Any]:
+    """ACE Music's weights as a record's `models` entry: its name, source, licence and the credit the licence asks
+    for (`music/audiocpp.py`)."""
+    from . import audiocpp as ac   # audiocpp imports this module
+    return {"name": ac.ACE_MUSIC_NAME, "file": file or ac.ACE_MUSIC_PACKAGE.name, "source_url": ac.ACE_MUSIC_SOURCE_URL,
+            "licence_url": ac.ACE_MUSIC_LICENCE_URL, "licence": ac.ACE_MUSIC_LICENCE,
+            "attribution": dict(ac.ACE_MUSIC_ATTRIBUTION)}
 
 
 def _engine_licence_info(key: str) -> Dict[str, Any]:
-    """Return `{licence_key, non_commercial, licence_summary}` for engine key `key`."""
+    """Return `{licence_key, non_commercial, licence_summary}` for engine key `key`, and for `acemusic` the
+    `attribution` its licence asks the player to show (`{text, url}`)."""
     engine_id = js.ENGINE_IDS.get(key, key)
     backbone = js.YUE2_BACKBONE_DEFAULT if key == js.ENGINE_YUE2 else None
-    rec = mp_provenance.licence_record(engine_id, backbone=backbone)
+    models = {"model": ace_music_model_entry()} if key == js.ENGINE_ACEMUSIC else None
+    rec = mp_provenance.licence_record(engine_id, backbone=backbone, models=models)
     return {
         "licence_key": rec["key"],
         "non_commercial": rec["non_commercial"],
         "licence_summary": ENGINE_LICENCE_SUMMARIES.get(key, rec["key"]),
+        **({"attribution": dict(models["model"]["attribution"])} if models else {}),
     }
 
 SUPPORTED, PLANNED, UNSUPPORTED = "supported", "planned", "unsupported"
@@ -257,7 +274,7 @@ class MusicCapabilities:
         self._engines: Dict[str, Any] = dict(engines or {})
         self._vocal_separator = vocal_separator
         self._configured_default_engine = (
-            default_engine if default_engine in js.FROM_TEXT_ENGINES else js.DEFAULT_FROM_TEXT_ENGINE
+            default_engine if default_engine in js.DEFAULT_ENGINE_CHOICES else js.DEFAULT_FROM_TEXT_ENGINE
         )
         self._default_engine_source = default_engine_source
         # Every edit decodes the track with ffmpeg (the control, region_edit.py).
@@ -269,7 +286,7 @@ class MusicCapabilities:
         if self._default_engine_source is not None:
             try:
                 value = self._default_engine_source()
-                if value in js.FROM_TEXT_ENGINES:
+                if value in js.DEFAULT_ENGINE_CHOICES:
                     return value
             except Exception:
                 logger.warning("music: reading default_engine_source failed", exc_info=True)
@@ -281,7 +298,7 @@ class MusicCapabilities:
 
     @default_engine.setter
     def default_engine(self, value: str) -> None:
-        if value in js.FROM_TEXT_ENGINES:
+        if value in js.DEFAULT_ENGINE_CHOICES:
             self._configured_default_engine = value
 
     def resolve_default_engine(
@@ -291,14 +308,14 @@ class MusicCapabilities:
 
         An engine that is not installed is never silently chosen: if the configured
         default is not available, fall back to the next installed engine in
-        `FROM_TEXT_ENGINES` and return a clear reason explaining why.
+        `DEFAULT_ENGINE_CHOICES` (an engine the song jobs run on too) and return a clear reason explaining why.
         """
         configured = self.configured_default_engine
         st_map = dict(statuses) if statuses is not None else self.engine_statuses()
         cfg_status = st_map.get(configured)
         if cfg_status is not None and cfg_status.available:
             return configured, configured, None
-        for candidate in js.FROM_TEXT_ENGINES:
+        for candidate in js.DEFAULT_ENGINE_CHOICES:
             if candidate == configured:
                 continue
             cand_status = st_map.get(candidate)
@@ -335,9 +352,31 @@ class MusicCapabilities:
     def engine_status(self, key: Optional[str] = None) -> EngineStatus:
         """The status of one engine (the default when `key` is None)."""
         key = key or self.default_engine
+        if key == js.ENGINE_ACEMUSIC and self._engines:
+            return self._ace_music_status()
         if self._engines and key not in self._engines:
             return EngineStatus(state="not_built", reason=f"no {key} engine in this DPC", key=key)
         return self._safe(self._probe_of(key), key)
+
+    def _ace_music_status(self) -> EngineStatus:
+        """ACE Music's status: audio.cpp's, under ACE Music's name and key, or `not_installed` with the reason
+        (no path: the report reaches peers) while the server or the package is missing."""
+        key = js.ENGINE_ACEMUSIC
+        named = {"engine_id": js.ENGINE_IDS[key], "name": ACE_MUSIC_ENGINE_NAME, "key": key, "supervised": True}
+        engine = self._engines.get(AUDIOCPP_KEY)
+        ask = getattr(engine, "ace_music_problem", None)
+        if engine is None or not callable(ask):
+            return EngineStatus(state="not_built", reason="audio.cpp is not set up in this DPC", **named)
+        try:
+            problem = ask()
+        except Exception as exc:
+            logger.warning("music: asking audio.cpp whether it can run ACE Music failed", exc_info=True)
+            return EngineStatus(state="error", reason=f"audio.cpp could not be asked ({type(exc).__name__})", **named)
+        if problem:
+            return EngineStatus(state="not_installed", reason=problem, **named)
+        st = self._safe(engine.status if hasattr(engine, "status") else engine, key)
+        return EngineStatus(state=st.state, reason=st.reason, version=st.version, models=st.models,
+                            card_wait=st.card_wait, **named)
 
     def engine_statuses(self) -> Dict[str, EngineStatus]:
         """Every engine's status; a single probe is read once for all of them."""
@@ -768,6 +807,11 @@ class MusicCapabilities:
         if key == js.ENGINE_ACESTEP:
             out.update({"dit_model": js.FROM_TEXT_DIT_MODEL, "dit_quant": js.FROM_TEXT_DIT_QUANT,
                         "inference_steps": js.FROM_TEXT_INFERENCE_STEPS, "synth_batch": "variants in one request"})
+        elif key == js.ENGINE_ACEMUSIC:
+            from . import audiocpp as ac   # audiocpp imports this module
+            out.update({"model": ac.ACE_MUSIC_NAME, "package": ac.ACE_MUSIC_PACKAGE.as_posix(),
+                        "inference_steps": ac.ACE_MUSIC_INFERENCE_STEPS, "sampler": ac.ACE_MUSIC_SAMPLER,
+                        "synth_batch": "1 per variant, seed + variant index", "job_types": [js.GENERATE_FROM_TEXT]})
         else:
             out.update({
                 "duration_is_cap": True,
@@ -822,8 +866,8 @@ class MusicCapabilities:
                 "licence": {"key": "mit", "non_commercial": False},
                 **vs_info,
             }
-        # audio.cpp (ADR-058): its state beside the song engines; `engines` keeps the two song engines a job
-        # can name. `separate_vocals` runs on it when it can (`job_types.separate_vocals.engine`).
+        # audio.cpp (ADR-058): its state beside the song engines; `engines` keeps the engines a job can name
+        # (`acemusic` runs on audio.cpp). `separate_vocals` runs on it when it can (`job_types.separate_vocals.engine`).
         audiocpp_entry: Optional[Dict[str, Any]] = None
         audiocpp = self._engines.get(AUDIOCPP_KEY)
         if audiocpp is not None:

@@ -197,8 +197,12 @@ def licence_record(engine: str, *, backbone: Optional[str] = None, adapters: Any
         for role, m in models.items():
             m = m if isinstance(m, Mapping) else {}
             lic = m.get("licence")
-            parts.append({"role": "weights", "name": f"{m.get('name') or role} ({m.get('file') or 'no file'})",
-                          "licence": lic if isinstance(lic, str) and _LICENCE_KEY_RE.match(lic) else LICENCE_UNKNOWN})
+            part = {"role": "weights", "name": f"{m.get('name') or role} ({m.get('file') or 'no file'})",
+                    "licence": lic if isinstance(lic, str) and _LICENCE_KEY_RE.match(lic) else LICENCE_UNKNOWN}
+            # A licence that asks for a visible credit (ACE Music's section 3) names it beside the key.
+            if isinstance(m.get("attribution"), Mapping):
+                part["attribution"] = {k: str(m["attribution"][k]) for k in ("text", "url") if k in m["attribution"]}
+            parts.append(part)
     else:
         parts.append({"role": "weights", "name": f"{engine} models", "licence": LICENCE_UNKNOWN})
     keys = {p["licence"] for p in parts}
@@ -684,6 +688,50 @@ def build_yue2_record(*, job_id: str, variant: int, created_at: str, params: Map
     return rec
 
 
+
+
+def build_ace_music_record(*, job_id: str, variant: int, created_at: str, params: Mapping[str, Any],
+                           identity: Mapping[str, Any], sent: Mapping[str, Any], seed: int, variant_seed: int,
+                           duration_received_s: Optional[float], loudness: Optional[Mapping[str, Any]],
+                           engine_output: Mapping[str, Any], postprocess: Mapping[str, Any],
+                           output: Mapping[str, Any], payloads: Optional[Mapping[str, str]] = None,
+                           device: Optional[Mapping[str, Any]] = None,
+                           engine_choice: Optional[Mapping[str, Any]] = None,
+                           requested_by: Optional[Mapping[str, Any]] = None,
+                           job_request: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """The record of one ACE Music V1 Flash take made on audio.cpp: the `/v1/tasks/run` body as sent (`sent`,
+    `{model, request}`), the build, the package by name and sha256 with its licence and the attribution it asks
+    for. The run returns no codes, so the take has no genome id: the request, the seed and the build are what
+    repeat it."""
+    rec = _base(engine="audio.cpp", job_id=job_id, variant=variant, created_at=created_at, identity=identity,
+                device=device, payloads=payloads)
+    _add_engine_choice(rec, engine_choice)
+    _add_request_provenance(rec, requested_by, job_request)
+    rec["licence"] = licence_record("audio.cpp", models=identity.get("models"))
+    req = sent.get("request") if isinstance(sent.get("request"), Mapping) else {}
+    options = req.get("options") if isinstance(req.get("options"), Mapping) else {}
+    rec.update({
+        "task_type": "text2music",
+        "caption_sent": req.get("text"),
+        "bpm_sent": None, "keyscale_sent": None, "timesignature_sent": None,
+        "vocal_language_sent": req.get("language"),
+        "lyrics": req.get("lyrics"),
+        "instrumental": params.get("lyrics") is None,
+        "lyrics_prep": None,
+        "dpc_lyrics_prep": params.get("lyrics_prep") or {},
+        "pronunciation": stress_marks(params.get("lyrics")),
+        "seed": seed, "variant_seed": variant_seed,
+        "inference_steps": req.get("num_inference_steps", NOT_STORED),
+        "solver": options.get("sampler_mode", NOT_STORED),
+        "synth_batch_size": 1, "synth_batch_index": 0,
+        "duration_requested_s": params.get("duration_s"),
+        "duration_received_s": duration_received_s,
+        "loudness": dict(loudness) if loudness else NOT_STORED,
+        "relation": "song_from_own_text", "parents": [],
+        # audio.cpp answers a PCM16 WAV (api.md `TaskResult.audio`), not acestep's wav24: `bits` says which.
+        **_chain({**engine_output, "format": "wav"}, {**postprocess, "step": "wav_to_flac"}, output),
+    })
+    return rec
 
 
 def _with_parent_licence(licence: Dict[str, Any], parent_key: Optional[str],

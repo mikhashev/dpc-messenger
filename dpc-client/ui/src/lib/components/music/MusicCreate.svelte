@@ -33,6 +33,7 @@
   import { connectionStatus } from '$lib/coreService';
   import {
     BACKBONE_CHOICES,
+    DEFAULT_ENGINE_CHOICES,
     ENGINE_CHOICES,
     VOCAL_LANGUAGES,
     VOCAL_LANGUAGE_AUTO,
@@ -74,6 +75,9 @@
     jobNodeText,
     remoteInstrumentalText,
     programMissingText,
+    engineAttribution,
+    showsAceMusicCredit,
+    takesVocalLanguage,
     type EngineKey,
     type FormErrors,
     type MusicEngine,
@@ -118,11 +122,15 @@
   let fallbackNotice = $derived(defaultEngineFallbackNotice(caps));
   let selectedEngine = $derived<EngineKey>($musicCreateDraft.engine ?? defaultEngineOf(caps));
   let engineChoice = $derived(ENGINE_CHOICES.find(e => e.key === selectedEngine) ?? ENGINE_CHOICES[0]);
+  // ACE Music has no server of its own: once its package is here, its live state is audio.cpp's, which
+  // Start and Stop act on; until then the report says what is missing.
+  let liveEngineKey = $derived<string>(selectedEngine === 'acemusic' && caps?.engines?.acemusic?.available ? 'audiocpp' : selectedEngine);
   let engine = $derived<MusicEngine | null>(
-    jobsState.engines[selectedEngine]
-      ?? (engineKeyOf(jobsState.engine) === selectedEngine ? jobsState.engine : null)
+    jobsState.engines[liveEngineKey]
+      ?? (engineKeyOf(jobsState.engine) === liveEngineKey ? jobsState.engine : null)
       ?? caps?.engines?.[selectedEngine]
       ?? null);
+  let aceMusicCredit = $derived(showsAceMusicCredit(caps, selectedEngine) ? engineAttribution(caps, 'acemusic') : null);
   let limits = $derived(limitsFrom(caps, selectedEngine));
   // The install line: the model files' download, or a plain line for a missing program.
   let installOffer = $derived(engineInstallOffer(engine, caps?.engines?.[selectedEngine]));
@@ -180,8 +188,8 @@
     engineError = '';
     try {
       const a = start
-        ? await startEngine(selectedEngine, selectedEngine === 'yue2' ? $musicCreateDraft.backbone : undefined)
-        : await stopEngine(selectedEngine);
+        ? await startEngine(liveEngineKey, selectedEngine === 'yue2' ? $musicCreateDraft.backbone : undefined)
+        : await stopEngine(liveEngineKey);
       // A start can outlast the call's wait; the status event says how it ends.
       if (!a.ok && !/timed out/i.test(a.message)) engineError = a.message;
     } finally {
@@ -429,13 +437,13 @@
         disabled={defaultEngineBusy || !caps}
         aria-describedby="mc-default-engine-licences mc-default-engine-error"
       >
-        {#each ENGINE_CHOICES as choice (choice.key)}
+        {#each DEFAULT_ENGINE_CHOICES as choice (choice.key)}
           <option value={choice.key}>{choice.label} — {engineLicenceLabel(caps, choice.key)}</option>
         {/each}
       </select>
       {#if defaultEngineBusy}<span class="muted tiny">Saving…</span>{/if}
       <span id="mc-default-engine-licences" class="muted tiny">
-        {ENGINE_CHOICES.map(c => `${c.key === 'acestep' ? 'ACE-Step 1.5' : 'YuE2'}: ${engineLicenceLabel(caps, c.key)}`).join(' · ')}
+        {DEFAULT_ENGINE_CHOICES.map(c => `${c.key === 'acestep' ? 'ACE-Step 1.5' : 'YuE2'}: ${engineLicenceLabel(caps, c.key)}`).join(' · ')}
       </span>
     </div>
     {#if fallbackNotice}<p class="warn-text" role="status">{fallbackNotice}</p>{/if}
@@ -638,6 +646,11 @@
           {/each}
         </select>
         <p id="mc-engine-error" class="field-error" role="alert">{errors.engine ?? ''}</p>
+        {#if aceMusicCredit}
+          <!-- ACE Music's licence, section 3: a visible, clickable credit where music is made (Mike, team chat 459). -->
+          <p class="engine-credit" data-ace-music-credit>Songs on ACE Music V1 Flash:
+            <a href={aceMusicCredit.url} target="_blank" rel="noopener noreferrer">{aceMusicCredit.text}</a></p>
+        {/if}
       </div>
       {#if selectedEngine === 'yue2'}
         <div class="field">
@@ -722,7 +735,7 @@
     {/if}
     {#if instrumentalNote}<p class="muted tiny" role="status">{instrumentalNote}</p>{/if}
     <p id="mc-lyrics-error" class="field-error" role="alert">{errors.lyrics ?? ''}</p>
-    {#if selectedEngine === 'acestep' && !$musicCreateDraft.instrumental}
+    {#if takesVocalLanguage(selectedEngine) && !$musicCreateDraft.instrumental}
       <label class="field-label" for="mc-vocal-language">Vocal language</label>
       <select id="mc-vocal-language" class="list-select" bind:value={$musicCreateDraft.vocalLanguage}
         onchange={() => clearError('vocalLanguage')} aria-invalid={!!errors.vocalLanguage} aria-describedby="mc-vocal-language-error">
@@ -939,6 +952,8 @@
   .form-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
   .field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 120px; min-width: 0; }
   .engine-line { font-size: 13px; color: #c9d1d9; }
+  .engine-credit { font-size: 12px; color: #c9d1d9; margin: 2px 0 0; }
+  .engine-credit a { color: #58a6ff; text-decoration: underline; }
   .engine-line.warn { color: #f0c674; }
   .warn-text { font-size: 12px; color: #f0c674; }
 

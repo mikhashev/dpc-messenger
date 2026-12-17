@@ -1032,18 +1032,18 @@ class MusicCommandsMixin:
     # -- jobs and takes (no agent tool: ADR-051 Q1) ----------------------------------
 
     def _music_default_engine(self) -> str:
-        """Configured `[music] default_engine`, validated against `FROM_TEXT_ENGINES`."""
+        """Configured `[music] default_engine`, validated against `DEFAULT_ENGINE_CHOICES`."""
         getter = getattr(self.settings, "get_music_default_engine", None)
         if callable(getter):
             try:
                 val = getter()
-                if val in js.FROM_TEXT_ENGINES:
+                if val in js.DEFAULT_ENGINE_CHOICES:
                     return val
             except Exception:
                 logger.warning("music: reading get_music_default_engine failed; using %s", js.DEFAULT_FROM_TEXT_ENGINE)
                 return js.DEFAULT_FROM_TEXT_ENGINE
         raw = str(self._music_config_value("default_engine", js.DEFAULT_FROM_TEXT_ENGINE)).strip().lower()
-        if raw in js.FROM_TEXT_ENGINES:
+        if raw in js.DEFAULT_ENGINE_CHOICES:
             return raw
         logger.warning("[music] default_engine %r is unknown; using %s", raw, js.DEFAULT_FROM_TEXT_ENGINE)
         return js.DEFAULT_FROM_TEXT_ENGINE
@@ -1086,7 +1086,7 @@ class MusicCommandsMixin:
     def _music_engine_set(self) -> MusicEngines:
         """The music engine supervisors, built on first use; each re-reads its settings
         before each start. audio.cpp (ADR-058) is one of them for its start, stop, status and the
-        one-engine-on-the-card rule; no job type runs on it yet."""
+        one-engine-on-the-card rule; vocal separation and the `acemusic` song engine run on it."""
         if self._music_engines_instance is None:
             home = self.settings.dpc_home_dir
 
@@ -1271,7 +1271,7 @@ class MusicCommandsMixin:
             if not isinstance(engine, str):
                 raise MusicJobError(
                     "invalid_params",
-                    f"engine must be one of {', '.join(js.FROM_TEXT_ENGINES)}",
+                    f"engine must be one of {', '.join(js.DEFAULT_ENGINE_CHOICES)}",
                     field="engine",
                 )
             setter = getattr(self.settings, "set_music_default_engine", None)
@@ -1282,10 +1282,10 @@ class MusicCommandsMixin:
                     raise MusicJobError("invalid_params", str(exc), field="engine") from exc
             else:
                 chosen = engine.strip().lower()
-                if chosen not in js.FROM_TEXT_ENGINES:
+                if chosen not in js.DEFAULT_ENGINE_CHOICES:
                     raise MusicJobError(
                         "invalid_params",
-                        f"engine must be one of {', '.join(js.FROM_TEXT_ENGINES)}, got {engine!r}",
+                        f"engine must be one of {', '.join(js.DEFAULT_ENGINE_CHOICES)}, got {engine!r}",
                         field="engine",
                     )
                 if hasattr(self.settings, "set"):

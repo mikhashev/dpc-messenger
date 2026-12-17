@@ -18,7 +18,10 @@ stays `queued` with `state_reason` "waiting for the card: X holds it" (SPEC §5,
 decision 32).
 
 **`generate_from_text` engines** (SPEC §12 decision 40, Mike #198 2026-11-21: YuE2 is the
-default engine). `params.engine` is `"yue2"` (the default) or `"acestep"`. Records written
+default engine). `params.engine` is `"yue2"` (the default), `"acestep"` or `"acemusic"` (ACE Music
+V1 Flash on the audio.cpp server, ADR-058 decision 4; text to music only, no song job type runs on
+it, and it is never `[music] default_engine`, which also names the song jobs' engine:
+`DEFAULT_ENGINE_CHOICES`). Records written
 before 2026-11-21 carry the constant `"ace-step-1.5:text2music"` (`LEGACY_ACESTEP_ENGINE`),
 which still loads and means acestep; a record with no `engine` at all is read as acestep
 too, since every job before YuE2 ran there. The stored value is kept verbatim (the store
@@ -30,6 +33,10 @@ converts to FLAC.
 
 - acestep (SPEC §12 decisions 33-34): duration 10-600 s (default 120), ACE-Step turbo Q8,
   8 steps.
+- acemusic (ADR-058 decision 4): duration 10-600 s (default 120; audio.cpp takes 0.08-600 s and the model
+  "can end earlier", docs/models/ace_music.md), one `/v1/tasks/run` per variant with seed `seed + i`;
+  `vocal_language` as on acestep (audio.cpp's `language`; left out, the model's plan and its language
+  classifier choose); the yue2 keys are refused.
 - yue2 [P]: `duration_s` is a cap, not a length: the model ends the song on its own, and a
   30 s cap gave an intro without vocals in the trial, so the default is 180 s, from 30 to
   360 (the engine's own ceiling). `backbone` `stock` (default) or `rs-tw`; `cot` `full`
@@ -190,11 +197,13 @@ MAX_REASON_TEXT = 2000
 
 # generate_from_text engines (SPEC §12 decision 40).
 ENGINE_YUE2, ENGINE_ACESTEP = "yue2", "acestep"
-FROM_TEXT_ENGINES = (ENGINE_YUE2, ENGINE_ACESTEP)
+# ACE Music V1 Flash on the audio.cpp server (ADR-058 decision 4, music/audiocpp.py): text to music only.
+ENGINE_ACEMUSIC = "acemusic"
+FROM_TEXT_ENGINES = (ENGINE_YUE2, ENGINE_ACESTEP, ENGINE_ACEMUSIC)
 DEFAULT_FROM_TEXT_ENGINE = ENGINE_YUE2             # Mike #198, 2026-11-21
 LEGACY_ACESTEP_ENGINE = "ace-step-1.5:text2music"  # the one value before 2026-11-21
 FROM_TEXT_ENGINE = LEGACY_ACESTEP_ENGINE           # the old name, kept for callers
-ENGINE_IDS = {ENGINE_YUE2: "yue2.cpp", ENGINE_ACESTEP: "acestep.cpp"}
+ENGINE_IDS = {ENGINE_YUE2: "yue2.cpp", ENGINE_ACESTEP: "acestep.cpp", ENGINE_ACEMUSIC: "audio.cpp"}
 
 # Both engines.
 VARIANTS_MIN, VARIANTS_MAX, VARIANTS_DEFAULT = 1, 4, 2
@@ -219,6 +228,18 @@ ACESTEP_VOCAL_LANGUAGES = (
     "id", "is", "it", "ja", "ko", "la", "lt", "ms", "ne", "nl", "no", "pa", "pl", "pt", "ro", "ru", "sa", "sk", "sr",
     "sv", "sw", "ta", "te", "th", "tl", "tr", "uk", "ur", "vi", "yue", "zh", VOCAL_LANGUAGE_UNKNOWN,
 )
+
+# ACE Music on audio.cpp: the model takes 0.08-600 s (model_specs/ace_music.json `duration_sec`); DPC's floor is
+# acestep's, so a take is long enough for the length gate to judge (qa.LENGTH_CAP_MIN_S).
+ACEMUSIC_DURATION_MIN_S, ACEMUSIC_DURATION_MAX_S, ACEMUSIC_DURATION_DEFAULT_S = 10, 600, 120
+# Its caption and lyrics share one prompt of at most 4096 characters with their headings; an empty lyrics is
+# `[Instrumental]` there (src/models/ace_music/session.cpp `plan_song`).
+ACEMUSIC_PROMPT_MAX_CHARS = 4096
+
+
+def acemusic_prompt_chars(style: str, lyrics: Optional[str]) -> int:
+    """The length of ACE Music's prompt for this style and lyrics, counted as audio.cpp counts it (code points)."""
+    return len("# Caption\n" + style + "\n\n# Lyric\n" + (lyrics or "[Instrumental]") + "\n")
 
 # yue2.cpp [P] (decision 40): the duration is a cap.
 YUE2_DURATION_MIN_S, YUE2_DURATION_MAX_S, YUE2_DURATION_DEFAULT_S = 30, 360, 180
@@ -248,6 +269,7 @@ YUE2_INTRO_S = 20.0
 DURATION_LIMITS = {
     ENGINE_ACESTEP: (DURATION_MIN_S, DURATION_MAX_S, DURATION_DEFAULT_S),
     ENGINE_YUE2: (YUE2_DURATION_MIN_S, YUE2_DURATION_MAX_S, YUE2_DURATION_DEFAULT_S),
+    ENGINE_ACEMUSIC: (ACEMUSIC_DURATION_MIN_S, ACEMUSIC_DURATION_MAX_S, ACEMUSIC_DURATION_DEFAULT_S),
 }
 
 _PARAMS_FROM_TEXT_KEYS = ("lyrics", "style", "variants", "duration_s", "seed", "lyrics_prep", "engine",
@@ -557,7 +579,7 @@ def _check_range(schema: str, value: Any, where: str) -> None:
 
 
 def engine_of(params: Any) -> str:
-    """The engine word (`yue2` or `acestep`) of a `generate_from_text` job's params. The
+    """The engine word (`yue2`, `acestep` or `acemusic`) of a `generate_from_text` job's params. The
     legacy constant and a missing `engine` (a record from before YuE2) are acestep."""
     raw = params.get("engine") if isinstance(params, Mapping) else None
     if raw is None or raw == LEGACY_ACESTEP_ENGINE:
@@ -657,7 +679,9 @@ def _normalize_adapters(raw: Any) -> list:
 def check_vocal_language(params: Mapping[str, Any], engine: str, instrumental: bool) -> Optional[str]:
     """The person's `vocal_language` of a job, trimmed and lower case, or None when they left it empty (the key is
     then not stored, so a record written before the param still normalizes to itself; `runner.vocal_language_for`
-    says what is sent). acestep.cpp only, one of `ACESTEP_VOCAL_LANGUAGES`; an instrumental takes `unknown` alone."""
+    says what is sent). acestep.cpp and ACE Music only (audio.cpp passes any code through as the model's `language`,
+    src/models/ace_music/lyric_language.cpp), one of `ACESTEP_VOCAL_LANGUAGES`; an instrumental takes `unknown`
+    alone."""
     raw = params.get("vocal_language")
     if raw is None or (_is_str(raw) and not raw.strip()):
         return None
@@ -665,9 +689,9 @@ def check_vocal_language(params: Mapping[str, Any], engine: str, instrumental: b
     if value not in ACESTEP_VOCAL_LANGUAGES:
         raise ParamsError("vocal_language", f"vocal_language must be one of {', '.join(ACESTEP_VOCAL_LANGUAGES)}, "
                                             f"or left out, got {raw!r}")
-    if engine != ENGINE_ACESTEP:
-        raise ParamsError("vocal_language", "vocal_language is an acestep param; yue2.cpp takes no language input "
-                                            "(leave it out, or name engine acestep)")
+    if engine not in (ENGINE_ACESTEP, ENGINE_ACEMUSIC):
+        raise ParamsError("vocal_language", "vocal_language is an acestep or acemusic param; yue2.cpp takes no "
+                                            "language input (leave it out, or name engine acestep or acemusic)")
     if instrumental and value != VOCAL_LANGUAGE_UNKNOWN:
         raise ParamsError("vocal_language", "an instrumental has no vocal language; leave vocal_language out")
     return value
@@ -683,7 +707,7 @@ def normalize_params_from_text(
     means: the store reads old records with `acestep`), `variants` 2, `duration_s` the
     engine's (yue2 180, acestep 120), `seed` null (the runner draws one), `lyrics_prep` {}
     (the generate dialog fills it); for yue2 also `backbone` `stock`, `cot` `full`,
-    `adapters` []. The yue2 keys are refused on an acestep job, and `vocal_language`
+    `adapters` []. The yue2 keys are refused on an acestep or acemusic job, and `vocal_language`
     (`check_vocal_language`, kept only when given) on a yue2 job. `lyrics` and `style` must
     be given. The lyrics are kept verbatim: nothing is stripped or normalised, so U+0301
     stress marks and the person's line breaks stay. The engine value is kept as given, so
@@ -756,11 +780,15 @@ def normalize_params_from_text(
     if language is not None:
         out["vocal_language"] = language
 
-    if key == ENGINE_ACESTEP:
+    if key in (ENGINE_ACESTEP, ENGINE_ACEMUSIC):
         given = [k for k in _YUE2_ONLY_KEYS if k in params]
         if given:
-            raise ParamsError(given[0], f"{given[0]} is a yue2 param; acestep takes none of "
+            raise ParamsError(given[0], f"{given[0]} is a yue2 param; {key} takes none of "
                                         f"{', '.join(_YUE2_ONLY_KEYS)}")
+        if key == ENGINE_ACEMUSIC and acemusic_prompt_chars(style, lyrics) > ACEMUSIC_PROMPT_MAX_CHARS:
+            raise ParamsError("lyrics", f"ACE Music takes the style and the lyrics together up to "
+                                        f"{ACEMUSIC_PROMPT_MAX_CHARS} characters; these are "
+                                        f"{acemusic_prompt_chars(style, lyrics)}: shorten them")
         return out
 
     backbone = params.get("backbone", YUE2_BACKBONE_DEFAULT)
@@ -812,6 +840,9 @@ SONG_ENGINES = {GENERATE_SIMILAR: (ENGINE_YUE2, ENGINE_ACESTEP), GENERATE_FROM_L
 # same day, for Same style too: "For Cover or Same style add the choice of engine. We have two and YuE2 is the
 # default" (a continuation of a section of the source, music/similar.py; acestep.cpp text2music is the second).
 SONG_DEFAULT_ENGINE = {GENERATE_SIMILAR: ENGINE_YUE2, GENERATE_FROM_LYRICS: ENGINE_YUE2, COVER: ENGINE_YUE2}
+# What `[music] default_engine` may name: it is the song jobs' default engine too (`capabilities.report`), so only an
+# engine every song job type runs on (acemusic runs text to music only, ADR-058 decision 4).
+DEFAULT_ENGINE_CHOICES = tuple(k for k in FROM_TEXT_ENGINES if all(k in v for v in SONG_ENGINES.values()))
 SONG_RELATIONS = {GENERATE_SIMILAR: "same style as", COVER: "cover of",
                   GENERATE_FROM_LYRICS: "new song from the lyrics of"}
 SONG_DEFAULT_LYRICS_MODE = {GENERATE_SIMILAR: "none", GENERATE_FROM_LYRICS: "reuse", COVER: "reuse"}
