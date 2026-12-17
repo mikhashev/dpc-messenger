@@ -702,6 +702,8 @@ do:
 - **[Skills → `docs/agent/DPC_AGENT_SKILLS.md`](./docs/agent/DPC_AGENT_SKILLS.md)** — teach the agent multi-step strategies
 - **[Telegram → `docs/agent/DPC_AGENT_TELEGRAM.md`](./docs/agent/DPC_AGENT_TELEGRAM.md)** — talk to your agent from Telegram
 - **[External agent (Claude Code or any harness) → `docs/agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md`](./docs/agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md)** — connect an external agent as a second participant in the same chat
+- **[Music → `docs/agent/DPC_AGENT_MUSIC.md`](./docs/agent/DPC_AGENT_MUSIC.md)** — music generation and agent tools
+- **[ComfyUI → `docs/agent/DPC_AGENT_COMFYUI.md`](./docs/agent/DPC_AGENT_COMFYUI.md)** — ComfyUI image workflow integration
 
 ---
 

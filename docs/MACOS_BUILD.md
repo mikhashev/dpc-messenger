@@ -428,10 +428,10 @@ cask "dpc-messenger" do
   version "0.1.0"
   sha256 "checksum_here"
 
-  url "https://github.com/yourusername/dpc-messenger/releases/download/v#{version}/dpc-messenger_#{version}_x64.dmg"
+  url "https://github.com/mikhashev/dpc-messenger/releases/download/v#{version}/dpc-messenger_#{version}_x64.dmg"
   name "D-PC Messenger"
   desc "Privacy-first peer-to-peer messaging platform"
-  homepage "https://github.com/yourusername/dpc-messenger"
+  homepage "https://github.com/mikhashev/dpc-messenger"
 
   app "dpc-messenger.app"
 end
@@ -642,5 +642,5 @@ chmod +x build-macos.sh
 ## Support
 
 For issues or questions:
-- GitHub Issues: [dpc-messenger/issues](https://github.com/yourusername/dpc-messenger/issues)
+- GitHub Issues: [dpc-messenger/issues](https://github.com/mikhashev/dpc-messenger/issues)
 - Documentation: See `CLAUDE.md` for development setup
