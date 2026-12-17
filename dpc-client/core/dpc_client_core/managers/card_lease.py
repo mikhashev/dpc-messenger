@@ -1824,6 +1824,8 @@ def _chat_leaves_the_lease_line(conversation_id: str) -> int:
         if (waiter.granted or waiter.out is not None or hold is None
                 or getattr(hold, "conversation_id", None) != conversation_id):
             continue
+        if getattr(hold, "kind", None) == "comfyui_job":
+            continue  # a Stop leaves a queued ComfyUI job in the line; only its Cancel takes it out (Mike's call, team chat 444)
         hold.taken_out = True
         waiter.out = LeaseTakenOut(
             f"{waiter.lease.display}: a person's Stop took this request ({waiter.what}) out of the line "
@@ -2041,9 +2043,12 @@ def _holder_row(holder: Any, state: str) -> Dict[str, Any]:
                 conversation_id = conversation_id or u_conv
                 peer_id = peer_id or u_peer
                 break
-        agent_id = agent_id or holder._grant_agent_id
-        conversation_id = conversation_id or holder._grant_conversation_id
-        peer_id = peer_id or holder._grant_peer_id
+        if not holder._uses:
+            # Between uses the grant still names who asked for it; while a use runs, only that use's
+            # own names count (a render not queued through DPC opened on a warm grant is nobody's agent).
+            agent_id = agent_id or holder._grant_agent_id
+            conversation_id = conversation_id or holder._grant_conversation_id
+            peer_id = peer_id or holder._grant_peer_id
         return {
             "client": holder.alias, "display": holder.display, "kind": holder.kind,
             "engine": holder.ENGINE, "state": state, "busy": holder._busy_for_the_card(state),

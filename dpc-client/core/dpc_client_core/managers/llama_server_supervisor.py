@@ -794,14 +794,16 @@ def card_holders() -> List[Dict[str, Any]]:
 # the alias, and a settings save replacing the supervisor changes the first and not the
 # second. A hold makes a claim busy; it creates no claim, and a dead child holds nothing.
 # Written only on the owner loop (`_now_on_the_owner_loop`).
-_CARD_HOLD_KINDS = ("accepted_request",)
+# `comfyui_job` stands on no alias: it only names a ComfyUI job's lease use (agent, chat) for the card queue.
+_CARD_HOLD_KINDS = ("accepted_request", "comfyui_job")
 _CARD_HOLDS: Dict[str, List["_CardHold"]] = {}
 # Which came first, a request or a place (rule 4); across aliases, so one counter.
 _CARD_ARRIVAL = itertools.count(1)
 
 
 class _CardHold:
-    """One stand on one alias at a time: an `accepted_request`. `alias` None stands on
+    """One stand on one alias at a time: an `accepted_request` (a `comfyui_job` hold stands on no alias:
+    it only names a ComfyUI job's lease use for the card queue). `alias` None stands on
     nothing (a peer route or a vendor alias, for now). `live` goes false when the hold ends,
     so a tool thread or a task that outlives it cannot put this hold back on an alias.
 

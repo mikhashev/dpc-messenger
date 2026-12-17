@@ -141,6 +141,8 @@ export interface CardHolderLine {
     warnMemory: boolean;
     /** Warning text displayed while stop confirmation is armed. */
     warnText: string;
+    /** The record DPC keeps of the ComfyUI job this row is for (the row opens it); null for any other row. */
+    details: ComfyUIJobDetail | null;
 }
 
 export interface CardWaiterLine {
@@ -162,6 +164,8 @@ export interface CardRecentLine {
     key: string;
     at: string;
     text: string;
+    /** As on a holder row; null when the entry is no ComfyUI job's or DPC no longer keeps the job. */
+    details: ComfyUIJobDetail | null;
 }
 
 export interface CardView {
@@ -209,6 +213,21 @@ function attributionParts(
     return out;
 }
 
+/** A DPC ComfyUI job's lease use is named `comfyui job comfy_<hex>[ · workflow]`. */
+export function comfyuiJobIdIn(text: string | null | undefined): string | null {
+    const found = /^comfyui job (comfy_[0-9a-f]+)/.exec(text ?? '');
+    return found ? found[1] : null;
+}
+
+function detailsOf(texts: Array<string | null | undefined>, jobs: ComfyUIJobRecord[], nowMs: number): ComfyUIJobDetail | null {
+    for (const text of texts) {
+        const id = comfyuiJobIdIn(text);
+        const record = id ? jobs.find((j) => j.job_id === id) : undefined;
+        if (record) return comfyuiJobDetail(record, nowMs);
+    }
+    return null;
+}
+
 function holderStateLabel(h: Pick<CardHolder, 'state' | 'busy'>): string {
     if (h.state === 'running') return h.busy ? 'busy' : 'idle';
     return h.state || (h.busy ? 'busy' : 'idle');
@@ -221,7 +240,8 @@ const join = (...parts: Array<string | null | undefined>) => parts.filter(Boolea
 export function cardLeaseView(snap: CardLeaseSnapshot | null, nowMs: number,
                               agentName: AgentName = (id) => id,
                               freshAtMs: number | null = null,
-                              chatName: ChatName = (id) => id): CardView | null {
+                              chatName: ChatName = (id) => id,
+                              comfyJobs: ComfyUIJobRecord[] = []): CardView | null {
     if (!snap) return null;
     const secondsSince = (at: number) => (nowMs - at * 1000) / 1000;
     const holders = snap.holders.map((h): CardHolderLine => {
@@ -248,6 +268,7 @@ export function cardLeaseView(snap: CardLeaseSnapshot | null, nowMs: number,
             stopLabel: h.kind === 'inference' ? 'Stop engine' : `Stop ${name}`,
             stopCommand: isMusic ? 'stop_music_engine' : 'stop_local_engine',
             musicEngine: isMusic ? h.client.replace(/^music:/, '') : null,
+            details: detailsOf(uses, comfyJobs, nowMs),
             warnMemory: h.busy || h.kind === 'external',
             warnText: h.kind === 'external' && h.busy && hasOutsideUse
                 ? "ComfyUI is running a render started outside DPC (in ComfyUI's own UI). DPC cannot stop outside renders; stop it in ComfyUI's UI or wait for it to finish."
@@ -275,7 +296,16 @@ export function cardLeaseView(snap: CardLeaseSnapshot | null, nowMs: number,
             note: join(w.until_cancelled ? 'until cancelled' : '', w.for_a_peer ? "a peer's request" : ''),
         };
     });
-    const recent = snap.recent.slice().reverse().map((r, i): CardRecentLine => {
+    // A key that a newer entry does not shift: what the entry says, plus how many identical ones are
+    // older than it (counted from the oldest end), so two same-second entries stay apart.
+    const olderSame = new Map<string, number>();
+    const recentKeys = snap.recent.map((r) => {
+        const base = `${r.at}|${r.event}|${r.client}|${r.purpose ?? ''}`;
+        const n = olderSame.get(base) ?? 0;
+        olderSame.set(base, n + 1);
+        return `${base}#${n}`;
+    });
+    const recent = snap.recent.map((r, i): [typeof r, string] => [r, recentKeys[i]]).reverse().map(([r, key]): CardRecentLine => {
         const verb = r.event === 'granted' ? 'got the card' : r.event === 'released' ? 'let go'
             : r.event === 'left_the_line' ? 'left the line' : r.event;
         const extra = join(
@@ -284,8 +314,9 @@ export function cardLeaseView(snap: CardLeaseSnapshot | null, nowMs: number,
             typeof r.held_s === 'number' ? `held ${formatWait(r.held_s)}` : '',
             r.why ?? '',
         );
-        return { key: `${r.at}#${i}`, at: recentTimeOfSeconds(r.at, nowMs),
-                 text: `${r.display || r.client}${r.purpose ? ` (${r.purpose})` : ''} ${verb}${extra ? ` · ${extra}` : ''}` };
+        return { key, at: recentTimeOfSeconds(r.at, nowMs),
+                 text: `${r.display || r.client}${r.purpose ? ` (${r.purpose})` : ''} ${verb}${extra ? ` · ${extra}` : ''}`,
+                 details: detailsOf([r.purpose], comfyJobs, nowMs) };
     });
     const headline = join(
         snap.free ? 'Free' : `Held by ${holders.map((h) => h.name).join(' + ')}`,
@@ -355,6 +386,76 @@ export function comfyuiWaitingLines(rows: ComfyUIWaitingJob[] | null | undefined
             note: row.state_reason || '',
         };
     });
+}
+
+/** The record DPC keeps of one of its ComfyUI jobs past the queue: `comfyui_jobs` in the answer of
+ *  `get_card_lease_status` (`ComfyUICardCoordinator.job_details_view`). */
+export interface ComfyUIJobRecord {
+    job_id: string;
+    workflow_label: string;
+    state: string;
+    state_reason: string | null;
+    agent_id: string | null;
+    conversation_id: string | null;
+    prompt_id: string | null;
+    created_at: number | null;
+    started_at: number | null;
+    finished_at: number | null;
+    duration_s: number | null;
+    failed_node_id: string | null;
+    failed_node_type: string | null;
+    exception_type: string | null;
+    exception_message: string | null;
+    error: string | null;
+    /** The last step an agent's `comfyui_progress` read for this job's prompt; null when none did. */
+    progress: { step: number; max: number } | null;
+}
+
+export interface ComfyUIJobDetail {
+    jobId: string;
+    rows: Array<{ label: string; value: string }>;
+}
+
+/** The `comfyui_jobs` list of an answer, or null when the answer carries none. */
+export function comfyuiJobsOf(payload: unknown): ComfyUIJobRecord[] | null {
+    const list = (payload as { comfyui_jobs?: unknown } | null)?.comfyui_jobs;
+    if (!Array.isArray(list)) return null;
+    return list.filter((row): row is ComfyUIJobRecord =>
+        !!row && typeof row === 'object' && typeof (row as ComfyUIJobRecord).job_id === 'string');
+}
+
+const ENDED = ['done', 'failed', 'cancelled'];
+
+/** What a row opens to: the job's record, one labelled line each, saying "not yet" where DPC has
+ *  nothing (no prompt id, no progress) and nothing where a field does not apply. */
+export function comfyuiJobDetail(job: ComfyUIJobRecord, nowMs: number): ComfyUIJobDetail {
+    const rows: Array<{ label: string; value: string }> = [];
+    const add = (label: string, value: string | null | undefined) => { if (value) rows.push({ label, value }); };
+    const ended = ENDED.includes(job.state);
+    const at = (s: number | null | undefined) => typeof s === 'number' && Number.isFinite(s)
+        ? recentTimeOfSeconds(s, nowMs) : '';
+    add('Workflow', (job.workflow_label || '').trim());
+    add('Job', job.job_id);
+    add('State', job.state_reason && !ended ? `${job.state} · ${job.state_reason}` : job.state);
+    add('ComfyUI prompt', job.prompt_id || 'not assigned yet');
+    add('Queued', at(job.created_at));
+    add('Started', at(job.started_at) || 'not started');
+    if (!ended) {
+        const p = job.progress;
+        // DPC does not watch ComfyUI's progress: only the last step an agent's comfyui_progress read is known.
+        add('Last progress an agent read', p && Number.isFinite(p.step) ? `step ${p.step}${p.max > 0 ? `/${p.max}` : ''}` : 'none read yet');
+    } else {
+        add('Finished', at(job.finished_at));
+        if (typeof job.duration_s === 'number' && Number.isFinite(job.duration_s)) add('Duration', formatWait(job.duration_s));
+        if (job.failed_node_id || job.failed_node_type) {
+            add('Failed node', `${job.failed_node_id || '?'} (${job.failed_node_type || '?'})`);
+        }
+        const what = job.exception_message
+            ? (job.exception_type ? `${job.exception_type}: ${job.exception_message}` : job.exception_message)
+            : job.error;
+        add('Error', what);
+    }
+    return { jobId: job.job_id, rows };
 }
 
 interface ComfyUICancelRow { job_id?: string; reason?: string; message?: string }

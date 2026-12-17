@@ -27,6 +27,14 @@ def _comfyui_waiting_jobs() -> list:
     return coordinator.waiting_jobs_view() if coordinator is not None else []
 
 
+def _comfyui_job_records() -> list:
+    """The record of the running and the last ended DPC ComfyUI jobs (`job_details_view`)."""
+    from .managers import comfyui_card
+
+    coordinator = comfyui_card._coordinator
+    return coordinator.job_details_view() if coordinator is not None else []
+
+
 class CardLeaseCommandsMixin:
     """Needs `self.settings` (its `dpc_home_dir`) and `self.local_api` (its `broadcast_event`)."""
 
@@ -34,13 +42,15 @@ class CardLeaseCommandsMixin:
 
     async def get_card_lease_status(self) -> Dict[str, Any]:
         """Who holds the GPU card, who waits for it in order, and the last few grants and releases:
-        `card_lease.queue_snapshot()` with `status: "success"`, and `comfyui_waiting`, DPC's ComfyUI
-        jobs not yet handed to ComfyUI. Read-only; it waits for nothing."""
+        `card_lease.queue_snapshot()` with `status: "success"`, `comfyui_waiting`, DPC's ComfyUI
+        jobs not yet handed to ComfyUI, and `comfyui_jobs`, the record of the running and the last
+        ended ones (what the queue's rows open). Read-only; it waits for nothing."""
         from .managers import card_lease
 
         try:
             return {"status": "success", **card_lease.queue_snapshot(),
-                    "comfyui_waiting": _comfyui_waiting_jobs()}
+                    "comfyui_waiting": _comfyui_waiting_jobs(),
+                    "comfyui_jobs": _comfyui_job_records()}
         except Exception as exc:
             logger.error("get_card_lease_status failed: %s", exc, exc_info=True)
             return {"status": "error", "message": f"The card queue could not be read: {exc}"}

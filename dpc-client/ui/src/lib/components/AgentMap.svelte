@@ -29,6 +29,7 @@
   import {
     cardLease,
     cardLeaseFreshAt,
+    comfyuiJobs,
     comfyuiWaiting,
     onCardLeaseUpdated,
     onComfyUIWaiting,
@@ -40,6 +41,7 @@
     comfyuiWaitingLines,
     type CardHolderLine,
     type CardWaiterLine,
+    type ComfyUIJobDetail,
     type ComfyUIWaitingLine,
   } from '$lib/utils/cardLease';
   import { logAction } from '$lib/utils/actionLog';
@@ -268,6 +270,7 @@
     resolveAgentName,
     $cardLeaseFreshAt,
     resolveChatName,
+    $comfyuiJobs,
   ));
   let selected = $derived(map.agents.find(a => a.agent_id === pickSelected(map, selectedId)) ?? null);
   let comfyWaiting = $derived(comfyuiWaitingLines($comfyuiWaiting, now, resolveAgentName, resolveChatName));
@@ -277,6 +280,9 @@
   let cardBusyKey = $state<string | null>(null);
   let cardStopArmed = $state<string | null>(null);
   let cardActionError = $state('');
+  // Which rows of the card queue are open on a ComfyUI job's record (read-only).
+  let openJobRows = $state<Record<string, boolean>>({});
+  const toggleJobRow = (key: string) => { openJobRows[key] = !openJobRows[key]; };
 
   async function runStopHolder(h: CardHolderLine, event?: Event) {
     if (cardBusyKey) return;
@@ -657,6 +663,21 @@
         </div>
       {/if}
 
+      {#snippet jobRecord(details: ComfyUIJobDetail, key: string)}
+        <button
+          type="button"
+          class="limit-button"
+          aria-expanded={!!openJobRows[key]}
+          onclick={() => toggleJobRow(key)}
+        >{openJobRows[key] ? 'Hide details' : 'Details'}</button>
+      {/snippet}
+      {#snippet jobRows(details: ComfyUIJobDetail)}
+        <div class="card-sub" aria-label="The record DPC keeps of ComfyUI job {details.jobId}">
+          {#each details.rows as row (row.label)}
+            <div class="small"><span class="muted">{row.label}</span> {row.value}</div>
+          {/each}
+        </div>
+      {/snippet}
       {#snippet comfyQueue()}
         <div class="card-sub" aria-label="DPC's ComfyUI jobs not yet handed to ComfyUI">
           <span class="muted small">Queued in DPC · {comfyWaiting.length}</span>
@@ -728,6 +749,7 @@
                     {#if h.stateLabel && h.stateLabel !== h.purpose}{h.stateLabel}{/if}{#if h.stateLabel && h.stateLabel !== h.purpose && h.since} · {/if}{#if h.since}{h.since}{/if}
                   </span>
                 {/if}
+                {#if h.details}{@render jobRecord(h.details, `holder:${h.details.jobId}`)}{/if}
                 {#if cardStopArmed === h.client}
                   <button
                     type="button"
@@ -761,6 +783,7 @@
                   {h.warnText}
                 </div>
               {/if}
+              {#if h.details && openJobRows[`holder:${h.details.jobId}`]}{@render jobRows(h.details)}{/if}
               {#if h.client === COMFYUI_HOLDER && comfyWaiting.length > 0}
                 {@render comfyQueue()}
               {/if}
@@ -801,7 +824,11 @@
             <details class="card-recent">
               <summary class="muted small">Earlier: {card.recent.length}</summary>
               {#each card.recent as r (r.key)}
-                <div class="muted small"><span class="card-time">{r.at}</span> {r.text}</div>
+                <div class="muted small">
+                  <span class="card-time">{r.at}</span> {r.text}
+                  {#if r.details}{@render jobRecord(r.details, `recent:${r.key}`)}{/if}
+                </div>
+                {#if r.details && openJobRows[`recent:${r.key}`]}{@render jobRows(r.details)}{/if}
               {/each}
             </details>
           {/if}

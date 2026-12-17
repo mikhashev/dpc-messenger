@@ -88,6 +88,9 @@ MAX_WAKE_PROMPT_LEN = 4000
 
 _MAX_RETAINED_JOBS = 200
 _MAX_FINISHED_TURNS = 256
+# The Agent map's job details: how many ended jobs it is sent, and how much of an error's text.
+_CARD_DETAIL_FINISHED = 10
+_CARD_DETAIL_TEXT = 600
 _TERMINAL_STATES = frozenset({"done", "failed", "cancelled"})
 _VALID_STATES = frozenset({"queued", "running", "done", "failed", "cancelled"})
 _VALID_WAKE_STATES = frozenset({"none", "pending", "dispatching", "notified"})
@@ -810,6 +813,24 @@ def _wake_key(job: ComfyUIJob) -> Optional[WakeKey]:
         job.reply_telegram_chat_id or "",
         job.provider_alias or "",
     )
+
+
+def _lease_purpose(job: "ComfyUIJob") -> str:
+    """What the job's lease use says in the card queue: `comfyui job comfy_x · workflow.json`."""
+    label = (job.workflow_label or "").strip()
+    return f"comfyui job {job.job_id} · {label}" if label else f"comfyui job {job.job_id}"
+
+
+def _last_progress_of(job: "ComfyUIJob") -> Optional[Dict[str, int]]:
+    """The last step/max an agent's `comfyui_progress` read for this job's prompt, or None: DPC keeps
+    no progress of its own, and the tool module is not imported when no agent ever read one."""
+    import sys
+
+    tools = sys.modules.get("dpc_client_core.dpc_agent.tools.comfyui")
+    sample = getattr(tools, "_LAST_PROGRESS", {}).get((job.api_url or "").rstrip("/")) if tools else None
+    if not sample or len(sample) < 4 or not job.prompt_id or sample[3] != job.prompt_id:
+        return None
+    return {"step": int(sample[0]), "max": int(sample[1] or 0)}
 
 
 def new_comfyui_job(
@@ -1648,6 +1669,40 @@ class ComfyUICardCoordinator:
             }
             for i, job in enumerate(self.waiting_jobs(), start=1)
         ]
+
+    def job_details_view(self, finished: int = _CARD_DETAIL_FINISHED) -> List[Dict[str, Any]]:
+        """The record of each job past the queue, for the owner's Agent map: the one running first,
+        then the last `finished` ended ones, newest first. What `comfyui_diagnose` reads from DPC's
+        record, plus the last progress an agent read."""
+        past = [job for job in list(self._jobs_by_id.values()) if job.state != "queued"]
+        running = sorted((j for j in past if j.state not in _TERMINAL_STATES), key=lambda j: j.created_at)
+        ended = sorted((j for j in past if j.state in _TERMINAL_STATES),
+                       key=lambda j: (j.finished_at or 0.0, j.created_at), reverse=True)[:max(0, finished)]
+        rows: List[Dict[str, Any]] = []
+        for job in running + ended:
+            duration = job.execution_duration_s
+            if duration is None and job.started_at is not None and job.finished_at is not None:
+                duration = max(0.0, job.finished_at - job.started_at)
+            rows.append({
+                "job_id": job.job_id,
+                "workflow_label": job.workflow_label or "",
+                "state": job.state,
+                "state_reason": job.state_reason,
+                "agent_id": job.agent_id or None,
+                "conversation_id": job.conversation_id or None,
+                "prompt_id": job.prompt_id,
+                "created_at": job.created_at,
+                "started_at": job.started_at,
+                "finished_at": job.finished_at,
+                "duration_s": duration,
+                "failed_node_id": job.failed_node_id,
+                "failed_node_type": job.failed_node_type,
+                "exception_type": job.exception_type,
+                "exception_message": (job.exception_message or "")[:_CARD_DETAIL_TEXT] or None,
+                "error": (job.error or "")[:_CARD_DETAIL_TEXT] or None,
+                "progress": _last_progress_of(job),
+            })
+        return rows
 
     @staticmethod
     def _cancel_row(job: ComfyUIJob, was: str, reason: str = "", message: str = "") -> Dict[str, Any]:
@@ -3451,13 +3506,20 @@ class ComfyUICardCoordinator:
                     await self._wait_handoff_if_active(job=job)
                 # Never await card_lease.use while holding a coordinator lock (ADR-052 invariant).
                 deferred_for_handoff = False
+                # The use is named for the job's agent and chat (the card queue's "for X in Y"); the
+                # hold stands on no alias and is let go of inside the use, so the body carries none.
+                naming = contextlib.AsyncExitStack()
+                await naming.enter_async_context(_sup.card_held_for(
+                    None, "comfyui_job",
+                    agent_id=job.agent_id or None, conversation_id=job.conversation_id or None))
                 try:
                     async with self.card_lease.use(
-                        f"comfyui job {job.job_id}",
+                        _lease_purpose(job),
                         wait_s=None,
                         check=check,
                         on_wait=on_wait,
                     ):
+                        naming.enter_context(_sup.carrying_card_hold(None))
                         self._lease_job = job
                         self._loop_bound_event("lease_use_ended", initially_set=True).clear()
                         try:
@@ -3504,6 +3566,7 @@ class ComfyUICardCoordinator:
                 finally:
                     self._lease_job = None
                     self._loop_bound_event("lease_use_ended", initially_set=True).set()
+                    await naming.aclose()
                 if deferred_for_handoff:
                     if (
                         self.card_lease.granted

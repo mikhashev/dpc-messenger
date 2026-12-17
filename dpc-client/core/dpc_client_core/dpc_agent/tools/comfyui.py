@@ -2539,6 +2539,7 @@ def _format_progress_timing(samples: list, api_url: str, prompt_id: str = "") ->
     """
     if not samples:
         return ""
+    api_url = (api_url or "").rstrip("/")  # the one key; `comfyui_card._last_progress_of` reads it so
     cur_step, cur_max, cur_t = samples[-1]
     rate = None  # seconds per step
     if len(samples) >= 2:

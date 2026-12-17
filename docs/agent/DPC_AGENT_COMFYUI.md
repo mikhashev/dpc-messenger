@@ -284,7 +284,12 @@ one job at a time behind a **card lease** named `external:comfyui-local`:
   ComfyUI between two reads of the list is left running (the answer says `in_comfyui`): only
   Stop ComfyUI, with its confirmation, ends a render the person started from the map (Mike's
   call, DPC Project team chat 361). When nothing of DPC's is left queued, the card goes to
-  whoever waits for it.
+  whoever waits for it. The row of the job holding the card (and its entry under Earlier) reads
+  `comfyui job <job_id> · <workflow> · for <agent> · in <chat>` and opens to DPC's record of it: state, `prompt_id`, times, the last progress an agent read
+  with `comfyui_progress`, and for an ended job its duration, failed node and error (read-only). When several jobs run under one warm lease, the holder row and its Earlier entries name
+  the first job, so only the running job and that first one open their record; the others are in your
+  `comfyui_check` / `comfyui_diagnose`. A person's Stop in your chat leaves your queued jobs in the
+  lease line; only Cancel in the card queue takes them out (Mike's call, team chat 444, 2026-12-17).
 - **The owner's Stop ComfyUI** on the Agent map, confirmed while ComfyUI is busy with a DPC job,
   takes that job out: a prompt still pending in ComfyUI's queue is deleted from it, a running one is
   cancelled by its own `prompt_id` (only on ComfyUI 0.3.57 or newer, the minimum above; an older or
