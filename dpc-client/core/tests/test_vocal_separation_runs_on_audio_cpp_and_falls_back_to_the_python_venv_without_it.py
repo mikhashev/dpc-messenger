@@ -3,7 +3,8 @@
 here, and on the Python venv otherwise (the fallback stays until THE-OLD-AUDIO-ENGINES-STAY-AFTER-
 AUDIO-CPP-REPLACES-THEM).
 
-On audio.cpp: the package is loaded as family `mel_band_roformer`, task `sep`; the track reaches the
+On audio.cpp: the package is registered in the server's config as family `mel_band_roformer`, task `sep`
+(model management off) and loads at the run; the track reaches the
 server as a 44.1 kHz stereo WAV (ffmpeg, a recorded stand-in that writes the header it was asked for);
 its named outputs `vocals` and `instrumental` become the takes with stems `vocal` and `accompaniment`;
 the provenance names audio.cpp, its commit, the package by name and sha256, and the MIT weights; the
@@ -33,7 +34,7 @@ from dpc_client_core.music.jobs import MusicJobStore
 from dpc_client_core.music.runner import MusicJobRunner
 from tests._music_job_commands_helpers import Service, library_tracks, without_tools
 from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_when_it_lets_go_of_the_card import (
-    fake_env, install_binary, make_engine,
+    fake_env, install_binary, make_engine, starts,
 )
 
 PACKAGE_BYTES = b"GGUF mel band roformer stand-in"
@@ -203,9 +204,11 @@ async def test_on_audio_cpp_the_outputs_become_the_two_takes_with_their_stems_an
         flacs = sorted(out_dir.glob("*.flac"))
         assert [f.read_bytes()[-2:] for f in flacs] == [b"\x01\x00", b"\x02\x00"]
 
-        load = _recorded(rec, "models-load")[0]
-        assert (load["id"], load["family"], load["task"]) == ("mel_band_roformer", "mel_band_roformer", "sep")
-        assert Path(load["path"]) == package
+        [start] = starts(rec)
+        assert [(m["id"], m["family"], m["task"], m["lazy"]) for m in start["config"]["models"]] == [
+            ("mel_band_roformer", "mel_band_roformer", "sep", True)]
+        assert Path(start["config"]["models"][0]["path"]) == package
+        assert start["config"]["ui_management"] is False and _recorded(rec, "models-load") == []
         run = _recorded(rec, "tasks-run")[0]
         assert run["model"] == "mel_band_roformer" and run["_input_wav"] == {"rate": 44100, "channels": 2}
         cmd = ffmpeg.calls[0]
@@ -223,7 +226,7 @@ async def test_on_audio_cpp_the_outputs_become_the_two_takes_with_their_stems_an
             assert model["source_url"] == ac.MEL_BAND_ROFORMER_SOURCE_URL
             own = {c["role"]: c["licence"] for c in r["licence"]["components"] if c["role"] != "parent"}
             assert own == {"engine": "apache-2.0", "weights": "mit"}  # the track's own licence is its parent's part
-            assert str(tmp_path) not in json.dumps(r)  # names, never paths
+            assert str(tmp_path) not in json.dumps(r) and tmp_path.name not in json.dumps(r)  # names, never paths
         assert sep.uses == [] and sep.separated == []  # the venv's lease and worker are never touched
 
         assert store.keep_take(takes[0]["id"])["decision"] == js.ACCEPTED
@@ -319,7 +322,7 @@ async def test_without_audio_cpp_or_its_package_the_python_venv_separates_and_th
         status = caps.job_type_status(js.SEPARATE_VOCALS)
         assert status["status"] == "supported" and status["engine"] == "vocal_separator"
         assert status["reason"].startswith("Python venv (") and why in status["reason"]
-        assert str(tmp_path) not in status["reason"]
+        assert str(tmp_path) not in status["reason"] and tmp_path.name not in status["reason"]
         stubs = _flac_stubs()
         with stubs[0], stubs[1]:
             await runner.run_job(job["id"])
@@ -368,7 +371,9 @@ def test_the_models_folder_setting_is_saved_read_and_names_the_package(tmp_path,
     engine = ac.AudioCppServer(config, dpc_home=tmp_path)
     assert engine.package_path(ac.MEL_BAND_ROFORMER_PACKAGE) == (
         tmp_path / "packages" / "Mel-Band-RoFormer-GGUF" / "mel-band-roformer-f16.gguf")
-    assert engine.server_config(9993)["models_root"] == str(tmp_path / "packages")
+    assert engine.mel_band_roformer_registration().path == (
+        tmp_path / "packages" / "Mel-Band-RoFormer-GGUF" / "mel-band-roformer-f16.gguf")
+    assert "models_root" not in engine.server_config(9993)
     with pytest.raises(ValueError, match="music.audiocpp_models_dir"):
         settings.set_music_settings(audiocpp_models_dir=5)
 

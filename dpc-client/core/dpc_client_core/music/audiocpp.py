@@ -14,15 +14,20 @@ Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` an
 `engine_base.SupervisedEngine`, as for yue2.cpp and acestep.cpp. What differs, and why:
 
 - **The start reads `/health`, not `/props`** (`PROPS_PATH`): audio.cpp has no `/props`; `/health`
-  names the build (`version`, `git`) and whether the server can load a model by path
-  (`ui_management`, app/server/api.md "GET /health").
+  names the build (`version`, `git`).
 - **The server is started from a config file DPC writes** (`<DPC home>/music/audiocpp_server.json`,
-  rewritten at every start) plus flags: the server refuses to start with neither a config, nor a
-  model, nor its UI (app/server/main.cpp), and `POST /v1/models/load` answers only with
-  `ui_management` on (api.md "POST /v1/models/load": "Requires ui_management"), which needs a build
-  with the native model manager. The config has no models: each call names its package by path.
-  The UI is off; `models_root` is `<DPC home>/models/audio-cpp`, so the server's model manager never
-  creates a folder beside the binary.
+  rewritten at every start) plus flags. Model management is off (`ui_management` false, `ui` false):
+  with it on, the server also opens `/v1/ui/...` routes (models folder, directory browsing, package
+  install and delete, upload) that take a JSON body without checking its Origin, so any browser tab
+  could call them while the server runs (Mike's call, 2026-12-17). Without it `POST /v1/models/load`
+  answers 403, so the models are registered in the config's `models` instead (`ModelRegistration`,
+  each `lazy`): what the start was asked for (a job's package at the precision captured for the job)
+  plus every package present at its chosen precision, so a start by hand works too. The server
+  refuses an empty `models` (app/server/config.cpp), so a start with nothing to register is refused
+  as `not_installed`. A model loads at its first `POST /v1/tasks/run`. A start asking for a
+  registration the running server lacks (another precision, a package downloaded since) restarts
+  it, as yue2.cpp restarts for a backbone; the card stays with the engine across the restart.
+  Official release builds, without the native model manager, are enough.
 - **Letting go of the card stops the server** (ADR-058 Consequences, "The card is shared"): the
   server holds a lazily loaded model until told to unload (`idle_unload_ms` 0, the default, is
   passed explicitly), and even after `POST /v1/tasks/unload_all_models` it keeps its CUDA context
@@ -41,7 +46,7 @@ Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` an
 - `audiocpp_idle_stop_s`: stop the server after this many idle seconds (default 300).
 - `audiocpp_models_dir`: the folder of audio.cpp's model packages, one folder per package as the
   packages are published (`Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf`). Empty means
-  `<DPC home>/models/audio-cpp`. It is the server's `models_root` too.
+  `<DPC home>/models/audio-cpp`. Each registration names its package by absolute path.
 - `audiocpp_mel_band_roformer_precision` (`f16` default, `q8_0`) and `audiocpp_ace_music_precision` (`q8_0`
   default, `q4_0`, `f16`): the precision of each package DPC loads, in audio.cpp's own words (ADR-051 amendment
   of 2026-12-17: the person chooses; DPC never lowers it). A word audio.cpp does not offer is logged and the
@@ -52,10 +57,10 @@ Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` an
 `decode_to_wav` converts any input with ffmpeg before a call, and `run_task` uses it when it is
 given a source file and the model's rate.
 
-**Calls** (all on the service loop; a caller holds `in_use` around a load and its runs, so the
-model is on the card only under the lease): `health`, `load_model` (`POST /v1/models/load` with
-`id`, `path`, `family`, `task`, `mode`, `load_options`, `session_options`), `run_task`
-(`POST /v1/tasks/run` with `model` and `request`; the answer's `audio` and `named_audio_outputs`
+**Calls** (all on the service loop; a caller holds `in_use` around its start and runs, so the
+model is on the card only under the lease): `start(models=...)`, `health`, `run_task`
+(`POST /v1/tasks/run` with `model` and `request`, a registered id; the first run of a model loads it,
+so its timeout grows by the package's load time; the answer's `audio` and `named_audio_outputs`
 written to files when asked) and `unload_all_models`. A refusal comes back as `MusicEngineError`:
 `engine_busy` for the server's `server_busy`, `insufficient_resources` for `insufficient_memory`,
 `engine_refused` for any other error answer (api.md, the `Error` schema), `engine_unreachable` when
@@ -75,7 +80,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from .capabilities import AUDIOCPP_KEY
 from .engine_base import (
@@ -107,6 +112,9 @@ UNLOAD_TIMEOUT_S = 30.0
 DECODE_TIMEOUT_S = 600.0
 # A named output becomes `<id>.wav`: only plain names, never a path.
 _PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# The server refuses a config with no models while model management is off (app/server/config.cpp).
+NOTHING_TO_REGISTER = ("audio.cpp has no model package to run: download Mel-Band RoFormer or ACE Music V1 Flash "
+                       "with its Download button in the Music Player's engine settings, beside the audio.cpp fields")
 
 
 
@@ -125,6 +133,21 @@ class PackagePrecision:
     @property
     def label(self) -> str:
         return self.precision.upper()
+
+
+@dataclass(frozen=True)
+class ModelRegistration:
+    """One entry of the server config's `models` (app/server/config.cpp): the id a run names, the package by
+    absolute path, its family, task and mode. Registered `lazy`: it loads at its first run."""
+    id: str
+    path: Path
+    family: str
+    task: str
+    mode: str = "offline"
+
+    def as_config(self) -> Dict[str, Any]:
+        return {"id": self.id, "family": self.family, "path": str(self.path), "task": self.task, "mode": self.mode,
+                "lazy": True}
 
 
 # Mel-Band RoFormer, the vocal separator (audio.cpp docs/audio_tools.md "Mel-Band RoFormer": family
@@ -189,7 +212,7 @@ ACE_MUSIC_ATTRIBUTION = {"text": "ACE Music", "url": "https://acemusic.ai"}
 @dataclass(frozen=True)
 class AudioCppConfig:
     binary: Path
-    # The server's `models_root` (its model manager's folder); packages are named by path per call.
+    # The folder of the model packages; each registration names its package by absolute path.
     models_dir: Path
     port: int = DEFAULT_PORT
     idle_stop_s: float = DEFAULT_IDLE_STOP_S
@@ -290,10 +313,15 @@ class AudioCppServer(SupervisedEngine):
 
     def __init__(self, *a: Any, **kw: Any):
         super().__init__(*a, **kw)
-        # Model ids the server may hold, by the package file name they were loaded from (no paths).
+        # Model ids the server holds now, by package file name (no paths), and what the running child registered.
         self._loaded: Dict[str, str] = {}
-        self._registered: Dict[str, str] = {}
+        self._registered: Dict[str, ModelRegistration] = {}
+        # What the start under way was asked to register (`start`).
+        self._wanted: Dict[str, ModelRegistration] = {}
+        self._starting_lock: Optional[asyncio.Lock] = None
         self._override_logged: Optional[Path] = None
+        self._management_logged = False
+        self._binary_problem_logged: Optional[tuple] = None
 
     # -- what a supervisor supplies --------------------------------------------------
 
@@ -301,20 +329,90 @@ class AudioCppServer(SupervisedEngine):
     def server_config_path(self) -> Path:
         return music_dir_of(self.dpc_home) / SERVER_CONFIG_NAME
 
-    def server_config(self, port: int) -> Dict[str, Any]:
-        """The config the server starts from: no models (each call names its package), lazy loading, one
-        resident model, no idle unload of its own, no UI, and the model manager on so a model loads by
-        path (app/server/README.md "Loading and memory", "Choose a server mode")."""
+    def server_config(self, port: int, models: Sequence[ModelRegistration] = ()) -> Dict[str, Any]:
+        """The config the server starts from: `models` registered lazily, one resident model, no idle unload of
+        its own, no UI and no model management, so no `/v1/ui/...` route and no `/v1/models/load` answers
+        (app/server/README.md "Loading and memory", "Choose a server mode")."""
         return {"host": LOOPBACK, "port": port, "lazy_load": True, "max_loaded_models": MAX_LOADED_MODELS,
-                "idle_unload_ms": 0, "ui": False, "ui_management": True,
-                "models_root": str(self.config.models_dir), "log_request_body": False, "models": []}
+                "idle_unload_ms": 0, "ui": False, "ui_management": False, "log_request_body": False,
+                "models": [m.as_config() for m in models]}
 
     def build_command(self, port: int) -> List[str]:
         self._log_override_once()
-        atomic_write_text(self.server_config_path, json.dumps(self.server_config(port), indent=1))
+        models = self._models_for_start()
+        atomic_write_text(self.server_config_path, json.dumps(self.server_config(port, models), indent=1))
+        self._registered = {m.id: m for m in models}
         return [str(self.config.binary), "--config", str(self.server_config_path), "--host", LOOPBACK,
                 "--port", str(port), "--max-loaded-models", str(MAX_LOADED_MODELS), "--idle-unload-ms", "0",
                 "--log"]
+
+    def _models_for_start(self) -> List[ModelRegistration]:
+        """What a start registers: what it was asked for, then every package present at its chosen precision
+        whose id is not asked for already. Blocking (a few `stat`s)."""
+        out = dict(self._wanted)
+        for reg in (self.mel_band_roformer_registration(), self.ace_music_registration()):
+            if reg.id not in out and reg.path.is_file():
+                out[reg.id] = reg
+        return list(out.values())
+
+    def _serves(self, models: Sequence[ModelRegistration]) -> bool:
+        return all(self._registered.get(m.id) == m for m in models)
+
+    def _running_as_wanted(self) -> bool:
+        return super()._running_as_wanted() and self._serves(list(self._wanted.values()))
+
+    def _start_lock(self) -> asyncio.Lock:
+        if self._starting_lock is None:
+            self._starting_lock = asyncio.Lock()
+        return self._starting_lock
+
+    async def start(self, models: Sequence[ModelRegistration] = ()) -> None:
+        """Start the server with `models` registered (and every package present), and wait until it answers.
+        A running server that lacks one of `models` (another path, family, task or mode under the id) is
+        stopped first (`swap`) and started again; the card stays with the engine across the two children
+        (yue2.cpp's `start` does the same for a backbone). A running server that has them is left as it is.
+        The caller checks that no other job uses it (the runner holds it for its own job)."""
+        wanted: Dict[str, ModelRegistration] = {}
+        for m in models:
+            if not isinstance(m, ModelRegistration):
+                raise MusicEngineError("invalid_params", f"a model to register must be a ModelRegistration, "
+                                                         f"not {type(m).__name__}")
+            for name in ("id", "family", "task", "mode"):
+                value = getattr(m, name)
+                if not isinstance(value, str) or not value.strip():
+                    raise MusicEngineError("invalid_params", f"a model's {name} must be a non-empty string")
+            if not Path(m.path).is_file():
+                raise MusicEngineError("not_installed", f"the model package {Path(m.path).name} does not exist")
+            wanted[m.id] = ModelRegistration(m.id, Path(m.path), m.family, m.task, m.mode)
+        if not self.alive():
+            self.reload_config()
+        # The card before any lock (ADR-052 section 3.2): asked for at once, never waited for.
+        await self._card_for_a_start()
+        async with self._start_lock():
+            if self.alive() and self._state == "running" and self._serves(list(wanted.values())):
+                self._consume_previous_unloaded()
+                return
+            swapped_previous = False
+            try:
+                self._wanted = wanted
+                if self.alive():
+                    lacking = [f"{m.id} ({m.path.name})" for m in wanted.values() if self._registered.get(m.id) != m]
+                    logger.info("audio.cpp: restarting to register %s", ", ".join(lacking))
+                    # One start, two children: the card stays with the engine, busy (`starting`).
+                    self.card_lease.mark_starting()
+                    await self.stop("swap", keep_the_card=True)
+                    swapped_previous = True
+                await self._start_child(previous_unloaded=swapped_previous)
+            except BaseException:
+                if not self.alive():
+                    self._let_go_of_the_card("failed_start")
+                raise
+
+    async def _start_locked(self, *, previous_unloaded: bool = False) -> None:
+        self.reload_config()
+        if self.installed_problem() is None and not await asyncio.to_thread(self._models_for_start):
+            raise MusicEngineError("not_installed", NOTHING_TO_REGISTER)
+        await super()._start_locked(previous_unloaded=previous_unloaded)
 
     def _log_override_once(self) -> None:
         default = self.config.default_binary
@@ -325,17 +423,27 @@ class AudioCppServer(SupervisedEngine):
                     default, self.config.binary)
 
     def installed_problem(self) -> Optional[str]:
+        # No path in the reason: it reaches the capability report peers receive. The log names it for the owner.
         binary = self.config.binary
+        where = ("at [music] audiocpp_binary" if self.config.default_binary is not None
+                 else f"in the default folder engines/audio.cpp/{RELEASE_TAG}")
         if not binary.is_file():
-            return (f"the audio.cpp server binary is missing ({binary} does not exist); DPC does not install "
-                    "audio.cpp yet: set [music] audiocpp_binary to an audiocpp_server built with the native "
-                    "model manager")
+            self._log_binary_problem_once(binary, "is missing")
+            return (f"the audio.cpp server binary is missing (no {binary.name} {where}); DPC does not install "
+                    "audio.cpp yet: set [music] audiocpp_binary to an audiocpp_server")
         if os.name != "nt" and not os.access(binary, os.X_OK):
-            return f"{binary} is not executable"
+            self._log_binary_problem_once(binary, "is not executable")
+            return f"the audio.cpp server binary {binary.name} {where} is not executable"
         return None
 
+    def _log_binary_problem_once(self, binary: Path, what: str) -> None:
+        if self._binary_problem_logged != (binary, what):
+            self._binary_problem_logged = (binary, what)
+            logger.info("audio.cpp: the server binary %s %s", binary, what)
+
     def model_files_present(self) -> bool:
-        """Nothing is needed to start: each call names its model package."""
+        """The engine's own line asks for no file: each package has its line (`package_install_info`), and a
+        start with no package present is refused (`NOTHING_TO_REGISTER`)."""
         return True
 
     def install_info(self) -> Dict[str, Any]:
@@ -344,15 +452,15 @@ class AudioCppServer(SupervisedEngine):
                 "model_files_present": True, "download_name": None}
 
     def _check_props(self, props: Any) -> None:
-        """`/health` (`PROPS_PATH`): `status` ok, and `ui_management` on, without which no model loads by
-        path. The version shown is `version (git)`."""
+        """`/health` (`PROPS_PATH`): `status` ok. The version shown is `version (git)`. DPC writes
+        `ui_management` false; a server that says true anyway is logged once, not refused."""
         super()._check_props(props)
         if props.get("status") != "ok":
             raise MusicEngineError("start_failed", f"/health answered status {props.get('status')!r}")
-        if props.get("ui_management") is not True:
-            raise MusicEngineError("start_failed", "this audiocpp_server has no model management "
-                                                   "(ui_management false), so DPC cannot load a model by path; "
-                                                   "use a build with the native model manager")
+        if props.get("ui_management") is True and not self._management_logged:
+            self._management_logged = True
+            logger.warning("audio.cpp: /health says ui_management is on although DPC's config turns it off; its "
+                           "/v1/ui model routes are open while the server runs")
         version, git = props.get("version"), props.get("git")
         if isinstance(version, str) and isinstance(git, str) and git:
             props["version"] = f"{version} ({git})"
@@ -385,7 +493,8 @@ class AudioCppServer(SupervisedEngine):
 
     def _settings_now(self) -> AudioCppConfig:
         """The `[music]` settings as they are now. A running server keeps its own config (`reload_config`), but a
-        package is named per call, so its precision is read at every job, running server or not."""
+        job's package is chosen per job, so its precision is read at every job, running server or not; a start
+        asking for a precision the server lacks restarts it (`start`)."""
         if self._config_source is not None and self.alive():
             try:
                 return self._config_source()
@@ -400,6 +509,18 @@ class AudioCppServer(SupervisedEngine):
     def ace_music_precision(self) -> PackagePrecision:
         """The ACE Music precision `[music] audiocpp_ace_music_precision` chooses."""
         return ACE_MUSIC_PRECISIONS[self._settings_now().ace_music_precision]
+
+    def mel_band_roformer_registration(self, precision: Optional[PackagePrecision] = None) -> ModelRegistration:
+        """Mel-Band RoFormer's registration at `precision` (default: the chosen one)."""
+        chosen = precision or self.mel_band_roformer_precision()
+        return ModelRegistration(MEL_BAND_ROFORMER_MODEL_ID, self.package_path(chosen.package),
+                                 MEL_BAND_ROFORMER_FAMILY, MEL_BAND_ROFORMER_TASK)
+
+    def ace_music_registration(self, precision: Optional[PackagePrecision] = None) -> ModelRegistration:
+        """ACE Music's registration at `precision` (default: the chosen one)."""
+        chosen = precision or self.ace_music_precision()
+        return ModelRegistration(ACE_MUSIC_MODEL_ID, self.package_path(chosen.package), ACE_MUSIC_FAMILY,
+                                 ACE_MUSIC_TASK)
 
     def vocal_separation_problem(self) -> Optional[str]:
         """Why vocal separation cannot run on audio.cpp, without paths (the capability report reaches
@@ -542,32 +663,17 @@ class AudioCppServer(SupervisedEngine):
             raise MusicEngineError("engine_refused", "GET /health answered no object")
         return data
 
-    async def load_model(self, model_id: str, path: Path, *, family: str, task: str, mode: str = "offline",
-                         load_options: Optional[Mapping[str, Any]] = None,
-                         session_options: Optional[Mapping[str, Any]] = None,
-                         timeout_s: Optional[float] = None) -> Dict[str, Any]:
-        """`POST /v1/models/load` (api.md, `ModelLoad`): register `model_id` for the package at `path`
-        and load it; under `max_loaded_models` 1 the model before it is unloaded. The timeout grows with
-        the package's size as an upload's does (`upload_timeout_s`)."""
-        path = Path(path)
-        for name, value in (("model_id", model_id), ("family", family), ("task", task), ("mode", mode)):
-            if not isinstance(value, str) or not value.strip():
-                raise MusicEngineError("invalid_params", f"{name} must be a non-empty string")
-        if not path.exists():
-            raise MusicEngineError("not_installed", f"the model package {path} does not exist")
-        body: Dict[str, Any] = {"id": model_id, "path": str(path), "family": family, "task": task, "mode": mode}
-        if load_options:
-            body["load_options"] = dict(load_options)
-        if session_options:
-            body["session_options"] = dict(session_options)
+    def _load_timeout_s(self, model_id: str) -> float:
+        """The time a run adds when it loads `model_id` first: an upload's for the package's size, as the
+        load's own call had it; 0 when the model is resident or not registered."""
+        reg = self._registered.get(model_id)
+        if reg is None or model_id in self._loaded:
+            return 0.0
         try:
-            size = path.stat().st_size if path.is_file() else 0
+            size = reg.path.stat().st_size
         except OSError:
             size = 0
-        answer = await self._post_json("/v1/models/load", body, timeout_s or upload_timeout_s(size))
-        self._registered[model_id] = path.name
-        self._loaded = {model_id: path.name}
-        return answer
+        return upload_timeout_s(size)
 
     def _input_wav(self) -> Path:
         folder = Path(self.dpc_home) / "temp" / "audio-cpp"
@@ -586,7 +692,7 @@ class AudioCppServer(SupervisedEngine):
         the result's `audio` (Base64 WAV) is written there and replaced by `audio_file`; with `named_dir`,
         each `named_audio_outputs` entry is written as `<id>.wav` there likewise. Artifacts come back as
         the server sent them. The timeout is an upload's for the input's size unless `timeout_s` says
-        more: a long generation passes its own."""
+        more (a long generation passes its own), plus the package's load time when this run loads it."""
         if not isinstance(model_id, str) or not model_id.strip():
             raise MusicEngineError("invalid_params", "model_id must be a non-empty string")
         body_request = dict(request or {})
@@ -603,10 +709,12 @@ class AudioCppServer(SupervisedEngine):
             if busy_timeout_ms is not None:
                 body["busy_timeout_ms"] = int(busy_timeout_ms)
             size = temp.stat().st_size if temp is not None else len(json.dumps(body))
+            limit = (timeout_s or upload_timeout_s(size)) + self._load_timeout_s(model_id)
             # The run loads a registered model lazily, and it stays resident even when the run fails
             # (only it, under `max_loaded_models` 1): the status says so before the answer comes.
-            self._loaded = {model_id: self._registered.get(model_id, model_id)}
-            result = await self._post_json("/v1/tasks/run", body, timeout_s or upload_timeout_s(size))
+            reg = self._registered.get(model_id)
+            self._loaded = {model_id: reg.path.name if reg is not None else model_id}
+            result = await self._post_json("/v1/tasks/run", body, limit)
         finally:
             if temp is not None:
                 try:

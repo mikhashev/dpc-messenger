@@ -1,22 +1,29 @@
 """A stand-in for audio.cpp's `audiocpp_server`, run as a child process by the audio.cpp engine tests:
 the flags DPC passes (`--config`, `--host`, `--port`, `--max-loaded-models`, `--idle-unload-ms`, `--log`),
 `GET /health`, `POST /v1/models/load`, `POST /v1/tasks/run` and `POST /v1/tasks/unload_all_models`, with
-the field names of app/server/api.md and errors in its `Error` shape. A run of a model whose task is
+the field names of app/server/api.md and errors in its `Error` shape. As the real server: the config's
+`models` are registered at the start (a `lazy` one loads at its first run, and a missing path fails that run;
+any other loads at once, and a missing path fails the start), the start exits with code 1 on an empty
+`models` unless `ui_management` is on, `/v1/models/load` answers 403 without `ui_management`, and a run of an
+id not registered is refused (400). A run of a model whose task is
 `asr` answers a transcript; any other answers a short Base64 WAV as `audio` and two `named_audio_outputs`
 (under the mode `separation`, a run of a `sep` model answers as Mel-Band RoFormer does: only the two
 `named_audio_outputs`, `vocals` and `instrumental`, each a short 44.1 kHz stereo WAV whose samples are 1
 and 2, so a test can tell them apart; under the mode `ace_music`, a run of a `gen` model of family `ace_music`
 answers as ACE Music does: refused without a `text` caption or with audio input, else one `audio`, a 48 kHz
-stereo WAV of `duration_sec` seconds (default 30) whose samples are the seed modulo 1000). No GPU, no model is read: a load only checks that the path exists.
+stereo WAV of `duration_sec` seconds (default 30) whose samples are the seed modulo 1000). No GPU, no model is
+read: a registration or a load only checks that the path exists.
 A run whose `request.audio` names a file has `_input_wav` in its recorded body: the rate and channels
 read from that file's WAV header (null when it is not a WAV).
 
-`FAKE_AUDIOCPP_MODE` (comma-separated): `exit_at_start`, `no_ui_management` (`/health` says false),
+`FAKE_AUDIOCPP_MODE` (comma-separated): `exit_at_start`, `ui_management_on` (`/health` says true whatever the
+config says),
 `fail_run` (400 `invalid_request_error`), `ace_music` (above), `busy_run` (503 `server_busy`), `unload_fails` (500),
 `separation` (above), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
 other requests meanwhile).
-`FAKE_AUDIOCPP_RECORD`, when set, is a folder where the start (`000-start.json`: argv and the config)
-and each POST body (`<n>-<route>.json`) are written. SIGTERM (POSIX) or SIGBREAK (Windows) stops it
+`FAKE_AUDIOCPP_RECORD`, when set, is a folder where the start (`000-start.json`: argv and the config of the
+latest start; every start is one more line of `starts.jsonl`) and each POST body (`<n>-<route>.json`,
+numbered on from the files already there, so a restart overwrites none) are written. SIGTERM (POSIX) or SIGBREAK (Windows) stops it
 with exit code 0.
 """
 
@@ -78,6 +85,8 @@ def main():
     modes = set(filter(None, os.environ.get("FAKE_AUDIOCPP_MODE", "").split(",")))
     record = os.environ.get("FAKE_AUDIOCPP_RECORD")
     counter = {"n": 0}
+    if record and os.path.isdir(record):
+        counter["n"] = max([int(n[:3]) for n in os.listdir(record) if n[:3].isdigit() and n[3:4] == "-"] or [0])
 
     def recorded(name, body):
         if record:
@@ -90,6 +99,8 @@ def main():
         os.makedirs(record, exist_ok=True)
         with open(os.path.join(record, "000-start.json"), "w", encoding="utf-8") as f:
             json.dump({"argv": sys.argv[1:], "config": config}, f)
+        with open(os.path.join(record, "starts.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"argv": sys.argv[1:], "config": config}) + "\n")
     log(f"audio.cpp fake listening on {args.host}:{args.port} max_loaded_models={args.max_loaded_models} "
         f"modes={sorted(modes)}")
     if "exit_at_start" in modes:
@@ -97,6 +108,21 @@ def main():
 
     registered = {}   # id -> {path, family, task, mode}
     loaded = []       # resident ids, oldest first
+    models = config.get("models")
+    if not isinstance(models, list):
+        log("server config requires a models array")
+        sys.exit(1)
+    if not models and not config.get("ui_management"):
+        log("server config requires a non-empty models array unless ui_management is enabled")
+        sys.exit(1)
+    eager = []
+    for item in models:
+        registered[item["id"]] = {k: item.get(k) for k in ("path", "family", "task", "mode")}
+        if not item.get("lazy", config.get("lazy_load", False)):
+            if not os.path.exists(item.get("path") or ""):
+                log(f"model path does not exist: {item.get('path')}")
+                sys.exit(1)
+            eager.append(item["id"])
 
     def make_resident(model_id):
         if model_id in loaded:
@@ -105,9 +131,12 @@ def main():
         while args.max_loaded_models and len(loaded) > args.max_loaded_models:
             loaded.pop(0)
 
+    for model_id in eager:
+        make_resident(model_id)
+
     async def health(_req):
         return web.json_response({"status": "ok", "backend": "cpu", "models": len(registered), "ui": False,
-                                  "ui_management": "no_ui_management" not in modes and bool(config.get("ui_management")),
+                                  "ui_management": "ui_management_on" in modes or bool(config.get("ui_management")),
                                   "version": "0.0.0-fake", "git": "fake0000", "git_date": "2026-12-17"})
 
     async def load(req):
@@ -129,11 +158,13 @@ def main():
         recorded("tasks-run", {**body, "_input_wav": wav_format(audio_in)} if audio_in else body)
         model = body.get("model")
         if model not in registered:
-            return error(500, f"unknown model id: {model}", "server_error")
+            return error(400, f"unknown model id: {model}", "invalid_request_error")
         if "busy_run" in modes:
             return error(503, "model is busy", "server_busy")
         if "fail_run" in modes:
             return error(400, "input sample rate 44100 does not match the model's 16000", "invalid_request_error")
+        if model not in loaded and not os.path.exists(registered[model]["path"] or ""):
+            return error(500, f"model path does not exist: {registered[model]['path']}", "server_error")
         request = body.get("request") or {}
         audio = request.get("audio")
         if audio is not None and not os.path.isfile(audio):

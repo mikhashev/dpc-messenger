@@ -1,10 +1,12 @@
 """ADR-058, slice 1 of DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE: DPC supervises one
 `audiocpp_server` like its other music engines, and the model it loads leaves the card with the lease.
 
-The server holds a lazily loaded model until told to unload (`idle_unload_ms` 0), so a yield posts
-`unload_all_models` and keeps the server, and every stop posts it first; a server that will not unload
-is stopped. A call is `POST /v1/models/load`, `POST /v1/tasks/run`, `POST /v1/tasks/unload_all_models`;
-an error answer is `MusicEngineError`. Input audio goes through ffmpeg to the model's rate first. The
+The server runs with model management off: its models are registered in the config DPC writes (what the
+start asks for, plus every package present), each loading at its first `POST /v1/tasks/run`; a start that
+asks for a registration the running server lacks restarts it once. The server holds a loaded model until
+told to unload (`idle_unload_ms` 0), so a yield posts `unload_all_models` and stops the server, and every
+stop posts it first; a server that will not unload is stopped. A call is `POST /v1/tasks/run` or
+`POST /v1/tasks/unload_all_models`; an error answer is `MusicEngineError`. Input audio goes through ffmpeg to the model's rate first. The
 server is `_fake_audiocpp_server.py`, a real child process, so the process handling runs on Windows and
 on Linux CI alike; ffmpeg is a recorded stand-in.
 """
@@ -23,7 +25,8 @@ import pytest
 from dpc_client_core import process_registry
 from dpc_client_core.music import audiocpp
 from dpc_client_core.music.audiocpp import (
-    BINARY_NAME, DEFAULT_PORT, LOOPBACK, MAX_LOADED_MODELS, AudioCppServer, decode_to_wav, read_config,
+    BINARY_NAME, DEFAULT_PORT, LOOPBACK, MAX_LOADED_MODELS, AudioCppServer, ModelRegistration, decode_to_wav,
+    read_config,
 )
 from dpc_client_core.music.capabilities import MusicCapabilities
 from dpc_client_core.music.commands import MusicCommandsMixin
@@ -72,6 +75,24 @@ def a_model(tmp_path: Path, name="whisper-large-v3-turbo-q8_0.gguf") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"GGUF")
     return path
+
+
+def whisper(tmp_path: Path) -> ModelRegistration:
+    return ModelRegistration("whisper", a_model(tmp_path), "crisperwhisper", "asr")
+
+
+def a_package(home: Path, package: Path = audiocpp.MEL_BAND_ROFORMER_PACKAGE, data: bytes = b"GGUF") -> Path:
+    """A model package in the default models folder (a start by hand needs one)."""
+    path = audiocpp.default_models_dir(home) / package
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def starts(record: Path):
+    """Every start of the fake server: `{"argv", "config"}`, oldest first."""
+    log = record / "starts.jsonl"
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.is_file() else []
 
 
 # -- settings --------------------------------------------------------------------------
@@ -138,25 +159,58 @@ def test_a_binary_other_than_the_default_is_logged_once_as_an_override(tmp_path,
     assert not [r for r in caplog.records if "overrides the default" in r.getMessage()]
 
 
-def test_the_command_binds_loopback_with_one_resident_model_and_model_management(tmp_path):
+def test_the_command_binds_loopback_with_one_resident_model_and_no_model_management(tmp_path):
     home = tmp_path / "dpc"
+    a_package(home)
     engine = AudioCppServer(read_config(lambda s, k, f=None: f, home), dpc_home=home)
     cmd = engine.build_command(9993)
     assert cmd[cmd.index("--host") + 1] == LOOPBACK and cmd[cmd.index("--port") + 1] == "9993"
     assert cmd[cmd.index("--max-loaded-models") + 1] == str(MAX_LOADED_MODELS) == "1"
     assert cmd[cmd.index("--idle-unload-ms") + 1] == "0"
+    assert "--ui-management" not in cmd and "--models-root" not in cmd
     written = json.loads(Path(cmd[cmd.index("--config") + 1]).read_text(encoding="utf-8"))
     assert written["host"] == LOOPBACK and written["port"] == 9993
     assert written["lazy_load"] is True and written["max_loaded_models"] == 1 and written["idle_unload_ms"] == 0
-    assert written["ui"] is False and written["ui_management"] is True and written["models"] == []
-    assert written["models_root"] == str(home / "models" / "audio-cpp")
+    assert written["ui"] is False and written["ui_management"] is False and "models_root" not in written
     assert "0.0.0.0" not in cmd and "0.0.0.0" not in json.dumps(written)
+
+
+def _written_models(engine: AudioCppServer):
+    cmd = engine.build_command(9993)
+    return json.loads(Path(cmd[cmd.index("--config") + 1]).read_text(encoding="utf-8"))["models"]
+
+
+def test_the_config_registers_each_package_present_at_its_chosen_precision(tmp_path):
+    home = tmp_path / "dpc"
+    values = {}
+    engine = AudioCppServer(read_config(lambda s, k, f=None: values.get(k, f), home), dpc_home=home)
+    assert _written_models(engine) == []  # nothing present: nothing to register
+    mel = a_package(home)
+    assert _written_models(engine) == [{"id": "mel_band_roformer", "family": "mel_band_roformer", "path": str(mel),
+                                        "task": "sep", "mode": "offline", "lazy": True}]
+    # ACE Music present at Q8_0 while F16 is chosen: not registered (DPC never runs a precision not chosen).
+    a_package(home, audiocpp.ACE_MUSIC_PRECISIONS["q8_0"].package)
+    values["audiocpp_ace_music_precision"] = "f16"
+    engine = AudioCppServer(read_config(lambda s, k, f=None: values.get(k, f), home), dpc_home=home)
+    assert [m["id"] for m in _written_models(engine)] == ["mel_band_roformer"]
+    f16 = a_package(home, audiocpp.ACE_MUSIC_PRECISIONS["f16"].package)
+    models = {m["id"]: m for m in _written_models(engine)}
+    assert set(models) == {"mel_band_roformer", "ace_music"}
+    assert models["ace_music"] == {"id": "ace_music", "family": "ace_music", "path": str(f16), "task": "gen",
+                                   "mode": "offline", "lazy": True}
+    assert set(engine.status_models()) == set()  # registered, not loaded
+    assert all(Path(m["path"]).is_absolute() for m in models.values())
 
 
 def test_a_missing_binary_is_not_installed_and_named(tmp_path):
     home = tmp_path / "dpc"
     status = make_engine(home).status()
     assert status.state == "not_installed" and BINARY_NAME in status.reason
+    assert "default folder" in status.reason and tmp_path.name not in status.reason  # the reason reaches peers
+    # The neighbour: a binary named by the setting, missing, names the setting and no path either.
+    other = make_engine(home, {"audiocpp_binary": str(tmp_path / "builds" / BINARY_NAME)}).status()
+    assert other.state == "not_installed" and "[music] audiocpp_binary" in other.reason
+    assert tmp_path.name not in other.reason and "native model manager" not in other.reason
     install_binary(home)
     status = make_engine(home).status()
     assert status.state == "stopped" and status.available and status.key == "audiocpp"
@@ -170,16 +224,18 @@ async def test_start_reaches_a_healthy_server_once_and_stop_ends_it(tmp_path, mo
     fake_env(monkeypatch, tmp_path / "rec")
     home = tmp_path / "dpc"
     install_binary(home)
+    a_package(home)
     engine = make_engine(home)
     try:
         await asyncio.gather(engine.start(), engine.start())
         assert engine.status().state == "running", engine.status().reason
         assert engine.version == "0.0.0-fake (fake0000)"
+        assert len(starts(tmp_path / "rec")) == 1
         pid = engine.details()["pid"]
         entries = [e for e in process_registry.get_registry().open_entries() if e.launcher == "audiocpp_server"]
         assert [e.pid for e in entries] == [pid]
         health = await engine.health()
-        assert health["status"] == "ok" and health["ui_management"] is True
+        assert health["status"] == "ok" and health["ui_management"] is False and health["models"] == 1
         assert engine.card_lease.alias == "music:audiocpp" and engine.card_lease.granted
         proc = engine._proc
         assert await engine.stop() is True
@@ -194,16 +250,132 @@ async def test_start_reaches_a_healthy_server_once_and_stop_ends_it(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_a_build_without_model_management_fails_its_start_and_says_why(tmp_path, monkeypatch):
-    fake_env(monkeypatch, tmp_path / "rec", "no_ui_management")
+@pytest.mark.parametrize("mode,says", [("", False), ("ui_management_on", True)],
+                         ids=["health says ui_management false", "health says true"])
+async def test_a_server_starts_whatever_its_health_says_of_model_management(tmp_path, monkeypatch, caplog, mode, says):
+    import httpx
+    fake_env(monkeypatch, tmp_path / "rec", mode)
+    home = tmp_path / "dpc"
+    install_binary(home)
+    a_package(home)
+    engine = make_engine(home)
+    try:
+        with caplog.at_level(logging.WARNING, logger="dpc_client_core.music.audiocpp"):
+            await engine.start()
+        assert engine.status().state == "running", engine.status().reason
+        assert (await engine.health())["ui_management"] is says
+        assert any("ui_management is on" in r.getMessage() for r in caplog.records) is says
+        # Under the config DPC writes, a load by path is refused.
+        async with httpx.AsyncClient(trust_env=False) as client:
+            resp = await client.post(engine.base_url + "/v1/models/load",
+                                     json={"id": "x", "path": str(a_model(tmp_path)), "family": "f", "task": "asr"})
+        assert resp.status_code == 403
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_start_with_no_package_to_register_is_refused_and_says_why(tmp_path, monkeypatch):
+    rec = tmp_path / "rec"
+    fake_env(monkeypatch, rec)
+    home = tmp_path / "dpc"
+    install_binary(home)
+    # The chosen precision's file is what counts: Q8_0 Mel-Band present while F16 is chosen is nothing to run.
+    a_package(home, audiocpp.MEL_BAND_ROFORMER_PRECISIONS["q8_0"].package)
+    engine = make_engine(home)
+    try:
+        with pytest.raises(MusicEngineError) as err:
+            await engine.start()
+        assert err.value.code == "not_installed" and "no model package" in err.value.message
+        assert str(tmp_path) not in err.value.message and tmp_path.name not in err.value.message
+        assert not engine.alive() and not engine.card_lease.granted and starts(rec) == []
+        assert engine.status().state == "stopped"  # the engine is installed; a package is what is missing
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_start_by_hand_registers_every_package_present(tmp_path, monkeypatch):
+    rec = tmp_path / "rec"
+    fake_env(monkeypatch, rec)
+    home = tmp_path / "dpc"
+    install_binary(home)
+    mel = a_package(home)
+    ace = a_package(home, audiocpp.ACE_MUSIC_PACKAGE)
+    engine = make_engine(home)
+    try:
+        await engine.start()
+        [start] = starts(rec)
+        assert start["config"]["ui_management"] is False
+        assert {m["id"]: m["path"] for m in start["config"]["models"]} == {
+            "mel_band_roformer": str(mel), "ace_music": str(ace)}
+        assert all(m["lazy"] is True for m in start["config"]["models"])
+        assert engine.status().models == {}  # registered, nothing loaded yet
+        async with engine.in_use("a test"):
+            await engine.start([engine.mel_band_roformer_registration()])  # registered already: no restart
+        assert len(starts(rec)) == 1
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_job_whose_package_the_running_server_lacks_restarts_it_once(tmp_path, monkeypatch):
+    rec = tmp_path / "rec"
+    fake_env(monkeypatch, rec, "ace_music")
+    home = tmp_path / "dpc"
+    install_binary(home)
+    a_package(home)
+    values = {"audiocpp_port": "0"}
+
+    def config():
+        return read_config(lambda s, k, f=None: values.get(k, f), home)
+    engine = FakeAudioCppServer(config(), dpc_home=home, config_source=config)
+    try:
+        await engine.start()  # by hand: Mel-Band only, ACE Music not downloaded yet
+        assert [m["id"] for m in starts(rec)[-1]["config"]["models"]] == ["mel_band_roformer"]
+        # ACE Music downloaded while the server ran: the job asking for it restarts it, keeping the card.
+        q8 = a_package(home, audiocpp.ACE_MUSIC_PACKAGE)
+        async with engine.in_use("a job"):
+            await engine.start([engine.ace_music_registration()])
+            assert engine.card_lease.granted
+            await engine.run_task("ace_music", {"text": "piano", "duration_sec": 1})
+        assert len(starts(rec)) == 2
+        assert {m["id"]: m["path"] for m in starts(rec)[-1]["config"]["models"]} == {
+            "ace_music": str(q8), "mel_band_roformer": str(audiocpp.default_models_dir(home)
+                                                           / audiocpp.MEL_BAND_ROFORMER_PACKAGE)}
+        # The model it held is unloaded before the swap's stop; the second job with the same package keeps it.
+        async with engine.in_use("a second job"):
+            await engine.start([engine.ace_music_registration()])
+            await engine.run_task("ace_music", {"text": "piano", "duration_sec": 1})
+        assert len(starts(rec)) == 2
+        # The neighbour: another precision chosen while it runs restarts it once more, at that precision.
+        f16 = a_package(home, audiocpp.ACE_MUSIC_PRECISIONS["f16"].package)
+        values["audiocpp_ace_music_precision"] = "f16"
+        async with engine.in_use("a third job"):
+            await engine.start([engine.ace_music_registration(engine.ace_music_precision())])
+        assert len(starts(rec)) == 3
+        assert "tasks-unload_all_models" in routes(rec)  # the swap unloaded the loaded model first
+        assert {m["id"]: m["path"] for m in starts(rec)[-1]["config"]["models"]}["ace_music"] == str(f16)
+        assert engine.alive() and engine.card_lease.granted
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_registration_whose_package_is_missing_is_refused_before_any_child(tmp_path, monkeypatch):
+    rec = tmp_path / "rec"
+    fake_env(monkeypatch, rec)
     home = tmp_path / "dpc"
     install_binary(home)
     engine = make_engine(home)
     try:
         with pytest.raises(MusicEngineError) as err:
-            await engine.start()
-        assert err.value.code == "start_failed" and "native model manager" in err.value.message
-        assert engine.status().state == "error" and not engine.alive() and not engine.card_lease.granted
+            await engine.start([ModelRegistration("ace_music", tmp_path / "gone.gguf", "ace_music", "gen")])
+        assert err.value.code == "not_installed" and "gone.gguf" in err.value.message
+        with pytest.raises(MusicEngineError) as err:
+            await engine.start([ModelRegistration("", a_model(tmp_path), "ace_music", "gen")])
+        assert err.value.code == "invalid_params"
+        assert starts(rec) == [] and not engine.card_lease.granted
     finally:
         await engine.shutdown()
 
@@ -220,17 +392,17 @@ async def test_a_stop_unloads_the_loaded_model_before_the_child_goes(tmp_path, m
     engine = make_engine(home)
     try:
         async with engine.in_use("a test"):
-            await engine.start()
-            answer = await engine.load_model("whisper", a_model(tmp_path), family="crisperwhisper", task="asr")
-            assert answer == {"id": "whisper", "loaded": True, "reconfigured": False}
+            await engine.start([whisper(tmp_path)])
+            assert engine.status().models == {}  # registered: it loads at its first run
+            await engine.run_task("whisper", {"language": "en"})
             assert engine.status().models == {"whisper": "whisper-large-v3-turbo-q8_0.gguf"}
         assert engine.card_lease.granted  # warm: the model stays with the grant until it is let go
         assert await engine.stop("ui_stop") is True
-        assert routes(rec) == ["models-load", "tasks-unload_all_models"]
-        assert not engine.card_lease.granted and not engine.alive()
-        load = json.loads(next(rec.glob("*-models-load.json")).read_text(encoding="utf-8"))
-        assert load == {"id": "whisper", "path": str(a_model(tmp_path)), "family": "crisperwhisper",
-                        "task": "asr", "mode": "offline"}
+        assert routes(rec) == ["tasks-run", "tasks-unload_all_models"]
+        assert not engine.card_lease.granted and not engine.alive() and engine.status().models == {}
+        [start] = starts(rec)
+        assert start["config"]["models"] == [{"id": "whisper", "family": "crisperwhisper", "path": str(a_model(tmp_path)),
+                                              "task": "asr", "mode": "offline", "lazy": True}]
     finally:
         await engine.shutdown()
 
@@ -244,15 +416,14 @@ async def test_a_yield_unloads_the_model_and_stops_the_server_so_the_card_is_fre
     engine = make_engine(home)
     try:
         async with engine.in_use("a test"):
-            await engine.start()
-            await engine.load_model("whisper", a_model(tmp_path), family="crisperwhisper", task="asr")
+            await engine.start([whisper(tmp_path)])
+            await engine.run_task("whisper", {"language": "en"})
         assert await engine.card_lease.give_up_for("a contender") == "let_go"
         assert routes(rec)[-1] == "tasks-unload_all_models"  # the model goes first, then the process
         assert not engine.card_lease.granted and not engine.alive()
-        # The next use starts the server again and loads again.
+        # The next use starts the server again, and its first run loads again.
         async with engine.in_use("a second test"):
-            await engine.start()
-            await engine.load_model("whisper", a_model(tmp_path), family="crisperwhisper", task="asr")
+            await engine.start([whisper(tmp_path)])
             result = await engine.run_task("whisper", {"language": "en"})
         assert result["text"] == "hello from the fake" and engine.alive()
     finally:
@@ -265,6 +436,7 @@ async def test_a_yield_with_nothing_loaded_still_stops_the_server_without_an_unl
     fake_env(monkeypatch, rec)
     home = tmp_path / "dpc"
     install_binary(home)
+    a_package(home)
     engine = make_engine(home)
     try:
         await engine.start()  # a start by hand: granted, nothing loaded
@@ -299,7 +471,7 @@ async def test_a_busy_engine_refuses_to_yield_and_unloads_nothing(tmp_path, monk
     engine = make_engine(home)
     try:
         async with engine.in_use("a running job"):
-            await engine.start()
+            await engine.start([whisper(tmp_path)])
             assert await engine._yield_card("a contender") == "refused"
         assert routes(rec) == []
     finally:
@@ -315,8 +487,8 @@ async def test_a_server_that_will_not_unload_is_stopped_so_the_card_is_free(tmp_
     engine = make_engine(home)
     try:
         async with engine.in_use("a test"):
-            await engine.start()
-            await engine.load_model("whisper", a_model(tmp_path), family="crisperwhisper", task="asr")
+            await engine.start([whisper(tmp_path)])
+            await engine.run_task("whisper", {"language": "en"})
         assert await engine.card_lease.give_up_for("a contender") == "let_go"
         assert not engine.alive() and not engine.card_lease.granted
     finally:
@@ -335,9 +507,8 @@ async def test_a_task_runs_and_writes_its_audio_and_named_outputs_to_files(tmp_p
     engine = make_engine(home)
     try:
         async with engine.in_use("a test"):
-            await engine.start()
-            await engine.load_model("sep", a_model(tmp_path, "mel-band-roformer-f16.gguf"),
-                                    family="mel_band_roformer", task="sep")
+            await engine.start([ModelRegistration("sep", a_model(tmp_path, "mel-band-roformer-f16.gguf"),
+                                                  "mel_band_roformer", "sep")])
             out = tmp_path / "out"
             result = await engine.run_task("sep", {"options": {"x": 1}}, dest=out / "mix.wav", named_dir=out)
         assert "audio" not in result and result["audio_file"] == str(out / "mix.wav")
@@ -361,8 +532,7 @@ async def test_an_error_answer_is_a_music_engine_error_with_the_servers_message(
     engine = make_engine(home)
     try:
         async with engine.in_use("a test"):
-            await engine.start()
-            await engine.load_model("whisper", a_model(tmp_path), family="crisperwhisper", task="asr")
+            await engine.start([whisper(tmp_path)])
             with pytest.raises(MusicEngineError) as err:
                 await engine.run_task("whisper", {"language": "en"})
         assert err.value.code == code
@@ -380,9 +550,8 @@ async def test_a_failed_run_still_shows_the_model_it_loaded(tmp_path, monkeypatc
     engine = make_engine(home)
     try:
         async with engine.in_use("a test"):
-            await engine.start()
-            await engine.load_model("whisper", a_model(tmp_path), family="crisperwhisper", task="asr")
-            await engine.unload_all_models()
+            await engine.start([whisper(tmp_path)])
+            assert await engine.unload_all_models() == []  # registered, never loaded
             assert engine.status().models == {}
             with pytest.raises(MusicEngineError):
                 await engine.run_task("whisper", {"language": "en"})
@@ -398,6 +567,31 @@ async def test_a_task_on_a_stopped_engine_is_unreachable_not_a_crash(tmp_path):
     with pytest.raises(MusicEngineError) as err:
         await engine.run_task("whisper", {"language": "en"})
     assert err.value.code == "not_running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given", [None, 900.0], ids=["the upload's timeout", "a timeout the caller gives"])
+async def test_the_run_that_loads_the_model_waits_its_load_time_too_and_the_next_does_not(tmp_path, given):
+    from dpc_client_core.music.engine_base import upload_timeout_s
+    engine = make_engine(tmp_path / "dpc")
+    package = a_model(tmp_path)
+    package.write_bytes(b"\0" * (3 * 1024 * 1024))
+    engine._registered = {"whisper": ModelRegistration("whisper", package, "crisperwhisper", "asr")}
+    waited = []
+
+    async def post(path, body, timeout_s):
+        waited.append(timeout_s)
+        return {"text": "ok"}
+    engine._post_json = post
+    body_size = len(json.dumps({"model": "whisper", "request": {}}))
+    base = given if given is not None else upload_timeout_s(body_size)
+    await engine.run_task("whisper", {}, timeout_s=given)
+    await engine.run_task("whisper", {}, timeout_s=given)
+    assert waited == [base + upload_timeout_s(3 * 1024 * 1024), base]
+    # An id the server did not register adds nothing (the server refuses it at once).
+    await engine.run_task("other", {}, timeout_s=given)
+    assert waited[-1] == (given if given is not None else upload_timeout_s(len(json.dumps({"model": "other",
+                                                                                          "request": {}}))))
 
 
 # -- input audio through ffmpeg ------------------------------------------------------------
@@ -450,8 +644,7 @@ async def test_a_run_with_a_source_sends_the_converted_wav_and_removes_it_after(
     ffmpeg = RecordedFfmpeg()
     try:
         async with engine.in_use("a test"):
-            await engine.start()
-            await engine.load_model("whisper", a_model(tmp_path), family="crisperwhisper", task="asr")
+            await engine.start([whisper(tmp_path)])
             result = await engine.run_task("whisper", {"language": "en"}, source=tmp_path / "voice.ogg",
                                            rate=16000, channels=1, tools=MediaTools(ffmpeg="ffmpeg", runner=ffmpeg))
             with pytest.raises(MusicEngineError) as err:

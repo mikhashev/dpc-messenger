@@ -1,7 +1,8 @@
 """ADR-058 decision 4, ACE-MUSIC-V1-FLASH-IS-NOT-IN-THE-MUSIC-PLAYER: a `generate_from_text` job on the engine
 `acemusic` runs ACE Music V1 Flash on the audio.cpp server.
 
-The package loads as family `ace_music`, task `gen`; each variant is one `POST /v1/tasks/run` with the fields of
+The package is registered in the server's config as family `ace_music`, task `gen` (model management off, no
+`POST /v1/models/load`) and loads at the first run; each variant is one `POST /v1/tasks/run` with the fields of
 audio.cpp's `TaskRequest` (`text`, `lyrics`, `language`, `duration_sec`, `seed`, `num_inference_steps`, and the
 sampler in `options`) and seed `seed + i`; each answer (a 48 kHz stereo WAV of the asked length) becomes a take
 whose provenance names audio.cpp's build, the package by name and sha256, the weights' licence and the "ACE Music"
@@ -29,7 +30,7 @@ from dpc_client_core.music.qa import not_measured_record
 from dpc_client_core.music.runner import MusicJobRunner
 from tests._music_job_commands_helpers import Service, without_tools
 from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_when_it_lets_go_of_the_card import (
-    fake_env, install_binary, make_engine,
+    fake_env, install_binary, make_engine, starts,
 )
 
 PACKAGE_BYTES = b"GGUF ace music stand-in"
@@ -114,9 +115,11 @@ async def test_each_variant_is_one_run_with_its_seed_and_becomes_a_take_with_the
         done = store.get_job(job["id"])
         assert done["state"] == js.REVIEW, done
 
-        load = _recorded(rec, "models-load")[0]
-        assert (load["id"], load["family"], load["task"]) == ("ace_music", "ace_music", "gen")
+        [start] = starts(rec)
+        [load] = [m for m in start["config"]["models"] if m["id"] == "ace_music"]
+        assert (load["family"], load["task"], load["lazy"]) == ("ace_music", "gen", True)
         assert Path(load["path"]) == package
+        assert start["config"]["ui_management"] is False and _recorded(rec, "models-load") == []
         runs = _recorded(rec, "tasks-run")
         assert [r["model"] for r in runs] == ["ace_music", "ace_music"]
         expected = {"text": "slow piano ballad, female vocal", "duration_sec": 10.0, "num_inference_steps": 15,
@@ -158,7 +161,7 @@ async def test_each_variant_is_one_run_with_its_seed_and_becomes_a_take_with_the
             assert r["licence"]["key"] == "ace-music-v1-flash-community+apache-2.0"
             assert r["licence"]["non_commercial"] is False   # section 4.1: commercial use permitted, with conditions
             assert r["engine_output"]["format"] == "wav" and r["engine_output"]["bits"] == 16
-            assert str(tmp_path) not in json.dumps(r)   # names, never paths
+            assert str(tmp_path) not in json.dumps(r) and tmp_path.name not in json.dumps(r)   # names, never paths
         assert engine.busy is False and engine.card_lease.granted   # warm until a contender asks
         assert await engine._yield_card("a contender") == "let_go" and not engine.card_lease.granted
     finally:
@@ -216,7 +219,8 @@ def test_the_engine_is_offered_only_with_the_server_and_its_package(tmp_path, bi
     assert (entry["state"], entry["available"], entry["id"]) == (state, why is None, "audio.cpp")
     if why:
         assert entry["reason"] == why
-    assert str(tmp_path) not in json.dumps(report)   # the report reaches peers
+    # The report reaches peers. The folder name too: json.dumps escapes a Windows path's backslashes.
+    assert str(tmp_path) not in json.dumps(report) and tmp_path.name not in json.dumps(report)
     assert entry["attribution"] == {"text": "ACE Music", "url": "https://acemusic.ai"}
     assert entry["licence_key"] == "ace-music-v1-flash-community+apache-2.0" and entry["non_commercial"] is False
     assert report["default_engine"] == "yue2" and report["configured_default_engine"] == "yue2"

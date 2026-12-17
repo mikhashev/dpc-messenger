@@ -119,8 +119,9 @@ cap (about 3.5x real time on the trial card).
 **ACE Music** (`acemusic`, ADR-058 decision 4). Refused before the card when audio.cpp or its package is
 missing (`AudioCppServer.ace_music_problem`, what the report says too). Like yue2.cpp, one request per variant
 with seed `seed + i`, every body written as payload `run.v<n>.request.json` before the card wait. The job
-holds audio.cpp's lease `music:audiocpp` with ACE Music's VRAM estimate; the server starts, loads the package
-(family `ace_music`, task `gen`) and answers each `POST /v1/tasks/run` with a 48 kHz stereo WAV, which goes
+holds audio.cpp's lease `music:audiocpp` with ACE Music's VRAM estimate; the server starts with the package
+registered at the job's precision (family `ace_music`, task `gen`; a server without it restarts), loads it at the
+first run and answers each `POST /v1/tasks/run` with a 48 kHz stereo WAV, which goes
 the way of every take (FLAC, QA with the duration as an exact length, the record of
 `provenance.build_ace_music_record` with the weights' licence and the credit it asks for). A cancel drops the
 request in flight (the server has no cancel for a run).
@@ -1505,19 +1506,19 @@ class MusicJobRunner:
         return run.result()
 
     async def _produce_ace_music(self, job_id: str, params: Mapping[str, Any], seed: int, engine: Any) -> None:
-        """Start the server, load the ACE Music package, run each variant's stored body and store its WAV as a take."""
+        """Start the server with the ACE Music package registered at the precision captured now, run each
+        variant's stored body (the first run loads the package) and store its WAV as a take."""
         from .capabilities import ace_music_model_entry
         variants = int(params["variants"])
         await self._progress(job_id, 0.05)
         await self._check(job_id)
-        await self._start_engine(job_id, ac.KEY, engine)
-        package = engine.package_path(engine.ace_music_precision().package)
+        registration = engine.ace_music_registration(engine.ace_music_precision())
+        await self._start_engine(job_id, ac.KEY, engine, models=[registration])
+        package = registration.path
         identity = await asyncio.to_thread(engine.identity, packages={"model": package})
         model = identity["models"]["model"]
         model.update({**ace_music_model_entry(model.get("file")), "size_bytes": model.get("bytes")})
         await self._check(job_id)
-        await self._engine_call(job_id, engine.load_model(ac.ACE_MUSIC_MODEL_ID, package, family=ac.ACE_MUSIC_FAMILY,
-                                                          task=ac.ACE_MUSIC_TASK))
         await self._progress(job_id, 0.1)
         out_dir = self.generated_root / job_id
         await asyncio.to_thread(out_dir.mkdir, parents=True, exist_ok=True)
@@ -2507,22 +2508,21 @@ class MusicJobRunner:
 
     async def _separate_on_audiocpp(self, job_id: str, engine: Any, source: Path,
                                     work_dir: Path) -> Tuple[Path, Path, Dict[str, Any]]:
-        """Mel-Band RoFormer on audio.cpp, inside the job's use of its lease: start the server (the other
-        music engines let go of the card first, `_start_engine`), load the package (family
-        `mel_band_roformer`, task `sep`), run it on the source converted to a 44.1 kHz stereo WAV (ADR-058:
+        """Mel-Band RoFormer on audio.cpp, inside the job's use of its lease: start the server with the package
+        registered at the precision captured now (family `mel_band_roformer`, task `sep`; the other music
+        engines let go of the card first, `_start_engine`), run it, which loads it, on the source converted
+        to a 44.1 kHz stereo WAV (ADR-058:
         WAV only, at the model's rate), and write the named outputs `vocals` and `instrumental` into
         `work_dir`. `(vocals.wav, instrumental.wav, identity)`. The person's cancel is read while the run
         waits; it drops the request (the server has no cancel for a run: it finishes and keeps the model
         until a contender's yield unloads and stops it)."""
-        await self._start_engine(job_id, ac.KEY, engine)
-        package = engine.package_path(engine.mel_band_roformer_precision().package)
+        registration = engine.mel_band_roformer_registration(engine.mel_band_roformer_precision())
+        await self._start_engine(job_id, ac.KEY, engine, models=[registration])
+        package = registration.path
         identity = await asyncio.to_thread(engine.identity, packages={"separator": package})
         identity["models"]["separator"].update({
             "name": "Mel-Band RoFormer", "size_bytes": identity["models"]["separator"].get("bytes"),
             "source_url": ac.MEL_BAND_ROFORMER_SOURCE_URL, "licence": ac.MEL_BAND_ROFORMER_LICENCE})
-        await self._check(job_id)
-        await engine.load_model(ac.MEL_BAND_ROFORMER_MODEL_ID, package, family=ac.MEL_BAND_ROFORMER_FAMILY,
-                                task=ac.MEL_BAND_ROFORMER_TASK)
         await self._check(job_id)
         await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
         result = await self._engine_call(job_id, engine.run_task(

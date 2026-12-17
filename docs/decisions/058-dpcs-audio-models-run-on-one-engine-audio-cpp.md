@@ -143,7 +143,7 @@ fetchers and four sets of test doubles, and its builds remove a CI DPC had not b
 Slice 1 of DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE built: `music/audiocpp.py` supervises one long-lived `audiocpp_server` (the supervisor's shape
 of "Not decided", first option) as the music engine `audiocpp` under the card lease
 `music:audiocpp`, with `max_loaded_models` 1, lazy loading, no idle unload of its own and model
-management on (a model loads by path); a yield unloads the model and stops the server (its CUDA context stays
+management on (a model loads by path; turned off since, see below); a yield unloads the model and stops the server (its CUDA context stays
 otherwise; a start costs under a second), every stop unloads first; `load_model`, `run_task` and `unload_all_models` calls, and an ffmpeg conversion
 to the model's rate before a run; `[music] audiocpp_binary`, `audiocpp_port` (9993),
 `audiocpp_idle_stop_s`. No fetcher installs it yet.
@@ -190,6 +190,18 @@ and offer Download beside the audio.cpp fields; Create's "Install model files" o
 reasons name the missing package without a path and point to the button. The server binary is still not
 downloaded (DPC-HAS-NO-CI-THAT-BUILDS-AND-PUBLISHES-ITS-OWN-AUDIO-CPP-FOR-THREE-SYSTEMS), and the reason says so.
 Not done: the note when a precision is larger than the card (ADR-051 amendment of 2026-12-17).
+
+Model management off (Mike's call, team chat 630-631, option 2(b); found by Zcode, team chat 627, and Anti,
+team chat 629): with `ui_management` on, the server also served `/v1/ui/...` routes (models folder, directory
+browsing, package install and delete, upload) that parse a JSON body with no Origin or Content-Type check, so a
+browser tab could reach them while the server ran. DPC now writes `ui_management` false and registers the
+packages in the config's `models` (lazy): the job's package at the precision captured for the job, plus every
+package present at its chosen precision; a start that needs a registration the running server lacks restarts it,
+and a start with nothing to register is refused. `POST /v1/models/load` is no longer called; official release
+builds without the native model manager are enough. Checked on the local build on 2026-12-17: every
+management route answered 403, and a Mel-Band RoFormer run loaded its lazy registration. `/v1/tasks/*` still
+takes any local request: THE-AUDIO-CPP-SERVER-ANSWERS-ANY-LOCAL-REQUEST-WITHOUT-A-KEY (a key in DPC's fork,
+Mike's call, team chat 634).
 
 Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
 (this ADR), DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,

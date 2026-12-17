@@ -38,7 +38,7 @@ from tests.test_a_text_job_on_ace_music_runs_on_audio_cpp_one_request_per_varian
     _flac_stubs, _recorded, _runner,
 )
 from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_when_it_lets_go_of_the_card import (
-    fake_env, install_binary, make_engine,
+    fake_env, install_binary, make_engine, starts,
 )
 
 PACKAGES = (mmf.AUDIOCPP_MEL_BAND_ROFORMER_MODELS, mmf.AUDIOCPP_ACE_MUSIC_MODELS)
@@ -212,8 +212,9 @@ async def test_a_job_loads_the_chosen_precisions_file(tmp_path, monkeypatch):
         with stubs[0], stubs[1]:
             await runner.run_job(job["id"])
         assert store.get_job(job["id"])["state"] == js.REVIEW
-        [load] = _recorded(rec, "models-load")
-        assert Path(load["path"]) == package
+        [start] = starts(rec)
+        [load] = [m for m in start["config"]["models"] if m["id"] == "ace_music"]
+        assert Path(load["path"]) == package and _recorded(rec, "models-load") == []
         assert len(store.list_takes(job["id"])) == 1
         [record] = [json.loads(p.read_text(encoding="utf-8"))
                     for p in (runner.generated_root / job["id"]).glob("*_v1.json")]
