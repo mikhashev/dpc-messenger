@@ -118,14 +118,6 @@ fetchers and four sets of test doubles, and its builds remove a CI DPC had not b
 
 ## Not decided
 
-- **If upstream does not take a gap's pull request, or releases it only months later**:
-  (a) the old engine stays for that capability as long as needed (the default until decided),
-  or (b) DPC builds audio.cpp from its fork for a while, which brings back the CI that decision
-  7 withdraws (Zcode, team chat 547).
-- **New users and the engines that stay**: with ADR-051's build plan withdrawn, same style
-  (yue2.cpp) and region edits (acestep.cpp) are open only on a node where those engines are
-  already built, until their cases close; either the build plan stays for them until each move,
-  or this is accepted and said (Zcode, team chat 547; Mike's word pending).
 
 - The supervisor's shape: one long-lived `audiocpp_server` under the card lease with
   `max_loaded_models` 1, or per-task CLI runs; settled at the first slice against the card
@@ -156,3 +148,14 @@ THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM.
 ## Authors
 
 CC (draft, from the team chat of 2026-12-17); decisions by Mike; trial by Anti.
+
+## Amendment 2026-12-17 — DPC publishes its own audio.cpp build until upstream releases our changes
+
+Mike's call (team chat 562-563), on the question Zcode raised (team chat 547): DPC does not wait
+for upstream. It builds audio.cpp from its own branch, which carries DPC's changes on top of a
+pinned upstream commit, for Windows, Linux and macOS, and publishes that build for every user
+until an upstream release contains the changes; then it pins the upstream release again. One
+build serves everything, local Whisper included. This replaces decision 7's "DPC pins upstream
+builds instead of building" for the meantime, and with it the question of new users: they get
+same style and the other moved capabilities from DPC's build. The changes still go upstream as
+pull requests (decision 3). The build's pin is DPC's own release asset (tag, sha256, size).
