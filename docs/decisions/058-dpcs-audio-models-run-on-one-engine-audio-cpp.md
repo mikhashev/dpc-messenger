@@ -73,7 +73,9 @@ stays resident until the server exits otherwise). Model weights keep their own l
    speech once Mike says where DPC speaks; Magenta RealTime 3 later; then the old engines are
    removed as each move is observed.
 7. **ADR-051's CI-build plan for the music engines is withdrawn**: audio.cpp publishes its own
-   builds, and DPC pins them instead of building yue2.cpp and acestep.cpp.
+   builds, and DPC pins them instead of building yue2.cpp and acestep.cpp. Until an upstream
+   release carries DPC's changes, DPC builds and publishes its own audio.cpp instead (amendment
+   of 2026-12-17, "DPC publishes its own audio.cpp build").
 
 ### Rationale
 
@@ -111,6 +113,10 @@ fetchers and four sets of test doubles, and its builds remove a CI DPC had not b
   transcription must not wait behind a song's render, nor unload the song's model under
   `max_loaded_models` 1 (Whisper today runs outside the card queue,
   WHISPER-RUNS-OUTSIDE-THE-CARD-QUEUE-...). How both hold is settled with the supervisor.
+  The supervisor's one lease for every model (`music:audiocpp`, refused while a job runs) is a
+  stopgap until speech to text moves here: that slice gives small models a lease and a process
+  of their own, or admits them beside a render by their measured peak (ADR-052 L11), before
+  Whisper runs on audio.cpp (Zcode, team chat 627).
 - The acemusic.cpp build and its model files (downloaded for the trial) have no place in this
   plan; they are removed once Mike agrees.
 - Model packages are audio.cpp's own single-file GGUFs; the files DPC downloaded for yue2.cpp,
@@ -137,8 +143,8 @@ fetchers and four sets of test doubles, and its builds remove a CI DPC had not b
 Slice 1 of DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE built: `music/audiocpp.py` supervises one long-lived `audiocpp_server` (the supervisor's shape
 of "Not decided", first option) as the music engine `audiocpp` under the card lease
 `music:audiocpp`, with `max_loaded_models` 1, lazy loading, no idle unload of its own and model
-management on (a model loads by path); a yield posts `unload_all_models` and keeps the server, every
-stop unloads first; `load_model`, `run_task` and `unload_all_models` calls, and an ffmpeg conversion
+management on (a model loads by path); a yield unloads the model and stops the server (its CUDA context stays
+otherwise; a start costs under a second), every stop unloads first; `load_model`, `run_task` and `unload_all_models` calls, and an ffmpeg conversion
 to the model's rate before a run; `[music] audiocpp_binary`, `audiocpp_port` (9993),
 `audiocpp_idle_stop_s`. No fetcher installs it yet.
 

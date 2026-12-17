@@ -1939,7 +1939,9 @@ Each item is Mike's to decide. Reviewer positions are arguments, not decisions.
 
 > **Programs part withdrawn 2026-12-17 by ADR-058:** DPC's audio models move to audio.cpp, which
 > publishes its own builds for the three systems; DPC pins them instead of building yue2.cpp and
-> acestep.cpp in its CI. The model-file part (pins, consent, licence) stands.
+> acestep.cpp in its CI. The model-file part (pins, consent, licence) stands. Until an upstream
+> release carries DPC's changes, DPC builds and publishes its own audio.cpp for the three systems
+> (ADR-058 amendment of 2026-12-17), so a DPC CI build returns, for audio.cpp alone.
 
 Mike's call (DPC Project #150, #160, #165), on CC's option (A) in #158. D30's "built from source,
 Windows only" ends: a new user installs yue2.cpp and acestep.cpp from DPC on Windows, Linux and
