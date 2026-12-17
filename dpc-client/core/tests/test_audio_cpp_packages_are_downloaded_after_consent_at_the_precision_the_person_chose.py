@@ -38,7 +38,7 @@ from tests.test_a_text_job_on_ace_music_runs_on_audio_cpp_one_request_per_varian
     _flac_stubs, _recorded, _runner,
 )
 from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_when_it_lets_go_of_the_card import (
-    fake_env, install_binary, make_engine, starts,
+    fake_env, install_binary, make_engine, pin_stand_in, starts,
 )
 
 PACKAGES = (mmf.AUDIOCPP_MEL_BAND_ROFORMER_MODELS, mmf.AUDIOCPP_ACE_MUSIC_MODELS)
@@ -199,6 +199,7 @@ async def test_a_job_loads_the_chosen_precisions_file(tmp_path, monkeypatch):
     package = ac.default_models_dir(home) / ac.ACE_MUSIC_PRECISIONS["f16"].package
     package.parent.mkdir(parents=True, exist_ok=True)
     package.write_bytes(b"GGUF ace music f16 stand-in")
+    pin_stand_in(monkeypatch, package, "ace_music", "f16")
     svc = Service(home)
     caps = _caps(engine)
     assert caps.report()["engines"]["acemusic"]["available"] is True
@@ -220,6 +221,7 @@ async def test_a_job_loads_the_chosen_precisions_file(tmp_path, monkeypatch):
                     for p in (runner.generated_root / job["id"]).glob("*_v1.json")]
         assert record["models"][0]["file"] == "ace-music-v1-flash-f16.gguf"
         assert record["models"][0]["sha256"] == "sha256:" + hashlib.sha256(package.read_bytes()).hexdigest()
+        assert record["models"][0]["source_url"].endswith(f"/blob/{mmf.ACE_MUSIC_REVISION}/ace-music-v1-flash-f16.gguf")
     finally:
         await engine.shutdown()
         await svc.stop_music_library()

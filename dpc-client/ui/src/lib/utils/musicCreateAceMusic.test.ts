@@ -5,10 +5,12 @@ import {
     ACE_MUSIC_ATTRIBUTION,
     DEFAULT_ENGINE_CHOICES,
     ENGINE_CHOICES,
+    aceMusicPrecisionLabel,
     buildCreateRequest,
     defaultEngineOf,
     emptyFromTextForm,
     engineAttribution,
+    engineChoiceDetail,
     formForEngine,
     jobAttribution,
     limitsFrom,
@@ -88,5 +90,33 @@ describe('the ACE Music credit', () => {
         expect(jobAttribution({ params: { engine: 'acemusic' } })).toEqual(ACE_MUSIC_ATTRIBUTION);
         expect(jobAttribution({ params: { engine: 'acestep' } })).toBeNull();
         expect(jobAttribution({ params: {} })).toBeNull();
+    });
+});
+
+describe('the engine line names the chosen ACE Music precision', () => {
+    const aceChoice = ENGINE_CHOICES.find(c => c.key === 'acemusic')!;
+    const withPackage = (precision: string) => caps({}, {
+        audiocpp: { state: 'stopped', reason: 'ok', available: true, packages: [
+            { family: 'mel_band_roformer', name: 'Mel-Band RoFormer', setting: 'audiocpp_mel_band_roformer_precision',
+              precision: 'f16', present: true, download_name: 'm', install_key: 'mel_band_roformer', precisions: [] },
+            { family: 'ace_music', name: 'ACE Music V1 Flash', setting: 'audiocpp_ace_music_precision', precision,
+              present: true, download_name: 'a', install_key: 'acemusic',
+              precisions: ['q4_0', 'q8_0', 'f16'].map(p => ({ precision: p, label: p.toUpperCase(), size_bytes: 1,
+                                                              vram_mib: null, vram_note: 'unmeasured', present: true })) },
+        ] } as any,
+    });
+
+    it('says Q8_0 for the default precision and before the report is read', () => {
+        expect(aceMusicPrecisionLabel(withPackage('q8_0'))).toBe('Q8_0');
+        expect(aceMusicPrecisionLabel(null)).toBe('Q8_0');
+        expect(engineChoiceDetail(aceChoice, withPackage('q8_0'))).toBe(
+            'audio.cpp · ACE Music V1 Flash Q8_0 · 15 steps · one run per variant · FLAC');
+    });
+
+    it('says the precision the person chose, upper-cased, and leaves the other engines alone', () => {
+        expect(engineChoiceDetail(aceChoice, withPackage('q4_0'))).toContain('ACE Music V1 Flash Q4_0 ·');
+        expect(engineChoiceDetail(aceChoice, withPackage('f16'))).toContain('ACE Music V1 Flash F16 ·');
+        const yue2 = ENGINE_CHOICES.find(c => c.key === 'yue2')!;
+        expect(engineChoiceDetail(yue2, withPackage('f16'))).toBe(yue2.detail);
     });
 });

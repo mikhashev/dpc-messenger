@@ -35,6 +35,7 @@
     BACKBONE_CHOICES,
     DEFAULT_ENGINE_CHOICES,
     ENGINE_CHOICES,
+    engineChoiceDetail,
     VOCAL_LANGUAGES,
     VOCAL_LANGUAGE_AUTO,
     backbonePresent,
@@ -621,7 +622,7 @@
               <option value={d}>{d}</option>
             {/each}
           </select>
-          <span class="muted tiny">cpu skips GPU card lease; not used when audio.cpp separates</span>
+          <span class="muted tiny">cpu runs it on the Python venv, never on audio.cpp (no GPU card lease); the others use audio.cpp when its package is here</span>
         </div>
       </div>
       {#if vsInstallOffer?.kind === 'model_files'}
@@ -683,7 +684,7 @@
   <section class="card" aria-labelledby="mc-form-label">
     <div class="section-head">
       <span id="mc-form-label" class="section-label">NEW SONG FROM YOUR TEXT</span>
-      <span class="muted tiny">{engineChoice.detail}</span>
+      <span class="muted tiny">{engineChoiceDetail(engineChoice, caps)}</span>
     </div>
 
     <div class="form-row">

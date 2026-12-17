@@ -83,13 +83,49 @@ ENGINE_LICENCE_SUMMARIES: Dict[str, str] = {
 ACE_MUSIC_ENGINE_NAME = "ACE Music V1 Flash (audio.cpp)"
 
 
-def ace_music_model_entry(file: Optional[str] = None) -> Dict[str, Any]:
-    """ACE Music's weights as a record's `models` entry: its name, source, licence and the credit the licence asks
-    for (`music/audiocpp.py`)."""
+def ace_music_model_entry(file: Optional[str] = None, precision: Optional[str] = None) -> Dict[str, Any]:
+    """ACE Music's weights as a record's `models` entry: its name, source (the package at `precision`, default the
+    default one, in its GGUF repository at the pinned revision), licence and the credit the licence asks for
+    (`music/audiocpp.py`)."""
     from . import audiocpp as ac   # audiocpp imports this module
-    return {"name": ac.ACE_MUSIC_NAME, "file": file or ac.ACE_MUSIC_PACKAGE.name, "source_url": ac.ACE_MUSIC_SOURCE_URL,
-            "licence_url": ac.ACE_MUSIC_LICENCE_URL, "licence": ac.ACE_MUSIC_LICENCE,
+    chosen = precision or ac.ACE_MUSIC_DEFAULT_PRECISION
+    return {"name": ac.ACE_MUSIC_NAME, "file": file or ac.ACE_MUSIC_PRECISIONS[chosen].package.name,
+            "source_url": ac.package_source_url(ac.ACE_MUSIC_FAMILY, chosen),
+            "licence_url": ac.package_licence_url(ac.ACE_MUSIC_FAMILY), "licence": ac.ACE_MUSIC_LICENCE,
             "attribution": dict(ac.ACE_MUSIC_ATTRIBUTION)}
+
+
+# Vocal separation with `[music] vocal_separator_device = cpu` (Mike's call, 2026-12-17): never on audio.cpp,
+# which runs on the card; on the Python venv when it is installed, else refused with this reason.
+SEPARATION_ON_CPU = "[music] vocal_separator_device is cpu, and audio.cpp runs on the card"
+SEPARATION_ON_CPU_WITHOUT_VENV = (f"{SEPARATION_ON_CPU}; set it to auto, or install the Python vocal separator "
+                                  "(tools/music/install_vocal_separator.py)")
+
+
+def separation_wants_cpu(vocal_separator: Any) -> bool:
+    """Whether `[music] vocal_separator_device` is `cpu` (the venv adapter's `uses_gpu` reads it)."""
+    uses_gpu = getattr(vocal_separator, "uses_gpu", None)
+    if not callable(uses_gpu):
+        return False
+    try:
+        return not uses_gpu()
+    except Exception:
+        logger.warning("music: reading [music] vocal_separator_device failed", exc_info=True)
+        return False
+
+
+def audiocpp_separation_problem(audiocpp: Any, vocal_separator: Any) -> Optional[str]:
+    """Why `separate_vocals` does not run on audio.cpp, without paths, or None when it does: the engine's own
+    answer (`AudioCppServer.vocal_separation_problem`), else the device setting (`SEPARATION_ON_CPU`, named
+    only where audio.cpp could run it). The runner and the capability report both ask this, so they name the
+    same engine. Blocking (a few `stat`s)."""
+    ask = getattr(audiocpp, "vocal_separation_problem", None)
+    if audiocpp is None or not callable(ask):
+        return "audio.cpp is not set up in this DPC"
+    problem = ask()
+    if problem is None and separation_wants_cpu(vocal_separator):
+        return SEPARATION_ON_CPU
+    return problem
 
 
 def _engine_licence_info(key: str) -> Dict[str, Any]:
@@ -621,33 +657,31 @@ class MusicCapabilities:
         return self._safe(probe, "vocal_separator")
 
     def separation_on_audiocpp_problem(self) -> Optional[str]:
-        """Why `separate_vocals` cannot run on audio.cpp (ADR-058), or None when it runs there: the
-        engine's own answer (`AudioCppServer.vocal_separation_problem`), which the runner asks too."""
-        engine = self._engines.get(AUDIOCPP_KEY)
-        ask = getattr(engine, "vocal_separation_problem", None)
-        if not callable(ask):
-            return "audio.cpp is not set up in this DPC"
+        """Why `separate_vocals` cannot run on audio.cpp (ADR-058), or None when it runs there:
+        `audiocpp_separation_problem`, which the runner asks too."""
         try:
-            return ask()
+            return audiocpp_separation_problem(self._engines.get(AUDIOCPP_KEY), self._vocal_separator)
         except Exception as exc:
             logger.warning("music: asking audio.cpp whether it can separate vocals failed", exc_info=True)
             return f"audio.cpp could not be asked ({type(exc).__name__})"
 
     def separate_vocals_status(self) -> Dict[str, Any]:
-        """`{status, reason, engine, uses_card}`: audio.cpp runs it when it can (on the card, under its
-        lease `music:audiocpp`, so `[music] vocal_separator_device` does not apply); else the Python venv
-        runs it, and the reason says why audio.cpp does not; else it is unsupported, naming both."""
+        """`{status, reason, engine, uses_card}`: audio.cpp runs it when it can and `[music]
+        vocal_separator_device` is not `cpu` (on the card, under its lease `music:audiocpp`); else the Python
+        venv runs it, and the reason says why audio.cpp does not; else it is unsupported, naming both (with
+        `cpu`, only `SEPARATION_ON_CPU_WITHOUT_VENV`)."""
         if not self._ffmpeg():
             return {"status": UNSUPPORTED, "reason": "ffmpeg is not installed", "engine": None, "uses_card": False}
         problem = self.separation_on_audiocpp_problem()
         if problem is None:
             return {"status": SUPPORTED, "engine": AUDIOCPP_KEY, "uses_card": True,
                     "reason": "audio.cpp: Mel-Band RoFormer on the audio.cpp server, on the card "
-                              "([music] vocal_separator_device does not apply)"}
+                              "([music] vocal_separator_device cpu moves it to the Python venv)"}
         st = self._vocal_separator_status()
         if not st.available:
             return {"status": UNSUPPORTED, "engine": None, "uses_card": False,
-                    "reason": f"{st.reason}; and {problem}"}
+                    "reason": (SEPARATION_ON_CPU_WITHOUT_VENV if problem == SEPARATION_ON_CPU
+                               else f"{st.reason}; and {problem}")}
         uses_gpu = getattr(self._vocal_separator, "uses_gpu", None)
         try:
             on_card = bool(uses_gpu()) if callable(uses_gpu) else True

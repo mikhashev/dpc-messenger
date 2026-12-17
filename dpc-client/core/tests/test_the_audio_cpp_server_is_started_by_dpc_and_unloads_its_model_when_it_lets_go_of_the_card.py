@@ -89,6 +89,18 @@ def a_package(home: Path, package: Path = audiocpp.MEL_BAND_ROFORMER_PACKAGE, da
     return path
 
 
+def pin_stand_in(monkeypatch, path: Path, family: str, precision: str) -> None:
+    """Pin the stand-in package at `path` as the file of `family` at `precision`, so a job's sha256 check
+    (`AudioCppServer.package_pin_problem`) passes on it."""
+    import dataclasses
+    import hashlib
+    from dpc_client_core.managers import music_model_fetcher as mmf
+    models = mmf.for_package(family)
+    data = path.read_bytes()
+    monkeypatch.setitem(models.PRECISIONS, precision, dataclasses.replace(
+        models.PRECISIONS[precision], sha256=hashlib.sha256(data).hexdigest(), size=len(data)))
+
+
 def starts(record: Path):
     """Every start of the fake server: `{"argv", "config"}`, oldest first."""
     log = record / "starts.jsonl"
@@ -682,3 +694,114 @@ async def test_the_music_service_has_audio_cpp_in_its_engine_set_and_status_but_
     assert report["audiocpp"]["key"] == "audiocpp" and report["audiocpp"]["licence"]["key"] == "apache-2.0"
     assert "audiocpp" not in report["engines"]  # no song job names it
     assert "audiocpp_server" in process_registry.SUBSYSTEMS and "audiocpp_server" in process_registry.ENGINES
+
+
+# -- a cancel's stop, the leftover inputs, the install line, the pin -----------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_cancels_stop_posts_no_unload_and_removes_the_input_the_server_still_held(tmp_path, monkeypatch):
+    rec = tmp_path / "rec"
+    fake_env(monkeypatch, rec, "slow_run")
+    monkeypatch.setenv("FAKE_AUDIOCPP_SLOW_S", "3")
+    home = tmp_path / "dpc"
+    install_binary(home)
+    engine = make_engine(home)
+    real_unlink = Path.unlink
+    refused = []
+
+    def held_once(self, *a, **kw):
+        # As Windows answers while the server still reads the input: the run's own removal is refused once.
+        if self.name.startswith(audiocpp.INPUT_PREFIX) and not refused:
+            refused.append(self.name)
+            raise PermissionError(13, "in use by another process")
+        return real_unlink(self, *a, **kw)
+    monkeypatch.setattr(Path, "unlink", held_once)
+    try:
+        async with engine.in_use("a test"):
+            await engine.start([whisper(tmp_path)])
+            run = asyncio.ensure_future(engine.run_task(
+                "whisper", {}, source=tmp_path / "voice.ogg", rate=16000, channels=1,
+                tools=MediaTools(ffmpeg="ffmpeg", runner=RecordedFfmpeg())))
+            for _ in range(200):
+                if routes(rec):
+                    break
+                await asyncio.sleep(0.025)
+            assert routes(rec) == ["tasks-run"], "the run never reached the server"
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+            inputs = home / "temp" / "audio-cpp"
+            assert refused and [p.name for p in inputs.glob("*.wav")] == refused  # kept: the server holds it
+            assert await engine.stop(audiocpp.CANCEL_STOP) is True
+        assert routes(rec) == ["tasks-run"]  # no unload: it would have waited for the dropped run
+        assert not engine.alive() and not engine.card_lease.granted
+        assert engine._last_exit["why"] == "cancelled"
+        assert not list(inputs.glob("*.wav"))  # removed once the child was gone
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale", [2, 0], ids=["stale inputs", "none"])
+async def test_a_start_sweeps_the_inputs_a_crash_left_and_keeps_one_a_run_holds(tmp_path, monkeypatch, caplog, stale):
+    rec = tmp_path / "rec"
+    fake_env(monkeypatch, rec)
+    home = tmp_path / "dpc"
+    install_binary(home)
+    engine = make_engine(home)
+    inputs = home / "temp" / "audio-cpp"
+    inputs.mkdir(parents=True)
+    for i in range(stale):
+        (inputs / f"input-crash{i}.wav").write_bytes(b"RIFF" + b"\0" * 64)
+    (inputs / "other.wav").write_bytes(b"RIFF")   # not an input: never touched
+    held = engine._input_wav()                     # a run of this backend holds this one
+    try:
+        with caplog.at_level(logging.INFO, logger="dpc_client_core.music.audiocpp"):
+            async with engine.in_use("a test"):
+                await engine.start([whisper(tmp_path)])
+        assert sorted(p.name for p in inputs.iterdir()) == sorted(["other.wav", held.name])
+        swept = [r.getMessage() for r in caplog.records if "leftover input" in r.getMessage()]
+        assert swept == ([f"audio.cpp: removed {stale} leftover input WAV(s) at the start"] if stale else [])
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.parametrize("alive", [False, True], ids=["stopped: re-read", "running: keeps its own"])
+def test_the_install_line_reads_the_binary_setting_as_it_is_now(tmp_path, alive):
+    home = tmp_path / "dpc"
+    values = {"audiocpp_port": "0"}
+    engine = make_engine(home)
+    engine._config_source = lambda: read_config(lambda s, k, f=None: values.get(k, f), home)
+    assert engine.install_info()["binary_present"] is False
+    elsewhere = tmp_path / "bin" / BINARY_NAME
+    elsewhere.parent.mkdir(parents=True)
+    elsewhere.write_bytes(b"fake audiocpp_server")
+    elsewhere.chmod(elsewhere.stat().st_mode | stat.S_IXUSR)
+    values["audiocpp_binary"] = str(elsewhere)
+    engine.alive = lambda: alive
+    assert engine.install_info()["binary_present"] is (not alive)
+    assert engine.config.binary == (audiocpp.default_binary(home) if alive else elsewhere)
+
+
+@pytest.mark.parametrize("what", ["matches", "differs", "missing"])
+def test_a_present_package_is_checked_against_its_pin(tmp_path, monkeypatch, what):
+    home = tmp_path / "dpc"
+    engine = make_engine(home)
+    chosen = engine.ace_music_precision()
+    if what != "missing":
+        path = a_package(home, chosen.package, b"GGUF the pinned stand-in")
+        pin_stand_in(monkeypatch, path, "ace_music", chosen.precision)
+        if what == "differs":
+            path.write_bytes(b"GGUF another file, same name")
+    problem = engine.package_pin_problem("ace_music", chosen)
+    if what == "matches":
+        assert problem is None
+        # The hash is the identity's: a record reads it from the cache, not from a second pass.
+        assert engine._hashes.lookup(path, path.stat().st_size, path.stat().st_mtime_ns) is not None
+        return
+    if what == "differs":
+        assert problem.startswith("the ACE Music V1 Flash package (Q8_0) differs from the one DPC pins")
+        assert "delete ace-music-v1-flash-q8_0.gguf from audio.cpp's models folder" in problem
+    else:
+        assert problem.startswith("audio.cpp has no ACE Music V1 Flash package (Q8_0)")
+    assert str(tmp_path) not in problem and tmp_path.name not in problem

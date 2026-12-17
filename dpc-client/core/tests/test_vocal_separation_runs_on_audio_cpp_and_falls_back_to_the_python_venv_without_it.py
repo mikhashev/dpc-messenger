@@ -24,6 +24,7 @@ from unittest.mock import patch
 
 import pytest
 
+from dpc_client_core.managers import music_model_fetcher as mmf
 from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music import provenance as mp_prov
@@ -34,7 +35,7 @@ from dpc_client_core.music.jobs import MusicJobStore
 from dpc_client_core.music.runner import MusicJobRunner
 from tests._music_job_commands_helpers import Service, library_tracks, without_tools
 from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_when_it_lets_go_of_the_card import (
-    fake_env, install_binary, make_engine, starts,
+    fake_env, install_binary, make_engine, pin_stand_in, starts,
 )
 
 PACKAGE_BYTES = b"GGUF mel band roformer stand-in"
@@ -64,15 +65,16 @@ class HeaderFfmpeg:
 
 
 class VenvSeparator:
-    """The Python venv's separator: counts its uses; `installed` says whether its venv is here."""
+    """The Python venv's separator: counts its uses; `installed` says whether its venv is here, `device` is
+    `[music] vocal_separator_device`."""
 
-    def __init__(self, tmp_path: Path, installed: bool = True):
-        self.config = vs.VocalSeparatorConfig(tmp_path / "py", tmp_path / "m", device="auto")
+    def __init__(self, tmp_path: Path, installed: bool = True, device: str = "auto"):
+        self.config = vs.VocalSeparatorConfig(tmp_path / "py", tmp_path / "m", device=device)
         self.card_lease = SimpleNamespace(name="music:vocal_separator")
         self.installed, self.uses, self.separated = installed, [], []
 
     def uses_gpu(self):
-        return True
+        return self.config.device != "cpu"
 
     def alive(self):
         return False
@@ -110,10 +112,13 @@ class VenvSeparator:
             model_sha256="sha256:" + "d" * 64, yaml_file=vs.YAML_FILENAME, yaml_sha256="e" * 64)
 
 
-def _package(models_dir: Path) -> Path:
+def _package(models_dir: Path, monkeypatch=None) -> Path:
+    """The default package; with `monkeypatch`, pinned as it is, so a job's sha256 check passes."""
     path = models_dir / ac.MEL_BAND_ROFORMER_PACKAGE
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(PACKAGE_BYTES)
+    if monkeypatch is not None:
+        pin_stand_in(monkeypatch, path, "mel_band_roformer", ac.MEL_BAND_ROFORMER_DEFAULT_PRECISION)
     return path
 
 
@@ -180,7 +185,7 @@ async def test_on_audio_cpp_the_outputs_become_the_two_takes_with_their_stems_an
     install_binary(home)
     settings = {"audiocpp_models_dir": str(tmp_path / "elsewhere")} if models_setting else {}
     engine = make_engine(home, settings)
-    package = _package(tmp_path / "elsewhere" if models_setting else ac.default_models_dir(home))
+    package = _package(tmp_path / "elsewhere" if models_setting else ac.default_models_dir(home), monkeypatch)
     ffmpeg = HeaderFfmpeg()
     monkeypatch.setattr(ac.MediaTools, "discover", staticmethod(lambda: MediaTools(ffmpeg="ffmpeg", runner=ffmpeg)))
     sep = VenvSeparator(tmp_path)
@@ -188,8 +193,8 @@ async def test_on_audio_cpp_the_outputs_become_the_two_takes_with_their_stems_an
     try:
         status = caps.job_type_status(js.SEPARATE_VOCALS)
         assert status["status"] == "supported" and status["engine"] == "audiocpp" and status["uses_card"] is True
-        assert "vocal_separator_device does not apply" in status["reason"]
-        assert runner.has_pending_card_jobs() is True  # on the card whatever the venv's device says
+        assert "vocal_separator_device cpu moves it to the Python venv" in status["reason"]
+        assert runner.has_pending_card_jobs() is True  # on the card: the venv's device is auto
         stubs = _flac_stubs()
         with stubs[0], stubs[1]:
             await runner.run_job(job["id"])
@@ -223,7 +228,13 @@ async def test_on_audio_cpp_the_outputs_become_the_two_takes_with_their_stems_an
             model = r["models"][0]
             assert model["file"] == "mel-band-roformer-f16.gguf" and model["licence"] == "mit"
             assert model["sha256"] == "sha256:" + hashlib.sha256(PACKAGE_BYTES).hexdigest()
-            assert model["source_url"] == ac.MEL_BAND_ROFORMER_SOURCE_URL
+            # The file as it came, in audio.cpp's GGUF repository at the pinned revision (not the original
+            # weights', which the licence note names), and the licence at that revision.
+            assert model["source_url"] == (f"https://huggingface.co/audio-cpp/audio.cpp-gguf/blob/"
+                                           f"{mmf.AUDIOCPP_GGUF_REVISION}/Mel-Band-RoFormer-GGUF/"
+                                           "mel-band-roformer-f16.gguf")
+            assert model["licence_url"] == (f"https://huggingface.co/audio-cpp/audio.cpp-gguf/blob/"
+                                            f"{mmf.AUDIOCPP_GGUF_REVISION}/README.md")
             own = {c["role"]: c["licence"] for c in r["licence"]["components"] if c["role"] != "parent"}
             assert own == {"engine": "apache-2.0", "weights": "mit"}  # the track's own licence is its parent's part
             assert str(tmp_path) not in json.dumps(r) and tmp_path.name not in json.dumps(r)  # names, never paths
@@ -245,7 +256,7 @@ async def test_an_audio_cpp_error_fails_the_job_with_the_servers_message(tmp_pat
     home = tmp_path / "dpc"
     install_binary(home)
     engine = make_engine(home)
-    _package(ac.default_models_dir(home))
+    _package(ac.default_models_dir(home), monkeypatch)
     monkeypatch.setattr(ac.MediaTools, "discover", staticmethod(lambda: MediaTools(ffmpeg="ffmpeg", runner=HeaderFfmpeg())))
     sep = VenvSeparator(tmp_path)
     svc, store, _caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine, sep)
@@ -262,7 +273,7 @@ async def test_an_audio_cpp_error_fails_the_job_with_the_servers_message(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_during_the_run_ends_the_job_kills_nothing_and_lets_the_card_go_when_asked(
+async def test_a_cancel_during_the_run_ends_the_job_and_stops_the_server_so_the_card_is_free_at_once(
         tmp_path, monkeypatch):
     rec = tmp_path / "rec"
     fake_env(monkeypatch, rec, "separation,slow_run")
@@ -270,7 +281,7 @@ async def test_a_cancel_during_the_run_ends_the_job_kills_nothing_and_lets_the_c
     home = tmp_path / "dpc"
     install_binary(home)
     engine = make_engine(home)
-    _package(ac.default_models_dir(home))
+    _package(ac.default_models_dir(home), monkeypatch)
     monkeypatch.setattr(ac.MediaTools, "discover", staticmethod(lambda: MediaTools(ffmpeg="ffmpeg", runner=HeaderFfmpeg())))
     sep = VenvSeparator(tmp_path)
     svc, store, _caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine, sep)
@@ -281,17 +292,16 @@ async def test_a_cancel_during_the_run_ends_the_job_kills_nothing_and_lets_the_c
                 break
             await asyncio.sleep(0.025)
         assert _recorded(rec, "tasks-run"), "the run never reached the server"
-        pid = engine._proc.pid
         store.cancel_job(job["id"])
         runner.wake()
-        await asyncio.wait_for(task, 2.5)  # well before the server's run would have answered
+        await asyncio.wait_for(task, 30)
 
         assert store.get_job(job["id"])["state"] == js.CANCELLED
         assert store.list_takes(job["id"]) == []
-        assert engine.alive() and engine._proc.pid == pid  # the server is DPC's own: the cancel kills nothing
-        assert engine.busy is False  # the job's use of the lease is closed
-        assert await engine._yield_card("a contender") == "let_go"  # unloads, stops, and the card is free
-        assert not engine.card_lease.granted and not engine.alive()
+        # audio.cpp has no cancel for a run: the server is stopped, so the card does not wait for the render.
+        assert not engine.alive() and not engine.card_lease.granted and engine.busy is False
+        assert engine._last_exit["why"] == "cancelled" and _recorded(rec, "tasks-unload_all_models") == []
+        assert not list((home / "temp" / "audio-cpp").glob("*.wav"))  # the input went with the stop
         assert not (runner.generated_root / job["id"] / "stems.part").exists()
     finally:
         await engine.shutdown()
@@ -351,6 +361,77 @@ async def test_with_neither_engine_the_job_is_refused_naming_both(tmp_path, monk
         refused = store.get_job(job["id"])
         assert refused["state"] == js.UNSUPPORTED
         assert "Python venv is missing" in refused["state_reason"] and "audio.cpp is not installed" in refused["state_reason"]
+    finally:
+        await engine.shutdown()
+        await svc.stop_music_library()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("installed", [True, False], ids=["the venv is installed", "no venv"])
+async def test_device_cpu_keeps_separation_off_audio_cpp_and_the_report_says_what_the_runner_does(
+        tmp_path, monkeypatch, installed):
+    from dpc_client_core.music.capabilities import SEPARATION_ON_CPU, SEPARATION_ON_CPU_WITHOUT_VENV
+    rec = tmp_path / "rec"
+    fake_env(monkeypatch, rec, "separation")
+    home = tmp_path / "dpc"
+    install_binary(home)
+    engine = make_engine(home)
+    _package(ac.default_models_dir(home), monkeypatch)   # audio.cpp could run it: the setting decides
+    sep = VenvSeparator(tmp_path, installed=installed, device="cpu")
+    svc, store, caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine, sep)
+    try:
+        report = caps.report()
+        status = report["job_types"]["separate_vocals"]
+        # The report reaches peers. The folder name too: json.dumps escapes a Windows path's backslashes.
+        assert str(tmp_path) not in json.dumps(report) and tmp_path.name not in json.dumps(report)
+        stubs = _flac_stubs()
+        with stubs[0], stubs[1]:
+            await runner.run_job(job["id"])
+        done = store.get_job(job["id"])
+        if installed:
+            assert (status["status"], status["engine"], status["uses_card"]) == ("supported", "vocal_separator", False)
+            assert status["reason"].startswith(f"Python venv ({SEPARATION_ON_CPU})")
+            assert done["state"] == js.REVIEW and len(sep.separated) == 1
+            assert [t["engine"] for t in store.list_takes(job["id"])] == [vs.ENGINE_ID, vs.ENGINE_ID]
+            assert runner.has_pending_card_jobs() is False
+        else:
+            assert status == {"status": "unsupported", "engine": None, "uses_card": False,
+                              "reason": SEPARATION_ON_CPU_WITHOUT_VENV}
+            assert done["state"] == js.UNSUPPORTED and done["state_reason"] == SEPARATION_ON_CPU_WITHOUT_VENV
+            assert "tools/music/install_vocal_separator.py" in done["state_reason"]
+            assert sep.separated == []
+        assert not engine.alive() and starts(rec) == []   # audio.cpp is never started for it
+    finally:
+        await engine.shutdown()
+        await svc.stop_music_library()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [True, False], ids=["the file is the pinned one", "the file differs"])
+async def test_a_mel_band_package_that_differs_from_its_pin_fails_the_job_before_the_start(
+        tmp_path, monkeypatch, pinned):
+    rec = tmp_path / "rec"
+    fake_env(monkeypatch, rec, "separation")
+    home = tmp_path / "dpc"
+    install_binary(home)
+    engine = make_engine(home)
+    path = _package(ac.default_models_dir(home), monkeypatch)
+    if not pinned:
+        path.write_bytes(b"GGUF other weights under the same name")
+    monkeypatch.setattr(ac.MediaTools, "discover", staticmethod(lambda: MediaTools(ffmpeg="ffmpeg", runner=HeaderFfmpeg())))
+    sep = VenvSeparator(tmp_path)
+    svc, store, _caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine, sep)
+    try:
+        stubs = _flac_stubs()
+        with stubs[0], stubs[1]:
+            await runner.run_job(job["id"])
+        done = store.get_job(job["id"])
+        if pinned:
+            assert done["state"] == js.REVIEW and len(starts(rec)) == 1
+        else:
+            assert done["state"] == js.FAILED and starts(rec) == [] and sep.separated == []
+            assert done["state_reason"].startswith("the Mel-Band RoFormer package (F16) differs from the one DPC pins")
+            assert tmp_path.name not in done["state_reason"]
     finally:
         await engine.shutdown()
         await svc.stop_music_library()

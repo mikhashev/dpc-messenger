@@ -35,6 +35,10 @@ Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` an
   first, and the next job starts it again (under a second). Every stop (Stop, the idle stop, a swap
   for another music engine, the backend's stop) posts the unload first when a model is loaded; the
   idle stop ends the child after `audiocpp_idle_stop_s`, as for the other engines.
+- **A job's cancel stops the server** (`cancelled`, Mike's call, 2026-12-17): audio.cpp has no cancel for a
+  run, so the runner drops the request and stops the child without the unload (it would wait for the
+  abandoned run), and the card is free at once. The input WAV a cancelled run may still hold open is
+  removed after the stop; `temp/audio-cpp/input-*.wav` left by a crash is swept at every start.
 
 **Settings** (`[music]`, read on every start):
 
@@ -106,8 +110,14 @@ LOG_NAME = "audiocpp-server.log"
 IDENTITY_CACHE = "audiocpp_identity_cache.json"
 SERVER_CONFIG_NAME = "audiocpp_server.json"
 # An unload before a stop or a yield: the server waits for a running inference first (api.md
-# "POST /v1/tasks/unload_models"), and no job runs then, so this is a bound, not a wait.
+# "POST /v1/tasks/unload_models"). A yield and the idle stop wait for the job's use to end, and a cancel
+# stops without the unload (`_stop_locked`), so no dropped run is left behind it: a bound, not a wait.
 UNLOAD_TIMEOUT_S = 30.0
+# The stop word of a job's cancel (process_registry.STOP_VALUES).
+CANCEL_STOP = "cancelled"
+# The input WAVs `run_task` writes, under `<DPC home>/temp/audio-cpp/`.
+INPUT_PREFIX = "input-"
+INPUT_GLOB = INPUT_PREFIX + "*.wav"
 # ffmpeg's bound for one input, as the runner's decoder has it (runner.FFMPEG_TIMEOUT_S).
 DECODE_TIMEOUT_S = 600.0
 # A named output becomes `<id>.wav`: only plain names, never a path.
@@ -173,9 +183,9 @@ MEL_BAND_ROFORMER_RATE = 44100
 MEL_BAND_ROFORMER_CHANNELS = 2
 MEL_BAND_ROFORMER_VOCALS = "vocals"
 MEL_BAND_ROFORMER_INSTRUMENTAL = "instrumental"
+MEL_BAND_ROFORMER_NAME = "Mel-Band RoFormer"
 MEL_BAND_ROFORMER_VRAM_MIB = 1792
 MEL_BAND_ROFORMER_LICENCE = "mit"
-MEL_BAND_ROFORMER_SOURCE_URL = "https://huggingface.co/mlx-community/mel-roformer-mlx"
 
 # ACE Music V1 Flash, the `acemusic` song engine (ADR-058 decision 4; audio.cpp docs/models/ace_music.md): task
 # `gen` (the session refuses any other), a caption and no audio in, 48 kHz stereo out. Request fields: api.md
@@ -201,9 +211,21 @@ ACE_MUSIC_INFERENCE_STEPS = 15
 ACE_MUSIC_SAMPLER = "ab3"
 ACE_MUSIC_VRAM_MIB = 9523
 ACE_MUSIC_LICENCE = "ace-music-v1-flash-community"
-ACE_MUSIC_LICENCE_URL = "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE"
-ACE_MUSIC_SOURCE_URL = "https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF"
 ACE_MUSIC_ATTRIBUTION = {"text": "ACE Music", "url": "https://acemusic.ai"}
+
+
+def package_source_url(family: str, precision: str) -> str:
+    """Where a package's file came from, for a record's `source_url`: the file in its GGUF repository at the
+    pinned revision (`managers/music_model_fetcher.py`, the one source of the pins)."""
+    from ..managers import music_model_fetcher as mmf   # the fetcher reads this module's catalogue
+    pinned = mmf.for_package(family).PRECISIONS[precision]
+    return f"https://huggingface.co/{pinned.repo}/blob/{pinned.revision}/{pinned.name}"
+
+
+def package_licence_url(family: str) -> str:
+    """A package's licence at the pinned revision, the one the consent dialog shows (`LICENCE["url"]`)."""
+    from ..managers import music_model_fetcher as mmf
+    return str(mmf.for_package(family).LICENCE["url"])
 
 
 # -- settings ----------------------------------------------------------------------
@@ -322,6 +344,8 @@ class AudioCppServer(SupervisedEngine):
         self._override_logged: Optional[Path] = None
         self._management_logged = False
         self._binary_problem_logged: Optional[tuple] = None
+        # The input WAVs a `run_task` of this backend holds now: a sweep leaves them alone.
+        self._inputs_in_use: set = set()
 
     # -- what a supervisor supplies --------------------------------------------------
 
@@ -412,6 +436,8 @@ class AudioCppServer(SupervisedEngine):
         self.reload_config()
         if self.installed_problem() is None and not await asyncio.to_thread(self._models_for_start):
             raise MusicEngineError("not_installed", NOTHING_TO_REGISTER)
+        # No run of this backend is in flight (it would hold its input): what is there was left by a crash.
+        await asyncio.to_thread(self.sweep_inputs, "at the start")
         await super()._start_locked(previous_unloaded=previous_unloaded)
 
     def _log_override_once(self) -> None:
@@ -447,6 +473,8 @@ class AudioCppServer(SupervisedEngine):
         return True
 
     def install_info(self) -> Dict[str, Any]:
+        if not self.alive():
+            self.reload_config()
         binary = self.config.binary
         return {"binary_present": binary.is_file() and (os.name == "nt" or os.access(binary, os.X_OK)),
                 "model_files_present": True, "download_name": None}
@@ -526,7 +554,7 @@ class AudioCppServer(SupervisedEngine):
         """Why vocal separation cannot run on audio.cpp, without paths (the capability report reaches
         peers), or None when it can: the server binary and the chosen Mel-Band RoFormer package are both
         here. The runner and the capability report both ask this, so they agree on which engine runs it."""
-        return self._package_problem(lambda: self.mel_band_roformer_precision(), "Mel-Band RoFormer")
+        return self._package_problem(lambda: self.mel_band_roformer_precision(), MEL_BAND_ROFORMER_NAME)
 
     def ace_music_problem(self) -> Optional[str]:
         """Why ACE Music V1 Flash cannot run here, without paths (the capability report reaches peers), or None
@@ -544,9 +572,26 @@ class AudioCppServer(SupervisedEngine):
                     "release publishes its own build); set [music] audiocpp_binary to an audiocpp_server")
         package = chosen()
         if not self.package_path(package.package).is_file():
-            return (f"audio.cpp has no {name} package ({package.label}); download it with its Download button in "
-                    "the Music Player's engine settings, beside the audio.cpp fields")
+            return _no_package(name, package)
         return None
+
+    def package_pin_problem(self, family: str, precision: PackagePrecision) -> Optional[str]:
+        """Why the package of `family` at `precision` is not the file DPC pins for it, without paths (it becomes
+        the job's reason), or None when its sha256 matches the pin (`music_model_fetcher`). A download checks the
+        sha256 of what it fetched; a package that came another way is seen by size only until a job hashes it
+        here, through the identity's hash cache, so the record's sha256 is this one. Blocking: the file is hashed
+        once per size and mtime."""
+        from ..managers import music_model_fetcher as mmf
+        name = MEL_BAND_ROFORMER_NAME if family == MEL_BAND_ROFORMER_FAMILY else ACE_MUSIC_NAME
+        pinned = mmf.for_package(family).PRECISIONS[precision.precision]
+        path = self.package_path(precision.package)
+        if not path.is_file():
+            return _no_package(name, precision)
+        if self._file_identity(path, with_sha=True).get("sha256") == "sha256:" + pinned.sha256:
+            return None
+        return (f"the {name} package ({precision.label}) differs from the one DPC pins (its sha256 does not "
+                f"match): delete {path.name} from audio.cpp's models folder and download it again with its "
+                "Download button in the Music Player's engine settings, beside the audio.cpp fields")
 
     def package_install_info(self, family: str) -> Dict[str, Any]:
         """`{binary_present, model_files_present, download_name}` for one package (`mel_band_roformer` or
@@ -569,7 +614,7 @@ class AudioCppServer(SupervisedEngine):
             self.reload_config()
         out: List[Dict[str, Any]] = []
         for family, name, setting, chosen, offered in (
-                (MEL_BAND_ROFORMER_FAMILY, "Mel-Band RoFormer", MEL_BAND_ROFORMER_PRECISION_SETTING,
+                (MEL_BAND_ROFORMER_FAMILY, MEL_BAND_ROFORMER_NAME, MEL_BAND_ROFORMER_PRECISION_SETTING,
                  self.mel_band_roformer_precision().precision, MEL_BAND_ROFORMER_PRECISIONS),
                 (ACE_MUSIC_FAMILY, ACE_MUSIC_NAME, ACE_MUSIC_PRECISION_SETTING, self.ace_music_precision().precision,
                  ACE_MUSIC_PRECISIONS)):
@@ -604,12 +649,17 @@ class AudioCppServer(SupervisedEngine):
     async def _stop_locked(self, why: str, *, keep_the_card: bool = False) -> bool:
         if why == "idle_unload" and self._idle_stop_blocked():
             return False
-        if self.alive() and self._state == "running" and self._loaded:
+        # A cancel's run is still on the server, and the unload would wait for it: the stop alone frees the card.
+        if why != CANCEL_STOP and self.alive() and self._state == "running" and self._loaded:
             try:
                 await self.unload_all_models(timeout_s=min(UNLOAD_TIMEOUT_S, 10.0))
             except MusicEngineError as exc:
                 logger.info("audio.cpp: the unload before the stop (%s) failed: %s", why, exc.message)
-        return await super()._stop_locked(why, keep_the_card=keep_the_card)
+        stopped = await super()._stop_locked(why, keep_the_card=keep_the_card)
+        if not self.alive():
+            # The child no longer holds a dropped run's input open (Windows refuses its removal until then).
+            await asyncio.to_thread(self.sweep_inputs, f"after the stop ({why})")
+        return stopped
 
     # -- calls -------------------------------------------------------------------
 
@@ -675,12 +725,41 @@ class AudioCppServer(SupervisedEngine):
             size = 0
         return upload_timeout_s(size)
 
+    @property
+    def inputs_dir(self) -> Path:
+        return Path(self.dpc_home) / "temp" / "audio-cpp"
+
     def _input_wav(self) -> Path:
-        folder = Path(self.dpc_home) / "temp" / "audio-cpp"
+        folder = self.inputs_dir
         folder.mkdir(parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix="input-", suffix=".wav", dir=folder)
+        fd, name = tempfile.mkstemp(prefix=INPUT_PREFIX, suffix=".wav", dir=folder)
         os.close(fd)
+        self._inputs_in_use.add(Path(name))
         return Path(name)
+
+    def sweep_inputs(self, when: str) -> int:
+        """Remove `temp/audio-cpp/input-*.wav` that no run of this backend holds: a run's own `finally` removes
+        its input, but not one the server still held open (a cancel on Windows) nor one a crash left (about
+        50 MB per 5-minute track). Logged when any was removed; never raises. Blocking."""
+        removed = kept = 0
+        try:
+            found = list(self.inputs_dir.glob(INPUT_GLOB))
+        except OSError:
+            found = []
+        for path in found:
+            if path in self._inputs_in_use:
+                continue
+            try:
+                path.unlink()
+                removed += 1
+            except FileNotFoundError:
+                pass
+            except OSError:
+                kept += 1
+        if removed or kept:
+            logger.info("audio.cpp: removed %d leftover input WAV(s) %s%s", removed, when,
+                        f"; {kept} could not be removed" if kept else "")
+        return removed
 
     async def run_task(self, model_id: str, request: Mapping[str, Any], *, source: Optional[Path] = None,
                        rate: Optional[int] = None, channels: int = 1, dest: Optional[Path] = None,
@@ -717,10 +796,14 @@ class AudioCppServer(SupervisedEngine):
             result = await self._post_json("/v1/tasks/run", body, limit)
         finally:
             if temp is not None:
+                self._inputs_in_use.discard(temp)
                 try:
                     temp.unlink()
+                except FileNotFoundError:
+                    pass
                 except OSError:
-                    logger.warning("audio.cpp: could not remove the input %s", temp)
+                    # The server may still read it (a dropped run on Windows): the stop's sweep removes it.
+                    logger.info("audio.cpp: the input %s is still held; the next stop or start removes it", temp.name)
         if dest is not None and isinstance(result.get("audio"), str):
             _write_b64(result.pop("audio"), Path(dest), "audio")
             result["audio_file"] = str(dest)
@@ -745,6 +828,11 @@ class AudioCppServer(SupervisedEngine):
         names = [str(u) for u in unloaded] if isinstance(unloaded, list) else []
         logger.info("audio.cpp: unloaded %s", ", ".join(names) if names else "nothing (no model was loaded)")
         return names
+
+
+def _no_package(name: str, package: PackagePrecision) -> str:
+    return (f"audio.cpp has no {name} package ({package.label}); download it with its Download button in "
+            "the Music Player's engine settings, beside the audio.cpp fields")
 
 
 def _write_b64(data: str, dest: Path, what: str) -> None:

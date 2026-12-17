@@ -1009,7 +1009,7 @@ An empty default means the key is written blank and the feature stays off until 
 | `audiocpp_binary` | *(empty)* | The audio.cpp server (audiocpp_server) DPC starts (ADR-058), with model management off (its packages are registered at each start). Empty = <DPC home>/engines/audio.cpp/v0.9.8-mr3-acemusic/audiocpp_server(.exe); another path is logged as an override |
 | `audiocpp_port` | `9993` | The loopback port of the audio.cpp server (always 127.0.0.1). 0 = a free port at each start |
 | `audiocpp_idle_stop_s` | `300` | Stop the audio.cpp server after this many idle seconds; letting go of the card unloads its model earlier. 0 = as soon as a job ends |
-| `audiocpp_models_dir` | *(empty)* | The audio.cpp model packages folder, one folder per package (the server's models_root). Empty = <DPC home>/models/audio-cpp. Vocal separation runs on audio.cpp when the chosen Mel-Band RoFormer package is in it, else on the Python venv (vocal_separator_*); the song engine acemusic is offered when the chosen ACE Music package is |
+| `audiocpp_models_dir` | *(empty)* | The audio.cpp model packages folder, one folder per package (the server's models_root). Empty = <DPC home>/models/audio-cpp. Vocal separation runs on audio.cpp when the chosen Mel-Band RoFormer package is in it and vocal_separator_device is not cpu, else on the Python venv (vocal_separator_*); the song engine acemusic is offered when the chosen ACE Music package is |
 | `audiocpp_mel_band_roformer_precision` | `f16` | The Mel-Band RoFormer package audio.cpp separates vocals with: f16 (456.5 MB, peak VRAM 1.75 GiB measured) or q8_0 (251.7 MB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings |
 | `audiocpp_ace_music_precision` | `q8_0` | The ACE Music V1 Flash package audio.cpp makes songs with: q4_0 (4.89 GB, VRAM unmeasured), q8_0 (6.77 GB, peak VRAM 9.3 GiB for 60 s) or f16 (10.30 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings |
 | `agent_queue_max` | `2` | An agent's music jobs queued or running at once, read at every propose |
@@ -1018,7 +1018,7 @@ An empty default means the key is written blank and the feature stays off until 
 | `export_dir` | *(empty)* | The MP3/Opus export root. Empty = <DPC home>/exports/music; an absolute path, never a filesystem root |
 | `vocal_separator_python` | *(empty)* | The Python executable inside the isolated vocal-separator venv. Empty = <DPC home>/engines/vocal-separator/.venv/(Scripts/python.exe\|bin/python) |
 | `vocal_separator_models_dir` | *(empty)* | The Mel-Band RoFormer checkpoint folder. Empty = <DPC home>/models/music/vocal-separator |
-| `vocal_separator_device` | `auto` | Vocal separation device of the Python venv: auto, cuda, mps, or cpu (cpu skips GPU card lease). Not used when audio.cpp runs it (on the card) |
+| `vocal_separator_device` | `auto` | Vocal separation device: auto, cuda, mps, or cpu. auto/cuda/mps run it on audio.cpp (on the card) when its Mel-Band RoFormer package is here, else on the Python venv at this device; cpu always runs it on the Python venv (no card lease) and refuses the job when the venv is not installed |
 
 #### `[oauth]`
 

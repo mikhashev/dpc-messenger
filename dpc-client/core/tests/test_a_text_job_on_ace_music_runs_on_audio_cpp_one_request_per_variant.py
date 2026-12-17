@@ -11,6 +11,7 @@ yue2's keys, a song job type and a prompt over the model's 4096 characters are r
 server is `_fake_audiocpp_server.py`, a real child process (mode `ace_music`).
 """
 
+import asyncio
 import hashlib
 import io
 import json
@@ -21,6 +22,7 @@ from unittest.mock import patch
 
 import pytest
 
+from dpc_client_core.managers import music_model_fetcher as mmf
 from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music import provenance as mp_prov
@@ -30,17 +32,20 @@ from dpc_client_core.music.qa import not_measured_record
 from dpc_client_core.music.runner import MusicJobRunner
 from tests._music_job_commands_helpers import Service, without_tools
 from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_when_it_lets_go_of_the_card import (
-    fake_env, install_binary, make_engine, starts,
+    fake_env, install_binary, make_engine, pin_stand_in, starts,
 )
 
 PACKAGE_BYTES = b"GGUF ace music stand-in"
 RUSSIAN_LYRICS = "[verse]\nТихо падает снег на крыши домов\n\n[chorus]\nИ город спит, и я не сплю с тобой"
 
 
-def _package(models_dir: Path) -> Path:
-    path = models_dir / ac.ACE_MUSIC_PACKAGE
+def _package(models_dir: Path, monkeypatch=None, precision: str = "q8_0", data: bytes = PACKAGE_BYTES) -> Path:
+    """The package at `precision`; with `monkeypatch`, pinned as it is, so a job's sha256 check passes."""
+    path = models_dir / ac.ACE_MUSIC_PRECISIONS[precision].package
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(PACKAGE_BYTES)
+    path.write_bytes(data)
+    if monkeypatch is not None:
+        pin_stand_in(monkeypatch, path, "ace_music", precision)
     return path
 
 
@@ -97,7 +102,7 @@ async def test_each_variant_is_one_run_with_its_seed_and_becomes_a_take_with_the
     home = tmp_path / "dpc"
     install_binary(home)
     engine = make_engine(home)
-    package = _package(ac.default_models_dir(home))
+    package = _package(ac.default_models_dir(home), monkeypatch)
     svc = Service(home)
     caps = _caps(engine)
     store = MusicJobStore(home, capabilities=caps)
@@ -153,7 +158,11 @@ async def test_each_variant_is_one_run_with_its_seed_and_becomes_a_take_with_the
             model = r["models"][0]
             assert model["file"] == "ace-music-v1-flash-q8_0.gguf" and model["licence"] == "ace-music-v1-flash-community"
             assert model["sha256"] == "sha256:" + hashlib.sha256(PACKAGE_BYTES).hexdigest()
-            assert model["source_url"] == ac.ACE_MUSIC_SOURCE_URL
+            # The file as it came, in its GGUF repository at the pinned revision, and the licence at that revision.
+            assert model["source_url"] == (f"https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF/blob/"
+                                           f"{mmf.ACE_MUSIC_REVISION}/ace-music-v1-flash-q8_0.gguf")
+            assert model["licence_url"] == mmf.AUDIOCPP_ACE_MUSIC_MODELS.LICENCE["url"]
+            assert f"/blob/{mmf.ACE_MUSIC_REVISION}/LICENSE" in model["licence_url"]
             parts = {c["role"]: c for c in r["licence"]["components"]}
             assert parts["engine"]["licence"] == "apache-2.0"
             assert parts["weights"]["licence"] == "ace-music-v1-flash-community"
@@ -177,7 +186,7 @@ async def test_a_run_the_server_refuses_fails_the_job_with_its_message(tmp_path,
     home = tmp_path / "dpc"
     install_binary(home)
     engine = make_engine(home)
-    _package(ac.default_models_dir(home))
+    _package(ac.default_models_dir(home), monkeypatch)
     svc = Service(home)
     store = MusicJobStore(home, capabilities=_caps(engine))
     store.open()
@@ -333,3 +342,143 @@ def test_store_refuses_nothing_new_for_the_neighbours():
     with pytest.raises(js.ParamsError):
         js.normalize_params_from_text({"lyrics": "la", "style": "x", "engine": "yue2", "vocal_language": "ru"})
     assert MusicJobError  # imported for the store's refusals above
+
+
+# -- a cancel, the pin, the precision -------------------------------------------------------------
+
+
+def _job_rig(tmp_path, monkeypatch, modes: str, variants: int = 2, settings=None):
+    """A queued ACE Music job, the default package pinned as it is, and its runner."""
+    rec = tmp_path / "rec"
+    fake_env(monkeypatch, rec, modes)
+    monkeypatch.setattr(mp_prov, "_DEVICE_CACHE", {"gpu": "Test GPU", "driver": "580.0", "source": "test"})
+    without_tools(monkeypatch)
+    home = tmp_path / "dpc"
+    install_binary(home)
+    engine = make_engine(home, settings)
+    _package(ac.default_models_dir(home), monkeypatch)   # before the job: it is proposed only where it runs
+    svc = Service(home)
+    store = MusicJobStore(home, capabilities=_caps(engine))
+    store.open()
+    job = store.create_job(js.GENERATE_FROM_TEXT, {"lyrics": None, "style": "ambient", "variants": variants,
+                                                   "duration_s": 10, "seed": 7, "engine": js.ENGINE_ACEMUSIC})
+    return rec, home, engine, svc, store, job, _runner(store, engine, svc, home)
+
+
+async def _until(predicate, what: str, rounds: int = 400):
+    for _ in range(rounds):
+        if predicate():
+            return
+        await asyncio.sleep(0.025)
+    raise AssertionError(what)
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_during_a_run_stops_the_server_at_once_without_an_unload(tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_AUDIOCPP_SLOW_S", "3")
+    rec, home, engine, svc, store, job, runner = _job_rig(tmp_path, monkeypatch, "ace_music,slow_run")
+    try:
+        task = asyncio.ensure_future(runner.run_job(job["id"]))
+        await _until(lambda: _recorded(rec, "tasks-run"), "the run never reached the server")
+        store.cancel_job(job["id"])
+        runner.wake()
+        await asyncio.wait_for(task, 30)
+        assert store.get_job(job["id"])["state"] == js.CANCELLED and store.list_takes(job["id"]) == []
+        # The card is free now, not after the dropped render or the idle stop.
+        assert not engine.alive() and not engine.card_lease.granted and engine.busy is False
+        assert engine._last_exit["why"] == "cancelled"
+        assert _recorded(rec, "tasks-unload_all_models") == []   # it would have waited for the dropped run
+        assert len(_recorded(rec, "tasks-run")) == 1               # the second variant never ran
+        assert not list((runner.generated_root / job["id"]).glob("*.part"))
+    finally:
+        await engine.shutdown()
+        await svc.stop_music_library()
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_while_the_job_waits_for_the_card_has_no_server_to_stop(tmp_path, monkeypatch):
+    from tests._card_lease_helpers import BOUND, whisper as whisper_client
+    rec, home, engine, svc, store, job, runner = _job_rig(tmp_path, monkeypatch, "ace_music")
+    stops = []
+    real_stop = engine.stop
+
+    async def noting(why="ui_stop", **kw):
+        stops.append(why)
+        return await real_stop(why, **kw)
+    monkeypatch.setattr(engine, "stop", noting)
+    holder = whisper_client(outcome="refused")
+    try:
+        async with holder.lease.use("dictation", wait_s=BOUND):
+            task = asyncio.ensure_future(runner.run_job(job["id"]))
+            await asyncio.sleep(0.5)
+            assert not task.done() and store.get_job(job["id"])["state"] == js.QUEUED   # in the lease line
+            store.cancel_job(job["id"])
+            runner.wake()
+            await asyncio.wait_for(task, BOUND)
+        assert store.get_job(job["id"])["state"] == js.CANCELLED
+        assert stops == [] and not engine.alive() and starts(rec) == []
+        assert not engine.card_lease.granted
+    finally:
+        await engine.shutdown()
+        await svc.stop_music_library()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [True, False], ids=["the file is the pinned one", "the file differs"])
+async def test_a_package_that_differs_from_its_pin_fails_the_job_before_the_start(tmp_path, monkeypatch, pinned):
+    rec, home, engine, svc, store, job, runner = _job_rig(tmp_path, monkeypatch, "ace_music", variants=1)
+    path = ac.default_models_dir(home) / ac.ACE_MUSIC_PACKAGE
+    if not pinned:
+        path.write_bytes(b"GGUF same name, other weights")   # the size check alone would take it
+    try:
+        stubs = _flac_stubs()
+        with stubs[0], stubs[1]:
+            await runner.run_job(job["id"])
+        done = store.get_job(job["id"])
+        if pinned:
+            assert done["state"] == js.REVIEW and len(starts(rec)) == 1
+            return
+        assert done["state"] == js.FAILED and starts(rec) == [] and not engine.alive()
+        assert done["state_reason"].startswith("the ACE Music V1 Flash package (Q8_0) differs from the one DPC pins")
+        assert "download it again with its Download button" in done["state_reason"]
+        assert str(tmp_path) not in done["state_reason"] and tmp_path.name not in done["state_reason"]
+        assert not engine.card_lease.granted
+    finally:
+        await engine.shutdown()
+        await svc.stop_music_library()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [True, False], ids=["changed while it waits", "unchanged"])
+async def test_the_precision_is_the_one_read_when_the_job_began(tmp_path, monkeypatch, changed):
+    from tests._card_lease_helpers import BOUND, whisper as whisper_client
+    rec, home, engine, svc, store, job, runner = _job_rig(tmp_path, monkeypatch, "ace_music", variants=1)
+    values = {"audiocpp_port": "0"}
+    engine._config_source = lambda: ac.read_config(lambda s, k, f=None: values.get(k, f), home)
+    q8 = _package(ac.default_models_dir(home), monkeypatch)
+    _package(ac.default_models_dir(home), monkeypatch, "f16", b"GGUF ace music f16 stand-in")
+    holder = whisper_client(outcome="refused")
+    try:
+        stubs = _flac_stubs()
+        with stubs[0], stubs[1]:
+            async with holder.lease.use("dictation", wait_s=BOUND):
+                task = asyncio.ensure_future(runner.run_job(job["id"]))
+                await asyncio.sleep(0.5)
+                assert not task.done()   # waits for the card with the precision it read
+                if changed:
+                    values["audiocpp_ace_music_precision"] = "f16"
+                    assert engine.ace_music_problem() is None   # a capability probe re-reads the settings
+                    assert engine.ace_music_precision().precision == "f16"
+            holder.lease.release("the dictation ended")   # the card is free: the job goes on
+            await asyncio.wait_for(task, 30)
+        assert store.get_job(job["id"])["state"] == js.REVIEW
+        [start] = starts(rec)
+        [load] = [m for m in start["config"]["models"] if m["id"] == "ace_music"]
+        assert Path(load["path"]) == q8
+        [record] = [json.loads(p.read_text(encoding="utf-8"))
+                    for p in (runner.generated_root / job["id"]).glob("*_v1.json")]
+        assert record["models"][0]["file"] == "ace-music-v1-flash-q8_0.gguf"
+        assert record["models"][0]["source_url"].endswith("/ace-music-v1-flash-q8_0.gguf")
+    finally:
+        await engine.shutdown()
+        await svc.stop_music_library()

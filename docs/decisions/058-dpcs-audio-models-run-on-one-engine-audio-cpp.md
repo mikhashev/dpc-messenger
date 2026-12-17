@@ -154,7 +154,8 @@ Slice 2, VOCAL-SEPARATION-RUNS-IN-A-PYTHON-VENV-WITH-TORCH-THAT-AUDIO-CPP-MAKES-
 default `<DPC home>/models/audio-cpp`) are both there: the package loads as family
 `mel_band_roformer`, task `sep`; the track goes as a 44.1 kHz stereo WAV; the named outputs `vocals`
 and `instrumental` become the takes `vocal` and `accompaniment`, under the lease `music:audiocpp`
-(`vocal_separator_device` does not apply). The provenance names audio.cpp's version and commit, the
+(`vocal_separator_device = cpu` keeps it off audio.cpp since the review fixes of 2026-12-17: the Python
+venv runs it, or without the venv the job is refused with the reason; Mike's call, team chat 631). The provenance names audio.cpp's version and commit, the
 package by name and sha256, and its MIT weights beside audio.cpp's Apache-2.0. Without the binary or
 the package the Python venv runs it as before, and the capability's reason says why; with neither, the
 job is refused naming both. The venv stays until THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM.
@@ -202,6 +203,13 @@ builds without the native model manager are enough. Checked on the local build o
 management route answered 403, and a Mel-Band RoFormer run loaded its lazy registration. `/v1/tasks/*` still
 takes any local request: THE-AUDIO-CPP-SERVER-ANSWERS-ANY-LOCAL-REQUEST-WITHOUT-A-KEY (a key in DPC's fork,
 Mike's call, team chat 634).
+
+Review fixes of 2026-12-17 (Zcode, team chat 627; Anti, team chat 629; Mike's call, team chat 631): a cancel
+of an audio.cpp job stops the server at once, without the unload (the server has no cancel for a run and would
+finish the dropped one with the model on the card); a job reads its package's precision once, for the card's
+estimate, the registration and the record; a package's sha256 is checked against its pin before the start, and
+a mismatch fails the job with the file to delete; input WAVs left by a crash are swept at every start and after
+every stop; the records name each package's GGUF repository and licence at the pinned revision.
 
 Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
 (this ADR), DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,

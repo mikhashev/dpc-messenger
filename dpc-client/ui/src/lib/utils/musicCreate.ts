@@ -708,11 +708,29 @@ export const DEFAULT_ENGINE: EngineKey = 'yue2';
 export const ENGINE_CHOICES: readonly { key: EngineKey; label: string; detail: string }[] = [
     { key: 'yue2', label: 'YuE2 (yue2.cpp)', detail: 'yue2.cpp · YuE2 3B Q8 · one run per variant · FLAC' },
     { key: 'acestep', label: 'ACE-Step 1.5 (acestep.cpp)', detail: 'acestep.cpp · turbo Q8 · 8 steps · FLAC' },
-    { key: 'acemusic', label: 'ACE Music V1 Flash (audio.cpp)', detail: 'audio.cpp · ACE Music V1 Flash Q8_0 · 15 steps · one run per variant · FLAC' },
+    { key: 'acemusic', label: 'ACE Music V1 Flash (audio.cpp)', detail: aceMusicDetail('Q8_0') },
 ];
 /** The engines `[music] default_engine` may name: the song jobs' default too, so not ACE Music, which makes
  *  new songs from text only (core `job_schemas.DEFAULT_ENGINE_CHOICES`). */
 export const DEFAULT_ENGINE_CHOICES = ENGINE_CHOICES.filter(c => c.key !== 'acemusic');
+
+function aceMusicDetail(precision: string): string {
+    return `audio.cpp · ACE Music V1 Flash ${precision} · 15 steps · one run per variant · FLAC`;
+}
+
+/** The ACE Music precision `[music] audiocpp_ace_music_precision` chooses, as the report's package entry
+ *  labels it (`caps.audiocpp.packages`, family `ace_music`); the default Q8_0 before the report says. */
+export function aceMusicPrecisionLabel(caps: MusicCapabilities | null | undefined): string {
+    const pkg = caps?.audiocpp?.packages?.find(p => p.family === 'ace_music');
+    if (!pkg?.precision) return 'Q8_0';
+    return pkg.precisions?.find(p => p.precision === pkg.precision)?.label ?? pkg.precision.toUpperCase();
+}
+
+/** The line beside the form's heading for an engine choice: ACE Music's names the chosen precision. */
+export function engineChoiceDetail(choice: { key: EngineKey; detail: string },
+                                   caps: MusicCapabilities | null | undefined): string {
+    return choice.key === 'acemusic' ? aceMusicDetail(aceMusicPrecisionLabel(caps)) : choice.detail;
+}
 
 export function isEngineKey(value: unknown): value is EngineKey {
     return value === 'yue2' || value === 'acestep' || value === 'acemusic';
