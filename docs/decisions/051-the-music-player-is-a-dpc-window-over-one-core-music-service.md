@@ -2014,7 +2014,9 @@ maximum quality. A precision fixed in code is not acceptable: the choice is free
   lower precision on the person's behalf.
 - **Downloads stay the person's**: each variant comes through the consent dialog with its
   licence, as before.
-- **On the owner's node** the full-precision files (BF16 or F16 where the engine offers them) are
-  the target, and engine comparisons are made at full precision.
+- **On the owner's node the owner chooses by ear.** Engine comparisons are made at full precision
+  as well, and the variant kept is the one the owner picks after listening: for ACE Music V1 Flash,
+  Q8_0, after the A/B of Q8_0 against BF16 on the same seeds found no audible gain (Mike, team chat
+  496 and 500, 2026-12-17).
 - Backlog: YUE2-RUNS-ONLY-ITS-Q8-0-BACKBONE-AND-NOBODY-HAS-HEARD-BF16-AGAINST-IT and
   A-MUSIC-ENGINE-LOADS-ONLY-THE-PRECISION-ITS-CODE-NAMES-SO-THE-PERSON-CANNOT-CHOOSE-ANOTHER.
