@@ -1937,6 +1937,10 @@ Each item is Mike's to decide. Reviewer positions are arguments, not decisions.
 
 ## Amendment 2026-12-12 — DPC installs the music engines: it builds their programs and pins their model files
 
+> **Programs part withdrawn 2026-12-17 by ADR-058:** DPC's audio models move to audio.cpp, which
+> publishes its own builds for the three systems; DPC pins them instead of building yue2.cpp and
+> acestep.cpp in its CI. The model-file part (pins, consent, licence) stands.
+
 Mike's call (DPC Project #150, #160, #165), on CC's option (A) in #158. D30's "built from source,
 Windows only" ends: a new user installs yue2.cpp and acestep.cpp from DPC on Windows, Linux and
 macOS, through the same consent, pin and download mechanism as llama.cpp and Strata

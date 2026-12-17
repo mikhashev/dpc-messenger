@@ -1,0 +1,113 @@
+---
+adr: 058
+title: "Run DPC's audio models on one engine, audio.cpp"
+status: accepted
+date: 2026-12-17
+axis: reach
+deciders: [Mike]
+consulted: [Anti, CC]
+informed: [Zcode]
+depends_on: [ADR-051, ADR-052]
+related: [ADR-044, ADR-046, ADR-055, ADR-057]
+supersedes: []
+session: "DPC Project group chat, 2026-12-17, team chat 469-539, and CC session of the same day"
+---
+
+# ADR-058 — DPC's audio models run on one engine, audio.cpp
+
+> **Accepted, 2026-12-17 (Mike, team chat 482, 484, 525-526, 532, 534, 539).** The direction
+> and the order are decided; the supervisor's shape (section "Not decided") is settled at the
+> first slice. Nothing here is built. Epic:
+> DPC-RUNS-ITS-AUDIO-MODELS-ON-FIVE-SEPARATE-ENGINES-INSTEAD-OF-ONE-AUDIO-CPP.
+
+## Context and Problem Statement
+
+On 2026-12-17 DPC ran its audio models on separate programs, each with its own build,
+launcher, fetcher, API and test doubles: yue2.cpp (YuE2 songs, covers, same style),
+acestep.cpp (ACE-Step songs and region edits), a Python venv with torch for vocal separation
+(419c4707), transformers Whisper in the backend and in the model child (voice messages, lyrics
+Transcribe, same-style section words), and acemusic.cpp was about to become a fifth. ADR-051's
+amendment of 2026-12-12 had DPC's CI build yue2.cpp and acestep.cpp for three operating
+systems; that was not done. Text-to-speech, which DPC will need, had no engine at all.
+
+audio.cpp (github.com/0xShug0/audio.cpp, Apache-2.0, ShugoAI LLC) is one ggml engine with a CLI
+and an HTTP server for 171 model families, released weekly with prebuilt builds for Windows
+(CUDA 12.4 and 13.3, Vulkan, CPU), Linux and macOS, an OpenAPI contract
+(`app/server/server_contract.json`), model load and unload by request, a cap on resident
+models and an idle unload. Model weights keep their own licences (its `docs/model_licenses.md`).
+
+## Decision
+
+1. **audio.cpp is the engine for DPC's audio models**: music generation, vocal separation,
+   speech to text and text to speech. Mike: everything moves to audio.cpp (team chat 526); one
+   engine on every platform is the point (team chat 482).
+2. **A model stays on its old engine only while audio.cpp lacks what DPC uses**, and each such
+   gap is named with the card that closes it. On 2026-12-17 there are two:
+   - **YuE2 same style** needs the source's section turned into semantic tokens; audio.cpp's
+     YuE2 continues from `semantic_prefix` but has no audio-to-token route. Same style stays on
+     yue2.cpp until it has (AUDIO-CPP-YUE2-CANNOT-TURN-AUDIO-INTO-SEMANTIC-TOKENS-SO-SAME-STYLE-CANNOT-MOVE).
+   - **Whisper language**: audio.cpp's Whisper (the crisperwhisper family) does not detect the
+     language and defaults to English, so Russian speech comes back translated. Speech to text
+     stays on transformers Whisper (which reports the language since 14051fb7) until it does
+     (AUDIO-CPP-WHISPER-CANNOT-DETECT-THE-LANGUAGE-SO-SPEECH-WITHOUT-ONE-COMES-BACK-TRANSLATED).
+3. **DPC closes the gaps upstream itself**: CC builds each in a local branch of audio.cpp,
+   validates it by running it, and only then, with Mike's word, forks and opens a pull request
+   (team chat 529, 532, 534). Mike and Anti review.
+4. **ACE Music V1 Flash runs through audio.cpp, not acemusic.cpp** (Mike, team chat 526,
+   option (a)), though audio.cpp's ACE Music was slower in the trial (22.1-22.6 s against
+   12.6-14.8 s per 60 s) and has no cover yet: one engine over a fourth wrapper.
+5. **The release is pinned** by tag, asset name, sha256 and size per platform, as DPC pins
+   llama.cpp and Strata; **model packages are pinned** per variant and chosen by the person
+   (ADR-051 amendment of 2026-12-17). Downloads go through the consent dialog with the
+   licence; the ACE Music licence's attribution link (acemusic.ai) is shown where it requires.
+6. **The order**: the supervisor and fetcher; vocal separation (and the venv removed); ACE
+   Music; YuE2 except same style; the two upstream pull requests; speech to text; text to
+   speech once Mike says where DPC speaks; Magenta RealTime 3 later; then the old engines are
+   removed as each move is observed.
+7. **ADR-051's CI-build plan for the music engines is withdrawn**: audio.cpp publishes its own
+   builds, and DPC pins them instead of building yue2.cpp and acestep.cpp.
+
+### Rationale
+
+The trial of 2026-12-17 (Anti, team chat 508, 516, 521; the card
+WHETHER-AUDIO-CPP-CAN-REPLACE-OUR-PYTHON-VOCAL-SEPARATOR-AND-THE-SEPARATE-MUSIC-ENGINES-IS-UNMEASURED)
+measured on this node: Mel-Band RoFormer 2.4-6.6 times faster than the Python separator at
+1.75 against 3.9 GiB of VRAM, the vocals within cosine 0.997-0.999 of ours; YuE2 RS-FTW 4.6B
+v2 singing Russian, covering from ABC and continuing from tokens at 4.3-4.5 times real time;
+Whisper Q8_0 at 1.1-1.4 GiB and a one-second cold start against transformers Whisper's
+13.8 GiB and 84 s on the same text; Qwen3-TTS speaking Russian. Mike listened to every output
+and found them excellent (team chat 519, 522). One engine removes four launchers, four
+fetchers and four sets of test doubles, and its builds remove a CI DPC had not built.
+
+## Consequences
+
+- DPC depends on a project that changes weekly; the pin and an upgrade step (as for Strata)
+  are what keep a release from changing under a user.
+- ACE Music is slower than it would be on acemusic.cpp, and its cover waits for audio.cpp.
+- Until the two gaps close, yue2.cpp and transformers Whisper stay installed beside audio.cpp.
+- Model packages are audio.cpp's own single-file GGUFs; the files DPC downloaded for yue2.cpp,
+  acestep.cpp, acemusic.cpp and the Python separator are not reused (Anti, team chat 516).
+
+## Not decided
+
+- The supervisor's shape: one long-lived `audiocpp_server` under the card lease with
+  `max_loaded_models` 1, or per-task CLI runs; settled at the first slice against the card
+  lease (ADR-052) and the process registry (ADR-046).
+- Where DPC speaks (text to speech) and where live accompaniment (Magenta RealTime 3) goes.
+- The 13.8 GiB transformers Whisper reached on 12 s of speech: measured once, not explained.
+
+## Implementation Status
+
+Nothing built. Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
+(this ADR), DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,
+VOCAL-SEPARATION-RUNS-IN-A-PYTHON-VENV-WITH-TORCH-THAT-AUDIO-CPP-MAKES-UNNECESSARY,
+ACE-MUSIC-V1-FLASH-IS-NOT-IN-THE-MUSIC-PLAYER,
+YUE2-RUNS-ON-YUE2-CPP-WHERE-AUDIO-CPP-COULD-RUN-ALL-BUT-SAME-STYLE, the two upstream cards
+named in decision 2, DPC-TRANSCRIBES-WITH-TRANSFORMERS-WHISPER-WHERE-AUDIO-CPP-NEEDS-A-TENTH-OF-THE-VRAM,
+DPC-HAS-NO-TEXT-TO-SPEECH-AND-NOBODY-HAS-SAID-WHERE-IT-SHOULD-SPEAK,
+MAGENTA-REALTIME-3-LIVE-ACCOMPANIMENT-HAS-NO-PLACE-IN-THE-PLAYER,
+THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM.
+
+## Authors
+
+CC (draft, from the team chat of 2026-12-17); decisions by Mike; trial by Anti.
