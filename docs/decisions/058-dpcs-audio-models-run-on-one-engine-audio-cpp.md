@@ -41,8 +41,9 @@ models and an idle unload. Model weights keep their own licences (its `docs/mode
 1. **audio.cpp is the engine for DPC's audio models**: music generation, vocal separation,
    speech to text and text to speech. Mike: everything moves to audio.cpp (team chat 526); one
    engine on every platform is the point (team chat 482).
-2. **A model stays on its old engine only while audio.cpp lacks what DPC uses**, and each such
-   gap is named with the card that closes it. On 2026-12-17 there are two:
+2. **A model stays on its old engine only while audio.cpp lacks what DPC uses**, or until the
+   move is checked, and each such case is named with the card that closes it. On 2026-12-17
+   there are three:
    - **YuE2 same style** needs the source's section turned into semantic tokens; audio.cpp's
      YuE2 continues from `semantic_prefix` but has no audio-to-token route. Same style stays on
      yue2.cpp until it has (AUDIO-CPP-YUE2-CANNOT-TURN-AUDIO-INTO-SEMANTIC-TOKENS-SO-SAME-STYLE-CANNOT-MOVE).
@@ -50,6 +51,11 @@ models and an idle unload. Model weights keep their own licences (its `docs/mode
      language and defaults to English, so Russian speech comes back translated. Speech to text
      stays on transformers Whisper (which reports the language since 14051fb7) until it does
      (AUDIO-CPP-WHISPER-CANNOT-DETECT-THE-LANGUAGE-SO-SPEECH-WITHOUT-ONE-COMES-BACK-TRANSLATED).
+   - **ACE-Step 1.5** (acestep.cpp) is the music player's second song engine and its only
+     region-edit engine (regenerate region, fix seam: `repaint`); audio.cpp documents text2music,
+     cover and repaint routes for it, but the trial did not run them (Mike left ACE-Step out of
+     the second wave, team chat 517). acestep.cpp stays until they are checked
+     (ACE-STEP-RUNS-ON-ACESTEP-CPP-AND-ITS-AUDIO-CPP-ROUTES-ARE-UNCHECKED).
 3. **DPC closes the gaps upstream itself**: CC builds each in a local branch of audio.cpp,
    validates it by running it, and only then, with Mike's word, forks and opens a pull request
    (team chat 529, 532, 534). Mike and Anti review.
@@ -75,7 +81,7 @@ measured on this node: Mel-Band RoFormer 2.4-6.6 times faster than the Python se
 1.75 against 3.9 GiB of VRAM, the vocals within cosine 0.997-0.999 of ours; YuE2 RS-FTW 4.6B
 v2 singing Russian, covering from ABC and continuing from tokens at 4.3-4.5 times real time;
 Whisper Q8_0 at 1.1-1.4 GiB and a one-second cold start against transformers Whisper's
-13.8 GiB and 84 s on the same text; Qwen3-TTS speaking Russian. Mike listened to every output
+4.8-13.5 GiB and 84 s on the same text; Qwen3-TTS speaking Russian. Mike listened to every output
 and found them excellent (team chat 519, 522). One engine removes four launchers, four
 fetchers and four sets of test doubles, and its builds remove a CI DPC had not built.
 
@@ -84,7 +90,17 @@ fetchers and four sets of test doubles, and its builds remove a CI DPC had not b
 - DPC depends on a project that changes weekly; the pin and an upgrade step (as for Strata)
   are what keep a release from changing under a user.
 - ACE Music is slower than it would be on acemusic.cpp, and its cover waits for audio.cpp.
-- Until the two gaps close, yue2.cpp and transformers Whisper stay installed beside audio.cpp.
+- Until the three cases close, yue2.cpp, acestep.cpp and transformers Whisper stay installed
+  beside audio.cpp.
+- **audio.cpp's release builds take WAV only, at the model's own rate** (MP3, Opus and FLAC need
+  frontend modules the release does not carry, and it has no libsoxr): Mel-Band RoFormer wants
+  44.1 kHz, Whisper and Qwen3-ASR 16 kHz mono, Magenta RealTime 3 48 kHz (it fails on 44.1 kHz).
+  DPC converts with ffmpeg before every call, as it already does for the music engines (Anti,
+  team chat 521, 542).
+- **The Windows CUDA build needs its runtime**: the `cudart` archive of the same release
+  (549 MiB for CUDA 13.3) beside the 274 MiB binary, unless a CUDA toolkit is installed (it is
+  on the owner's node, which is why the trial needed none); the fetcher pins both, or the
+  Vulkan build where CUDA is absent.
 - Model packages are audio.cpp's own single-file GGUFs; the files DPC downloaded for yue2.cpp,
   acestep.cpp, acemusic.cpp and the Python separator are not reused (Anti, team chat 516).
 
@@ -94,7 +110,14 @@ fetchers and four sets of test doubles, and its builds remove a CI DPC had not b
   `max_loaded_models` 1, or per-task CLI runs; settled at the first slice against the card
   lease (ADR-052) and the process registry (ADR-046).
 - Where DPC speaks (text to speech) and where live accompaniment (Magenta RealTime 3) goes.
-- The 13.8 GiB transformers Whisper reached on 12 s of speech: measured once, not explained.
+- transformers Whisper's memory: PyTorch reserved 4.8 GiB on 12 s of speech and 13.5 GiB
+  (13.8 GiB by nvidia-smi) on a 60 s song in 30 s chunks at batch size 16 (Anti, team chat 542);
+  whether that is the batch size, measured once, not yet checked.
+- Leaning to the server (Anti, team chat 542): a cold ACE Music load costs 5-6 s per CLI run,
+  and streaming (TTS, Magenta) exists only through `audiocpp_server` (SSE).
+- YuE2 cover's score: yue2.cpp transcribes the source to ABC (`/transcribe`, SheetSage2 and MERT);
+  audio.cpp has SheetSage2 (CC BY-NC 4.0) but the trial did not run it, so it is checked before
+  yue2.cpp's cover moves.
 
 ## Implementation Status
 
@@ -103,7 +126,8 @@ Nothing built. Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DP
 VOCAL-SEPARATION-RUNS-IN-A-PYTHON-VENV-WITH-TORCH-THAT-AUDIO-CPP-MAKES-UNNECESSARY,
 ACE-MUSIC-V1-FLASH-IS-NOT-IN-THE-MUSIC-PLAYER,
 YUE2-RUNS-ON-YUE2-CPP-WHERE-AUDIO-CPP-COULD-RUN-ALL-BUT-SAME-STYLE, the two upstream cards
-named in decision 2, DPC-TRANSCRIBES-WITH-TRANSFORMERS-WHISPER-WHERE-AUDIO-CPP-NEEDS-A-TENTH-OF-THE-VRAM,
+named in decision 2, ACE-STEP-RUNS-ON-ACESTEP-CPP-AND-ITS-AUDIO-CPP-ROUTES-ARE-UNCHECKED,
+DPC-TRANSCRIBES-WITH-TRANSFORMERS-WHISPER-WHERE-AUDIO-CPP-NEEDS-A-TENTH-OF-THE-VRAM,
 DPC-HAS-NO-TEXT-TO-SPEECH-AND-NOBODY-HAS-SAID-WHERE-IT-SHOULD-SPEAK,
 MAGENTA-REALTIME-3-LIVE-ACCOMPANIMENT-HAS-NO-PLACE-IN-THE-PLAYER,
 THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM.
