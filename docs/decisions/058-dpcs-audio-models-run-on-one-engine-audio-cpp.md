@@ -34,7 +34,8 @@ audio.cpp (github.com/0xShug0/audio.cpp, Apache-2.0, ShugoAI LLC) is one ggml en
 and an HTTP server for 171 model families, released weekly with prebuilt builds for Windows
 (CUDA 12.4 and 13.3, Vulkan, CPU), Linux and macOS, an OpenAPI contract
 (`app/server/server_contract.json`), model load and unload by request, a cap on resident
-models and an idle unload. Model weights keep their own licences (its `docs/model_licenses.md`).
+models and an idle unload that is off by default (`idle_unload_ms` 0; a lazily loaded model
+stays resident until the server exits otherwise). Model weights keep their own licences (its `docs/model_licenses.md`).
 
 ## Decision
 
@@ -63,7 +64,8 @@ models and an idle unload. Model weights keep their own licences (its `docs/mode
    option (a)), though audio.cpp's ACE Music was slower in the trial (22.1-22.6 s against
    12.6-14.8 s per 60 s) and has no cover yet: one engine over a fourth wrapper.
 5. **The release is pinned** by tag, asset name, sha256 and size per platform, as DPC pins
-   llama.cpp and Strata; **model packages are pinned** per variant and chosen by the person
+   llama.cpp and Strata (the sha256 is the `digest` GitHub's release API gives per asset; the
+   release carries no checksum file of its own); **model packages are pinned** per variant and chosen by the person
    (ADR-051 amendment of 2026-12-17). Downloads go through the consent dialog with the
    licence; the ACE Music licence's attribution link (acemusic.ai) is shown where it requires.
 6. **The order**: the supervisor and fetcher; vocal separation (and the venv removed); ACE
@@ -80,7 +82,7 @@ WHETHER-AUDIO-CPP-CAN-REPLACE-OUR-PYTHON-VOCAL-SEPARATOR-AND-THE-SEPARATE-MUSIC-
 measured on this node: Mel-Band RoFormer 2.4-6.6 times faster than the Python separator at
 1.75 against 3.9 GiB of VRAM, the vocals within cosine 0.997-0.999 of ours; YuE2 RS-FTW 4.6B
 v2 singing Russian, covering from ABC and continuing from tokens at 4.3-4.5 times real time;
-Whisper Q8_0 at 1.1-1.4 GiB and a one-second cold start against transformers Whisper's
+Whisper Q8_0 at 1.1-1.3 GiB and a one-second cold start against transformers Whisper's
 4.8-13.5 GiB and 84 s on the same text; Qwen3-TTS speaking Russian. Mike listened to every output
 and found them excellent (team chat 519, 522). One engine removes four launchers, four
 fetchers and four sets of test doubles, and its builds remove a CI DPC had not built.
@@ -100,11 +102,30 @@ fetchers and four sets of test doubles, and its builds remove a CI DPC had not b
 - **The Windows CUDA build needs its runtime**: the `cudart` archive of the same release
   (549 MiB for CUDA 13.3) beside the 274 MiB binary, unless a CUDA toolkit is installed (it is
   on the owner's node, which is why the trial needed none); the fetcher pins both, or the
-  Vulkan build where CUDA is absent.
+  Vulkan build where CUDA is absent. Linux has no plain CUDA build in the release (CPU,
+  Vulkan, a `cuda12.8-colab` build and two ROCm builds marked test); macOS has arm64 Metal and
+  x64 CPU.
+- **The card is shared, and work comes during a turn** (Mike, team chat 548): agents already
+  use the card through its queue while they answer. The server holds a model until it is told
+  to unload, so DPC unloads when its lease is let go (as for ComfyUI); and a voice message's
+  transcription must not wait behind a song's render, nor unload the song's model under
+  `max_loaded_models` 1 (Whisper today runs outside the card queue,
+  WHISPER-RUNS-OUTSIDE-THE-CARD-QUEUE-...). How both hold is settled with the supervisor.
+- The acemusic.cpp build and its model files (downloaded for the trial) have no place in this
+  plan; they are removed once Mike agrees.
 - Model packages are audio.cpp's own single-file GGUFs; the files DPC downloaded for yue2.cpp,
   acestep.cpp, acemusic.cpp and the Python separator are not reused (Anti, team chat 516).
 
 ## Not decided
+
+- **If upstream does not take a gap's pull request, or releases it only months later**:
+  (a) the old engine stays for that capability as long as needed (the default until decided),
+  or (b) DPC builds audio.cpp from its fork for a while, which brings back the CI that decision
+  7 withdraws (Zcode, team chat 547).
+- **New users and the engines that stay**: with ADR-051's build plan withdrawn, same style
+  (yue2.cpp) and region edits (acestep.cpp) are open only on a node where those engines are
+  already built, until their cases close; either the build plan stays for them until each move,
+  or this is accepted and said (Zcode, team chat 547; Mike's word pending).
 
 - The supervisor's shape: one long-lived `audiocpp_server` under the card lease with
   `max_loaded_models` 1, or per-task CLI runs; settled at the first slice against the card
