@@ -380,6 +380,14 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   programs are still built by hand. DPC starts and stops them. You cannot install either. Paths:
   [CONFIGURATION.md `[music]`](../CONFIGURATION.md#music). On Linux and macOS acestep.cpp has no
   recipe yet and reports `not_installed`.
+- **No job runs on audio.cpp yet.** DPC starts, watches and stops the audio.cpp server
+  (`audiocpp_server`, [ADR-058](../decisions/058-dpcs-audio-models-run-on-one-engine-audio-cpp.md))
+  like the other music engines: it shows in the engine status as `audiocpp`, holds the card as
+  `music:audiocpp`, keeps one model loaded, and unloads it when it lets go of the card. No job type
+  names it; vocal separation, ACE Music, YuE2 and speech to text move to it in later steps. Its keys
+  are `audiocpp_binary`, `audiocpp_port` (9993) and `audiocpp_idle_stop_s`
+  ([CONFIGURATION.md `[music]`](../CONFIGURATION.md#music)); it takes WAV only at the model's own
+  rate, so DPC converts input with ffmpeg first.
 - **Only YuE2 on peer nodes.** A `generate_from_text` job on `yue2` can run on another node's
   engine through `compute` (a `compute_sources` entry of `music_capabilities`,
   [ADR-054](../decisions/054-a-peer-runs-music-jobs-on-another-nodes-engines-through-a-remote-music-provider.md));

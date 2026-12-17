@@ -134,7 +134,15 @@ fetchers and four sets of test doubles, and its builds remove a CI DPC had not b
 
 ## Implementation Status
 
-Nothing built. Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
+Slice 1 of DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE built: `music/audiocpp.py` supervises one long-lived `audiocpp_server` (the supervisor's shape
+of "Not decided", first option) as the music engine `audiocpp` under the card lease
+`music:audiocpp`, with `max_loaded_models` 1, lazy loading, no idle unload of its own and model
+management on (a model loads by path); a yield posts `unload_all_models` and keeps the server, every
+stop unloads first; `load_model`, `run_task` and `unload_all_models` calls, and an ffmpeg conversion
+to the model's rate before a run; `[music] audiocpp_binary`, `audiocpp_port` (9993),
+`audiocpp_idle_stop_s`. No job type uses it and no fetcher installs it yet.
+
+Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
 (this ADR), DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,
 VOCAL-SEPARATION-RUNS-IN-A-PYTHON-VENV-WITH-TORCH-THAT-AUDIO-CPP-MAKES-UNNECESSARY,
 ACE-MUSIC-V1-FLASH-IS-NOT-IN-THE-MUSIC-PLAYER,

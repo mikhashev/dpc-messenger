@@ -524,6 +524,20 @@
       </div>
       <div class="form-row">
         <div class="field">
+          <label class="field-label" for="ms-ac-binary">audio.cpp server</label>
+          <input id="ms-ac-binary" class="text-input" type="text" placeholder="(~/.dpc/engines/audio.cpp/v0.9.8-mr3-acemusic/audiocpp_server)" bind:value={settingsDraft.audiocpp_binary} />
+        </div>
+        <div class="field">
+          <label class="field-label" for="ms-ac-port">Port</label>
+          <input id="ms-ac-port" class="text-input num" type="number" min="0" max="65535" step="1" bind:value={settingsDraft.audiocpp_port} />
+        </div>
+        <div class="field">
+          <label class="field-label" for="ms-ac-idle">Idle stop (s)</label>
+          <input id="ms-ac-idle" class="text-input num" type="number" min="0" step="1" bind:value={settingsDraft.audiocpp_idle_stop_s} />
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="field">
           <label class="field-label" for="ms-vs-python">Vocal separator Python</label>
           <input id="ms-vs-python" class="text-input" type="text" placeholder="(~/.dpc/engines/vocal-separator/.venv/...)" bind:value={settingsDraft.vocal_separator_python} />
         </div>

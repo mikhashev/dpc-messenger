@@ -32,6 +32,11 @@ describe('numberOr', () => {
 });
 
 describe('normaliseMusicSettings', () => {
+    it('keeps an audio.cpp port of 0 (a free port at each start) and a set one', () => {
+        expect(normaliseMusicSettings({ audiocpp_port: 0 }).audiocpp_port).toBe(0);
+        expect(normaliseMusicSettings({ audiocpp_port: 18180 }).audiocpp_port).toBe(18180);
+        expect(normaliseMusicSettings({ audiocpp_port: -1 }).audiocpp_port).toBe(9993);
+    });
     it('takes the command answer as it is', () => {
         const s = normaliseMusicSettings({
             yue2_port: 8500, yue2_backbone: 'rs-tw', yue2_idle_stop_s: 120.5,

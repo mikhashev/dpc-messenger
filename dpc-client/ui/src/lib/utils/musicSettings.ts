@@ -30,6 +30,10 @@ export interface MusicSettings {
     yue2_instrumental_adapter: string;
     yue2_device: string;
     yue2_max_seq: number;
+    // audio.cpp (ADR-058) — read at every start of that engine
+    audiocpp_binary: string;
+    audiocpp_port: number;
+    audiocpp_idle_stop_s: number;
     // the agent job limits — read at every propose
     agent_queue_max: number;
     turn_jobs_max: number;
@@ -66,6 +70,7 @@ export function emptyMusicSettings(): MusicSettings {
         yue2_binary: '', yue2_models_dir: '', yue2_backbone: 'stock', yue2_port: 9994,
         yue2_idle_stop_s: 300, yue2_adapters_dir: '', yue2_instrumental_adapter: '',
         yue2_device: '', yue2_max_seq: 0,
+        audiocpp_binary: '', audiocpp_port: 9993, audiocpp_idle_stop_s: 300,
         agent_queue_max: 2, turn_jobs_max: 1, describe_alias: 'auto',
         auto_align_lyrics: true, lrclib_enabled: true,
         export_dir: '', stream_ranges_linux: true, stream_port: 9996, poll_interval_s: 60,
@@ -107,6 +112,9 @@ export function normaliseMusicSettings(data: any): MusicSettings {
         yue2_instrumental_adapter: text('yue2_instrumental_adapter', base.yue2_instrumental_adapter),
         yue2_device: ENGINE_DEVICES.includes(text('yue2_device', '')) ? text('yue2_device', '') : '',
         yue2_max_seq: figure('yue2_max_seq', base.yue2_max_seq, 0),
+        audiocpp_binary: text('audiocpp_binary', base.audiocpp_binary),
+        audiocpp_port: figure('audiocpp_port', base.audiocpp_port, 0),
+        audiocpp_idle_stop_s: figure('audiocpp_idle_stop_s', base.audiocpp_idle_stop_s, 0),
         agent_queue_max: figure('agent_queue_max', base.agent_queue_max, 1),
         turn_jobs_max: figure('turn_jobs_max', base.turn_jobs_max, 1),
         describe_alias: text('describe_alias', base.describe_alias),

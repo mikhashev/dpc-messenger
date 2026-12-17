@@ -1,0 +1,164 @@
+"""A stand-in for audio.cpp's `audiocpp_server`, run as a child process by the audio.cpp engine tests:
+the flags DPC passes (`--config`, `--host`, `--port`, `--max-loaded-models`, `--idle-unload-ms`, `--log`),
+`GET /health`, `POST /v1/models/load`, `POST /v1/tasks/run` and `POST /v1/tasks/unload_all_models`, with
+the field names of app/server/api.md and errors in its `Error` shape. A run of a model whose task is
+`asr` answers a transcript; any other answers a short Base64 WAV as `audio` and two `named_audio_outputs`.
+No GPU, no model is read: a load only checks that the path exists.
+
+`FAKE_AUDIOCPP_MODE` (comma-separated): `exit_at_start`, `no_ui_management` (`/health` says false),
+`fail_run` (400 `invalid_request_error`), `busy_run` (503 `server_busy`), `unload_fails` (500).
+`FAKE_AUDIOCPP_RECORD`, when set, is a folder where the start (`000-start.json`: argv and the config)
+and each POST body (`<n>-<route>.json`) are written. SIGTERM (POSIX) or SIGBREAK (Windows) stops it
+with exit code 0.
+"""
+
+import argparse
+import asyncio
+import base64
+import io
+import json
+import os
+import signal
+import struct
+import sys
+
+from aiohttp import web
+
+
+def log(msg):
+    sys.stderr.write(f"[FakeAudioCpp] {msg}\n")
+    sys.stderr.flush()
+
+
+def wav16(n=160, rate=16000):
+    data = b"\x00\x00" * n
+    out = io.BytesIO()
+    out.write(b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVE")
+    out.write(b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16))
+    out.write(b"data" + struct.pack("<I", len(data)) + data)
+    return out.getvalue()
+
+
+def error(status, message, kind):
+    return web.json_response({"error": {"message": message, "type": kind}}, status=status)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--max-loaded-models", type=int, default=0)
+    ap.add_argument("--idle-unload-ms", type=int, default=0)
+    ap.add_argument("--log", action="store_true")
+    args = ap.parse_args()
+    with open(args.config, encoding="utf-8") as f:
+        config = json.load(f)
+    modes = set(filter(None, os.environ.get("FAKE_AUDIOCPP_MODE", "").split(",")))
+    record = os.environ.get("FAKE_AUDIOCPP_RECORD")
+    counter = {"n": 0}
+
+    def recorded(name, body):
+        if record:
+            os.makedirs(record, exist_ok=True)
+            counter["n"] += 1
+            with open(os.path.join(record, f"{counter['n']:03d}-{name}.json"), "w", encoding="utf-8") as f:
+                json.dump(body, f)
+
+    if record:
+        os.makedirs(record, exist_ok=True)
+        with open(os.path.join(record, "000-start.json"), "w", encoding="utf-8") as f:
+            json.dump({"argv": sys.argv[1:], "config": config}, f)
+    log(f"audio.cpp fake listening on {args.host}:{args.port} max_loaded_models={args.max_loaded_models} "
+        f"modes={sorted(modes)}")
+    if "exit_at_start" in modes:
+        sys.exit(3)
+
+    registered = {}   # id -> {path, family, task, mode}
+    loaded = []       # resident ids, oldest first
+
+    def make_resident(model_id):
+        if model_id in loaded:
+            loaded.remove(model_id)
+        loaded.append(model_id)
+        while args.max_loaded_models and len(loaded) > args.max_loaded_models:
+            loaded.pop(0)
+
+    async def health(_req):
+        return web.json_response({"status": "ok", "backend": "cpu", "models": len(registered), "ui": False,
+                                  "ui_management": "no_ui_management" not in modes and bool(config.get("ui_management")),
+                                  "version": "0.0.0-fake", "git": "fake0000", "git_date": "2026-12-17"})
+
+    async def load(req):
+        body = await req.json()
+        recorded("models-load", body)
+        if not config.get("ui_management"):
+            return error(403, "dynamic model management is disabled", "forbidden")
+        if not isinstance(body.get("id"), str) or not isinstance(body.get("path"), str):
+            return error(400, "id and path are required", "invalid_request_error")
+        if not os.path.exists(body["path"]):
+            return error(500, f"model path does not exist: {body['path']}", "server_error")
+        registered[body["id"]] = {k: body.get(k) for k in ("path", "family", "task", "mode")}
+        make_resident(body["id"])
+        return web.json_response({"id": body["id"], "loaded": True, "reconfigured": False})
+
+    async def run(req):
+        body = await req.json()
+        recorded("tasks-run", body)
+        model = body.get("model")
+        if model not in registered:
+            return error(500, f"unknown model id: {model}", "server_error")
+        if "busy_run" in modes:
+            return error(503, "model is busy", "server_busy")
+        if "fail_run" in modes:
+            return error(400, "input sample rate 44100 does not match the model's 16000", "invalid_request_error")
+        request = body.get("request") or {}
+        audio = request.get("audio")
+        if audio is not None and not os.path.isfile(audio):
+            return error(400, f"audio file not found: {audio}", "invalid_request_error")
+        make_resident(model)
+        if registered[model]["task"] == "asr":
+            return web.json_response({"text": "hello from the fake", "language": request.get("language", "en"),
+                                      "timing": {"wall_ms": 1.0, "audio_duration_ms": 10.0, "rtf": 0.1}})
+        wav = base64.b64encode(wav16()).decode("ascii")
+        return web.json_response({
+            "audio": wav, "sample_rate": 16000, "channels": 1,
+            "named_audio_outputs": [{"id": "vocals", "audio": wav, "sample_rate": 16000, "channels": 1},
+                                    {"id": "instrumental", "audio": wav, "sample_rate": 16000, "channels": 1}],
+            "artifacts": [{"id": "fake.state", "kind": "custom", "payload": "AAEC", "meta": {}}],
+            "timing": {"wall_ms": 1.0}})
+
+    async def unload_all(_req):
+        recorded("tasks-unload_all_models", {})
+        if "unload_fails" in modes:
+            return error(500, "unload failed", "server_error")
+        gone = list(loaded)
+        loaded.clear()
+        return web.json_response({"unloaded": gone})
+
+    async def serve():
+        app = web.Application(client_max_size=64 * 1024 * 1024)
+        app.add_routes([web.get("/health", health), web.post("/v1/models/load", load),
+                        web.post("/v1/tasks/run", run), web.post("/v1/tasks/unload_all_models", unload_all)])
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, args.host, args.port)
+        await site.start()
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def on_signal(*_):
+            loop.call_soon_threadsafe(stop.set)
+        for name in ("SIGTERM", "SIGINT", "SIGBREAK"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), on_signal)
+        await stop.wait()
+        log("graceful stop")
+        await runner.cleanup()
+
+    asyncio.run(serve())
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

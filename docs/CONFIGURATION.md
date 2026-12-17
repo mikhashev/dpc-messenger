@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 185 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 188 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -1006,6 +1006,9 @@ An empty default means the key is written blank and the feature stays off until 
 | `yue2_instrumental_adapter` | *(empty)* | The adapter an Instrumental job on YuE2 runs with (a name in the adapters folder or <yue2_models_dir>/loras, read after it). Empty = YuE2-instrumental-cot-full-loras; none = no adapter. Without it Instrumental jobs go to acestep.cpp |
 | `yue2_device` | *(empty)* | Passed to yue2.cpp as --device (CUDA0, Vulkan0, MTL0, CPU). Empty = the engine picks the best device |
 | `yue2_max_seq` | `0` | Passed as --max-seq when above 0 (KV cache size; less VRAM, shorter songs). 0 = the model context |
+| `audiocpp_binary` | *(empty)* | The audio.cpp server (audiocpp_server) DPC starts (ADR-058), a build with the native model manager. Empty = <DPC home>/engines/audio.cpp/v0.9.8-mr3-acemusic/audiocpp_server(.exe); another path is logged as an override |
+| `audiocpp_port` | `9993` | The loopback port of the audio.cpp server (always 127.0.0.1). 0 = a free port at each start |
+| `audiocpp_idle_stop_s` | `300` | Stop the audio.cpp server after this many idle seconds; letting go of the card unloads its model earlier. 0 = as soon as a job ends |
 | `agent_queue_max` | `2` | An agent's music jobs queued or running at once, read at every propose |
 | `turn_jobs_max` | `1` | An agent's music jobs per turn, read at every propose |
 | `describe_alias` | `auto` | The provider that describes a same-style song's source (auto = music_flamingo when loaded; none = off) |

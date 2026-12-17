@@ -13,7 +13,7 @@ The kill goes through whoever owns the process, so the owner's own state stays t
   lease let go, the `whisper_model_unloaded` event with reason `ui_stop`). GLiNER and the embedding
   model read `is_running` on their next call and start a new child;
 - a local engine (`strata`, `llamacpp_server`): `stop_local_engine` with the alias that runs it;
-- a music engine (`acestep_server`, `yue2_server`): `stop_music_engine` with `force` (a job running
+- a music engine (`acestep_server`, `yue2_server`, `audiocpp_server`): `stop_music_engine` with `force` (a job running
   on it fails, as the card holder's armed Stop does);
 - the ComfyUI DPC started (`comfyui_server`, ADR-057 D1): its supervisor's stop, with the music
   engines' grace (a job rendering on it fails as for a ComfyUI that went away); the next job starts

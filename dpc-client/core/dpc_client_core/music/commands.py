@@ -135,6 +135,7 @@ from urllib.request import url2pathname
 from ..local_api import slow_command
 from . import job_schemas as js
 from .acestep import AceStepServer, read_config
+from .audiocpp import KEY as AUDIOCPP_KEY, AudioCppServer, read_config as read_audiocpp_config
 from .comments import ORIGINAL_VERSION_ID, MusicComments
 from .capabilities import EngineStatus, MusicCapabilities, merge_peer_reports
 from .engine_base import MusicEngineError
@@ -1083,8 +1084,9 @@ class MusicCommandsMixin:
     # -- the engine and the runner (ADR-051 D30) --------------------------------------
 
     def _music_engine_set(self) -> MusicEngines:
-        """Both music engine supervisors, built on first use; each re-reads its settings
-        before each start."""
+        """The music engine supervisors, built on first use; each re-reads its settings
+        before each start. audio.cpp (ADR-058) is one of them for its start, stop, status and the
+        one-engine-on-the-card rule; no job type runs on it yet."""
         if self._music_engines_instance is None:
             home = self.settings.dpc_home_dir
 
@@ -1093,11 +1095,16 @@ class MusicCommandsMixin:
 
             def yue2_config():
                 return read_yue2_config(self.settings.get, home)
+
+            def audiocpp_config():
+                return read_audiocpp_config(self.settings.get, home)
             self._music_engines_instance = MusicEngines({
                 js.ENGINE_YUE2: Yue2Server(yue2_config(), dpc_home=home, config_source=yue2_config,
                                            on_change=self._music_engine_changed),
                 js.ENGINE_ACESTEP: AceStepServer(ace_config(), dpc_home=home, config_source=ace_config,
                                                  on_change=self._music_engine_changed),
+                AUDIOCPP_KEY: AudioCppServer(audiocpp_config(), dpc_home=home, config_source=audiocpp_config,
+                                             on_change=self._music_engine_changed),
             }, default=self._music_default_engine())
         return self._music_engines_instance
 
@@ -1116,10 +1123,10 @@ class MusicCommandsMixin:
         return self._vocal_separator_instance
 
     def _music_engine(self, engine: Any = None) -> Any:
-        """One engine's supervisor: `engine` is `yue2` or `acestep`, None the default
+        """One engine's supervisor: `engine` is `yue2`, `acestep` or `audiocpp`, None the default
         (`invalid_engine` for anything else)."""
         if engine is not None and not isinstance(engine, str):
-            raise MusicEngineError("invalid_engine", "engine must be a string: yue2 or acestep")
+            raise MusicEngineError("invalid_engine", "engine must be a string: yue2, acestep or audiocpp")
         return self._music_engine_set().get(engine)
 
     def _music_broadcast(self, event: str, payload: Dict[str, Any]) -> None:
@@ -1238,7 +1245,7 @@ class MusicCommandsMixin:
         return job.get("state") != js.QUEUED and not job.get("card_wait")
 
     async def get_music_engine_status(self, engine: Any = None) -> Dict[str, Any]:
-        """An engine's state (`engine`: yue2 or acestep; the default when omitted), where its
+        """An engine's state (`engine`: yue2, acestep or audiocpp; the default when omitted), where its
         files are, every engine's state under `engines`, and the job the runner holds. Who
         holds the GPU card is the local-engine status command's (owner-only) answer, and a
         waiting job's `card_wait` names the holder."""
@@ -1415,7 +1422,7 @@ class MusicCommandsMixin:
 
     @slow_command
     async def start_music_engine(self, engine: Any = None, backbone: Any = None) -> Dict[str, Any]:
-        """Start an engine by hand (`engine`: yue2 or acestep; the default when omitted;
+        """Start an engine by hand (`engine`: yue2, acestep or audiocpp; the default when omitted;
         also the way out of an `error` state). For yue2, `backbone` (`stock` or `rs-tw`)
         picks the backbone; without it the running one, else `[music] yue2_backbone`. Only
         one music engine is on the card at a time: the other is stopped when idle, and the
@@ -1469,7 +1476,7 @@ class MusicCommandsMixin:
 
     @slow_command
     async def stop_music_engine(self, engine: Any = None, force: Any = False) -> Dict[str, Any]:
-        """Stop an engine by hand to free the card (`engine`: yue2 or acestep; the default
+        """Stop an engine by hand to free the card (`engine`: yue2, acestep or audiocpp; the default
         when omitted). Refused (`engine_busy`) while a job runs on it, unless `force` (the
         job then fails). A job that only waits for the card holds nothing on the engine, so it
         does not block the stop (the idle engine it waits behind is what the person stops)."""

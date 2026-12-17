@@ -322,6 +322,9 @@ class SupervisedEngine:
     LOG_NAME = "engine.log"
     IDENTITY_CACHE = "engine_identity_cache.json"
     PORT_SETTING = "port"
+    # The route a start reads after `/health` and hands to `_check_props`: `/props` for the two engines of one
+    # author; audio.cpp has none and names its build in `/health` (`music/audiocpp.py`).
+    PROPS_PATH = "/props"
     # The engine's declared peak on the card in MiB (ADR-052 L11: a music holder's peak is its declared
     # `vram_mib`), None for unknown; each engine carries its trial's figure.
     VRAM_ESTIMATE_MIB: Optional[int] = None
@@ -686,8 +689,8 @@ class SupervisedEngine:
         self._job_errors.clear()
         try:
             await self._wait_healthy(proc, port)
-            props = await self._get_json("/props")
-            self._answered_by(proc, "/props")
+            props = await self._get_json(self.PROPS_PATH)
+            self._answered_by(proc, self.PROPS_PATH)
             self._check_props(props)
         except BaseException as exc:
             try:

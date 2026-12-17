@@ -31,7 +31,7 @@ has, grep before you coin.
 
 Every term, alphabetically; a leading underscore or backtick is ignored for the order.
 
-**A** — [accepted_request](#accepted_request) · [action ledger](#action-ledger) · [action row](#action-row) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`audience`](#audience) · [audio.cpp](#audiocpp) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
+**A** — [accepted_request](#accepted_request) · [action ledger](#action-ledger) · [action row](#action-row) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`audience`](#audience) · [audio.cpp](#audiocpp) · [`audiocpp` / `audiocpp_server`](#audiocpp--audiocpp_server) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
 
 **B** — [background call](#background-call) · [`batch`](#batch) · [`before_message_id`](#before_message_id) · [billing](#billing) · [Block / Unblock](#block--unblock) · [`block_peer` / `unblock_peer`](#block_peer--unblock_peer) · [`blocked_nodes`](#blocked_nodes) · [board / backlog](#board--backlog) · [bridge](#bridge) · [burst](#burst) · [bytes_per_second](#bytes_per_second)
 
@@ -1863,6 +1863,13 @@ line under each agent in the sidebar; the open chat shows no line of its own (Mi
 - **Met in:** rules, code (planned)
 - **Meaning:** The one engine DPC's audio models move to (github.com/0xShug0/audio.cpp, Apache-2.0): a ggml CLI and HTTP server (`audiocpp_server`) for music generation, vocal separation, speech to text and text to speech, used from a pinned release and per-variant model packages. A model stays on its old **engine** (yue2.cpp, acestep.cpp, transformers Whisper) only for a named case until audio.cpp covers it. Not acemusic.cpp, a separate ACE Music server DPC tried and does not use. Mike's call, team chat 526, 2026-12-17.
 - **Defined in:** [decisions/058](decisions/058-dpcs-audio-models-run-on-one-engine-audio-cpp.md#decision)
+
+### `audiocpp` / `audiocpp_server`
+
+- **Term note:** (`AudioCppServer`, card lease `music:audiocpp`, `[music] audiocpp_binary` / `audiocpp_port` / `audiocpp_idle_stop_s`, `music/audiocpp_server.json`, `audiocpp-server.log`)
+- **Met in:** code, screen, config
+- **Meaning:** The music engine key DPC gives **audio.cpp**'s server, and the server process (`audiocpp_server`) it supervises: one child on loopback under the card lease `music:audiocpp`, holding one model at a time; a model is loaded by path per call and a task run through `POST /v1/tasks/run`. When DPC lets go of the card it unloads the model and stops the child. Settings in `[music]`, as for `yue2_binary`: the binary path (empty = the pinned release folder; another path is logged once as an override), the port (0 = free port) and the idle stop. Mike's call on the names, team chat 571, 2026-12-17.
+- **Defined in:** [`audiocpp.py`](../dpc-client/core/dpc_client_core/music/audiocpp.py), [decisions/058](decisions/058-dpcs-audio-models-run-on-one-engine-audio-cpp.md#implementation-status)
 
 ### jobs not queued through DPC
 

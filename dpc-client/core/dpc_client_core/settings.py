@@ -305,6 +305,7 @@ _PERCENT_LITERAL_KEYS: FrozenSet[tuple] = frozenset({
     ('music', 'yue2_models_dir'),          # set_music_settings (the path parameters)
     ('music', 'yue2_adapters_dir'),        # set_music_settings (the path parameters)
     ('music', 'yue2_instrumental_adapter'),  # set_music_settings
+    ('music', 'audiocpp_binary'),          # set_music_settings (the path parameters)
     ('music', 'describe_alias'),           # set_music_settings
     ('music', 'export_dir'),               # set_music_settings
     ('music', 'vocal_separator_python'),   # set_music_settings (the path parameters)
@@ -763,6 +764,9 @@ class Settings:
             'yue2_instrumental_adapter': '',  # The adapter an Instrumental job on YuE2 runs with (a name in the adapters folder or <yue2_models_dir>/loras, read after it). Empty = YuE2-instrumental-cot-full-loras; none = no adapter. Without it Instrumental jobs go to acestep.cpp
             'yue2_device': '',  # Passed to yue2.cpp as --device (CUDA0, Vulkan0, MTL0, CPU). Empty = the engine picks the best device
             'yue2_max_seq': '0',  # Passed as --max-seq when above 0 (KV cache size; less VRAM, shorter songs). 0 = the model context
+            'audiocpp_binary': '',  # The audio.cpp server (audiocpp_server) DPC starts (ADR-058), a build with the native model manager. Empty = <DPC home>/engines/audio.cpp/v0.9.8-mr3-acemusic/audiocpp_server(.exe); another path is logged as an override
+            'audiocpp_port': '9993',  # The loopback port of the audio.cpp server (always 127.0.0.1). 0 = a free port at each start
+            'audiocpp_idle_stop_s': '300',  # Stop the audio.cpp server after this many idle seconds; letting go of the card unloads its model earlier. 0 = as soon as a job ends
             'agent_queue_max': '2',  # An agent's music jobs queued or running at once, read at every propose
             'turn_jobs_max': '1',  # An agent's music jobs per turn, read at every propose
             'describe_alias': 'auto',  # The provider that describes a same-style song's source (auto = music_flamingo when loaded; none = off)
@@ -2033,7 +2037,7 @@ class Settings:
         default instrumental adapter, the default export folder); the numbers are the values
         a start, a job or a request would use. When a written value is in force, per key:
         the engine keys are re-read at every engine start (`read_config`, music/acestep.py,
-        music/yue2.py) — a resident engine keeps its current value until it is stopped;
+        music/yue2.py, music/audiocpp.py) — a resident engine keeps its current value until it is stopped;
         `agent_queue_max` and `turn_jobs_max` are read at every propose; `describe_alias`
         at every describe; `auto_align_lyrics` at every take; `lrclib_enabled` per lyrics
         chain run; `export_dir` and `stream_ranges_linux` per export / stream-info request;
@@ -2058,6 +2062,10 @@ class Settings:
             "yue2_instrumental_adapter": self._music_form_text('yue2_instrumental_adapter'),
             "yue2_device": self._music_form_text('yue2_device'),
             "yue2_max_seq": self._music_form_whole('yue2_max_seq', 0),
+            # audio.cpp (read at each start of that engine, ADR-058)
+            "audiocpp_binary": self._music_form_text('audiocpp_binary'),
+            "audiocpp_port": self._music_form_port('audiocpp_port', 9993),
+            "audiocpp_idle_stop_s": self._music_form_seconds('audiocpp_idle_stop_s', 300.0),
             # the agent job limits (read at every propose; `_music_positive_int`: at least 1)
             "agent_queue_max": self._music_form_positive('agent_queue_max', 2),
             "turn_jobs_max": self._music_form_positive('turn_jobs_max', 1),
@@ -2093,6 +2101,8 @@ class Settings:
         vocal_separator_python: Optional[str] = None,
         vocal_separator_models_dir: Optional[str] = None,
         vocal_separator_device: Optional[str] = None,
+        audiocpp_binary: Optional[str] = None, audiocpp_port: Optional[int] = None,
+        audiocpp_idle_stop_s: Optional[float] = None,
     ) -> None:
         """Write the `[music]` keys the two music forms cover; a left-out key keeps its
         stored value.
@@ -2117,7 +2127,8 @@ class Settings:
                            ('yue2_binary', yue2_binary), ('yue2_models_dir', yue2_models_dir),
                            ('yue2_adapters_dir', yue2_adapters_dir),
                            ('vocal_separator_python', vocal_separator_python),
-                           ('vocal_separator_models_dir', vocal_separator_models_dir)):
+                           ('vocal_separator_models_dir', vocal_separator_models_dir),
+                           ('audiocpp_binary', audiocpp_binary)):
             if given is not None:
                 if not isinstance(given, str):
                     raise ValueError(f"music.{key} must be a path (empty = the default).")
@@ -2130,14 +2141,15 @@ class Settings:
                 raise ValueError("music.vocal_separator_device must be auto, cuda, mps, cpu, or empty.")
             values['vocal_separator_device'] = norm_dev or 'auto'
         for key, given in (('acestep_port', acestep_port), ('yue2_port', yue2_port),
-                           ('stream_port', stream_port)):
+                           ('stream_port', stream_port), ('audiocpp_port', audiocpp_port)):
             if given is not None:
                 if isinstance(given, bool) or not isinstance(given, int) or not 0 <= given <= 65535:
                     raise ValueError(f"music.{key} must be a whole number from 0 to 65535 "
                                      f"(0 = a free port at each start).")
                 values[key] = str(given)
         for key, given in (('acestep_idle_stop_s', acestep_idle_stop_s),
-                           ('yue2_idle_stop_s', yue2_idle_stop_s)):
+                           ('yue2_idle_stop_s', yue2_idle_stop_s),
+                           ('audiocpp_idle_stop_s', audiocpp_idle_stop_s)):
             if given is not None:
                 if (isinstance(given, bool) or not isinstance(given, (int, float))
                         or not math.isfinite(given) or given < 0):

@@ -117,7 +117,8 @@ async def test_the_engine_commands_default_to_yue2_and_switch_engines(tmp_path, 
         status = await service.get_music_engine_status()
         assert status["status"] == "ok" and status["default_engine"] == "yue2"
         assert status["engine"]["key"] == "yue2" and status["engine"]["state"] == "stopped"
-        assert set(status["engines"]) == {"yue2", "acestep"}
+        # audio.cpp (ADR-058) is in the engine set for its start, stop and status; no job names it.
+        assert set(status["engines"]) == {"yue2", "acestep", "audiocpp"}
         ace = await service.get_music_engine_status(engine="acestep")
         assert ace["engine"]["key"] == "acestep"
         bad = await service.get_music_engine_status(engine="suno")

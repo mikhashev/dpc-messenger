@@ -217,11 +217,12 @@ STOP_VALUES = ("idle_unload", "ui_stop", "engine_died", "failed_start", "browser
 LAUNCHER_KINDS = ("tool", "subsystem")
 # A subsystem's launcher is one of these words; a tool's is the tool's name.
 # `acestep_server` and `yue2_server` are the music engines DPC supervises (ADR-051 D30, D35;
-# `music/acestep.py`, `music/yue2.py`); `comfyui_server` is the ComfyUI DPC starts itself
+# `music/acestep.py`, `music/yue2.py`), `audiocpp_server` the audio.cpp server (ADR-058,
+# `music/audiocpp.py`); `comfyui_server` is the ComfyUI DPC starts itself
 # (ADR-057 D1, `managers/comfyui_server_supervisor.py`); `uv_sync` is the uv that adds an optional
 # extra to the backend's own environment at the owner's Install (`managers/optional_extra_fetcher.py`).
 SUBSYSTEMS = ("strata", "llamacpp_server", "browser", "device_probe", "git_helper", "acestep_server",
-              "yue2_server", "model_child", "comfyui_server", "uv_sync")
+              "yue2_server", "audiocpp_server", "model_child", "comfyui_server", "uv_sync")
 # What the backend's stop still lets be born (ADR-046 point 7), and only when its
 # caller says so (`while_stopping`): the stop itself runs one device probe,
 # Strata's VRAM check after its engine. A device probe only reads the machine, is
@@ -280,8 +281,8 @@ PEAK_WRITE_MIN_MB = 64.0
 PEAK_WRITE_MIN_VRAM_MIB = 256.0
 PEAK_WRITE_MIN_INTERVAL_S = 10.0
 # The subsystems whose VRAM is read: the two local engines (provider types), the
-# music engines (`acestep_server`, `yue2_server`) and the ComfyUI DPC starts (`comfyui_server`).
-ENGINES = ("strata", "llamacpp_server", "acestep_server", "yue2_server", "comfyui_server")
+# music engines (`acestep_server`, `yue2_server`, `audiocpp_server`) and the ComfyUI DPC starts (`comfyui_server`).
+ENGINES = ("strata", "llamacpp_server", "acestep_server", "yue2_server", "audiocpp_server", "comfyui_server")
 # Subsystems whose VRAM is sampled by ResourceSampler (ADR-055 D6 adds `model_child`).
 VRAM_SUBSYSTEMS = ENGINES + ("model_child",)
 _MB = 1024 * 1024

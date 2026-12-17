@@ -456,8 +456,8 @@ export function processKey(p: ProcessEntry): string {
     return `${p.pid}@${p.start_time ?? p.started_at ?? ''}`;
 }
 
-/** The music engines' launchers (`acestep_server`, `yue2_server`): stopped as the card holder's Stop does. */
-const MUSIC_ENGINE_LAUNCHERS = ['acestep_server', 'yue2_server'];
+/** The music engines' launchers (`acestep_server`, `yue2_server`, `audiocpp_server`): stopped as the card holder's Stop does. */
+const MUSIC_ENGINE_LAUNCHERS = ['acestep_server', 'yue2_server', 'audiocpp_server'];
 /** The local engines' launchers: stopped as Stop engine does. */
 const LOCAL_ENGINE_LAUNCHERS = ['strata', 'llamacpp_server'];
 

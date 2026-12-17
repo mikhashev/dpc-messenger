@@ -66,6 +66,8 @@ ENGINE_ID = "acestep.cpp"
 ENGINE_NAME = "acestep.cpp (ACE-Step 1.5, GGML)"
 YUE2_ENGINE_ID = "yue2.cpp"
 YUE2_ENGINE_NAME = "yue2.cpp (YuE2 3B, GGML)"
+# audio.cpp's engine word (`music/audiocpp.py` KEY, ADR-058): the card lease `music:audiocpp`.
+AUDIOCPP_KEY = "audiocpp"
 
 ENGINE_STATES = ("not_built", "not_installed", "stopped", "starting", "running", "error")
 AVAILABLE_ENGINE_STATES = frozenset({"stopped", "starting", "running"})
@@ -792,6 +794,15 @@ class MusicCapabilities:
                 "licence": {"key": "mit", "non_commercial": False},
                 **vs_info,
             }
+        # audio.cpp (ADR-058): its state beside the song engines, no job type yet; `engines` keeps the two
+        # song engines a job can name.
+        audiocpp_entry: Optional[Dict[str, Any]] = None
+        audiocpp = self._engines.get(AUDIOCPP_KEY)
+        if audiocpp is not None:
+            ac_st = self._safe(audiocpp.status if hasattr(audiocpp, "status") else audiocpp, AUDIOCPP_KEY)
+            audiocpp_entry = {**ac_st.as_dict(), "key": AUDIOCPP_KEY, "default": False, "configured_default": False,
+                              "licence": {"key": "apache-2.0", "non_commercial": False},
+                              **self._install_info(AUDIOCPP_KEY)}
         dmin, dmax, ddefault = js.DURATION_LIMITS[effective_default]
         actions = self.action_statuses(statuses.get(js.ENGINE_ACESTEP))
         job_types = {t: dict(from_text) if t == js.GENERATE_FROM_TEXT
@@ -804,6 +815,7 @@ class MusicCapabilities:
             "engine": default.as_dict(),
             "engines": engines,
             **({"vocal_separator": vocal_separator_entry} if vocal_separator_entry is not None else {}),
+            **({AUDIOCPP_KEY: audiocpp_entry} if audiocpp_entry is not None else {}),
             "default_engine": effective_default,
             "configured_default_engine": configured_default,
             "default_engine_fallback_reason": fallback_reason,
