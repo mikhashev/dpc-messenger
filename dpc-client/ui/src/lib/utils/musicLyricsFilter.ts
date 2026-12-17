@@ -23,6 +23,9 @@ export interface LyricsFilterReport {
     words_unavailable?: boolean;
     dropped_reasons?: Record<string, number>;
     dropped_lines?: DroppedLine[];
+    /** Credits cut off the end of sung lines (filter version 3); `trimmed_lines` hold the cut text. */
+    trimmed?: number;
+    trimmed_lines?: DroppedLine[];
 }
 
 /** The answer of `get_music_lyrics_transcript_raw` (the part the panel uses). */
@@ -53,6 +56,7 @@ const REASON_TEXT: Record<string, string> = {
     repeat: 'repeat with impossible times',
     empty: 'empty',
 };
+const TRIMMED_REASON_TEXT = 'credit phrase cut';
 
 function count(n: number, one: string, many: string): string {
     return `${n} ${n === 1 ? one : many}`;
@@ -85,12 +89,16 @@ export function filterReportOf(
 export function filterNote(report: LyricsFilterReport | null | undefined): FilterNote | null {
     if (!report) return null;
     const splits = (report.split_by_words ?? 0) + (report.split_proportional ?? 0);
-    if (report.dropped <= 0 && !report.kept_raw && !report.words_unavailable && splits <= 0) return null;
+    const trimmed = report.trimmed ?? 0;
+    if (report.dropped <= 0 && trimmed <= 0 && !report.kept_raw && !report.words_unavailable && splits <= 0) return null;
 
     const facts: string[] = [];
     const reasons = Object.entries(report.dropped_reasons ?? {}).filter(([, n]) => n > 0);
     if (report.dropped > 0 && reasons.length) {
         facts.push(reasons.map(([why, n]) => `${n} ${REASON_TEXT[why] ?? why}`).join(', ') + '.');
+    }
+    if (trimmed > 0) {
+        facts.push(`${count(trimmed, 'credit phrase was', 'credit phrases were')} cut from the end of sung lines; the sung words were kept.`);
     }
     if (report.kept_raw) {
         facts.push('Every line looked like noise, so the raw transcript was kept as it came.');
@@ -108,15 +116,26 @@ export function filterNote(report: LyricsFilterReport | null | undefined): Filte
     }
     facts.push('The unfiltered transcript is kept beside the lyrics file (the last run only).');
 
-    const lines = (report.dropped_lines ?? []).map((l) => ({
+    const droppedLines = (report.dropped_lines ?? []).map((l) => ({
         time: formatTime(l.start),
         text: l.text,
         reason: REASON_TEXT[l.reason] ?? l.reason,
     }));
-    const summary = report.dropped > 0
-        ? `Filtered ${count(report.dropped, 'line', 'lines')}`
-        : report.kept_raw
-            ? 'Nothing filtered: raw transcript kept'
-            : 'How these lines were made';
-    return { summary, facts, lines, more: Math.max(0, report.dropped - lines.length) };
+    const trimmedLines = (report.trimmed_lines ?? []).map((l) => ({
+        time: formatTime(l.start),
+        text: l.text,
+        reason: TRIMMED_REASON_TEXT,
+    }));
+    const lines = [...droppedLines, ...trimmedLines];
+    const summary = report.dropped > 0 && trimmed > 0
+        ? `Filtered ${count(report.dropped, 'line', 'lines')}, cut ${count(trimmed, 'phrase', 'phrases')}`
+        : report.dropped > 0
+            ? `Filtered ${count(report.dropped, 'line', 'lines')}`
+            : trimmed > 0
+                ? `Cut ${count(trimmed, 'credit phrase', 'credit phrases')}`
+                : report.kept_raw
+                    ? 'Nothing filtered: raw transcript kept'
+                    : 'How these lines were made';
+    const more = Math.max(0, report.dropped - droppedLines.length) + Math.max(0, trimmed - trimmedLines.length);
+    return { summary, facts, lines, more };
 }

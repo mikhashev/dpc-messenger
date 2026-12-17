@@ -370,9 +370,20 @@ def lines_from_segments(segments: Any) -> List[dict]:
 def _filter_plain_lines(lines: List[dict], report: Dict[str, Any]) -> Dict[str, Any]:
     """The text rules on lines that carry no times (a text-only provider), in place; every
     line gone keeps them all, as for timed ones. Returns the report with the count."""
-    kept = [line for line in lines if not lyrics_filter.is_hallucination_text(line["text"])]
+    kept: List[dict] = []
+    trimmed = 0
+    for line in lines:
+        if not lyrics_filter.is_hallucination_text(line["text"]):
+            kept.append(line)
+        elif lyrics_filter.drop_reason({"text": line["text"]}) == "phrase":
+            # A credit appended to sung words: the words before it stay.
+            before = lyrics_filter.trim_credit_text(line["text"])
+            if before is not None and not lyrics_filter.is_hallucination_text(before):
+                kept.append({**line, "text": before})
+                trimmed += 1
     if kept:
-        report = {**report, "dropped": report["dropped"] + len(lines) - len(kept)}
+        report = {**report, "dropped": report["dropped"] + len(lines) - len(kept),
+                  "trimmed": report.get("trimmed", 0) + trimmed}
         lines[:] = kept
     elif lines:
         report = {**report, "kept_raw": True}
@@ -401,7 +412,7 @@ def transcript_lyrics(track_hash: str, result: Any) -> Tuple[dict, Dict[str, Any
     model = str(result["model"]) if result.get("model") else None
     stored_filter = {"version": report["version"], "dropped": report["dropped"], "kept_raw": report["kept_raw"],
                      "split_by_words": report["split_by_words"], "split_proportional": report["split_proportional"],
-                     "words": report["words"]}
+                     "words": report["words"], "trimmed": report.get("trimmed", 0)}
     if report.get("words_unavailable"):
         # The model refused word timestamps and the provider fell back to segments: the lines' times
         # are the segments', not the words'. Stored only when true.

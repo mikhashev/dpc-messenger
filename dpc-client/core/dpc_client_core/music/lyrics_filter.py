@@ -4,7 +4,8 @@ Whisper on a song invents text over music without voice (subtitle credits, "than
 watching", note symbols), loops a phrase, and returns one segment for several sung lines.
 `clean_transcript` takes the provider's result and gives back the same shape with
 
-1. **hallucinations dropped** (`drop_reason`), and
+1. **hallucinations dropped** (`drop_reason`); a subtitle credit Whisper appended to sung words is
+   cut off instead (`trim_credit`, version 3) and the sung words stay; and
 2. **long segments split** (`split_segment`), at word timestamps when the backend gave them,
    proportionally to the characters when it did not.
 
@@ -28,7 +29,7 @@ import re
 import zlib
 from typing import Any, Dict, List, Optional, Tuple
 
-FILTER_VERSION = 2
+FILTER_VERSION = 3
 
 # -- thresholds ------------------------------------------------------------------------------
 # Whisper's own rule for "this segment is silence": probably no speech AND an unconfident decode.
@@ -61,6 +62,11 @@ REPEAT_SEGMENT_RUN = 4
 # it; the code's own MAX_LINE_CHARS / MAX_LINE_S (80 / 7, about 11) is the density it expects of one
 # displayed line, and 30 is about 2.6 times that, chosen so an honest fast verse is not caught.
 MAX_SUNG_CHARS_PER_S = 30.0
+# A credit Whisper appended to sung words is cut and the words before it stay (`trim_credit`) only when
+# at least this many words stand before it: a credit can carry its names first ("Editor Ivan Petrov,
+# subtitles by Anna", three words), while the sung part seen before a credit held ten or more
+# (a Russian rock track, 2026-12-16). Fewer words go with the credit, as before version 3.
+MIN_WORDS_BEFORE_CREDIT = 4
 # How many dropped lines the report lists (for the UI's "what was filtered"); the count is complete.
 MAX_REPORTED_DROPS = 20
 MAX_REPORTED_TEXT = 160
@@ -193,6 +199,69 @@ def drop_reason(segment: Dict[str, Any]) -> Optional[str]:
     if repeats >= REPEAT_NGRAM_RUN and coverage >= REPEAT_NGRAM_COVERAGE:
         return "loop"
     return None
+
+
+def _credit_start(chunks: List[str]) -> Optional[int]:
+    """The index of the chunk (a word or a whitespace-separated piece) in which the first CREDIT
+    phrase begins, or None. The phrases are whole-token sequences of the normalised stream, as in
+    `drop_reason`; a chunk that holds the credit's first token is the cut, whole."""
+    tokens: List[str] = []
+    owner: List[int] = []
+    for i, chunk in enumerate(chunks):
+        for token in normalise(chunk).split():
+            tokens.append(token)
+            owner.append(i)
+    best: Optional[int] = None
+    for phrase in CREDIT_PHRASES:
+        want = phrase.split()
+        for at in range(len(tokens) - len(want) + 1):
+            if tokens[at:at + len(want)] == want:
+                if best is None or owner[at] < best:
+                    best = owner[at]
+                break
+    return best
+
+
+def trim_credit_text(text: str) -> Optional[str]:
+    """What stands before the first CREDIT phrase of `text` (original spelling), or None when fewer
+    than `MIN_WORDS_BEFORE_CREDIT` words stand before it or there is no credit. Whisper appends the credit to the end of a
+    segment that also holds sung words; the words before it are real."""
+    chunks = _clean_text(text).split()
+    cut = _credit_start(chunks)
+    if cut is None:
+        return None
+    kept = " ".join(chunks[:cut])
+    return kept if len(normalise(kept).split()) >= MIN_WORDS_BEFORE_CREDIT else None
+
+
+def trim_credit(segment: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """A copy of `segment` holding only what comes BEFORE the first CREDIT phrase (stock phrases
+    are not touched), or None when fewer than `MIN_WORDS_BEFORE_CREDIT` words are left or there is no
+    credit phrase. What
+    stands after the credit goes with it.
+
+    With the segment's own usable `words` the copy ends at the last kept word's `end` and keeps
+    those words. Without word times the text is cut at the chunk that holds the credit's first
+    token and `end` is an APPROXIMATION: start + (end - start) * the kept share of the characters
+    (the times are left alone when either is not finite)."""
+    words = _usable_words(segment.get("words"))
+    if words:
+        cut = _credit_start([w["word"] for w in words])
+        if cut is not None:
+            kept = words[:cut]
+            if len(normalise(" ".join(w["word"] for w in kept)).split()) < MIN_WORDS_BEFORE_CREDIT:
+                return None
+            return dict(segment, end=kept[-1]["end"], text=" ".join(w["word"] for w in kept), words=kept)
+    full = _clean_text(segment.get("text"))
+    kept_text = trim_credit_text(full)
+    if kept_text is None:
+        return None
+    out = {k: v for k, v in segment.items() if k != "words"}
+    out["text"] = kept_text
+    start, end = _number(segment.get("start")), _number(segment.get("end"))
+    if start is not None and end is not None and end >= start and full:
+        out["end"] = start + (end - start) * len(kept_text) / len(full)
+    return out
 
 
 def is_hallucination_text(text: str) -> bool:
@@ -403,13 +472,15 @@ def clean_transcript(result: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     `split_proportional` (counts of segments cut), `words` (whether word times were there),
     `words_unavailable` (the provider tried for word times and the model refused; only then),
     `dropped_lines` (up to `MAX_REPORTED_DROPS` of the dropped segments as `{start, text, reason}`,
-    for a "what was filtered" view; `dropped` is the full count)."""
+    for a "what was filtered" view; `dropped` is the full count), `trimmed` (segments whose sung words
+    were kept and a subtitle credit appended to them was cut, `trim_credit`; not in `dropped`) and
+    `trimmed_lines` (up to `MAX_REPORTED_DROPS` as `{start, text, reason}`, `text` the removed part)."""
     segments = [dict(s) for s in (result.get("segments") or []) if isinstance(s, dict)]
     words = _usable_words(result.get("words"))
     if not segments and words:
         segments = segments_from_words(words)
     report: Dict[str, Any] = {"version": FILTER_VERSION, "ran": True, "dropped": 0, "dropped_reasons": {},
-                              "kept_raw": False, "split_by_words": 0, "split_proportional": 0,
+                              "trimmed": 0, "kept_raw": False, "split_by_words": 0, "split_proportional": 0,
                               "words": bool(words) or any(s.get("words") for s in segments)}
     if result.get("words_unavailable"):
         report["words_unavailable"] = True
@@ -420,10 +491,19 @@ def clean_transcript(result: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     kept: List[Dict[str, Any]] = []
     reasons: Dict[str, int] = {}
     dropped: List[Tuple[Dict[str, Any], str]] = []
+    trimmed: List[Dict[str, Any]] = []
     for seg in segments:
         reason = drop_reason(seg)
         if reason is None:
             kept.append(seg)
+        elif reason == "phrase" and (cut := trim_credit(seg)) is not None and drop_reason(cut) is None:
+            kept.append(cut)
+            removed = _clean_text(seg.get("text"))
+            kept_text = _clean_text(cut.get("text"))
+            trimmed.append({"start": _number(seg.get("start")),
+                            "text": (removed[len(kept_text):].strip() if removed.startswith(kept_text) else removed
+                                     )[:MAX_REPORTED_TEXT],
+                            "reason": "phrase"})
         else:
             reasons[reason] = reasons.get(reason, 0) + 1
             dropped.append((seg, reason))
@@ -434,6 +514,9 @@ def clean_transcript(result: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
         report["kept_raw"] = True
         reasons = {}
         dropped = []
+        trimmed = []
+    report["trimmed"] = len(trimmed)
+    report["trimmed_lines"] = trimmed[:MAX_REPORTED_DROPS]
     report["dropped"] = sum(reasons.values())
     report["dropped_reasons"] = reasons
     report["dropped_lines"] = [
@@ -459,7 +542,7 @@ def clean_transcript(result: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     cleaned = dict(result)
     cleaned["segments"] = [{"start": p["start"], "end": p["end"], "text": p["text"]} for p in out]
     cleaned.pop("words", None)
-    if report["dropped"]:
+    if report["dropped"] or report["trimmed"]:
         cleaned["text"] = " ".join(p["text"] for p in out)
     return cleaned, report
 

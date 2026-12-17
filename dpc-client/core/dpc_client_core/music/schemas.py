@@ -274,7 +274,7 @@ _LRCLIB_KEYS = {"id", "artist_name", "track_name", "album_name", "duration", "sy
 _TRANSCRIPTION_KEYS = {"provider", "model"}
 # The clean-up that ran on it (music/lyrics_filter.py), optional so older records load.
 _TRANSCRIPTION_FILTER_KEYS = {"version", "dropped", "kept_raw", "split_by_words", "split_proportional", "words"}
-_TRANSCRIPTION_FILTER_OPTIONAL = {"words_unavailable"}
+_TRANSCRIPTION_FILTER_OPTIONAL = {"words_unavailable", "trimmed"}  # trimmed: filter version 3
 
 
 def validate_lyrics(lyrics: Any) -> None:
@@ -337,6 +337,8 @@ def validate_lyrics(lyrics: Any) -> None:
             _expect(s, all(_is_int(flt[k]) for k in ("version", "dropped", "split_by_words", "split_proportional"))
                     and isinstance(flt["kept_raw"], bool) and isinstance(flt["words"], bool),
                     "'transcription.filter' counts must be integers and 'kept_raw', 'words' booleans")
+            if "trimmed" in flt:
+                _expect(s, _is_int(flt["trimmed"]), "'transcription.filter.trimmed' must be an integer")
             if "words_unavailable" in flt:
                 _expect(s, flt["words_unavailable"] is True,
                         "'transcription.filter.words_unavailable' must be true when present")

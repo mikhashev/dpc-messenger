@@ -131,7 +131,7 @@ def test_the_stored_lyrics_say_the_filter_ran_with_its_version():
     assert [line["text"] for line in record["lines"]] == [REAL_EN["text"]]
     assert record["transcription"]["filter"] == {
         "version": lf.FILTER_VERSION, "dropped": 1, "kept_raw": False, "split_by_words": 0,
-        "split_proportional": 0, "words": False}
+        "split_proportional": 0, "words": False, "trimmed": 0}
     assert info["filter"]["dropped_reasons"] == {"phrase": 1}
     schemas.validate_lyrics(record)
 

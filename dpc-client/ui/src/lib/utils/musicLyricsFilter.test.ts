@@ -46,6 +46,29 @@ describe('filterNote', () => {
         expect(note?.facts.join(' ')).toContain('2 long segments were split in proportion to its text: those times are approximate');
     });
 
+    it('says a credit was cut when that is all the filter did', () => {
+        const note = filterNote({ ...base, trimmed: 3, trimmed_lines: [{ start: 95, text: 'Subtitles by X', reason: 'phrase' }] });
+        expect(note?.summary).toBe('Cut 3 credit phrases');
+        expect(note?.facts[0]).toBe('3 credit phrases were cut from the end of sung lines; the sung words were kept.');
+        expect(note?.lines).toEqual([{ time: '1:35', text: 'Subtitles by X', reason: 'credit phrase cut' }]);
+        expect(note?.more).toBe(2);
+        expect(filterNote({ ...base, trimmed: 1 })?.summary).toBe('Cut 1 credit phrase');
+    });
+
+    it('names both the dropped lines and the cut phrases, and counts what neither list shows', () => {
+        const note = filterNote({
+            ...base,
+            dropped: 2,
+            dropped_reasons: { phrase: 2 },
+            dropped_lines: [{ start: 10, text: 'Subtitles by Y', reason: 'phrase' }],
+            trimmed: 3,
+            trimmed_lines: [{ start: 20, text: 'Subtitles by X', reason: 'phrase' }],
+        });
+        expect(note?.summary).toBe('Filtered 2 lines, cut 3 phrases');
+        expect(note?.lines.map((l) => l.reason)).toEqual(['credit or sign-off phrase', 'credit phrase cut']);
+        expect(note?.more).toBe(1 + 2);
+    });
+
     it('always says where the unfiltered transcript is when it says anything', () => {
         expect(filterNote({ ...base, dropped: 1 })?.facts.at(-1)).toContain('kept beside the lyrics file');
     });

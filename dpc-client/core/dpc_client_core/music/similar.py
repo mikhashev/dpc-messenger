@@ -1358,7 +1358,8 @@ def _finite(value: Any) -> Optional[float]:
 def heard_words(result: Mapping[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
     """The words Whisper heard (`result` as DPC's local Whisper answers with word times), each `{word, start}` in
     `words_of`' form (one heard token may give two), without those inside a segment `lyrics_filter.drop_reason`
-    drops (subtitle credits, sign-offs, loops); and how many segments were dropped."""
+    drops (subtitle credits, sign-offs, loops) and, in a segment with sung words before an appended credit, without the
+    credit's words (`lyrics_filter.trim_credit`); and how many segments were dropped whole."""
     raw: List[Dict[str, Any]] = []
     for w in result.get("words") or []:
         if not isinstance(w, Mapping):
@@ -1372,11 +1373,21 @@ def heard_words(result: Mapping[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
     if not segments and raw:
         segments = lyrics_filter.segments_from_words(raw)
     spans: List[Tuple[float, float]] = []
+    dropped = 0
     for seg in segments:
         a, b = _finite(seg.get("start")), _finite(seg.get("end"))
-        if a is not None and lyrics_filter.drop_reason(dict(seg)) is not None:
+        reason = lyrics_filter.drop_reason(dict(seg))
+        if reason is None:
+            continue
+        cut = lyrics_filter.trim_credit(dict(seg)) if reason == "phrase" else None
+        trimmed_end = _finite(cut.get("end")) if cut is not None and lyrics_filter.drop_reason(cut) is None else None
+        if trimmed_end is not None and a is not None:
+            # A credit appended to sung words: only the words from the credit on go.
+            spans.append((trimmed_end, (b if b is not None and b > a else a) + 0.05))
+            continue
+        dropped += 1
+        if a is not None:
             spans.append((a - 0.05, (b if b is not None and b > a else a) + 0.05))
-    dropped = sum(1 for seg in segments if lyrics_filter.drop_reason(dict(seg)) is not None)
     out: List[Dict[str, Any]] = []
     for w in raw:
         if any(a <= w["start"] < b for a, b in spans):
