@@ -1993,4 +1993,28 @@ the job's lyrics in no recognisable language; the missing score was not the caus
   are shown best first (`qc.ranking_state_for`), whatever the judge setting.
 - Whisper runs inside the job's own use of the card: the engine is stopped with the grant kept
   and Whisper is granted beside it, as for the auto-align of a vocal take (`runner.py`, step 12).
-- **Not verified live:** the build was tested with fakes for Whisper and the engine only.
+- **Seen live 2026-12-17:** one job on yue2.cpp build-ec23c8f (a 30 s sung section, two takes): six
+  section lines went first, both takes were cut at 30.0 s on the lyrics' first line, the takes heard
+  93% and 87% of the lyrics' words and were ranked so; the owner listened and approved them.
+
+## Amendment 2026-12-17 — The person chooses each engine's model and precision
+
+Mike's call (DPC Project team chat 487, 489, 490). A person may install any model and any
+quantisation an engine supports and their hardware can run; on a machine that allows it, the
+maximum quality. A precision fixed in code is not acceptable: the choice is free.
+
+- **The choice is per engine, not a file name in code.** Today the YuE2 backbone and ACE-Step's LM
+  and DiT are found only as their Q8_0 files (`music/yue2.py` `BACKBONE_FILES`, `music/acestep.py`),
+  and the model fetcher pins those files alone. Each engine gets a setting naming its model and
+  precision, mirrored in `config.ini` `[music]` and in the player's engine settings, and the
+  fetcher pins every variant it offers (repository, revision, sha256, size), as the amendment of
+  2026-12-12 pins one.
+- **The person sees what fits.** The choice lists each variant with its size on disk and its
+  expected peak VRAM, and says when a variant is larger than the card; DPC does not choose a
+  lower precision on the person's behalf.
+- **Downloads stay the person's**: each variant comes through the consent dialog with its
+  licence, as before.
+- **On the owner's node** the full-precision files (BF16 or F16 where the engine offers them) are
+  the target, and engine comparisons are made at full precision.
+- Backlog: YUE2-RUNS-ONLY-ITS-Q8-0-BACKBONE-AND-NOBODY-HAS-HEARD-BF16-AGAINST-IT and
+  A-MUSIC-ENGINE-LOADS-ONLY-THE-PRECISION-ITS-CODE-NAMES-SO-THE-PERSON-CANNOT-CHOOSE-ANOTHER.
