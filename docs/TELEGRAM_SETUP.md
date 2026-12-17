@@ -397,5 +397,5 @@ Potential features for future versions:
 For issues or questions:
 1. Check logs: `~/.dpc/logs/dpc-client.log`
 2. Verify configuration in `~/.dpc/config.ini`
-3. Check [GitHub Issues](https://github.com/your-repo/issues)
+3. Check [GitHub Issues](https://github.com/mikhashev/dpc-messenger/issues)
 4. Review [ARCHITECTURE.md](ARCHITECTURE.md) for architecture details
