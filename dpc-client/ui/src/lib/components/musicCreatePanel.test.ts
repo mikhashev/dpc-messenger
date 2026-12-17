@@ -105,8 +105,10 @@ describe('the form picks the engine, YuE2 by default, and Start / Stop act on it
     });
 
     it('the engine line and its buttons follow the selected engine', () => {
-        expect(create).toContain('startEngine(selectedEngine,');
-        expect(create).toContain('stopEngine(selectedEngine)');
+        // ACE Music runs on the audio.cpp server, so its buttons act on audio.cpp's engine (ADR-058).
+        expect(create).toContain("selectedEngine === 'acemusic' && caps?.engines?.acemusic?.available ? 'audiocpp' : selectedEngine");
+        expect(create).toContain('startEngine(liveEngineKey,');
+        expect(create).toContain('stopEngine(liveEngineKey)');
         expect(create).toContain('fromTextSupport(caps, selectedEngine)');
         expect(core).toContain("callMusic(sendCommand, 'start_music_engine', payload)");
         expect(core).toContain("callMusic(sendCommand, 'stop_music_engine', engine ? { engine } : {})");
