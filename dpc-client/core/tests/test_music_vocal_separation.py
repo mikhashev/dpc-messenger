@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import io
 import json
+import os
 import sys
 import types
 import wave
@@ -264,6 +265,7 @@ def test_provenance_and_lineage(tmp_path: Path):
 async def test_vocal_separator_lease_cpu_bypass_and_process(tmp_path: Path):
     py = tmp_path / "venv_py"
     py.write_text("#!/bin/sh\n", encoding="utf-8")
+    py.chmod(0o755)  # the installed check wants an executable on Linux and macOS (CI is Linux)
     models = tmp_path / "models"
     models.mkdir()
     (models / vs.MODEL_FILENAME).write_bytes(b"weights")
@@ -535,6 +537,7 @@ async def test_vocal_separator_cancel_and_commands_wiring(tmp_path: Path, monkey
     home = tmp_path / "dpc"
     py = tmp_path / "venv_py"
     py.write_text("#!/bin/sh\n", encoding="utf-8")
+    py.chmod(0o755)  # the installed check wants an executable on Linux and macOS (CI is Linux)
     models = tmp_path / "models"
     models.mkdir()
     (models / vs.MODEL_FILENAME).write_bytes(b"weights")
@@ -642,3 +645,17 @@ async def test_vocal_separator_cancel_and_commands_wiring(tmp_path: Path, monkey
     finally:
         await svc.stop_music_library()
 
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no executable bit to test")
+def test_a_venv_python_that_is_not_executable_is_reported_not_installed(tmp_path: Path):
+    py = tmp_path / "venv_py"
+    py.write_text("#!/bin/sh\n", encoding="utf-8")
+    py.chmod(0o644)
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / vs.MODEL_FILENAME).write_bytes(b"weights")
+    sep = vs.VocalSeparator(vs.VocalSeparatorConfig(py, models, device="cpu", log_path=tmp_path / "vs.log"), tmp_path)
+    assert "is not executable" in (sep.installed_problem() or "")
+    py.chmod(0o755)
+    assert "is not executable" not in (sep.installed_problem() or "")
