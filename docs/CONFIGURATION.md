@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 188 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 189 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -1009,13 +1009,14 @@ An empty default means the key is written blank and the feature stays off until 
 | `audiocpp_binary` | *(empty)* | The audio.cpp server (audiocpp_server) DPC starts (ADR-058), a build with the native model manager. Empty = <DPC home>/engines/audio.cpp/v0.9.8-mr3-acemusic/audiocpp_server(.exe); another path is logged as an override |
 | `audiocpp_port` | `9993` | The loopback port of the audio.cpp server (always 127.0.0.1). 0 = a free port at each start |
 | `audiocpp_idle_stop_s` | `300` | Stop the audio.cpp server after this many idle seconds; letting go of the card unloads its model earlier. 0 = as soon as a job ends |
+| `audiocpp_models_dir` | *(empty)* | The audio.cpp model packages folder, one folder per package (the server's models_root). Empty = <DPC home>/models/audio-cpp. Vocal separation runs on audio.cpp when Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf is in it, else on the Python venv (vocal_separator_*) |
 | `agent_queue_max` | `2` | An agent's music jobs queued or running at once, read at every propose |
 | `turn_jobs_max` | `1` | An agent's music jobs per turn, read at every propose |
 | `describe_alias` | `auto` | The provider that describes a same-style song's source (auto = music_flamingo when loaded; none = off) |
 | `export_dir` | *(empty)* | The MP3/Opus export root. Empty = <DPC home>/exports/music; an absolute path, never a filesystem root |
 | `vocal_separator_python` | *(empty)* | The Python executable inside the isolated vocal-separator venv. Empty = <DPC home>/engines/vocal-separator/.venv/(Scripts/python.exe\|bin/python) |
 | `vocal_separator_models_dir` | *(empty)* | The Mel-Band RoFormer checkpoint folder. Empty = <DPC home>/models/music/vocal-separator |
-| `vocal_separator_device` | `auto` | Vocal separation device: auto, cuda, mps, or cpu (cpu skips GPU card lease) |
+| `vocal_separator_device` | `auto` | Vocal separation device of the Python venv: auto, cuda, mps, or cpu (cpu skips GPU card lease). Not used when audio.cpp runs it (on the card) |
 
 #### `[oauth]`
 

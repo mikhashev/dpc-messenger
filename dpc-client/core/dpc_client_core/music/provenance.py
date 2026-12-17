@@ -149,8 +149,10 @@ NON_COMMERCIAL_LICENCES = frozenset({"cc-by-nc-4.0", "cc-by-nc-sa-4.0"})
 # the stock YuE2 backbone is m-a-p/YuE2-3B, cc-by-nc-4.0 (yue2-cpp/BUILD.md "Official weights"), the RS-TW
 # backbone is Ruach Studio's finetune, CC BY-NC-SA 4.0 (yue2-cpp/trial.md), the instrumental adapter
 # `ar_lora_inst_v3abc` is CC BY-NC 4.0 (its README, ADR-051 D17; `yue2.py`). Nothing else has a source here:
-# the VAE and the Ruach voice adapters are `unknown`.
-_ENGINE_CODE_LICENCE = {"acestep.cpp": "mit", "yue2.cpp": "mit", "audio-separator": "mit"}
+# the VAE and the Ruach voice adapters are `unknown`. audio.cpp's code is Apache-2.0 (its LICENSE, ADR-058); the
+# weights it runs keep their own licences, which the record's `models` carry (`licence`, from audio.cpp's
+# docs/model_licenses.md: Mel-Band RoFormer MIT).
+_ENGINE_CODE_LICENCE = {"acestep.cpp": "mit", "yue2.cpp": "mit", "audio-separator": "mit", "audio.cpp": "apache-2.0"}
 _ACESTEP_WEIGHTS_LICENCE = "mit"
 _YUE2_BACKBONE_LICENCE = {"stock": "cc-by-nc-4.0", "rs-tw": "cc-by-nc-sa-4.0"}
 INSTRUMENTAL_ADAPTER_NAME = "YuE2-instrumental-cot-full-loras"
@@ -167,10 +169,13 @@ def _adapter_licence(adapter: Mapping[str, Any]) -> str:
     return LICENCE_UNKNOWN
 
 
-def licence_record(engine: str, *, backbone: Optional[str] = None, adapters: Any = ()) -> Dict[str, Any]:
+def licence_record(engine: str, *, backbone: Optional[str] = None, adapters: Any = (),
+                   models: Any = None) -> Dict[str, Any]:
     """The take's `licence` (module docstring): `{key, non_commercial, components}` for what it was made
     with. `engine` is the record's engine id; `backbone` and `adapters` (the record's adapter list, each
-    `{name, source: {file}}`) apply to yue2.cpp. An engine this module does not know is `unknown`."""
+    `{name, source: {file}}`) apply to yue2.cpp; `models` (the identity's `models`, role to `{file,
+    licence}`) to audio.cpp, whose weights each carry their own. An engine this module does not know, or
+    a model without a licence, is `unknown`."""
     parts: List[Dict[str, str]] = [
         {"role": "engine", "name": engine, "licence": _ENGINE_CODE_LICENCE.get(engine, LICENCE_UNKNOWN)}]
     if engine == "acestep.cpp":
@@ -188,6 +193,12 @@ def licence_record(engine: str, *, backbone: Optional[str] = None, adapters: Any
             "name": "Mel-Band RoFormer (KimberleyJSN/melbandroformer)",
             "licence": "mit",
         })
+    elif engine == "audio.cpp" and isinstance(models, Mapping) and models:
+        for role, m in models.items():
+            m = m if isinstance(m, Mapping) else {}
+            lic = m.get("licence")
+            parts.append({"role": "weights", "name": f"{m.get('name') or role} ({m.get('file') or 'no file'})",
+                          "licence": lic if isinstance(lic, str) and _LICENCE_KEY_RE.match(lic) else LICENCE_UNKNOWN})
     else:
         parts.append({"role": "weights", "name": f"{engine} models", "licence": LICENCE_UNKNOWN})
     keys = {p["licence"] for p in parts}
@@ -783,7 +794,7 @@ def build_vocal_separation_record(*, job_id: str, variant: int, stem: str, creat
                 device=device, payloads=payloads)
     _add_request_provenance(rec, requested_by, job_request)
     rec["licence"] = _with_parent_licence(
-        licence_record(engine),
+        licence_record(engine, models=identity.get("models")),
         parent.get("licence_key"),
         parent_name="the separated track",
     )

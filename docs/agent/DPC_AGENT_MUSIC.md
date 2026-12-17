@@ -97,7 +97,7 @@ missing; do not propose a job for that engine (see "Errors").
 | `generate_similar` | A new song in the style of a library track | `track_id`, `caption`, `keep`, `lyrics_mode`; on `yue2` also `source_section`, `keep_from_source`, `section_words_first` (true by default: the words Whisper hears in the section are sung before the lyrics; each take is cut where the lyrics' first line begins and the takes are ranked by how many of their words are heard) |
 | `cover` | Same melody, new arrangement | `track_id`, `caption` (the target style, required), `lyrics_mode` |
 | `generate_from_lyrics` | A new song from a track's lyrics | `track_id`, `caption` |
-| `separate_vocals` | Vocal and accompaniment FLAC stems of a local track | `track_id` (required, local library track id; no `variants`) |
+| `separate_vocals` | Vocal and accompaniment FLAC stems of a local track (Mel-Band RoFormer on audio.cpp when its package is installed, else on the Python venv; `music_capabilities` names which, `separate_vocals.engine`) | `track_id` (required, local library track id; no `variants`) |
 
 Limits worth knowing before you ask:
 
@@ -380,14 +380,18 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   programs are still built by hand. DPC starts and stops them. You cannot install either. Paths:
   [CONFIGURATION.md `[music]`](../CONFIGURATION.md#music). On Linux and macOS acestep.cpp has no
   recipe yet and reports `not_installed`.
-- **No job runs on audio.cpp yet.** DPC starts, watches and stops the audio.cpp server
-  (`audiocpp_server`, [ADR-058](../decisions/058-dpcs-audio-models-run-on-one-engine-audio-cpp.md))
+- **Only vocal separation runs on audio.cpp so far.** DPC starts, watches and stops the audio.cpp
+  server (`audiocpp_server`, [ADR-058](../decisions/058-dpcs-audio-models-run-on-one-engine-audio-cpp.md))
   like the other music engines: it shows in the engine status as `audiocpp`, holds the card as
-  `music:audiocpp`, keeps one model loaded, and unloads it when it lets go of the card. No job type
-  names it; vocal separation, ACE Music, YuE2 and speech to text move to it in later steps. Its keys
-  are `audiocpp_binary`, `audiocpp_port` (9993) and `audiocpp_idle_stop_s`
+  `music:audiocpp`, keeps one model loaded, and unloads it when it lets go of the card. A
+  `separate_vocals` job runs on it when the server binary and the Mel-Band RoFormer package
+  (`Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf` in `audiocpp_models_dir`) are both there,
+  always on the card (`vocal_separator_device` does not apply); otherwise it runs on the Python venv
+  as before, and the capability's reason says why. No song job names audio.cpp yet; ACE Music, YuE2
+  and speech to text move to it in later steps. Its keys are `audiocpp_binary`, `audiocpp_port`
+  (9993), `audiocpp_idle_stop_s` and `audiocpp_models_dir`
   ([CONFIGURATION.md `[music]`](../CONFIGURATION.md#music)); it takes WAV only at the model's own
-  rate, so DPC converts input with ffmpeg first.
+  rate, so DPC converts input with ffmpeg first (44.1 kHz stereo for the separator).
 - **Only YuE2 on peer nodes.** A `generate_from_text` job on `yue2` can run on another node's
   engine through `compute` (a `compute_sources` entry of `music_capabilities`,
   [ADR-054](../decisions/054-a-peer-runs-music-jobs-on-another-nodes-engines-through-a-remote-music-provider.md));

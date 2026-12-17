@@ -535,6 +535,11 @@
           <label class="field-label" for="ms-ac-idle">Idle stop (s)</label>
           <input id="ms-ac-idle" class="text-input num" type="number" min="0" step="1" bind:value={settingsDraft.audiocpp_idle_stop_s} />
         </div>
+        <div class="field">
+          <label class="field-label" for="ms-ac-models">audio.cpp model packages folder</label>
+          <input id="ms-ac-models" class="text-input" type="text" placeholder="(~/.dpc/models/audio-cpp)" bind:value={settingsDraft.audiocpp_models_dir} />
+          <span class="muted tiny">vocal separation runs here when Mel-Band-RoFormer-GGUF is in it</span>
+        </div>
       </div>
       <div class="form-row">
         <div class="field">
@@ -552,7 +557,7 @@
               <option value={d}>{d}</option>
             {/each}
           </select>
-          <span class="muted tiny">cpu skips GPU card lease</span>
+          <span class="muted tiny">cpu skips GPU card lease; not used when audio.cpp separates</span>
         </div>
       </div>
       {#if vsInstallOffer?.kind === 'model_files'}

@@ -3,8 +3,10 @@ DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE).
 
 audio.cpp (github.com/0xShug0/audio.cpp) is the one engine DPC's audio models move to. This module
 is its supervisor and its calls: one long-lived `audiocpp_server` child per backend, on loopback,
-under the card lease `music:audiocpp`, holding at most one model (`max_loaded_models` 1). No music
-job runs on it yet; later slices move vocal separation, ACE Music, YuE2 and speech to text here.
+under the card lease `music:audiocpp`, holding at most one model (`max_loaded_models` 1). Vocal
+separation (`separate_vocals`) runs on it when the Mel-Band RoFormer package is in its models folder
+(`vocal_separation_problem`; the runner falls back to the Python venv otherwise); later slices move
+ACE Music, YuE2 and speech to text here.
 
 **What is shared.** The child, its log file, the process registry, the stop (CTRL_BREAK_EVENT on
 Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` and the card lease are
@@ -36,6 +38,9 @@ Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` an
   once as an override.
 - `audiocpp_port`: the loopback port, default 9993. 0 picks a free port at each start.
 - `audiocpp_idle_stop_s`: stop the server after this many idle seconds (default 300).
+- `audiocpp_models_dir`: the folder of audio.cpp's model packages, one folder per package as the
+  packages are published (`Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf`). Empty means
+  `<DPC home>/models/audio-cpp`. It is the server's `models_root` too.
 
 **Input audio** (ADR-058 Consequences): the release builds take WAV only, at the model's own rate.
 `decode_to_wav` converts any input with ffmpeg before a call, and `run_task` uses it when it is
@@ -97,6 +102,24 @@ DECODE_TIMEOUT_S = 600.0
 # A named output becomes `<id>.wav`: only plain names, never a path.
 _PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
+# Mel-Band RoFormer, the vocal separator (audio.cpp docs/audio_tools.md "Mel-Band RoFormer": family
+# `mel_band_roformer`, task `sep`, offline, a 44.1 kHz WAV in; src/models/roformer/session.cpp names the
+# outputs `vocals` and, for a single-stem vocals package, `instrumental`, the mixture minus the vocals, at
+# the input's rate and channels). The package is the one on the owner's node on 2026-12-17 (only F16 is
+# there). Its weights are MIT, from mlx-community/mel-roformer-mlx (docs/model_licenses.md, the
+# `mel_band_roformer` row). VRAM: 1.75 GiB in the trial of 2026-12-17 (ADR-058 Rationale).
+MEL_BAND_ROFORMER_MODEL_ID = "mel_band_roformer"
+MEL_BAND_ROFORMER_FAMILY = "mel_band_roformer"
+MEL_BAND_ROFORMER_TASK = "sep"
+MEL_BAND_ROFORMER_PACKAGE = Path("Mel-Band-RoFormer-GGUF") / "mel-band-roformer-f16.gguf"
+MEL_BAND_ROFORMER_RATE = 44100
+MEL_BAND_ROFORMER_CHANNELS = 2
+MEL_BAND_ROFORMER_VOCALS = "vocals"
+MEL_BAND_ROFORMER_INSTRUMENTAL = "instrumental"
+MEL_BAND_ROFORMER_VRAM_MIB = 1792
+MEL_BAND_ROFORMER_LICENCE = "mit"
+MEL_BAND_ROFORMER_SOURCE_URL = "https://huggingface.co/mlx-community/mel-roformer-mlx"
+
 
 # -- settings ----------------------------------------------------------------------
 
@@ -129,7 +152,7 @@ def read_config(get: Callable[[str, str, str], Any], dpc_home: Path) -> AudioCpp
     s = SettingsReader(get)
     default = default_binary(home)
     binary = s.path("audiocpp_binary") or default
-    return AudioCppConfig(binary=binary, models_dir=default_models_dir(home),
+    return AudioCppConfig(binary=binary, models_dir=s.path("audiocpp_models_dir") or default_models_dir(home),
                           port=s.port("audiocpp_port", DEFAULT_PORT),
                           idle_stop_s=s.seconds("audiocpp_idle_stop_s", DEFAULT_IDLE_STOP_S),
                           log_path=home / "logs" / LOG_NAME,
@@ -257,11 +280,38 @@ class AudioCppServer(SupervisedEngine):
     def server_args(self) -> Dict[str, Any]:
         return {"max_loaded_models": MAX_LOADED_MODELS, "lazy_load": True, "idle_unload_ms": 0}
 
-    def identity(self, *, model_sha256: bool = True) -> Dict[str, Any]:
-        """The engine's identity for a record: binary and ggml libraries by name, size and sha256, no
-        paths. Blocking."""
-        return {"engine": ENGINE_ID, "version": self.version, "binaries": self._binaries_identity(),
-                "server_args": self.server_args(), "models": {}, **self.build_identity()}
+    def identity(self, *, model_sha256: bool = True,
+                 packages: Optional[Mapping[str, Path]] = None) -> Dict[str, Any]:
+        """The engine's identity for a record: binary and ggml libraries by name, size and sha256, the
+        build's git commit and backend as `/health` named them, and each package in `packages` (role to
+        path) by name, size and sha256 through the hash cache; no paths. Blocking."""
+        props = self._props if isinstance(self._props, dict) else {}
+        git, backend = props.get("git"), props.get("backend")
+        args = {**self.server_args(), **({"device": backend} if isinstance(backend, str) and backend else {})}
+        models = {role: self._file_identity(Path(path), with_sha=model_sha256)
+                  for role, path in (packages or {}).items()}
+        return {"engine": ENGINE_ID, "version": self.version, "commit": git if isinstance(git, str) and git else None,
+                "binaries": self._binaries_identity(), "server_args": args, "models": models,
+                **self.build_identity()}
+
+    # -- vocal separation (Mel-Band RoFormer) ----------------------------------------------
+
+    def package_path(self, package: Path) -> Path:
+        """A model package's file under `[music] audiocpp_models_dir`."""
+        return self.config.models_dir / package
+
+    def vocal_separation_problem(self) -> Optional[str]:
+        """Why vocal separation cannot run on audio.cpp, without paths (the capability report reaches
+        peers), or None when it can: the server binary and the Mel-Band RoFormer package are both here.
+        The runner and the capability report both ask this, so they agree on which engine runs it."""
+        if not self.alive():
+            self.reload_config()
+        if self.installed_problem():
+            return "audio.cpp is not installed"
+        if not self.package_path(MEL_BAND_ROFORMER_PACKAGE).is_file():
+            return (f"audio.cpp has no Mel-Band RoFormer package ({MEL_BAND_ROFORMER_PACKAGE.as_posix()} is not "
+                    "in [music] audiocpp_models_dir)")
+        return None
 
     def _end_child(self, proc: Any) -> None:
         super()._end_child(proc)

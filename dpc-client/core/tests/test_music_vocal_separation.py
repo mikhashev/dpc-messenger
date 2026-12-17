@@ -494,6 +494,8 @@ def test_agent_music_propose_separate_vocals_and_take_line(tmp_path: Path, monke
                     "source_duration_s": 10.0,
                 },
             }
+        if cmd == "get_music_capabilities":  # no audio.cpp: the venv's device decides
+            return {"status": "ok", "capabilities": {"job_types": {"separate_vocals": {"engine": "vocal_separator"}}}}
         if cmd == "get_music_settings":
             return {"status": "ok", "vocal_separator_device": "cpu"}
         if cmd == "propose_music_job":

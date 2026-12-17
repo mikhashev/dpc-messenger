@@ -564,13 +564,41 @@ class MusicCapabilities:
         probe = self._vocal_separator.status if hasattr(self._vocal_separator, "status") else self._vocal_separator
         return self._safe(probe, "vocal_separator")
 
-    def separate_vocals_status(self) -> Dict[str, str]:
+    def separation_on_audiocpp_problem(self) -> Optional[str]:
+        """Why `separate_vocals` cannot run on audio.cpp (ADR-058), or None when it runs there: the
+        engine's own answer (`AudioCppServer.vocal_separation_problem`), which the runner asks too."""
+        engine = self._engines.get(AUDIOCPP_KEY)
+        ask = getattr(engine, "vocal_separation_problem", None)
+        if not callable(ask):
+            return "audio.cpp is not set up in this DPC"
+        try:
+            return ask()
+        except Exception as exc:
+            logger.warning("music: asking audio.cpp whether it can separate vocals failed", exc_info=True)
+            return f"audio.cpp could not be asked ({type(exc).__name__})"
+
+    def separate_vocals_status(self) -> Dict[str, Any]:
+        """`{status, reason, engine, uses_card}`: audio.cpp runs it when it can (on the card, under its
+        lease `music:audiocpp`, so `[music] vocal_separator_device` does not apply); else the Python venv
+        runs it, and the reason says why audio.cpp does not; else it is unsupported, naming both."""
         if not self._ffmpeg():
-            return {"status": UNSUPPORTED, "reason": "ffmpeg is not installed"}
+            return {"status": UNSUPPORTED, "reason": "ffmpeg is not installed", "engine": None, "uses_card": False}
+        problem = self.separation_on_audiocpp_problem()
+        if problem is None:
+            return {"status": SUPPORTED, "engine": AUDIOCPP_KEY, "uses_card": True,
+                    "reason": "audio.cpp: Mel-Band RoFormer on the audio.cpp server, on the card "
+                              "([music] vocal_separator_device does not apply)"}
         st = self._vocal_separator_status()
         if not st.available:
-            return {"status": UNSUPPORTED, "reason": st.reason}
-        return {"status": SUPPORTED, "reason": f"{st.name}: {st.reason}"}
+            return {"status": UNSUPPORTED, "engine": None, "uses_card": False,
+                    "reason": f"{st.reason}; and {problem}"}
+        uses_gpu = getattr(self._vocal_separator, "uses_gpu", None)
+        try:
+            on_card = bool(uses_gpu()) if callable(uses_gpu) else True
+        except Exception:
+            on_card = True
+        return {"status": SUPPORTED, "engine": "vocal_separator", "uses_card": on_card,
+                "reason": f"Python venv ({problem}): {st.name}: {st.reason}"}
 
     def job_type_status(self, job_type: str, engine: Optional[EngineStatus] = None,
                         params: Optional[Mapping[str, Any]] = None, action: Optional[str] = None) -> Dict[str, str]:
@@ -794,8 +822,8 @@ class MusicCapabilities:
                 "licence": {"key": "mit", "non_commercial": False},
                 **vs_info,
             }
-        # audio.cpp (ADR-058): its state beside the song engines, no job type yet; `engines` keeps the two
-        # song engines a job can name.
+        # audio.cpp (ADR-058): its state beside the song engines; `engines` keeps the two song engines a job
+        # can name. `separate_vocals` runs on it when it can (`job_types.separate_vocals.engine`).
         audiocpp_entry: Optional[Dict[str, Any]] = None
         audiocpp = self._engines.get(AUDIOCPP_KEY)
         if audiocpp is not None:

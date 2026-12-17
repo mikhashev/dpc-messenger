@@ -453,8 +453,8 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### `separate_vocals`
 
 - **Met in:** code, screen, wire
-- **Meaning:** The Music Player job type that separates a local library track into two lossless FLAC takes (`stem` `"vocal"` and `"accompaniment"`) using Mel-Band RoFormer (`KimberleyJSN/melbandroformer`, MIT weights and `audio-separator` code) in an isolated one-shot Python subprocess under `CardLease` (`music:vocal_separator`) on GPU or without a lease when `vocal_separator_device = cpu`. Accepts no `variants` parameter; both stems carry `mp.provenance/1` with `edge_kind: "derive"` and can be kept independently in review.
-- **Defined in:** [music/vocal_separator.py](../dpc-client/core/dpc_client_core/music/vocal_separator.py), [music/job_schemas.py — `normalize_params_separate_vocals`](../dpc-client/core/dpc_client_core/music/job_schemas.py)
+- **Meaning:** The Music Player job type that separates a local library track into two lossless FLAC takes (`stem` `"vocal"` and `"accompaniment"`) using Mel-Band RoFormer (MIT weights). It runs on **audio.cpp** when its server binary and the package `Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf` (in `[music] audiocpp_models_dir`) are both there: family `mel_band_roformer`, task `sep`, the track converted to 44.1 kHz stereo WAV, the outputs `vocals` and `instrumental` becoming the two takes, under audio.cpp's lease `music:audiocpp` (always on the card). Otherwise it runs as before in an isolated one-shot Python subprocess (`KimberleyJSN/melbandroformer`, `audio-separator` code) under `CardLease` (`music:vocal_separator`) on GPU or without a lease when `vocal_separator_device = cpu`; the capability report's `engine` and reason say which and why. Accepts no `variants` parameter; both stems carry `mp.provenance/1` with `edge_kind: "derive"`, naming the engine that ran, and can be kept independently in review.
+- **Defined in:** [music/runner.py — `_run_separate_vocals`](../dpc-client/core/dpc_client_core/music/runner.py), [music/audiocpp.py — `vocal_separation_problem`](../dpc-client/core/dpc_client_core/music/audiocpp.py), [music/vocal_separator.py](../dpc-client/core/dpc_client_core/music/vocal_separator.py), [music/job_schemas.py — `normalize_params_separate_vocals`](../dpc-client/core/dpc_client_core/music/job_schemas.py)
 
 ### `vocal-separator-models`
 
@@ -1866,9 +1866,9 @@ line under each agent in the sidebar; the open chat shows no line of its own (Mi
 
 ### `audiocpp` / `audiocpp_server`
 
-- **Term note:** (`AudioCppServer`, card lease `music:audiocpp`, `[music] audiocpp_binary` / `audiocpp_port` / `audiocpp_idle_stop_s`, `music/audiocpp_server.json`, `audiocpp-server.log`)
+- **Term note:** (`AudioCppServer`, card lease `music:audiocpp`, `[music] audiocpp_binary` / `audiocpp_port` / `audiocpp_idle_stop_s` / `audiocpp_models_dir`, `music/audiocpp_server.json`, `audiocpp-server.log`)
 - **Met in:** code, screen, config
-- **Meaning:** The music engine key DPC gives **audio.cpp**'s server, and the server process (`audiocpp_server`) it supervises: one child on loopback under the card lease `music:audiocpp`, holding one model at a time; a model is loaded by path per call and a task run through `POST /v1/tasks/run`. When DPC lets go of the card it unloads the model and stops the child. Settings in `[music]`, as for `yue2_binary`: the binary path (empty = the pinned release folder; another path is logged once as an override), the port (0 = free port) and the idle stop. Mike's call on the names, team chat 571, 2026-12-17.
+- **Meaning:** The music engine key DPC gives **audio.cpp**'s server, and the server process (`audiocpp_server`) it supervises: one child on loopback under the card lease `music:audiocpp`, holding one model at a time; a model is loaded by path per call and a task run through `POST /v1/tasks/run`. When DPC lets go of the card it unloads the model and stops the child. Settings in `[music]`, as for `yue2_binary`: the binary path (empty = the pinned release folder; another path is logged once as an override), the port (0 = free port), the idle stop, and the model packages folder (`audiocpp_models_dir`, as `yue2_models_dir`; empty = `<DPC home>/models/audio-cpp`). Mike's call on the names, team chat 571, 2026-12-17. Runs `separate_vocals` since the second slice.
 - **Defined in:** [`audiocpp.py`](../dpc-client/core/dpc_client_core/music/audiocpp.py), [decisions/058](decisions/058-dpcs-audio-models-run-on-one-engine-audio-cpp.md#implementation-status)
 
 ### jobs not queued through DPC

@@ -161,6 +161,7 @@ from . import provenance as prov
 from . import region_edit as re_
 from . import similar as song_jobs
 from . import vocal_language
+from . import audiocpp as ac
 from . import vocal_separator as vs
 from .acestep import MODEL_FILES
 from .audio_tags import AlreadyTagged, TagError, flac_add_comments, flac_read_comments
@@ -794,6 +795,8 @@ class MusicJobRunner:
             if job is None or job.get("compute"):
                 return False
             if job.get("type") == js.SEPARATE_VOCALS:
+                if self._audiocpp_for_separation()[0] is not None:
+                    return True
                 return self._vocal_separator is not None and bool(self._vocal_separator.uses_gpu())
             return True
         if self.current_job_id is not None:
@@ -2057,18 +2060,36 @@ class MusicJobRunner:
             except OSError:
                 logger.warning("music: could not remove %s", spliced, exc_info=True)
 
-    # -- vocal separation (Mel-Band RoFormer, isolated worker) ---------------------------------
+    # -- vocal separation (Mel-Band RoFormer: audio.cpp, else the isolated Python worker) ----------
+
+    def _audiocpp_for_separation(self) -> Tuple[Optional[Any], str]:
+        """`(the audio.cpp engine, "")` when `separate_vocals` runs on it (ADR-058), else `(None, why not)`:
+        the engine's own answer (`AudioCppServer.vocal_separation_problem`), the one the capability report
+        gives. Blocking (a few `stat`s)."""
+        engine = self.engines.find(ac.KEY)
+        ask = getattr(engine, "vocal_separation_problem", None)
+        if engine is None or not callable(ask):
+            return None, "audio.cpp is not set up in this DPC"
+        problem = ask()
+        return (engine, "") if problem is None else (None, problem)
 
     async def _run_separate_vocals(self, job: dict) -> None:
+        """Two takes, the vocal and the accompaniment, from one library track. On audio.cpp when it can
+        run it (the binary and the Mel-Band RoFormer package are here), under its lease `music:audiocpp`;
+        else on the Python venv as before (its lease, its `device`), the reason logged. The venv path is
+        removed by THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM."""
         job_id, params = job["id"], job["params"]
         sep = self._vocal_separator
-        if sep is None:
-            await self._refuse(job_id, "vocal separator is not set up in this DPC")
-            return
-        problem = await asyncio.to_thread(sep.installed_problem)
-        if problem:
-            await self._refuse(job_id, problem)
-            return
+        audiocpp, not_on_audiocpp = await asyncio.to_thread(self._audiocpp_for_separation)
+        if audiocpp is None:
+            if sep is None:
+                await self._refuse(job_id, f"vocal separator is not set up in this DPC; and {not_on_audiocpp}")
+                return
+            problem = await asyncio.to_thread(sep.installed_problem)
+            if problem:
+                await self._refuse(job_id, f"{problem}; and {not_on_audiocpp}")
+                return
+            logger.info("music: separate_vocals job %s runs on the Python venv: %s", job_id, not_on_audiocpp)
 
         library = await self._library()
         try:
@@ -2099,11 +2120,21 @@ class MusicJobRunner:
                 return
 
         if not any(p["name"] == SEPARATION_PAYLOAD for p in job.get("payloads") or []):
-            payload_obj = {
-                "source_track_id": job["track_id"],
-                "model": vs.MODEL_FILENAME,
-                "device": sep.config.device,
-            }
+            if audiocpp is not None:
+                payload_obj = {
+                    "source_track_id": job["track_id"],
+                    "engine": ac.ENGINE_ID,
+                    "model": ac.MEL_BAND_ROFORMER_PACKAGE.name,
+                    "family": ac.MEL_BAND_ROFORMER_FAMILY,
+                    "task": ac.MEL_BAND_ROFORMER_TASK,
+                    "input": {"sample_rate": ac.MEL_BAND_ROFORMER_RATE, "channels": ac.MEL_BAND_ROFORMER_CHANNELS},
+                }
+            else:
+                payload_obj = {
+                    "source_track_id": job["track_id"],
+                    "model": vs.MODEL_FILENAME,
+                    "device": sep.config.device,
+                }
             payload_bytes = json.dumps(payload_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")
             await self._call(self.store.write_payload, job_id, SEPARATION_PAYLOAD, payload_bytes, endpoint=None)
             self._emit(await self._get(job_id))
@@ -2121,44 +2152,54 @@ class MusicJobRunner:
 
         out_dir = self.generated_root / job_id
         work_dir = out_dir / "stems.part"
-        shown = _CardWait(self, job_id, sep.card_lease) if sep.uses_gpu() else None
+        if audiocpp is not None:
+            # audio.cpp's lease, not the venv's: the server runs on the card whatever `vocal_separator_device` says.
+            lease, uses_card = audiocpp.card_lease, True
+        else:
+            lease, uses_card = sep.card_lease, sep.uses_gpu()
+        shown = _CardWait(self, job_id, lease) if uses_card else None
+        if audiocpp is not None:
+            use = audiocpp.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id), on_wait=shown,
+                                  expected_s=vs.EXPECTED_DURATION_S, vram_mib=ac.MEL_BAND_ROFORMER_VRAM_MIB)
+        else:
+            use = sep.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id), on_wait=shown,
+                             expected_s=vs.EXPECTED_DURATION_S)
         try:
-            async with sep.in_use(
-                f"music job {job_id}",
-                wait_s=None,
-                check=self._card_check(job_id),
-                on_wait=shown,
-                expected_s=vs.EXPECTED_DURATION_S,
-            ):
+            async with use:
                 if shown is not None:
                     await shown.settled()
                 if not await self._edit_start(job_id):
                     return
-                self.current_engine = vs.ENGINE_ID
+                self.current_engine = ac.KEY if audiocpp is not None else vs.ENGINE_ID
                 try:
                     await self._progress(job_id, 0.1)
-                    res = await sep.separate(Path(path), work_dir, check=lambda: self._check(job_id))
+                    if audiocpp is not None:
+                        vocal_wav, accompaniment_wav, identity = await self._separate_on_audiocpp(
+                            job_id, audiocpp, Path(path), work_dir)
+                    else:
+                        res = await sep.separate(Path(path), work_dir, check=lambda: self._check(job_id))
+                        vocal_wav, accompaniment_wav = res.vocal_wav, res.accompaniment_wav
+                        identity = {
+                            "engine": vs.ENGINE_ID,
+                            "version": res.engine_version,
+                            "server_args": {"device": res.device_used},
+                            "models": {
+                                "separator": {
+                                    "file": res.model_file,
+                                    "sha256": res.model_sha256,
+                                    "bytes": res.model_bytes,
+                                    "size_bytes": res.model_bytes,
+                                    "source_url": vs.MODEL_SOURCE_URL,
+                                    "licence_url": vs.MODEL_LICENCE_URL,
+                                    "licence": vs.MODEL_LICENCE,
+                                },
+                            },
+                            "build_note": "isolated Python venv (audio-separator + PyTorch), no C++ build.json",
+                        }
                     await self._progress(job_id, 0.7)
 
                     source_job = await self._get(job_id) or job
                     payloads = {p["name"]: p["sha256"] for p in source_job.get("payloads") or []}
-                    identity = {
-                        "engine": vs.ENGINE_ID,
-                        "version": res.engine_version,
-                        "server_args": {"device": res.device_used},
-                        "models": {
-                            "separator": {
-                                "file": res.model_file,
-                                "sha256": res.model_sha256,
-                                "bytes": res.model_bytes,
-                                "size_bytes": res.model_bytes,
-                                "source_url": vs.MODEL_SOURCE_URL,
-                                "licence_url": vs.MODEL_LICENCE_URL,
-                                "licence": vs.MODEL_LICENCE,
-                            },
-                        },
-                        "build_note": "isolated Python venv (audio-separator + PyTorch), no C++ build.json",
-                    }
                     base_title = " ".join(str(entry.get("title") or params.get("source_title") or "track").split())[:60]
                     src_dur = params.get("source_duration_s") or entry.get("duration_s")
                     slug = slug_of(f"{base_title}-stems")
@@ -2168,8 +2209,8 @@ class MusicJobRunner:
                         else None
                     )
                     stems = (
-                        (1, js.STEM_VOCAL, res.vocal_wav),
-                        (2, js.STEM_ACCOMPANIMENT, res.accompaniment_wav),
+                        (1, js.STEM_VOCAL, vocal_wav),
+                        (2, js.STEM_ACCOMPANIMENT, accompaniment_wav),
                     )
                     for variant, stem_name, wav_path in stems:
                         await self._check(job_id)
@@ -2228,7 +2269,7 @@ class MusicJobRunner:
                                 "synth_batch_size": None,
                                 "synth_batch_index": None,
                                 "payload": SEPARATION_PAYLOAD,
-                                "engine": vs.ENGINE_ID,
+                                "engine": identity["engine"],
                                 "duration_requested_s": src_dur,
                                 "stem": stem_name,
                             },
@@ -2258,8 +2299,58 @@ class MusicJobRunner:
         finally:
             if shown is not None:
                 await shown.settled()
+            if audiocpp is not None:
+                # A grant with nothing on the card (the job ended before the server came up) goes back; a running
+                # server keeps it until a contender's yield unloads and stops it (`AudioCppServer._yield_card`).
+                audiocpp.card_lease.release_when_empty("its job ended with no engine running", holds=audiocpp.alive)
             if work_dir.exists():
                 await asyncio.to_thread(shutil.rmtree, work_dir, True)
+
+    async def _separate_on_audiocpp(self, job_id: str, engine: Any, source: Path,
+                                    work_dir: Path) -> Tuple[Path, Path, Dict[str, Any]]:
+        """Mel-Band RoFormer on audio.cpp, inside the job's use of its lease: start the server (the other
+        music engines let go of the card first, `_start_engine`), load the package (family
+        `mel_band_roformer`, task `sep`), run it on the source converted to a 44.1 kHz stereo WAV (ADR-058:
+        WAV only, at the model's rate), and write the named outputs `vocals` and `instrumental` into
+        `work_dir`. `(vocals.wav, instrumental.wav, identity)`. The person's cancel is read while the run
+        waits; it drops the request (the server has no cancel for a run: it finishes and keeps the model
+        until a contender's yield unloads and stops it)."""
+        await self._start_engine(job_id, ac.KEY, engine)
+        package = engine.package_path(ac.MEL_BAND_ROFORMER_PACKAGE)
+        identity = await asyncio.to_thread(engine.identity, packages={"separator": package})
+        identity["models"]["separator"].update({
+            "name": "Mel-Band RoFormer", "size_bytes": identity["models"]["separator"].get("bytes"),
+            "source_url": ac.MEL_BAND_ROFORMER_SOURCE_URL, "licence": ac.MEL_BAND_ROFORMER_LICENCE})
+        await self._check(job_id)
+        await engine.load_model(ac.MEL_BAND_ROFORMER_MODEL_ID, package, family=ac.MEL_BAND_ROFORMER_FAMILY,
+                                task=ac.MEL_BAND_ROFORMER_TASK)
+        await self._check(job_id)
+        await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
+        run = asyncio.ensure_future(engine.run_task(
+            ac.MEL_BAND_ROFORMER_MODEL_ID, {}, source=source, rate=ac.MEL_BAND_ROFORMER_RATE,
+            channels=ac.MEL_BAND_ROFORMER_CHANNELS, named_dir=work_dir))
+        try:
+            while not run.done():
+                await asyncio.wait({run}, timeout=self.engine_poll_s)
+                if not run.done():
+                    await self._check(job_id)
+        except BaseException:
+            run.cancel()
+            with contextlib.suppress(BaseException):
+                await run
+            raise
+        result = run.result()
+        outputs = {str(item.get("id")): item for item in result.get("named_audio_outputs") or []
+                   if isinstance(item, dict)}
+        found = []
+        for name in (ac.MEL_BAND_ROFORMER_VOCALS, ac.MEL_BAND_ROFORMER_INSTRUMENTAL):
+            item = outputs.get(name) or {}
+            wav = Path(item["audio_file"]) if isinstance(item.get("audio_file"), str) else None
+            if wav is None or not wav.is_file():
+                raise MusicEngineError("engine_refused", f"audio.cpp's separation answered no {name!r} output "
+                                                         f"(outputs: {', '.join(sorted(outputs)) or 'none'})")
+            found.append(wav)
+        return found[0], found[1], identity
 
     def _retime_lyrics_after(self, base_track_id: str, region_s: Tuple[float, float]):
         """The hook that gives a cut-with-shift take the base's lyrics re-timed (decision 27)."""

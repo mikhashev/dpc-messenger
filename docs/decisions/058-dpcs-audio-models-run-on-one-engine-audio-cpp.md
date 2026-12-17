@@ -17,7 +17,7 @@ session: "DPC Project group chat, 2026-12-17, team chat 469-539, and CC session 
 
 > **Accepted, 2026-12-17 (Mike, team chat 482, 484, 525-526, 532, 534, 539).** The direction
 > and the order are decided; the supervisor's shape (section "Not decided") is settled at the
-> first slice. Nothing here is built. Epic:
+> first slice. What is built is in Implementation Status. Epic:
 > DPC-RUNS-ITS-AUDIO-MODELS-ON-FIVE-SEPARATE-ENGINES-INSTEAD-OF-ONE-AUDIO-CPP.
 
 ## Context and Problem Statement
@@ -140,7 +140,18 @@ of "Not decided", first option) as the music engine `audiocpp` under the card le
 management on (a model loads by path); a yield posts `unload_all_models` and keeps the server, every
 stop unloads first; `load_model`, `run_task` and `unload_all_models` calls, and an ffmpeg conversion
 to the model's rate before a run; `[music] audiocpp_binary`, `audiocpp_port` (9993),
-`audiocpp_idle_stop_s`. No job type uses it and no fetcher installs it yet.
+`audiocpp_idle_stop_s`. No fetcher installs it yet.
+
+Slice 2, VOCAL-SEPARATION-RUNS-IN-A-PYTHON-VENV-WITH-TORCH-THAT-AUDIO-CPP-MAKES-UNNECESSARY, built:
+`separate_vocals` runs on audio.cpp when the server binary and the Mel-Band RoFormer package
+(`Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf` under the new `[music] audiocpp_models_dir`,
+default `<DPC home>/models/audio-cpp`) are both there: the package loads as family
+`mel_band_roformer`, task `sep`; the track goes as a 44.1 kHz stereo WAV; the named outputs `vocals`
+and `instrumental` become the takes `vocal` and `accompaniment`, under the lease `music:audiocpp`
+(`vocal_separator_device` does not apply). The provenance names audio.cpp's version and commit, the
+package by name and sha256, and its MIT weights beside audio.cpp's Apache-2.0. Without the binary or
+the package the Python venv runs it as before, and the capability's reason says why; with neither, the
+job is refused naming both. The venv stays until THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM.
 
 Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
 (this ADR), DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,

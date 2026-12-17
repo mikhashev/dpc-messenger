@@ -680,14 +680,15 @@ def _separate_about(params: Dict[str, Any], *, on_gpu: bool = True) -> str:
             "2 lossless FLAC takes (vocal + accompaniment, Mel-Band RoFormer, MIT)")
 
 
-def _separate_parts(params: Dict[str, Any], *, on_gpu: bool = True) -> Dict[str, Any]:
+def _separate_parts(params: Dict[str, Any], *, on_gpu: bool = True,
+                    engine: str = "audio-separator") -> Dict[str, Any]:
     return {
         "type": js.SEPARATE_VOCALS,
         "source_track_id": params.get("source_track_id"),
         "source_title": params.get("source_title"),
         "variants": 2,
         "stems": list(js.STEMS),
-        "engine": "audio-separator",
+        "engine": engine,
         "uses_gpu": on_gpu,
     }
 
@@ -961,11 +962,20 @@ def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, param
     elif type in js.SONG_TYPES:
         about, parts, card = _song_about(type, final), _song_parts(type, final), {"cost": GPU_CARD_COST_LINE}
     elif type == js.SEPARATE_VOCALS:
-        cfg = _service_call(ctx, "get_music_settings")
-        dev = str((cfg.get("vocal_separator_device") if isinstance(cfg, dict) else None) or "auto").strip().lower()
-        on_gpu = dev != "cpu"
+        # audio.cpp runs it on the card when it can (ADR-058, the report's `engine`); the Python venv's
+        # `vocal_separator_device` decides only when the venv runs it.
+        caps = _service_call(ctx, "get_music_capabilities")
+        report = (caps.get("capabilities") if isinstance(caps, dict) else None) or {}
+        sv = (report.get("job_types") or {}).get(js.SEPARATE_VOCALS) if isinstance(report, dict) else None
+        on_audiocpp = isinstance(sv, dict) and sv.get("engine") == "audiocpp"
+        if on_audiocpp:
+            on_gpu = True
+        else:
+            cfg = _service_call(ctx, "get_music_settings")
+            dev = str((cfg.get("vocal_separator_device") if isinstance(cfg, dict) else None) or "auto").strip().lower()
+            on_gpu = dev != "cpu"
         about = _separate_about(final, on_gpu=on_gpu)
-        parts = _separate_parts(final, on_gpu=on_gpu)
+        parts = _separate_parts(final, on_gpu=on_gpu, engine="audio.cpp" if on_audiocpp else "audio-separator")
         card = {"cost": GPU_CARD_COST_LINE} if on_gpu else {}
     else:
         about, parts, card = _approval_about(type, final), _approval_parts(type, final), {"cost": GPU_CARD_COST_LINE}

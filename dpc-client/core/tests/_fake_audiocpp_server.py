@@ -2,11 +2,17 @@
 the flags DPC passes (`--config`, `--host`, `--port`, `--max-loaded-models`, `--idle-unload-ms`, `--log`),
 `GET /health`, `POST /v1/models/load`, `POST /v1/tasks/run` and `POST /v1/tasks/unload_all_models`, with
 the field names of app/server/api.md and errors in its `Error` shape. A run of a model whose task is
-`asr` answers a transcript; any other answers a short Base64 WAV as `audio` and two `named_audio_outputs`.
-No GPU, no model is read: a load only checks that the path exists.
+`asr` answers a transcript; any other answers a short Base64 WAV as `audio` and two `named_audio_outputs`
+(under the mode `separation`, a run of a `sep` model answers as Mel-Band RoFormer does: only the two
+`named_audio_outputs`, `vocals` and `instrumental`, each a short 44.1 kHz stereo WAV whose samples are 1
+and 2, so a test can tell them apart). No GPU, no model is read: a load only checks that the path exists.
+A run whose `request.audio` names a file has `_input_wav` in its recorded body: the rate and channels
+read from that file's WAV header (null when it is not a WAV).
 
 `FAKE_AUDIOCPP_MODE` (comma-separated): `exit_at_start`, `no_ui_management` (`/health` says false),
-`fail_run` (400 `invalid_request_error`), `busy_run` (503 `server_busy`), `unload_fails` (500).
+`fail_run` (400 `invalid_request_error`), `busy_run` (503 `server_busy`), `unload_fails` (500),
+`separation` (above), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
+other requests meanwhile).
 `FAKE_AUDIOCPP_RECORD`, when set, is a folder where the start (`000-start.json`: argv and the config)
 and each POST body (`<n>-<route>.json`) are written. SIGTERM (POSIX) or SIGBREAK (Windows) stops it
 with exit code 0.
@@ -30,13 +36,26 @@ def log(msg):
     sys.stderr.flush()
 
 
-def wav16(n=160, rate=16000):
-    data = b"\x00\x00" * n
+def wav16(n=160, rate=16000, channels=1, sample=0):
+    data = struct.pack("<h", sample) * (n * channels)
     out = io.BytesIO()
     out.write(b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVE")
-    out.write(b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16))
+    out.write(b"fmt " + struct.pack("<IHHIIHH", 16, 1, channels, rate, rate * 2 * channels, 2 * channels, 16))
     out.write(b"data" + struct.pack("<I", len(data)) + data)
     return out.getvalue()
+
+
+def wav_format(path):
+    """`{"rate", "channels"}` from a WAV file's `fmt ` chunk, or None."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+    except (OSError, TypeError):
+        return None
+    if head[:4] != b"RIFF" or head[8:12] != b"WAVE" or head[12:16] != b"fmt " or len(head) < 28:
+        return None
+    channels, rate = struct.unpack("<HI", head[22:28])
+    return {"rate": rate, "channels": channels}
 
 
 def error(status, message, kind):
@@ -104,7 +123,8 @@ def main():
 
     async def run(req):
         body = await req.json()
-        recorded("tasks-run", body)
+        audio_in = (body.get("request") or {}).get("audio")
+        recorded("tasks-run", {**body, "_input_wav": wav_format(audio_in)} if audio_in else body)
         model = body.get("model")
         if model not in registered:
             return error(500, f"unknown model id: {model}", "server_error")
@@ -117,6 +137,15 @@ def main():
         if audio is not None and not os.path.isfile(audio):
             return error(400, f"audio file not found: {audio}", "invalid_request_error")
         make_resident(model)
+        if "slow_run" in modes:
+            await asyncio.sleep(float(os.environ.get("FAKE_AUDIOCPP_SLOW_S", "5")))
+        if "separation" in modes and registered[model]["task"] == "sep":
+            def stem(sample):
+                return base64.b64encode(wav16(n=4410, rate=44100, channels=2, sample=sample)).decode("ascii")
+            return web.json_response({
+                "named_audio_outputs": [{"id": "vocals", "audio": stem(1), "sample_rate": 44100, "channels": 2},
+                                        {"id": "instrumental", "audio": stem(2), "sample_rate": 44100, "channels": 2}],
+                "timing": {"wall_ms": 1.0}})
         if registered[model]["task"] == "asr":
             return web.json_response({"text": "hello from the fake", "language": request.get("language", "en"),
                                       "timing": {"wall_ms": 1.0, "audio_duration_ms": 10.0, "rtf": 0.1}})
