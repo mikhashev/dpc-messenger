@@ -544,13 +544,14 @@ async def test_vocal_separator_cancel_and_commands_wiring(tmp_path: Path, monkey
     sep = vs.VocalSeparator(vs.VocalSeparatorConfig(py, models, device="cpu", log_path=tmp_path / "vs.log"), home)
     stops = []
     kills = []
+    ends = []
 
     class SlowReg:
         def register(self, *_a, **_kw):
             pass
 
-        def end(self, *_a):
-            pass
+        def end(self, *a):
+            ends.append(a[0])
 
         def note_stop_sent(self, pid, state, why):
             stops.append((pid, state, why))
@@ -587,6 +588,7 @@ async def test_vocal_separator_cancel_and_commands_wiring(tmp_path: Path, monkey
             await sep.separate(inp, tmp_path / "cancel_out", check=fail_check)
     assert stops and stops[0][0] == 77777
     assert kills == [77777]
+    assert ends == [77777]  # the cancelled child's end reaches the registry, not only its stop
 
     # Commands wiring: check_music_job, propose_music_job, get_music_take (stem), install_music_model_files
     svc = Service(home)

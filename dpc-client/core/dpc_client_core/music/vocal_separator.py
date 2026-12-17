@@ -456,6 +456,8 @@ class VocalSeparator:
                             await asyncio.wait_for(drain_task, timeout=3.0)
                         except Exception:
                             drain_task.cancel()
+                        # Whoever sees the child gone reports its end; here that is this cancel.
+                        reg.end(proc.pid, proc.poll())
                         raise
                 await asyncio.sleep(POLL_CANCEL_S)
 
