@@ -385,14 +385,18 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   server (`audiocpp_server`, [ADR-058](../decisions/058-dpcs-audio-models-run-on-one-engine-audio-cpp.md))
   like the other music engines: it shows in the engine status as `audiocpp`, holds the card as
   `music:audiocpp`, keeps one model loaded, and unloads it when it lets go of the card. A
-  `separate_vocals` job runs on it when the server binary and the Mel-Band RoFormer package
-  (`Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf` in `audiocpp_models_dir`) are both there,
-  always on the card (`vocal_separator_device` does not apply); otherwise it runs on the Python venv
-  as before, and the capability's reason says why. A `generate_from_text` job on `acemusic` runs on
-  it with the package `ACE-Music-V1-Flash-GGUF/ace-music-v1-flash-q8_0.gguf`, one request per variant;
-  without the server or the package `acemusic` is `not_installed` and says which. YuE2 and speech to
-  text move to it in later steps. Its keys are `audiocpp_binary`, `audiocpp_port`
-  (9993), `audiocpp_idle_stop_s` and `audiocpp_models_dir`
+  `separate_vocals` job runs on it when the server binary and the Mel-Band RoFormer package are both
+  there, always on the card (`vocal_separator_device` does not apply); otherwise it runs on the Python
+  venv as before, and the capability's reason says why. A `generate_from_text` job on `acemusic` runs on
+  it with the ACE Music V1 Flash package, one request per variant; without the server or the package
+  `acemusic` is `not_installed` and says which. Each package is loaded at the precision the person chose
+  (`audiocpp_mel_band_roformer_precision`: `f16` default or `q8_0`; `audiocpp_ace_music_precision`:
+  `q8_0` default, `q4_0` or `f16`); the person downloads a missing package with its Download button in
+  the Music Player's engine settings (or "Install model files" in Create for ACE Music), through the
+  consent dialog with its size, expected VRAM and licence. You cannot download a package or change the
+  precision: when a reason names a missing package, tell the person where the button is. DPC does not
+  download the audio.cpp server itself yet. YuE2 and speech to text move to it in later steps. Its other
+  keys are `audiocpp_binary`, `audiocpp_port` (9993), `audiocpp_idle_stop_s` and `audiocpp_models_dir`
   ([CONFIGURATION.md `[music]`](../CONFIGURATION.md#music)); it takes WAV only at the model's own
   rate, so DPC converts input with ffmpeg first (44.1 kHz stereo for the separator).
 - **Only YuE2 on peer nodes.** A `generate_from_text` job on `yue2` can run on another node's

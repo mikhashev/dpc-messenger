@@ -78,6 +78,10 @@
     engineAttribution,
     showsAceMusicCredit,
     takesVocalLanguage,
+    audioCppPackageOffer,
+    precisionOptionText,
+    AUDIOCPP_SERVER_MISSING_TEXT,
+    type AudioCppPackage,
     type EngineKey,
     type FormErrors,
     type MusicEngine,
@@ -228,6 +232,24 @@
     }
   }
 
+  // audio.cpp's model packages (ADR-058): each with its precision choice and, when the chosen one is
+  // missing, its Download through the same consent dialog (size, free space, licence first).
+  let acPackages = $derived<AudioCppPackage[]>(caps?.audiocpp?.packages ?? []);
+  let acBinaryPresent = $derived(!!caps?.audiocpp?.install?.binary_present);
+  let acDownloadBusy = $state<string | null>(null);
+  let acDownloadError = $state('');
+
+  async function downloadAudioCppPackage(installKey: string) {
+    acDownloadBusy = installKey;
+    acDownloadError = '';
+    try {
+      const a = await installEngineModelFiles(installKey);
+      if (!a.ok) acDownloadError = a.message;
+    } finally {
+      acDownloadBusy = null;
+    }
+  }
+
   // -- the [music] engine settings (config-parity card, order 7) ----------------------
   //
   // Beside the engine line, like the default engine above it: the config.ini keys each
@@ -259,7 +281,11 @@
     try {
       const a = await saveMusicSettingsForm(settingsDraft);
       if (!a.ok) settingsError = a.message;
-      else settingsSaved = true;
+      else {
+        settingsSaved = true;
+        // A package precision chosen anew changes what the engines can run and what Download fetches.
+        void loadMusicJobs();
+      }
     } finally {
       settingsBusy = false;
     }
@@ -425,7 +451,7 @@
         <span class="muted tiny">downloads the {engineChoice.label} model files after you agree; the size, free space and licence are shown first{#if selectedEngine === 'yue2'}. This is enough for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
       </div>
     {:else if installOffer?.kind === 'program_missing'}
-      <p class="warn-text" role="status" data-engine-program-missing>{programMissingText(engineChoice.label)}</p>
+      <p class="warn-text" role="status" data-engine-program-missing>{programMissingText(engineChoice.label, selectedEngine === 'acemusic' ? 'audio.cpp server' : undefined)}</p>
     {/if}
     <div class="form-row default-engine-row">
       <label class="field-label" for="mc-default-engine">Default engine</label>
@@ -546,9 +572,39 @@
         <div class="field">
           <label class="field-label" for="ms-ac-models">audio.cpp model packages folder</label>
           <input id="ms-ac-models" class="text-input" type="text" placeholder="(~/.dpc/models/audio-cpp)" bind:value={settingsDraft.audiocpp_models_dir} />
-          <span class="muted tiny">vocal separation runs here when Mel-Band-RoFormer-GGUF is in it</span>
+          <span class="muted tiny">vocal separation and ACE Music run here when their packages are in it</span>
         </div>
       </div>
+      {#each acPackages as pkg (pkg.family)}
+        {@const offer = audioCppPackageOffer(pkg, acBinaryPresent)}
+        <div class="form-row" data-audiocpp-package={pkg.family}>
+          <div class="field">
+            <label class="field-label" for="ms-ac-precision-{pkg.family}">{pkg.name} precision</label>
+            {#if pkg.family === 'mel_band_roformer'}
+              <select id="ms-ac-precision-{pkg.family}" class="list-select" bind:value={settingsDraft.audiocpp_mel_band_roformer_precision}>
+                {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionOptionText(p)}</option>{/each}
+              </select>
+            {:else}
+              <select id="ms-ac-precision-{pkg.family}" class="list-select" bind:value={settingsDraft.audiocpp_ace_music_precision}>
+                {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionOptionText(p)}</option>{/each}
+              </select>
+            {/if}
+            <span class="muted tiny">your choice: DPC never picks a lower precision for you; save, then download the one chosen</span>
+          </div>
+          {#if offer?.kind === 'download'}
+            <div class="field">
+              <button type="button" class="small-btn" data-audiocpp-download={pkg.family}
+                onclick={() => downloadAudioCppPackage(offer.installKey)} disabled={acDownloadBusy !== null}
+                aria-label="Download the {offer.label} package">{acDownloadBusy === offer.installKey ? 'Asking…' : `Download ${offer.label}`}</button>
+              <span class="muted tiny">after you agree; the size, free space and licence are shown first</span>
+            </div>
+          {/if}
+        </div>
+      {/each}
+      {#if acPackages.some(pkg => audioCppPackageOffer(pkg, acBinaryPresent)?.kind === 'server_missing')}
+        <p class="muted tiny" data-audiocpp-server-missing>{AUDIOCPP_SERVER_MISSING_TEXT}</p>
+      {/if}
+      {#if acDownloadError}<p class="field-error" role="alert">{acDownloadError}</p>{/if}
       <div class="form-row">
         <div class="field">
           <label class="field-label" for="ms-vs-python">Vocal separator Python</label>

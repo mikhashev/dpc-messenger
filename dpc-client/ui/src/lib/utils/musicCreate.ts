@@ -225,16 +225,77 @@ export function engineInstallOffer(engine: MusicEngine | null | undefined,
     return null;
 }
 
-/** The plain line when the engine program is missing: no download is offered for it. */
-export function programMissingText(label: string): string {
-    return `The ${label} program itself is not installed yet. DPC cannot download it for you yet; ` +
-        'it has to be built by hand (the reason above names where DPC looked).';
+/** One precision of an audio.cpp model package (core `AudioCppServer.packages`). */
+export interface AudioCppPrecision {
+    precision: string;
+    label: string;
+    size_bytes: number;
+    /** The expected peak VRAM in MiB, null when nobody has measured it. */
+    vram_mib: number | null;
+    vram_note: string;
+    present: boolean;
+}
+
+/** An audio.cpp model package DPC runs: the `[music]` key that chooses its precision, the chosen one,
+ *  whether it is here, and its download through the consent dialog (`install_key` is what
+ *  `install_music_model_files` takes). */
+export interface AudioCppPackage {
+    family: string;
+    name: string;
+    setting: string;
+    precision: string;
+    present: boolean;
+    download_name: string;
+    install_key: string;
+    licence?: { key: string; url?: string; note?: string };
+    precisions: AudioCppPrecision[];
+}
+
+/** A precision as the engine settings' choice lists it: its size on disk and its expected peak VRAM,
+ *  "unmeasured" where nobody has measured it (never a guess). */
+export function precisionOptionText(p: AudioCppPrecision): string {
+    const size = `${(p.size_bytes / 1e9).toFixed(2)} GB`;
+    const vram = p.vram_mib ? `peak VRAM ${(p.vram_mib / 1024).toFixed(2)} GiB` : 'VRAM unmeasured';
+    return `${p.label} — ${size}, ${vram}${p.present ? ', downloaded' : ''}`;
+}
+
+/** What the engine settings show beside a package: its Download button when the chosen precision is
+ *  missing and the audio.cpp server is here; a plain line when the server itself is missing (DPC does
+ *  not download it yet); nothing when the package is here. */
+export type AudioCppPackageOffer =
+    | { kind: 'download'; installKey: string; label: string; sizeBytes: number | null }
+    | { kind: 'server_missing' }
+    | null;
+
+export function audioCppPackageOffer(pkg: AudioCppPackage | null | undefined,
+                                     binaryPresent: boolean | null | undefined): AudioCppPackageOffer {
+    if (!pkg || pkg.present) return null;
+    if (!binaryPresent) return { kind: 'server_missing' };
+    const chosen = pkg.precisions.find(p => p.precision === pkg.precision);
+    return { kind: 'download', installKey: pkg.install_key,
+             label: `${pkg.name} ${chosen?.label ?? pkg.precision.toUpperCase()}`,
+             sizeBytes: chosen?.size_bytes ?? null };
+}
+
+/** The line where the audio.cpp server is missing: its packages are not offered, and why. */
+export const AUDIOCPP_SERVER_MISSING_TEXT =
+    'The audio.cpp server is not installed, so its packages are not offered for download. DPC does not ' +
+    'download the server yet (a later DPC release publishes its own build); set the audio.cpp server field ' +
+    'to an audiocpp_server you have.';
+
+/** The plain line when the engine program is missing: no download is offered for it. `program` names
+ *  the program when it is not the engine's own (ACE Music runs on the audio.cpp server). */
+export function programMissingText(label: string, program?: string): string {
+    return `The ${program ?? `${label} program`} itself is not installed yet. DPC cannot download it for you yet; ` +
+        'it has to be built by hand (the engine line above says what is missing).';
 }
 
 export interface MusicCapabilities {
     engine?: MusicEngine;
     engines?: Record<string, EngineInfo>;
     vocal_separator?: EngineInfo | null;
+    /** audio.cpp's own entry (ADR-058), with the model packages DPC runs on it. */
+    audiocpp?: (EngineInfo & { packages?: AudioCppPackage[] }) | null;
     default_engine?: string;
     configured_default_engine?: string;
     default_engine_fallback_reason?: string | null;

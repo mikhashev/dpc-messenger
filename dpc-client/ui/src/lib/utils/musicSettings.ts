@@ -35,6 +35,9 @@ export interface MusicSettings {
     audiocpp_port: number;
     audiocpp_idle_stop_s: number;
     audiocpp_models_dir: string;
+    // the precision of each audio.cpp package (audio.cpp's own words) — read at every job
+    audiocpp_mel_band_roformer_precision: string;
+    audiocpp_ace_music_precision: string;
     // the agent job limits — read at every propose
     agent_queue_max: number;
     turn_jobs_max: number;
@@ -60,6 +63,10 @@ export const YUE2_BACKBONES: readonly string[] = ['stock', 'rs-tw'];
 /** The `--device` spellings the engines document; '' = the engine picks the best device. */
 export const ENGINE_DEVICES: readonly string[] = ['', 'CUDA0', 'Vulkan0', 'MTL0', 'CPU'];
 
+/** The precisions audio.cpp offers for each package DPC runs (core `music/audiocpp.py` *_PRECISIONS). */
+export const MEL_BAND_ROFORMER_PRECISIONS: readonly string[] = ['q8_0', 'f16'];
+export const ACE_MUSIC_PRECISIONS: readonly string[] = ['q4_0', 'q8_0', 'f16'];
+
 /** Vocal separator device options (`auto`, `cuda`, `mps`, `cpu`). */
 export const VOCAL_SEPARATOR_DEVICES: readonly string[] = ['auto', 'cuda', 'mps', 'cpu'];
 
@@ -72,6 +79,7 @@ export function emptyMusicSettings(): MusicSettings {
         yue2_idle_stop_s: 300, yue2_adapters_dir: '', yue2_instrumental_adapter: '',
         yue2_device: '', yue2_max_seq: 0,
         audiocpp_binary: '', audiocpp_port: 9993, audiocpp_idle_stop_s: 300, audiocpp_models_dir: '',
+        audiocpp_mel_band_roformer_precision: 'f16', audiocpp_ace_music_precision: 'q8_0',
         agent_queue_max: 2, turn_jobs_max: 1, describe_alias: 'auto',
         auto_align_lyrics: true, lrclib_enabled: true,
         export_dir: '', stream_ranges_linux: true, stream_port: 9996, poll_interval_s: 60,
@@ -97,6 +105,10 @@ export function normaliseMusicSettings(data: any): MusicSettings {
         numberOr(data?.[key], min, fallback);
     const flag = (key: string, fallback: boolean): boolean =>
         typeof data?.[key] === 'boolean' ? data[key] : fallback;
+    const choice = (key: string, offered: readonly string[], fallback: string): string => {
+        const value = text(key, fallback).toLowerCase();
+        return offered.includes(value) ? value : fallback;
+    };
     const backbone = text('yue2_backbone', base.yue2_backbone);
     return {
         acestep_binary: text('acestep_binary', base.acestep_binary),
@@ -117,6 +129,10 @@ export function normaliseMusicSettings(data: any): MusicSettings {
         audiocpp_port: figure('audiocpp_port', base.audiocpp_port, 0),
         audiocpp_idle_stop_s: figure('audiocpp_idle_stop_s', base.audiocpp_idle_stop_s, 0),
         audiocpp_models_dir: text('audiocpp_models_dir', base.audiocpp_models_dir),
+        audiocpp_mel_band_roformer_precision: choice('audiocpp_mel_band_roformer_precision', MEL_BAND_ROFORMER_PRECISIONS,
+                                                     base.audiocpp_mel_band_roformer_precision),
+        audiocpp_ace_music_precision: choice('audiocpp_ace_music_precision', ACE_MUSIC_PRECISIONS,
+                                             base.audiocpp_ace_music_precision),
         agent_queue_max: figure('agent_queue_max', base.agent_queue_max, 1),
         turn_jobs_max: figure('turn_jobs_max', base.turn_jobs_max, 1),
         describe_alias: text('describe_alias', base.describe_alias),

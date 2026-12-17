@@ -1493,18 +1493,27 @@ class MusicCommandsMixin:
 
     @slow_command
     async def install_music_model_files(self, engine: Any = None) -> Dict[str, Any]:
-        """Ask the owner to download an engine's model files (`engine`: yue2 or acestep; the default
-        when omitted): the Create panel's "Install model files". It raises the model download consent
-        dialog (`model_download_required` for `yue2-models` or `acestep-models`, with the weights'
-        `licence`); the confirm (`download_model`) fetches the pinned files with progress, resuming a
-        cut file (`managers/music_model_fetcher.py`). The press is the owner's own request, so it is
-        asked again each time and clears an earlier "don't remind me" (`reset_decline`). Files already
-        present are answered at once with no dialog; a second press while the download runs gets the
-        "already downloading" answer. The engine program itself is not downloaded here."""
+        """Ask the owner to download an engine's model files (`engine`: yue2, acestep, vocal_separator, or an
+        audio.cpp package: `mel_band_roformer` or `acemusic`; the default engine when omitted): the Create
+        panel's "Install model files" and the engine settings' Download buttons. It raises the model download
+        consent dialog (`model_download_required` for the set's download name, with the weights' `licence`; an
+        audio.cpp package's purpose names the precision `[music] audiocpp_<package>_precision` chooses); the
+        confirm (`download_model`) fetches the pinned files with progress, resuming a cut file
+        (`managers/music_model_fetcher.py`). The press is the owner's own request, so it is asked again each
+        time and clears an earlier "don't remind me" (`reset_decline`). Files already present are answered at
+        once with no dialog; a second press while the download runs gets the "already downloading" answer. The
+        engine program itself (the audio.cpp server included) is not downloaded here."""
         from ..managers import music_model_fetcher
         try:
-            chosen = self._music_vocal_separator() if engine == "vocal_separator" else self._music_engine(engine)
-            models = music_model_fetcher.for_engine(chosen.KEY)
+            if engine == "vocal_separator":
+                chosen = self._music_vocal_separator()
+                models = music_model_fetcher.for_engine(chosen.KEY)
+            elif isinstance(engine, str) and engine in music_model_fetcher.AUDIOCPP_PACKAGE_SETS:
+                chosen = self._music_engine("audiocpp")
+                models = music_model_fetcher.AUDIOCPP_PACKAGE_SETS[engine]
+            else:
+                chosen = self._music_engine(engine)
+                models = music_model_fetcher.for_engine(chosen.KEY)
             name = models.DOWNLOAD_NAME
             service = self.model_download_service
             if not service.claim(name):

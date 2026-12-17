@@ -6,6 +6,8 @@ import {
     numberOr,
     YUE2_BACKBONES,
     ENGINE_DEVICES,
+    MEL_BAND_ROFORMER_PRECISIONS,
+    ACE_MUSIC_PRECISIONS,
 } from './musicSettings';
 
 describe('the option lists', () => {
@@ -32,6 +34,17 @@ describe('numberOr', () => {
 });
 
 describe('normaliseMusicSettings', () => {
+    it('keeps an audio.cpp package precision audio.cpp offers, lower-cased, and the default otherwise', () => {
+        expect(emptyMusicSettings().audiocpp_mel_band_roformer_precision).toBe('f16');
+        expect(emptyMusicSettings().audiocpp_ace_music_precision).toBe('q8_0');
+        const s = normaliseMusicSettings({ audiocpp_ace_music_precision: 'F16', audiocpp_mel_band_roformer_precision: 'q8_0' });
+        expect([s.audiocpp_ace_music_precision, s.audiocpp_mel_band_roformer_precision]).toEqual(['f16', 'q8_0']);
+        // q4_0 is offered for ACE Music only; bf16 for neither
+        const t = normaliseMusicSettings({ audiocpp_ace_music_precision: 'bf16', audiocpp_mel_band_roformer_precision: 'q4_0' });
+        expect([t.audiocpp_ace_music_precision, t.audiocpp_mel_band_roformer_precision]).toEqual(['q8_0', 'f16']);
+        expect(MEL_BAND_ROFORMER_PRECISIONS).toEqual(['q8_0', 'f16']);
+        expect(ACE_MUSIC_PRECISIONS).toEqual(['q4_0', 'q8_0', 'f16']);
+    });
     it('keeps an audio.cpp port of 0 (a free port at each start) and a set one', () => {
         expect(normaliseMusicSettings({ audiocpp_port: 0 }).audiocpp_port).toBe(0);
         expect(normaliseMusicSettings({ audiocpp_port: 18180 }).audiocpp_port).toBe(18180);

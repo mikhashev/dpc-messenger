@@ -1,11 +1,18 @@
 """
-Music Model Fetcher: the model files of the two music engines, from Hugging Face, pinned.
+Music Model Fetcher: the model files of the music engines, from Hugging Face, pinned.
 
-Two download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`), one per
-engine: `yue2-models` (yue2.cpp's YuE2 3B Q8 backbone and its VAE) and `acestep-models`
-(acestep.cpp's four GGUF files). Each file is pinned by its repository, the revision commit,
-its sha256 and its size, all read from the Hugging Face tree listing of that commit; the URL
-is `https://huggingface.co/<repo>/resolve/<revision>/<file>`.
+Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): `yue2-models`
+(yue2.cpp's YuE2 3B Q8 backbone and its VAE), `acestep-models` (acestep.cpp's four GGUF files),
+`vocal-separator-models` (the Python separator's checkpoint), and one per audio.cpp package DPC
+runs (ADR-058): `audiocpp-mel-band-roformer-models` and `audiocpp-ace-music-models`. Each file is
+pinned by its repository, the revision commit, its sha256 and its size, all read from the
+Hugging Face tree listing of that commit; the URL is
+`https://huggingface.co/<repo>/resolve/<revision>/<file>`.
+
+**An audio.cpp package has precisions** (ADR-051 amendment of 2026-12-17): every precision
+audio.cpp offers for it is pinned (`AudioCppPackageSet.PRECISIONS`), and the one downloaded is
+the one `[music] audiocpp_<package>_precision` chooses (`download_config`). The dialog names it,
+its size and its expected peak VRAM (`purpose_of`). The audio.cpp server itself is not fetched.
 
 Only the model files: the engine programs are not fetched here (step 2 of the install card);
 where a program is missing the Create panel says so and offers nothing.
@@ -90,6 +97,14 @@ ACESTEP_REPO = "Serveurperso/ACE-Step-1.5-GGUF"
 ACESTEP_REVISION = "666ac70204440867d8c01ba4b119cc79c95b370a"
 VOCAL_SEPARATOR_REPO = "KimberleyJSN/melbandroformer"
 VOCAL_SEPARATOR_REVISION = "ac9b0614ab3cd7f77219e18ba494dfd93956c348"
+# audio.cpp's packages, from the repositories its model manager downloads them from
+# (model_specs/mel_band_roformer.json and ace_music.json `package_defaults.download.repo`, which say
+# `main`; DPC pins the commit). Tree listings and commits read 2026-12-17; the F16 Mel-Band RoFormer and
+# the Q8_0 ACE Music matched the owner's files by size and sha256 that day.
+AUDIOCPP_GGUF_REPO = "audio-cpp/audio.cpp-gguf"
+AUDIOCPP_GGUF_REVISION = "6cfb9fb92f11caa4c99665eff95f9ed44daad818"
+ACE_MUSIC_REPO = "audio-cpp/ACE-Music-V1-Flash-GGUF"
+ACE_MUSIC_REVISION = "61ee69f3f79198fad2618a53cb94059f6c5697f7"
 
 YUE2_FILES: Tuple[PinnedFile, ...] = (
     PinnedFile(YUE2_REPO, YUE2_REVISION, "YuE2-3B-Q8_0.gguf", "serveurperso/YuE2-3B-Q8_0.gguf",
@@ -120,6 +135,30 @@ VOCAL_SEPARATOR_FILES: Tuple[PinnedFile, ...] = (
         "vocal_separator",
     ),
 )
+
+
+# Each precision of an audio.cpp package; `target` is the package path the engine loads
+# (`music/audiocpp.py` *_PRECISIONS), `role` the precision word.
+MEL_BAND_ROFORMER_FILES: Dict[str, PinnedFile] = {
+    "q8_0": PinnedFile(AUDIOCPP_GGUF_REPO, AUDIOCPP_GGUF_REVISION, "Mel-Band-RoFormer-GGUF/mel-band-roformer-q8_0.gguf",
+                       "Mel-Band-RoFormer-GGUF/mel-band-roformer-q8_0.gguf", 251748928,
+                       "2dd898ceb0e3812c18d6125dcd60174d35d3da22c94add76b029fbb21fc238fd", "q8_0"),
+    "f16": PinnedFile(AUDIOCPP_GGUF_REPO, AUDIOCPP_GGUF_REVISION, "Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf",
+                      "Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf", 456514816,
+                      "cbdf174dc716615dcd304678f67fc1d2ac6286fbc647e72837b5a6d447a07add", "f16"),
+}
+
+ACE_MUSIC_FILES: Dict[str, PinnedFile] = {
+    "q4_0": PinnedFile(ACE_MUSIC_REPO, ACE_MUSIC_REVISION, "ace-music-v1-flash-q4_0.gguf",
+                       "ACE-Music-V1-Flash-GGUF/ace-music-v1-flash-q4_0.gguf", 4889680864,
+                       "f29daa96bcb624b4961ce24b92797cf33638bbb04cc28f921211d90a0b63a942", "q4_0"),
+    "q8_0": PinnedFile(ACE_MUSIC_REPO, ACE_MUSIC_REVISION, "ace-music-v1-flash-q8_0.gguf",
+                       "ACE-Music-V1-Flash-GGUF/ace-music-v1-flash-q8_0.gguf", 6772988896,
+                       "3b4269826d5229b4a7dfa0dabc31fed0a88217a99372372e7e0062f343fba2c6", "q8_0"),
+    "f16": PinnedFile(ACE_MUSIC_REPO, ACE_MUSIC_REVISION, "ace-music-v1-flash-f16.gguf",
+                      "ACE-Music-V1-Flash-GGUF/ace-music-v1-flash-f16.gguf", 10301631456,
+                      "b6cc18103fd0ab6292abfed3390697f4767b4ee9f6d897f8ad54a9d85cccfb92", "f16"),
+}
 
 
 # -- one file -------------------------------------------------------------------------------
@@ -338,9 +377,13 @@ class MusicModelSet:
             pass
         return any((folder / rel).is_file() for rel in self._elsewhere(pinned.role) if rel != pinned.target)
 
+    def files(self, config: Optional[Dict[str, Any]] = None) -> Tuple[PinnedFile, ...]:
+        """The files this download brings: all of `FILES` (an audio.cpp package: the chosen precision's)."""
+        return self.FILES
+
     def missing(self, config: Optional[Dict[str, Any]] = None) -> List[PinnedFile]:
         folder = self.models_dir(config)
-        return [f for f in self.FILES if not self._present(f, folder)]
+        return [f for f in self.files(config) if not self._present(f, folder)]
 
     def is_present(self, config: Optional[Dict[str, Any]] = None) -> bool:
         return not self.missing(config)
@@ -368,7 +411,7 @@ class MusicModelSet:
         continues it (Zcode #177, 4; #195, also when nothing is left to download)."""
         folder = self.models_dir(config)
         todo = self.missing(config) if missing is None else missing
-        for pinned in self.FILES:
+        for pinned in self.files(config):
             if pinned not in todo:
                 _drop_parts(folder / pinned.target)
 
@@ -433,13 +476,115 @@ VOCAL_SEPARATOR_MODELS = MusicModelSet(
     models_subdir=("vocal-separator",),
 )
 
+
+
+class AudioCppPackageSet(MusicModelSet):
+    """One audio.cpp model package (ADR-058) as a download module: every precision audio.cpp offers is pinned
+    (`PRECISIONS`), and the download brings the one `[music] <SETTING>` chooses, into `[music]
+    audiocpp_models_dir` (`download_config`). `ENGINE` is the word `install_music_model_files` takes."""
+
+    def __init__(self, *, engine: str, family: str, name: str, setting: str, default_precision: str,
+                 precisions: Dict[str, PinnedFile], **kw: Any):
+        super().__init__(engine=engine, files=tuple(precisions.values()), models_subdir=(), **kw)
+        self.FAMILY = family
+        self.NAME = name
+        self.SETTING = setting
+        self.DEFAULT_PRECISION = default_precision
+        self.PRECISIONS: Dict[str, PinnedFile] = dict(precisions)
+
+    def precision_of(self, config: Optional[Dict[str, Any]] = None) -> str:
+        chosen = (config or {}).get("precision")
+        return chosen if chosen in self.PRECISIONS else self.DEFAULT_PRECISION
+
+    def files(self, config: Optional[Dict[str, Any]] = None) -> Tuple[PinnedFile, ...]:
+        return (self.PRECISIONS[self.precision_of(config)],)
+
+    def download_config(self, settings: Any) -> Dict[str, Any]:
+        """`{"models_dir", "precision"}` as the audio.cpp engine reads them (`music/audiocpp.py` `read_config`)."""
+        from ..music.audiocpp import read_config
+        config = read_config(settings.get, Path(settings.dpc_home_dir))
+        precision = (config.mel_band_roformer_precision if self.FAMILY == "mel_band_roformer"
+                     else config.ace_music_precision)
+        return {"models_dir": str(config.models_dir), "precision": precision}
+
+    def models_dir(self, config: Optional[Dict[str, Any]] = None) -> Path:
+        raw = (config or {}).get("models_dir")
+        if raw:
+            return Path(raw)
+        return local_engine_pin_fetcher.current_dpc_home().joinpath("models", "audio-cpp")
+
+    def purpose_of(self, config: Optional[Dict[str, Any]] = None) -> str:
+        """The dialog's purpose, naming the chosen precision, its size and its expected peak VRAM."""
+        from ..music import audiocpp
+        precision = self.precision_of(config)
+        offered = (audiocpp.MEL_BAND_ROFORMER_PRECISIONS if self.FAMILY == "mel_band_roformer"
+                   else audiocpp.ACE_MUSIC_PRECISIONS)[precision]
+        vram = (f"expected peak VRAM {offered.vram_mib / 1024:.2f} GiB ({offered.vram_note})" if offered.vram_mib
+                else "expected peak VRAM unmeasured")
+        return (f"{self.PURPOSE}: the {offered.label} package, {self.PRECISIONS[precision].size / 1e9:.2f} GB, "
+                f"{vram}; another precision is chosen with [music] {self.SETTING}")
+
+
+AUDIOCPP_MEL_BAND_ROFORMER_MODELS = AudioCppPackageSet(
+    engine="mel_band_roformer",
+    family="mel_band_roformer",
+    name="Mel-Band RoFormer",
+    setting="audiocpp_mel_band_roformer_precision",
+    default_precision="f16",
+    precisions=MEL_BAND_ROFORMER_FILES,
+    download_name="audiocpp-mel-band-roformer-models",
+    purpose="Separating a track into vocal and accompaniment stems with Mel-Band RoFormer on audio.cpp",
+    consequence=("Separate vocals stays on the Python venv, where it is installed, until the Mel-Band RoFormer "
+                 "package for audio.cpp is downloaded."),
+    licence={"key": "mit",
+             "url": f"https://huggingface.co/{AUDIOCPP_GGUF_REPO}/blob/{AUDIOCPP_GGUF_REVISION}/README.md",
+             "note": "MIT (the original weights, mlx-community/mel-roformer-mlx): commercial use allowed"},
+)
+
+AUDIOCPP_ACE_MUSIC_MODELS = AudioCppPackageSet(
+    engine="acemusic",
+    family="ace_music",
+    name="ACE Music V1 Flash",
+    setting="audiocpp_ace_music_precision",
+    default_precision="q8_0",
+    precisions=ACE_MUSIC_FILES,
+    download_name="audiocpp-ace-music-models",
+    purpose="Making new songs from text with ACE Music V1 Flash on audio.cpp",
+    consequence="ACE Music V1 Flash stays not installed in the Create panel until its package is downloaded.",
+    licence={"key": "ace-music-v1-flash-community",
+             "url": f"https://huggingface.co/{ACE_MUSIC_REPO}/blob/{ACE_MUSIC_REVISION}/LICENSE",
+             "note": ("ACE Music v1 Flash Community License Agreement (TimeDomain, Inc.; custom): use and sharing "
+                      "allowed; a product others use must show a visible \"ACE Music\" link to acemusic.ai where "
+                      "music is made or played (DPC shows it); commercial use is allowed until yearly revenue passes "
+                      "USD 500,000, then a separate licence is needed, and a service whose main purpose is "
+                      "generating music for others always needs one; no training other models on it or its "
+                      "output")},
+)
+
 SETS: Dict[str, MusicModelSet] = {
     "yue2": YUE2_MODELS,
     "acestep": ACESTEP_MODELS,
     "vocal_separator": VOCAL_SEPARATOR_MODELS,
+    "mel_band_roformer": AUDIOCPP_MEL_BAND_ROFORMER_MODELS,
+    "acemusic": AUDIOCPP_ACE_MUSIC_MODELS,
+}
+
+# The audio.cpp packages by the word `install_music_model_files` takes, and by audio.cpp's family.
+AUDIOCPP_PACKAGE_SETS: Dict[str, AudioCppPackageSet] = {
+    "mel_band_roformer": AUDIOCPP_MEL_BAND_ROFORMER_MODELS,
+    "acemusic": AUDIOCPP_ACE_MUSIC_MODELS,
 }
 
 
 def for_engine(engine: str) -> MusicModelSet:
-    """The model set of engine `yue2`, `acestep` or `vocal_separator`; KeyError for anything else."""
+    """The model set of `yue2`, `acestep`, `vocal_separator`, `mel_band_roformer` (audio.cpp's package) or
+    `acemusic` (audio.cpp's ACE Music package); KeyError for anything else."""
     return SETS[engine]
+
+
+def for_package(family: str) -> AudioCppPackageSet:
+    """The audio.cpp package set of family `mel_band_roformer` or `ace_music`; KeyError for anything else."""
+    for models in AUDIOCPP_PACKAGE_SETS.values():
+        if models.FAMILY == family:
+            return models
+    raise KeyError(family)

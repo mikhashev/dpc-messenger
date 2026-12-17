@@ -768,7 +768,9 @@ class Settings:
             'audiocpp_binary': '',  # The audio.cpp server (audiocpp_server) DPC starts (ADR-058), a build with the native model manager. Empty = <DPC home>/engines/audio.cpp/v0.9.8-mr3-acemusic/audiocpp_server(.exe); another path is logged as an override
             'audiocpp_port': '9993',  # The loopback port of the audio.cpp server (always 127.0.0.1). 0 = a free port at each start
             'audiocpp_idle_stop_s': '300',  # Stop the audio.cpp server after this many idle seconds; letting go of the card unloads its model earlier. 0 = as soon as a job ends
-            'audiocpp_models_dir': '',  # The audio.cpp model packages folder, one folder per package (the server's models_root). Empty = <DPC home>/models/audio-cpp. Vocal separation runs on audio.cpp when Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf is in it, else on the Python venv (vocal_separator_*); the song engine acemusic is offered when ACE-Music-V1-Flash-GGUF/ace-music-v1-flash-q8_0.gguf is
+            'audiocpp_models_dir': '',  # The audio.cpp model packages folder, one folder per package (the server's models_root). Empty = <DPC home>/models/audio-cpp. Vocal separation runs on audio.cpp when the chosen Mel-Band RoFormer package is in it, else on the Python venv (vocal_separator_*); the song engine acemusic is offered when the chosen ACE Music package is
+            'audiocpp_mel_band_roformer_precision': 'f16',  # The Mel-Band RoFormer package audio.cpp separates vocals with: f16 (456.5 MB, peak VRAM 1.75 GiB measured) or q8_0 (251.7 MB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
+            'audiocpp_ace_music_precision': 'q8_0',  # The ACE Music V1 Flash package audio.cpp makes songs with: q4_0 (4.89 GB, VRAM unmeasured), q8_0 (6.77 GB, peak VRAM 9.3 GiB for 60 s) or f16 (10.30 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
             'agent_queue_max': '2',  # An agent's music jobs queued or running at once, read at every propose
             'turn_jobs_max': '1',  # An agent's music jobs per turn, read at every propose
             'describe_alias': 'auto',  # The provider that describes a same-style song's source (auto = music_flamingo when loaded; none = off)
@@ -2017,6 +2019,12 @@ class Settings:
             return default
         return value if value >= 0 else default
 
+    def _music_form_choice(self, key: str, offered: Any, default: str) -> str:
+        """`[music] key` lower-cased when it is one of `offered`, else `default` (the rule
+        `music/audiocpp.py` `_precision` reads an audio.cpp package's precision with)."""
+        text = self._music_form_text(key).lower()
+        return text if text in offered else default
+
     def _music_form_flag(self, key: str, default: bool) -> bool:
         """`[music] key` as a boolean, else `default` (the `_music_lrclib_enabled` /
         `_music_stream_ranges_linux` rule: 1/true/yes/on are true, the rest false)."""
@@ -2046,6 +2054,10 @@ class Settings:
         chain run; `export_dir` and `stream_ranges_linux` per export / stream-info request;
         `stream_port` and `poll_interval_s` only at backend start (the stream server is a
         singleton that early-returns while running, the library holds its poll figure)."""
+        from .music.audiocpp import (
+            ACE_MUSIC_DEFAULT_PRECISION, ACE_MUSIC_PRECISIONS, MEL_BAND_ROFORMER_DEFAULT_PRECISION,
+            MEL_BAND_ROFORMER_PRECISIONS,
+        )
         from .music.job_schemas import YUE2_BACKBONES, YUE2_BACKBONE_DEFAULT
         backbone = self._music_form_text('yue2_backbone') or YUE2_BACKBONE_DEFAULT
         return {
@@ -2070,6 +2082,10 @@ class Settings:
             "audiocpp_port": self._music_form_port('audiocpp_port', 9993),
             "audiocpp_idle_stop_s": self._music_form_seconds('audiocpp_idle_stop_s', 300.0),
             "audiocpp_models_dir": self._music_form_text('audiocpp_models_dir'),
+            "audiocpp_mel_band_roformer_precision": self._music_form_choice(
+                'audiocpp_mel_band_roformer_precision', MEL_BAND_ROFORMER_PRECISIONS, MEL_BAND_ROFORMER_DEFAULT_PRECISION),
+            "audiocpp_ace_music_precision": self._music_form_choice(
+                'audiocpp_ace_music_precision', ACE_MUSIC_PRECISIONS, ACE_MUSIC_DEFAULT_PRECISION),
             # the agent job limits (read at every propose; `_music_positive_int`: at least 1)
             "agent_queue_max": self._music_form_positive('agent_queue_max', 2),
             "turn_jobs_max": self._music_form_positive('turn_jobs_max', 1),
@@ -2107,6 +2123,8 @@ class Settings:
         vocal_separator_device: Optional[str] = None,
         audiocpp_binary: Optional[str] = None, audiocpp_port: Optional[int] = None,
         audiocpp_idle_stop_s: Optional[float] = None, audiocpp_models_dir: Optional[str] = None,
+        audiocpp_mel_band_roformer_precision: Optional[str] = None,
+        audiocpp_ace_music_precision: Optional[str] = None,
     ) -> None:
         """Write the `[music]` keys the two music forms cover; a left-out key keeps its
         stored value.
@@ -2124,7 +2142,9 @@ class Settings:
         default export folder) or an absolute path that is not a filesystem root — the two
         checks `_music_export_root` applies at each export, applied at save instead. The
         alias checks the command that calls this does (it can see the loaded providers and
-        the adapters folders)."""
+        the adapters folders). The audio.cpp package precisions are a word audio.cpp offers for
+        that package (`music/audiocpp.py` *_PRECISIONS), case ignored."""
+        from .music.audiocpp import ACE_MUSIC_PRECISIONS, MEL_BAND_ROFORMER_PRECISIONS
         from .music.job_schemas import YUE2_BACKBONES
         values: Dict[str, str] = {}
         for key, given in (('acestep_binary', acestep_binary), ('acestep_models_dir', acestep_models_dir),
@@ -2171,6 +2191,14 @@ class Settings:
                     raise ValueError(f"music.{key} must be one of CUDA0, Vulkan0, MTL0, CPU, or empty "
                                      "(the engine picks).")
                 values[key] = given.strip()
+        for key, given, offered in (('audiocpp_mel_band_roformer_precision', audiocpp_mel_band_roformer_precision,
+                                     MEL_BAND_ROFORMER_PRECISIONS),
+                                    ('audiocpp_ace_music_precision', audiocpp_ace_music_precision,
+                                     ACE_MUSIC_PRECISIONS)):
+            if given is not None:
+                if not isinstance(given, str) or given.strip().lower() not in offered:
+                    raise ValueError(f"music.{key} must be one of {', '.join(offered)}.")
+                values[key] = given.strip().lower()
         if yue2_backbone is not None:
             if not isinstance(yue2_backbone, str) or yue2_backbone.strip() not in YUE2_BACKBONES:
                 raise ValueError(f"music.yue2_backbone must be one of {', '.join(YUE2_BACKBONES)}.")

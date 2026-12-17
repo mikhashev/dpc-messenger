@@ -1446,7 +1446,7 @@ class MusicJobRunner:
             try:
                 async with engine.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id),
                                          on_wait=shown, expected_s=js.music_expected_s(job["params"]),
-                                         vram_mib=ac.ACE_MUSIC_VRAM_MIB):
+                                         vram_mib=engine.ace_music_precision().vram_mib):
                     await shown.settled()
                     await self._run_on_the_card(job_id, job, js.ENGINE_ACEMUSIC, engine, b"", seed)
                     await self._align_in_the_jobs_use(job_id, engine)
@@ -1511,7 +1511,7 @@ class MusicJobRunner:
         await self._progress(job_id, 0.05)
         await self._check(job_id)
         await self._start_engine(job_id, ac.KEY, engine)
-        package = engine.package_path(ac.ACE_MUSIC_PACKAGE)
+        package = engine.package_path(engine.ace_music_precision().package)
         identity = await asyncio.to_thread(engine.identity, packages={"model": package})
         model = identity["models"]["model"]
         model.update({**ace_music_model_entry(model.get("file")), "size_bytes": model.get("bytes")})
@@ -2322,7 +2322,7 @@ class MusicJobRunner:
                 payload_obj = {
                     "source_track_id": job["track_id"],
                     "engine": ac.ENGINE_ID,
-                    "model": ac.MEL_BAND_ROFORMER_PACKAGE.name,
+                    "model": audiocpp.mel_band_roformer_precision().package.name,
                     "family": ac.MEL_BAND_ROFORMER_FAMILY,
                     "task": ac.MEL_BAND_ROFORMER_TASK,
                     "input": {"sample_rate": ac.MEL_BAND_ROFORMER_RATE, "channels": ac.MEL_BAND_ROFORMER_CHANNELS},
@@ -2358,7 +2358,8 @@ class MusicJobRunner:
         shown = _CardWait(self, job_id, lease) if uses_card else None
         if audiocpp is not None:
             use = audiocpp.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id), on_wait=shown,
-                                  expected_s=vs.EXPECTED_DURATION_S, vram_mib=ac.MEL_BAND_ROFORMER_VRAM_MIB)
+                                  expected_s=vs.EXPECTED_DURATION_S,
+                                  vram_mib=audiocpp.mel_band_roformer_precision().vram_mib)
         else:
             use = sep.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id), on_wait=shown,
                              expected_s=vs.EXPECTED_DURATION_S)
@@ -2514,7 +2515,7 @@ class MusicJobRunner:
         waits; it drops the request (the server has no cancel for a run: it finishes and keeps the model
         until a contender's yield unloads and stops it)."""
         await self._start_engine(job_id, ac.KEY, engine)
-        package = engine.package_path(ac.MEL_BAND_ROFORMER_PACKAGE)
+        package = engine.package_path(engine.mel_band_roformer_precision().package)
         identity = await asyncio.to_thread(engine.identity, packages={"separator": package})
         identity["models"]["separator"].update({
             "name": "Mel-Band RoFormer", "size_bytes": identity["models"]["separator"].get("bytes"),

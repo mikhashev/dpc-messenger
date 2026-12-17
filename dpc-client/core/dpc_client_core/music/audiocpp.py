@@ -42,6 +42,11 @@ Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` an
 - `audiocpp_models_dir`: the folder of audio.cpp's model packages, one folder per package as the
   packages are published (`Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf`). Empty means
   `<DPC home>/models/audio-cpp`. It is the server's `models_root` too.
+- `audiocpp_mel_band_roformer_precision` (`f16` default, `q8_0`) and `audiocpp_ace_music_precision` (`q8_0`
+  default, `q4_0`, `f16`): the precision of each package DPC loads, in audio.cpp's own words (ADR-051 amendment
+  of 2026-12-17: the person chooses; DPC never lowers it). A word audio.cpp does not offer is logged and the
+  default used. The packages are downloaded through the consent dialog (`managers/music_model_fetcher.py`,
+  pinned per precision); the server binary is not downloaded yet.
 
 **Input audio** (ADR-058 Consequences): the release builds take WAV only, at the model's own rate.
 `decode_to_wav` converts any input with ffmpeg before a call, and `run_task` uses it when it is
@@ -103,16 +108,44 @@ DECODE_TIMEOUT_S = 600.0
 # A named output becomes `<id>.wav`: only plain names, never a path.
 _PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
+
+
+@dataclass(frozen=True)
+class PackagePrecision:
+    """One precision of a model package, by audio.cpp's own `precision` word (model_specs/<family>.json
+    `packages`): its file under `[music] audiocpp_models_dir` and its expected peak VRAM where one was
+    measured (`vram_mib` None: unmeasured, and said so; never a guess). The person chooses one per package
+    (ADR-051 amendment of 2026-12-17); DPC never picks a lower one on their behalf. The fetcher pins each
+    (`managers/music_model_fetcher.py`)."""
+    precision: str
+    package: Path
+    vram_mib: Optional[int] = None
+    vram_note: str = "unmeasured"
+
+    @property
+    def label(self) -> str:
+        return self.precision.upper()
+
+
 # Mel-Band RoFormer, the vocal separator (audio.cpp docs/audio_tools.md "Mel-Band RoFormer": family
 # `mel_band_roformer`, task `sep`, offline, a 44.1 kHz WAV in; src/models/roformer/session.cpp names the
 # outputs `vocals` and, for a single-stem vocals package, `instrumental`, the mixture minus the vocals, at
-# the input's rate and channels). The package is the one on the owner's node on 2026-12-17 (only F16 is
-# there). Its weights are MIT, from mlx-community/mel-roformer-mlx (docs/model_licenses.md, the
-# `mel_band_roformer` row). VRAM: 1.75 GiB in the trial of 2026-12-17 (ADR-058 Rationale).
+# the input's rate and channels). audio.cpp offers F16 and Q8_0 (model_specs/mel_band_roformer.json); the
+# default is F16, the one on the owner's node on 2026-12-17. Its weights are MIT, from
+# mlx-community/mel-roformer-mlx (docs/model_licenses.md, the `mel_band_roformer` row). VRAM: 1.75 GiB at F16
+# in the trial of 2026-12-17 (ADR-058 Rationale); Q8_0 unmeasured.
 MEL_BAND_ROFORMER_MODEL_ID = "mel_band_roformer"
 MEL_BAND_ROFORMER_FAMILY = "mel_band_roformer"
 MEL_BAND_ROFORMER_TASK = "sep"
-MEL_BAND_ROFORMER_PACKAGE = Path("Mel-Band-RoFormer-GGUF") / "mel-band-roformer-f16.gguf"
+MEL_BAND_ROFORMER_PRECISIONS: Dict[str, PackagePrecision] = {
+    "q8_0": PackagePrecision("q8_0", Path("Mel-Band-RoFormer-GGUF") / "mel-band-roformer-q8_0.gguf"),
+    "f16": PackagePrecision("f16", Path("Mel-Band-RoFormer-GGUF") / "mel-band-roformer-f16.gguf", 1792,
+                            "measured at F16 in the trial of 2026-12-17"),
+}
+MEL_BAND_ROFORMER_DEFAULT_PRECISION = "f16"
+MEL_BAND_ROFORMER_PRECISION_SETTING = "audiocpp_mel_band_roformer_precision"
+# The default precision's package (what a record names when nothing else is known).
+MEL_BAND_ROFORMER_PACKAGE = MEL_BAND_ROFORMER_PRECISIONS[MEL_BAND_ROFORMER_DEFAULT_PRECISION].package
 MEL_BAND_ROFORMER_RATE = 44100
 MEL_BAND_ROFORMER_CHANNELS = 2
 MEL_BAND_ROFORMER_VOCALS = "vocals"
@@ -123,14 +156,24 @@ MEL_BAND_ROFORMER_SOURCE_URL = "https://huggingface.co/mlx-community/mel-roforme
 
 # ACE Music V1 Flash, the `acemusic` song engine (ADR-058 decision 4; audio.cpp docs/models/ace_music.md): task
 # `gen` (the session refuses any other), a caption and no audio in, 48 kHz stereo out. Request fields: api.md
-# `TaskRequest`. DPC sends the model's own default steps and sampler, so the record says what ran. Q8_0 is the
-# precision the owner chose by ear (ADR-051 amendment of 2026-12-17). VRAM: per the card's brief, unverified here.
-# Licence: docs/model_licenses.md `ace_music` row; its section 3 asks for a visible "ACE Music" link.
+# `TaskRequest`. DPC sends the model's own default steps and sampler, so the record says what ran. audio.cpp offers
+# Q4_0, Q8_0 and F16 (model_specs/ace_music.json); Q8_0 is the default, the precision the owner chose by ear (ADR-051
+# amendment of 2026-12-17). VRAM: 9.3 GiB at Q8_0 for a 60 s song, per the card's brief (not re-measured here);
+# Q4_0 and F16 unmeasured. Licence: docs/model_licenses.md `ace_music` row; its section 3 asks for a visible
+# "ACE Music" link.
 ACE_MUSIC_MODEL_ID = "ace_music"
 ACE_MUSIC_FAMILY = "ace_music"
 ACE_MUSIC_TASK = "gen"
 ACE_MUSIC_NAME = "ACE Music V1 Flash"
-ACE_MUSIC_PACKAGE = Path("ACE-Music-V1-Flash-GGUF") / "ace-music-v1-flash-q8_0.gguf"
+ACE_MUSIC_PRECISIONS: Dict[str, PackagePrecision] = {
+    "q4_0": PackagePrecision("q4_0", Path("ACE-Music-V1-Flash-GGUF") / "ace-music-v1-flash-q4_0.gguf"),
+    "q8_0": PackagePrecision("q8_0", Path("ACE-Music-V1-Flash-GGUF") / "ace-music-v1-flash-q8_0.gguf", 9523,
+                             "at Q8_0 for a 60 s song, per the card's brief"),
+    "f16": PackagePrecision("f16", Path("ACE-Music-V1-Flash-GGUF") / "ace-music-v1-flash-f16.gguf"),
+}
+ACE_MUSIC_DEFAULT_PRECISION = "q8_0"
+ACE_MUSIC_PRECISION_SETTING = "audiocpp_ace_music_precision"
+ACE_MUSIC_PACKAGE = ACE_MUSIC_PRECISIONS[ACE_MUSIC_DEFAULT_PRECISION].package
 ACE_MUSIC_INFERENCE_STEPS = 15
 ACE_MUSIC_SAMPLER = "ab3"
 ACE_MUSIC_VRAM_MIB = 9523
@@ -154,6 +197,9 @@ class AudioCppConfig:
     start_timeout_s: float = START_TIMEOUT_S
     # The default binary, when `audiocpp_binary` names another one (logged once as an override).
     default_binary: Optional[Path] = None
+    # Each package's chosen precision (`[music] audiocpp_mel_band_roformer_precision`, `audiocpp_ace_music_precision`).
+    mel_band_roformer_precision: str = MEL_BAND_ROFORMER_DEFAULT_PRECISION
+    ace_music_precision: str = ACE_MUSIC_DEFAULT_PRECISION
 
 
 def default_binary(dpc_home: Path) -> Path:
@@ -175,7 +221,25 @@ def read_config(get: Callable[[str, str, str], Any], dpc_home: Path) -> AudioCpp
                           port=s.port("audiocpp_port", DEFAULT_PORT),
                           idle_stop_s=s.seconds("audiocpp_idle_stop_s", DEFAULT_IDLE_STOP_S),
                           log_path=home / "logs" / LOG_NAME,
-                          default_binary=default if binary != default else None)
+                          default_binary=default if binary != default else None,
+                          mel_band_roformer_precision=_precision(s, MEL_BAND_ROFORMER_PRECISION_SETTING,
+                                                                 MEL_BAND_ROFORMER_PRECISIONS,
+                                                                 MEL_BAND_ROFORMER_DEFAULT_PRECISION),
+                          ace_music_precision=_precision(s, ACE_MUSIC_PRECISION_SETTING, ACE_MUSIC_PRECISIONS,
+                                                         ACE_MUSIC_DEFAULT_PRECISION))
+
+
+def _precision(s: SettingsReader, key: str, offered: Mapping[str, PackagePrecision], default: str) -> str:
+    """A package's precision from `[music] key`, as audio.cpp spells it (`f16`, `q8_0`; case is ignored). Empty
+    means the default; a word audio.cpp does not offer for this package is logged and replaced by the default."""
+    raw = s.text(key).lower()
+    if not raw:
+        return default
+    if raw not in offered:
+        logger.warning("[music] %s %r is not a precision audio.cpp offers for this package (%s); using %s",
+                       key, raw, ", ".join(offered), default)
+        return default
+    return raw
 
 
 # -- input audio (ADR-058: WAV only, at the model's own rate) -----------------------
@@ -319,26 +383,84 @@ class AudioCppServer(SupervisedEngine):
         """A model package's file under `[music] audiocpp_models_dir`."""
         return self.config.models_dir / package
 
+    def _settings_now(self) -> AudioCppConfig:
+        """The `[music]` settings as they are now. A running server keeps its own config (`reload_config`), but a
+        package is named per call, so its precision is read at every job, running server or not."""
+        if self._config_source is not None and self.alive():
+            try:
+                return self._config_source()
+            except Exception:
+                logger.exception("audio.cpp: reading the [music] settings failed; keeping the last ones")
+        return self.config
+
+    def mel_band_roformer_precision(self) -> PackagePrecision:
+        """The Mel-Band RoFormer precision `[music] audiocpp_mel_band_roformer_precision` chooses."""
+        return MEL_BAND_ROFORMER_PRECISIONS[self._settings_now().mel_band_roformer_precision]
+
+    def ace_music_precision(self) -> PackagePrecision:
+        """The ACE Music precision `[music] audiocpp_ace_music_precision` chooses."""
+        return ACE_MUSIC_PRECISIONS[self._settings_now().ace_music_precision]
+
     def vocal_separation_problem(self) -> Optional[str]:
         """Why vocal separation cannot run on audio.cpp, without paths (the capability report reaches
-        peers), or None when it can: the server binary and the Mel-Band RoFormer package are both here.
-        The runner and the capability report both ask this, so they agree on which engine runs it."""
-        return self._package_problem(MEL_BAND_ROFORMER_PACKAGE, "Mel-Band RoFormer")
+        peers), or None when it can: the server binary and the chosen Mel-Band RoFormer package are both
+        here. The runner and the capability report both ask this, so they agree on which engine runs it."""
+        return self._package_problem(lambda: self.mel_band_roformer_precision(), "Mel-Band RoFormer")
 
     def ace_music_problem(self) -> Optional[str]:
         """Why ACE Music V1 Flash cannot run here, without paths (the capability report reaches peers), or None
-        when it can: the server binary and the ACE Music package are both here. The runner and the capability
-        report both ask this."""
-        return self._package_problem(ACE_MUSIC_PACKAGE, ACE_MUSIC_NAME)
+        when it can: the server binary and the chosen ACE Music package are both here. The runner and the
+        capability report both ask this."""
+        return self._package_problem(lambda: self.ace_music_precision(), ACE_MUSIC_NAME)
 
-    def _package_problem(self, package: Path, name: str) -> Optional[str]:
+    def _package_problem(self, chosen: Callable[[], PackagePrecision], name: str) -> Optional[str]:
         if not self.alive():
             self.reload_config()
         if self.installed_problem():
-            return "audio.cpp is not installed"
-        if not self.package_path(package).is_file():
-            return f"audio.cpp has no {name} package ({package.as_posix()} is not in [music] audiocpp_models_dir)"
+            # DPC publishes its own build later (DPC-HAS-NO-CI-THAT-BUILDS-AND-PUBLISHES-ITS-OWN-AUDIO-CPP-FOR-
+            # THREE-SYSTEMS); until then no download is offered for the server itself.
+            return ("audio.cpp is not installed: DPC does not download the audio.cpp server yet (a later DPC "
+                    "release publishes its own build); set [music] audiocpp_binary to an audiocpp_server")
+        package = chosen()
+        if not self.package_path(package.package).is_file():
+            return (f"audio.cpp has no {name} package ({package.label}); download it with its Download button in "
+                    "the Music Player's engine settings, beside the audio.cpp fields")
         return None
+
+    def package_install_info(self, family: str) -> Dict[str, Any]:
+        """`{binary_present, model_files_present, download_name}` for one package (`mel_band_roformer` or
+        `ace_music`): what the Create panel's install line and the engine settings' Download button read."""
+        from ..managers import music_model_fetcher as mmf   # the fetcher reads this module's catalogue
+        models = mmf.for_package(family)
+        if not self.alive():
+            self.reload_config()
+        chosen = self.mel_band_roformer_precision() if family == MEL_BAND_ROFORMER_FAMILY else self.ace_music_precision()
+        return {"binary_present": self.install_info()["binary_present"],
+                "model_files_present": self.package_path(chosen.package).is_file(),
+                "download_name": models.DOWNLOAD_NAME}
+
+    def packages(self) -> List[Dict[str, Any]]:
+        """Each package DPC runs on audio.cpp, for the engine settings: its name, the `[music]` key that chooses
+        its precision and the chosen one, whether that one is here, its download and licence, and every precision
+        offered with its pinned size, expected peak VRAM (None: unmeasured) and presence. No paths."""
+        from ..managers import music_model_fetcher as mmf
+        if not self.alive():
+            self.reload_config()
+        out: List[Dict[str, Any]] = []
+        for family, name, setting, chosen, offered in (
+                (MEL_BAND_ROFORMER_FAMILY, "Mel-Band RoFormer", MEL_BAND_ROFORMER_PRECISION_SETTING,
+                 self.mel_band_roformer_precision().precision, MEL_BAND_ROFORMER_PRECISIONS),
+                (ACE_MUSIC_FAMILY, ACE_MUSIC_NAME, ACE_MUSIC_PRECISION_SETTING, self.ace_music_precision().precision,
+                 ACE_MUSIC_PRECISIONS)):
+            models = mmf.for_package(family)
+            precisions = [{"precision": p.precision, "label": p.label, "size_bytes": models.PRECISIONS[p.precision].size,
+                           "vram_mib": p.vram_mib, "vram_note": p.vram_note,
+                           "present": self.package_path(p.package).is_file()} for p in offered.values()]
+            out.append({"family": family, "name": name, "setting": setting, "precision": chosen,
+                        "present": any(p["present"] for p in precisions if p["precision"] == chosen),
+                        "download_name": models.DOWNLOAD_NAME, "install_key": models.ENGINE,
+                        "licence": dict(models.LICENCE), "precisions": precisions})
+        return out
 
     def _end_child(self, proc: Any) -> None:
         super()._end_child(proc)

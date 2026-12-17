@@ -301,7 +301,7 @@ async def test_a_cancel_during_the_run_ends_the_job_kills_nothing_and_lets_the_c
 @pytest.mark.asyncio
 @pytest.mark.parametrize("binary,package,why", [
     (False, True, "audio.cpp is not installed"),
-    (True, False, "Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf"),
+    (True, False, "audio.cpp has no Mel-Band RoFormer package (F16); download it with its Download button"),
 ], ids=["no audio.cpp", "audio.cpp without the package"])
 async def test_without_audio_cpp_or_its_package_the_python_venv_separates_and_the_report_says_why(
         tmp_path, monkeypatch, binary, package, why):

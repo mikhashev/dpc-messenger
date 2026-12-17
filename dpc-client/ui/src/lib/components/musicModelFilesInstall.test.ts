@@ -33,7 +33,7 @@ describe('the Create panel\'s install line', () => {
         const [files, program] = block.split("{:else if installOffer?.kind === 'program_missing'}");
         expect(files).toContain('onclick={installModelFiles}');
         expect(files).toContain('Install model files');
-        expect(program).toContain('{programMissingText(engineChoice.label)}');
+        expect(program).toContain("{programMissingText(engineChoice.label, selectedEngine === 'acemusic' ? 'audio.cpp server' : undefined)}");
         expect(program).not.toContain('<button');
         expect(create).toContain('let installOffer = $derived(engineInstallOffer(engine, caps?.engines?.[selectedEngine]));');
     });
@@ -43,5 +43,26 @@ describe('the Create panel\'s install line', () => {
         expect(create).toContain('await installEngineModelFiles(selectedEngine)');
         expect(core).toMatch(/model_download_completed[\s\S]{0,400}isMusicModelDownload\(message\.payload\?\.model_name\)[\s\S]{0,200}noteMusicModelFilesInstalled\(\);/);
         expect(jobs).toMatch(/export function noteMusicModelFilesInstalled\(\): void \{\s*if \(get\(musicJobs\)\.status !== 'idle'\) void loadMusicJobs\(\);/);
+    });
+});
+
+describe('the engine settings\' audio.cpp packages', () => {
+    it('one precision choice and one Download per package, beside the audio.cpp fields, through the same dialog', () => {
+        const fields = create.indexOf('id="ms-ac-models"');
+        const block = create.slice(create.indexOf('{#each acPackages as pkg (pkg.family)}'), create.indexOf('id="ms-vs-python"'));
+        expect(create.indexOf('{#each acPackages as pkg (pkg.family)}')).toBeGreaterThan(fields);
+        expect(block).toContain('bind:value={settingsDraft.audiocpp_mel_band_roformer_precision}');
+        expect(block).toContain('bind:value={settingsDraft.audiocpp_ace_music_precision}');
+        expect(block).toContain('{precisionOptionText(p)}');
+        expect(block).toMatch(/\{#if offer\?\.kind === 'download'\}[\s\S]*onclick=\{\(\) => downloadAudioCppPackage\(offer\.installKey\)\}/);
+        expect(block).toContain('`Download ${offer.label}`');
+        expect(block).toContain('{AUDIOCPP_SERVER_MISSING_TEXT}');
+        // the press is the same command as Install model files: the core raises the consent dialog
+        expect(create).toMatch(/async function downloadAudioCppPackage\(installKey: string\) \{[\s\S]{0,200}await installEngineModelFiles\(installKey\)/);
+        expect(block).not.toContain('ModelDownloadDialog');
+    });
+
+    it('a save reads the engines again, so the package line follows a precision chosen anew', () => {
+        expect(create).toMatch(/saveMusicSettingsForm\(settingsDraft\);[\s\S]{0,200}void loadMusicJobs\(\);/);
     });
 });

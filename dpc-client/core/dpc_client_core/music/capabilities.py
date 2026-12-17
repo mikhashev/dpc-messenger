@@ -387,15 +387,32 @@ class MusicCapabilities:
 
     def _install_info(self, key: str) -> Dict[str, Any]:
         """`{"install": {binary_present, model_files_present, download_name}}` from a supervisor
-        that has `install_info()`; nothing for a probe without it."""
+        that has `install_info()`; nothing for a probe without it. ACE Music's is audio.cpp's for its
+        package (`AudioCppServer.package_install_info`), so the Create panel offers that download."""
         engine = self._engines.get(key)
         info = getattr(engine, "install_info", None)
+        if key == js.ENGINE_ACEMUSIC:
+            package_info = getattr(self._engines.get(AUDIOCPP_KEY), "package_install_info", None)
+            info = (lambda: package_info("ace_music")) if callable(package_info) else None
         if not callable(info):
             return {}
         try:
             return {"install": dict(info())}
         except Exception:
             logger.warning("music: reading the %s install info failed", key, exc_info=True)
+            return {}
+
+    @staticmethod
+    def _audiocpp_packages(engine: Any) -> Dict[str, Any]:
+        """`{"packages": [...]}`: each audio.cpp package with its precisions, sizes, expected VRAM and download
+        (`AudioCppServer.packages`), for the engine settings' choice and Download buttons; nothing without it."""
+        read = getattr(engine, "packages", None)
+        if not callable(read):
+            return {}
+        try:
+            return {"packages": read()}
+        except Exception:
+            logger.warning("music: reading audio.cpp's packages failed", exc_info=True)
             return {}
 
     def _form_info(self, key: str) -> Dict[str, Any]:
@@ -809,7 +826,9 @@ class MusicCapabilities:
                         "inference_steps": js.FROM_TEXT_INFERENCE_STEPS, "synth_batch": "variants in one request"})
         elif key == js.ENGINE_ACEMUSIC:
             from . import audiocpp as ac   # audiocpp imports this module
-            out.update({"model": ac.ACE_MUSIC_NAME, "package": ac.ACE_MUSIC_PACKAGE.as_posix(),
+            chosen = getattr(self._engines.get(AUDIOCPP_KEY), "ace_music_precision", None)
+            package = chosen().package if callable(chosen) else ac.ACE_MUSIC_PACKAGE
+            out.update({"model": ac.ACE_MUSIC_NAME, "package": package.as_posix(),
                         "inference_steps": ac.ACE_MUSIC_INFERENCE_STEPS, "sampler": ac.ACE_MUSIC_SAMPLER,
                         "synth_batch": "1 per variant, seed + variant index", "job_types": [js.GENERATE_FROM_TEXT]})
         else:
@@ -874,7 +893,7 @@ class MusicCapabilities:
             ac_st = self._safe(audiocpp.status if hasattr(audiocpp, "status") else audiocpp, AUDIOCPP_KEY)
             audiocpp_entry = {**ac_st.as_dict(), "key": AUDIOCPP_KEY, "default": False, "configured_default": False,
                               "licence": {"key": "apache-2.0", "non_commercial": False},
-                              **self._install_info(AUDIOCPP_KEY)}
+                              **self._install_info(AUDIOCPP_KEY), **self._audiocpp_packages(audiocpp)}
         dmin, dmax, ddefault = js.DURATION_LIMITS[effective_default]
         actions = self.action_statuses(statuses.get(js.ENGINE_ACESTEP))
         job_types = {t: dict(from_text) if t == js.GENERATE_FROM_TEXT

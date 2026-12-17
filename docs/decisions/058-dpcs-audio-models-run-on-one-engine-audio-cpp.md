@@ -164,7 +164,26 @@ credit it asks for. The capability report offers it only with the server and the
 it is never `[music] default_engine` (the song jobs' default too). Decision 5's credit: a clickable "ACE Music"
 link to acemusic.ai in the Create form while ACE Music is chosen or can run, on its takes in review, in the
 agent's approval card and in README.md; DPC has no About or Credits screen. Settings: none new; the precision
-stays Q8_0 in code until A-MUSIC-ENGINE-LOADS-ONLY-THE-PRECISION-ITS-CODE-NAMES-SO-THE-PERSON-CANNOT-CHOOSE-ANOTHER.
+stays Q8_0 in code until A-MUSIC-ENGINE-LOADS-ONLY-THE-PRECISION-ITS-CODE-NAMES-SO-THE-PERSON-CANNOT-CHOOSE-ANOTHER
+(chosen in `[music]` since slice 4).
+
+Slice 4, the model packages through the consent dialog (DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,
+and for these two packages A-MUSIC-ENGINE-LOADS-ONLY-THE-PRECISION-ITS-CODE-NAMES-SO-THE-PERSON-CANNOT-CHOOSE-ANOTHER),
+built: every precision audio.cpp offers for the two packages DPC runs is pinned by repository, commit, sha256 and
+size in `managers/music_model_fetcher.py` (Mel-Band RoFormer F16 and Q8_0 from `audio-cpp/audio.cpp-gguf` at
+`6cfb9fb9`; ACE Music V1 Flash Q4_0, Q8_0 and F16 from `audio-cpp/ACE-Music-V1-Flash-GGUF` at `61ee69f3`, the
+repositories audio.cpp's model manager names; the F16 and Q8_0 files on the owner's node matched by size and
+sha256 on 2026-12-17). `[music] audiocpp_mel_band_roformer_precision` (`f16` default) and
+`audiocpp_ace_music_precision` (`q8_0` default) choose what the engine loads, read at every job; a word audio.cpp
+does not offer is logged and the default used. The downloads `audiocpp-mel-band-roformer-models` and
+`audiocpp-ace-music-models` go through the consent dialog with the chosen precision, its size and expected peak
+VRAM (measured only for Mel-Band F16, 1.75 GiB, and ACE Music Q8_0, 9.3 GiB for 60 s; the rest say "unmeasured")
+and the weights' licence (MIT; the ACE Music v1 Flash Community License with its credit and commercial
+conditions), resuming a cut file and deleting one whose sha256 differs. The engine settings list each precision
+and offer Download beside the audio.cpp fields; Create's "Install model files" offers ACE Music's; the capability
+reasons name the missing package without a path and point to the button. The server binary is still not
+downloaded (DPC-HAS-NO-CI-THAT-BUILDS-AND-PUBLISHES-ITS-OWN-AUDIO-CPP-FOR-THREE-SYSTEMS), and the reason says so.
+Not done: the note when a precision is larger than the card (ADR-051 amendment of 2026-12-17).
 
 Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
 (this ADR), DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,

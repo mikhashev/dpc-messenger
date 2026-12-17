@@ -197,10 +197,12 @@ async def test_a_run_the_server_refuses_fails_the_job_with_its_message(tmp_path,
 
 @pytest.mark.parametrize("binary,package,state,why", [
     (True, True, "stopped", None),
-    (True, False, "not_installed", "audio.cpp has no ACE Music V1 Flash package "
-                                   "(ACE-Music-V1-Flash-GGUF/ace-music-v1-flash-q8_0.gguf is not in "
-                                   "[music] audiocpp_models_dir)"),
-    (False, True, "not_installed", "audio.cpp is not installed"),
+    (True, False, "not_installed", "audio.cpp has no ACE Music V1 Flash package (Q8_0); download it with its "
+                                   "Download button in the Music Player's engine settings, beside the audio.cpp "
+                                   "fields"),
+    (False, True, "not_installed", "audio.cpp is not installed: DPC does not download the audio.cpp server yet "
+                                   "(a later DPC release publishes its own build); set [music] audiocpp_binary to "
+                                   "an audiocpp_server"),
 ], ids=["server and package", "no package", "no server"])
 def test_the_engine_is_offered_only_with_the_server_and_its_package(tmp_path, binary, package, state, why):
     home = tmp_path / "dpc"

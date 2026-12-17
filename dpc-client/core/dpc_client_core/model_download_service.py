@@ -425,6 +425,10 @@ class ModelDownloadService:
             # would fetch: a network read, kept off the event loop.
             # The alias that asked carries its own sizes (Strata's chosen engine).
             config = self._download_config(model_name, provider_alias, strata_model)
+            # A module whose download depends on a choice names it (an audio.cpp package's precision).
+            stated_purpose = getattr(other, "purpose_of", None)
+            if stated_purpose is not None:
+                purpose = _for_alias(stated_purpose, config) or purpose
             try:
                 size_bytes, installed_bytes, (size_min, installed_min), size_source = await asyncio.to_thread(
                     lambda: (_for_alias(other.size_bytes, config), _stated_installed_bytes(other, config),
