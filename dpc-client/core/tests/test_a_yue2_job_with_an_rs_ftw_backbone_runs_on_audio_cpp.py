@@ -368,13 +368,21 @@ def test_the_cap_is_sent_as_codes_at_25_a_second(duration, tokens):
     assert body["model"] == "yue2-" + V2 and body["request"]["options"]["semantic_max_tokens"] == tokens
 
 
+def _b64(text: str) -> str:
+    import base64
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
 @pytest.mark.parametrize("result,tokens,abc,frames", [
-    ({"artifacts": [{"id": "semantic", "payload": "[1, 2, 3]", "meta": {"truncated": "false"}},
-                    {"id": "score", "payload": "X:1"}]}, "1,2,3", "X:1", 3),
-    ({"artifacts": [{"id": "semantic", "payload": "not json"}]}, "", "", 0),
-    ({"artifacts": [{"id": "semantic", "payload": "[1, true]"}]}, "", "", 0),
+    # audio.cpp sends an artifact's bytes as Base64 (the live run of 2026-12-18 found raw text was assumed)
+    ({"artifacts": [{"id": "semantic", "payload": _b64("[1, 2, 3]"), "meta": {"truncated": "false"}},
+                    {"id": "score", "payload": _b64("X:1")}]}, "1,2,3", "X:1", 3),
+    ({"artifacts": [{"id": "semantic", "payload": "data:application/json;base64," + _b64("[4]")}]}, "4", "", 1),
+    ({"artifacts": [{"id": "semantic", "payload": "[1, 2, 3]"}, {"id": "score", "payload": "X:1\nK:C"}]}, "", "", 0),
+    ({"artifacts": [{"id": "semantic", "payload": _b64("not json")}]}, "", "", 0),
+    ({"artifacts": [{"id": "semantic", "payload": _b64("[1, true]")}]}, "", "", 0),
     ({}, "", "", 0),
-])
+], ids=["base64", "data uri", "raw text is not base64", "not json", "not codes", "no artifacts"])
 def test_the_replay_reads_the_runs_artifacts_and_skips_what_is_broken(result, tokens, abc, frames):
     replay = yue2_audiocpp_replay(result)
     assert (replay["semantic_tokens"], replay["abc"], replay["semantic_frames"]) == (tokens, abc, frames)

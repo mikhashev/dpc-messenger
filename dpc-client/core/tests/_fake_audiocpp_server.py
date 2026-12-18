@@ -15,7 +15,8 @@ stereo WAV of `duration_sec` seconds (default 30) whose samples are the seed mod
 run of a `gen` model of family `yue2` answers as YuE2 does (docs/models/yue2.md): refused without `options.style` or
 with audio input, else one `audio`, a 48 kHz stereo WAV as long as `options.semantic_max_tokens` codes at 25 a second
 (default 30 s) whose samples are the seed modulo 1000, a `score` artifact (ABC) and, with `export_semantic`, a
-`semantic` artifact (a JSON array of that many codes, `truncated` "true")). No GPU, no model is
+`semantic` artifact (a JSON array of that many codes, `truncated` "true"); an artifact's payload is Base64, as the real
+server sends it). No GPU, no model is
 read: a registration or a load only checks that the path exists.
 A run whose `request.audio` names a file has `_input_wav` in its recorded body: the rate and channels
 read from that file's WAV header (null when it is not a WAV).
@@ -204,11 +205,13 @@ def main():
             frames = int(options.get("semantic_max_tokens", 750))
             seed = int(request.get("seed", 1234))
             song = wav16(n=frames * 48000 // 25, rate=48000, channels=2, sample=seed % 1000)
-            artifacts = [{"id": "score", "kind": "custom", "payload": f"X:1\nT:{seed}\nK:C\nCDEF|",
+            def b64(text):
+                return base64.b64encode(text.encode("utf-8")).decode("ascii")
+            artifacts = [{"id": "score", "kind": "custom", "payload": b64(f"X:1\nT:{seed}\nK:C\nCDEF|"),
                           "meta": {"mime": "text/vnd.abc", "format": "abc", "truncated": "false"}}]
             if options.get("export_semantic") in (True, "true"):
                 codes = [(seed + i) % 32768 for i in range(frames)]
-                artifacts.append({"id": "semantic", "kind": "custom", "payload": json.dumps(codes),
+                artifacts.append({"id": "semantic", "kind": "custom", "payload": b64(json.dumps(codes)),
                                   "meta": {"mime": "application/vnd.yue2.semantic+json", "frames": str(frames),
                                            "truncated": "true"}})
             return web.json_response({"audio": base64.b64encode(song).decode("ascii"), "sample_rate": 48000,

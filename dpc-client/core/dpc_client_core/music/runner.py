@@ -158,6 +158,8 @@ removal re-times the base's stored lyrics onto the take (decision 27).
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import hashlib
 import inspect
@@ -431,19 +433,32 @@ def yue2_audiocpp_result_name(variant: int) -> str:
     return f"run.v{variant}.result.json"
 
 
+def _artifact_text(payload: Any) -> Optional[str]:
+    """An artifact's payload as text: audio.cpp sends the bytes as Base64 (app/server/api.md, `artifacts`; a
+    `data:...;base64,` URI is accepted too); None when it is not Base64 of UTF-8 text."""
+    if not isinstance(payload, str):
+        return None
+    raw = payload.split(",", 1)[1] if payload.startswith("data:") and "," in payload else payload
+    try:
+        return base64.b64decode(raw, validate=True).decode("utf-8")
+    except (binascii.Error, ValueError):
+        return None
+
+
 def yue2_audiocpp_replay(result: Mapping[str, Any]) -> Dict[str, Any]:
     """What a YuE2 run on audio.cpp gave back besides the audio, as a replay: the generated ABC score (`score`
     artifact) and the semantic codes as yue2.cpp writes them (comma-separated), with their frame count and whether
-    the cap stopped them (`semantic` artifact), and the server's timing."""
+    the cap stopped them (`semantic` artifact), and the server's timing. A payload that is not Base64 text is left
+    out, and the record then says the codes are missing."""
     out: Dict[str, Any] = {"abc": "", "semantic_tokens": "", "semantic_frames": 0, "semantic_truncated": None}
     for art in result.get("artifacts") or []:
         if not isinstance(art, Mapping):
             continue
         meta = art.get("meta") if isinstance(art.get("meta"), Mapping) else {}
-        payload = art.get("payload")
-        if art.get("id") == "score" and isinstance(payload, str):
+        payload = _artifact_text(art.get("payload"))
+        if art.get("id") == "score" and payload is not None:
             out["abc"] = payload
-        elif art.get("id") == "semantic" and isinstance(payload, str):
+        elif art.get("id") == "semantic" and payload is not None:
             try:
                 codes = json.loads(payload)
             except ValueError:
