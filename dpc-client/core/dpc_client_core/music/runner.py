@@ -127,8 +127,10 @@ the way of every take (FLAC, QA with the duration as an exact length, the record
 once per job; a package whose sha256 differs from its pin fails the job before the start. A cancel drops the
 request in flight and stops the server (it has no cancel for a run), so the card is free at once.
 
-**YuE2 on audio.cpp** (Mike's call, 2026-12-18). A `yue2` job whose backbone is one audio.cpp runs
-(`job_schemas.YUE2_AUDIOCPP_BACKBONES`, the RS-FTW 4.6B packages) runs there the way ACE Music does: refused before
+**YuE2 on audio.cpp** (Mike's call, 2026-12-18). A `yue2` job whose backbone only audio.cpp runs
+(`job_schemas.YUE2_AUDIOCPP_BACKBONES`, the RS-FTW 4.6B packages), or a `stock` job audio.cpp's 3B package can take
+(`yue2_on_audiocpp`: from text or from lyrics, no adapter, the package here; else yue2.cpp runs it as before, Mike's
+call, 2026-12-18, team chat 728), runs there the way ACE Music does: refused before
 the card when audio.cpp or the package is missing (`AudioCppServer.yue2_problem`), one `POST /v1/tasks/run` per
 variant (`build_yue2_audiocpp_body`: family `yue2`, task `gen`, yue2.cpp's 32 midpoint steps and cot, the cap as
 `semantic_max_tokens`, `export_semantic` on), each body written as `run.v<n>.request.json` before the card wait.
@@ -410,6 +412,23 @@ def build_ace_music_body(params: Mapping[str, Any], seed: int) -> bytes:
                 "num_inference_steps": ac.ACE_MUSIC_INFERENCE_STEPS,
                 "options": {"sampler_mode": ac.ACE_MUSIC_SAMPLER}})
     return json.dumps({"model": ac.ACE_MUSIC_MODEL_ID, "request": req}, ensure_ascii=False).encode("utf-8")
+
+
+def yue2_on_audiocpp(job_type: str, params: Mapping[str, Any], engine: Any) -> bool:
+    """Whether a YuE2 job runs on audio.cpp (`engine`, the audio.cpp server or None): always for a backbone only
+    audio.cpp runs; for `stock` when the job is from text or from lyrics, names no adapter (yue2.cpp alone loads
+    them) and audio.cpp can run the 3B package now (`yue2_problem`). Blocking (a few `stat`s)."""
+    if js.engine_of(params) != js.ENGINE_YUE2:
+        return False
+    backbone = params.get("backbone", js.YUE2_BACKBONE_DEFAULT)
+    if backbone in js.YUE2_AUDIOCPP_BACKBONES:
+        return True
+    if backbone != ac.YUE2_STOCK or job_type not in (js.GENERATE_FROM_TEXT, js.GENERATE_FROM_LYRICS):
+        return False
+    if params.get("adapters"):
+        return False
+    ask = getattr(engine, "yue2_problem", None)
+    return callable(ask) and ask(ac.YUE2_STOCK) is None
 
 
 def build_yue2_audiocpp_body(params: Mapping[str, Any], seed: int) -> bytes:
@@ -791,6 +810,8 @@ class MusicJobRunner:
         self._song_dress: Dict[str, Any] = {}
         # A song job's YuE2 package on audio.cpp, as the job captured it before the card (`similar.run_song_job`).
         self._song_precision: Dict[str, Any] = {}
+        # job id -> whether its YuE2 run is on audio.cpp, decided once per run (`yue2_runs_on_audiocpp`).
+        self._yue2_on_audiocpp: Dict[str, bool] = {}
         self._pending_align: Dict[str, List[Dict[str, Any]]] = {}
         self._idle_align: List[Tuple[str, List[Dict[str, Any]]]] = []
         self._card_listener: Optional[Callable[[], None]] = None
@@ -1035,6 +1056,12 @@ class MusicJobRunner:
     # -- one job ----------------------------------------------------------------------
 
     async def run_job(self, job_id: str) -> None:
+        try:
+            await self._run_job(job_id)
+        finally:
+            self._yue2_on_audiocpp.pop(job_id, None)
+
+    async def _run_job(self, job_id: str) -> None:
         job = await self._get(job_id)
         if job is None or job["state"] != js.QUEUED or not self.runs(job):
             return
@@ -1054,8 +1081,7 @@ class MusicJobRunner:
             if js.engine_of(job["params"]) == js.ENGINE_ACEMUSIC:
                 await self._run_ace_music(job)
                 return
-            if (js.engine_of(job["params"]) == js.ENGINE_YUE2
-                    and job["params"].get("backbone") in js.YUE2_AUDIOCPP_BACKBONES):
+            if js.engine_of(job["params"]) == js.ENGINE_YUE2 and await self.yue2_runs_on_audiocpp(job):
                 await self._run_yue2_on_audiocpp(job)
                 return
             started = False
@@ -1185,7 +1211,7 @@ class MusicJobRunner:
                 if await self._cancelled(job_id):
                     return
                 raise
-        on_audiocpp = key == js.ENGINE_YUE2 and job["params"].get("backbone") in js.YUE2_AUDIOCPP_BACKBONES
+        on_audiocpp = key == js.ENGINE_YUE2 and self._yue2_on_audiocpp.get(job_id, False)
         self.current_engine = ac.KEY if key == js.ENGINE_ACEMUSIC or on_audiocpp else key
         engine_job: List[Optional[str]] = [None]
         try:
@@ -1575,6 +1601,14 @@ class MusicJobRunner:
             self._emit(await self._get(job_id))
         return seed
 
+    async def yue2_runs_on_audiocpp(self, job: Mapping[str, Any]) -> bool:
+        """`yue2_on_audiocpp` for a job, decided at the start of its run and kept for the rest of it, so its
+        payloads, its card and its record all name one engine."""
+        if job["id"] not in self._yue2_on_audiocpp:
+            self._yue2_on_audiocpp[job["id"]] = await asyncio.to_thread(
+                yue2_on_audiocpp, job["type"], job["params"], self.engines.find(ac.KEY))
+        return self._yue2_on_audiocpp[job["id"]]
+
     async def _run_yue2_on_audiocpp(self, job: dict) -> None:
         """A `generate_from_text` job on YuE2 with a backbone audio.cpp runs (module docstring): the checks and the
         payloads before the card, then one use of audio.cpp's lease for the whole job, as `_run_ace_music` holds it."""
@@ -1747,10 +1781,21 @@ class MusicJobRunner:
         await self._check(job_id)
         registration = engine.yue2_registration(backbone, precision)
         await self._start_engine(job_id, ac.KEY, engine, models=[registration])
-        identity = await asyncio.to_thread(engine.identity, packages={"model": registration.path})
+        # The main GGUF by name, size and sha256; a package folder's VAE beside it (the 3B package).
+        files = {"model": engine.package_path(precision.package)}
+        files.update({"vae": engine.package_path(f) for f in precision.companions if f == ac.YUE2_STOCK_VAE})
+        identity = await asyncio.to_thread(engine.identity, packages=files)
         model = identity["models"]["model"]
         model.update({**yue2_audiocpp_model_entry(backbone, precision.precision, model.get("file")),
                       "size_bytes": model.get("bytes")})
+        if "vae" in identity["models"]:
+            from ..managers import music_model_fetcher as mmf
+            pinned = mmf.for_package(ac.YUE2_FAMILY, backbone).COMPANIONS[ac.YUE2_STOCK_VAE.as_posix()]
+            vae = identity["models"]["vae"]
+            vae.update({"name": "YuE2 VAE", "size_bytes": vae.get("bytes"),
+                        "source_url": f"https://huggingface.co/{pinned.repo}/blob/{pinned.revision}/{pinned.name}",
+                        "licence_url": ac.package_licence_url(ac.YUE2_FAMILY, backbone),
+                        "licence": ac.package_licence(ac.YUE2_FAMILY, backbone)})
         await self._check(job_id)
         await self._progress(job_id, 0.1)
         out_dir = self.generated_root / job_id

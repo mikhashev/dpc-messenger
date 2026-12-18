@@ -7,8 +7,9 @@ under the card lease `music:audiocpp`, holding at most one model (`max_loaded_mo
 separation (`separate_vocals`) runs on it when the Mel-Band RoFormer package is in its models folder
 (`vocal_separation_problem`; the runner falls back to the Python venv otherwise), the `acemusic` song
 engine, ACE Music V1 Flash, when its package is (`ace_music_problem`), and YuE2 from text and from lyrics with
-an RS-FTW 4.6B backbone (`yue2_problem`, one package per backbone); later slices move the rest of YuE2 and speech
-to text here.
+an RS-FTW 4.6B backbone (`yue2_problem`, one package per backbone), and with the 3B backbone (`stock`) when its
+package is here and the job needs nothing yue2.cpp alone has yet (`runner.yue2_on_audiocpp`); later slices move the
+rest of YuE2 and speech to text here.
 
 **What is shared.** The child, its log file, the process registry, the stop (CTRL_BREAK_EVENT on
 Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` and the card lease are
@@ -86,8 +87,9 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from . import job_schemas as js
 from .capabilities import AUDIOCPP_KEY
 from .engine_base import (
     LOOPBACK, START_TIMEOUT_S, MusicEngineError, SettingsReader, SupervisedEngine, exe_name, upload_timeout_s,
@@ -142,10 +144,17 @@ class PackagePrecision:
     package: Path
     vram_mib: Optional[int] = None
     vram_note: str = "unmeasured"
+    # Files needed beside `package`; such a package is registered by its folder (`yue2_registration`).
+    companions: Tuple[Path, ...] = ()
 
     @property
     def label(self) -> str:
         return self.precision.upper()
+
+    @property
+    def files(self) -> Tuple[Path, ...]:
+        """Every file the package is: `package`, then its companions."""
+        return (self.package,) + tuple(self.companions)
 
 
 @dataclass(frozen=True)
@@ -157,10 +166,15 @@ class ModelRegistration:
     family: str
     task: str
     mode: str = "offline"
+    # The entry's `session_options` (app/server/config.cpp), `<family>.<option>` keys; empty: none sent.
+    session_options: Tuple[Tuple[str, str], ...] = ()
 
     def as_config(self) -> Dict[str, Any]:
-        return {"id": self.id, "family": self.family, "path": str(self.path), "task": self.task, "mode": self.mode,
-                "lazy": True}
+        out: Dict[str, Any] = {"id": self.id, "family": self.family, "path": str(self.path), "task": self.task,
+                               "mode": self.mode, "lazy": True}
+        if self.session_options:
+            out["session_options"] = dict(self.session_options)
+        return out
 
 
 # Mel-Band RoFormer, the vocal separator (audio.cpp docs/audio_tools.md "Mel-Band RoFormer": family
@@ -220,16 +234,27 @@ ACE_MUSIC_ATTRIBUTION = {"text": "ACE Music", "url": "https://acemusic.ai"}
 # out, the ABC score and, with `export_semantic`, the semantic codes as artifacts). This slice runs the RS-FTW 4.6B
 # backbones (goldhub's finetunes of YuE2 3B with 38 layers instead of 28), each one GGUF file that holds the
 # backbone, the VAE, the tokenizer and the configuration; the job's `backbone` names the package
-# (`job_schemas.YUE2_AUDIOCPP_BACKBONES`, Mike's call, 2026-12-18). The 3B (`stock`) package is a folder and comes
-# in a later slice. audio.cpp offers Q8_0 and BF16 for both (the GGUF repository's tree); Q8_0 is the default.
+# (`job_schemas.YUE2_AUDIOCPP_BACKBONES`, Mike's call, 2026-12-18). The 3B (`stock`) package is a folder: the main
+# GGUF, the F16 VAE and four sidecars, loaded by session options (docs/models/yue2.md, "Component Selection"); when
+# it is here a job it can run goes here, else to yue2.cpp (`runner.yue2_on_audiocpp`). Q8_0 and BF16 for all three.
 # VRAM: RS-FTW v2 Q8_0 peaked at 5928 and 6488 MiB for two 60 s songs in the live check of 2026-12-18 (32 steps,
-# cot full); the rest unmeasured. Licence: CC BY-NC-SA 4.0 (goldhub's model cards and LICENSE).
+# cot full); the rest unmeasured. Licence: CC BY-NC-SA 4.0 for RS-FTW, CC BY-NC 4.0 for the 3B.
 YUE2_FAMILY = "yue2"
 YUE2_TASK = "gen"
 YUE2_RS_FTW_V2 = "rs-ftw-4.6b-v2"
 YUE2_RS_FTW_V1 = "rs-ftw-4.6b"
-YUE2_NAMES = {YUE2_RS_FTW_V2: "YuE2 RS-FTW 4.6B v2", YUE2_RS_FTW_V1: "YuE2 RS-FTW 4.6B"}
+YUE2_STOCK = js.YUE2_STOCK
+YUE2_RS_FTW_BACKBONES = (YUE2_RS_FTW_V2, YUE2_RS_FTW_V1)   # only audio.cpp runs these; `stock` runs on either
+YUE2_NAMES = {YUE2_RS_FTW_V2: "YuE2 RS-FTW 4.6B v2", YUE2_RS_FTW_V1: "YuE2 RS-FTW 4.6B", YUE2_STOCK: "YuE2 3B"}
 _YUE2_DIR = Path("Yue2-3B-GGUF")
+YUE2_STOCK_VAE = _YUE2_DIR / "yue2-vae-f16.gguf"
+YUE2_STOCK_COMPANIONS: Tuple[Path, ...] = (
+    YUE2_STOCK_VAE,
+    _YUE2_DIR / "sidecars" / "yue2-model-config.json",
+    _YUE2_DIR / "sidecars" / "yue2-generation-config.json",
+    _YUE2_DIR / "sidecars" / "yue2-qwen.tiktoken",
+    _YUE2_DIR / "sidecars" / "yue2-vae-config.json",
+)
 YUE2_PRECISIONS: Dict[str, Dict[str, PackagePrecision]] = {
     YUE2_RS_FTW_V2: {
         "q8_0": PackagePrecision("q8_0", _YUE2_DIR / YUE2_RS_FTW_V2 / "yue2-rs-ftw-4.6b-v2-q8_0.gguf", 6488,
@@ -240,13 +265,16 @@ YUE2_PRECISIONS: Dict[str, Dict[str, PackagePrecision]] = {
         "q8_0": PackagePrecision("q8_0", _YUE2_DIR / YUE2_RS_FTW_V1 / "yue2-rs-ftw-4.6b-q8_0.gguf"),
         "bf16": PackagePrecision("bf16", _YUE2_DIR / YUE2_RS_FTW_V1 / "yue2-rs-ftw-4.6b-bf16.gguf"),
     },
+    YUE2_STOCK: {
+        "q8_0": PackagePrecision("q8_0", _YUE2_DIR / "yue2-3b-q8_0.gguf", companions=YUE2_STOCK_COMPANIONS),
+        "bf16": PackagePrecision("bf16", _YUE2_DIR / "yue2-3b-bf16.gguf", companions=YUE2_STOCK_COMPANIONS),
+    },
 }
 # Every precision some YuE2 package offers: what `[music] audiocpp_yue2_precision` may say.
 YUE2_PRECISION_WORDS: Dict[str, PackagePrecision] = {w: p for offered in YUE2_PRECISIONS.values()
                                                      for w, p in offered.items()}
 YUE2_DEFAULT_PRECISION = "q8_0"
 YUE2_PRECISION_SETTING = "audiocpp_yue2_precision"
-YUE2_LICENCE = "cc-by-nc-sa-4.0"
 # The codec's frame rate: `semantic_max_tokens` is the duration cap times this (docs/models/yue2.md).
 YUE2_FRAMES_PER_S = 25
 
@@ -269,6 +297,12 @@ def package_licence_url(family: str, backbone: Optional[str] = None) -> str:
     """A package's licence at the pinned revision, the one the consent dialog shows (`LICENCE["url"]`)."""
     from ..managers import music_model_fetcher as mmf
     return str(mmf.for_package(family, backbone).LICENCE["url"])
+
+
+def package_licence(family: str, backbone: Optional[str] = None) -> str:
+    """A package's licence key, as the consent dialog shows it (`LICENCE["key"]`)."""
+    from ..managers import music_model_fetcher as mmf
+    return str(mmf.for_package(family, backbone).LICENCE["key"])
 
 
 def precisions_of(family: str, backbone: Optional[str] = None) -> Dict[str, PackagePrecision]:
@@ -441,13 +475,14 @@ class AudioCppServer(SupervisedEngine):
         """What a start registers: what it was asked for, then every package present at its chosen precision
         whose id is not asked for already. Blocking (a few `stat`s)."""
         out = dict(self._wanted)
-        present = [self.mel_band_roformer_registration(), self.ace_music_registration()]
+        present = [(self.mel_band_roformer_registration(), self.mel_band_roformer_precision()),
+                   (self.ace_music_registration(), self.ace_music_precision())]
         for backbone in YUE2_PRECISIONS:
             chosen = self.yue2_precision(backbone)
             if chosen is not None:
-                present.append(self.yue2_registration(backbone, chosen))
-        for reg in present:
-            if reg.id not in out and reg.path.is_file():
+                present.append((self.yue2_registration(backbone, chosen), chosen))
+        for reg, precision in present:
+            if reg.id not in out and self.package_present(precision):
                 out[reg.id] = reg
         return list(out.values())
 
@@ -477,9 +512,11 @@ class AudioCppServer(SupervisedEngine):
                 value = getattr(m, name)
                 if not isinstance(value, str) or not value.strip():
                     raise MusicEngineError("invalid_params", f"a model's {name} must be a non-empty string")
-            if not Path(m.path).is_file():
+            # A package is one file, or a folder whose files the session options name (the YuE2 3B package).
+            if not (Path(m.path).is_file() or (m.session_options and Path(m.path).is_dir())):
                 raise MusicEngineError("not_installed", f"the model package {Path(m.path).name} does not exist")
-            wanted[m.id] = ModelRegistration(m.id, Path(m.path), m.family, m.task, m.mode)
+            wanted[m.id] = ModelRegistration(m.id, Path(m.path), m.family, m.task, m.mode,
+                                             tuple(m.session_options))
         if not self.alive():
             self.reload_config()
         # The card before any lock (ADR-052 section 3.2): asked for at once, never waited for.
@@ -591,6 +628,10 @@ class AudioCppServer(SupervisedEngine):
         """A model package's file under `[music] audiocpp_models_dir`."""
         return self.config.models_dir / package
 
+    def package_present(self, precision: PackagePrecision) -> bool:
+        """Whether every file of a package is under the models folder: its GGUF and its companions."""
+        return all(self.package_path(f).is_file() for f in precision.files)
+
     def _settings_now(self) -> AudioCppConfig:
         """The `[music]` settings as they are now. A running server keeps its own config (`reload_config`), but a
         job's package is chosen per job, so its precision is read at every job, running server or not; a start
@@ -620,6 +661,11 @@ class AudioCppServer(SupervisedEngine):
         chosen = precision or self.yue2_precision(backbone)
         if chosen is None:
             raise MusicEngineError("not_installed", self.yue2_problem(backbone) or f"no {backbone} package")
+        if chosen.companions:
+            # The session loads the main GGUF and the VAE named relative to the package folder.
+            return ModelRegistration(yue2_model_id(backbone), self.package_path(chosen.package.parent), YUE2_FAMILY,
+                                     YUE2_TASK, session_options=(("yue2.model_gguf", chosen.package.name),
+                                                                 ("yue2.vae_gguf", YUE2_STOCK_VAE.name)))
         return ModelRegistration(yue2_model_id(backbone), self.package_path(chosen.package), YUE2_FAMILY, YUE2_TASK)
 
     def mel_band_roformer_registration(self, precision: Optional[PackagePrecision] = None) -> ModelRegistration:
@@ -663,11 +709,12 @@ class AudioCppServer(SupervisedEngine):
                     f"{', '.join(YUE2_PRECISIONS[backbone])}")
         return self._package_problem(lambda: YUE2_PRECISIONS[backbone][word], name)
 
-    def yue2_backbones(self) -> Dict[str, Dict[str, Any]]:
-        """Each YuE2 backbone audio.cpp runs, for the Create form beside yue2.cpp's: `{present, file, reason,
-        runtime, precision}`, the reason without a path (`yue2_problem`)."""
+    def yue2_backbones(self, which: Sequence[str] = YUE2_RS_FTW_BACKBONES) -> Dict[str, Dict[str, Any]]:
+        """YuE2 backbones audio.cpp runs, for the Create form beside yue2.cpp's: `{present, file, reason, runtime,
+        precision}`, the reason without a path (`yue2_problem`). By default the ones only audio.cpp runs; `stock`,
+        which yue2.cpp runs too, is asked for by name."""
         out: Dict[str, Dict[str, Any]] = {}
-        for backbone in YUE2_PRECISIONS:
+        for backbone in which:
             problem = self.yue2_problem(backbone)
             chosen = self.yue2_precision(backbone)
             out[backbone] = {"present": problem is None, "file": chosen.package.name if chosen else None,
@@ -684,7 +731,7 @@ class AudioCppServer(SupervisedEngine):
             return ("audio.cpp is not installed: DPC does not download the audio.cpp server yet (a later DPC "
                     "release publishes its own build); set [music] audiocpp_binary to an audiocpp_server")
         package = chosen()
-        if not self.package_path(package.package).is_file():
+        if not self.package_present(package):
             return _no_package(name, package)
         return None
 
@@ -697,15 +744,19 @@ class AudioCppServer(SupervisedEngine):
         once per size and mtime."""
         from ..managers import music_model_fetcher as mmf
         name = package_name(family, backbone)
-        pinned = mmf.for_package(family, backbone).PRECISIONS[precision.precision]
-        path = self.package_path(precision.package)
-        if not path.is_file():
+        models = mmf.for_package(family, backbone)
+        pins = [(precision.package, models.PRECISIONS[precision.precision])]
+        pins += [(f, models.COMPANIONS[f.as_posix()]) for f in precision.companions]
+        if not self.package_present(precision):
             return _no_package(name, precision)
-        if self._file_identity(path, with_sha=True).get("sha256") == "sha256:" + pinned.sha256:
-            return None
-        return (f"the {name} package ({precision.label}) differs from the one DPC pins (its sha256 does not "
-                f"match): delete {path.name} from audio.cpp's models folder and download it again with its "
-                "Download button in the Music Player's engine settings, beside the audio.cpp fields")
+        for rel, pinned in pins:
+            path = self.package_path(rel)
+            if self._file_identity(path, with_sha=True).get("sha256") != "sha256:" + pinned.sha256:
+                return (f"the {name} package ({precision.label}) differs from the one DPC pins ({path.name}: its "
+                        f"sha256 does not match): delete {path.name} from audio.cpp's models folder and download "
+                        "it again with its Download button in the Music Player's engine settings, beside the "
+                        "audio.cpp fields")
+        return None
 
     def _chosen_precision(self, family: str, backbone: Optional[str] = None) -> Optional[PackagePrecision]:
         if family == MEL_BAND_ROFORMER_FAMILY:
@@ -724,7 +775,7 @@ class AudioCppServer(SupervisedEngine):
             self.reload_config()
         chosen = self._chosen_precision(family, backbone)
         return {"binary_present": self.install_info()["binary_present"],
-                "model_files_present": chosen is not None and self.package_path(chosen.package).is_file(),
+                "model_files_present": chosen is not None and self.package_present(chosen),
                 "download_name": models.DOWNLOAD_NAME}
 
     def packages(self) -> List[Dict[str, Any]]:
@@ -743,9 +794,10 @@ class AudioCppServer(SupervisedEngine):
         for family, backbone, setting, chosen in rows:
             models = mmf.for_package(family, backbone)
             offered = precisions_of(family, backbone)
-            precisions = [{"precision": p.precision, "label": p.label, "size_bytes": models.PRECISIONS[p.precision].size,
+            precisions = [{"precision": p.precision, "label": p.label,
+                           "size_bytes": models.PRECISIONS[p.precision].size + models.companions_size(),
                            "vram_mib": p.vram_mib, "vram_note": p.vram_note,
-                           "present": self.package_path(p.package).is_file()} for p in offered.values()]
+                           "present": self.package_present(p)} for p in offered.values()]
             out.append({"family": family, "backbone": backbone, "name": package_name(family, backbone),
                         "setting": setting, "precision": chosen, "offered": chosen in offered,
                         "present": any(p["present"] for p in precisions if p["precision"] == chosen),

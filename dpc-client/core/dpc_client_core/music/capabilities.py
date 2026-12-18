@@ -89,7 +89,8 @@ def yue2_audiocpp_model_entry(backbone: str, precision: str, file: Optional[str]
     from . import audiocpp as ac   # audiocpp imports this module
     return {"name": ac.YUE2_NAMES[backbone], "file": file or ac.YUE2_PRECISIONS[backbone][precision].package.name,
             "source_url": ac.package_source_url(ac.YUE2_FAMILY, precision, backbone),
-            "licence_url": ac.package_licence_url(ac.YUE2_FAMILY, backbone), "licence": ac.YUE2_LICENCE}
+            "licence_url": ac.package_licence_url(ac.YUE2_FAMILY, backbone),
+            "licence": ac.package_licence(ac.YUE2_FAMILY, backbone)}
 
 
 def ace_music_model_entry(file: Optional[str] = None, precision: Optional[str] = None) -> Dict[str, Any]:
@@ -406,14 +407,15 @@ class MusicCapabilities:
             return self._yue2_on_audiocpp_status(status)
         return status
 
-    def _yue2_audiocpp_backbones(self) -> Dict[str, Dict[str, Any]]:
-        """The YuE2 backbones audio.cpp runs, each `{present, file, reason, runtime, precision}`
-        (`AudioCppServer.yue2_backbones`); nothing without audio.cpp."""
+    def _yue2_audiocpp_backbones(self, *which: str) -> Dict[str, Dict[str, Any]]:
+        """YuE2 backbones audio.cpp runs, each `{present, file, reason, runtime, precision}`
+        (`AudioCppServer.yue2_backbones`): the ones only it runs, or those named in `which`; nothing without
+        audio.cpp."""
         ask = getattr(self._engines.get(AUDIOCPP_KEY), "yue2_backbones", None)
         if not callable(ask):
             return {}
         try:
-            return dict(ask())
+            return dict(ask(which) if which else ask())
         except Exception:
             logger.warning("music: asking audio.cpp for its YuE2 backbones failed", exc_info=True)
             return {}
@@ -422,7 +424,8 @@ class MusicCapabilities:
         """YuE2's status when yue2.cpp is not available (`cpp`): audio.cpp's, under YuE2's key, while a YuE2 backbone
         is ready there; else `cpp` itself. A job then names that backbone (`check_params`); a cover and same style
         stay on yue2.cpp, whose own checks refuse them."""
-        ready = [b for b, info in self._yue2_audiocpp_backbones().items() if info.get("present")]
+        ready = [b for b, info in {**self._yue2_audiocpp_backbones(),
+                                   **self._yue2_audiocpp_backbones(js.YUE2_STOCK)}.items() if info.get("present")]
         engine = self._engines.get(AUDIOCPP_KEY)
         if not ready or engine is None:
             return cpp
@@ -506,6 +509,12 @@ class MusicCapabilities:
             extra = self._yue2_audiocpp_backbones()
             if extra:
                 out["backbones"] = {**dict(out.get("backbones") or {}), **extra}
+            stock = self._yue2_audiocpp_backbones(js.YUE2_STOCK).get(js.YUE2_STOCK)
+            if stock:
+                # `stock` is yue2.cpp's entry; audio.cpp's 3B package rides beside it (`runner.yue2_on_audiocpp`).
+                backbones = dict(out.get("backbones") or {})
+                backbones[js.YUE2_STOCK] = {**dict(backbones.get(js.YUE2_STOCK) or {"present": False}), "audiocpp": stock}
+                out["backbones"] = backbones
         return out
 
     # -- job types -------------------------------------------------------------------
@@ -780,8 +789,9 @@ class MusicCapabilities:
             return out, None
         if out.get("backbone") in js.YUE2_AUDIOCPP_BACKBONES:
             return out, None   # audio.cpp takes no adapter here (`job_schemas.check_audiocpp_backbone`)
-        if not (yue2_status or self.engine_status(js.ENGINE_YUE2)).available:
-            return out, None
+        status = yue2_status or self.engine_status(js.ENGINE_YUE2)
+        if not status.available or status.engine_id == "audio.cpp":
+            return out, None   # an adapter needs yue2.cpp, which is not running YuE2 here
         purpose = (self._form_info(js.ENGINE_YUE2).get("purpose_adapters") or {}).get("instrumental")
         if not isinstance(purpose, Mapping):
             return out, None
@@ -837,7 +847,8 @@ class MusicCapabilities:
             return
         backbones = info.get("backbones") or {}
         choice = params.get("backbone")
-        if choice in backbones and not backbones[choice].get("present"):
+        on_audiocpp = choice == js.YUE2_STOCK and (backbones.get(js.YUE2_STOCK, {}).get("audiocpp") or {}).get("present")
+        if choice in backbones and not backbones[choice].get("present") and not on_audiocpp:
             raise js.ParamsError("backbone", f"backbone {choice!r}: {backbones[choice].get('reason') or 'its file is missing'}")
         if choice in js.YUE2_AUDIOCPP_BACKBONES:
             return  # no adapter on audio.cpp (`job_schemas.check_audiocpp_backbone`)

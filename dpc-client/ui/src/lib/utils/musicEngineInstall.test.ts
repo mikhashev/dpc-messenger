@@ -52,7 +52,8 @@ describe('the music model downloads the consent panel asks again on each press',
         expect([...MUSIC_MODEL_DOWNLOADS]).toEqual(['yue2-models', 'acestep-models', 'vocal-separator-models',
                                                     'audiocpp-mel-band-roformer-models', 'audiocpp-ace-music-models',
                                                     'audiocpp-yue2-rs-ftw-4.6b-v2-models',
-                                                    'audiocpp-yue2-rs-ftw-4.6b-models']);
+                                                    'audiocpp-yue2-rs-ftw-4.6b-models',
+                                                    'audiocpp-yue2-stock-models']);
         expect(isMusicModelDownload('audiocpp-ace-music-models')).toBe(true);
         expect(isMusicModelDownload('audiocpp-mel-band-roformer-models')).toBe(true);
         expect(isMusicModelDownload('audiocpp')).toBe(false);

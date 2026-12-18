@@ -133,7 +133,7 @@
   let engineChoice = $derived(ENGINE_CHOICES.find(e => e.key === selectedEngine) ?? ENGINE_CHOICES[0]);
   // ACE Music and YuE2 with an RS-FTW backbone have no server of their own: their live state is audio.cpp's, which
   // Start and Stop act on (`liveEngineKeyOf`).
-  let liveEngineKey = $derived<string>(liveEngineKeyOf(selectedEngine, $musicCreateDraft.backbone, caps));
+  let liveEngineKey = $derived<string>(liveEngineKeyOf(selectedEngine, $musicCreateDraft.backbone, caps, $musicCreateDraft.voice));
   let engine = $derived<MusicEngine | null>(
     jobsState.engines[liveEngineKey]
       ?? (engineKeyOf(jobsState.engine) === liveEngineKey ? jobsState.engine : null)

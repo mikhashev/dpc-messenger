@@ -186,7 +186,10 @@ export interface EngineInfo extends MusicEngine {
     non_commercial?: boolean | null;
     licence_summary?: string;
     limits?: Record<string, any>;
-    backbones?: Record<string, { present: boolean; file?: string; reason?: string | null }>;
+    /** `audiocpp` on `stock`: audio.cpp's 3B package, which runs a stock job when it is here (core
+     *  `runner.yue2_on_audiocpp`). */
+    backbones?: Record<string, { present: boolean; file?: string; reason?: string | null;
+                                 audiocpp?: { present: boolean; reason?: string | null; precision?: string } }>;
     backbone_default?: string;
     adapters?: EngineAdapter[];
     adapter_note?: string;
@@ -782,12 +785,19 @@ export function backboneBlocked(caps: MusicCapabilities | null | undefined, back
     return backbonePresent(caps, backbone) ? null : 'not installed';
 }
 
+/** Whether a stock job with no voice runs on audio.cpp: its 3B package is here (core `runner.yue2_on_audiocpp`). */
+export function stockOnAudioCpp(caps: MusicCapabilities | null | undefined, backbone: string | null | undefined,
+                                voice?: string | null): boolean {
+    return backbone === 'stock' && !voice && !!caps?.engines?.yue2?.backbones?.stock?.audiocpp?.present;
+}
+
 /** The engine whose live state the Create panel shows and whose Start and Stop it presses: audio.cpp's for ACE Music
- *  once it is available, and for YuE2 with an RS-FTW backbone; else the selected engine's own. */
+ *  once it is available, for YuE2 with an RS-FTW backbone, and for stock with no voice while audio.cpp has its
+ *  package; else the selected engine's own. */
 export function liveEngineKeyOf(selected: string, backbone: string | null | undefined,
-                                caps: MusicCapabilities | null | undefined): string {
+                                caps: MusicCapabilities | null | undefined, voice?: string | null): string {
     if (selected === 'acemusic' && caps?.engines?.acemusic?.available) return 'audiocpp';
-    if (selected === 'yue2' && runsOnAudioCpp(backbone)) return 'audiocpp';
+    if (selected === 'yue2' && (runsOnAudioCpp(backbone) || stockOnAudioCpp(caps, backbone, voice))) return 'audiocpp';
     return selected;
 }
 
@@ -873,7 +883,7 @@ export function jobVoiceName(job: Pick<MusicJob, 'params' | 'engine_choice'>): s
 /** Whether a backbone's file is present (true when the report does not say). */
 export function backbonePresent(caps: MusicCapabilities | null | undefined, backbone: string): boolean {
     const b = caps?.engines?.yue2?.backbones?.[backbone];
-    return b ? !!b.present : true;
+    return b ? !!b.present || !!b.audiocpp?.present : true;
 }
 
 // -- the short-cap warning (yue2) ---------------------------------------------------

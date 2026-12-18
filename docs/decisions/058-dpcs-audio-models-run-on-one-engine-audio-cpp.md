@@ -225,6 +225,14 @@ on audio.cpp for these backbones. Measured on the local build on 2026-12-18 (RS-
 full, 32 steps): 21.0 and 20.2 s each, peak VRAM 5928 and 6488 MiB. Next slices: the 3B package (a folder of
 model, VAE and four configuration files), then cover, the adapters, same style and the peer call.
 
+YuE2, second slice (Mike's call, team chat 728, 2026-12-18): the 3B package moves to audio.cpp beside yue2.cpp.
+It is the folder `Yue2-3B-GGUF` with the main GGUF at the chosen precision (Q8_0, BF16), the F16 VAE and four
+sidecars, all pinned at `a27951ca` (CC BY-NC 4.0); the server registers the folder and loads the files by the
+session options `yue2.model_gguf` and `yue2.vae_gguf`. A `stock` job runs on audio.cpp when the package is here and
+the job is from text or from lyrics with no adapter, decided once at the start of its run; anything else (a voice or
+the instrumental adapter, a cover, same style) stays on yue2.cpp until its own slice. Download
+`audiocpp-yue2-stock-models`.
+
 Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
 (this ADR), DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,
 VOCAL-SEPARATION-RUNS-IN-A-PYTHON-VENV-WITH-TORCH-THAT-AUDIO-CPP-MAKES-UNNECESSARY,

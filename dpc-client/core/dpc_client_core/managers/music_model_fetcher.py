@@ -5,7 +5,8 @@ Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): `y
 (yue2.cpp's YuE2 3B Q8 backbone and its VAE), `acestep-models` (acestep.cpp's four GGUF files),
 `vocal-separator-models` (the Python separator's checkpoint), and one per audio.cpp package DPC
 runs (ADR-058): `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`,
-`audiocpp-yue2-rs-ftw-4.6b-v2-models` and `audiocpp-yue2-rs-ftw-4.6b-models`. Each file is
+`audiocpp-yue2-rs-ftw-4.6b-v2-models`, `audiocpp-yue2-rs-ftw-4.6b-models` and `audiocpp-yue2-stock-models`
+(the YuE2 3B main GGUF with its VAE and sidecars, `AudioCppPackageSet.COMPANIONS`). Each file is
 pinned by its repository, the revision commit, its sha256 and its size, all read from the
 Hugging Face tree listing of that commit; the URL is
 `https://huggingface.co/<repo>/resolve/<revision>/<file>`.
@@ -186,6 +187,31 @@ YUE2_RS_FTW_V1_FILES: Dict[str, PinnedFile] = {
                        "Yue2-3B-GGUF/rs-ftw-4.6b/yue2-rs-ftw-4.6b-bf16.gguf", 9542747872,
                        "03e626b9b9745cf72123cbdb1295533462685001f3896e7b8623ec3f6300f35e", "bf16"),
 }
+
+YUE2_STOCK_FILES: Dict[str, PinnedFile] = {
+    "q8_0": PinnedFile(YUE2_GGUF_REPO, YUE2_GGUF_REVISION, "yue2-3b-q8_0.gguf", "Yue2-3B-GGUF/yue2-3b-q8_0.gguf",
+                       4264195616, "52be345b5155bf9ef0b2411e7df8d1d2b8e13b6d977a2f70c35612ec69b1f591", "q8_0"),
+    "bf16": PinnedFile(YUE2_GGUF_REPO, YUE2_GGUF_REVISION, "yue2-3b-bf16.gguf", "Yue2-3B-GGUF/yue2-3b-bf16.gguf",
+                       7261484576, "4cf3fdffbaaed2d8e30a3122ac7cd27d0c96f8921805f173da9758c685b3c7d6", "bf16"),
+}
+# The VAE and the sidecars every precision of the 3B package loads beside its main GGUF (the sidecars are not LFS
+# files: their sha256 was read from the files at this revision, 2026-12-18).
+YUE2_STOCK_COMPANION_FILES: Tuple[PinnedFile, ...] = (
+    PinnedFile(YUE2_GGUF_REPO, YUE2_GGUF_REVISION, "yue2-vae-f16.gguf", "Yue2-3B-GGUF/yue2-vae-f16.gguf",
+               265218656, "d4f4a05d8f291ae820cd1e43609da3fa91b56465810091a2b08c3350b751719d", "vae"),
+    PinnedFile(YUE2_GGUF_REPO, YUE2_GGUF_REVISION, "sidecars/yue2-model-config.json",
+               "Yue2-3B-GGUF/sidecars/yue2-model-config.json", 959,
+               "ad3477bbef890bf98ae196c1e4b44779494a6231c4ab66f32708eabadf265329", "model config"),
+    PinnedFile(YUE2_GGUF_REPO, YUE2_GGUF_REVISION, "sidecars/yue2-generation-config.json",
+               "Yue2-3B-GGUF/sidecars/yue2-generation-config.json", 466,
+               "203830cebde6e3644eb291925362990d198e66c3b6006cd11f1aaa21904bcc61", "generation config"),
+    PinnedFile(YUE2_GGUF_REPO, YUE2_GGUF_REVISION, "sidecars/yue2-qwen.tiktoken",
+               "Yue2-3B-GGUF/sidecars/yue2-qwen.tiktoken", 2561218,
+               "b2b1b8dfb5cc5f024bafc373121c6aba3f66f9a5a0269e243470a1de16a33186", "tokenizer"),
+    PinnedFile(YUE2_GGUF_REPO, YUE2_GGUF_REVISION, "sidecars/yue2-vae-config.json",
+               "Yue2-3B-GGUF/sidecars/yue2-vae-config.json", 1378,
+               "f0191bb9694009956de44e0c361a6f1334760be4c8f848e599bde242a54a0970", "vae config"),
+)
 
 
 # -- one file -------------------------------------------------------------------------------
@@ -511,8 +537,11 @@ class AudioCppPackageSet(MusicModelSet):
     audiocpp_models_dir` (`download_config`). `ENGINE` is the word `install_music_model_files` takes."""
 
     def __init__(self, *, engine: str, family: str, name: str, setting: str, default_precision: str,
-                 precisions: Dict[str, PinnedFile], backbone: Optional[str] = None, **kw: Any):
-        super().__init__(engine=engine, files=tuple(precisions.values()), models_subdir=(), **kw)
+                 precisions: Dict[str, PinnedFile], backbone: Optional[str] = None,
+                 companions: Sequence[PinnedFile] = (), **kw: Any):
+        super().__init__(engine=engine, files=tuple(precisions.values()) + tuple(companions), models_subdir=(), **kw)
+        # Files every precision needs beside its own (`music/audiocpp.py` PackagePrecision.companions), by target.
+        self.COMPANIONS: Dict[str, PinnedFile] = {f.target: f for f in companions}
         self.FAMILY = family
         # The YuE2 backbone a `yue2` package is (`music/audiocpp.py` YUE2_PRECISIONS); None for the others.
         self.BACKBONE = backbone
@@ -526,7 +555,11 @@ class AudioCppPackageSet(MusicModelSet):
         return chosen if chosen in self.PRECISIONS else self.DEFAULT_PRECISION
 
     def files(self, config: Optional[Dict[str, Any]] = None) -> Tuple[PinnedFile, ...]:
-        return (self.PRECISIONS[self.precision_of(config)],)
+        return (self.PRECISIONS[self.precision_of(config)],) + tuple(self.COMPANIONS.values())
+
+    def companions_size(self) -> int:
+        """The bytes of the companion files, which every precision downloads too."""
+        return sum(f.size for f in self.COMPANIONS.values())
 
     def download_config(self, settings: Any) -> Dict[str, Any]:
         """`{"models_dir", "precision"}` as the audio.cpp engine reads them (`music/audiocpp.py` `read_config`)."""
@@ -549,7 +582,8 @@ class AudioCppPackageSet(MusicModelSet):
         offered = audiocpp.precisions_of(self.FAMILY, self.BACKBONE)[precision]
         vram = (f"expected peak VRAM {offered.vram_mib / 1024:.2f} GiB ({offered.vram_note})" if offered.vram_mib
                 else "expected peak VRAM unmeasured")
-        return (f"{self.PURPOSE}: the {offered.label} package, {self.PRECISIONS[precision].size / 1e9:.2f} GB, "
+        size = self.PRECISIONS[precision].size + self.companions_size()
+        return (f"{self.PURPOSE}: the {offered.label} package, {size / 1e9:.2f} GB, "
                 f"{vram}; another precision is chosen with [music] {self.SETTING}")
 
 
@@ -624,6 +658,23 @@ AUDIOCPP_YUE2_RS_FTW_V1_MODELS = AudioCppPackageSet(
              "note": _RS_FTW_NOTE},
 )
 
+AUDIOCPP_YUE2_STOCK_MODELS = AudioCppPackageSet(
+    engine="yue2-stock",
+    family="yue2",
+    backbone="stock",
+    name="YuE2 3B",
+    setting="audiocpp_yue2_precision",
+    default_precision="q8_0",
+    precisions=YUE2_STOCK_FILES,
+    companions=YUE2_STOCK_COMPANION_FILES,
+    download_name="audiocpp-yue2-stock-models",
+    purpose="Making songs with YuE2 3B on audio.cpp (backbone stock) instead of yue2.cpp",
+    consequence="The YuE2 backbone stock keeps running on yue2.cpp until its audio.cpp package is downloaded.",
+    licence={"key": "cc-by-nc-4.0",
+             "url": f"https://huggingface.co/{YUE2_GGUF_REPO}/blob/{YUE2_GGUF_REVISION}/README.md",
+             "note": "CC BY-NC 4.0: non-commercial use only"},
+)
+
 SETS: Dict[str, MusicModelSet] = {
     "yue2": YUE2_MODELS,
     "acestep": ACESTEP_MODELS,
@@ -632,6 +683,7 @@ SETS: Dict[str, MusicModelSet] = {
     "acemusic": AUDIOCPP_ACE_MUSIC_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
+    "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,
 }
 
 # The audio.cpp packages by the word `install_music_model_files` takes, and by audio.cpp's family.
@@ -640,12 +692,13 @@ AUDIOCPP_PACKAGE_SETS: Dict[str, AudioCppPackageSet] = {
     "acemusic": AUDIOCPP_ACE_MUSIC_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
+    "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,
 }
 
 
 def for_engine(engine: str) -> MusicModelSet:
     """The model set of `yue2`, `acestep`, `vocal_separator`, or of an audio.cpp package: `mel_band_roformer`,
-    `acemusic`, `yue2-rs-ftw-4.6b-v2`, `yue2-rs-ftw-4.6b`; KeyError for anything else."""
+    `acemusic`, `yue2-rs-ftw-4.6b-v2`, `yue2-rs-ftw-4.6b`, `yue2-stock`; KeyError for anything else."""
     return SETS[engine]
 
 

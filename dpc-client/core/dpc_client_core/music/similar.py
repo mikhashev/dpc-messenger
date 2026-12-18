@@ -446,10 +446,11 @@ def sweep_temp_parts(generated_root: Path, active: Optional[set] = None) -> List
     return removed
 
 
-def on_audiocpp(params: Mapping[str, Any]) -> bool:
-    """Whether a song job runs on audio.cpp: YuE2 with a backbone audio.cpp runs (the door lets that through for
-    `generate_from_lyrics` only, `job_schemas.check_audiocpp_backbone`)."""
-    return params.get("engine") == js.ENGINE_YUE2 and params.get("backbone") in js.YUE2_AUDIOCPP_BACKBONES
+def on_audiocpp(runner: Any, job: Mapping[str, Any]) -> bool:
+    """Whether a song job runs on audio.cpp, as `runner.yue2_runs_on_audiocpp` decided at the start of its run (a
+    backbone only audio.cpp runs, which the door lets through for `generate_from_lyrics` only, or `stock` from
+    lyrics when audio.cpp's 3B package is here)."""
+    return bool(runner._yue2_on_audiocpp.get(job["id"]))
 
 
 async def run_song_job(runner: Any, job: dict) -> None:
@@ -461,9 +462,11 @@ async def run_song_job(runner: Any, job: dict) -> None:
     out_dir = runner.generated_root / job_id
     source_wav = out_dir / SOURCE_PART
     try:
-        engine = runner.engines.find(ac.KEY if on_audiocpp(params) else key)
+        if key == js.ENGINE_YUE2:
+            await runner.yue2_runs_on_audiocpp(job)
+        engine = runner.engines.find(ac.KEY if on_audiocpp(runner, job) else key)
         vram_mib: Optional[int] = None
-        if on_audiocpp(params):
+        if on_audiocpp(runner, job):
             backbone = params["backbone"]
             ask = getattr(engine, "yue2_problem", None)
             if engine is None or not callable(ask):
@@ -493,7 +496,7 @@ async def run_song_job(runner: Any, job: dict) -> None:
         try:
             async with engine.in_use(f"music job {job_id}", wait_s=None, check=runner._card_check(job_id),
                                      on_wait=shown, expected_s=expected,
-                                     **({"vram_mib": vram_mib} if on_audiocpp(params) else {})):
+                                     **({"vram_mib": vram_mib} if on_audiocpp(runner, job) else {})):
                 await shown.settled()
                 await _on_the_card(runner, job, prepared, engine)
                 await runner._align_in_the_jobs_use(job_id, engine)
@@ -633,7 +636,7 @@ async def _prepare(runner: Any, job: dict, out_dir: Path, source_wav: Path) -> _
                            endpoint="/synth")
     elif key == js.ENGINE_YUE2 and job_type == js.GENERATE_SIMILAR:
         pass        # its bodies wait for the codes, on the card (`_same_style_on_yue2`)
-    elif on_audiocpp(params):
+    elif on_audiocpp(runner, job):
         from .runner import ace_music_request_name, build_yue2_audiocpp_body
         check_song_context(params)
         for index in range(int(params["variants"])):
@@ -714,7 +717,7 @@ async def _on_the_card(runner: Any, job: dict, prepared: _Prepared, engine: Any)
         if await runner._cancelled(job_id):
             return
         raise
-    runner.current_engine = AUDIOCPP_KEY if on_audiocpp(params) else key
+    runner.current_engine = AUDIOCPP_KEY if on_audiocpp(runner, job) else key
     runner._song_dress[job_id] = prepared.dress
     engine_job: List[Optional[str]] = [None]
     try:
@@ -724,7 +727,7 @@ async def _on_the_card(runner: Any, job: dict, prepared: _Prepared, engine: Any)
             await _cover_on_yue2(runner, job, prepared, engine, engine_job)
         elif job_type == js.GENERATE_SIMILAR and key == js.ENGINE_YUE2:
             await _same_style_on_yue2(runner, job, prepared, engine, engine_job)
-        elif on_audiocpp(params):
+        elif on_audiocpp(runner, job):
             await runner._produce_yue2_on_audiocpp(job_id, text_view(params), prepared.seed, engine,
                                                    runner._song_precision.get(job_id))
         elif key == js.ENGINE_YUE2:

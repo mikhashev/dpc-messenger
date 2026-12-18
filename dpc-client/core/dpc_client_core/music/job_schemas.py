@@ -246,7 +246,8 @@ YUE2_DURATION_MIN_S, YUE2_DURATION_MAX_S, YUE2_DURATION_DEFAULT_S = 30, 360, 180
 # The backbones yue2.cpp loads, and those audio.cpp runs (`music/audiocpp.py` YUE2_PRECISIONS, Mike's call,
 # 2026-12-18): a job's backbone picks the server. RS-FTW runs from text and from lyrics only in this slice, and
 # with no adapter (`check_audiocpp_backbone`).
-YUE2_CPP_BACKBONES = ("stock", "rs-tw")
+YUE2_STOCK = "stock"   # the 3B backbone: yue2.cpp, or audio.cpp when its package is here (`runner.yue2_on_audiocpp`)
+YUE2_CPP_BACKBONES = (YUE2_STOCK, "rs-tw")
 YUE2_AUDIOCPP_BACKBONES = ("rs-ftw-4.6b-v2", "rs-ftw-4.6b")
 YUE2_BACKBONES = YUE2_CPP_BACKBONES + YUE2_AUDIOCPP_BACKBONES
 YUE2_BACKBONE_DEFAULT = "stock"
