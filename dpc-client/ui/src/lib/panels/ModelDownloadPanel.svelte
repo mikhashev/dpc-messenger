@@ -40,6 +40,7 @@
     restartText,
     type OptionalExtraNotice,
   } from '$lib/utils/optionalExtraDownload';
+  import { untrack } from 'svelte';
   import ModelDownloadDialog from '$lib/components/ModelDownloadDialog.svelte';
   import Toast from '$lib/components/Toast.svelte';
 
@@ -176,15 +177,20 @@
     }
   });
 
+  // Only the event is tracked: the effect writes progressMap and runningModels, and reading them tracked
+  // re-ran it on its own write until Svelte stopped it (effect_update_depth_exceeded), so the bar stayed
+  // empty (THE-DOWNLOAD-NOTICE-NEVER-SHOWS-A-PERCENT-BECAUSE-ITS-PROGRESS-EFFECT-LOOPS-ON-ITS-OWN-WRITE).
   $effect(() => {
     const payload = $modelDownloadProgress;
-    if (payload) {
-      progressMap = { ...progressMap, [payload.model_name]: payload };
-      if (!runningModels.includes(payload.model_name)) {
-        runningModels = [...runningModels, payload.model_name];
-      }
-    }
+    if (payload) untrack(() => recordProgress(payload));
   });
+
+  function recordProgress(payload: ModelDownloadProgressEvent) {
+    progressMap = { ...progressMap, [payload.model_name]: payload };
+    if (!runningModels.includes(payload.model_name)) {
+      runningModels = [...runningModels, payload.model_name];
+    }
+  }
 
   // The name people see for a download: its display_name from the request or the status, else the key.
   function shownName(modelName: string): string {
