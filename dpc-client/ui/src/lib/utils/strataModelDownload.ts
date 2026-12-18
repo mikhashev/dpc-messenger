@@ -40,7 +40,7 @@ export function modelTableSpaceText(sizeBytes: number): string {
 
 // The toast when a download ends: a Strata model names itself and its run config.
 export function completedToastText(
-    info: Pick<ModelDownloadRequiredEvent, 'purpose' | 'strata_model'> | undefined,
+    info: Pick<ModelDownloadRequiredEvent, 'purpose' | 'strata_model' | 'display_name'> | undefined,
     done: ModelDownloadCompletedEvent
 ): string {
     if (done.model_name === STRATA_MODEL_DOWNLOAD && info?.strata_model) {
@@ -48,5 +48,5 @@ export function completedToastText(
         return `✅ ${family} ${model} installed${done.run_config ? ` (${done.run_config})` : ''}.`;
     }
     if (isOptionalExtraDownload(done.model_name)) return `✅ ${restartText(done.model_name)}`;
-    return `✅ ${done.model_name} downloaded. ${info?.purpose || 'It'} is now available.`;
+    return `✅ ${info?.display_name || done.model_name} downloaded. ${info?.purpose || 'It'} is now available.`;
 }

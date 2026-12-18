@@ -352,10 +352,33 @@ class ModelDownloadService:
         return allowed
 
     def get_status(self, model_name: str) -> Dict[str, Any]:
-        return dict(self._status.get(model_name) or {"state": "missing"})
+        return self._with_display_name(model_name, self._status.get(model_name) or {"state": "missing"})
 
     def get_all_status(self) -> Dict[str, Dict[str, Any]]:
-        return {k: dict(v) for k, v in self._status.items()}
+        return {k: self._with_display_name(k, v) for k, v in self._status.items()}
+
+    def display_name(self, model_name: str, config: Optional[Dict[str, Any]] = None) -> Optional[str]:
+        """The name people see for a download module that states one (`display_name_of`, a music
+        engine's model files), else None and the key is shown (Mike's call, team chat 742)."""
+        read = getattr(_OTHER_DOWNLOADS.get(model_name), "display_name_of", None)
+        if read is None:
+            return None
+        try:
+            if config is None:
+                config = self._download_config(model_name, None)
+            return _for_alias(read, config) or None
+        except Exception:
+            logger.debug("Could not read the shown name of %s", model_name, exc_info=True)
+            return None
+
+    def _with_display_name(self, model_name: str, entry: Dict[str, Any]) -> Dict[str, Any]:
+        """A status entry with `display_name`, so a notice drawn from the status alone (after a reconnect)
+        shows the name and not the key."""
+        out = dict(entry)
+        shown = self.display_name(model_name)
+        if shown:
+            out["display_name"] = shown
+        return out
 
     def _set_status(self, model_name: str, state: str, error: Optional[str] = None) -> None:
         entry: Dict[str, Any] = {"state": state}
@@ -480,6 +503,16 @@ class ModelDownloadService:
             "installed_bytes_min": installed_min,
             "provider_alias": provider_alias,
         }
+        if other is not None:
+            # The name people see instead of the key, and where the files come from (Mike's call,
+            # team chat 742): stated by a music engine's model files; absent otherwise.
+            shown = self.display_name(model_name, config)
+            if shown:
+                payload["display_name"] = shown
+            read_source = getattr(other, "source_of", None)
+            source = _for_alias(read_source, config) if read_source is not None else None
+            if source:
+                payload["source"] = source
         licence = getattr(other, "LICENCE", None) if other is not None else None
         if licence:
             # The weights' licence ({key, url, note}), shown before the person agrees; a download

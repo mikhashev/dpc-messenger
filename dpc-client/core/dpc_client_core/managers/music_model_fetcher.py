@@ -381,9 +381,11 @@ class MusicModelSet:
     `CONSEQUENCE_IF_DECLINED`, `LICENCE`, `is_present`, `size_bytes`, `location`, `download`)."""
 
     def __init__(self, *, engine: str, download_name: str, purpose: str, consequence: str,
-                 licence: Dict[str, str], files: Sequence[PinnedFile], models_subdir: Tuple[str, ...]):
+                 licence: Dict[str, str], files: Sequence[PinnedFile], models_subdir: Tuple[str, ...],
+                 name: Optional[str] = None):
         self.ENGINE = engine
         self.DOWNLOAD_NAME = download_name
+        self._name = name
         self.PURPOSE = purpose
         self.CONSEQUENCE_IF_DECLINED = consequence
         self.LICENCE = dict(licence)
@@ -392,6 +394,24 @@ class MusicModelSet:
 
     def __repr__(self) -> str:
         return f"<MusicModelSet {self.DOWNLOAD_NAME}>"
+
+    # -- what people see ---------------------------------------------------------------
+
+    @property
+    def NAME(self) -> Optional[str]:
+        return self._name
+
+    def display_name_of(self, config: Optional[Dict[str, Any]] = None) -> Optional[str]:
+        """The name the consent dialog and the download notices show; `DOWNLOAD_NAME` stays the key
+        (Mike's call, team chat 742, 2026-12-18). None: the key is shown."""
+        return self.NAME
+
+    def source_of(self, config: Optional[Dict[str, Any]] = None) -> str:
+        """Where the files come from, as the dialog shows it: `<repo> — <file>, <file>` per repository."""
+        by_repo: Dict[str, List[str]] = {}
+        for f in self.files(config):
+            by_repo.setdefault(f.repo, []).append(f.name)
+        return "; ".join(f"{repo} — {', '.join(names)}" for repo, names in by_repo.items())
 
     # -- the folder --------------------------------------------------------------------
 
@@ -495,6 +515,7 @@ class MusicModelSet:
 YUE2_MODELS = MusicModelSet(
     engine="yue2",
     download_name="yue2-models",
+    name="YuE2 3B (Q8_0) for yue2.cpp",
     purpose="Making songs with yue2.cpp in the Music Player's Create panel (the YuE2 3B Q8 backbone and its VAE)",
     consequence="yue2.cpp stays not installed in the Create panel until its model files are downloaded.",
     licence={"key": "cc-by-nc-4.0",
@@ -507,6 +528,7 @@ YUE2_MODELS = MusicModelSet(
 ACESTEP_MODELS = MusicModelSet(
     engine="acestep",
     download_name="acestep-models",
+    name="ACE-Step 1.5 for acestep.cpp",
     purpose=("Making songs with acestep.cpp in the Music Player's Create panel (the ACE-Step 1.5 4B LM, "
              "turbo DiT, text encoder and VAE)"),
     consequence="acestep.cpp stays not installed in the Create panel until its model files are downloaded.",
@@ -520,6 +542,7 @@ ACESTEP_MODELS = MusicModelSet(
 VOCAL_SEPARATOR_MODELS = MusicModelSet(
     engine="vocal_separator",
     download_name="vocal-separator-models",
+    name="Mel-Band RoFormer for audio-separator",
     purpose="Separating a track into vocal and accompaniment stems with Mel-Band RoFormer",
     consequence="Separate vocals stays not installed in the Music Player until the Mel-Band RoFormer checkpoint is downloaded.",
     licence={"key": "mit",
@@ -536,7 +559,7 @@ class AudioCppPackageSet(MusicModelSet):
     (`PRECISIONS`), and the download brings the one `[music] <SETTING>` chooses, into `[music]
     audiocpp_models_dir` (`download_config`). `ENGINE` is the word `install_music_model_files` takes."""
 
-    def __init__(self, *, engine: str, family: str, name: str, setting: str, default_precision: str,
+    def __init__(self, *, engine: str, family: str, setting: str, default_precision: str,
                  precisions: Dict[str, PinnedFile], backbone: Optional[str] = None,
                  companions: Sequence[PinnedFile] = (), **kw: Any):
         super().__init__(engine=engine, files=tuple(precisions.values()) + tuple(companions), models_subdir=(), **kw)
@@ -545,7 +568,6 @@ class AudioCppPackageSet(MusicModelSet):
         self.FAMILY = family
         # The YuE2 backbone a `yue2` package is (`music/audiocpp.py` YUE2_PRECISIONS); None for the others.
         self.BACKBONE = backbone
-        self.NAME = name
         self.SETTING = setting
         self.DEFAULT_PRECISION = default_precision
         self.PRECISIONS: Dict[str, PinnedFile] = dict(precisions)
@@ -556,6 +578,15 @@ class AudioCppPackageSet(MusicModelSet):
 
     def files(self, config: Optional[Dict[str, Any]] = None) -> Tuple[PinnedFile, ...]:
         return (self.PRECISIONS[self.precision_of(config)],) + tuple(self.COMPANIONS.values())
+
+    @property
+    def NAME(self) -> str:
+        """The package's name, the one the audio.cpp engine gives it (`music/audiocpp.py` package_name)."""
+        from ..music.audiocpp import package_name
+        return package_name(self.FAMILY, self.BACKBONE)
+
+    def display_name_of(self, config: Optional[Dict[str, Any]] = None) -> str:
+        return f"{self.NAME} ({self.precision_of(config).upper()}) for audio.cpp"
 
     def companions_size(self) -> int:
         """The bytes of the companion files, which every precision downloads too."""
@@ -590,7 +621,6 @@ class AudioCppPackageSet(MusicModelSet):
 AUDIOCPP_MEL_BAND_ROFORMER_MODELS = AudioCppPackageSet(
     engine="mel_band_roformer",
     family="mel_band_roformer",
-    name="Mel-Band RoFormer",
     setting="audiocpp_mel_band_roformer_precision",
     default_precision="f16",
     precisions=MEL_BAND_ROFORMER_FILES,
@@ -606,7 +636,6 @@ AUDIOCPP_MEL_BAND_ROFORMER_MODELS = AudioCppPackageSet(
 AUDIOCPP_ACE_MUSIC_MODELS = AudioCppPackageSet(
     engine="acemusic",
     family="ace_music",
-    name="ACE Music V1 Flash",
     setting="audiocpp_ace_music_precision",
     default_precision="q8_0",
     precisions=ACE_MUSIC_FILES,
@@ -630,7 +659,6 @@ AUDIOCPP_YUE2_RS_FTW_V2_MODELS = AudioCppPackageSet(
     engine="yue2-rs-ftw-4.6b-v2",
     family="yue2",
     backbone="rs-ftw-4.6b-v2",
-    name="YuE2 RS-FTW 4.6B v2",
     setting="audiocpp_yue2_precision",
     default_precision="q8_0",
     precisions=YUE2_RS_FTW_V2_FILES,
@@ -646,7 +674,6 @@ AUDIOCPP_YUE2_RS_FTW_V1_MODELS = AudioCppPackageSet(
     engine="yue2-rs-ftw-4.6b",
     family="yue2",
     backbone="rs-ftw-4.6b",
-    name="YuE2 RS-FTW 4.6B",
     setting="audiocpp_yue2_precision",
     default_precision="q8_0",
     precisions=YUE2_RS_FTW_V1_FILES,
@@ -662,7 +689,6 @@ AUDIOCPP_YUE2_STOCK_MODELS = AudioCppPackageSet(
     engine="yue2-stock",
     family="yue2",
     backbone="stock",
-    name="YuE2 3B",
     setting="audiocpp_yue2_precision",
     default_precision="q8_0",
     precisions=YUE2_STOCK_FILES,

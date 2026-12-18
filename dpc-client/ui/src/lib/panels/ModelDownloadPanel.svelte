@@ -186,6 +186,11 @@
     }
   });
 
+  // The name people see for a download: its display_name from the request or the status, else the key.
+  function shownName(modelName: string): string {
+    return rememberedInfo[modelName]?.display_name || statusMap[modelName]?.display_name || modelName;
+  }
+
   function finishRunning(modelName: string) {
     runningModels = runningModels.filter((n) => n !== modelName);
     const { [modelName]: _done, ...rest } = progressMap;
@@ -209,7 +214,10 @@
         if (!restartNeeded.includes(payload.model_name)) restartNeeded = [...restartNeeded, payload.model_name];
         extraNotices = extraNotices.filter((n) => n.extra !== payload.model_name);
       } else {
-        modelDownloadToastMessage = completedToastText(info, payload);
+        modelDownloadToastMessage = completedToastText(
+          { purpose: info?.purpose ?? '', strata_model: info?.strata_model, display_name: shownName(payload.model_name) },
+          payload,
+        );
         modelDownloadToastType = 'info';
         modelDownloadToastCommand = null;
         showModelDownloadToast = true;
@@ -232,7 +240,7 @@
         // with the terminal command, kept until acted on.
         extraNotices = [...extraNotices.filter((n) => n.extra !== notice.extra), notice];
       } else {
-        const toast = modelDownloadFailedToast(payload);
+        const toast = modelDownloadFailedToast(payload, shownName(payload.model_name));
         modelDownloadToastMessage = toast.message;
         modelDownloadToastType = toast.type;
         modelDownloadToastCommand = toast.command;
@@ -360,6 +368,8 @@
 <ModelDownloadDialog
   open={showModelDownloadDialog}
   modelName={current?.model_name || ''}
+  displayName={current?.display_name || ''}
+  source={current?.source || ''}
   purpose={current?.purpose || ''}
   consequenceIfDeclined={current?.consequence_if_declined || ''}
   sizeBytes={current?.size_bytes ?? null}
@@ -412,7 +422,7 @@
         {@const p = progressMap[name]}
         <div class="model-download-notice running">
           <span class="notice-text">
-            Downloading <strong>{name}</strong>{p?.progress_percent != null ? ` — ${p.progress_percent.toFixed(0)}%` : '…'}
+            Downloading <strong>{shownName(name)}</strong>{p?.progress_percent != null ? ` — ${p.progress_percent.toFixed(0)}%` : '…'}
           </span>
           <div class="notice-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={p?.progress_percent ?? undefined}>
             <div class="notice-fill" style="width: {p?.progress_percent ?? 0}%"></div>
@@ -423,7 +433,7 @@
     {#each askAgainModels as [name, entry] (name)}
       <div class="model-download-notice">
         <span class="notice-text">
-          {rememberedInfo[name]?.purpose || 'A feature'} is off: <strong>{name}</strong> not downloaded
+          {rememberedInfo[name]?.purpose || 'A feature'} is off: <strong>{shownName(name)}</strong> not downloaded
         </span>
         <button class="notice-action" disabled={installingExtras.includes(name)} onclick={() => handleAskAgain(name, entry.state)}>
           Download…

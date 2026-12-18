@@ -581,6 +581,10 @@ export interface ModelDownloadRequiredEvent {
     // The weights' licence, shown before the person agrees (a music engine's model files);
     // absent for a download that states none.
     licence?: DownloadLicence | null;
+    // The name shown instead of model_name, which stays the key, and where the files come from
+    // (`<repo> — <file>, <file>`); a music engine's model files only (Mike's call, team chat 742).
+    display_name?: string | null;
+    source?: string | null;
 }
 
 export interface DownloadLicence {
@@ -627,6 +631,8 @@ export interface ModelDownloadStatusEntry {
     bytes_done?: number;
     total_bytes?: number | null;
     progress_percent?: number | null;
+    // As on ModelDownloadRequiredEvent: so a notice drawn from the status alone shows the name.
+    display_name?: string | null;
 }
 
 // --- Group Chat Event Payloads ---

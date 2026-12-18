@@ -15,11 +15,12 @@ export const OFF_BY_EXTRA: Record<string, string> = {
     'graph-ner': 'Graph entity extraction (GLiNER) is off',
 };
 
-export function modelDownloadFailedToast(payload: ModelDownloadFailedEvent): ModelDownloadFailedToast {
+// `shownName`: the download's display_name when the panel knows it; else the model_name is shown.
+export function modelDownloadFailedToast(payload: ModelDownloadFailedEvent, shownName?: string | null): ModelDownloadFailedToast {
     const off = payload.extra ? OFF_BY_EXTRA[payload.extra] : undefined;
     if (!payload.extra || !payload.command || !off) {
         return {
-            message: `❌ ${payload.model_name} download failed: ${payload.error}`,
+            message: `❌ ${shownName || payload.model_name} download failed: ${payload.error}`,
             type: 'error',
             command: null,
         };

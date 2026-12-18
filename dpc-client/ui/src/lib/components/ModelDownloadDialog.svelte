@@ -13,6 +13,10 @@
   // than guessed.
   export let open: boolean = false;
   export let modelName: string = '';
+  // What is shown instead of modelName, which stays the key, and where the files come from (a music
+  // engine's model files, Mike's call, team chat 742); empty: modelName is shown and no source line.
+  export let displayName: string = '';
+  export let source: string = '';
   export let purpose: string = '';
   export let consequenceIfDeclined: string = '';
   export let sizeBytes: number | null = null;
@@ -108,7 +112,7 @@
         <!-- Model Info -->
         <div class="section">
           <p class="model-message">
-            <strong>{modelName}</strong> is not on this machine yet.
+            <strong>{displayName || modelName}</strong> is not on this machine yet.
           </p>
           {#if purpose}
             <p class="model-details">
@@ -122,6 +126,9 @@
 
         <!-- Download Size Info -->
         <div class="section info-box">
+          {#if source}
+            <p><strong>Source:</strong> {source}</p>
+          {/if}
           <p><strong>Download Size:</strong> {sizeText}</p>
           {#if extrasLine}
             <p class="space-warning">{extrasLine}</p>
