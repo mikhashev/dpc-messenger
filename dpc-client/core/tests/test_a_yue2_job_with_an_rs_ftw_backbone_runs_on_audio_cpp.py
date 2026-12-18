@@ -338,7 +338,7 @@ def test_each_rs_ftw_package_is_pinned_and_downloads_the_chosen_precision(tmp_pa
     assert v2.PRECISIONS["q8_0"].sha256 == "e4091c44e0483d77e9925ddbbedfaff0cff9393a5600c116eeba7186341fc4e0"
     assert v2.files({"precision": "bf16"})[0].target == "Yue2-3B-GGUF/rs-ftw-4.6b-v2/yue2-rs-ftw-4.6b-v2-bf16.gguf"
     assert v2.files({})[0].role == "q8_0"
-    assert "[music] audiocpp_yue2_precision" in v2.purpose_of({"precision": "q8_0"})
+    assert "another precision in the engine settings" in v2.purpose_of({"precision": "q8_0"})
     assert "6.34 GiB" in v2.purpose_of({"precision": "q8_0"}) and "unmeasured" in v2.purpose_of({"precision": "bf16"})
     settings = SimpleNamespace(dpc_home_dir=str(tmp_path),
                                get=lambda s, k, f=None: {"audiocpp_yue2_precision": "bf16"}.get(k, f))

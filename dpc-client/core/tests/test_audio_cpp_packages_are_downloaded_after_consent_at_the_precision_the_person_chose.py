@@ -275,7 +275,10 @@ class TestTheConsent:
         [payload] = host.api.named("model_download_required")
         chosen = models.PRECISIONS[written or models.DEFAULT_PRECISION]
         assert payload["size_bytes"] == chosen.size
-        assert f"the {label} package" in payload["purpose"] and setting in payload["purpose"]
+        # The precision is in the name, the size in its own line, the purpose one sentence (team chat 751).
+        assert payload["display_name"] == f"{models.NAME} ({label}) for audio.cpp"
+        assert "peak VRAM" in payload["purpose"] and "another precision in the engine settings" in payload["purpose"]
+        assert setting not in payload["purpose"] and " GB" not in payload["purpose"]
         assert payload["licence"] == models.LICENCE
         assert Path(payload["cache_path"]) == host.home / "models" / "audio-cpp"
         assert host.api.named("model_download_started") == []

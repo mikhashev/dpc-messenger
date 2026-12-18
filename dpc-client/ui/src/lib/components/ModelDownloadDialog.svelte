@@ -5,7 +5,8 @@
   import { logAction } from '$lib/utils/actionLog';
   import { licenceText, licenceUrl } from '$lib/utils/downloadLicence';
   import { optionalExtraLine } from '$lib/utils/optionalExtraDownload';
-  import type { DownloadLicence } from '$lib/types';
+  import { fileHeading, filesHeading, formatSize, stateLine, type MissingFile } from '$lib/utils/downloadProgress';
+  import type { DownloadLicence, ModelDownloadProgressEvent } from '$lib/types';
 
   // Props — generic across any download (Whisper, bge-m3, the Camoufox
   // browser binary, ...), so no text below names one source. No numeric
@@ -35,20 +36,23 @@
   // The weights' licence, shown before the person agrees; null = the download states none,
   // and the dialog shows no licence line.
   export let licence: DownloadLicence | null = null;
+  // The files this download brings, with their sizes (a music engine's model files); empty: no list.
+  export let missingFiles: MissingFile[] = [];
   export let downloading: boolean = false;
-  // From model_download_progress; null until the first report arrives.
-  export let progressPercent: number | null = null;
-  export let bytesDone: number | null = null;
-  export let totalBytes: number | null = null;
+  // The latest model_download_progress for it, null until the first one; and its speed in bytes/s.
+  export let progress: ModelDownloadProgressEvent | null = null;
+  export let rate: number | null = null;
 
   const dispatch = createEventDispatcher();
 
   const gb = (n: number) => (n / 1e9).toFixed(2);
-  $: progressText = bytesDone == null
-    ? ''
-    : totalBytes
-      ? `${gb(bytesDone)} of ${gb(totalBytes)} GB`
-      : `${gb(bytesDone)} GB so far`;
+  $: shownName = displayName || modelName;
+  $: state = stateLine(progress, rate);
+  $: heading = fileHeading(progress);
+  $: bytesLine = progress && progress.total_bytes
+    ? `${formatSize(progress.bytes_done)} of ${formatSize(progress.total_bytes)}`
+    : '';
+  $: filesLine = filesHeading(missingFiles, source);
 
   $: sizeText = sizeBytes == null
     ? 'Size unknown'
@@ -98,102 +102,78 @@
   function handleClose() {
     dispatch('close');
   }
+
+  // Esc and a click outside hide it as ✕ does (while it downloads, Hide says the same in words).
+  function onKeydown(event: KeyboardEvent) {
+    if (open && event.key === 'Escape') handleClose();
+  }
+
+  function onOverlayClick(event: MouseEvent) {
+    if (event.target === event.currentTarget) handleClose();
+  }
 </script>
 
+<svelte:window on:keydown={onKeydown} />
+
 {#if open}
-  <div class="modal-overlay" role="presentation">
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div class="modal-overlay" role="presentation" on:click={onOverlayClick}>
     <div class="modal" role="dialog" aria-labelledby="dialog-title" tabindex="-1">
       <div class="modal-header">
-        <h2 id="dialog-title">📥 Download Required</h2>
+        <div>
+          <h2 id="dialog-title">{downloading ? 'Downloading' : 'Download'} {shownName}</h2>
+          <p class="sub">{sizeText}</p>
+        </div>
         <button class="btn-close" on:click={handleClose} aria-label={downloading ? 'Hide (the download continues)' : 'Close'} title={downloading ? 'Hide — the download continues in the background' : 'Close'}>✕</button>
       </div>
 
       <div class="modal-body">
-        <!-- Model Info -->
-        <div class="section">
-          <p class="model-message">
-            <strong>{displayName || modelName}</strong> is not on this machine yet.
-          </p>
-          {#if purpose}
-            <p class="model-details">
-              It is required for: {purpose}. Would you like to download it now?
-            </p>
-          {/if}
-          {#if consequenceIfDeclined}
-            <p class="model-details">{consequenceIfDeclined}</p>
-          {/if}
-        </div>
-
-        <!-- Download Size Info -->
-        <div class="section info-box">
-          {#if source}
-            <p><strong>Source:</strong> {source}</p>
-          {/if}
-          <p><strong>Download Size:</strong> {sizeText}</p>
-          {#if extrasLine}
-            <p class="space-warning">{extrasLine}</p>
-          {/if}
-          {#if extraInstallLine}
-            <p class="space-warning" data-extra-install-line>{extraInstallLine}</p>
-          {/if}
-          <p><strong>Cache Location:</strong> <code>{cachePath}</code></p>
-          <p class:space-short={shortOfSpace}><strong>Disk Space:</strong> {spaceText}{shortOfSpace ? ' — not enough; free some space first' : ''}</p>
-          {#if verdict === 'may_not_fit'}
-            <p class="space-warning">May not fit: depends on the package the updater picks for this machine's card. If it does not, the install stops after its first part has downloaded.</p>
-          {/if}
-          {#if providerAlias}
-            <p><strong>Provider:</strong> {providerAlias}</p>
-          {/if}
-          {#if licenceLine}
-            <p class="licence-line" data-download-licence><strong>Licence:</strong> {licenceLine}{#if licenceLink} — <a href={licenceLink} target="_blank" rel="noopener noreferrer">licence text</a>{/if}</p>
-          {/if}
-        </div>
-
-        <!-- Instructions -->
-        <div class="section instructions">
-          <p><strong>What happens next:</strong></p>
-          <ul>
-            <li>It will be downloaded to the location above (may take a few minutes)</li>
-            <li>After download, it is kept there for offline use</li>
-            <li>You only need to download once</li>
-          </ul>
-        </div>
-
-        <!-- Download Progress (if downloading) -->
         {#if downloading}
-          <div class="section progress-section">
-            <p class="downloading-text">⏳ Downloading{progressPercent != null ? ` — ${progressPercent.toFixed(0)}%` : '...'}</p>
-            <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={progressPercent ?? undefined}>
-              <div class="progress-fill" class:indeterminate={progressPercent == null} style="width: {progressPercent ?? 100}%"></div>
+          <div class="progress-section" data-download-progress>
+            <div class="progress-line"><span>{heading}</span><span class="muted">{progress?.progress_percent != null ? `${Math.floor(progress.progress_percent)}%` : ''}</span></div>
+            <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={progress?.progress_percent ?? undefined}>
+              <div class="progress-fill" class:indeterminate={state.indeterminate} class:warn={state.tone === 'warn'} style="width: {state.indeterminate ? 30 : progress?.progress_percent ?? 0}%"></div>
             </div>
-            {#if progressText}<p class="downloading-note">{progressText}</p>{/if}
-            <p class="downloading-note">It runs in the background: you can close this window and keep working.</p>
+            <div class="progress-line"><span class="muted" class:warn-text={state.tone === 'warn'}>{state.text}</span><span class="muted">{bytesLine}</span></div>
+            <p class="caption">It keeps going when this window is hidden; the notice below the player shows it.</p>
           </div>
+        {:else}
+          {#if purpose}<p class="purpose">Needed for: {purpose}.</p>{/if}
+          {#if consequenceIfDeclined}<p class="consequence">{consequenceIfDeclined}</p>{/if}
+        {/if}
+
+        <dl class="facts">
+          <dt>Size</dt><dd>{sizeText}</dd>
+          <dt>Folder</dt><dd><code>{cachePath}</code></dd>
+          <dt>Disk</dt><dd class:space-short={shortOfSpace}>{spaceText}{shortOfSpace ? ' — not enough; free some space first' : ''}</dd>
+          {#if providerAlias}<dt>Provider</dt><dd>{providerAlias}</dd>{/if}
+          {#if licenceLine}
+            <dt>Licence</dt><dd class="licence-line" data-download-licence>{licenceLine}{#if licenceLink} — <a href={licenceLink} target="_blank" rel="noopener noreferrer">licence text</a>{/if}</dd>
+          {/if}
+        </dl>
+        {#if extrasLine}<p class="space-warning">{extrasLine}</p>{/if}
+        {#if extraInstallLine}<p class="space-warning" data-extra-install-line>{extraInstallLine}</p>{/if}
+        {#if verdict === 'may_not_fit'}
+          <p class="space-warning">May not fit: depends on the package the updater picks for this machine's card. If it does not, the install stops after its first part has downloaded.</p>
+        {/if}
+        {#if filesLine}
+          <details class="files" data-download-files>
+            <summary>{filesLine}</summary>
+            <ul>{#each missingFiles as f (f.name)}<li>{f.name} — {formatSize(f.size_bytes)}</li>{/each}</ul>
+          </details>
+        {:else if source}
+          <p class="caption">From {source}</p>
         {/if}
       </div>
 
       <div class="modal-footer">
-        <button
-          class="btn-remind"
-          on:click={handleDontRemind}
-          disabled={downloading}
-        >
-          Don't remind me
-        </button>
-        <button
-          class="btn-cancel"
-          on:click={handleNotNow}
-          disabled={downloading}
-        >
-          Not now
-        </button>
-        <button
-          class="btn-download"
-          on:click={handleDownload}
-          disabled={downloading || shortOfSpace}
-        >
-          {downloading ? '⏳ Downloading...' : '📥 Download'}
-        </button>
+        {#if downloading}
+          <button class="btn-download" on:click={handleClose}>Hide</button>
+        {:else}
+          <button class="btn-remind" on:click={handleDontRemind}>Don't remind me</button>
+          <button class="btn-cancel" on:click={handleNotNow}>Not now</button>
+          <button class="btn-download" on:click={handleDownload} disabled={shortOfSpace}>Download</button>
+        {/if}
       </div>
     </div>
   </div>
@@ -233,10 +213,120 @@
     align-items: center;
   }
 
+  .modal-header {
+    align-items: flex-start;
+  }
+
   .modal-header h2 {
     margin: 0;
-    font-size: 1.25rem;
+    font-size: 1.15rem;
     color: #e0e0e0;
+  }
+
+  .sub {
+    margin: 2px 0 0;
+    color: #9a9ea6;
+    font-size: 0.85rem;
+  }
+
+  .purpose {
+    margin: 0 0 6px;
+    color: #d0d0d0;
+  }
+
+  .consequence {
+    margin: 0 0 12px;
+    color: #9a9ea6;
+    font-size: 0.9rem;
+  }
+
+  .facts {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 4px 14px;
+    background: #2a2a2a;
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin: 0 0 8px;
+    font-size: 0.9rem;
+    color: #d0d0d0;
+  }
+
+  .facts dt {
+    color: #9a9ea6;
+  }
+
+  .facts dd {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .facts .space-short {
+    color: #f48771;
+  }
+
+  .facts .licence-line {
+    color: #e2c08d;
+  }
+
+  .facts a {
+    color: #4a9eff;
+  }
+
+  .facts code {
+    font-family: 'Courier New', monospace;
+    font-size: 0.85rem;
+    color: #7ec699;
+  }
+
+  .space-warning {
+    color: #e2c08d;
+    font-size: 0.85rem;
+    margin: 4px 0;
+  }
+
+  .files {
+    font-size: 0.85rem;
+    color: #9a9ea6;
+    margin-top: 6px;
+  }
+
+  .files summary {
+    cursor: pointer;
+  }
+
+  .files ul {
+    margin: 6px 0 0;
+    padding-left: 18px;
+    font-family: 'Courier New', monospace;
+    font-size: 0.8rem;
+  }
+
+  .caption {
+    margin: 6px 0 0;
+    color: #9a9ea6;
+    font-size: 0.82rem;
+  }
+
+  .progress-section {
+    margin-bottom: 12px;
+  }
+
+  .progress-line {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 0.9rem;
+    color: #d0d0d0;
+  }
+
+  .muted {
+    color: #9a9ea6;
+  }
+
+  .warn-text {
+    color: #e2c08d;
   }
 
   .btn-close {
@@ -265,115 +355,30 @@
     flex: 1;
   }
 
-  .section {
-    margin-bottom: 16px;
-  }
 
-  .model-message {
-    font-size: 1.1rem;
-    color: #e0e0e0;
-    margin-bottom: 8px;
-  }
 
-  .model-message strong {
-    color: #4a9eff;
-  }
 
-  .model-details {
-    color: #b0b0b0;
-    font-size: 0.95rem;
-    margin: 0 0 6px 0;
-  }
 
-  .info-box {
-    background: #2a2a2a;
-    border: 1px solid #3c3c3c;
-    border-radius: 4px;
-    padding: 12px;
-  }
 
-  .info-box p {
-    margin: 6px 0;
-    color: #d0d0d0;
-    font-size: 0.9rem;
-  }
 
-  .info-box .space-short {
-    color: #f48771;
-  }
 
-  .info-box .space-warning {
-    color: #e2c08d;
-  }
 
-  .info-box .licence-line {
-    color: #e2c08d;
-  }
 
-  .info-box .licence-line a {
-    color: #4a9eff;
-  }
 
-  .info-box code {
-    background: #1a1a1a;
-    padding: 2px 6px;
-    border-radius: 3px;
-    font-family: 'Courier New', monospace;
-    font-size: 0.85rem;
-    color: #7ec699;
-  }
 
-  .instructions {
-    background: #2a2a2a;
-    border-left: 3px solid #4a9eff;
-    padding: 12px;
-    border-radius: 4px;
-  }
 
-  .instructions p {
-    margin: 0 0 8px 0;
-    color: #d0d0d0;
-    font-size: 0.9rem;
-  }
 
-  .instructions ul {
-    margin: 8px 0 0 0;
-    padding-left: 20px;
-    color: #b0b0b0;
-    font-size: 0.9rem;
-  }
 
-  .instructions li {
-    margin-bottom: 6px;
-  }
 
-  .progress-section {
-    background: #2a2a2a;
-    border-left: 3px solid #ffa500;
-    padding: 12px;
-    border-radius: 4px;
-    text-align: center;
-  }
 
-  .downloading-text {
-    margin: 0 0 8px 0;
-    color: #ffa500;
-    font-size: 1rem;
-    font-weight: 500;
-  }
 
-  .downloading-note {
-    margin: 0;
-    color: #b0b0b0;
-    font-size: 0.85rem;
-  }
 
   .progress-bar {
-    height: 8px;
+    height: 6px;
     background: #3c3c3c;
-    border-radius: 4px;
+    border-radius: 3px;
     overflow: hidden;
-    margin: 0 0 8px 0;
+    margin: 6px 0;
   }
 
   .progress-fill {
@@ -383,7 +388,16 @@
   }
 
   .progress-fill.indeterminate {
-    opacity: 0.35;
+    animation: slide 1.4s ease-in-out infinite;
+  }
+
+  .progress-fill.warn {
+    background: #e2c08d;
+  }
+
+  @keyframes slide {
+    0% { margin-left: -30%; }
+    100% { margin-left: 100%; }
   }
 
   .modal-footer {

@@ -2,7 +2,8 @@
 
 `DOWNLOAD_NAME` (`audiocpp-yue2-stock-models`) stays the key the status, the remembered decline and the events
 carry; the offer and the status add `display_name` ("YuE2 3B (Q8_0) for audio.cpp") and the offer `source`
-(`<repo> — <file>, <file>`). Mike's call, team chat 742, 2026-12-18. One source for a package's name: the
+(the repositories) with `missing_files` (`[{name, size_bytes}]`, what Download fetches) and `file_count`.
+Mike's call, team chat 742 and 751 (with Anti's points in 750), 2026-12-18. One source for a package's name: the
 audio.cpp engine's `package_name`.
 """
 
@@ -57,12 +58,32 @@ class TestTheSets:
         for models in mmf.AUDIOCPP_PACKAGE_SETS.values():
             assert models.NAME == ac.package_name(models.FAMILY, models.BACKBONE)
 
-    def test_the_source_names_the_repository_and_every_file_of_the_chosen_precision(self):
-        q8 = mmf.AUDIOCPP_YUE2_STOCK_MODELS.source_of({"precision": "q8_0"})
-        assert q8 == ("audio-cpp/Yue2-3B-GGUF — yue2-3b-q8_0.gguf, yue2-vae-f16.gguf, sidecars/yue2-model-config.json, "
-                      "sidecars/yue2-generation-config.json, sidecars/yue2-qwen.tiktoken, sidecars/yue2-vae-config.json")
-        bf16 = mmf.AUDIOCPP_YUE2_STOCK_MODELS.source_of({"precision": "bf16"})
-        assert "yue2-3b-bf16.gguf" in bf16 and "q8_0" not in bf16
+    def test_the_source_names_the_repository_and_the_missing_files_name_the_chosen_precisions(self, tmp_path):
+        stock = mmf.AUDIOCPP_YUE2_STOCK_MODELS
+        q8 = {"precision": "q8_0", "models_dir": str(tmp_path)}
+        assert stock.source_of(q8) == "audio-cpp/Yue2-3B-GGUF"
+        assert stock.file_count(q8) == 6
+        assert stock.missing_files(q8) == [
+            {"name": "yue2-3b-q8_0.gguf", "size_bytes": 4264195616},
+            {"name": "yue2-vae-f16.gguf", "size_bytes": 265218656},
+            {"name": "sidecars/yue2-model-config.json", "size_bytes": 959},
+            {"name": "sidecars/yue2-generation-config.json", "size_bytes": 466},
+            {"name": "sidecars/yue2-qwen.tiktoken", "size_bytes": 2561218},
+            {"name": "sidecars/yue2-vae-config.json", "size_bytes": 1378}]
+        bf16 = [f["name"] for f in stock.missing_files({"precision": "bf16", "models_dir": str(tmp_path)})]
+        assert bf16[0] == "yue2-3b-bf16.gguf" and not any("q8_0" in n for n in bf16)
+
+    def test_a_package_missing_one_file_lists_that_file_only(self, tmp_path):
+        stock = mmf.AUDIOCPP_YUE2_STOCK_MODELS
+        config = {"precision": "q8_0", "models_dir": str(tmp_path)}
+        for f in stock.files(config):
+            if f.name != "sidecars/yue2-vae-config.json":
+                target = tmp_path / f.target
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with open(target, "wb") as out:
+                    out.truncate(f.size)          # sparse: the size is what presence reads
+        assert stock.missing_files(config) == [{"name": "sidecars/yue2-vae-config.json", "size_bytes": 1378}]
+        assert stock.file_count(config) == 6
 
     def test_a_set_from_two_repositories_names_each(self, monkeypatch):
         files = (mmf.PinnedFile("a/one", "r", "x.gguf", "x.gguf", 1, "0" * 64, "x"),
@@ -70,7 +91,7 @@ class TestTheSets:
                  mmf.PinnedFile("a/one", "r", "z.gguf", "z.gguf", 1, "0" * 64, "z"))
         models = mmf.MusicModelSet(engine="t", download_name="t-models", purpose="p", consequence="c",
                                    licence={"key": "mit", "url": "u", "note": "n"}, files=files, models_subdir=("t",))
-        assert models.source_of() == "a/one — x.gguf, z.gguf; b/two — y.gguf"
+        assert models.source_of() == "a/one, b/two"
         assert models.display_name_of() is None   # no name given: the key is shown
 
 
@@ -81,7 +102,9 @@ class TestTheService:
         [payload] = host.api.named("model_download_required")
         assert payload["model_name"] == STOCK
         assert payload["display_name"] == "YuE2 3B (Q8_0) for audio.cpp"
-        assert payload["source"].startswith("audio-cpp/Yue2-3B-GGUF — yue2-3b-q8_0.gguf, yue2-vae-f16.gguf")
+        assert payload["source"] == "audio-cpp/Yue2-3B-GGUF"
+        assert payload["file_count"] == 6 and len(payload["missing_files"]) == 6
+        assert payload["missing_files"][0] == {"name": "yue2-3b-q8_0.gguf", "size_bytes": 4264195616}
 
     @pytest.mark.asyncio
     async def test_the_offer_follows_the_precision_set_in_music_settings(self, host):
@@ -89,7 +112,7 @@ class TestTheService:
         await host.service.maybe_emit_required(STOCK, purpose="p", consequence_if_declined="c")
         [payload] = host.api.named("model_download_required")
         assert payload["display_name"] == "YuE2 3B (BF16) for audio.cpp"
-        assert "yue2-3b-bf16.gguf" in payload["source"]
+        assert payload["missing_files"][0]["name"] == "yue2-3b-bf16.gguf"
         assert host.service.get_status(STOCK)["display_name"] == "YuE2 3B (BF16) for audio.cpp"
 
     @pytest.mark.asyncio
@@ -99,16 +122,20 @@ class TestTheService:
         monkeypatch.setitem(mds._OTHER_DOWNLOADS, "plain-download", plain)
         await host.service.maybe_emit_required("plain-download", purpose="p", consequence_if_declined="c")
         [payload] = host.api.named("model_download_required")
-        assert "display_name" not in payload and "source" not in payload
+        assert not {"display_name", "source", "missing_files", "file_count"} & set(payload)
         assert "display_name" not in host.service.get_status("plain-download")
 
     @pytest.mark.asyncio
     async def test_the_status_names_the_download_after_a_reconnect_too(self, host):
         await host.service.maybe_emit_required(STOCK, purpose="p", consequence_if_declined="c")
         everything = host.service.get_all_status()
-        assert everything[STOCK] == {"state": "missing", "display_name": "YuE2 3B (Q8_0) for audio.cpp"}
-        # Never asked for this session: the default entry is named as well.
-        assert host.service.get_status("acestep-models") == {"state": "missing",
-                                                             "display_name": "ACE-Step 1.5 for acestep.cpp"}
+        entry = everything[STOCK]
+        assert (entry["state"], entry["display_name"]) == ("missing", "YuE2 3B (Q8_0) for audio.cpp")
+        assert entry["file_count"] == 6 and len(entry["missing_files"]) == 6
+        # Never asked for this session: the default entry is named and counted as well.
+        ace = host.service.get_status("acestep-models")
+        assert (ace["state"], ace["display_name"], ace["file_count"]) == ("missing", "ACE-Step 1.5 for acestep.cpp", 4)
+        # A download that lists no files gets neither field.
+        assert set(host.service.get_status("strata")) <= {"state", "error"}
         # The key stays the key.
         assert STOCK in everything and "YuE2 3B (Q8_0) for audio.cpp" not in everything

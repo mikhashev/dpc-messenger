@@ -791,6 +791,7 @@ class AudioCppServer(SupervisedEngine):
                  self.mel_band_roformer_precision().precision),
                 (ACE_MUSIC_FAMILY, None, ACE_MUSIC_PRECISION_SETTING, self.ace_music_precision().precision)]
         rows += [(YUE2_FAMILY, backbone, YUE2_PRECISION_SETTING, word) for backbone in YUE2_PRECISIONS]
+        folder = {"models_dir": str(self._settings_now().models_dir)}
         for family, backbone, setting, chosen in rows:
             models = mmf.for_package(family, backbone)
             offered = precisions_of(family, backbone)
@@ -802,7 +803,11 @@ class AudioCppServer(SupervisedEngine):
                         "setting": setting, "precision": chosen, "offered": chosen in offered,
                         "present": any(p["present"] for p in precisions if p["precision"] == chosen),
                         "download_name": models.DOWNLOAD_NAME, "install_key": models.ENGINE,
-                        "licence": dict(models.LICENCE), "precisions": precisions})
+                        "licence": dict(models.LICENCE), "precisions": precisions,
+                        # The chosen precision's files not in place, and how many it has: a package missing
+                        # one file is shown as such (team chat 751).
+                        "missing_files": models.missing_files({**folder, "precision": chosen}),
+                        "file_count": models.file_count({**folder, "precision": chosen})})
         return out
 
     def _end_child(self, proc: Any) -> None:

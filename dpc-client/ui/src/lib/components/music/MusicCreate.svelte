@@ -29,6 +29,7 @@
 -->
 
 <script lang="ts">
+  import { formatSize } from '$lib/utils/downloadProgress';
   import { onDestroy, onMount } from 'svelte';
   import { connectionStatus } from '$lib/coreService';
   import {
@@ -84,7 +85,9 @@
     showsAceMusicCredit,
     takesVocalLanguage,
     audioCppPackageOffer,
-    precisionOptionText,
+    packageStatusText,
+    precisionChoiceText,
+    runsOnText,
     AUDIOCPP_SERVER_MISSING_TEXT,
     type AudioCppPackage,
     type EngineKey,
@@ -242,6 +245,13 @@
   let acPackages = $derived<AudioCppPackage[]>(caps?.audiocpp?.packages ?? []);
   let acBinaryPresent = $derived(!!caps?.audiocpp?.install?.binary_present);
   let acDownloadBusy = $state<string | null>(null);
+  // The YuE2 rows share one precision setting: one choice cell spans them.
+  let firstYue2 = $derived(acPackages.findIndex(p => p.family === 'yue2'));
+  let yue2Rows = $derived(acPackages.filter(p => p.family === 'yue2').length);
+  let stockPackage = $derived(acPackages.find(p => p.family === 'yue2' && p.backbone === 'stock') ?? null);
+  // The line under the backbone: which engine this song runs on, and why not audio.cpp when it could.
+  let runsOn = $derived(runsOnText(caps, $musicCreateDraft.backbone, $musicCreateDraft.voice, $musicCreateDraft.computeNode,
+                                    stockPackage));
   let acDownloadError = $state('');
 
   async function downloadAudioCppPackage(installKey: string) {
@@ -278,6 +288,13 @@
       settingsError = '';
     }
   });
+
+  // The precision chosen in the form for a package, before Save ('' = the default, which the backend chose).
+  function draftPrecision(pkg: AudioCppPackage): string {
+    if (pkg.family === 'mel_band_roformer') return settingsDraft.audiocpp_mel_band_roformer_precision ?? '';
+    if (pkg.family === 'yue2') return settingsDraft.audiocpp_yue2_precision ?? '';
+    return settingsDraft.audiocpp_ace_music_precision ?? '';
+  }
 
   async function saveEngineSettings() {
     settingsBusy = true;
@@ -577,40 +594,61 @@
         <div class="field">
           <label class="field-label" for="ms-ac-models">audio.cpp model packages folder</label>
           <input id="ms-ac-models" class="text-input" type="text" placeholder="(~/.dpc/models/audio-cpp)" bind:value={settingsDraft.audiocpp_models_dir} />
-          <span class="muted tiny">vocal separation, ACE Music and YuE2 RS-FTW run here when their packages are in it</span>
+          <span class="muted tiny">vocal separation, ACE Music and YuE2 run on audio.cpp when their packages are in it</span>
         </div>
       </div>
-      {#each acPackages as pkg (pkg.install_key)}
-        {@const offer = audioCppPackageOffer(pkg, acBinaryPresent)}
-        <div class="form-row" data-audiocpp-package={pkg.backbone ?? pkg.family}>
-          <div class="field">
-            <label class="field-label" for="ms-ac-precision-{pkg.install_key}">{pkg.name} precision</label>
-            {#if pkg.family === 'mel_band_roformer'}
-              <select id="ms-ac-precision-{pkg.install_key}" class="list-select" bind:value={settingsDraft.audiocpp_mel_band_roformer_precision}>
-                {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionOptionText(p)}</option>{/each}
-              </select>
-            {:else if pkg.family === 'yue2'}
-              <!-- One setting for every YuE2 package: changing it here changes it for both. -->
-              <select id="ms-ac-precision-{pkg.install_key}" class="list-select" bind:value={settingsDraft.audiocpp_yue2_precision}>
-                {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionOptionText(p)}</option>{/each}
-              </select>
-            {:else}
-              <select id="ms-ac-precision-{pkg.install_key}" class="list-select" bind:value={settingsDraft.audiocpp_ace_music_precision}>
-                {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionOptionText(p)}</option>{/each}
-              </select>
-            {/if}
-            <span class="muted tiny">your choice: DPC never picks a lower precision for you; save, then download the one chosen</span>
-          </div>
-          {#if offer?.kind === 'download'}
-            <div class="field">
-              <button type="button" class="small-btn" data-audiocpp-download={pkg.backbone ?? pkg.family}
-                onclick={() => downloadAudioCppPackage(offer.installKey)} disabled={acDownloadBusy !== null}
-                aria-label="Download the {offer.label} package">{acDownloadBusy === offer.installKey ? 'Asking…' : `Download ${offer.label}`}</button>
-              <span class="muted tiny">after you agree; the size, free space and licence are shown first</span>
-            </div>
-          {/if}
-        </div>
-      {/each}
+      {#if acPackages.length}
+        <table class="ac-packages" data-audiocpp-packages>
+          <thead>
+            <tr><th>Model</th><th>Precision</th><th>Size</th><th>Peak VRAM</th><th>On this machine</th><th></th></tr>
+          </thead>
+          <tbody>
+            {#each acPackages as pkg, i (pkg.install_key)}
+              {@const offer = audioCppPackageOffer(pkg, acBinaryPresent)}
+              {@const chosen = pkg.precisions.find(p => p.precision === pkg.precision)}
+              {@const status = packageStatusText(pkg)}
+              {@const draft = draftPrecision(pkg)}
+              {@const unsaved = !!draft && draft !== pkg.precision}
+              <tr data-audiocpp-package={pkg.backbone ?? pkg.family}>
+                <td>{pkg.name}</td>
+                {#if pkg.family !== 'yue2' || i === firstYue2}
+                  <td rowspan={pkg.family === 'yue2' ? yue2Rows : 1}>
+                    {#if pkg.family === 'mel_band_roformer'}
+                      <select id="ms-ac-precision-{pkg.install_key}" class="list-select" aria-label="{pkg.name} precision" bind:value={settingsDraft.audiocpp_mel_band_roformer_precision}>
+                        {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionChoiceText(p)}</option>{/each}
+                      </select>
+                    {:else if pkg.family === 'yue2'}
+                      <!-- One setting for every YuE2 package: one choice for the rows it spans. -->
+                      <select id="ms-ac-precision-{pkg.install_key}" class="list-select" aria-label="YuE2 precision" bind:value={settingsDraft.audiocpp_yue2_precision}>
+                        {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionChoiceText(p)}</option>{/each}
+                      </select>
+                      {#if yue2Rows > 1}<div class="muted tiny">one choice for all YuE2</div>{/if}
+                    {:else}
+                      <select id="ms-ac-precision-{pkg.install_key}" class="list-select" aria-label="{pkg.name} precision" bind:value={settingsDraft.audiocpp_ace_music_precision}>
+                        {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionChoiceText(p)}</option>{/each}
+                      </select>
+                    {/if}
+                  </td>
+                {/if}
+                <td>{chosen ? formatSize(chosen.size_bytes) : '—'}</td>
+                <td>{chosen?.vram_mib ? `${(chosen.vram_mib / 1024).toFixed(2)} GiB` : 'not measured'}</td>
+                <td class="pkg-status {status.kind}">{status.text}</td>
+                <td>
+                  {#if unsaved}
+                    <!-- Anti's point (team chat 750): a Download before Save would fetch the saved precision. -->
+                    <span class="muted tiny" data-audiocpp-save-first>Save to use {draft.toUpperCase()}</span>
+                  {:else if offer?.kind === 'download'}
+                    <button type="button" class="small-btn" data-audiocpp-download={pkg.backbone ?? pkg.family}
+                      onclick={() => downloadAudioCppPackage(offer.installKey)} disabled={acDownloadBusy !== null}
+                      aria-label="Download the {offer.label} package">{acDownloadBusy === offer.installKey ? 'Asking…' : `Download ${offer.sizeBytes != null ? formatSize(offer.sizeBytes) : ''}`}</button>
+                  {/if}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+        <p class="muted tiny">DPC never picks a lower precision for you: choose, Save, then Download. Download shows the size, free space and licence before anything is fetched.</p>
+      {/if}
       {#if acPackages.some(pkg => audioCppPackageOffer(pkg, acBinaryPresent)?.kind === 'server_missing')}
         <p class="muted tiny" data-audiocpp-server-missing>{AUDIOCPP_SERVER_MISSING_TEXT}</p>
       {/if}
@@ -729,6 +767,7 @@
             {/each}
           </select>
           <p id="mc-backbone-error" class="field-error" role="alert">{errors.backbone ?? ''}</p>
+          {#if runsOn}<p class="muted tiny" data-runs-on>{runsOn}</p>{/if}
         </div>
         <div class="field">
           <label class="field-label" for="mc-voice">Voice (optional)</label>
@@ -977,6 +1016,15 @@
   .mc-root :global(.banner.info) { background: #1d2a3d; color: #b6d4ff; }
   .mc-root :global(.banner.error) { background: #3d1d1d; color: #f5a5a5; }
 
+  .ac-packages { width: 100%; border-collapse: collapse; font-size: 13px; margin: 6px 0 2px; }
+  .ac-packages th { text-align: left; font-weight: 500; font-size: 12px; color: var(--text-secondary, #a9b0bb);
+                    padding: 4px 8px; border-bottom: 1px solid #34373d; }
+  .ac-packages td { padding: 6px 8px; border-bottom: 1px solid #2b2e33; vertical-align: middle; }
+  .ac-packages tr:last-child td { border-bottom: 0; }
+  .ac-packages .list-select { width: auto; min-width: 150px; }
+  .pkg-status.ok { color: #3fb68b; }
+  .pkg-status.partial { color: #e3b341; }
+  .pkg-status.none { color: var(--text-secondary, #a9b0bb); }
   .mc-root :global(.small-btn) {
     padding: 3px 10px;
     border-radius: 6px;

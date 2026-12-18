@@ -44,6 +44,11 @@ logger = logging.getLogger(__name__)
 # lost that socket at ~13 events a second (file_transfer_manager.py,
 # PREPARATION_PROGRESS_MIN_INTERVAL_S), so the same time limit applies here.
 PROGRESS_MIN_INTERVAL_S = 0.5
+# What a download module may add to model_download_progress beside the counts, all optional (a download
+# that states none sends the event as before): the stage (`connecting`, `receiving`, `retrying`,
+# `verifying`), the host it connects to, the try and how many there are, and the file with its place among
+# those fetched now. Mike's call, team chat 751, with Anti's points in 750.
+PROGRESS_DETAIL_KEYS = ("stage", "host", "attempt", "max_attempts", "file", "file_index", "file_count")
 
 # A non-Hugging-Face download starts only with this much more free space than the
 # archives plus their unpacked tree, both on the destination's volume (team
@@ -373,12 +378,28 @@ class ModelDownloadService:
 
     def _with_display_name(self, model_name: str, entry: Dict[str, Any]) -> Dict[str, Any]:
         """A status entry with `display_name`, so a notice drawn from the status alone (after a reconnect)
-        shows the name and not the key."""
+        shows the name and not the key; and, for a module that lists its files, `missing_files` and
+        `file_count`, so a package missing one file reads as such and not as never downloaded."""
         out = dict(entry)
         shown = self.display_name(model_name)
         if shown:
             out["display_name"] = shown
+        out.update(self._files_of(model_name))
         return out
+
+    def _files_of(self, model_name: str, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """`{missing_files, file_count}` for a module that lists its files (a music engine's), else {}."""
+        other = _OTHER_DOWNLOADS.get(model_name)
+        missing, count = getattr(other, "missing_files", None), getattr(other, "file_count", None)
+        if missing is None or count is None:
+            return {}
+        try:
+            if config is None:
+                config = self._download_config(model_name, None)
+            return {"missing_files": _for_alias(missing, config), "file_count": _for_alias(count, config)}
+        except Exception:
+            logger.debug("Could not list the files of %s", model_name, exc_info=True)
+            return {}
 
     def _set_status(self, model_name: str, state: str, error: Optional[str] = None) -> None:
         entry: Dict[str, Any] = {"state": state}
@@ -513,6 +534,7 @@ class ModelDownloadService:
             source = _for_alias(read_source, config) if read_source is not None else None
             if source:
                 payload["source"] = source
+            payload.update(self._files_of(model_name, config))
         licence = getattr(other, "LICENCE", None) if other is not None else None
         if licence:
             # The weights' licence ({key, url, note}), shown before the person agrees; a download
@@ -638,7 +660,7 @@ class ModelDownloadService:
         plus the call that reaches the total. Create it on the event loop."""
         loop = asyncio.get_running_loop()
         lock = threading.Lock()
-        last: Dict[str, Any] = {"at": None, "sent": None}
+        last: Dict[str, Any] = {"at": None, "sent": None, "detail": {}}
 
         def report(bytes_done: int, total_bytes: Optional[int]) -> None:
             now = self._clock()
@@ -652,27 +674,46 @@ class ModelDownloadService:
                 if last["at"] is not None and now - last["at"] < PROGRESS_MIN_INTERVAL_S and not final:
                     return
                 last["at"], last["sent"] = now, (bytes_done, total_bytes)
+                shown = dict(last["detail"])
+            send(bytes_done, total_bytes, shown)
+
+        def detail(bytes_done: int, total_bytes: Optional[int], **what: Any) -> None:
+            """What the download is doing (`PROGRESS_DETAIL_KEYS`), sent at once: a new file or stage is
+            never held back by the interval. It stays on every report until the next call replaces it."""
+            with lock:
+                last["detail"] = {k: v for k, v in what.items() if k in PROGRESS_DETAIL_KEYS}
+                last["at"], last["sent"] = self._clock(), (bytes_done, total_bytes)
+                shown = dict(last["detail"])
+            send(bytes_done, total_bytes, shown)
+
+        def send(bytes_done: int, total_bytes: Optional[int], shown: Dict[str, Any]) -> None:
             fut = asyncio.run_coroutine_threadsafe(
-                self.emit_progress(model_name, bytes_done, total_bytes), loop
+                self.emit_progress(model_name, bytes_done, total_bytes, shown), loop
             )
             self._progress_futures.add(fut)
             fut.add_done_callback(self._progress_futures.discard)
 
+        report.detail = detail  # type: ignore[attr-defined]
         return report
 
-    async def emit_progress(self, model_name: str, bytes_done: int, total_bytes: Optional[int]) -> None:
+    async def emit_progress(self, model_name: str, bytes_done: int, total_bytes: Optional[int],
+                            detail: Optional[Dict[str, Any]] = None) -> None:
         entry = self._status.get(model_name)
         # A late report after completed/failed must not turn the state back.
         if not entry or entry.get("state") != "downloading":
             return
         percent = min(100.0, round(bytes_done * 100 / total_bytes, 1)) if total_bytes else None
-        entry.update(bytes_done=bytes_done, total_bytes=total_bytes, progress_percent=percent)
+        shown = {k: v for k, v in (detail or {}).items() if k in PROGRESS_DETAIL_KEYS}
+        for key in PROGRESS_DETAIL_KEYS:
+            entry.pop(key, None)
+        entry.update(bytes_done=bytes_done, total_bytes=total_bytes, progress_percent=percent, **shown)
         try:
             await self.local_api.broadcast_event("model_download_progress", {
                 "model_name": model_name,
                 "bytes_done": bytes_done,
                 "total_bytes": total_bytes,
                 "progress_percent": percent,
+                **shown,
             })
         except Exception:
             logger.debug("broadcast_event(model_download_progress) failed", exc_info=True)

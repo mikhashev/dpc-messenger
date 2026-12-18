@@ -49,6 +49,7 @@ import os
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -351,7 +352,8 @@ class _Landed:
 
 
 def _one_request(pinned: PinnedFile, part: Path, landed: _Landed,
-                 progress: Optional[Callable[[int], None]]) -> None:
+                 progress: Optional[Callable[[int], None]],
+                 stage: Optional[Callable[..., None]] = None) -> None:
     """One GET of the rest of the file into `part`. Raises on a dropped connection, after
     keeping what arrived (`landed` stays in step with the .part)."""
     headers = {"Range": f"bytes={landed.have}-"} if landed.have else {}
@@ -375,6 +377,8 @@ def _one_request(pinned: PinnedFile, part: Path, landed: _Landed,
             mode = "wb"
         else:
             raise DownloadError(f"{pinned.name}: the server answered HTTP {status}")
+        if stage:
+            stage("receiving")
         with open(part, mode) as out:
             while True:
                 chunk = resp.read(_CHUNK)
@@ -397,16 +401,20 @@ _DROPPED = (ConnectionError, TimeoutError, socket.timeout, http.client.HTTPExcep
 
 
 def fetch_file(pinned: PinnedFile, dest: Path, progress: Optional[Callable[[int], None]] = None,
-               attempts: int = _ATTEMPTS) -> None:
+               attempts: int = _ATTEMPTS, stage: Optional[Callable[..., None]] = None) -> None:
     """Bring `pinned` to `dest`, continuing a `.part` beside it; blocking. `progress(bytes)` gets
-    the bytes of this file on disk so far. ValueError on a sha256 or size the pin does not
-    match (the .part is deleted); DownloadError when the file did not arrive whole (kept)."""
+    the bytes of this file on disk so far; `stage(name, **detail)` what it is doing (`verifying` a .part
+    it continues, `connecting` / `retrying` with `host`, `attempt`, `max_attempts`, then `receiving`).
+    ValueError on a sha256 or size the pin does not match (the .part is deleted); DownloadError when
+    the file did not arrive whole (kept)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = _part_of(dest, pinned)
     _drop_parts(dest, keep=part)
     if part.is_file() and part.stat().st_size > pinned.size:
         logger.warning("%s: %s holds more than the pinned size; starting again", pinned.name, part)
         part.unlink()
+    if stage and part.is_file():
+        stage("verifying")   # the .part's bytes are hashed before the rest is asked for
     landed = _Landed(part)
     if landed.have and progress:
         progress(landed.have)
@@ -414,10 +422,13 @@ def fetch_file(pinned: PinnedFile, dest: Path, progress: Optional[Callable[[int]
     for attempt in range(1, attempts + 1):
         if landed.have >= pinned.size:
             break
+        if stage:
+            stage("connecting" if attempt == 1 else "retrying", host=urllib.parse.urlsplit(pinned.url()).hostname,
+                  attempt=attempt, max_attempts=attempts)
         if attempt > 1 and _RETRY_PAUSE_S:
             time.sleep(_RETRY_PAUSE_S * (attempt - 1))
         try:
-            _one_request(pinned, part, landed, progress)
+            _one_request(pinned, part, landed, progress, stage)
         except _RangeNotContinued as e:
             logger.warning("%s: %s; starting again", pinned.name, e)
             part.unlink(missing_ok=True)
@@ -487,11 +498,17 @@ class MusicModelSet:
         return self.NAME
 
     def source_of(self, config: Optional[Dict[str, Any]] = None) -> str:
-        """Where the files come from, as the dialog shows it: `<repo> — <file>, <file>` per repository."""
-        by_repo: Dict[str, List[str]] = {}
-        for f in self.files(config):
-            by_repo.setdefault(f.repo, []).append(f.name)
-        return "; ".join(f"{repo} — {', '.join(names)}" for repo, names in by_repo.items())
+        """Where the files come from, as the dialog shows it: the repositories, in file order (the files
+        themselves go as `missing_files`, with their sizes; Anti's point, team chat 750)."""
+        return ", ".join(dict.fromkeys(f.repo for f in self.files(config)))
+
+    def file_count(self, config: Optional[Dict[str, Any]] = None) -> int:
+        """How many files this download is when whole."""
+        return len(self.files(config))
+
+    def missing_files(self, config: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        """`[{name, size_bytes}]` of the files not in place, in download order: what Download fetches."""
+        return [{"name": f.name, "size_bytes": f.size} for f in self.missing(config)]
 
     # -- the folder --------------------------------------------------------------------
 
@@ -572,22 +589,33 @@ class MusicModelSet:
 
     def download(self, on_progress: Optional[Callable[[int, int], None]] = None,
                  config: Optional[Dict[str, Any]] = None) -> None:
-        """Fetch every missing file, one bar across them; blocking, run it in a thread."""
+        """Fetch every missing file, one bar across them; blocking, run it in a thread. A reporter with a
+        `detail(bytes_done, total_bytes, **detail)` (`ModelDownloadService.progress_reporter`) also gets
+        the file, its place among those fetched now and the stage (`fetch_file`)."""
         folder = self.models_dir(config)
         todo = self.missing(config)
         self.drop_parts_of_present(config, todo)
         total = sum(f.size for f in todo)
+        detail = getattr(on_progress, "detail", None)
+        seen = [0]
         done = 0
-        for pinned in todo:
+        for index, pinned in enumerate(todo, 1):
             dest = folder / pinned.target
             logger.info("Fetching %s %s (%d bytes) into %s", pinned.repo, pinned.name, pinned.size, dest)
 
             def _report(got: int, base: int = done) -> None:
+                seen[0] = base + got
                 if on_progress:
                     on_progress(base + got, total)
 
-            fetch_file(pinned, dest, _report)
+            def _stage(name: str, pinned: PinnedFile = pinned, index: int = index, **extra: Any) -> None:
+                if detail:
+                    detail(seen[0], total, stage=name, file=pinned.name, file_index=index, file_count=len(todo),
+                           **extra)
+
+            fetch_file(pinned, dest, _report, stage=_stage)
             done += pinned.size
+            seen[0] = done
         if on_progress and total:
             on_progress(total, total)
 
@@ -693,9 +721,7 @@ class AudioCppPackageSet(MusicModelSet):
         offered = audiocpp.precisions_of(self.FAMILY, self.BACKBONE)[precision]
         vram = (f"expected peak VRAM {offered.vram_mib / 1024:.2f} GiB ({offered.vram_note})" if offered.vram_mib
                 else "expected peak VRAM unmeasured")
-        size = self.PRECISIONS[precision].size + self.companions_size()
-        return (f"{self.PURPOSE}: the {offered.label} package, {size / 1e9:.2f} GB, "
-                f"{vram}; another precision is chosen with [music] {self.SETTING}")
+        return f"{self.PURPOSE} ({vram}; another precision in the engine settings)"
 
 
 AUDIOCPP_MEL_BAND_ROFORMER_MODELS = AudioCppPackageSet(

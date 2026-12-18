@@ -117,9 +117,9 @@ def test_the_download_brings_the_main_gguf_with_its_companions_at_the_pinned_rev
     assert targets[1:] == [p.as_posix() for p in ac.YUE2_STOCK_COMPANIONS]
     assert {f.revision for f in models.files({"precision": "q8_0"})} == {mmf.YUE2_GGUF_REVISION}
     assert models.LICENCE["key"] == "cc-by-nc-4.0" and ac.package_licence("yue2", STOCK) == "cc-by-nc-4.0"
-    # The dialog's size is the whole download, companions included.
-    purpose = models.purpose_of({"precision": "q8_0"})
-    assert f"{(4264195616 + models.companions_size()) / 1e9:.2f} GB" in purpose
+    # The dialog's size is the whole download, companions included (the payload's size_bytes, not the purpose).
+    assert sum(f["size_bytes"] for f in models.missing_files({"precision": "q8_0", "models_dir": "nowhere"})) == \
+        4264195616 + models.companions_size()
 
 
 # -- where a stock job runs --------------------------------------------------------------------

@@ -21,6 +21,7 @@
 //   with its own duration limits; for yue2 the duration is a cap, and the form warns when the cap
 //   looks short for the lyrics (an estimate: ~10 s per sung line plus a ~20 s intro).
 
+import { missingBytes, missingFilesText } from './downloadProgress';
 import { lyricsPrepFor, type LyricsPrepState } from './musicLyricsPrep';
 import type { TakeQc } from './musicQc';
 
@@ -254,6 +255,23 @@ export interface AudioCppPackage {
     install_key: string;
     licence?: { key: string; url?: string; note?: string };
     precisions: AudioCppPrecision[];
+    /** The chosen precision's files not in place, and how many it has (team chat 751); absent from an
+     *  older backend. Fewer missing than the count: a package that lost a file. */
+    missing_files?: { name: string; size_bytes: number }[];
+    file_count?: number;
+}
+
+/** A precision as the settings table's choice lists it: the label and its size (VRAM and presence have
+ *  their own columns). */
+export function precisionChoiceText(p: AudioCppPrecision): string {
+    return `${p.label} — ${(p.size_bytes / 1e9).toFixed(2)} GB`;
+}
+
+/** The settings table's «On this machine» cell: Downloaded, «1 of 6 files missing: …», or Not downloaded. */
+export function packageStatusText(pkg: AudioCppPackage): { text: string; kind: 'ok' | 'partial' | 'none' } {
+    if (pkg.present) return { text: 'Downloaded', kind: 'ok' };
+    const partly = missingFilesText(pkg.missing_files, pkg.file_count);
+    return partly ? { text: partly, kind: 'partial' } : { text: 'Not downloaded', kind: 'none' };
 }
 
 /** A precision as the engine settings' choice lists it: its size on disk and its expected peak VRAM,
@@ -277,9 +295,12 @@ export function audioCppPackageOffer(pkg: AudioCppPackage | null | undefined,
     if (!pkg || pkg.present) return null;
     if (!binaryPresent) return { kind: 'server_missing' };
     const chosen = pkg.precisions.find(p => p.precision === pkg.precision);
+    // What Download fetches: the missing files when the backend lists them (one lost file is 1.4 KB, not the
+    // whole package), else the chosen precision's size.
+    const missing = pkg.missing_files?.length ? missingBytes(pkg.missing_files) : null;
     return { kind: 'download', installKey: pkg.install_key,
              label: `${pkg.name} ${chosen?.label ?? pkg.precision.toUpperCase()}`,
-             sizeBytes: chosen?.size_bytes ?? null };
+             sizeBytes: missing ?? chosen?.size_bytes ?? null };
 }
 
 /** The line where the audio.cpp server is missing: its packages are not offered, and why. */
@@ -789,6 +810,27 @@ export function backboneBlocked(caps: MusicCapabilities | null | undefined, back
 export function stockOnAudioCpp(caps: MusicCapabilities | null | undefined, backbone: string | null | undefined,
                                 voice?: string | null): boolean {
     return backbone === 'stock' && !voice && !!caps?.engines?.yue2?.backbones?.stock?.audiocpp?.present;
+}
+
+/** The line under the backbone: which engine a song from this form runs on, and why not audio.cpp when it
+ *  could (the mock-up of 2026-12-18, team chat 751). `stockPackage` is audio.cpp's 3B package from the
+ *  engine settings; empty for a song made on another node, which runs there. */
+export function runsOnText(caps: MusicCapabilities | null | undefined, backbone: string | null | undefined,
+                           voice: string | null | undefined, computeNode: string | null | undefined,
+                           stockPackage?: AudioCppPackage | null): string {
+    if (computeNode) return '';
+    if (runsOnAudioCpp(backbone)) return 'Runs on audio.cpp.';
+    if (backbone !== 'stock') return 'Runs on yue2.cpp.';
+    if (stockOnAudioCpp(caps, backbone, voice)) return 'Runs on audio.cpp.';
+    const onAudioCpp = caps?.engines?.yue2?.backbones?.stock?.audiocpp;
+    if (!onAudioCpp) return 'Runs on yue2.cpp.';
+    if (onAudioCpp.present && voice) return 'Runs on yue2.cpp: a voice is chosen, and voices work only there for now.';
+    const partly = stockPackage ? missingFilesText(stockPackage.missing_files, stockPackage.file_count) : '';
+    if (partly) {
+        const n = stockPackage!.missing_files!.length;
+        return `Runs on yue2.cpp: audio.cpp's YuE2 3B package is missing ${n} ${n === 1 ? 'file' : 'files'}.`;
+    }
+    return "Runs on yue2.cpp: audio.cpp's YuE2 3B package is not downloaded.";
 }
 
 /** The engine whose live state the Create panel shows and whose Start and Stop it presses: audio.cpp's for ACE Music

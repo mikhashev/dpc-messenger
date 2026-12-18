@@ -14,7 +14,7 @@ describe('the consent dialog shows the licence before the person agrees', () => 
     it('a licence prop, null by default, and its line only when one is stated', () => {
         expect(dialog).toContain('export let licence: DownloadLicence | null = null;');
         expect(dialog).toContain('$: licenceLine = licenceText(licence);');
-        expect(dialog).toMatch(/\{#if licenceLine\}\s*<p class="licence-line" data-download-licence><strong>Licence:<\/strong> \{licenceLine\}/);
+        expect(dialog).toMatch(/\{#if licenceLine\}\s*<dt>Licence<\/dt><dd class="licence-line" data-download-licence>\{licenceLine\}/);
         // the line sits in the body, above the footer with the Download button
         expect(dialog.indexOf('data-download-licence')).toBeLessThan(dialog.indexOf('class="btn-download"'));
         expect(dialog.match(/data-download-licence/g)?.length).toBe(1);
@@ -50,14 +50,15 @@ describe('the engine settings\' audio.cpp packages', () => {
     it('one precision choice and one Download per package, beside the audio.cpp fields, through the same dialog', () => {
         const fields = create.indexOf('id="ms-ac-models"');
         // Keyed by the install key: the two YuE2 packages share their family.
-        const block = create.slice(create.indexOf('{#each acPackages as pkg (pkg.install_key)}'), create.indexOf('id="ms-vs-python"'));
-        expect(create.indexOf('{#each acPackages as pkg (pkg.install_key)}')).toBeGreaterThan(fields);
+        const block = create.slice(create.indexOf('{#each acPackages as pkg, i (pkg.install_key)}'), create.indexOf('id="ms-vs-python"'));
+        expect(create.indexOf('{#each acPackages as pkg, i (pkg.install_key)}')).toBeGreaterThan(fields);
         expect(block).toContain('bind:value={settingsDraft.audiocpp_mel_band_roformer_precision}');
         expect(block).toContain('bind:value={settingsDraft.audiocpp_ace_music_precision}');
         expect(block).toContain('bind:value={settingsDraft.audiocpp_yue2_precision}');
-        expect(block).toContain('{precisionOptionText(p)}');
-        expect(block).toMatch(/\{#if offer\?\.kind === 'download'\}[\s\S]*onclick=\{\(\) => downloadAudioCppPackage\(offer\.installKey\)\}/);
-        expect(block).toContain('`Download ${offer.label}`');
+        expect(block).toContain('{precisionChoiceText(p)}');
+        expect(block).toMatch(/\{:else if offer\?\.kind === 'download'\}[\s\S]*onclick=\{\(\) => downloadAudioCppPackage\(offer\.installKey\)\}/);
+        // The button says what it fetches: the missing files' size, not the package's (team chat 751).
+        expect(block).toContain("`Download ${offer.sizeBytes != null ? formatSize(offer.sizeBytes) : ''}`");
         expect(block).toContain('{AUDIOCPP_SERVER_MISSING_TEXT}');
         // the press is the same command as Install model files: the core raises the consent dialog
         expect(create).toMatch(/async function downloadAudioCppPackage\(installKey: string\) \{[\s\S]{0,200}await installEngineModelFiles\(installKey\)/);

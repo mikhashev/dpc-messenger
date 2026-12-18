@@ -585,6 +585,10 @@ export interface ModelDownloadRequiredEvent {
     // (`<repo> — <file>, <file>`); a music engine's model files only (Mike's call, team chat 742).
     display_name?: string | null;
     source?: string | null;
+    // The files still to fetch with their sizes, and how many the download is when whole (a music engine's
+    // model files; team chat 751). Fewer missing than the count: a package that lost a file.
+    missing_files?: { name: string; size_bytes: number }[] | null;
+    file_count?: number | null;
 }
 
 export interface DownloadLicence {
@@ -620,6 +624,15 @@ export interface ModelDownloadProgressEvent {
     bytes_done: number;
     total_bytes: number | null;
     progress_percent: number | null;
+    // What it is doing, when the download says (model_download_service.PROGRESS_DETAIL_KEYS; a music
+    // engine's model files, team chat 751); absent otherwise.
+    stage?: 'connecting' | 'receiving' | 'retrying' | 'verifying';
+    host?: string;
+    attempt?: number;
+    max_attempts?: number;
+    file?: string;
+    file_index?: number;
+    file_count?: number;
 }
 
 export type ModelDownloadStatusState = 'cached' | 'missing' | 'downloading' | 'failed' | 'declined';
@@ -631,8 +644,17 @@ export interface ModelDownloadStatusEntry {
     bytes_done?: number;
     total_bytes?: number | null;
     progress_percent?: number | null;
-    // As on ModelDownloadRequiredEvent: so a notice drawn from the status alone shows the name.
+    // As on ModelDownloadRequiredEvent: so a notice drawn from the status alone shows the name and a package
+    // that lost a file reads as such; while downloading, the progress event's fields as well.
     display_name?: string | null;
+    missing_files?: { name: string; size_bytes: number }[] | null;
+    file_count?: number | null;
+    stage?: ModelDownloadProgressEvent['stage'];
+    host?: string;
+    attempt?: number;
+    max_attempts?: number;
+    file?: string;
+    file_index?: number;
 }
 
 // --- Group Chat Event Payloads ---

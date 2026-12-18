@@ -41,6 +41,7 @@
     type OptionalExtraNotice,
   } from '$lib/utils/optionalExtraDownload';
   import { untrack } from 'svelte';
+  import { formatSize, missingBytes, missingFilesText, nextRate, stateLine, type RateSample } from '$lib/utils/downloadProgress';
   import ModelDownloadDialog from '$lib/components/ModelDownloadDialog.svelte';
   import Toast from '$lib/components/Toast.svelte';
 
@@ -66,6 +67,8 @@
   // and the notice below keeps the bar.
   let progressMap = $state<Record<string, ModelDownloadProgressEvent>>({});
   let runningModels = $state<string[]>([]);
+  // model_name -> the speed worked out from its progress events (downloadProgress.ts nextRate).
+  let rateMap = $state<Record<string, RateSample>>({});
 
   let showModelDownloadToast = $state(false);
   let modelDownloadToastMessage = $state('');
@@ -102,6 +105,8 @@
                 bytes_done: entry.bytes_done,
                 total_bytes: entry.total_bytes ?? null,
                 progress_percent: entry.progress_percent ?? null,
+                stage: entry.stage, host: entry.host, attempt: entry.attempt, max_attempts: entry.max_attempts,
+                file: entry.file, file_index: entry.file_index, file_count: entry.file_count ?? undefined,
               } };
             }
           }
@@ -187,6 +192,7 @@
 
   function recordProgress(payload: ModelDownloadProgressEvent) {
     progressMap = { ...progressMap, [payload.model_name]: payload };
+    rateMap = { ...rateMap, [payload.model_name]: nextRate(rateMap[payload.model_name], Date.now(), payload.bytes_done) };
     if (!runningModels.includes(payload.model_name)) {
       runningModels = [...runningModels, payload.model_name];
     }
@@ -201,6 +207,8 @@
     runningModels = runningModels.filter((n) => n !== modelName);
     const { [modelName]: _done, ...rest } = progressMap;
     progressMap = rest;
+    const { [modelName]: _rate, ...rates } = rateMap;
+    rateMap = rates;
   }
 
   // Close dialog and show success toast when download completes
@@ -292,6 +300,16 @@
     isDownloadingModel = false;
     current = null;
     refreshStatus();
+  }
+
+  // Show on a running download's notice: its dialog again, with the progress (only for a download asked
+  // for in this UI session: after a reconnect there is no request to show).
+  function showDownload(modelName: string) {
+    const payload = rememberedInfo[modelName];
+    if (!payload) return;
+    current = payload;
+    isDownloadingModel = true;
+    showModelDownloadDialog = true;
   }
 
   // "Ask again" — for a declined model, clear the decline server-side (which
@@ -387,10 +405,10 @@
   installedBytesMin={current?.installed_bytes_min ?? null}
   providerAlias={current?.provider_alias ?? null}
   licence={current?.licence ?? null}
+  missingFiles={current?.missing_files ?? []}
   downloading={isDownloadingModel}
-  progressPercent={current ? (progressMap[current.model_name]?.progress_percent ?? null) : null}
-  bytesDone={current ? (progressMap[current.model_name]?.bytes_done ?? null) : null}
-  totalBytes={current ? (progressMap[current.model_name]?.total_bytes ?? null) : null}
+  progress={current ? (progressMap[current.model_name] ?? null) : null}
+  rate={current ? (rateMap[current.model_name]?.rate ?? null) : null}
   on:download={handleModelDownload}
   on:decline={handleModelDecline}
   on:close={handleModelClose}
@@ -426,23 +444,31 @@
     {#if visibleRunning.length > 0}
       {#each visibleRunning as name (name)}
         {@const p = progressMap[name]}
-        <div class="model-download-notice running">
-          <span class="notice-text">
-            Downloading <strong>{shownName(name)}</strong>{p?.progress_percent != null ? ` — ${p.progress_percent.toFixed(0)}%` : '…'}
-          </span>
-          <div class="notice-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={p?.progress_percent ?? undefined}>
-            <div class="notice-fill" style="width: {p?.progress_percent ?? 0}%"></div>
+        {@const line = stateLine(p, rateMap[name]?.rate ?? null)}
+        <div class="model-download-notice running" class:warn={line.tone === 'warn'} data-download-notice>
+          <div class="notice-top">
+            <span class="notice-text"><strong>{shownName(name)}</strong></span>
+            {#if rememberedInfo[name]}<button class="notice-link" onclick={() => showDownload(name)}>Show</button>{/if}
           </div>
+          <div class="notice-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={p?.progress_percent ?? undefined}>
+            <div class="notice-fill" class:indeterminate={line.indeterminate} style="width: {line.indeterminate ? 30 : p?.progress_percent ?? 0}%"></div>
+          </div>
+          <span class="notice-state">{line.text}</span>
         </div>
       {/each}
     {/if}
     {#each askAgainModels as [name, entry] (name)}
-      <div class="model-download-notice">
+      {@const partly = missingFilesText(entry.missing_files, entry.file_count)}
+      <div class="model-download-notice" class:incomplete={!!partly}>
         <span class="notice-text">
-          {rememberedInfo[name]?.purpose || 'A feature'} is off: <strong>{shownName(name)}</strong> not downloaded
+          {#if partly}
+            <strong>{shownName(name)}</strong>: {partly}
+          {:else}
+            {rememberedInfo[name]?.purpose || 'A feature'} is off: <strong>{shownName(name)}</strong> not downloaded
+          {/if}
         </span>
         <button class="notice-action" disabled={installingExtras.includes(name)} onclick={() => handleAskAgain(name, entry.state)}>
-          Download…
+          {partly ? `Download ${formatSize(missingBytes(entry.missing_files))}` : 'Download…'}
         </button>
       </div>
     {/each}
@@ -513,6 +539,48 @@
     height: 100%;
     background: #4a9eff;
     transition: width 0.4s ease;
+  }
+
+  .notice-fill.indeterminate {
+    animation: notice-slide 1.4s ease-in-out infinite;
+  }
+
+  @keyframes notice-slide {
+    0% { margin-left: -30%; }
+    100% { margin-left: 100%; }
+  }
+
+  .model-download-notice.running.warn {
+    border-left-color: #e2c08d;
+  }
+
+  .model-download-notice.running.warn .notice-fill {
+    background: #e2c08d;
+  }
+
+  .model-download-notice.incomplete {
+    border-left-color: #e2c08d;
+  }
+
+  .notice-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .notice-state {
+    color: #9a9ea6;
+    font-size: 0.8rem;
+  }
+
+  .notice-link {
+    background: transparent;
+    border: none;
+    color: #4a9eff;
+    font-size: 0.8rem;
+    cursor: pointer;
+    padding: 0;
   }
 
   .notice-action {

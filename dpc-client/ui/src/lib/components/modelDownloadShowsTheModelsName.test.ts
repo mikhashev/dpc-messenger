@@ -15,11 +15,14 @@ const NAME = 'YuE2 3B (Q8_0) for audio.cpp';
 describe('the dialog', () => {
     it('shows the name in place of the key, and the key when no name is stated', () => {
         expect(dialog).toContain("export let displayName: string = '';");
-        expect(dialog).toContain('<strong>{displayName || modelName}</strong> is not on this machine yet.');
+        expect(dialog).toContain('$: shownName = displayName || modelName;');
+        expect(dialog).toContain("<h2 id=\"dialog-title\">{downloading ? 'Downloading' : 'Download'} {shownName}</h2>");
     });
 
-    it('a Source line beside the size, only when a source is stated', () => {
-        expect(dialog).toMatch(/\{#if source\}\s*<p><strong>Source:<\/strong> \{source\}<\/p>\s*\{\/if\}\s*<p><strong>Download Size:/);
+    it('the source heads the folded file list, or stands alone when no files are listed', () => {
+        expect(dialog).toContain('$: filesLine = filesHeading(missingFiles, source);');
+        expect(dialog).toMatch(/\{#if filesLine\}\s*<details class="files" data-download-files>\s*<summary>\{filesLine\}<\/summary>/);
+        expect(dialog).toMatch(/\{:else if source\}\s*<p class="caption">From \{source\}<\/p>/);
     });
 });
 
@@ -31,7 +34,7 @@ describe('the panel', () => {
 
     it('names the download in the progress and the not-downloaded notices, from the request or the status', () => {
         expect(panel).toContain('return rememberedInfo[modelName]?.display_name || statusMap[modelName]?.display_name || modelName;');
-        expect(panel).toContain('Downloading <strong>{shownName(name)}</strong>');
+        expect(panel).toContain('<span class="notice-text"><strong>{shownName(name)}</strong></span>');
         expect(panel).toContain('is off: <strong>{shownName(name)}</strong> not downloaded');
         expect(panel).not.toContain('<strong>{name}</strong>');
     });
