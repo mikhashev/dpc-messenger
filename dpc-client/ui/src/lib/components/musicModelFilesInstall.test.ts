@@ -49,10 +49,12 @@ describe('the Create panel\'s install line', () => {
 describe('the engine settings\' audio.cpp packages', () => {
     it('one precision choice and one Download per package, beside the audio.cpp fields, through the same dialog', () => {
         const fields = create.indexOf('id="ms-ac-models"');
-        const block = create.slice(create.indexOf('{#each acPackages as pkg (pkg.family)}'), create.indexOf('id="ms-vs-python"'));
-        expect(create.indexOf('{#each acPackages as pkg (pkg.family)}')).toBeGreaterThan(fields);
+        // Keyed by the install key: the two YuE2 packages share their family.
+        const block = create.slice(create.indexOf('{#each acPackages as pkg (pkg.install_key)}'), create.indexOf('id="ms-vs-python"'));
+        expect(create.indexOf('{#each acPackages as pkg (pkg.install_key)}')).toBeGreaterThan(fields);
         expect(block).toContain('bind:value={settingsDraft.audiocpp_mel_band_roformer_precision}');
         expect(block).toContain('bind:value={settingsDraft.audiocpp_ace_music_precision}');
+        expect(block).toContain('bind:value={settingsDraft.audiocpp_yue2_precision}');
         expect(block).toContain('{precisionOptionText(p)}');
         expect(block).toMatch(/\{#if offer\?\.kind === 'download'\}[\s\S]*onclick=\{\(\) => downloadAudioCppPackage\(offer\.installKey\)\}/);
         expect(block).toContain('`Download ${offer.label}`');

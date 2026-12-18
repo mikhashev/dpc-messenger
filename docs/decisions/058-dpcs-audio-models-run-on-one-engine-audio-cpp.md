@@ -211,6 +211,20 @@ estimate, the registration and the record; a package's sha256 is checked against
 a mismatch fails the job with the file to delete; input WAVs left by a crash are swept at every start and after
 every stop; the records name each package's GGUF repository and licence at the pinned revision.
 
+YuE2, first slice (YUE2-RUNS-ON-YUE2-CPP-WHERE-AUDIO-CPP-COULD-RUN-ALL-BUT-SAME-STYLE; Mike's calls, team chat
+644-654, 2026-12-18): the engine key stays `yue2` and a job's `backbone` picks the server. The RS-FTW 4.6B
+fine-tunes, `rs-ftw-4.6b-v2` and `rs-ftw-4.6b`, run on audio.cpp (family `yue2`, task `gen`, one GGUF each
+holding backbone, VAE, tokenizer and configuration, pinned at Q8_0 and BF16 from `audio-cpp/Yue2-3B-GGUF` at
+`a27951ca`, CC BY-NC-SA 4.0); `stock` and `rs-tw` stay on yue2.cpp. A song from text and from a track's lyrics
+is one `POST /v1/tasks/run` per variant with yue2.cpp's 32 midpoint steps (the same ODE step count yue2.cpp calls
+`steps`; audio.cpp's own default is 8), the cap as `semantic_max_tokens` and `export_semantic` on; the score and
+the codes the run gives back go into the record, so the take keeps a genome (its codes, under audio.cpp's engine
+id). `[music] audiocpp_yue2_precision` (`q8_0` default) chooses for every YuE2 package. A cover, same style, an
+adapter and another node's call are refused for RS-FTW with the reason; while yue2.cpp is missing, YuE2 is offered
+on audio.cpp for these backbones. Measured on the local build on 2026-12-18 (RS-FTW v2 Q8_0, two 60 s songs, cot
+full, 32 steps): 21.0 and 20.2 s each, peak VRAM 5928 and 6488 MiB. Next slices: the 3B package (a folder of
+model, VAE and four configuration files), then cover, the adapters, same style and the peer call.
+
 Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
 (this ADR), DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,
 VOCAL-SEPARATION-RUNS-IN-A-PYTHON-VENV-WITH-TORCH-THAT-AUDIO-CPP-MAKES-UNNECESSARY,

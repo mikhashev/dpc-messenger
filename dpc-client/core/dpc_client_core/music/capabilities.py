@@ -83,6 +83,15 @@ ENGINE_LICENCE_SUMMARIES: Dict[str, str] = {
 ACE_MUSIC_ENGINE_NAME = "ACE Music V1 Flash (audio.cpp)"
 
 
+def yue2_audiocpp_model_entry(backbone: str, precision: str, file: Optional[str] = None) -> Dict[str, Any]:
+    """A YuE2 package's weights on audio.cpp as a record's `models` entry: its name, the file, its source (the
+    package in its GGUF repository at the pinned revision), its licence and where that licence is read."""
+    from . import audiocpp as ac   # audiocpp imports this module
+    return {"name": ac.YUE2_NAMES[backbone], "file": file or ac.YUE2_PRECISIONS[backbone][precision].package.name,
+            "source_url": ac.package_source_url(ac.YUE2_FAMILY, precision, backbone),
+            "licence_url": ac.package_licence_url(ac.YUE2_FAMILY, backbone), "licence": ac.YUE2_LICENCE}
+
+
 def ace_music_model_entry(file: Optional[str] = None, precision: Optional[str] = None) -> Dict[str, Any]:
     """ACE Music's weights as a record's `models` entry: its name, source (the package at `precision`, default the
     default one, in its GGUF repository at the pinned revision), licence and the credit the licence asks for
@@ -392,7 +401,37 @@ class MusicCapabilities:
             return self._ace_music_status()
         if self._engines and key not in self._engines:
             return EngineStatus(state="not_built", reason=f"no {key} engine in this DPC", key=key)
-        return self._safe(self._probe_of(key), key)
+        status = self._safe(self._probe_of(key), key)
+        if key == js.ENGINE_YUE2 and self._engines and not status.available:
+            return self._yue2_on_audiocpp_status(status)
+        return status
+
+    def _yue2_audiocpp_backbones(self) -> Dict[str, Dict[str, Any]]:
+        """The YuE2 backbones audio.cpp runs, each `{present, file, reason, runtime, precision}`
+        (`AudioCppServer.yue2_backbones`); nothing without audio.cpp."""
+        ask = getattr(self._engines.get(AUDIOCPP_KEY), "yue2_backbones", None)
+        if not callable(ask):
+            return {}
+        try:
+            return dict(ask())
+        except Exception:
+            logger.warning("music: asking audio.cpp for its YuE2 backbones failed", exc_info=True)
+            return {}
+
+    def _yue2_on_audiocpp_status(self, cpp: EngineStatus) -> EngineStatus:
+        """YuE2's status when yue2.cpp is not available (`cpp`): audio.cpp's, under YuE2's key, while a YuE2 backbone
+        is ready there; else `cpp` itself. A job then names that backbone (`check_params`); a cover and same style
+        stay on yue2.cpp, whose own checks refuse them."""
+        ready = [b for b, info in self._yue2_audiocpp_backbones().items() if info.get("present")]
+        engine = self._engines.get(AUDIOCPP_KEY)
+        if not ready or engine is None:
+            return cpp
+        st = self._safe(engine.status if hasattr(engine, "status") else engine, js.ENGINE_YUE2)
+        if not st.available:
+            return cpp
+        return EngineStatus(state=st.state, key=js.ENGINE_YUE2, supervised=True, version=st.version, models=st.models,
+                            card_wait=st.card_wait, engine_id="audio.cpp", name="YuE2 (audio.cpp)",
+                            reason=f"backbone {', '.join(ready)} on audio.cpp; yue2.cpp: {cpp.reason}")
 
     def _ace_music_status(self) -> EngineStatus:
         """ACE Music's status: audio.cpp's, under ACE Music's name and key, or `not_installed` with the reason
@@ -452,15 +491,22 @@ class MusicCapabilities:
             return {}
 
     def _form_info(self, key: str) -> Dict[str, Any]:
+        """What the Create form needs from an engine (`form_info()`); for YuE2, the backbones audio.cpp runs are added
+        beside yue2.cpp's (`_yue2_audiocpp_backbones`)."""
         engine = self._engines.get(key)
         info = getattr(engine, "form_info", None)
-        if not callable(info):
-            return {}
-        try:
-            return dict(info())
-        except Exception:
-            logger.warning("music: reading the %s form info failed", key, exc_info=True)
-            return {}
+        out: Dict[str, Any] = {}
+        if callable(info):
+            try:
+                out = dict(info())
+            except Exception:
+                logger.warning("music: reading the %s form info failed", key, exc_info=True)
+                out = {}
+        if key == js.ENGINE_YUE2:
+            extra = self._yue2_audiocpp_backbones()
+            if extra:
+                out["backbones"] = {**dict(out.get("backbones") or {}), **extra}
+        return out
 
     # -- job types -------------------------------------------------------------------
 
@@ -732,6 +778,8 @@ class MusicCapabilities:
         out = copy.deepcopy(dict(params))
         if job_type != js.GENERATE_FROM_TEXT or js.engine_of(out) != js.ENGINE_YUE2 or out.get("lyrics") is not None:
             return out, None
+        if out.get("backbone") in js.YUE2_AUDIOCPP_BACKBONES:
+            return out, None   # audio.cpp takes no adapter here (`job_schemas.check_audiocpp_backbone`)
         if not (yue2_status or self.engine_status(js.ENGINE_YUE2)).available:
             return out, None
         purpose = (self._form_info(js.ENGINE_YUE2).get("purpose_adapters") or {}).get("instrumental")
@@ -791,6 +839,8 @@ class MusicCapabilities:
         choice = params.get("backbone")
         if choice in backbones and not backbones[choice].get("present"):
             raise js.ParamsError("backbone", f"backbone {choice!r}: {backbones[choice].get('reason') or 'its file is missing'}")
+        if choice in js.YUE2_AUDIOCPP_BACKBONES:
+            return  # no adapter on audio.cpp (`job_schemas.check_audiocpp_backbone`)
         found = {a.get("name") for a in info.get("adapters") or []}
         for a in params.get("adapters") or []:
             if a.get("name") not in found:
@@ -806,6 +856,9 @@ class MusicCapabilities:
         key = STEP_ENGINES.get(step)
         if key is not None:
             st = statuses.get(key) or self.engine_status(key)
+            if key == js.ENGINE_YUE2 and st.engine_id == "audio.cpp":
+                # The peer steps run on yue2.cpp only: YuE2 on audio.cpp is not one of them yet.
+                st = self._safe(self._probe_of(key), key)
             ok = st.available
             if ok and step == "yue2.transcribe":
                 ok = self._yue2_transcriber_problem() is None
@@ -869,6 +922,7 @@ class MusicCapabilities:
             out.update({
                 "duration_is_cap": True,
                 "backbones": list(js.YUE2_BACKBONES), "backbone_default": js.YUE2_BACKBONE_DEFAULT,
+                "audiocpp_backbones": list(js.YUE2_AUDIOCPP_BACKBONES),
                 "cot": list(js.YUE2_COT_MODES), "cot_default": js.YUE2_COT_DEFAULT,
                 "steps": js.YUE2_STEPS,
                 "adapters_max": js.YUE2_ADAPTERS_MAX,

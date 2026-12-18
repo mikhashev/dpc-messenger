@@ -243,7 +243,12 @@ def acemusic_prompt_chars(style: str, lyrics: Optional[str]) -> int:
 
 # yue2.cpp [P] (decision 40): the duration is a cap.
 YUE2_DURATION_MIN_S, YUE2_DURATION_MAX_S, YUE2_DURATION_DEFAULT_S = 30, 360, 180
-YUE2_BACKBONES = ("stock", "rs-tw")
+# The backbones yue2.cpp loads, and those audio.cpp runs (`music/audiocpp.py` YUE2_PRECISIONS, Mike's call,
+# 2026-12-18): a job's backbone picks the server. RS-FTW runs from text and from lyrics only in this slice, and
+# with no adapter (`check_audiocpp_backbone`).
+YUE2_CPP_BACKBONES = ("stock", "rs-tw")
+YUE2_AUDIOCPP_BACKBONES = ("rs-ftw-4.6b-v2", "rs-ftw-4.6b")
+YUE2_BACKBONES = YUE2_CPP_BACKBONES + YUE2_AUDIOCPP_BACKBONES
 YUE2_BACKBONE_DEFAULT = "stock"
 YUE2_COT_MODES = ("full", "melody", "off")
 YUE2_COT_DEFAULT = "full"
@@ -587,6 +592,16 @@ def engine_of(params: Any) -> str:
     return raw if raw in FROM_TEXT_ENGINES else ENGINE_ACESTEP
 
 
+def duration_is_cap(take: Any, params: Any) -> bool:
+    """Whether a take's `duration_s` was a cap rather than the length asked for: YuE2 ends a song itself, on
+    yue2.cpp (the take's engine) and on audio.cpp (the take's engine `audio.cpp` in a job whose engine is `yue2`;
+    ACE Music there makes the length asked for). A take that names no engine is taken at the length asked for."""
+    engine = str(take.get("engine") or "") if isinstance(take, Mapping) else ""
+    if engine.startswith("yue2"):
+        return True
+    return engine == "audio.cpp" and isinstance(params, Mapping) and params.get("engine") == ENGINE_YUE2
+
+
 def estimate_yue2_seconds(lyrics: Optional[str]) -> float:
     """About how long YuE2 needs to sing these lyrics: `YUE2_INTRO_S` plus
     `YUE2_SECONDS_PER_LINE` per sung line (section tags such as [verse] and blank lines do
@@ -800,6 +815,7 @@ def normalize_params_from_text(
         raise ParamsError("cot", f"cot must be one of {', '.join(YUE2_COT_MODES)}, got {cot!r}")
     out["cot"] = cot
     out["adapters"] = _normalize_adapters(params.get("adapters", []))
+    check_audiocpp_backbone(backbone, adapters=out["adapters"])
     # The context is shared with the frames the cap lets run: the same budget a song job gets
     # (`normalize_params_song`), on the text as the body will carry it. The run checks it again.
     # An instrumental (lyrics null) runs with the adapter's tag as its lyrics (`runner.build_yue2_body`): the door
@@ -1245,10 +1261,27 @@ def _cover_score_choice(params: Mapping[str, Any]) -> Dict[str, Any]:
     return {"vocal_only": vocal_only, "lyrics_times": times}
 
 
+def check_audiocpp_backbone(backbone: str, *, job_type: str = GENERATE_FROM_TEXT, adapters: Any = ()) -> None:
+    """`ParamsError` when a YuE2 job names a backbone audio.cpp runs (`YUE2_AUDIOCPP_BACKBONES`) for what it does not
+    run there yet: a job type other than from text and from lyrics (a cover reads a score yue2.cpp transcribes, same
+    style reads codes yue2.cpp tokenizes), or an adapter (audio.cpp takes one AR and one NAR adapter per session, and
+    the 3B adapters need their layers remapped for RS-FTW's 38)."""
+    if backbone not in YUE2_AUDIOCPP_BACKBONES:
+        return
+    if job_type not in (GENERATE_FROM_TEXT, GENERATE_FROM_LYRICS):
+        raise ParamsError("backbone", f"backbone {backbone} runs on audio.cpp, which makes songs from text and from "
+                                      f"lyrics only in this DPC; a {job_type} job on YuE2 runs on yue2.cpp with "
+                                      f"backbone {', '.join(YUE2_CPP_BACKBONES)}")
+    if adapters:
+        raise ParamsError("adapters", f"backbone {backbone} runs on audio.cpp, which takes no adapter in this DPC; "
+                                      f"leave the adapters out, or use backbone {', '.join(YUE2_CPP_BACKBONES)}")
+
+
 def _song_yue2(job_type: str, params: Mapping[str, Any]) -> Dict[str, Any]:
     backbone = params.get("backbone", YUE2_BACKBONE_DEFAULT)
     if backbone not in YUE2_BACKBONES:
         raise ParamsError("backbone", f"backbone must be one of {', '.join(YUE2_BACKBONES)}, got {backbone!r}")
+    check_audiocpp_backbone(backbone, job_type=job_type)
     if job_type == GENERATE_SIMILAR:
         # A continuation sent without a score renders without one whatever the mode (e646d52 src/pipeline.h:461-466:
         # a score planned now is not the one the codes follow), so `off` is what runs and the only value taken.

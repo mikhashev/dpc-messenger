@@ -7,6 +7,7 @@ export const MUSIC_MODEL_DOWNLOADS: readonly string[] = [
     'yue2-models', 'acestep-models', 'vocal-separator-models',
     // audio.cpp's packages (ADR-058), the precision each `[music] audiocpp_<package>_precision` chooses
     'audiocpp-mel-band-roformer-models', 'audiocpp-ace-music-models',
+    'audiocpp-yue2-rs-ftw-4.6b-v2-models', 'audiocpp-yue2-rs-ftw-4.6b-models',
 ];
 
 export function isMusicModelDownload(modelName: string | null | undefined): boolean {

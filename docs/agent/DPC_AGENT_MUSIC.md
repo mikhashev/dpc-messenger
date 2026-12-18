@@ -106,8 +106,10 @@ Limits worth knowing before you ask:
   its own. 30 to 360 s, default 180. For `acestep`, 10 to 600 s, default 120.
 - **Takes.** `variants` is 1 to 4, default 2. YuE2's expected time is multiplied by it.
 - **YuE2's model.** `backbone` picks the YuE2 weights: `stock` by default, or another name
-  `music_capabilities` lists under `engines.yue2.backbones` with `present: true` (today `rs-tw`,
-  a fine-tune with its own non-commercial licence). `cot` is `full` (default), `melody` or `off`.
+  `music_capabilities` lists under `engines.yue2.backbones` with `present: true` (`rs-tw`, a
+  fine-tune with its own non-commercial licence; `rs-ftw-4.6b-v2` and `rs-ftw-4.6b`, the larger
+  RS-FTW fine-tunes, CC BY-NC-SA 4.0, which run on audio.cpp: a song from text or from a track's
+  lyrics only, on this node, with no adapter). `cot` is `full` (default), `melody` or `off`.
   `adapters` is a list of at most 4 `{name, music, sound}`, names from `engines.yue2.adapters`;
   a voice adapter is for local listening only (its note says so), and an instrumental takes
   the instrumental adapter by rule. A backbone whose file is missing, or an adapter the folder

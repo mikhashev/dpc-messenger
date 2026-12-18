@@ -105,9 +105,10 @@ describe('the form picks the engine, YuE2 by default, and Start / Stop act on it
     });
 
     it('the engine line and its buttons follow the selected engine', () => {
-        // ACE Music runs on the audio.cpp server, so its buttons act on audio.cpp's engine (ADR-058).
-        expect(create).toContain("selectedEngine === 'acemusic' && caps?.engines?.acemusic?.available ? 'audiocpp' : selectedEngine");
-        expect(create).toContain('startEngine(liveEngineKey,');
+        // ACE Music and YuE2 RS-FTW run on the audio.cpp server, so their buttons act on audio.cpp's engine (ADR-058;
+        // `liveEngineKeyOf` is tested in musicCreateRsFtw.test.ts).
+        expect(create).toContain('liveEngineKeyOf(selectedEngine, $musicCreateDraft.backbone, caps)');
+        expect(create).toContain("startEngine(liveEngineKey, liveEngineKey === 'yue2' ? $musicCreateDraft.backbone : undefined)");
         expect(create).toContain('stopEngine(liveEngineKey)');
         expect(create).toContain('fromTextSupport(caps, selectedEngine)');
         expect(core).toContain("callMusic(sendCommand, 'start_music_engine', payload)");

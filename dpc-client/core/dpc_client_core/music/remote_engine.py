@@ -55,6 +55,9 @@ def remote_job_params(params: Mapping[str, Any], report: Optional[Mapping[str, A
     where = _node_words(node_id, (report or {}).get("name"))
     if js.engine_of(out) != js.ENGINE_YUE2:
         return out, None, f"only YuE2 runs on another node in this version (ADR-054 S2), not on {where}"
+    if out.get("backbone") in js.YUE2_AUDIOCPP_BACKBONES:
+        return out, None, (f"backbone {out['backbone']} runs on audio.cpp, which another node does not run for this "
+                           f"DPC yet; on {where} YuE2 runs with backbone {', '.join(js.YUE2_CPP_BACKBONES)}")
     if not isinstance(report, Mapping):
         return out, None, f"{where} has not said which music steps it shares (not connected, or not asked yet)"
     step = (report.get("steps") or {}).get(YUE2_SYNTH) or {}

@@ -690,6 +690,58 @@ def build_yue2_record(*, job_id: str, variant: int, created_at: str, params: Map
 
 
 
+def build_yue2_audiocpp_record(*, job_id: str, variant: int, created_at: str, params: Mapping[str, Any],
+                               identity: Mapping[str, Any], sent: Mapping[str, Any], replay: Mapping[str, Any],
+                               seed: int, variant_seed: int, backbone: str, duration_received_s: Optional[float],
+                               loudness: Optional[Mapping[str, Any]], engine_output: Mapping[str, Any],
+                               postprocess: Mapping[str, Any], output: Mapping[str, Any],
+                               payloads: Optional[Mapping[str, str]] = None,
+                               device: Optional[Mapping[str, Any]] = None,
+                               engine_choice: Optional[Mapping[str, Any]] = None,
+                               requested_by: Optional[Mapping[str, Any]] = None,
+                               job_request: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """The record of one YuE2 take made on audio.cpp: the `/v1/tasks/run` body as sent (`sent`, `{model, request}`),
+    and what the run gave back besides the audio (`replay`: the ABC score and the semantic codes, which make the song
+    repeatable, as yue2.cpp's replay request does). The package is named by file and sha256 with its licence. There is
+    no `lm_seed` (one seed drives the run) and no `peak_clip` (audio.cpp answers PCM16): the record says what was sent."""
+    rec = _base(engine="audio.cpp", job_id=job_id, variant=variant, created_at=created_at, identity=identity,
+                device=device, payloads=payloads)
+    _add_engine_choice(rec, engine_choice)
+    _add_request_provenance(rec, requested_by, job_request)
+    rec["licence"] = licence_record("audio.cpp", models=identity.get("models"))
+    req = sent.get("request") if isinstance(sent.get("request"), Mapping) else {}
+    options = req.get("options") if isinstance(req.get("options"), Mapping) else {}
+    tokens = str(replay.get("semantic_tokens") or "")
+    abc = str(replay.get("abc") or "")
+    rec.update({
+        "task_type": "text2music",
+        "caption_sent": options.get("style"),
+        "lyrics": req.get("lyrics"),
+        "instrumental": params.get("lyrics") is None,
+        "lyrics_prep": None,
+        "dpc_lyrics_prep": params.get("lyrics_prep") or {},
+        "pronunciation": stress_marks(params.get("lyrics")),
+        "score_abc": abc, "score_abc_sha256": text_sha256(abc) if abc else NOT_STORED,
+        "semantic_tokens": tokens,
+        "semantic_tokens_sha256": text_sha256(tokens) if tokens else NOT_STORED,
+        "semantic_tokens_count": count_codes(tokens) if tokens else NOT_STORED,
+        "backbone": backbone, "adapters": [],
+        "seed": seed, "variant_seed": variant_seed,
+        "inference_steps": req.get("num_inference_steps", ENGINE_DEFAULT),
+        "cot": options.get("cot", ENGINE_DEFAULT),
+        "synth_batch_size": 1, "synth_batch_index": 0,
+        "duration_requested_s": params.get("duration_s"),
+        "duration_received_s": duration_received_s,
+        "loudness": dict(loudness) if loudness else NOT_STORED,
+        "relation": "song_from_own_text", "parents": [],
+        # audio.cpp answers a PCM16 WAV (api.md `TaskResult.audio`), not yue2.cpp's wav24: `bits` says which.
+        **_chain({**engine_output, "format": "wav"}, {**postprocess, "step": "wav_to_flac"}, output),
+    })
+    if not tokens:
+        rec["record_notes"] = ["the run returned no semantic codes: the song cannot be replayed from the file"]
+    return rec
+
+
 def build_ace_music_record(*, job_id: str, variant: int, created_at: str, params: Mapping[str, Any],
                            identity: Mapping[str, Any], sent: Mapping[str, Any], seed: int, variant_seed: int,
                            duration_received_s: Optional[float], loudness: Optional[Mapping[str, Any]],
@@ -891,6 +943,9 @@ def _genome_unit(rec: Mapping[str, Any]) -> Optional[Tuple[str, Tuple[str, ...]]
     engine = rec.get("engine")
     if engine == "yue2.cpp" and rec.get("task_type") == "cover":
         return _COVER_UNIT
+    if engine == "audio.cpp" and "semantic_tokens_sha256" in rec:
+        # YuE2 on audio.cpp: the same unit as yue2.cpp's, under audio.cpp's engine id, so the two never compare.
+        return _GENOME_UNITS["yue2.cpp"]
     return _GENOME_UNITS.get(engine) if isinstance(engine, str) else None
 
 

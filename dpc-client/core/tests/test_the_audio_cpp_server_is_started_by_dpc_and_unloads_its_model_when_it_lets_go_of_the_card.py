@@ -89,13 +89,13 @@ def a_package(home: Path, package: Path = audiocpp.MEL_BAND_ROFORMER_PACKAGE, da
     return path
 
 
-def pin_stand_in(monkeypatch, path: Path, family: str, precision: str) -> None:
-    """Pin the stand-in package at `path` as the file of `family` at `precision`, so a job's sha256 check
-    (`AudioCppServer.package_pin_problem`) passes on it."""
+def pin_stand_in(monkeypatch, path: Path, family: str, precision: str, backbone=None) -> None:
+    """Pin the stand-in package at `path` as the file of `family` (and YuE2 `backbone`) at `precision`, so a job's
+    sha256 check (`AudioCppServer.package_pin_problem`) passes on it."""
     import dataclasses
     import hashlib
     from dpc_client_core.managers import music_model_fetcher as mmf
-    models = mmf.for_package(family)
+    models = mmf.for_package(family, backbone)
     data = path.read_bytes()
     monkeypatch.setitem(models.PRECISIONS, precision, dataclasses.replace(
         models.PRECISIONS[precision], sha256=hashlib.sha256(data).hexdigest(), size=len(data)))

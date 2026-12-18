@@ -11,14 +11,18 @@ id not registered is refused (400). A run of a model whose task is
 `named_audio_outputs`, `vocals` and `instrumental`, each a short 44.1 kHz stereo WAV whose samples are 1
 and 2, so a test can tell them apart; under the mode `ace_music`, a run of a `gen` model of family `ace_music`
 answers as ACE Music does: refused without a `text` caption or with audio input, else one `audio`, a 48 kHz
-stereo WAV of `duration_sec` seconds (default 30) whose samples are the seed modulo 1000). No GPU, no model is
+stereo WAV of `duration_sec` seconds (default 30) whose samples are the seed modulo 1000; under the mode `yue2`, a
+run of a `gen` model of family `yue2` answers as YuE2 does (docs/models/yue2.md): refused without `options.style` or
+with audio input, else one `audio`, a 48 kHz stereo WAV as long as `options.semantic_max_tokens` codes at 25 a second
+(default 30 s) whose samples are the seed modulo 1000, a `score` artifact (ABC) and, with `export_semantic`, a
+`semantic` artifact (a JSON array of that many codes, `truncated` "true")). No GPU, no model is
 read: a registration or a load only checks that the path exists.
 A run whose `request.audio` names a file has `_input_wav` in its recorded body: the rate and channels
 read from that file's WAV header (null when it is not a WAV).
 
 `FAKE_AUDIOCPP_MODE` (comma-separated): `exit_at_start`, `ui_management_on` (`/health` says true whatever the
 config says),
-`fail_run` (400 `invalid_request_error`), `ace_music` (above), `busy_run` (503 `server_busy`), `unload_fails` (500),
+`fail_run` (400 `invalid_request_error`), `ace_music` (above), `yue2` (above), `busy_run` (503 `server_busy`), `unload_fails` (500),
 `separation` (above), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
 other requests meanwhile).
 `FAKE_AUDIOCPP_RECORD`, when set, is a folder where the start (`000-start.json`: argv and the config of the
@@ -189,6 +193,27 @@ def main():
             song = wav16(n=int(round(seconds * 48000)), rate=48000, channels=2, sample=int(request.get("seed", 42)) % 1000)
             return web.json_response({"audio": base64.b64encode(song).decode("ascii"), "sample_rate": 48000,
                                       "channels": 2, "timing": {"wall_ms": 1.0}})
+        if "yue2" in modes and registered[model]["family"] == "yue2":
+            options = request.get("options") or {}
+            if registered[model]["task"] != "gen":
+                return error(500, "Yue2 requires the gen task", "server_error")
+            if not options.get("style"):
+                return error(500, "Yue2 requires non-empty style", "server_error")
+            if audio is not None:
+                return error(500, "Yue2 does not consume audio_input", "server_error")
+            frames = int(options.get("semantic_max_tokens", 750))
+            seed = int(request.get("seed", 1234))
+            song = wav16(n=frames * 48000 // 25, rate=48000, channels=2, sample=seed % 1000)
+            artifacts = [{"id": "score", "kind": "custom", "payload": f"X:1\nT:{seed}\nK:C\nCDEF|",
+                          "meta": {"mime": "text/vnd.abc", "format": "abc", "truncated": "false"}}]
+            if options.get("export_semantic") in (True, "true"):
+                codes = [(seed + i) % 32768 for i in range(frames)]
+                artifacts.append({"id": "semantic", "kind": "custom", "payload": json.dumps(codes),
+                                  "meta": {"mime": "application/vnd.yue2.semantic+json", "frames": str(frames),
+                                           "truncated": "true"}})
+            return web.json_response({"audio": base64.b64encode(song).decode("ascii"), "sample_rate": 48000,
+                                      "channels": 2, "artifacts": artifacts,
+                                      "timing": {"wall_ms": 1.0, "audio_duration_ms": frames * 40.0}})
         if registered[model]["task"] == "asr":
             return web.json_response({"text": "hello from the fake", "language": request.get("language", "en"),
                                       "timing": {"wall_ms": 1.0, "audio_duration_ms": 10.0, "rtf": 0.1}})

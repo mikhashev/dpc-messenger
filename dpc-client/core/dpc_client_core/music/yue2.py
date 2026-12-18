@@ -193,8 +193,8 @@ def read_config(get: Callable[[str, str, str], Any], dpc_home: Path) -> Yue2Conf
         searched = None if found else build
     models_dir = s.path("yue2_models_dir") or home / "models" / "music" / "yue2"
     backbone = s.text("yue2_backbone") or js.YUE2_BACKBONE_DEFAULT
-    if backbone not in js.YUE2_BACKBONES:
-        logger.warning("[music] yue2_backbone %r is not one of %s; using %s", backbone, js.YUE2_BACKBONES,
+    if backbone not in js.YUE2_CPP_BACKBONES:
+        logger.warning("[music] yue2_backbone %r is not one of %s; using %s", backbone, js.YUE2_CPP_BACKBONES,
                        js.YUE2_BACKBONE_DEFAULT)
         backbone = js.YUE2_BACKBONE_DEFAULT
     adapters_dir = s.path("yue2_adapters_dir") or models_dir / DEFAULT_ADAPTERS_SUBDIR
@@ -750,7 +750,7 @@ class Yue2Server(SupervisedEngine):
             self.reload_config()
         all_adapters = self.adapters()
         backbones = {}
-        for choice in js.YUE2_BACKBONES:
+        for choice in js.YUE2_CPP_BACKBONES:
             path = self.backbone_path(choice)
             present = path.is_file()
             backbones[choice] = {"present": present, "file": path.name,
@@ -849,7 +849,7 @@ class Yue2Server(SupervisedEngine):
             if not path.is_file():
                 problems.append(f"the {backbone} backbone is missing in {self.config.models_dir} "
                                 f"(looked for {', '.join(BACKBONE_FILES.get(backbone, ()))})")
-        elif not any(self.backbone_path(c).is_file() for c in js.YUE2_BACKBONES):
+        elif not any(self.backbone_path(c).is_file() for c in js.YUE2_CPP_BACKBONES):
             problems.append(f"no backbone in {self.config.models_dir} (looked for "
                             f"{', '.join(BACKBONE_FILES['stock'] + tuple(BACKBONE_FILES['rs-tw']))})")
         if not self.vae_path().is_file():
@@ -858,7 +858,7 @@ class Yue2Server(SupervisedEngine):
 
     def model_files_present(self) -> bool:
         """A backbone (any) and the VAE, as `installed_problem` asks without a backbone."""
-        return (any(self.backbone_path(c).is_file() for c in js.YUE2_BACKBONES)
+        return (any(self.backbone_path(c).is_file() for c in js.YUE2_CPP_BACKBONES)
                 and self.vae_path().is_file())
 
     def status_models(self) -> Dict[str, str]:
@@ -904,8 +904,8 @@ class Yue2Server(SupervisedEngine):
         if not self.alive():
             self.reload_config()
         want = backbone or self.running_backbone or self.config.backbone
-        if want not in js.YUE2_BACKBONES:
-            raise MusicEngineError("invalid_backbone", f"backbone must be one of {', '.join(js.YUE2_BACKBONES)}, "
+        if want not in js.YUE2_CPP_BACKBONES:
+            raise MusicEngineError("invalid_backbone", f"backbone must be one of {', '.join(js.YUE2_CPP_BACKBONES)}, "
                                                        f"got {want!r}")
         needed = [r["name"] for r in self.request_adapters(adapters)] if adapters else []
         split_to_source: Dict[str, str] = {}

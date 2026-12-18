@@ -94,6 +94,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from . import cover_score as cs
+from .capabilities import AUDIOCPP_KEY
 from . import describe
 from . import job_schemas as js
 from . import lyrics_filter
@@ -445,14 +446,36 @@ def sweep_temp_parts(generated_root: Path, active: Optional[set] = None) -> List
     return removed
 
 
+def on_audiocpp(params: Mapping[str, Any]) -> bool:
+    """Whether a song job runs on audio.cpp: YuE2 with a backbone audio.cpp runs (the door lets that through for
+    `generate_from_lyrics` only, `job_schemas.check_audiocpp_backbone`)."""
+    return params.get("engine") == js.ENGINE_YUE2 and params.get("backbone") in js.YUE2_AUDIOCPP_BACKBONES
+
+
 async def run_song_job(runner: Any, job: dict) -> None:
     """One song job, from `queued` (module docstring)."""
+    from . import audiocpp as ac
     from .runner import _CardWait, _Cancelled, _JobFailure
     job_id, params = job["id"], job["params"]
     key = params["engine"]
     out_dir = runner.generated_root / job_id
     source_wav = out_dir / SOURCE_PART
     try:
+        engine = runner.engines.find(ac.KEY if on_audiocpp(params) else key)
+        vram_mib: Optional[int] = None
+        if on_audiocpp(params):
+            backbone = params["backbone"]
+            ask = getattr(engine, "yue2_problem", None)
+            if engine is None or not callable(ask):
+                await runner._refuse(job_id, f"audio.cpp is not set up in this DPC; YuE2 backbone {backbone} runs on it")
+                return
+            # The precision is read once, here: the card's estimate, the registration and the record all name it.
+            problem, precision = await asyncio.to_thread(lambda: (ask(backbone), engine.yue2_precision(backbone)))
+            if problem or precision is None:
+                await runner._refuse(job_id, problem or f"audio.cpp has no {backbone} package at the chosen precision")
+                return
+            runner._song_precision[job_id] = precision
+            vram_mib = precision.vram_mib
         try:
             prepared = await _prepare(runner, job, out_dir, source_wav)
         except (_JobFailure, MusicJobError, MusicEngineError) as exc:
@@ -461,7 +484,6 @@ async def run_song_job(runner: Any, job: dict) -> None:
             if not await runner._cancelled(job_id):
                 await runner._refuse(job_id, reason)
             return
-        engine = runner.engines.find(key)
         if engine is None:
             await runner._refuse(job_id, f"{ENGINE_IDS[key]} is not set up in this DPC; install or configure it "
                                          "and propose the job again")
@@ -470,7 +492,8 @@ async def run_song_job(runner: Any, job: dict) -> None:
         shown = _CardWait(runner, job_id, engine.card_lease)
         try:
             async with engine.in_use(f"music job {job_id}", wait_s=None, check=runner._card_check(job_id),
-                                     on_wait=shown, expected_s=expected):
+                                     on_wait=shown, expected_s=expected,
+                                     **({"vram_mib": vram_mib} if on_audiocpp(params) else {})):
                 await shown.settled()
                 await _on_the_card(runner, job, prepared, engine)
                 await runner._align_in_the_jobs_use(job_id, engine)
@@ -484,6 +507,7 @@ async def run_song_job(runner: Any, job: dict) -> None:
     finally:
         runner._clear_deferred_align(job_id)
         runner._song_dress.pop(job_id, None)
+        runner._song_precision.pop(job_id, None)
         for p in (out_dir / name for name in TEMP_PARTS):
             try:
                 p.unlink()
@@ -609,6 +633,15 @@ async def _prepare(runner: Any, job: dict, out_dir: Path, source_wav: Path) -> _
                            endpoint="/synth")
     elif key == js.ENGINE_YUE2 and job_type == js.GENERATE_SIMILAR:
         pass        # its bodies wait for the codes, on the card (`_same_style_on_yue2`)
+    elif on_audiocpp(params):
+        from .runner import ace_music_request_name, build_yue2_audiocpp_body
+        check_song_context(params)
+        for index in range(int(params["variants"])):
+            name = ace_music_request_name(index + 1)
+            if name not in have:
+                await runner._call(runner.store.write_payload, job_id, name,
+                                   build_yue2_audiocpp_body(text_view(params), variant_seed(seed, index)),
+                                   endpoint="/v1/tasks/run")
     elif key == js.ENGINE_YUE2 and job_type != js.COVER:
         check_song_context(params)
         for index in range(int(params["variants"])):
@@ -681,7 +714,7 @@ async def _on_the_card(runner: Any, job: dict, prepared: _Prepared, engine: Any)
         if await runner._cancelled(job_id):
             return
         raise
-    runner.current_engine = key
+    runner.current_engine = AUDIOCPP_KEY if on_audiocpp(params) else key
     runner._song_dress[job_id] = prepared.dress
     engine_job: List[Optional[str]] = [None]
     try:
@@ -691,6 +724,9 @@ async def _on_the_card(runner: Any, job: dict, prepared: _Prepared, engine: Any)
             await _cover_on_yue2(runner, job, prepared, engine, engine_job)
         elif job_type == js.GENERATE_SIMILAR and key == js.ENGINE_YUE2:
             await _same_style_on_yue2(runner, job, prepared, engine, engine_job)
+        elif on_audiocpp(params):
+            await runner._produce_yue2_on_audiocpp(job_id, text_view(params), prepared.seed, engine,
+                                                   runner._song_precision.get(job_id))
         elif key == js.ENGINE_YUE2:
             await runner._produce_yue2(job_id, text_view(params), prepared.seed, engine, engine_job)
         else:

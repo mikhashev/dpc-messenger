@@ -241,6 +241,8 @@ export interface AudioCppPrecision {
  *  `install_music_model_files` takes). */
 export interface AudioCppPackage {
     family: string;
+    /** A YuE2 package's backbone (`rs-ftw-4.6b-v2`, `rs-ftw-4.6b`); null for the others. */
+    backbone?: string | null;
     name: string;
     setting: string;
     precision: string;
@@ -761,7 +763,36 @@ export function jobAttribution(job: Pick<MusicJob, 'params'> | null | undefined)
 export const BACKBONE_CHOICES: readonly { key: string; label: string }[] = [
     { key: 'stock', label: 'Stock (m-a-p YuE2 3B)' },
     { key: 'rs-tw', label: 'RS-TW finetune' },
+    { key: 'rs-ftw-4.6b-v2', label: 'RS-FTW 4.6B v2 (audio.cpp)' },
+    { key: 'rs-ftw-4.6b', label: 'RS-FTW 4.6B (audio.cpp)' },
 ];
+
+/** The backbones audio.cpp runs (core `job_schemas.YUE2_AUDIOCPP_BACKBONES`): from text only, on this node, with no
+ *  voice adapter yet. */
+export const AUDIOCPP_BACKBONES: readonly string[] = ['rs-ftw-4.6b-v2', 'rs-ftw-4.6b'];
+
+export function runsOnAudioCpp(backbone: string | null | undefined): boolean {
+    return !!backbone && AUDIOCPP_BACKBONES.includes(backbone);
+}
+
+/** Why a backbone cannot be picked in the form, or null: an audio.cpp one on another node, or a file not here. */
+export function backboneBlocked(caps: MusicCapabilities | null | undefined, backbone: string,
+                                computeNode: string | null | undefined): string | null {
+    if (computeNode) return runsOnAudioCpp(backbone) ? 'not on another node yet' : null;
+    return backbonePresent(caps, backbone) ? null : 'not installed';
+}
+
+/** The engine whose live state the Create panel shows and whose Start and Stop it presses: audio.cpp's for ACE Music
+ *  once it is available, and for YuE2 with an RS-FTW backbone; else the selected engine's own. */
+export function liveEngineKeyOf(selected: string, backbone: string | null | undefined,
+                                caps: MusicCapabilities | null | undefined): string {
+    if (selected === 'acemusic' && caps?.engines?.acemusic?.available) return 'audiocpp';
+    if (selected === 'yue2' && runsOnAudioCpp(backbone)) return 'audiocpp';
+    return selected;
+}
+
+/** The note under the voice choice while an audio.cpp backbone is picked. */
+export const AUDIOCPP_NO_VOICE_TEXT = 'RS-FTW runs on audio.cpp, which takes no voice adapter yet: pick Stock or RS-TW for a voice.';
 export const ADAPTER_MUSIC_DEFAULT = 0.45;
 export const ADAPTER_SOUND_DEFAULT = 0.35;
 export const VOICE_NOTE = "Voice adapters are trained on real readers' voices without stated consent: for local listening only.";
@@ -923,7 +954,7 @@ export interface FromTextForm {
     seed: string | number | null;
     /** 'yue2' (the default), 'acestep' or 'acemusic'; a form without it is yue2. */
     engine?: EngineKey;
-    /** yue2 only: 'stock' or 'rs-tw'. */
+    /** yue2 only: 'stock', 'rs-tw', or an audio.cpp backbone (`AUDIOCPP_BACKBONES`). */
     backbone?: string;
     /** yue2 only: an adapter name, or '' for none (the default). */
     voice?: string;
@@ -987,7 +1018,7 @@ export function buildCreateRequest(form: FromTextForm): MusicRequest {
     };
     if (engine === 'yue2') {
         payloadForm.backbone = form.backbone || 'stock';
-        if (form.voice) {
+        if (form.voice && !runsOnAudioCpp(form.backbone)) {
             payloadForm.voice = form.voice;
             const vm = asNumber(form.voiceMusic);
             const vs = asNumber(form.voiceSound);
@@ -1062,7 +1093,7 @@ export function validateFromTextForm(form: FromTextForm, limits: FromTextLimits 
     const extra: Record<string, any> = {};
     if (engine === 'yue2') {
         extra.backbone = form.backbone || 'stock';
-        if (form.voice) {
+        if (form.voice && !runsOnAudioCpp(form.backbone)) {
             const music = asNumber(form.voiceMusic);
             const sound = asNumber(form.voiceSound);
             if (![music, sound].every(x => Number.isFinite(x) && x >= 0 && x <= 2)) {

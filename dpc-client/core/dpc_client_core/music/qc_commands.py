@@ -198,7 +198,7 @@ class MusicQcCommandsMixin:
             requested = params.get("duration_s")
         if not isinstance(requested, (int, float)) or isinstance(requested, bool):
             requested = None
-        mode = LENGTH_CAP if str(take.get("engine") or "").startswith("yue2") else LENGTH_EXACT
+        mode = LENGTH_CAP if js.duration_is_cap(take, params) else LENGTH_EXACT
         return {"requested_s": float(requested) if requested is not None else None, "length_mode": mode}
 
     async def _backfill_one(self, store: Any, take: Dict[str, Any], job: Dict[str, Any],

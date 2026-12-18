@@ -1494,7 +1494,8 @@ class MusicCommandsMixin:
     @slow_command
     async def install_music_model_files(self, engine: Any = None) -> Dict[str, Any]:
         """Ask the owner to download an engine's model files (`engine`: yue2, acestep, vocal_separator, or an
-        audio.cpp package: `mel_band_roformer` or `acemusic`; the default engine when omitted): the Create
+        audio.cpp package: `mel_band_roformer`, `acemusic`, `yue2-rs-ftw-4.6b-v2` or `yue2-rs-ftw-4.6b`; the
+        default engine when omitted): the Create
         panel's "Install model files" and the engine settings' Download buttons. It raises the model download
         consent dialog (`model_download_required` for the set's download name, with the weights' `licence`; an
         audio.cpp package's purpose names the precision `[music] audiocpp_<package>_precision` chooses); the

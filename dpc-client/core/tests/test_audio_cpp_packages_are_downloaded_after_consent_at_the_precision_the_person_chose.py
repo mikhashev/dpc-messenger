@@ -177,6 +177,16 @@ class TestTheSetting:
         with pytest.raises(ValueError, match="music.audiocpp_ace_music_precision"):
             fresh.set_music_settings(audiocpp_ace_music_precision=8)
 
+    def test_the_yue2_precision_is_saved_from_the_form_and_a_word_no_yue2_package_offers_is_refused(self, tmp_path):
+        settings = Settings(tmp_path)
+        assert settings.get_music_settings()["audiocpp_yue2_precision"] == "q8_0"
+        settings.set_music_settings(audiocpp_yue2_precision="BF16")
+        fresh = Settings(tmp_path)
+        assert fresh.get_music_settings()["audiocpp_yue2_precision"] == "bf16"
+        with pytest.raises(ValueError, match="music.audiocpp_yue2_precision"):
+            fresh.set_music_settings(audiocpp_yue2_precision="q4_0")   # offered for ACE Music, not for YuE2
+        assert Settings(tmp_path).get_music_settings()["audiocpp_yue2_precision"] == "bf16"
+
     def test_a_running_server_reads_the_precision_at_every_job(self, tmp_path):
         values = {"audiocpp_port": "0"}
         engine = make_engine(tmp_path)
@@ -252,6 +262,8 @@ class TestTheConsent:
         ("acemusic", "audiocpp_ace_music_precision", "", "Q8_0"),
         ("acemusic", "audiocpp_ace_music_precision", "q4_0", "Q4_0"),
         ("mel_band_roformer", "audiocpp_mel_band_roformer_precision", "", "F16"),
+        ("yue2-rs-ftw-4.6b-v2", "audiocpp_yue2_precision", "", "Q8_0"),
+        ("yue2-rs-ftw-4.6b", "audiocpp_yue2_precision", "bf16", "BF16"),
     ])
     async def test_the_dialog_names_the_chosen_precision_its_size_and_the_licence(self, host, key, setting,
                                                                                   written, label):

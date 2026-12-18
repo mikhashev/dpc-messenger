@@ -39,6 +39,10 @@
     VOCAL_LANGUAGES,
     VOCAL_LANGUAGE_AUTO,
     backbonePresent,
+    backboneBlocked,
+    liveEngineKeyOf,
+    runsOnAudioCpp,
+    AUDIOCPP_NO_VOICE_TEXT,
     buildCreateRequest,
     cardHolders,
     configuredDefaultEngineOf,
@@ -127,9 +131,9 @@
   let fallbackNotice = $derived(defaultEngineFallbackNotice(caps));
   let selectedEngine = $derived<EngineKey>($musicCreateDraft.engine ?? defaultEngineOf(caps));
   let engineChoice = $derived(ENGINE_CHOICES.find(e => e.key === selectedEngine) ?? ENGINE_CHOICES[0]);
-  // ACE Music has no server of its own: once its package is here, its live state is audio.cpp's, which
-  // Start and Stop act on; until then the report says what is missing.
-  let liveEngineKey = $derived<string>(selectedEngine === 'acemusic' && caps?.engines?.acemusic?.available ? 'audiocpp' : selectedEngine);
+  // ACE Music and YuE2 with an RS-FTW backbone have no server of their own: their live state is audio.cpp's, which
+  // Start and Stop act on (`liveEngineKeyOf`).
+  let liveEngineKey = $derived<string>(liveEngineKeyOf(selectedEngine, $musicCreateDraft.backbone, caps));
   let engine = $derived<MusicEngine | null>(
     jobsState.engines[liveEngineKey]
       ?? (engineKeyOf(jobsState.engine) === liveEngineKey ? jobsState.engine : null)
@@ -193,7 +197,7 @@
     engineError = '';
     try {
       const a = start
-        ? await startEngine(liveEngineKey, selectedEngine === 'yue2' ? $musicCreateDraft.backbone : undefined)
+        ? await startEngine(liveEngineKey, liveEngineKey === 'yue2' ? $musicCreateDraft.backbone : undefined)
         : await stopEngine(liveEngineKey);
       // A start can outlast the call's wait; the status event says how it ends.
       if (!a.ok && !/timed out/i.test(a.message)) engineError = a.message;
@@ -573,20 +577,25 @@
         <div class="field">
           <label class="field-label" for="ms-ac-models">audio.cpp model packages folder</label>
           <input id="ms-ac-models" class="text-input" type="text" placeholder="(~/.dpc/models/audio-cpp)" bind:value={settingsDraft.audiocpp_models_dir} />
-          <span class="muted tiny">vocal separation and ACE Music run here when their packages are in it</span>
+          <span class="muted tiny">vocal separation, ACE Music and YuE2 RS-FTW run here when their packages are in it</span>
         </div>
       </div>
-      {#each acPackages as pkg (pkg.family)}
+      {#each acPackages as pkg (pkg.install_key)}
         {@const offer = audioCppPackageOffer(pkg, acBinaryPresent)}
-        <div class="form-row" data-audiocpp-package={pkg.family}>
+        <div class="form-row" data-audiocpp-package={pkg.backbone ?? pkg.family}>
           <div class="field">
-            <label class="field-label" for="ms-ac-precision-{pkg.family}">{pkg.name} precision</label>
+            <label class="field-label" for="ms-ac-precision-{pkg.install_key}">{pkg.name} precision</label>
             {#if pkg.family === 'mel_band_roformer'}
-              <select id="ms-ac-precision-{pkg.family}" class="list-select" bind:value={settingsDraft.audiocpp_mel_band_roformer_precision}>
+              <select id="ms-ac-precision-{pkg.install_key}" class="list-select" bind:value={settingsDraft.audiocpp_mel_band_roformer_precision}>
+                {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionOptionText(p)}</option>{/each}
+              </select>
+            {:else if pkg.family === 'yue2'}
+              <!-- One setting for every YuE2 package: changing it here changes it for both. -->
+              <select id="ms-ac-precision-{pkg.install_key}" class="list-select" bind:value={settingsDraft.audiocpp_yue2_precision}>
                 {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionOptionText(p)}</option>{/each}
               </select>
             {:else}
-              <select id="ms-ac-precision-{pkg.family}" class="list-select" bind:value={settingsDraft.audiocpp_ace_music_precision}>
+              <select id="ms-ac-precision-{pkg.install_key}" class="list-select" bind:value={settingsDraft.audiocpp_ace_music_precision}>
                 {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionOptionText(p)}</option>{/each}
               </select>
             {/if}
@@ -594,7 +603,7 @@
           </div>
           {#if offer?.kind === 'download'}
             <div class="field">
-              <button type="button" class="small-btn" data-audiocpp-download={pkg.family}
+              <button type="button" class="small-btn" data-audiocpp-download={pkg.backbone ?? pkg.family}
                 onclick={() => downloadAudioCppPackage(offer.installKey)} disabled={acDownloadBusy !== null}
                 aria-label="Download the {offer.label} package">{acDownloadBusy === offer.installKey ? 'Asking…' : `Download ${offer.label}`}</button>
               <span class="muted tiny">after you agree; the size, free space and licence are shown first</span>
@@ -715,7 +724,8 @@
           <select id="mc-backbone" class="list-select" bind:value={$musicCreateDraft.backbone} onchange={() => clearError('backbone')}
             aria-invalid={!!errors.backbone} aria-describedby="mc-backbone-error">
             {#each BACKBONE_CHOICES as b (b.key)}
-              <option value={b.key} disabled={!computeNode && !backbonePresent(caps, b.key)}>{b.label}{computeNode || backbonePresent(caps, b.key) ? '' : ' (not installed)'}</option>
+              {@const blocked = backboneBlocked(caps, b.key, computeNode)}
+              <option value={b.key} disabled={!!blocked}>{b.label}{blocked ? ` (${blocked})` : ''}</option>
             {/each}
           </select>
           <p id="mc-backbone-error" class="field-error" role="alert">{errors.backbone ?? ''}</p>
@@ -723,6 +733,7 @@
         <div class="field">
           <label class="field-label" for="mc-voice">Voice (optional)</label>
           <select id="mc-voice" class="list-select" bind:value={$musicCreateDraft.voice} onchange={() => clearError('voice')}
+            disabled={runsOnAudioCpp($musicCreateDraft.backbone)}
             aria-invalid={!!errors.voice} aria-describedby="mc-voice-note mc-voice-error">
             <option value="">None</option>
             {#each adapters as a (a.name)}
@@ -734,7 +745,7 @@
       {/if}
     </div>
     {#if selectedEngine === 'yue2'}
-      {#if $musicCreateDraft.voice}
+      {#if $musicCreateDraft.voice && !runsOnAudioCpp($musicCreateDraft.backbone)}
         <div class="form-row">
           <div class="field">
             <label class="field-label" for="mc-voice-music">Voice strength, music half</label>
@@ -748,7 +759,7 @@
           </div>
         </div>
       {/if}
-      <p id="mc-voice-note" class="muted tiny">{voiceNoteText(caps, computeNode, adapters.length)}</p>
+      <p id="mc-voice-note" class="muted tiny">{runsOnAudioCpp($musicCreateDraft.backbone) ? AUDIOCPP_NO_VOICE_TEXT : voiceNoteText(caps, computeNode, adapters.length)}</p>
     {/if}
 
     <label class="field-label" for="mc-title">Title (optional)</label>
