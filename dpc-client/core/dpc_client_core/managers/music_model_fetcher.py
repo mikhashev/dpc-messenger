@@ -67,6 +67,86 @@ _TIMEOUT_S = 60
 _ATTEMPTS = 4
 # Seconds before the second try, twice that before the third, and so on.
 _RETRY_PAUSE_S = 2.0
+# Seconds one address gets to accept the connection before the next is tried; the read keeps _TIMEOUT_S.
+_CONNECT_TIMEOUT_S = 5.0
+
+
+# -- the connection -------------------------------------------------------------------------
+#
+# urllib connects through socket.create_connection, which tries a host's addresses one by one in the resolver's
+# order (IPv6 first on the machine it was seen on), each with the whole read timeout: on a machine whose IPv6 route takes the SYN and never answers, every file
+# waited minutes before IPv4 (2026-12-18, a 959-byte file took 5.6 min). Here the families alternate, each
+# address gets _CONNECT_TIMEOUT_S, and the family that answered a host last goes first next time.
+
+_family_that_answered: Dict[str, int] = {}
+
+
+def _addresses(host: str, port: int) -> List[Tuple[Any, ...]]:
+    """The host's addresses, families alternating, the one that answered it last first."""
+    by_family: Dict[int, List[Tuple[Any, ...]]] = {}
+    for info in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+        by_family.setdefault(info[0], []).append(info)
+    queues = sorted(by_family.values(), key=lambda q: q[0][0] != _family_that_answered.get(host, q[0][0]))
+    out: List[Tuple[Any, ...]] = []
+    while any(queues):
+        for queue in queues:
+            if queue:
+                out.append(queue.pop(0))
+    return out
+
+
+def _connect(address: Tuple[str, int], timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+             source_address: Any = None) -> socket.socket:
+    """`socket.create_connection` with a short connect timeout per address and the families alternating."""
+    host, port = address
+    errors: List[OSError] = []
+    for family, kind, proto, _, sockaddr in _addresses(host, port):
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.settimeout(_CONNECT_TIMEOUT_S)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+        except OSError as e:
+            sock.close()
+            errors.append(e)
+            continue
+        sock.settimeout(None if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout)
+        _family_that_answered[host] = family
+        return sock
+    if errors:
+        raise errors[-1]
+    raise OSError(f"no address found for {host}")
+
+
+class _HTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect
+
+
+class _HTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_HTTPConnection, req)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_HTTPSConnection, req, context=self._context)
+
+
+_OPENER = urllib.request.build_opener(_HTTPHandler, _HTTPSHandler)
+
+
+def urlopen(request: urllib.request.Request, timeout: float) -> Any:
+    """`urllib.request.urlopen` through `_connect` (redirects, proxies and TLS as urllib does them)."""
+    return _OPENER.open(request, timeout=timeout)
 
 
 @dataclass(frozen=True)
@@ -276,7 +356,7 @@ def _one_request(pinned: PinnedFile, part: Path, landed: _Landed,
     keeping what arrived (`landed` stays in step with the .part)."""
     headers = {"Range": f"bytes={landed.have}-"} if landed.have else {}
     request = urllib.request.Request(pinned.url(), headers=headers)
-    with urllib.request.urlopen(request, timeout=_TIMEOUT_S) as resp:
+    with urlopen(request, timeout=_TIMEOUT_S) as resp:
         status = getattr(resp, "status", None) or resp.getcode()
         if landed.have and status == 206:
             start = _range_start(resp.headers.get("Content-Range"))
