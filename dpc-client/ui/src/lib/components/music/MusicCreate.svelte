@@ -1035,7 +1035,10 @@
   .ac-packages { width: 100%; border-collapse: collapse; font-size: 13px; margin: 6px 0 2px; }
   .ac-packages th { text-align: left; font-weight: 500; font-size: 12px; color: var(--text-secondary, #a9b0bb);
                     padding: 4px 8px; border-bottom: 1px solid #34373d; }
-  .ac-packages td { padding: 6px 8px; border-bottom: 1px solid #2b2e33; vertical-align: middle; }
+  /* One height for every row: a row with a precision select was taller than one with a word or none, so the lines
+     between rows were spaced unevenly (Mike, 2026-12-19). */
+  .ac-packages td { padding: 6px 8px; border-bottom: 1px solid #2b2e33; vertical-align: middle; height: 42px;
+                    box-sizing: border-box; }
   .ac-packages tr:last-child td { border-bottom: 0; }
   .ac-packages .list-select { width: auto; min-width: 150px; }
   .pkg-status.ok { color: #3fb68b; }

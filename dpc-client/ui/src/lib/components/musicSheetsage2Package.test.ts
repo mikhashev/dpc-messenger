@@ -57,3 +57,10 @@ describe('the Size, Download and status of such a package', () => {
         expect(audioCppPackageOffer(sheet(), false)).toEqual({ kind: 'server_missing' });
     });
 });
+
+describe('the package table rows', () => {
+    it('every row has one height, select or not (Mike, 2026-12-19)', async () => {
+        const raw = (await import('./music/MusicCreate.svelte?raw')).default.replace(/\r\n/g, '\n');
+        expect(raw).toMatch(/\.ac-packages td \{[^}]*height: 42px;/);
+    });
+});

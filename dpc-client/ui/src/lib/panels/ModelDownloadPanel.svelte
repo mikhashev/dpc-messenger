@@ -282,10 +282,14 @@
       if (current?.model_name === payload.model_name) isDownloadingModel = false;
       finishRunning(payload.model_name);
       clearStarted(payload.model_name);
-      if (payload.cancelled && current?.model_name === payload.model_name) {
-        // The person cancelled from the dialog: it closes; the ask-again notice offers Download.
-        showModelDownloadDialog = false;
-        current = null;
+      if (payload.cancelled) {
+        // The person stopped it: no notice asks again in this session (its engine settings row still offers
+        // Download; Mike, 2026-12-19: the notice after a Cancel hung on).
+        untrack(() => { quietModels = [...quietModels.filter((n) => n !== payload.model_name), payload.model_name]; });
+        if (current?.model_name === payload.model_name) {
+          showModelDownloadDialog = false;
+          current = null;
+        }
       }
       const notice = noticeForFailedEvent(payload);
       if (notice) {
@@ -448,9 +452,12 @@
 
   // Models worth a compact "ask again" notice: declined or missing, and not
   // already the one being shown or queued.
+  // Downloads whose ask-again notice the person closed (✕) or cancelled, for this session.
+  let quietModels = $state<string[]>([]);
   let askAgainModels = $derived(
     Object.entries(statusMap).filter(([name, entry]) =>
       (entry.state === 'declined' || entry.state === 'missing') &&
+      !quietModels.includes(name) &&
       name !== STRATA_MODEL_DOWNLOAD &&
       current?.model_name !== name &&
       !runningModels.includes(name) &&
@@ -540,13 +547,20 @@
         <span class="notice-text">
           {#if partly}
             <strong>{shownName(name)}</strong>: {partly}
+          {:else if entry.display_name}
+            <!-- A named package: its name says what it is; the purpose with its VRAM note was a paragraph here. -->
+            <strong>{shownName(name)}</strong> not downloaded
           {:else}
             {rememberedInfo[name]?.purpose || 'A feature'} is off: <strong>{shownName(name)}</strong> not downloaded
           {/if}
         </span>
-        <button class="notice-action" disabled={installingExtras.includes(name)} onclick={() => handleAskAgain(name)}>
-          {partly ? `Download ${formatSize(missingBytes(entry.missing_files))}` : 'Download…'}
-        </button>
+        <span class="notice-buttons">
+          <button type="button" class="notice-action" disabled={installingExtras.includes(name)} onclick={() => handleAskAgain(name)}>
+            {partly ? `Download ${formatSize(missingBytes(entry.missing_files))}` : 'Download…'}
+          </button>
+          <button type="button" class="notice-action" aria-label="Dismiss" title="Hide this notice for now"
+            onclick={() => { quietModels = [...quietModels, name]; }}>✕</button>
+        </span>
       </div>
     {/each}
   </div>

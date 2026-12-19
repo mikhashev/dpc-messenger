@@ -42,7 +42,7 @@ describe('the running notice', () => {
     it('a cancelled event closes the dialog and the failed effect still refreshes the status', () => {
         const at = panel.indexOf('const payload = $modelDownloadFailed;');
         const body = panel.slice(at, panel.indexOf('\n  });', at));
-        expect(body).toContain('if (payload.cancelled && current?.model_name === payload.model_name) {');
+        expect(body).toMatch(/if \(payload\.cancelled\) \{[\s\S]{0,400}if \(current\?\.model_name === payload\.model_name\) \{/);
         expect(body).toContain('showModelDownloadDialog = false;');
         expect(body).toContain('refreshStatus();');
         expect(body).not.toMatch(/cancellableMap/);
@@ -125,5 +125,18 @@ describe('a Cancel the backend never heard', () => {
         const fn = panel.slice(panel.indexOf('async function handleCancel('), panel.indexOf('\n  }\n', panel.indexOf('async function handleCancel(')));
         expect(fn).toContain('if (!answer) clearCancelling(modelName);');
         expect(fn).toMatch(/else if \(answer\.cancelled === false\) \{[\s\S]*clearCancelling\(modelName\);/);
+    });
+});
+
+// Mike, 2026-12-19: after a Cancel, the ask-again notice of that download hung on with a paragraph of purpose.
+describe('the ask-again notice after a Cancel', () => {
+    it('a cancelled download goes quiet for the session, and every ask-again notice can be closed', () => {
+        expect(panel).toMatch(/if \(payload\.cancelled\) \{[\s\S]{0,400}quietModels = \[/);
+        expect(panel).toContain('!quietModels.includes(name) &&');
+        expect(panel).toMatch(/onclick=\{\(\) => \{ quietModels = \[\.\.\.quietModels, name\]; \}\}>✕<\/button>/);
+    });
+
+    it('a named package says its name and not its purpose paragraph', () => {
+        expect(panel).toMatch(/\{:else if entry\.display_name\}[\s\S]{0,200}<strong>\{shownName\(name\)\}<\/strong> not downloaded/);
     });
 });
