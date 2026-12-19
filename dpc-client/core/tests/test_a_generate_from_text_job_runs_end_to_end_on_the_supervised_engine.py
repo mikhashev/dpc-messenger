@@ -320,5 +320,8 @@ async def test_the_real_ffmpeg_writes_a_lossless_24_bit_flac(home, monkeypatch):
         info = read_flac_streaminfo(flac)
         assert info.bits_per_sample == 24 and info.sample_rate == 48000 and info.channels == 2
         side = json.loads(flac.with_suffix(".json").read_text(encoding="utf-8"))
-        assert side["output"]["pcm_md5"] == side["engine_output"]["pcm_md5"] == info.md5
+        assert side["output"]["pcm_md5"] == info.md5
+        # the engine's own PCM differs from the stored one exactly when take_level applied a gain
+        level = side["dpc_postprocess"]["level"]
+        assert (side["engine_output"]["pcm_md5"] != info.md5) == level["applied"]
         assert files_in(flac.parent) == [flac.name, flac.with_suffix(".json").name]
