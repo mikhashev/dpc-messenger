@@ -379,12 +379,14 @@ class ModelDownloadService:
     def _with_display_name(self, model_name: str, entry: Dict[str, Any]) -> Dict[str, Any]:
         """A status entry with `display_name`, so a notice drawn from the status alone (after a reconnect)
         shows the name and not the key; and, for a module that lists its files, `missing_files` and
-        `file_count`, so a package missing one file reads as such and not as never downloaded."""
+        `file_count`, so a package missing one file reads as such and not as never downloaded. A running
+        download's own `file_count` (the files fetched now, from its progress) is kept (Anti, team chat 759)."""
         out = dict(entry)
         shown = self.display_name(model_name)
         if shown:
             out["display_name"] = shown
-        out.update(self._files_of(model_name))
+        for key, value in self._files_of(model_name).items():
+            out.setdefault(key, value)
         return out
 
     def _files_of(self, model_name: str, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

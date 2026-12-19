@@ -41,7 +41,8 @@
     type OptionalExtraNotice,
   } from '$lib/utils/optionalExtraDownload';
   import { untrack } from 'svelte';
-  import { formatSize, missingBytes, missingFilesText, nextRate, stateLine, type RateSample } from '$lib/utils/downloadProgress';
+  import { get } from 'svelte/store';
+  import { finishedDownloads, formatSize, missingBytes, missingFilesText, rateAfter, stateLine, type RateSample } from '$lib/utils/downloadProgress';
   import ModelDownloadDialog from '$lib/components/ModelDownloadDialog.svelte';
   import Toast from '$lib/components/Toast.svelte';
 
@@ -95,6 +96,10 @@
       const result = await getModelDownloadStatus(sendCommand);
       if (result && result.models) {
         statusMap = result.models;
+        for (const name of finishedDownloads(runningModels, result.models)) {
+          finishRunning(name);
+          clearStarted(name);
+        }
         // A download that was running before this UI (re)connected.
         for (const [name, entry] of Object.entries(result.models)) {
           if (entry.state === 'downloading' && !runningModels.includes(name)) {
@@ -170,17 +175,26 @@
     }
   });
 
-  // Update download status when download starts
+  // Only the event is tracked: reading runningModels tracked re-ran this with the old event when a finished
+  // download left the list, and put it back as a notice stuck on «Starting…» (Anti, team chat 759).
   $effect(() => {
     const payload = $modelDownloadStarted;
-    if (payload) {
-      console.log('[ModelDownload] Download started:', payload);
-      isDownloadingModel = true;
-      if (!runningModels.includes(payload.model_name)) {
-        runningModels = [...runningModels, payload.model_name];
-      }
-    }
+    if (payload) untrack(() => recordStarted(payload.model_name));
   });
+
+  function recordStarted(modelName: string) {
+    console.log('[ModelDownload] Download started:', modelName);
+    // The open dialog turns to its progress only for its own download, not for another one starting.
+    if (current?.model_name === modelName) isDownloadingModel = true;
+    if (!runningModels.includes(modelName)) {
+      runningModels = [...runningModels, modelName];
+    }
+  }
+
+  // A finished download's started event is done with (get_state reads it as «downloading»).
+  function clearStarted(modelName: string) {
+    if (get(modelDownloadStarted)?.model_name === modelName) modelDownloadStarted.set(null);
+  }
 
   // Only the event is tracked: the effect writes progressMap and runningModels, and reading them tracked
   // re-ran it on its own write until Svelte stopped it (effect_update_depth_exceeded), so the bar stayed
@@ -192,7 +206,7 @@
 
   function recordProgress(payload: ModelDownloadProgressEvent) {
     progressMap = { ...progressMap, [payload.model_name]: payload };
-    rateMap = { ...rateMap, [payload.model_name]: nextRate(rateMap[payload.model_name], Date.now(), payload.bytes_done) };
+    rateMap = { ...rateMap, [payload.model_name]: rateAfter(rateMap[payload.model_name], Date.now(), payload) };
     if (!runningModels.includes(payload.model_name)) {
       runningModels = [...runningModels, payload.model_name];
     }
@@ -217,8 +231,9 @@
     if (payload) {
       console.log('[ModelDownload] Download completed:', payload);
       const info = rememberedInfo[payload.model_name];
-      isDownloadingModel = false;
+      if (current?.model_name === payload.model_name) isDownloadingModel = false;
       finishRunning(payload.model_name);
+      clearStarted(payload.model_name);
       if (current?.model_name === payload.model_name) {
         showModelDownloadDialog = false;
         current = null;
@@ -246,8 +261,9 @@
     const payload = $modelDownloadFailed;
     if (payload) {
       console.error('[ModelDownload] Download failed:', payload);
-      isDownloadingModel = false;
+      if (current?.model_name === payload.model_name) isDownloadingModel = false;
       finishRunning(payload.model_name);
+      clearStarted(payload.model_name);
       const notice = noticeForFailedEvent(payload);
       if (notice) {
         // A missing extra, or its own install that failed: a notice that offers Install (again)
@@ -312,24 +328,28 @@
     showModelDownloadDialog = true;
   }
 
-  // "Ask again" — for a declined model, clear the decline server-side (which
-  // re-asks if still missing); for a merely-missing one (dialog dismissed,
-  // nothing persisted), just re-open the dialog we already have data for.
-  function handleAskAgain(modelName: string, state: string) {
+  // "Ask again" — declined or missing, the backend asks again (it clears a decline first), so the dialog
+  // carries what is missing now and works after a reload, when this UI holds no request (Anti, team chat 759).
+  // The request remembered here is the fallback for a model the backend has no request for.
+  async function handleAskAgain(modelName: string) {
     if (isOptionalExtraDownload(modelName)) {
       // Through the Install command, so DPC checks again that it can run uv here.
       // A notice already on screen for it keeps its text and command if the press fails.
       handleInstallExtra(noticeForAskAgain(modelName, extraNotices));
       return;
     }
-    if (state === 'declined') {
-      seenModels.delete(modelName);
-      resetModelDownloadDecline(modelName, sendCommand).then(refreshStatus);
-    } else {
-      const payload = rememberedInfo[modelName];
-      if (payload && !queue.some((p) => p.model_name === modelName) && current?.model_name !== modelName) {
-        queue = [...queue, payload];
-      }
+    seenModels.delete(modelName);
+    let reAsked = false;
+    try {
+      reAsked = !!(await resetModelDownloadDecline(modelName, sendCommand))?.re_asked;
+    } catch (e) {
+      console.error('[ModelDownload] reset_model_download_decline failed:', e);
+    }
+    await refreshStatus();
+    const payload = rememberedInfo[modelName];
+    if (!reAsked && payload && statusMap[modelName]?.state === 'missing'
+        && !queue.some((p) => p.model_name === modelName) && current?.model_name !== modelName) {
+      queue = [...queue, payload];
     }
   }
 
@@ -467,7 +487,7 @@
             {rememberedInfo[name]?.purpose || 'A feature'} is off: <strong>{shownName(name)}</strong> not downloaded
           {/if}
         </span>
-        <button class="notice-action" disabled={installingExtras.includes(name)} onclick={() => handleAskAgain(name, entry.state)}>
+        <button class="notice-action" disabled={installingExtras.includes(name)} onclick={() => handleAskAgain(name)}>
           {partly ? `Download ${formatSize(missingBytes(entry.missing_files))}` : 'Download…'}
         </button>
       </div>

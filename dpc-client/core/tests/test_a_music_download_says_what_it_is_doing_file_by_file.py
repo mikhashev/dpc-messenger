@@ -197,3 +197,32 @@ class TestTheReporter:
         await self._drain(service)
         sent = [p for n, p in service.local_api.events if n == "model_download_progress"]
         assert [(p["bytes_done"], p.get("stage")) for p in sent] == [(10, None), (20, "receiving")]
+
+
+class TestTheStatusFileCount:
+    """The status of a package that lists its files carries `file_count`: the package's while nothing runs,
+    the running download's own (the files fetched now) while it runs (Anti, team chat 759)."""
+
+    @pytest.fixture
+    def service(self, monkeypatch):
+        package = SimpleNamespace(
+            missing_files=lambda config=None: [{"name": "vae.json", "size_bytes": 1378}],
+            file_count=lambda config=None: 6,
+            download_config=lambda settings: {"models_dir": "x"},
+        )
+        monkeypatch.setitem(mds._OTHER_DOWNLOADS, "pkg", package)
+        return mds.ModelDownloadService(llm_manager=None, settings=SimpleNamespace(), local_api=_Api())
+
+    def test_a_running_download_keeps_its_own_file_count(self, service):
+        service._status["pkg"] = {"state": "downloading", "file": "vae.json", "file_index": 1, "file_count": 1}
+        entry = service.get_all_status()["pkg"]
+        assert entry["file_count"] == 1
+        assert entry["missing_files"] == [{"name": "vae.json", "size_bytes": 1378}]
+
+    def test_a_package_not_downloading_shows_the_packages_count(self, service):
+        service._status["pkg"] = {"state": "missing"}
+        assert service.get_status("pkg")["file_count"] == 6
+
+    def test_a_download_that_sent_no_file_detail_yet_shows_the_packages_count(self, service):
+        service._status["pkg"] = {"state": "downloading"}
+        assert service.get_all_status()["pkg"]["file_count"] == 6

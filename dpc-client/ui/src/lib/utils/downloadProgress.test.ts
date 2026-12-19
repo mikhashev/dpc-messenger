@@ -5,7 +5,8 @@ import dialogRaw from '../components/ModelDownloadDialog.svelte?raw';
 import panelRaw from '../panels/ModelDownloadPanel.svelte?raw';
 import createRaw from '../components/music/MusicCreate.svelte?raw';
 import {
-    fileHeading, filesHeading, formatSize, formatTimeLeft, missingBytes, missingFilesText, nextRate, stateLine,
+    fileHeading, filesHeading, finishedDownloads, formatSize, formatTimeLeft, missingBytes, missingFilesText, nextRate,
+    rateAfter, stateLine,
 } from './downloadProgress';
 import { audioCppPackageOffer, packageStatusText, runsOnText, type AudioCppPackage, type MusicCapabilities } from './musicCreate';
 import type { ModelDownloadProgressEvent } from '$lib/types';
@@ -38,6 +39,65 @@ describe('sizes and times', () => {
         expect(r.rate).toBeLessThan(10_000_000);
         expect(nextRate(r, 2000, 20_000_000)).toBe(r);   // no time passed: kept
         expect(nextRate(r, 3000, 0).rate).toBeNull();    // a new download
+    });
+
+    it('a speed under 1 KB/s is whole bytes', () => {
+        expect(formatSize(423.719)).toBe('424 B');
+        expect(formatSize(0)).toBe('0 B');
+    });
+});
+
+// Anti's points in team chat 759: the speed is measured only while bytes arrive.
+describe('the speed and the stages', () => {
+    it('a resumed .part counted in one step is not a speed of gigabytes a second', () => {
+        let r = rateAfter(undefined, 0, ev({ stage: 'verifying', bytes_done: 0 }));
+        r = rateAfter(r, 200, ev({ stage: 'verifying', bytes_done: 3_500_000_000 }));   // the .part's bytes at once
+        r = rateAfter(r, 300, ev({ stage: 'connecting', bytes_done: 3_500_000_000 }));
+        r = rateAfter(r, 900, ev({ stage: 'receiving', bytes_done: 3_500_000_000 }));
+        expect(r.rate).toBeNull();
+        r = rateAfter(r, 1900, ev({ stage: 'receiving', bytes_done: 3_508_000_000 }));
+        expect(r.rate).toBe(8_000_000);
+    });
+
+    it('the wait for the first byte does not pull the first speed down', () => {
+        let r = rateAfter(undefined, 0, ev({ stage: 'connecting', bytes_done: 0 }));
+        r = rateAfter(r, 1000, ev({ stage: 'receiving', bytes_done: 0 }));
+        r = rateAfter(r, 1500, ev({ stage: 'receiving', bytes_done: 0 }));       // headers in, no byte yet
+        expect(r.rate).toBeNull();
+        r = rateAfter(r, 2500, ev({ stage: 'receiving', bytes_done: 5_000_000 }));
+        expect(r.rate).toBe(5_000_000);
+    });
+
+    it('a retry keeps the last speed and measures again from where it resumes', () => {
+        let r = rateAfter(undefined, 0, ev({ stage: 'receiving', bytes_done: 0 }));
+        r = rateAfter(r, 1000, ev({ stage: 'receiving', bytes_done: 6_000_000 }));
+        r = rateAfter(r, 9000, ev({ stage: 'retrying', bytes_done: 6_000_000 }));
+        expect(r.rate).toBe(6_000_000);
+        r = rateAfter(r, 9500, ev({ stage: 'receiving', bytes_done: 6_000_000 }));
+        r = rateAfter(r, 10_500, ev({ stage: 'receiving', bytes_done: 12_000_000 }));
+        expect(r.rate).toBe(6_000_000);                    // the 8 s of the retry are not in it
+    });
+
+    it('a download that sends no stage is measured on every event, as before', () => {
+        let r = rateAfter(undefined, 0, ev({ bytes_done: 0 }));
+        r = rateAfter(r, 1000, ev({ bytes_done: 2_000_000 }));
+        expect(r.rate).toBe(2_000_000);
+    });
+
+    it('the file heading needs the place as well as the count', () => {
+        expect(fileHeading(ev({ file: 'a.gguf', file_count: 6 }))).toBe('a.gguf');
+    });
+});
+
+describe('a notice whose end was lost on a reconnect', () => {
+    it('goes when the status says the download no longer runs', () => {
+        const status = { a: { state: 'cached' }, b: { state: 'downloading' }, c: { state: 'failed' } } as any;
+        expect(finishedDownloads(['a', 'b', 'c'], status)).toEqual(['a', 'c']);
+    });
+
+    it('stays when the status does not list it (read before it started)', () => {
+        expect(finishedDownloads(['d'], {})).toEqual([]);
+        expect(finishedDownloads([], { a: { state: 'cached' } } as any)).toEqual([]);
     });
 });
 
@@ -158,7 +218,7 @@ describe('the dialog and the notice', () => {
         expect(panel).toContain('{@const line = stateLine(p, rateMap[name]?.rate ?? null)}');
         expect(panel).toContain('<span class="notice-state">{line.text}</span>');
         expect(panel).toContain('onclick={() => showDownload(name)}>Show</button>');
-        expect(panel).toContain('rateMap = { ...rateMap, [payload.model_name]: nextRate(');
+        expect(panel).toContain('rateMap = { ...rateMap, [payload.model_name]: rateAfter(rateMap[payload.model_name], Date.now(), payload) };');
     });
 
     it('a package that lost a file asks for just that', () => {

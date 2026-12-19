@@ -36,3 +36,48 @@ describe('the progress effect', () => {
         expect(writers).toEqual([]);
     });
 });
+
+// The started effect had the same shape: it read runningModels tracked and wrote it, so the end of a download
+// (finishRunning) re-ran it with the old event and put the download back as a notice stuck on «Starting…», and
+// a failed one turned its dialog back to «Downloading» with no Retry (Anti, team chat 759).
+describe('the started effect', () => {
+    it('tracks the event and hands the writes over untracked', () => {
+        const body = effectOf('$modelDownloadStarted');
+        expect(body).toContain('if (payload) untrack(() => recordStarted(payload.model_name));');
+        expect(body).not.toMatch(/runningModels|isDownloadingModel/);
+    });
+
+    it('turns the open dialog to its progress only for its own download', () => {
+        const fn = panel.slice(panel.indexOf('function recordStarted('), panel.indexOf('\n  }', panel.indexOf('function recordStarted(')));
+        expect(fn).toContain('if (current?.model_name === modelName) isDownloadingModel = true;');
+    });
+
+    it('the end of a download clears its started event, so nothing replays it', () => {
+        for (const store of ['$modelDownloadCompleted', '$modelDownloadFailed']) {
+            const body = effectOf(store);
+            expect(body).toContain('clearStarted(payload.model_name);');
+            expect(body).toContain('if (current?.model_name === payload.model_name) isDownloadingModel = false;');
+        }
+    });
+
+    it('no effect writes runningModels from a tracked read of it', () => {
+        const effects = panel.split('$effect(() => {').slice(1).map(e => e.slice(0, e.indexOf('\n  });')));
+        expect(effects.filter(e => /runningModels = /.test(e))).toEqual([]);
+    });
+});
+
+// Download on an ask-again notice used the request this UI remembered, so after a reload it did nothing, and
+// in the same session it offered the size of before (Anti, team chat 759): the backend asks again instead.
+describe('Download on an ask-again notice', () => {
+    const fn = () => panel.slice(panel.indexOf('async function handleAskAgain('), panel.indexOf('\n  }\n', panel.indexOf('async function handleAskAgain(')));
+
+    it('asks the backend for a missing model as for a declined one', () => {
+        expect(fn()).toContain('await resetModelDownloadDecline(modelName, sendCommand)');
+        expect(fn()).not.toContain("state === 'declined'");
+        expect(panel).toContain('onclick={() => handleAskAgain(name)}>');
+    });
+
+    it('falls back to the remembered request only when the backend asked nothing and it is still missing', () => {
+        expect(fn()).toMatch(/if \(!reAsked && payload && statusMap\[modelName\]\?\.state === 'missing'/);
+    });
+});

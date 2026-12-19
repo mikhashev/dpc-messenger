@@ -46,6 +46,8 @@
   const dispatch = createEventDispatcher();
 
   const gb = (n: number) => (n / 1e9).toFixed(2);
+  // A size as formatSize writes it, so a 1.4 KB file does not read as ~0.00 GB; '~' unless the size is exact.
+  const about = (n: number) => `${sizeSource === 'package' ? '' : '~'}${formatSize(n)}`;
   $: shownName = displayName || modelName;
   $: state = stateLine(progress, rate);
   $: heading = fileHeading(progress);
@@ -60,7 +62,7 @@
       ? modelTableSizeText(sizeBytes)
     : sizeSource === 'package_max'
       ? `up to ~${(sizeBytes / 1e9).toFixed(1)} GB (the exact size depends on this machine's card)`
-      : `~${(sizeBytes / 1e9).toFixed(1)}GB${sizeSource === 'hf_api' ? ' (approximate, from Hugging Face)' : ''}`;
+      : `${sizeSource === 'package' ? '' : '~'}${formatSize(sizeBytes)}${sizeSource === 'hf_api' ? ' (approximate, from Hugging Face)' : ''}`;
 
   // The backend's space rule, said first (downloadSpace.ts): with 'package_max'
   // only the smallest variant refuses and the largest warns.
@@ -74,8 +76,8 @@
   $: licenceLine = licenceText(licence);
   $: licenceLink = licenceUrl(licence);
   $: spaceText = [
-    sizeBytes != null ? (sizeSource === 'model_table' ? modelTableSpaceText(sizeBytes) : `downloads ${upTo}~${gb(sizeBytes)} GB`) : null,
-    installedBytes != null ? `occupies ${upTo}~${gb(installedBytes)} GB` : null,
+    sizeBytes != null ? (sizeSource === 'model_table' ? modelTableSpaceText(sizeBytes) : `downloads ${upTo}${about(sizeBytes)}`) : null,
+    installedBytes != null ? `occupies ${upTo}${about(installedBytes)}` : null,
     freeBytes != null ? `${gb(freeBytes)} GB free on ${volume}` : 'free space not checked'
   ].filter(Boolean).join(', ');
 
@@ -118,7 +120,7 @@
 {#if open}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div class="modal-overlay" role="presentation" on:click={onOverlayClick}>
-    <div class="modal" role="dialog" aria-labelledby="dialog-title" tabindex="-1">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="dialog-title" tabindex="-1">
       <div class="modal-header">
         <div>
           <h2 id="dialog-title">{downloading ? 'Downloading' : 'Download'} {shownName}</h2>
@@ -130,12 +132,12 @@
       <div class="modal-body">
         {#if downloading}
           <div class="progress-section" data-download-progress>
-            <div class="progress-line"><span>{heading}</span><span class="muted">{progress?.progress_percent != null ? `${Math.floor(progress.progress_percent)}%` : ''}</span></div>
+            {#if heading}<div class="progress-line"><span>{heading}</span></div>{/if}
             <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={progress?.progress_percent ?? undefined}>
               <div class="progress-fill" class:indeterminate={state.indeterminate} class:warn={state.tone === 'warn'} style="width: {state.indeterminate ? 30 : progress?.progress_percent ?? 0}%"></div>
             </div>
             <div class="progress-line"><span class="muted" class:warn-text={state.tone === 'warn'}>{state.text}</span><span class="muted">{bytesLine}</span></div>
-            <p class="caption">It keeps going when this window is hidden; the notice below the player shows it.</p>
+            <p class="caption">It keeps going when this window is hidden; a notice at the bottom left shows it.</p>
           </div>
         {:else}
           {#if purpose}<p class="purpose">Needed for: {purpose}.</p>{/if}
@@ -143,7 +145,6 @@
         {/if}
 
         <dl class="facts">
-          <dt>Size</dt><dd>{sizeText}</dd>
           <dt>Folder</dt><dd><code>{cachePath}</code></dd>
           <dt>Disk</dt><dd class:space-short={shortOfSpace}>{spaceText}{shortOfSpace ? ' — not enough; free some space first' : ''}</dd>
           {#if providerAlias}<dt>Provider</dt><dd>{providerAlias}</dd>{/if}
@@ -210,10 +211,6 @@
     border-bottom: 1px solid #3c3c3c;
     display: flex;
     justify-content: space-between;
-    align-items: center;
-  }
-
-  .modal-header {
     align-items: flex-start;
   }
 

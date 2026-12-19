@@ -3,7 +3,7 @@
 // the try and the file beside the counts (model_download_progress); a download that sends none of them still
 // reads as a percent. Speed and time left are worked out here from successive events.
 
-import type { ModelDownloadProgressEvent } from '$lib/types';
+import type { ModelDownloadProgressEvent, ModelDownloadStatusEntry } from '$lib/types';
 
 export interface MissingFile {
     name: string;
@@ -11,7 +11,7 @@ export interface MissingFile {
 }
 
 export function formatSize(bytes: number): string {
-    if (bytes < 1000) return `${bytes} B`;
+    if (bytes < 1000) return `${Math.round(bytes)} B`;
     if (bytes < 1e6) return `${(bytes / 1e3).toFixed(1)} KB`;
     if (bytes < 1e9) return `${(bytes / 1e6).toFixed(bytes < 1e8 ? 1 : 0)} MB`;
     return `${(bytes / 1e9).toFixed(2)} GB`;
@@ -30,16 +30,31 @@ export interface RateSample {
     at: number;       // ms
     bytes: number;
     rate: number | null;   // bytes per second
+    // Set while the download is not receiving: the next point starts a measurement and is not compared with this.
+    anchor?: boolean;
 }
 
 const RATE_WEIGHT = 0.3;
 
 export function nextRate(prev: RateSample | undefined, at: number, bytes: number): RateSample {
     if (!prev || bytes < prev.bytes) return { at, bytes, rate: null };
+    // Nothing arrived since the first point: no speed yet, the wait for the first byte is not one.
+    if (prev.rate == null && bytes === prev.bytes) return { at, bytes, rate: null };
     const seconds = (at - prev.at) / 1000;
     if (seconds <= 0) return prev;
     const now = (bytes - prev.bytes) / seconds;
     return { at, bytes, rate: prev.rate == null ? now : prev.rate + RATE_WEIGHT * (now - prev.rate) };
+}
+
+// The speed from a progress event: measured only while bytes arrive. Connecting, a retry or checking a .part
+// moves the starting point and keeps the last speed, so the bytes of a resumed .part, counted in one step, are
+// not read as gigabytes a second and the wait before the first byte does not pull the speed down (Anti, team
+// chat 759). A download that sends no stage is measured on every event.
+export function rateAfter(prev: RateSample | undefined, at: number, p: ModelDownloadProgressEvent): RateSample {
+    const receiving = !p.stage || p.stage === 'receiving';
+    if (!receiving) return { at, bytes: p.bytes_done, rate: prev?.rate ?? null, anchor: true };
+    if (prev?.anchor) return { at, bytes: p.bytes_done, rate: prev.rate };
+    return nextRate(prev, at, p.bytes_done);
 }
 
 export interface StateLine {
@@ -84,7 +99,7 @@ export function stateLine(p: ModelDownloadProgressEvent | null | undefined, rate
 // The dialog's progress heading: which file, out of how many.
 export function fileHeading(p: ModelDownloadProgressEvent | null | undefined): string {
     if (!p?.file) return '';
-    const place = p.file_count && p.file_count > 1 ? `File ${p.file_index} of ${p.file_count} · ` : '';
+    const place = p.file_index && p.file_count && p.file_count > 1 ? `File ${p.file_index} of ${p.file_count} · ` : '';
     return `${place}${p.file}`;
 }
 
@@ -107,4 +122,11 @@ export function filesHeading(missing: MissingFile[] | null | undefined, source: 
     const n = missing?.length ?? 0;
     if (!n) return '';
     return `${n} ${n === 1 ? 'file' : 'files'}${source ? ` from ${source}` : ''}`;
+}
+
+// The downloads a notice still shows that the backend's status says no longer run: their completed or failed
+// event was lost on a reconnect, and the notice would stay until a reload (Anti, team chat 759). A name the
+// status does not list is kept: the status may have been read before that download started.
+export function finishedDownloads(running: string[], status: Record<string, ModelDownloadStatusEntry>): string[] {
+    return running.filter((name) => status[name] != null && status[name].state !== 'downloading');
 }
