@@ -22,7 +22,8 @@ export interface LibraryEntry {
     schema?: string;
     id: string;
     title: string;
-    source: { kind: 'local' | 'web' | 'generated' | string; name: string; uri: string; size_bytes?: number; mime?: string | null };
+    source: { kind: 'local' | 'web' | 'generated' | string; name: string; uri: string; size_bytes?: number; mime?: string | null;
+              lineage?: { relation?: string | null; variant?: number | null; job_id?: string | null } | null };
     duration_s: number | null;
     origin?: 'folder' | 'import' | 'web' | 'generated' | 'recording' | string;
     path?: string | null;
@@ -34,6 +35,11 @@ export interface LibraryEntry {
     hash_state?: 'pending' | 'done' | 'error' | string;
     artist?: string | null;
     album?: string | null;
+    /** When the library took it in (a generated track: when it was made). */
+    added_at?: string | null;
+    /** A generated track's job and engine, as the core stores them (`source.lineage` is on `source`). */
+    provenance?: { engine?: string | null; seed?: number | null; licence_key?: string | null;
+                   non_commercial?: boolean | null } | null;
 }
 
 /** `mp.music_folder/1`. */

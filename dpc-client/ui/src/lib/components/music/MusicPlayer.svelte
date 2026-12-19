@@ -136,6 +136,7 @@
     type MiniPosition,
     type Playlist,
   } from '$lib/utils/musicPlayer';
+  import { trackDetailsText } from '$lib/utils/trackDetails';
   import {
     addFolder,
     clearNotice,
@@ -806,6 +807,12 @@
   let sepBusy = $state(false);
   let sepError = $state('');
   let sepCap = $derived($musicJobs.capabilities?.job_types?.separate_vocals);
+  // The job that made a generated track, while the jobs list holds it (its style and variant count for the row's tooltip).
+  let jobsById = $derived(new Map($musicJobs.jobs.map((j) => [j.id, j])));
+  function jobOf(entry: LibraryEntry) {
+    const id = entry.source?.lineage?.job_id;
+    return id ? jobsById.get(id) ?? null : null;
+  }
   let sepDisabled = $derived(
     !cur || cur.source?.kind === 'web' || sepBusy || (sepCap !== undefined && sepCap.status !== 'supported')
   );
@@ -1435,7 +1442,7 @@
                       class="row-main"
                       onclick={() => playRow(row)}
                       disabled={!!problem}
-                      title={problem?.reason ?? 'Play from here'}
+                      title={row.entry ? trackDetailsText(row.entry, jobOf(row.entry), problem?.reason ?? 'Click to play from here') : (problem?.reason ?? 'Play from here')}
                     >
                       <span class="track-title">{row.entry?.title ?? 'Not in the library'}</span>
                       {#if row.entry && trackSubtitle(row.entry)}<span class="muted tiny">{trackSubtitle(row.entry)}</span>{/if}
