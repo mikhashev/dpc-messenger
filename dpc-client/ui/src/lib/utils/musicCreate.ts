@@ -248,7 +248,8 @@ export interface AudioCppPackage {
     /** A YuE2 package's backbone (`rs-ftw-4.6b-v2`, `rs-ftw-4.6b`); null for the others. */
     backbone?: string | null;
     name: string;
-    setting: string;
+    /** The `[music]` key that chooses the precision; null for a package that has one precision only (SheetSage2). */
+    setting: string | null;
     precision: string;
     present: boolean;
     download_name: string;

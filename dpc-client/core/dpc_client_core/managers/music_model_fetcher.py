@@ -4,7 +4,7 @@ Music Model Fetcher: the model files of the music engines, from Hugging Face, pi
 Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): `yue2-models`
 (yue2.cpp's YuE2 3B Q8 backbone and its VAE), `acestep-models` (acestep.cpp's four GGUF files),
 `vocal-separator-models` (the Python separator's checkpoint), and one per audio.cpp package DPC
-runs (ADR-058): `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`,
+runs (ADR-058): `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
 `audiocpp-yue2-rs-ftw-4.6b-v2-models`, `audiocpp-yue2-rs-ftw-4.6b-models` and `audiocpp-yue2-stock-models`
 (the YuE2 3B main GGUF with its VAE and sidecars, `AudioCppPackageSet.COMPANIONS`). Each file is
 pinned by its repository, the revision commit, its sha256 and its size, all read from the
@@ -250,6 +250,15 @@ ACE_MUSIC_FILES: Dict[str, PinnedFile] = {
     "f16": PinnedFile(ACE_MUSIC_REPO, ACE_MUSIC_REVISION, "ace-music-v1-flash-f16.gguf",
                       "ACE-Music-V1-Flash-GGUF/ace-music-v1-flash-f16.gguf", 10301631456,
                       "b6cc18103fd0ab6292abfed3390697f4767b4ee9f6d897f8ad54a9d85cccfb92", "f16"),
+}
+
+# SheetSage2's one package (audio.cpp model_specs/sheetsage2.json), read 2026-12-19; no other precision exists.
+SHEETSAGE2_REPO = "audio-cpp/SheetSage2-GGUF"
+SHEETSAGE2_REVISION = "4e88814450385334524e50df43724af583f74206"
+SHEETSAGE2_FILES: Dict[str, PinnedFile] = {
+    "orig": PinnedFile(SHEETSAGE2_REPO, SHEETSAGE2_REVISION, "sheetsage2-orig.gguf",
+                       "SheetSage2-GGUF/sheetsage2-orig.gguf", 2708224256,
+                       "d858bfdf5ac7be16261ac6ee38754d6fca502149131b44a5262b4039fb72876e", "orig"),
 }
 
 YUE2_RS_FTW_V2_FILES: Dict[str, PinnedFile] = {
@@ -695,6 +704,8 @@ class AudioCppPackageSet(MusicModelSet):
         return package_name(self.FAMILY, self.BACKBONE)
 
     def display_name_of(self, config: Optional[Dict[str, Any]] = None) -> str:
+        if len(self.PRECISIONS) == 1:   # one precision: nothing to tell apart (SheetSage2)
+            return f"{self.NAME} for audio.cpp"
         return f"{self.NAME} ({self.precision_of(config).upper()}) for audio.cpp"
 
     def companions_size(self) -> int:
@@ -705,6 +716,8 @@ class AudioCppPackageSet(MusicModelSet):
         """`{"models_dir", "precision"}` as the audio.cpp engine reads them (`music/audiocpp.py` `read_config`)."""
         from ..music.audiocpp import read_config
         config = read_config(settings.get, Path(settings.dpc_home_dir))
+        if len(self.PRECISIONS) == 1:   # no `[music]` key chooses it
+            return {"models_dir": str(config.models_dir), "precision": next(iter(self.PRECISIONS))}
         precision = {"mel_band_roformer": config.mel_band_roformer_precision,
                      "ace_music": config.ace_music_precision}.get(self.FAMILY, config.yue2_precision)
         return {"models_dir": str(config.models_dir), "precision": precision}
@@ -762,6 +775,20 @@ AUDIOCPP_ACE_MUSIC_MODELS = AudioCppPackageSet(
 _RS_FTW_NOTE = ("CC BY-NC-SA 4.0 (goldhub's finetune of YuE2 3B): non-commercial use only; what is shared from it "
                 "is shared under the same licence")
 
+AUDIOCPP_SHEETSAGE2_MODELS = AudioCppPackageSet(
+    engine="sheetsage2",
+    family="sheetsage2",
+    setting="",
+    default_precision="orig",
+    precisions=SHEETSAGE2_FILES,
+    download_name="audiocpp-sheetsage2-models",
+    purpose="Reading a recording into a score with SheetSage2 on audio.cpp",
+    consequence="SheetSage2 stays not installed on audio.cpp until its package is downloaded.",
+    licence={"key": "cc-by-nc-4.0",
+             "url": f"https://huggingface.co/{SHEETSAGE2_REPO}/blob/{SHEETSAGE2_REVISION}/README.md",
+             "note": "CC BY-NC 4.0: non-commercial use only"},
+)
+
 AUDIOCPP_YUE2_RS_FTW_V2_MODELS = AudioCppPackageSet(
     engine="yue2-rs-ftw-4.6b-v2",
     family="yue2",
@@ -814,6 +841,7 @@ SETS: Dict[str, MusicModelSet] = {
     "vocal_separator": VOCAL_SEPARATOR_MODELS,
     "mel_band_roformer": AUDIOCPP_MEL_BAND_ROFORMER_MODELS,
     "acemusic": AUDIOCPP_ACE_MUSIC_MODELS,
+    "sheetsage2": AUDIOCPP_SHEETSAGE2_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
     "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,
@@ -823,6 +851,7 @@ SETS: Dict[str, MusicModelSet] = {
 AUDIOCPP_PACKAGE_SETS: Dict[str, AudioCppPackageSet] = {
     "mel_band_roformer": AUDIOCPP_MEL_BAND_ROFORMER_MODELS,
     "acemusic": AUDIOCPP_ACE_MUSIC_MODELS,
+    "sheetsage2": AUDIOCPP_SHEETSAGE2_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
     "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,

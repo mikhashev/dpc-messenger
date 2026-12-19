@@ -230,6 +230,24 @@ ACE_MUSIC_VRAM_MIB = 9523
 ACE_MUSIC_LICENCE = "ace-music-v1-flash-community"
 ACE_MUSIC_ATTRIBUTION = {"text": "ACE Music", "url": "https://acemusic.ai"}
 
+# SheetSage2, audio to a score (audio.cpp model_specs/sheetsage2.json: family `sheetsage2`, task `midi`, a recording in,
+# an ABC score artifact out). One package, in the original precision (`orig`): the spec offers no other and its docs
+# say Q8 is not supported, so there is no `[music]` precision setting for it and the settings table shows the word
+# without a choice. The session option `attention_tile_rows` 1024 bounds each encoder score tensor below 512 MiB for
+# the 300 s window (the spec's own advice). This slice only downloads and registers the package; no job runs on it yet
+# (Mike's call, team chat 791, 2026-12-19). Peak VRAM unmeasured. Licence: CC BY-NC 4.0 (the repository card).
+SHEETSAGE2_MODEL_ID = "sheetsage2"
+SHEETSAGE2_FAMILY = "sheetsage2"
+SHEETSAGE2_TASK = "midi"
+SHEETSAGE2_NAME = "SheetSage2"
+SHEETSAGE2_PRECISION = "orig"
+SHEETSAGE2_PRECISIONS: Dict[str, PackagePrecision] = {
+    SHEETSAGE2_PRECISION: PackagePrecision(SHEETSAGE2_PRECISION, Path("SheetSage2-GGUF") / "sheetsage2-orig.gguf"),
+}
+SHEETSAGE2_PACKAGE = SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION].package
+SHEETSAGE2_SESSION_OPTIONS: Tuple[Tuple[str, str], ...] = (("sheetsage2.attention_tile_rows", "1024"),)
+SHEETSAGE2_LICENCE = "cc-by-nc-4.0"
+
 # YuE2 on audio.cpp (audio.cpp docs/models/yue2.md: family `yue2`, task `gen`, lyrics and a style in, 48 kHz stereo
 # out, the ABC score and, with `export_semantic`, the semantic codes as artifacts). This slice runs the RS-FTW 4.6B
 # backbones (goldhub's finetunes of YuE2 3B with 38 layers instead of 28), each one GGUF file that holds the
@@ -313,6 +331,8 @@ def precisions_of(family: str, backbone: Optional[str] = None) -> Dict[str, Pack
         return MEL_BAND_ROFORMER_PRECISIONS
     if family == ACE_MUSIC_FAMILY:
         return ACE_MUSIC_PRECISIONS
+    if family == SHEETSAGE2_FAMILY:
+        return SHEETSAGE2_PRECISIONS
     if family == YUE2_FAMILY and backbone in YUE2_PRECISIONS:
         return YUE2_PRECISIONS[str(backbone)]
     raise KeyError(f"{family} {backbone or ''}".strip())
@@ -324,6 +344,8 @@ def package_name(family: str, backbone: Optional[str] = None) -> str:
         return MEL_BAND_ROFORMER_NAME
     if family == ACE_MUSIC_FAMILY:
         return ACE_MUSIC_NAME
+    if family == SHEETSAGE2_FAMILY:
+        return SHEETSAGE2_NAME
     return YUE2_NAMES[str(backbone)]
 
 
@@ -478,7 +500,8 @@ class AudioCppServer(SupervisedEngine):
         whose id is not asked for already. Blocking (a few `stat`s)."""
         out = dict(self._wanted)
         present = [(self.mel_band_roformer_registration(), self.mel_band_roformer_precision()),
-                   (self.ace_music_registration(), self.ace_music_precision())]
+                   (self.ace_music_registration(), self.ace_music_precision()),
+                   (self.sheetsage2_registration(), SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION])]
         for backbone in YUE2_PRECISIONS:
             chosen = self.yue2_precision(backbone)
             if chosen is not None:
@@ -705,6 +728,11 @@ class AudioCppServer(SupervisedEngine):
         return ModelRegistration(ACE_MUSIC_MODEL_ID, self.package_path(chosen.package), ACE_MUSIC_FAMILY,
                                  ACE_MUSIC_TASK)
 
+    def sheetsage2_registration(self) -> ModelRegistration:
+        """SheetSage2's registration: its one package, with the encoder's attention tiled (`SHEETSAGE2_SESSION_OPTIONS`)."""
+        return ModelRegistration(SHEETSAGE2_MODEL_ID, self.package_path(SHEETSAGE2_PACKAGE), SHEETSAGE2_FAMILY,
+                                 SHEETSAGE2_TASK, session_options=SHEETSAGE2_SESSION_OPTIONS)
+
     def vocal_separation_problem(self) -> Optional[str]:
         """Why vocal separation cannot run on audio.cpp, without paths (the capability report reaches
         peers), or None when it can: the server binary and the chosen Mel-Band RoFormer package are both
@@ -716,6 +744,11 @@ class AudioCppServer(SupervisedEngine):
         when it can: the server binary and the chosen ACE Music package are both here. The runner and the
         capability report both ask this."""
         return self._package_problem(lambda: self.ace_music_precision(), ACE_MUSIC_NAME)
+
+    def sheetsage2_problem(self) -> Optional[str]:
+        """Why SheetSage2 cannot run here, without paths (the capability report reaches peers), or None when it can:
+        the server binary and the SheetSage2 package are both here. No job is routed to it yet."""
+        return self._package_problem(lambda: SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION], SHEETSAGE2_NAME)
 
     def yue2_problem(self, backbone: str) -> Optional[str]:
         """Why YuE2 with `backbone` cannot run on audio.cpp, without paths (the capability report reaches peers), or
@@ -788,11 +821,13 @@ class AudioCppServer(SupervisedEngine):
             return self.mel_band_roformer_precision()
         if family == ACE_MUSIC_FAMILY:
             return self.ace_music_precision()
+        if family == SHEETSAGE2_FAMILY:
+            return SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION]
         return self.yue2_precision(str(backbone))
 
     def package_install_info(self, family: str, backbone: Optional[str] = None) -> Dict[str, Any]:
         """`{binary_present, model_files_present, download_name}` for one package (`mel_band_roformer`, `ace_music`,
-        or `yue2` with its `backbone`): what the Create panel's install line and the engine settings' Download
+        `sheetsage2`, or `yue2` with its `backbone`): what the Create panel's install line and the engine settings' Download
         button read."""
         from ..managers import music_model_fetcher as mmf   # the fetcher reads this module's catalogue
         models = mmf.for_package(family, backbone)
@@ -805,7 +840,7 @@ class AudioCppServer(SupervisedEngine):
 
     def packages(self) -> List[Dict[str, Any]]:
         """Each package DPC runs on audio.cpp, for the engine settings: its name, the `[music]` key that chooses
-        its precision and the chosen one, whether that one is here, its download and licence, and every precision
+        its precision (None when it has one precision only) and the chosen one, whether that one is here, its download and licence, and every precision
         offered with its pinned size, expected peak VRAM (None: unmeasured) and presence. No paths."""
         from ..managers import music_model_fetcher as mmf
         if not self.alive():
@@ -814,7 +849,9 @@ class AudioCppServer(SupervisedEngine):
         word = self._settings_now().yue2_precision
         rows = [(MEL_BAND_ROFORMER_FAMILY, None, MEL_BAND_ROFORMER_PRECISION_SETTING,
                  self.mel_band_roformer_precision().precision),
-                (ACE_MUSIC_FAMILY, None, ACE_MUSIC_PRECISION_SETTING, self.ace_music_precision().precision)]
+                (ACE_MUSIC_FAMILY, None, ACE_MUSIC_PRECISION_SETTING, self.ace_music_precision().precision),
+                # One precision, so no `[music]` key (`setting` None): the table shows the word without a choice.
+                (SHEETSAGE2_FAMILY, None, None, SHEETSAGE2_PRECISION)]
         rows += [(YUE2_FAMILY, backbone, YUE2_PRECISION_SETTING, word) for backbone in YUE2_PRECISIONS]
         folder = {"models_dir": str(self._settings_now().models_dir)}
         for family, backbone, setting, chosen in rows:

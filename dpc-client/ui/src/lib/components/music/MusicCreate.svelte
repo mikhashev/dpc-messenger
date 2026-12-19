@@ -292,6 +292,7 @@
 
   // The precision chosen in the form for a package, before Save ('' = the default, which the backend chose).
   function draftPrecision(pkg: AudioCppPackage): string {
+    if (!pkg.setting) return '';   // one precision, nothing to choose
     if (pkg.family === 'mel_band_roformer') return settingsDraft.audiocpp_mel_band_roformer_precision ?? '';
     if (pkg.family === 'yue2') return settingsDraft.audiocpp_yue2_precision ?? '';
     return settingsDraft.audiocpp_ace_music_precision ?? '';
@@ -625,6 +626,9 @@
                         {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{p.label}</option>{/each}
                       </select>
                       {#if yue2Rows > 1}<div class="muted tiny">one choice for all YuE2</div>{/if}
+                    {:else if !pkg.setting}
+                      <!-- One precision, no `[music]` key: the word, no choice. -->
+                      <span data-audiocpp-one-precision>{pkg.precision.toUpperCase()}</span>
                     {:else}
                       <select id="ms-ac-precision-{pkg.install_key}" class="list-select" aria-label="{pkg.name} precision" bind:value={settingsDraft.audiocpp_ace_music_precision}>
                         {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionChoiceText(p)}</option>{/each}
