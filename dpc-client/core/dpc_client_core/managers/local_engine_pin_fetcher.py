@@ -98,6 +98,15 @@ def refusal_text(
     return head + tail
 
 
+def _open(url: str, timeout: float) -> Any:
+    """Open `url` through `music_model_fetcher.urlopen`, which moves on from an address that does not
+    answer (AN-ENGINE-PIN-OR-OPTIONAL-EXTRA-FETCH-STILL-WAITS-A-MINUTE-ON-AN-ADDRESS-THAT-DOES-NOT-ANSWER).
+    Imported here because that module imports this one. Tests patch this seam."""
+    from .music_model_fetcher import urlopen
+
+    return urlopen(urllib.request.Request(url), timeout)
+
+
 def download_asset(
     url: str,
     asset: Dict[str, Any],
@@ -109,7 +118,7 @@ def download_asset(
     digest = hashlib.sha256()
     received = 0
     try:
-        with urllib.request.urlopen(url, timeout=60) as resp, open(part, "wb") as out:
+        with _open(url, 60) as resp, open(part, "wb") as out:
             while True:
                 chunk = resp.read(1 << 20)
                 if not chunk:

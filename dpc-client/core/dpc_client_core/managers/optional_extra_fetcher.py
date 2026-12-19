@@ -283,13 +283,21 @@ def _wheel_rank(url: str, ranks: Dict[str, int]) -> Optional[int]:
     return min(found) if found else None
 
 
+def _open(request: Any, timeout: float) -> Any:
+    """`music_model_fetcher.urlopen`: a request moves on from an address that does not answer. Imported
+    here because that module imports the engine pin fetcher, which this package loads first. Tests patch this seam."""
+    from .music_model_fetcher import urlopen
+
+    return urlopen(request, timeout)
+
+
 def head_bytes(url: str) -> Optional[int]:
     """The `Content-Length` of a HEAD request to `url`, following redirects; None when unknown."""
     import urllib.request
 
     try:
         request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "dpc-client"})
-        with urllib.request.urlopen(request, timeout=HEAD_TIMEOUT_S) as answer:  # noqa: S310 (the lock's URL)
+        with _open(request, HEAD_TIMEOUT_S) as answer:  # noqa: S310 (the lock's URL)
             length = answer.headers.get("Content-Length")
         return int(length) if length else None
     except Exception as exc:

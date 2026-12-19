@@ -91,7 +91,7 @@ def home(tmp_path, monkeypatch):
     def _no_network(*a, **kw):
         raise AssertionError("urlopen reached inside the test")
 
-    monkeypatch.setattr(pin_mod.urllib.request, "urlopen", _no_network)
+    monkeypatch.setattr(pin_mod, "_open", _no_network)
     monkeypatch.setattr(base_mod, "_MODEL_DOWNLOAD_SERVICE", None)
     return dpc
 

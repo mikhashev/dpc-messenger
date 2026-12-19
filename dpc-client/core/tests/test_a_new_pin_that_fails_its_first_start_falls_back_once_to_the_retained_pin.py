@@ -94,7 +94,7 @@ def home(tmp_path, monkeypatch):
     dpc = tmp_path / "dpc"
     for mod in (base_mod, lf, pin, sf):
         monkeypatch.setattr(mod, "DPC_HOME", dpc)
-    monkeypatch.setattr(pin.urllib.request, "urlopen", lambda *a, **k: pytest.fail("network reached"))
+    monkeypatch.setattr(pin, "_open", lambda *a, **k: pytest.fail("network reached"))
     monkeypatch.setattr(base_mod, "_MODEL_DOWNLOAD_SERVICE", None)
     monkeypatch.setattr(base_mod, "_total_vram_mib", lambda: None)
     monkeypatch.setattr(base_mod, "_free_port", lambda: 5999)
