@@ -9,14 +9,24 @@ import type { MusicJob } from './musicCreate';
 const RELATIONS: Record<string, string> = {
     song_from_own_text: 'Song from your text',
     region_edit: 'Edit of a track',
-    vocal_separation: 'Vocals and instrumental of a track',
 };
 
-function relationText(relation: string): string {
+type Lineage = NonNullable<NonNullable<LibraryEntry['source']>['lineage']> & {
+    source_name?: string | null; caption?: string | null; stem?: string | null };
+
+// A relation that names a source ("cover of", "same style as") says which, else it ends at the word; a vocal
+// separation says which stem (Anti's review, team chat 810: "Cover of · job_…" hung on its preposition).
+function relationText(lineage: Lineage): string {
+    const relation = lineage.relation ?? '';
+    if (relation === 'vocal_separation') {
+        return lineage.stem ? `The ${lineage.stem === 'vocal' ? 'vocals' : lineage.stem} of a track` : 'Stems of a track';
+    }
     const known = RELATIONS[relation];
     if (known) return known;
-    const words = relation.replace(/_/g, ' ');
-    return words.charAt(0).toUpperCase() + words.slice(1);
+    const words = relation.replace(/_/g, ' ').trim();
+    const said = words.charAt(0).toUpperCase() + words.slice(1);
+    if (/ (of|as)$/.test(said)) return lineage.source_name ? `${said} ${lineage.source_name}` : `${said} a track`;
+    return said;
 }
 
 function sizeText(bytes: number): string {
@@ -26,21 +36,29 @@ function sizeText(bytes: number): string {
 }
 
 function durationText(seconds: number): string {
+    if (!Number.isFinite(seconds) || seconds < 0) return '';
     const s = Math.round(seconds);
-    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = String(s % 60).padStart(2, '0');
+    return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
 }
 
 function formatOf(entry: LibraryEntry): string {
     const mime = entry.source?.mime ?? '';
-    if (mime.startsWith('audio/')) return mime.slice(6).replace(/^x-/, '').replace(/^mpeg$/, 'mp3').toUpperCase();
+    // `audio/ogg; codecs=opus` is OGG: the parameters after `;` are not the format.
+    const type = mime.split(';')[0].trim();
+    if (type.startsWith('audio/')) return type.slice(6).replace(/^x-/, '').replace(/^mpeg$/, 'mp3').toUpperCase();
     const ext = /\.([A-Za-z0-9]+)$/.exec(entry.source?.name ?? '');
     return ext ? ext[1].toUpperCase() : '';
 }
 
+// One formatter for every row: the rows are drawn again on each jobs tick.
+const DATE_FORMAT = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric',
+                                                       hour: '2-digit', minute: '2-digit' });
+
 export function dateText(iso: string): string {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return '';
-    return d.toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return DATE_FORMAT.format(d);
 }
 
 /** The row's tooltip: one fact per line, then what a click does (`action`). */
@@ -61,7 +79,7 @@ export function trackDetailsText(entry: LibraryEntry, job: MusicJob | null | und
         const variants = Number(job?.params?.variants);
         const variant = lineage.variant != null
             ? `variant ${lineage.variant}${variants > 1 ? ` of ${variants}` : ''}` : '';
-        lines.push([lineage.relation ? relationText(lineage.relation) : '', lineage.job_id ?? '', variant]
+        lines.push([lineage.relation ? relationText(lineage as Lineage) : '', lineage.job_id ?? '', variant]
             .filter(Boolean).join(' · '));
     }
     const prov = entry.provenance;
@@ -71,7 +89,9 @@ export function trackDetailsText(entry: LibraryEntry, job: MusicJob | null | und
                         prov?.seed != null ? `seed ${prov.seed}` : ''].filter(Boolean);
         if (engine.length) lines.push(engine.join(' · '));
     }
-    const style = job?.prompt || job?.params?.style;
+    // A song's style: the job's, else the one the library kept; a separation's job prompt is its source's title.
+    const separation = lineage?.relation === 'vocal_separation' || job?.type === 'separate_vocals';
+    const style = separation ? '' : (job?.prompt || job?.params?.style || (lineage as Lineage | undefined)?.caption);
     if (style) lines.push(`Style: ${style}`);
     if (prov?.licence_key) lines.push(`Licence: ${prov.licence_key}${prov.non_commercial ? ' (non-commercial)' : ''}`);
     if (!generated && (entry.artist || entry.album)) {

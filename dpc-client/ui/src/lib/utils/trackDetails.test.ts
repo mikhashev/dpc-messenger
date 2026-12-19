@@ -55,3 +55,40 @@ describe('the row tooltip', () => {
         expect(player).toContain("title={row.entry ? trackDetailsText(row.entry, jobOf(row.entry), problem?.reason ?? 'Click to play from here')");
     });
 });
+
+// Anti's review, team chat 810: what read badly.
+describe('the tooltip on other kinds of track', () => {
+    const base = { id: 't', title: 't', duration_s: 120, origin: 'generated', source: { kind: 'generated', name: 'a.flac', uri: '' } };
+
+    it('a cover and a same-style song name their source, or say a track when it is not known', () => {
+        const cover = { ...base, source: { ...base.source, lineage: { relation: 'cover of', variant: 1, job_id: 'job_1',
+            source_name: 'Night Drive', caption: 'indie rock, warm' } } } as unknown as LibraryEntry;
+        const lines = trackDetailsText(cover, null, 'x').split('\n');
+        expect(lines[1]).toBe('Cover of Night Drive · job_1 · variant 1');
+        expect(lines).toContain('Style: indie rock, warm');
+        const same = { ...base, source: { ...base.source, lineage: { relation: 'same style as', variant: 2 } } } as unknown as LibraryEntry;
+        expect(trackDetailsText(same, null, 'x').split('\n')[1]).toBe('Same style as a track · variant 2');
+    });
+
+    it('a separated stem says which, and not its source title as a style', () => {
+        const stem = { ...base, source: { ...base.source, lineage: { relation: 'vocal_separation', variant: 1, stem: 'vocal',
+            job_id: 'job_2' } } } as unknown as LibraryEntry;
+        const job = { id: 'job_2', type: 'separate_vocals', state: 'review', created_at: '', prompt: 'Some Title', params: {} } as MusicJob;
+        const text = trackDetailsText(stem, job, 'x');
+        expect(text.split('\n')[1]).toBe('The vocals of a track · job_2 · variant 1');
+        expect(text).not.toContain('Style:');
+    });
+
+    it('an hour or more reads h:mm:ss, and a length that is not a number is left out', () => {
+        expect(trackDetailsText({ ...base, duration_s: 3900 } as LibraryEntry, null, 'x').split('\n')[0]).toContain('1:05:00');
+        expect(trackDetailsText({ ...base, duration_s: 59.6 } as LibraryEntry, null, 'x').split('\n')[0]).toContain('1:00');
+        expect(trackDetailsText({ ...base, duration_s: Number.NaN } as LibraryEntry, null, 'x')).not.toContain('NaN');
+        expect(trackDetailsText({ ...base, duration_s: -5 } as LibraryEntry, null, 'x')).not.toMatch(/-\d/);
+    });
+
+    it('a mime with parameters names the format only', () => {
+        const opus = { ...base, source: { kind: 'local', name: 'a.opus', uri: '', mime: 'audio/ogg; codecs=opus' } } as LibraryEntry;
+        expect(trackDetailsText(opus, null, 'x').split('\n')[0]).toContain('OGG');
+        expect(trackDetailsText(opus, null, 'x')).not.toContain('CODECS');
+    });
+});

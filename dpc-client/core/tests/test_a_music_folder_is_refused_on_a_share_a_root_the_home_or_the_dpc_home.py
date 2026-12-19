@@ -169,3 +169,25 @@ async def test_each_refusal_says_where_the_files_can_go(tmp_path, monkeypatch):
     assert around.startswith("This folder contains the DPC home"), around
     assert root.startswith("A filesystem root cannot be watched"), root
     assert user_home.startswith("The home folder itself cannot be watched"), user_home
+
+
+@pytest.mark.asyncio
+async def test_the_other_refusals_read_as_sentences_too(tmp_path):
+    """Anti's review, team chat 810, 2026-12-19: the neighbours of the DPC-home refusal began mid-sentence as well."""
+    home = tmp_path / "dpc"
+    music = tmp_path / "music"
+    (music / "inner").mkdir(parents=True)
+    lib = _library(home)
+    await lib.open()
+    try:
+        missing = await _refusal(lib, tmp_path / "nowhere")
+        relative = await _refusal(lib, "relative/folder")
+        await lib.add_folder(str(music), scan=False)
+        again = await _refusal(lib, music)
+        nested = await _refusal(lib, music / "inner")
+    finally:
+        await lib.stop()
+    assert missing.startswith("This is not a folder, or it cannot be reached"), missing
+    assert relative.startswith("This is not an absolute path"), relative
+    assert again.startswith("This folder is already watched"), again
+    assert nested.startswith("This folder overlaps the watched folder"), nested
