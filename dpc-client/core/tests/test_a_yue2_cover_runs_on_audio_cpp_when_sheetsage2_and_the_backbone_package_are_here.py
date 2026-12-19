@@ -410,3 +410,20 @@ async def test_a_covers_progress_only_goes_forward(tmp_path, monkeypatch):
     seen = []
     await _cover_run(tmp_path, monkeypatch, progress=seen)
     assert seen and all(b >= a for a, b in zip(seen, seen[1:])), seen
+
+
+@pytest.mark.parametrize("cpp", ["absent", "no transcriber", "with transcriber"])
+@pytest.mark.parametrize("sheetsage2", [True, False])
+def test_a_cover_on_rs_tw_is_yue2_cpps_alone(tmp_path, monkeypatch, cpp, sheetsage2):
+    """rs-tw is a yue2.cpp backbone (`YUE2_CPP_BACKBONES`): its cover runs there when yue2.cpp can transcribe, whatever
+    audio.cpp holds, and is never refused for a package audio.cpp lacks (Anti, team chat 819)."""
+    _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2, True, True)
+    caps = _caps_with(engine, cpp)
+    params = {"engine": "yue2", "backbone": "rs-tw"}
+    reason = caps.unsupported_reason(js.COVER, params)
+    if cpp == "with transcriber":
+        assert reason is None
+        caps.check_params(js.COVER, params)
+    else:
+        assert reason and "yue2.cpp" in reason and "audio.cpp" not in reason, reason
+    assert yue2_on_audiocpp(js.COVER, params, engine) is False

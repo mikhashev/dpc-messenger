@@ -629,10 +629,14 @@ class MusicCapabilities:
         """The one rule for a YuE2 cover with `backbone`, or None when it is supported: audio.cpp runs it
         (`_cover_on_audiocpp_problem`), or it is `stock` and yue2.cpp can (its binary and its transcriber). Else what
         is missing; the door, `check_params` and the form all say it from here."""
-        audio = self._cover_on_audiocpp_problem(backbone, adapters)
-        if backbone != js.YUE2_STOCK:
-            return audio        # only audio.cpp runs an RS-FTW backbone
+        if backbone in js.YUE2_AUDIOCPP_BACKBONES:
+            return self._cover_on_audiocpp_problem(backbone, adapters)   # only audio.cpp runs an RS-FTW backbone
         cpp = self._yue2_transcriber_problem()
+        if backbone != js.YUE2_STOCK:
+            # A yue2.cpp-only backbone (rs-tw): only yue2.cpp sings it (Anti, team chat 819: it was refused as if
+            # audio.cpp had to).
+            return None if cpp is None else f"yue2.cpp: {_without_path(cpp)}"
+        audio = self._cover_on_audiocpp_problem(backbone, adapters)
         if audio is None or cpp is None:
             return None
         return f"{audio}; yue2.cpp: {_without_path(cpp)}"

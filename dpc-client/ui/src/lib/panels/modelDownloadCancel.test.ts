@@ -61,7 +61,7 @@ describe('Cancel is pressed once', () => {
         const body = panel.slice(at, panel.indexOf('\n  }\n', at));
         expect(body).toContain('if (cancellingMap[modelName]) return;');
         expect(body.indexOf('cancellingMap = {')).toBeLessThan(body.indexOf('await cancelModelDownload'));
-        expect(body.match(/clearCancelling\(modelName\)/g)).toHaveLength(2);   // refusal and error
+        expect(body.match(/clearCancelling\(modelName\)/g)).toHaveLength(3);   // no answer, refusal and error
     });
 
     it('the end of the download (finishRunning, called by the failed event) clears it too', () => {
@@ -116,5 +116,14 @@ describe('the failed toast for a cancel', () => {
 
     it('a failure beside it is still an error', () => {
         expect(modelDownloadFailedToast({ model_name: 'm', error: 'boom' }, 'M').type).toBe('error');
+    });
+});
+
+// Anti, team chat 819: with the socket down, sendCommand answers nothing, and the button stayed on «Cancelling…».
+describe('a Cancel the backend never heard', () => {
+    it('brings the button back when there is no answer, as when the answer is cancelled false', () => {
+        const fn = panel.slice(panel.indexOf('async function handleCancel('), panel.indexOf('\n  }\n', panel.indexOf('async function handleCancel(')));
+        expect(fn).toContain('if (!answer) clearCancelling(modelName);');
+        expect(fn).toMatch(/else if \(answer\.cancelled === false\) \{[\s\S]*clearCancelling\(modelName\);/);
     });
 });

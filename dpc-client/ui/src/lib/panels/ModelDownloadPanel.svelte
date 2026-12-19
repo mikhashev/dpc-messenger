@@ -363,7 +363,9 @@
     cancellingMap = { ...cancellingMap, [modelName]: true };
     try {
       const answer = await cancelModelDownload(modelName, sendCommand);
-      if (answer && answer.cancelled === false) {
+      // No answer (the socket was down): nothing was asked, so the button comes back (Anti, team chat 819).
+      if (!answer) clearCancelling(modelName);
+      else if (answer.cancelled === false) {
         modelDownloadToastMessage = `Not cancelled: ${answer.reason ?? 'nothing to cancel'}`;
         modelDownloadToastType = 'warning';
         modelDownloadToastCommand = null;
