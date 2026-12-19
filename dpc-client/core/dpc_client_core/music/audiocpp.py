@@ -266,7 +266,9 @@ YUE2_PRECISIONS: Dict[str, Dict[str, PackagePrecision]] = {
         "bf16": PackagePrecision("bf16", _YUE2_DIR / YUE2_RS_FTW_V1 / "yue2-rs-ftw-4.6b-bf16.gguf"),
     },
     YUE2_STOCK: {
-        "q8_0": PackagePrecision("q8_0", _YUE2_DIR / "yue2-3b-q8_0.gguf", companions=YUE2_STOCK_COMPANIONS),
+        "q8_0": PackagePrecision("q8_0", _YUE2_DIR / "yue2-3b-q8_0.gguf", 4852,
+                                 "one 60 s song at Q8_0, measured alone on an empty card on 2026-12-19",
+                                 companions=YUE2_STOCK_COMPANIONS),
         "bf16": PackagePrecision("bf16", _YUE2_DIR / "yue2-3b-bf16.gguf", companions=YUE2_STOCK_COMPANIONS),
     },
 }

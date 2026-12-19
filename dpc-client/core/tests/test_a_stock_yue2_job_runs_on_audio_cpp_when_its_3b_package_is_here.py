@@ -212,3 +212,10 @@ def test_the_form_shows_audio_cpp_beside_stock_and_a_stock_job_passes_without_yu
     out, choice = caps.choose_engine(js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK, "lyrics": None},
                                      at="test")
     assert choice is None and not out.get("adapters")
+
+
+def test_the_3b_package_states_the_peak_measured_at_q8_0_and_none_at_bf16():
+    # Measured alone on an empty card, one 60 s song, 2026-12-19 (the A/B Mike listened to, team chat 787).
+    q8, bf16 = ac.YUE2_PRECISIONS[STOCK]["q8_0"], ac.YUE2_PRECISIONS[STOCK]["bf16"]
+    assert (q8.vram_mib, "2026-12-19" in q8.vram_note) == (4852, True)
+    assert (bf16.vram_mib, bf16.vram_note) == (None, "unmeasured")
