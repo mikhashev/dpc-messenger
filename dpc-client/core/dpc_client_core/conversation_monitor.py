@@ -10,6 +10,7 @@ import asyncio
 import logging
 import json
 import hashlib
+import os
 import uuid
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Set
@@ -28,12 +29,13 @@ from .resource_snapshot import async_log_operation_resources
 
 
 def atomic_write_text(path: Path, text: str) -> None:
-    """Replace a file in one step, so a crash leaves the old file or the new one.
+    """Replace a file in one step and sync its contents before publishing it.
 
     A temp file in the same folder and `os.replace`. Windows refuses the replace
     while a reader holds the target, so it is retried briefly before giving up.
+    The file is fsynced before the replace; the folder is fsynced afterward on
+    POSIX so a power loss cannot lose the new name after a successful save.
     """
-    import os
     import tempfile
     import time
 
@@ -42,9 +44,12 @@ def atomic_write_text(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
         for attempt in range(20):
             try:
                 os.replace(tmp, path)
+                _fsync_history_directory(path.parent)
                 return
             except PermissionError:
                 if attempt == 19:
@@ -53,6 +58,23 @@ def atomic_write_text(path: Path, text: str) -> None:
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def _fsync_history_directory(folder: Path) -> None:
+    """Best-effort sync of a replaced history's directory entry on POSIX."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except OSError as exc:
+        logger.debug("conversation history folder %s could not be opened for fsync: %s", folder, exc)
+        return
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        logger.debug("conversation history folder %s could not be fsynced: %s", folder, exc)
+    finally:
+        os.close(fd)
 
 
 # Conversations whose history is kept in their folder unless the person turns
