@@ -107,7 +107,7 @@ class TestThePackagesTable:
         assert rows[("mel_band_roformer", None)] == "audiocpp_mel_band_roformer_precision"
         assert rows[("ace_music", None)] == "audiocpp_ace_music_precision"
         assert rows[("yue2", "stock")] == "audiocpp_yue2_precision"
-        assert [r["setting"] for r in engine.packages()].count(None) == 1
+        assert [r["family"] for r in engine.packages() if r["setting"] is None] == ["sheetsage2", "gigaam_vad"]
 
     def test_without_the_file_it_is_missing_and_with_it_present(self, tmp_path):
         home, engine = _engine(tmp_path)

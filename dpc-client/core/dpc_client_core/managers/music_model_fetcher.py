@@ -5,6 +5,7 @@ Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): `y
 (yue2.cpp's YuE2 3B Q8 backbone and its VAE), `acestep-models` (acestep.cpp's four GGUF files),
 `vocal-separator-models` (the Python separator's checkpoint), and one per audio.cpp package DPC
 runs (ADR-058): `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
+`audiocpp-qwen3-asr-models`, `audiocpp-gigaam-asr-models`, `audiocpp-gigaam-vad-models`,
 `audiocpp-yue2-rs-ftw-4.6b-v2-models`, `audiocpp-yue2-rs-ftw-4.6b-models` and `audiocpp-yue2-stock-models`
 (the YuE2 3B main GGUF with its VAE and sidecars, `AudioCppPackageSet.COMPANIONS`). Each file is
 pinned by its repository, the revision commit, its sha256 and its size, all read from the
@@ -278,6 +279,38 @@ SHEETSAGE2_FILES: Dict[str, PinnedFile] = {
     "orig": PinnedFile(SHEETSAGE2_REPO, SHEETSAGE2_REVISION, "sheetsage2-orig.gguf",
                        "SheetSage2-GGUF/sheetsage2-orig.gguf", 2708224256,
                        "d858bfdf5ac7be16261ac6ee38754d6fca502149131b44a5262b4039fb72876e", "orig"),
+}
+
+# Qwen3-ASR 1.7B (audio.cpp model_specs/qwen3_asr.json), read 2026-12-19, in audio.cpp's own repository.
+QWEN3_ASR_FILES: Dict[str, PinnedFile] = {
+    "q8_0": PinnedFile(AUDIOCPP_GGUF_REPO, AUDIOCPP_GGUF_REVISION, "Qwen3-ASR-1.7B-GGUF/qwen3-asr-1.7b-q8_0.gguf",
+                       "Qwen3-ASR-1.7B-GGUF/qwen3-asr-1.7b-q8_0.gguf", 2473017600,
+                       "3bc2462eca3a3a8f56abcd860d0943ffdc0546547dde55a9d08589607d6f3936", "q8_0"),
+    "f16": PinnedFile(AUDIOCPP_GGUF_REPO, AUDIOCPP_GGUF_REVISION, "Qwen3-ASR-1.7B-GGUF/qwen3-asr-1.7b-f16.gguf",
+                      "Qwen3-ASR-1.7B-GGUF/qwen3-asr-1.7b-f16.gguf", 4087660800,
+                      "59baf62f2454a1b4d1d9ffed730dbf1d0bce28ed6fec30897de17f9d6d452fc3", "f16"),
+}
+
+# GigaAM v4 RNN-T (audio.cpp family gigaam_asr), read 2026-12-19: audio.cpp's repository publishes no v4, so the
+# package comes from amx-community's conversion (audio.cpp docs/models/gigaam_asr.md names it). The folder is the one
+# the docs place it in. The same repository has gigaam-v4-vad.gguf, a voice-activity model, not downloaded here.
+GIGAAM_ASR_REPO = "amx-community/GigaAM-v4-GGUF"
+GIGAAM_ASR_REVISION = "02bb829817f9ae563a8ca8c6b91bb42f62e11524"
+GIGAAM_ASR_FILES: Dict[str, PinnedFile] = {
+    "q8_0": PinnedFile(GIGAAM_ASR_REPO, GIGAAM_ASR_REVISION, "gigaam-v4-rnnt-q8_0.gguf",
+                       "GigaAM-ASR-GGUF/gigaam-v4-rnnt-q8_0.gguf", 270912032,
+                       "14ad051b9e61a732aca2b7de8466553a64a6d6749341f2440cc5afa59c4ebe53", "q8_0"),
+    "f16": PinnedFile(GIGAAM_ASR_REPO, GIGAAM_ASR_REVISION, "gigaam-v4-rnnt-f16.gguf",
+                      "GigaAM-ASR-GGUF/gigaam-v4-rnnt-f16.gguf", 489270432,
+                      "e1f68a83d47b28f9964c88706eaff9a5d8fd0725334acaae0b62b19285925a2c", "f16"),
+}
+
+# GigaAM VAD (family gigaam_vad), the file audio.cpp docs/models/gigaam_vad.md names, from the same repository; the
+# repository's `gigaam-v4-vad.gguf` is another file and is not used.
+GIGAAM_VAD_FILES: Dict[str, PinnedFile] = {
+    "f32": PinnedFile(GIGAAM_ASR_REPO, GIGAAM_ASR_REVISION, "gigaam-vad-f32.gguf",
+                      "GigaAM-VAD-GGUF/gigaam-vad-f32.gguf", 5387648,
+                      "e520dc4193fc5f9f15f2a995db6341690368569b97c52b277fd3b8762bfd4cef", "f32"),
 }
 
 YUE2_RS_FTW_V2_FILES: Dict[str, PinnedFile] = {
@@ -753,7 +786,9 @@ class AudioCppPackageSet(MusicModelSet):
         if len(self.PRECISIONS) == 1:   # no `[music]` key chooses it
             return {"models_dir": str(config.models_dir), "precision": next(iter(self.PRECISIONS))}
         precision = {"mel_band_roformer": config.mel_band_roformer_precision,
-                     "ace_music": config.ace_music_precision}.get(self.FAMILY, config.yue2_precision)
+                     "ace_music": config.ace_music_precision,
+                     "qwen3_asr": config.qwen3_asr_precision,
+                     "gigaam_asr": config.gigaam_asr_precision}.get(self.FAMILY, config.yue2_precision)
         return {"models_dir": str(config.models_dir), "precision": precision}
 
     def models_dir(self, config: Optional[Dict[str, Any]] = None) -> Path:
@@ -825,6 +860,51 @@ AUDIOCPP_SHEETSAGE2_MODELS = AudioCppPackageSet(
              "note": "CC BY-NC 4.0: non-commercial use only"},
 )
 
+QWEN3_ASR_REVISION_CARD = "7278e1e70fe206f11671096ffdd38061171dd6e5"   # Qwen/Qwen3-ASR-1.7B at the day it was read
+
+AUDIOCPP_QWEN3_ASR_MODELS = AudioCppPackageSet(
+    engine="qwen3_asr",
+    family="qwen3_asr",
+    setting="audiocpp_qwen3_asr_precision",
+    default_precision="q8_0",
+    precisions=QWEN3_ASR_FILES,
+    download_name="audiocpp-qwen3-asr-models",
+    purpose="Recognising speech and sung words with Qwen3-ASR 1.7B on audio.cpp",
+    consequence="Qwen3-ASR 1.7B stays not installed on audio.cpp until its package is downloaded.",
+    licence={"key": "apache-2.0",
+             "url": f"https://huggingface.co/Qwen/Qwen3-ASR-1.7B/blob/{QWEN3_ASR_REVISION_CARD}/README.md",
+             "note": "Apache-2.0 (the original weights, Qwen/Qwen3-ASR-1.7B): commercial use allowed"},
+)
+
+AUDIOCPP_GIGAAM_ASR_MODELS = AudioCppPackageSet(
+    engine="gigaam_asr",
+    family="gigaam_asr",
+    setting="audiocpp_gigaam_asr_precision",
+    default_precision="f16",
+    precisions=GIGAAM_ASR_FILES,
+    download_name="audiocpp-gigaam-asr-models",
+    purpose="Recognising speech and sung words with GigaAM v4 on audio.cpp",
+    consequence="GigaAM v4 stays not installed on audio.cpp until its package is downloaded.",
+    licence={"key": "mit",
+             "url": f"https://huggingface.co/{GIGAAM_ASR_REPO}/blob/{GIGAAM_ASR_REVISION}/README.md",
+             "note": "MIT (the original weights, ai-sage/GigaAM-v4): commercial use allowed"},
+)
+
+AUDIOCPP_GIGAAM_VAD_MODELS = AudioCppPackageSet(
+    engine="gigaam_vad",
+    family="gigaam_vad",
+    setting="",
+    default_precision="f32",
+    precisions=GIGAAM_VAD_FILES,
+    download_name="audiocpp-gigaam-vad-models",
+    purpose=("Finding where speech is in a recording with GigaAM VAD on audio.cpp, so the silent parts are not "
+             "transcribed"),
+    consequence="GigaAM VAD stays not installed on audio.cpp until its package is downloaded.",
+    licence={"key": "mit",
+             "url": f"https://huggingface.co/{GIGAAM_ASR_REPO}/blob/{GIGAAM_ASR_REVISION}/README.md",
+             "note": "MIT (the original weights, ai-sage/GigaAM-v4): commercial use allowed"},
+)
+
 AUDIOCPP_YUE2_RS_FTW_V2_MODELS = AudioCppPackageSet(
     engine="yue2-rs-ftw-4.6b-v2",
     family="yue2",
@@ -878,6 +958,9 @@ SETS: Dict[str, MusicModelSet] = {
     "mel_band_roformer": AUDIOCPP_MEL_BAND_ROFORMER_MODELS,
     "acemusic": AUDIOCPP_ACE_MUSIC_MODELS,
     "sheetsage2": AUDIOCPP_SHEETSAGE2_MODELS,
+    "qwen3_asr": AUDIOCPP_QWEN3_ASR_MODELS,
+    "gigaam_asr": AUDIOCPP_GIGAAM_ASR_MODELS,
+    "gigaam_vad": AUDIOCPP_GIGAAM_VAD_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
     "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,
@@ -888,6 +971,9 @@ AUDIOCPP_PACKAGE_SETS: Dict[str, AudioCppPackageSet] = {
     "mel_band_roformer": AUDIOCPP_MEL_BAND_ROFORMER_MODELS,
     "acemusic": AUDIOCPP_ACE_MUSIC_MODELS,
     "sheetsage2": AUDIOCPP_SHEETSAGE2_MODELS,
+    "qwen3_asr": AUDIOCPP_QWEN3_ASR_MODELS,
+    "gigaam_asr": AUDIOCPP_GIGAAM_ASR_MODELS,
+    "gigaam_vad": AUDIOCPP_GIGAAM_VAD_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
     "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,

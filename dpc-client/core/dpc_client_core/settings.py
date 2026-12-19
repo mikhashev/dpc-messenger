@@ -771,6 +771,8 @@ class Settings:
             'audiocpp_models_dir': '',  # The audio.cpp model packages folder, one folder per package (the server's models_root). Empty = <DPC home>/models/audio-cpp. Vocal separation runs on audio.cpp when the chosen Mel-Band RoFormer package is in it and vocal_separator_device is not cpu, else on the Python venv (vocal_separator_*); the song engine acemusic is offered when the chosen ACE Music package is
             'audiocpp_mel_band_roformer_precision': 'f16',  # The Mel-Band RoFormer package audio.cpp separates vocals with: f16 (456.5 MB, peak VRAM 1.75 GiB measured) or q8_0 (251.7 MB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
             'audiocpp_ace_music_precision': 'q8_0',  # The ACE Music V1 Flash package audio.cpp makes songs with: q4_0 (4.89 GB, VRAM unmeasured), q8_0 (6.77 GB, peak VRAM 9.3 GiB for 60 s) or f16 (10.30 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
+            'audiocpp_qwen3_asr_precision': 'q8_0',  # The Qwen3-ASR 1.7B package audio.cpp recognises speech with: q8_0 (2.47 GB, VRAM unmeasured) or f16 (4.09 GB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; no job runs on it yet
+            'audiocpp_gigaam_asr_precision': 'f16',  # The GigaAM v4 package audio.cpp recognises speech with: f16 (489.3 MB, VRAM unmeasured) or q8_0 (270.9 MB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; no job runs on it yet
             'audiocpp_yue2_precision': 'q8_0',  # The precision of the YuE2 packages audio.cpp makes songs with (backbones rs-ftw-4.6b-v2 and rs-ftw-4.6b): q8_0 (5.60 GB, peak VRAM 6.3 GiB for 60 s with v2) or bf16 (9.54 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
             'agent_queue_max': '2',  # An agent's music jobs queued or running at once, read at every propose
             'turn_jobs_max': '1',  # An agent's music jobs per turn, read at every propose
@@ -2056,8 +2058,9 @@ class Settings:
         `stream_port` and `poll_interval_s` only at backend start (the stream server is a
         singleton that early-returns while running, the library holds its poll figure)."""
         from .music.audiocpp import (
-            ACE_MUSIC_DEFAULT_PRECISION, ACE_MUSIC_PRECISIONS, MEL_BAND_ROFORMER_DEFAULT_PRECISION,
-            MEL_BAND_ROFORMER_PRECISIONS, YUE2_DEFAULT_PRECISION, YUE2_PRECISION_WORDS,
+            ACE_MUSIC_DEFAULT_PRECISION, ACE_MUSIC_PRECISIONS, GIGAAM_ASR_DEFAULT_PRECISION, GIGAAM_ASR_PRECISIONS,
+            MEL_BAND_ROFORMER_DEFAULT_PRECISION, MEL_BAND_ROFORMER_PRECISIONS, QWEN3_ASR_DEFAULT_PRECISION,
+            QWEN3_ASR_PRECISIONS, YUE2_DEFAULT_PRECISION, YUE2_PRECISION_WORDS,
         )
         from .music.job_schemas import YUE2_BACKBONE_DEFAULT, YUE2_CPP_BACKBONES as YUE2_BACKBONES
         backbone = self._music_form_text('yue2_backbone') or YUE2_BACKBONE_DEFAULT
@@ -2087,6 +2090,10 @@ class Settings:
                 'audiocpp_mel_band_roformer_precision', MEL_BAND_ROFORMER_PRECISIONS, MEL_BAND_ROFORMER_DEFAULT_PRECISION),
             "audiocpp_ace_music_precision": self._music_form_choice(
                 'audiocpp_ace_music_precision', ACE_MUSIC_PRECISIONS, ACE_MUSIC_DEFAULT_PRECISION),
+            "audiocpp_qwen3_asr_precision": self._music_form_choice(
+                'audiocpp_qwen3_asr_precision', QWEN3_ASR_PRECISIONS, QWEN3_ASR_DEFAULT_PRECISION),
+            "audiocpp_gigaam_asr_precision": self._music_form_choice(
+                'audiocpp_gigaam_asr_precision', GIGAAM_ASR_PRECISIONS, GIGAAM_ASR_DEFAULT_PRECISION),
             "audiocpp_yue2_precision": self._music_form_choice(
                 'audiocpp_yue2_precision', YUE2_PRECISION_WORDS, YUE2_DEFAULT_PRECISION),
             # the agent job limits (read at every propose; `_music_positive_int`: at least 1)
@@ -2128,6 +2135,8 @@ class Settings:
         audiocpp_idle_stop_s: Optional[float] = None, audiocpp_models_dir: Optional[str] = None,
         audiocpp_mel_band_roformer_precision: Optional[str] = None,
         audiocpp_ace_music_precision: Optional[str] = None,
+        audiocpp_qwen3_asr_precision: Optional[str] = None,
+        audiocpp_gigaam_asr_precision: Optional[str] = None,
         audiocpp_yue2_precision: Optional[str] = None,
     ) -> None:
         """Write the `[music]` keys the two music forms cover; a left-out key keeps its
@@ -2148,7 +2157,10 @@ class Settings:
         alias checks the command that calls this does (it can see the loaded providers and
         the adapters folders). The audio.cpp package precisions are a word audio.cpp offers for
         that package (`music/audiocpp.py` *_PRECISIONS), case ignored."""
-        from .music.audiocpp import ACE_MUSIC_PRECISIONS, MEL_BAND_ROFORMER_PRECISIONS, YUE2_PRECISION_WORDS
+        from .music.audiocpp import (
+            ACE_MUSIC_PRECISIONS, GIGAAM_ASR_PRECISIONS, MEL_BAND_ROFORMER_PRECISIONS, QWEN3_ASR_PRECISIONS,
+            YUE2_PRECISION_WORDS,
+        )
         from .music.job_schemas import YUE2_CPP_BACKBONES as YUE2_BACKBONES
         values: Dict[str, str] = {}
         for key, given in (('acestep_binary', acestep_binary), ('acestep_models_dir', acestep_models_dir),
@@ -2199,6 +2211,10 @@ class Settings:
                                      MEL_BAND_ROFORMER_PRECISIONS),
                                     ('audiocpp_ace_music_precision', audiocpp_ace_music_precision,
                                      ACE_MUSIC_PRECISIONS),
+                                    ('audiocpp_qwen3_asr_precision', audiocpp_qwen3_asr_precision,
+                                     QWEN3_ASR_PRECISIONS),
+                                    ('audiocpp_gigaam_asr_precision', audiocpp_gigaam_asr_precision,
+                                     GIGAAM_ASR_PRECISIONS),
                                     ('audiocpp_yue2_precision', audiocpp_yue2_precision, YUE2_PRECISION_WORDS)):
             if given is not None:
                 if not isinstance(given, str) or given.strip().lower() not in offered:

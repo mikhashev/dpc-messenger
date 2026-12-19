@@ -29,7 +29,7 @@ describe('a package with one precision in the engine settings table', () => {
 
     it('draws no draft for it, so "Save to use" never shows', () => {
         const at = create.indexOf('function draftPrecision');
-        const fn = create.slice(at, at + 500);
+        const fn = create.slice(at, at + 800);
         expect(fn).toContain("if (!pkg.setting) return '';");
         // it comes before the ACE Music fall-through, which would read another package's setting
         expect(fn.indexOf("if (!pkg.setting)")).toBeLessThan(fn.indexOf('audiocpp_ace_music_precision'));

@@ -45,6 +45,14 @@ describe('normaliseMusicSettings', () => {
         expect(MEL_BAND_ROFORMER_PRECISIONS).toEqual(['q8_0', 'f16']);
         expect(ACE_MUSIC_PRECISIONS).toEqual(['q4_0', 'q8_0', 'f16']);
     });
+    it('keeps the speech-recognition package precisions: Qwen3-ASR defaults q8_0, GigaAM f16, another word falls back', () => {
+        expect(emptyMusicSettings().audiocpp_qwen3_asr_precision).toBe('q8_0');
+        expect(emptyMusicSettings().audiocpp_gigaam_asr_precision).toBe('f16');
+        const s = normaliseMusicSettings({ audiocpp_qwen3_asr_precision: 'F16', audiocpp_gigaam_asr_precision: 'q8_0' });
+        expect([s.audiocpp_qwen3_asr_precision, s.audiocpp_gigaam_asr_precision]).toEqual(['f16', 'q8_0']);
+        const t = normaliseMusicSettings({ audiocpp_qwen3_asr_precision: 'q4_0', audiocpp_gigaam_asr_precision: 'bf16' });
+        expect([t.audiocpp_qwen3_asr_precision, t.audiocpp_gigaam_asr_precision]).toEqual(['q8_0', 'f16']);
+    });
     it('keeps an audio.cpp port of 0 (a free port at each start) and a set one', () => {
         expect(normaliseMusicSettings({ audiocpp_port: 0 }).audiocpp_port).toBe(0);
         expect(normaliseMusicSettings({ audiocpp_port: 18180 }).audiocpp_port).toBe(18180);

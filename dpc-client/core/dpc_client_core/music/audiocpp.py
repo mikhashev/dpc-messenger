@@ -54,7 +54,7 @@ Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` an
   packages are published (`Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf`). Empty means
   `<DPC home>/models/audio-cpp`. Each registration names its package by absolute path.
 - `audiocpp_mel_band_roformer_precision` (`f16` default, `q8_0`), `audiocpp_ace_music_precision` (`q8_0`
-  default, `q4_0`, `f16`) and `audiocpp_yue2_precision` (`q8_0` default, `bf16`; one for every YuE2 package): the
+  default, `q4_0`, `f16`), `audiocpp_qwen3_asr_precision` (`q8_0` default, `f16`), `audiocpp_gigaam_asr_precision` (`f16` default, `q8_0`) and `audiocpp_yue2_precision` (`q8_0` default, `bf16`; one for every YuE2 package): the
   precision of each package DPC loads, in audio.cpp's own words (ADR-051 amendment of 2026-12-17: the person
   chooses; DPC never lowers it). A word audio.cpp does not offer is logged and the default used; a word a YuE2
   backbone lacks refuses that backbone with the reason (`yue2_problem`). The packages are downloaded through the consent dialog (`managers/music_model_fetcher.py`,
@@ -252,6 +252,51 @@ SHEETSAGE2_PACKAGE = SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION].package
 SHEETSAGE2_SESSION_OPTIONS: Tuple[Tuple[str, str], ...] = (("sheetsage2.attention_tile_rows", "1024"),)
 SHEETSAGE2_LICENCE = "cc-by-nc-4.0"
 
+# Two speech-recognition packages (audio.cpp model_specs/qwen3_asr.json and gigaam_asr.json: task `asr`, a recording in,
+# a transcript out). This slice only downloads and registers them so a lyrics track can be tried on both; no job runs on
+# them and Transcribe stays on Whisper (Mike's call, team chat 840, 2026-12-19). Qwen3-ASR 1.7B comes in Q8_0 (the
+# default) and F16, so `[music] audiocpp_qwen3_asr_precision` chooses it as the others do; GigaAM v4 (RNN-T head, punctuated
+# by default, so no session option) comes in F16 (the default) and Q8_0 (`audiocpp_gigaam_asr_precision`), published in
+# amx-community/GigaAM-v4-GGUF because audio.cpp's own repository carries no v4 (docs/models/gigaam_asr.md; Mike's call,
+# team chat 842). Peak VRAM unmeasured for both. Licences: Apache-2.0 (Qwen3-ASR) and MIT (GigaAM v4), per the model cards.
+QWEN3_ASR_MODEL_ID = "qwen3_asr"
+QWEN3_ASR_FAMILY = "qwen3_asr"
+QWEN3_ASR_TASK = "asr"
+QWEN3_ASR_NAME = "Qwen3-ASR 1.7B"
+QWEN3_ASR_PRECISIONS: Dict[str, PackagePrecision] = {
+    "q8_0": PackagePrecision("q8_0", Path("Qwen3-ASR-1.7B-GGUF") / "qwen3-asr-1.7b-q8_0.gguf"),
+    "f16": PackagePrecision("f16", Path("Qwen3-ASR-1.7B-GGUF") / "qwen3-asr-1.7b-f16.gguf"),
+}
+QWEN3_ASR_DEFAULT_PRECISION = "q8_0"
+QWEN3_ASR_PRECISION_SETTING = "audiocpp_qwen3_asr_precision"
+QWEN3_ASR_LICENCE = "apache-2.0"
+
+GIGAAM_ASR_MODEL_ID = "gigaam_asr"
+GIGAAM_ASR_FAMILY = "gigaam_asr"
+GIGAAM_ASR_TASK = "asr"
+GIGAAM_ASR_NAME = "GigaAM v4"
+GIGAAM_ASR_PRECISIONS: Dict[str, PackagePrecision] = {
+    "q8_0": PackagePrecision("q8_0", Path("GigaAM-ASR-GGUF") / "gigaam-v4-rnnt-q8_0.gguf"),
+    "f16": PackagePrecision("f16", Path("GigaAM-ASR-GGUF") / "gigaam-v4-rnnt-f16.gguf"),
+}
+GIGAAM_ASR_DEFAULT_PRECISION = "f16"
+GIGAAM_ASR_PRECISION_SETTING = "audiocpp_gigaam_asr_precision"
+
+# GigaAM VAD (audio.cpp model_specs/gigaam_vad.json: family `gigaam_vad`, task `vad`, experimental), a voice-activity
+# detector that finds where speech is, so the silent parts are not transcribed. One package in F32, the file
+# docs/models/gigaam_vad.md names (`gigaam-vad-f32.gguf`, not the v4 repository's `gigaam-v4-vad.gguf`), so no `[music]`
+# precision setting. No job runs on it yet (Mike's call, team chat 845, 2026-12-19). VRAM unmeasured. Licence: MIT.
+GIGAAM_VAD_MODEL_ID = "gigaam_vad"
+GIGAAM_VAD_FAMILY = "gigaam_vad"
+GIGAAM_VAD_TASK = "vad"
+GIGAAM_VAD_NAME = "GigaAM VAD"
+GIGAAM_VAD_PRECISION = "f32"
+GIGAAM_VAD_PRECISIONS: Dict[str, PackagePrecision] = {
+    GIGAAM_VAD_PRECISION: PackagePrecision(GIGAAM_VAD_PRECISION, Path("GigaAM-VAD-GGUF") / "gigaam-vad-f32.gguf"),
+}
+GIGAAM_VAD_PACKAGE = GIGAAM_VAD_PRECISIONS[GIGAAM_VAD_PRECISION].package
+GIGAAM_ASR_LICENCE = "mit"
+
 # YuE2 on audio.cpp (audio.cpp docs/models/yue2.md: family `yue2`, task `gen`, lyrics and a style in, 48 kHz stereo
 # out, the ABC score and, with `export_semantic`, the semantic codes as artifacts). This slice runs the RS-FTW 4.6B
 # backbones (goldhub's finetunes of YuE2 3B with 38 layers instead of 28), each one GGUF file that holds the
@@ -337,6 +382,12 @@ def precisions_of(family: str, backbone: Optional[str] = None) -> Dict[str, Pack
         return ACE_MUSIC_PRECISIONS
     if family == SHEETSAGE2_FAMILY:
         return SHEETSAGE2_PRECISIONS
+    if family == QWEN3_ASR_FAMILY:
+        return QWEN3_ASR_PRECISIONS
+    if family == GIGAAM_ASR_FAMILY:
+        return GIGAAM_ASR_PRECISIONS
+    if family == GIGAAM_VAD_FAMILY:
+        return GIGAAM_VAD_PRECISIONS
     if family == YUE2_FAMILY and backbone in YUE2_PRECISIONS:
         return YUE2_PRECISIONS[str(backbone)]
     raise KeyError(f"{family} {backbone or ''}".strip())
@@ -350,6 +401,12 @@ def package_name(family: str, backbone: Optional[str] = None) -> str:
         return ACE_MUSIC_NAME
     if family == SHEETSAGE2_FAMILY:
         return SHEETSAGE2_NAME
+    if family == QWEN3_ASR_FAMILY:
+        return QWEN3_ASR_NAME
+    if family == GIGAAM_ASR_FAMILY:
+        return GIGAAM_ASR_NAME
+    if family == GIGAAM_VAD_FAMILY:
+        return GIGAAM_VAD_NAME
     return YUE2_NAMES[str(backbone)]
 
 
@@ -368,9 +425,11 @@ class AudioCppConfig:
     # The default binary, when `audiocpp_binary` names another one (logged once as an override).
     default_binary: Optional[Path] = None
     # Each package's chosen precision (`[music] audiocpp_mel_band_roformer_precision`, `audiocpp_ace_music_precision`,
-    # `audiocpp_yue2_precision`, the last one for every YuE2 backbone).
+    # `audiocpp_qwen3_asr_precision`, `audiocpp_gigaam_asr_precision`, `audiocpp_yue2_precision`, the last one for every YuE2 backbone).
     mel_band_roformer_precision: str = MEL_BAND_ROFORMER_DEFAULT_PRECISION
     ace_music_precision: str = ACE_MUSIC_DEFAULT_PRECISION
+    qwen3_asr_precision: str = QWEN3_ASR_DEFAULT_PRECISION
+    gigaam_asr_precision: str = GIGAAM_ASR_DEFAULT_PRECISION
     yue2_precision: str = YUE2_DEFAULT_PRECISION
 
 
@@ -399,6 +458,10 @@ def read_config(get: Callable[[str, str, str], Any], dpc_home: Path) -> AudioCpp
                                                                  MEL_BAND_ROFORMER_DEFAULT_PRECISION),
                           ace_music_precision=_precision(s, ACE_MUSIC_PRECISION_SETTING, ACE_MUSIC_PRECISIONS,
                                                          ACE_MUSIC_DEFAULT_PRECISION),
+                          qwen3_asr_precision=_precision(s, QWEN3_ASR_PRECISION_SETTING, QWEN3_ASR_PRECISIONS,
+                                                         QWEN3_ASR_DEFAULT_PRECISION),
+                          gigaam_asr_precision=_precision(s, GIGAAM_ASR_PRECISION_SETTING, GIGAAM_ASR_PRECISIONS,
+                                                          GIGAAM_ASR_DEFAULT_PRECISION),
                           yue2_precision=_precision(s, YUE2_PRECISION_SETTING, YUE2_PRECISION_WORDS,
                                                     YUE2_DEFAULT_PRECISION))
 
@@ -505,7 +568,10 @@ class AudioCppServer(SupervisedEngine):
         out = dict(self._wanted)
         present = [(self.mel_band_roformer_registration(), self.mel_band_roformer_precision()),
                    (self.ace_music_registration(), self.ace_music_precision()),
-                   (self.sheetsage2_registration(), SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION])]
+                   (self.sheetsage2_registration(), SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION]),
+                   (self.qwen3_asr_registration(), self.qwen3_asr_precision()),
+                   (self.gigaam_asr_registration(), self.gigaam_asr_precision()),
+                   (self.gigaam_vad_registration(), GIGAAM_VAD_PRECISIONS[GIGAAM_VAD_PRECISION])]
         for backbone in YUE2_PRECISIONS:
             chosen = self.yue2_precision(backbone)
             if chosen is not None:
@@ -703,6 +769,14 @@ class AudioCppServer(SupervisedEngine):
         """The ACE Music precision `[music] audiocpp_ace_music_precision` chooses."""
         return ACE_MUSIC_PRECISIONS[self._settings_now().ace_music_precision]
 
+    def qwen3_asr_precision(self) -> PackagePrecision:
+        """The Qwen3-ASR 1.7B precision `[music] audiocpp_qwen3_asr_precision` chooses."""
+        return QWEN3_ASR_PRECISIONS[self._settings_now().qwen3_asr_precision]
+
+    def gigaam_asr_precision(self) -> PackagePrecision:
+        """The GigaAM v4 precision `[music] audiocpp_gigaam_asr_precision` chooses."""
+        return GIGAAM_ASR_PRECISIONS[self._settings_now().gigaam_asr_precision]
+
     def yue2_precision(self, backbone: str) -> Optional[PackagePrecision]:
         """The precision `[music] audiocpp_yue2_precision` chooses for a YuE2 `backbone`, or None when that backbone's
         package is not offered at it (`yue2_problem` says so; DPC never picks another precision for the person)."""
@@ -737,6 +811,23 @@ class AudioCppServer(SupervisedEngine):
         return ModelRegistration(SHEETSAGE2_MODEL_ID, self.package_path(SHEETSAGE2_PACKAGE), SHEETSAGE2_FAMILY,
                                  SHEETSAGE2_TASK, session_options=SHEETSAGE2_SESSION_OPTIONS)
 
+    def qwen3_asr_registration(self, precision: Optional[PackagePrecision] = None) -> ModelRegistration:
+        """Qwen3-ASR 1.7B's registration at `precision` (default: the chosen one)."""
+        chosen = precision or self.qwen3_asr_precision()
+        return ModelRegistration(QWEN3_ASR_MODEL_ID, self.package_path(chosen.package), QWEN3_ASR_FAMILY,
+                                 QWEN3_ASR_TASK)
+
+    def gigaam_asr_registration(self, precision: Optional[PackagePrecision] = None) -> ModelRegistration:
+        """GigaAM v4's registration at `precision` (default: the chosen one)."""
+        chosen = precision or self.gigaam_asr_precision()
+        return ModelRegistration(GIGAAM_ASR_MODEL_ID, self.package_path(chosen.package), GIGAAM_ASR_FAMILY,
+                                 GIGAAM_ASR_TASK)
+
+    def gigaam_vad_registration(self) -> ModelRegistration:
+        """GigaAM VAD's registration: its one package."""
+        return ModelRegistration(GIGAAM_VAD_MODEL_ID, self.package_path(GIGAAM_VAD_PACKAGE), GIGAAM_VAD_FAMILY,
+                                 GIGAAM_VAD_TASK)
+
     def vocal_separation_problem(self) -> Optional[str]:
         """Why vocal separation cannot run on audio.cpp, without paths (the capability report reaches
         peers), or None when it can: the server binary and the chosen Mel-Band RoFormer package are both
@@ -753,6 +844,21 @@ class AudioCppServer(SupervisedEngine):
         """Why SheetSage2 cannot run here, without paths (the capability report reaches peers), or None when it can:
         the server binary and the SheetSage2 package are both here. A cover job asks it before taking SheetSage2's score (`runner.yue2_on_audiocpp`)."""
         return self._package_problem(lambda: SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION], SHEETSAGE2_NAME)
+
+    def qwen3_asr_problem(self) -> Optional[str]:
+        """Why Qwen3-ASR 1.7B cannot run here, without paths, or None when it can: the server binary and the chosen
+        package are both here. No job is routed to it yet."""
+        return self._package_problem(lambda: self.qwen3_asr_precision(), QWEN3_ASR_NAME)
+
+    def gigaam_asr_problem(self) -> Optional[str]:
+        """Why GigaAM v4 cannot run here, without paths, or None when it can: the server binary and the chosen package
+        are both here. No job is routed to it yet."""
+        return self._package_problem(lambda: self.gigaam_asr_precision(), GIGAAM_ASR_NAME)
+
+    def gigaam_vad_problem(self) -> Optional[str]:
+        """Why GigaAM VAD cannot run here, without paths, or None when it can: the server binary and the package are
+        both here. No job is routed to it yet."""
+        return self._package_problem(lambda: GIGAAM_VAD_PRECISIONS[GIGAAM_VAD_PRECISION], GIGAAM_VAD_NAME)
 
     def yue2_problem(self, backbone: str) -> Optional[str]:
         """Why YuE2 with `backbone` cannot run on audio.cpp, without paths (the capability report reaches peers), or
@@ -827,11 +933,17 @@ class AudioCppServer(SupervisedEngine):
             return self.ace_music_precision()
         if family == SHEETSAGE2_FAMILY:
             return SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION]
+        if family == QWEN3_ASR_FAMILY:
+            return self.qwen3_asr_precision()
+        if family == GIGAAM_ASR_FAMILY:
+            return self.gigaam_asr_precision()
+        if family == GIGAAM_VAD_FAMILY:
+            return GIGAAM_VAD_PRECISIONS[GIGAAM_VAD_PRECISION]
         return self.yue2_precision(str(backbone))
 
     def package_install_info(self, family: str, backbone: Optional[str] = None) -> Dict[str, Any]:
         """`{binary_present, model_files_present, download_name}` for one package (`mel_band_roformer`, `ace_music`,
-        `sheetsage2`, or `yue2` with its `backbone`): what the Create panel's install line and the engine settings' Download
+        `sheetsage2`, `qwen3_asr`, `gigaam_asr`, `gigaam_vad`, or `yue2` with its `backbone`): what the Create panel's install line and the engine settings' Download
         button read."""
         from ..managers import music_model_fetcher as mmf   # the fetcher reads this module's catalogue
         models = mmf.for_package(family, backbone)
@@ -855,7 +967,10 @@ class AudioCppServer(SupervisedEngine):
                  self.mel_band_roformer_precision().precision),
                 (ACE_MUSIC_FAMILY, None, ACE_MUSIC_PRECISION_SETTING, self.ace_music_precision().precision),
                 # One precision, so no `[music]` key (`setting` None): the table shows the word without a choice.
-                (SHEETSAGE2_FAMILY, None, None, SHEETSAGE2_PRECISION)]
+                (SHEETSAGE2_FAMILY, None, None, SHEETSAGE2_PRECISION),
+                (QWEN3_ASR_FAMILY, None, QWEN3_ASR_PRECISION_SETTING, self.qwen3_asr_precision().precision),
+                (GIGAAM_ASR_FAMILY, None, GIGAAM_ASR_PRECISION_SETTING, self.gigaam_asr_precision().precision),
+                (GIGAAM_VAD_FAMILY, None, None, GIGAAM_VAD_PRECISION)]
         rows += [(YUE2_FAMILY, backbone, YUE2_PRECISION_SETTING, word) for backbone in YUE2_PRECISIONS]
         folder = {"models_dir": str(self._settings_now().models_dir)}
         for family, backbone, setting, chosen in rows:
