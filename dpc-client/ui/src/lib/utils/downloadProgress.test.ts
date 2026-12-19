@@ -213,6 +213,13 @@ describe('the dialog and the notice', () => {
         expect(dialog).toContain('`downloads ${upTo}${about(sizeBytes)}`');
     });
 
+    it('free space is written as the sizes beside it are (Zcode, team chat 776)', () => {
+        expect(dialog).toContain("`${formatSize(freeBytes)} free on ${volume}`");
+        expect(dialog).not.toMatch(/GB free on/);
+        expect(formatSize(500_000_000)).toBe('500 MB');
+        expect(formatSize(134_420_000_000)).toBe('134.42 GB');
+    });
+
     it('the licence link keeps its space after the licence text', () => {
         expect(dialog).toContain('{licenceLine}{#if licenceLink}&nbsp;— <a href={licenceLink}');
     });

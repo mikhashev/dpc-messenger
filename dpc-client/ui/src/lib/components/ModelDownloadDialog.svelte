@@ -45,7 +45,6 @@
 
   const dispatch = createEventDispatcher();
 
-  const gb = (n: number) => (n / 1e9).toFixed(2);
   // A size as formatSize writes it, so a 1.4 KB file does not read as ~0.00 GB; '~' unless the size is exact. No
   // size_source means exact: a download module whose size is not states how (model_download_service._OTHER_DOWNLOADS).
   $: exact = sizeSource == null || sizeSource === 'package';
@@ -80,7 +79,7 @@
   $: spaceText = [
     sizeBytes != null ? (sizeSource === 'model_table' ? modelTableSpaceText(sizeBytes) : `downloads ${upTo}${about(sizeBytes)}`) : null,
     installedBytes != null ? `occupies ${upTo}${about(installedBytes)}` : null,
-    freeBytes != null ? `${gb(freeBytes)} GB free on ${volume}` : 'free space not checked'
+    freeBytes != null ? `${formatSize(freeBytes)} free on ${volume}` : 'free space not checked'
   ].filter(Boolean).join(', ');
 
   function handleDownload(event?: Event) {
