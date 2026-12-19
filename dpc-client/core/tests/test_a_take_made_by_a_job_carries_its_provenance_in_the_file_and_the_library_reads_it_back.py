@@ -54,7 +54,11 @@ async def test_an_acestep_take_carries_the_full_record_in_its_flac_and_the_same_
             assert rec["loudness"]["lufs_i"] == take["loudness"]["lufs_i"]            # measured once, kept in both
             assert rec["genome_sha256"].startswith("sha256:") and rec["render_sha256"] != rec["genome_sha256"]
             # rule 1: the decoded audio is the engine's PCM, after the tag as before it
-            assert read_flac_streaminfo(flac).md5 == rec["engine_output"]["pcm_md5"] == rec["output"]["pcm_md5"]
+            # the take is levelled before it is converted (take_level.py): the file holds the levelled PCM and
+            # engine_output the engine's own, so the two differ exactly when a gain was applied
+            assert read_flac_streaminfo(flac).md5 == rec["output"]["pcm_md5"]
+            level = rec["dpc_postprocess"]["level"]
+            assert (rec["engine_output"]["pcm_md5"] != rec["output"]["pcm_md5"]) == level["applied"]
             assert rec["dpc_postprocess"]["cmd_as_sent"][0] == "ffmpeg"
             cmd = rec["dpc_postprocess"]["cmd_as_sent"]
             assert cmd[0] == "ffmpeg" and cmd[cmd.index("-i") + 1].endswith(".wav.part") and cmd[-1].endswith(".flac.part")
@@ -242,7 +246,9 @@ async def test_the_real_ffmpeg_flac_takes_the_record_and_keeps_its_audio_and_ffm
         tags = at.flac_read_comments(flac, max_block_bytes=1 << 20)
         rec = json.loads(tags[pv.TAG])
         assert tags["DPC_JOB_ID"] == job["id"] and tags["TITLE"] and tags["LYRICS"] == rec["lyrics"]   # ffmpeg's tags kept
-        assert read_flac_streaminfo(flac).md5 == rec["engine_output"]["pcm_md5"]
+        # (the rig's fake meter reads variant 1 at -12.5 LUFS, so a gain is applied: the file holds the levelled PCM)
+        assert read_flac_streaminfo(flac).md5 == rec["output"]["pcm_md5"]
+        assert (rec["engine_output"]["pcm_md5"] != rec["output"]["pcm_md5"]) == rec["dpc_postprocess"]["level"]["applied"]
         # an independent decode agrees the file is whole FLAC audio
         out = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(flac), "-map", "0:a:0", "-f", "md5", "-"],
                              capture_output=True, text=True, stdin=subprocess.DEVNULL)

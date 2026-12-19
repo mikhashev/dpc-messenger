@@ -74,6 +74,10 @@ job store, which keeps the state machine; every store call goes through
    level-matched A/B (decision 37). A failed
    measurement is logged and leaves the take's `loudness` null: it is advisory (decision
    29), never a reason to fail the job, and `measure_music_take_loudness` can retry it.
+   Before the WAV is converted, a song take (not a region edit, not a separated stem) is measured
+   and brought to one loudness, about -14 LUFS under a -1 dBTP true-peak ceiling, by one gain
+   (`take_level.py`); the levelled audio is what the FLAC, the hashes and the library hold, and the
+   take's `dpc_postprocess.level` records before, gain and after.
 9. **Stage-1 QA** (`qa.py`, SPEC §8 "What gates a take"). The same staged FLAC goes through one
    ffmpeg pass (`astats` for the clipped samples, `silencedetect` for the silence; the loudness
    record above gives the integrated loudness and true peak, so ebur128 is not run twice) and the
@@ -186,6 +190,7 @@ from . import provenance as prov
 from . import region_edit as re_
 from . import similar as song_jobs
 from . import vocal_language
+from . import take_level
 from . import audiocpp as ac
 from . import vocal_separator as vs
 from .acestep import MODEL_FILES
@@ -3217,6 +3222,7 @@ class MusicJobRunner:
         library_added = False
         added_alt_path: Optional[str] = None
         recorded_take = False
+        level_part = out_dir / f"{stem}.level.wav.part"
         source_track_id = (lineage or {}).get("base_track_id") or (lineage or {}).get("source_track_id")
         try:
             try:
@@ -3224,6 +3230,16 @@ class MusicJobRunner:
             except ValueError as exc:
                 raise _JobFailure(f"variant {variant}: the engine's audio is not a WAV file: {exc}")
             wav_md5, wav_sha = await asyncio.to_thread(pcm_md5_and_sha256, wav_part, wav)
+            # One loudness for every generated take (take_level.py): the engine's bytes stay named by wav_md5 and
+            # wav_sha (engine_output); the audio that is converted, hashed and registered is the levelled one.
+            level: Optional[Dict[str, Any]] = None
+            audio_md5 = wav_md5
+            if not take_level.is_exempt(lineage):
+                level = take_level.plan(await self._measure_loudness(wav_part, job_id, variant))
+                if level["applied"]:
+                    await asyncio.to_thread(take_level.apply_gain, wav_part, level_part, level["gain_db"])
+                    os.replace(level_part, wav_part)
+                    audio_md5, _sha = await asyncio.to_thread(pcm_md5_and_sha256, wav_part, read_wav_info(wav_part))
             all_tags = {
                 "TITLE": title,
                 "ARTIST": artist,
@@ -3238,9 +3254,9 @@ class MusicJobRunner:
             info = await asyncio.to_thread(read_flac_streaminfo, flac_part)
             if info is None:
                 raise _JobFailure(f"variant {variant}: the converter did not write a FLAC file")
-            if info.md5 != wav_md5:
+            if info.md5 != audio_md5:
                 raise _JobFailure(f"variant {variant}: the FLAC's decoded audio (md5 {info.md5}) is not the engine's "
-                                  f"PCM (md5 {wav_md5}); the conversion was not lossless")
+                                  f"PCM (md5 {audio_md5}); the conversion was not lossless")
             # Advisory only (decision 29): the received length against what the engine's codes
             # promise. Never fails the job.
             if window_s is not None and info.duration_s is not None:
@@ -3250,18 +3266,21 @@ class MusicJobRunner:
                                    variant, job_id, info.duration_s, window_s)
             # Loudness of the staged FLAC: advisory (decision 29), and the provenance record holds it.
             loudness = await self._measure_loudness(flac_part, job_id, variant)
+            if level is not None and level["applied"]:
+                level["after"] = ({"lufs_i": loudness.get("lufs_i"), "true_peak_dbtp": loudness.get("true_peak_dbtp")}
+                                  if loudness else None)
             qa_record = await self._measure_qa(flac_part, job_id, variant, params, take, info.duration_s, loudness,
                                                override=qa_override)
             created_at = _now()
             record_obj, record_text = await self._take_record(
                 provenance, job_id, variant, flac_part, wav_part, all_tags, loudness, created_at, wav, wav_md5,
-                wav_sha, latent_sha, info, length_take)
-            embedded = await asyncio.to_thread(self._embed, flac_part, record_obj, record_text, wav_md5, job_id,
+                wav_sha, latent_sha, info, length_take, level)
+            embedded = await asyncio.to_thread(self._embed, flac_part, record_obj, record_text, audio_md5, job_id,
                                                variant)
             os.replace(flac_part, flac)
             wrote_flac = True
         finally:
-            for p in (wav_part, flac_part):
+            for p in (wav_part, flac_part, level_part):
                 try:
                     p.unlink()
                 except FileNotFoundError:
@@ -3296,7 +3315,8 @@ class MusicJobRunner:
                                       "sample_rate": wav.sample_rate, "channels": wav.channels, "bits": wav.bits,
                                       "latent_sha256": latent_sha, "kept": False},
                     "dpc_postprocess": {"tool": "ffmpeg", "codec": "flac",
-                                        "lossless_check": "flac streaminfo md5 == wav pcm md5"},
+                                        "lossless_check": "flac streaminfo md5 == wav pcm md5",
+                                        **({"level": level} if level is not None else {})},
                     "output": {"container": js.LIBRARY_FORMAT, "file": flac.name, "pcm_md5": info.md5,
                                "sample_rate": info.sample_rate, "channels": info.channels,
                                "bits": info.bits_per_sample},
@@ -3558,7 +3578,8 @@ class MusicJobRunner:
                            variant: int, flac_part: Path, wav_part: Path, tags: Mapping[str, str],
                            loudness: Optional[Dict[str, Any]], created_at: str, wav: WavInfo, wav_md5: str,
                            wav_sha: str, latent_sha: Optional[str], info: Any,
-                           length_take: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+                           length_take: Mapping[str, Any],
+                           level: Optional[Mapping[str, Any]] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """`(record, compact JSON)` of the take's `mp.provenance/1`, or `(None, None)` when it cannot
         be built or the privacy guard refuses it: the take is kept either way, with the older
         sidecar, and the reason is logged."""
@@ -3581,7 +3602,8 @@ class MusicJobRunner:
                                 "cmd_paths": "exact argv; the engine file and the output are file names, ffmpeg is "
                                              "its bare name (PROVENANCE rule 3)",
                                 "lossless_check": "flac streaminfo md5 == wav pcm md5",
-                                "tags_written_by_dpc_after": [prov.TAG, "LYRICS", "UNSYNCEDLYRICS"]},
+                                "tags_written_by_dpc_after": [prov.TAG, "LYRICS", "UNSYNCEDLYRICS"],
+                                **({"level": dict(level)} if level is not None else {})},
                 "output": {"container": js.LIBRARY_FORMAT, "pcm_md5": info.md5, "sample_rate": info.sample_rate,
                            "channels": info.channels, "bits": info.bits_per_sample},
             }

@@ -190,6 +190,9 @@ async def test_the_runner_stores_each_takes_loudness(home, monkeypatch):
     measured = []
 
     def meter(flac):
+        if flac.name.endswith(".wav.part"):   # the engine's WAV, measured once before it is levelled (take_level.py)
+            return {"lufs_i": -14.0, "lra": 2.0, "true_peak_dbtp": -2.0, "measured_by": MEASURED_BY,
+                    "measured_at": "2026-11-21T20:00:00Z"}
         measured.append(flac.name.removesuffix(".part"))
         # The staged FLAC: measured before the file is final so the provenance record, written into
         # the file once, can hold the loudness (PROVENANCE §2 phenotype).
