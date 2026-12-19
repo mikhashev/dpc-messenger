@@ -629,8 +629,31 @@ class AudioCppServer(SupervisedEngine):
         return self.config.models_dir / package
 
     def package_present(self, precision: PackagePrecision) -> bool:
-        """Whether every file of a package is under the models folder: its GGUF and its companions."""
+        """Whether every file of a package is under the models folder: its GGUF and its companions. A file of
+        another size than the pin is still here: routing goes on and `package_pin_problem` names it for the job;
+        what is offered for download is `package_complete`."""
         return all(self.package_path(f).is_file() for f in precision.files)
+
+    def package_complete(self, precision: PackagePrecision) -> bool:
+        """`package_present` and every file the size DPC pins for it: the test the download uses to list what is
+        missing (`music_model_fetcher`), so the packages table and `missing_files` never disagree."""
+        return all(self._file_in_place(self.package_path(f)) for f in precision.files)
+
+    @staticmethod
+    def _file_in_place(path: Path) -> bool:
+        """A package file is in place when it is a file and, where DPC pins its size, has that size: the same
+        test the download uses (`music_model_fetcher`), so a truncated file is neither present nor skipped."""
+        from ..managers import music_model_fetcher as mmf
+        try:
+            if not path.is_file():
+                return False
+            posix = path.as_posix()
+            pinned = next((f.size for models in mmf.AUDIOCPP_PACKAGE_SETS.values()
+                           for f in (*models.PRECISIONS.values(), *models.COMPANIONS.values())
+                           if posix == f.target or posix.endswith("/" + f.target)), None)
+            return pinned is None or path.stat().st_size == pinned
+        except OSError:
+            return False
 
     def _settings_now(self) -> AudioCppConfig:
         """The `[music]` settings as they are now. A running server keeps its own config (`reload_config`), but a
@@ -775,7 +798,7 @@ class AudioCppServer(SupervisedEngine):
             self.reload_config()
         chosen = self._chosen_precision(family, backbone)
         return {"binary_present": self.install_info()["binary_present"],
-                "model_files_present": chosen is not None and self.package_present(chosen),
+                "model_files_present": chosen is not None and self.package_complete(chosen),
                 "download_name": models.DOWNLOAD_NAME}
 
     def packages(self) -> List[Dict[str, Any]]:
@@ -798,7 +821,7 @@ class AudioCppServer(SupervisedEngine):
             precisions = [{"precision": p.precision, "label": p.label,
                            "size_bytes": models.PRECISIONS[p.precision].size + models.companions_size(),
                            "vram_mib": p.vram_mib, "vram_note": p.vram_note,
-                           "present": self.package_present(p)} for p in offered.values()]
+                           "present": self.package_complete(p)} for p in offered.values()]
             out.append({"family": family, "backbone": backbone, "name": package_name(family, backbone),
                         "setting": setting, "precision": chosen, "offered": chosen in offered,
                         "present": any(p["present"] for p in precisions if p["precision"] == chosen),
@@ -902,7 +925,12 @@ class AudioCppServer(SupervisedEngine):
         if reg is None or model_id in self._loaded:
             return 0.0
         try:
-            size = reg.path.stat().st_size
+            if reg.path.is_dir():
+                # A package registered by its folder (YuE2 3B): the files the session loads, not the folder's own size.
+                named = [reg.path / str(v) for _k, v in reg.session_options if str(v)]
+                size = sum(f.stat().st_size for f in named if f.is_file())
+            else:
+                size = reg.path.stat().st_size
         except OSError:
             size = 0
         return upload_timeout_s(size)

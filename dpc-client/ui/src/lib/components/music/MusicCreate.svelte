@@ -87,6 +87,7 @@
     audioCppPackageOffer,
     packageStatusText,
     precisionChoiceText,
+    precisionShown,
     runsOnText,
     AUDIOCPP_SERVER_MISSING_TEXT,
     type AudioCppPackage,
@@ -136,7 +137,7 @@
   let engineChoice = $derived(ENGINE_CHOICES.find(e => e.key === selectedEngine) ?? ENGINE_CHOICES[0]);
   // ACE Music and YuE2 with an RS-FTW backbone have no server of their own: their live state is audio.cpp's, which
   // Start and Stop act on (`liveEngineKeyOf`).
-  let liveEngineKey = $derived<string>(liveEngineKeyOf(selectedEngine, $musicCreateDraft.backbone, caps, $musicCreateDraft.voice));
+  let liveEngineKey = $derived<string>(liveEngineKeyOf(selectedEngine, $musicCreateDraft.backbone, caps, $musicCreateDraft.voice, $musicCreateDraft.instrumental));
   let engine = $derived<MusicEngine | null>(
     jobsState.engines[liveEngineKey]
       ?? (engineKeyOf(jobsState.engine) === liveEngineKey ? jobsState.engine : null)
@@ -251,7 +252,7 @@
   let stockPackage = $derived(acPackages.find(p => p.family === 'yue2' && p.backbone === 'stock') ?? null);
   // The line under the backbone: which engine this song runs on, and why not audio.cpp when it could.
   let runsOn = $derived(runsOnText(caps, $musicCreateDraft.backbone, $musicCreateDraft.voice, $musicCreateDraft.computeNode,
-                                    stockPackage));
+                                    stockPackage, $musicCreateDraft.instrumental));
   let acDownloadError = $state('');
 
   async function downloadAudioCppPackage(installKey: string) {
@@ -605,9 +606,9 @@
           <tbody>
             {#each acPackages as pkg, i (pkg.install_key)}
               {@const offer = audioCppPackageOffer(pkg, acBinaryPresent)}
-              {@const chosen = pkg.precisions.find(p => p.precision === pkg.precision)}
-              {@const status = packageStatusText(pkg)}
               {@const draft = draftPrecision(pkg)}
+              {@const chosen = precisionShown(pkg, draft)}
+              {@const status = packageStatusText(pkg)}
               {@const unsaved = !!draft && draft !== pkg.precision}
               <tr data-audiocpp-package={pkg.backbone ?? pkg.family}>
                 <td>{pkg.name}</td>
@@ -620,7 +621,8 @@
                     {:else if pkg.family === 'yue2'}
                       <!-- One setting for every YuE2 package: one choice for the rows it spans. -->
                       <select id="ms-ac-precision-{pkg.install_key}" class="list-select" aria-label="YuE2 precision" bind:value={settingsDraft.audiocpp_yue2_precision}>
-                        {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionChoiceText(p)}</option>{/each}
+                        <!-- No size here: the choice spans rows whose packages differ in size; each row's Size column says it. -->
+                        {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{p.label}</option>{/each}
                       </select>
                       {#if yue2Rows > 1}<div class="muted tiny">one choice for all YuE2</div>{/if}
                     {:else}

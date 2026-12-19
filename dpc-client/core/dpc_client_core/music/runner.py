@@ -457,7 +457,11 @@ def _artifact_text(payload: Any) -> Optional[str]:
     `data:...;base64,` URI is accepted too); None when it is not Base64 of UTF-8 text."""
     if not isinstance(payload, str):
         return None
-    raw = payload.split(",", 1)[1] if payload.startswith("data:") and "," in payload else payload
+    raw = payload
+    if payload.startswith("data:"):
+        header, _, raw = payload.partition(",")
+        if not raw or ";base64" not in header.lower():
+            return None   # a data URI that is not Base64 (percent-encoded text) is not decoded as if it were
     try:
         return base64.b64decode(raw, validate=True).decode("utf-8")
     except (binascii.Error, ValueError):

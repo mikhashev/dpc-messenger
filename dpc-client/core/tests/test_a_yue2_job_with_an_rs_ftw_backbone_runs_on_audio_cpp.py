@@ -309,10 +309,10 @@ def test_yue2_is_offered_on_audio_cpp_when_yue2_cpp_is_missing(tmp_path, yue2_st
         assert err.value.field == "backbone"
 
 
-def test_the_packages_list_names_each_rs_ftw_package_with_its_precisions(tmp_path):
+def test_the_packages_list_names_each_rs_ftw_package_with_its_precisions(tmp_path, monkeypatch):
     home = tmp_path / "dpc"
     install_binary(home)
-    _package(ac.default_models_dir(home))
+    _package(ac.default_models_dir(home), monkeypatch)   # pinned as written: present means the pinned size too
     packages = {(p["family"], p["backbone"]): p for p in make_engine(home).packages()}
     v2 = packages[("yue2", V2)]
     assert (v2["setting"], v2["precision"], v2["present"], v2["offered"]) == ("audiocpp_yue2_precision", "q8_0",

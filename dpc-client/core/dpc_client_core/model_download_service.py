@@ -766,6 +766,10 @@ class ModelDownloadService:
             size, installed = asked.get("size_bytes"), asked.get("installed_bytes")
             size_min, installed_min = asked.get("size_bytes_min"), asked.get("installed_bytes_min")
             free = await asyncio.to_thread(_free_bytes, _for_alias(other.location, config))
+            if getattr(other, "missing_files", None) is not None:
+                # A module that lists its files reads its size from the folder (no network), and a .part has
+                # grown, or been left, since the ask: the free space is read now, so is what is still to fetch.
+                size = await asyncio.to_thread(_for_alias, other.size_bytes, config)
         else:
             try:
                 size, installed, (size_min, installed_min), free = await asyncio.to_thread(

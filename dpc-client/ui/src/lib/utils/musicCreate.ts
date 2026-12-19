@@ -274,12 +274,11 @@ export function packageStatusText(pkg: AudioCppPackage): { text: string; kind: '
     return partly ? { text: partly, kind: 'partial' } : { text: 'Not downloaded', kind: 'none' };
 }
 
-/** A precision as the engine settings' choice lists it: its size on disk and its expected peak VRAM,
- *  "unmeasured" where nobody has measured it (never a guess). */
-export function precisionOptionText(p: AudioCppPrecision): string {
-    const size = `${(p.size_bytes / 1e9).toFixed(2)} GB`;
-    const vram = p.vram_mib ? `peak VRAM ${(p.vram_mib / 1024).toFixed(2)} GiB` : 'VRAM unmeasured';
-    return `${p.label} — ${size}, ${vram}${p.present ? ', downloaded' : ''}`;
+/** The precision a package row's Size and Peak VRAM columns show: the one chosen in the form (`draft`, '' when
+ *  nothing is chosen yet), else the saved one; undefined when the package is not offered at it. */
+export function precisionShown(pkg: AudioCppPackage, draft?: string | null): AudioCppPrecision | undefined {
+    const word = draft || pkg.precision;
+    return pkg.precisions.find(p => p.precision === word);
 }
 
 /** What the engine settings show beside a package: its Download button when the chosen precision is
@@ -806,10 +805,19 @@ export function backboneBlocked(caps: MusicCapabilities | null | undefined, back
     return backbonePresent(caps, backbone) ? null : 'not installed';
 }
 
-/** Whether a stock job with no voice runs on audio.cpp: its 3B package is here (core `runner.yue2_on_audiocpp`). */
+/** True when an Instrumental song gets yue2.cpp's instrumental adapter (core `choose_engine`: `engine_choice_rules`
+ *  names YuE2 with an adapter), and an adapter job runs on yue2.cpp (`runner.yue2_on_audiocpp`). */
+function instrumentalTakesAdapter(caps: MusicCapabilities | null | undefined, instrumental?: boolean | null): boolean {
+    const rule = caps?.engine_choice_rules?.instrumental;
+    return !!instrumental && rule?.engine === 'yue2' && (rule.adapters?.length ?? 0) > 0;
+}
+
+/** Whether a stock job runs on audio.cpp: its 3B package is here (core `runner.yue2_on_audiocpp`), no voice is
+ *  chosen and an Instrumental song would not be given yue2.cpp's instrumental adapter. */
 export function stockOnAudioCpp(caps: MusicCapabilities | null | undefined, backbone: string | null | undefined,
-                                voice?: string | null): boolean {
-    return backbone === 'stock' && !voice && !!caps?.engines?.yue2?.backbones?.stock?.audiocpp?.present;
+                                voice?: string | null, instrumental?: boolean | null): boolean {
+    return backbone === 'stock' && !voice && !instrumentalTakesAdapter(caps, instrumental)
+        && !!caps?.engines?.yue2?.backbones?.stock?.audiocpp?.present;
 }
 
 /** The line under the backbone: which engine a song from this form runs on, and why not audio.cpp when it
@@ -817,14 +825,18 @@ export function stockOnAudioCpp(caps: MusicCapabilities | null | undefined, back
  *  engine settings; empty for a song made on another node, which runs there. */
 export function runsOnText(caps: MusicCapabilities | null | undefined, backbone: string | null | undefined,
                            voice: string | null | undefined, computeNode: string | null | undefined,
-                           stockPackage?: AudioCppPackage | null): string {
+                           stockPackage?: AudioCppPackage | null, instrumental?: boolean | null): string {
     if (computeNode) return '';
     if (runsOnAudioCpp(backbone)) return 'Runs on audio.cpp.';
     if (backbone !== 'stock') return 'Runs on yue2.cpp.';
-    if (stockOnAudioCpp(caps, backbone, voice)) return 'Runs on audio.cpp.';
+    if (stockOnAudioCpp(caps, backbone, voice, instrumental)) return 'Runs on audio.cpp.';
     const onAudioCpp = caps?.engines?.yue2?.backbones?.stock?.audiocpp;
     if (!onAudioCpp) return 'Runs on yue2.cpp.';
     if (onAudioCpp.present && voice) return 'Runs on yue2.cpp: a voice is chosen, and voices work only there for now.';
+    if (onAudioCpp.present && instrumentalTakesAdapter(caps, instrumental)) {
+        return "Runs on yue2.cpp: an Instrumental song takes yue2.cpp's instrumental adapter, which audio.cpp does not load.";
+    }
+    if (caps?.audiocpp?.install?.binary_present === false) return 'Runs on yue2.cpp: the audio.cpp server is not installed.';
     const partly = stockPackage ? missingFilesText(stockPackage.missing_files, stockPackage.file_count) : '';
     if (partly) {
         const n = stockPackage!.missing_files!.length;
@@ -837,9 +849,10 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
  *  once it is available, for YuE2 with an RS-FTW backbone, and for stock with no voice while audio.cpp has its
  *  package; else the selected engine's own. */
 export function liveEngineKeyOf(selected: string, backbone: string | null | undefined,
-                                caps: MusicCapabilities | null | undefined, voice?: string | null): string {
+                                caps: MusicCapabilities | null | undefined, voice?: string | null,
+                                instrumental?: boolean | null): string {
     if (selected === 'acemusic' && caps?.engines?.acemusic?.available) return 'audiocpp';
-    if (selected === 'yue2' && (runsOnAudioCpp(backbone) || stockOnAudioCpp(caps, backbone, voice))) return 'audiocpp';
+    if (selected === 'yue2' && (runsOnAudioCpp(backbone) || stockOnAudioCpp(caps, backbone, voice, instrumental))) return 'audiocpp';
     return selected;
 }
 

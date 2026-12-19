@@ -83,10 +83,10 @@ def test_the_package_is_registered_by_its_folder_and_names_its_files_by_session_
 
 @pytest.mark.parametrize("missing", ["", "yue2-3b-q8_0.gguf", "yue2-vae-f16.gguf", "yue2-qwen.tiktoken",
                                      "yue2-vae-config.json"])
-def test_the_package_is_here_only_when_every_file_is(tmp_path, missing):
+def test_the_package_is_here_only_when_every_file_is(tmp_path, monkeypatch, missing):
     home, engine = _engine(tmp_path)
     models_dir = ac.default_models_dir(home)
-    main = _stock_package(models_dir, skip=missing)
+    main = _stock_package(models_dir, monkeypatch, skip=missing)   # pinned as written: the download's size test passes
     if missing == main.name:
         main.unlink()
     problem = engine.yue2_problem(STOCK)

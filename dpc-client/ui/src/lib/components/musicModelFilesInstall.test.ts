@@ -56,6 +56,11 @@ describe('the engine settings\' audio.cpp packages', () => {
         expect(block).toContain('bind:value={settingsDraft.audiocpp_ace_music_precision}');
         expect(block).toContain('bind:value={settingsDraft.audiocpp_yue2_precision}');
         expect(block).toContain('{precisionChoiceText(p)}');
+        // The YuE2 choice spans rows of different sizes: its options carry the precision only, the Size column the size.
+        const yue2Select = block.slice(block.indexOf('aria-label="YuE2 precision"'), block.indexOf('one choice for all YuE2'));
+        expect(yue2Select).toContain('{p.label}');
+        expect(yue2Select).not.toContain('precisionChoiceText');
+        expect(block).toContain('precisionShown(pkg, draft)');
         expect(block).toMatch(/\{:else if offer\?\.kind === 'download'\}[\s\S]*onclick=\{\(\) => downloadAudioCppPackage\(offer\.installKey\)\}/);
         // The button says what it fetches: the missing files' size, not the package's (team chat 751).
         expect(block).toContain("`Download ${offer.sizeBytes != null ? formatSize(offer.sizeBytes) : ''}`");

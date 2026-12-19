@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-    AUDIOCPP_SERVER_MISSING_TEXT, audioCppPackageOffer, engineInstallOffer, precisionOptionText, programMissingText,
+    AUDIOCPP_SERVER_MISSING_TEXT, audioCppPackageOffer, engineInstallOffer, programMissingText,
     type AudioCppPackage, type EngineInfo, type MusicEngine,
 } from './musicCreate';
 import { MUSIC_MODEL_DOWNLOADS, isMusicModelDownload } from './musicModelDownload';
@@ -97,12 +97,5 @@ describe('an audio.cpp package in the engine settings', () => {
         expect(audioCppPackageOffer(aceMusic('q8_0'), undefined)).toEqual({ kind: 'server_missing' });
         expect(AUDIOCPP_SERVER_MISSING_TEXT).toContain('DPC does not download the server yet');
         expect(AUDIOCPP_SERVER_MISSING_TEXT).not.toMatch(/[A-Z]:[\\/]|~\//);
-    });
-
-    it('each precision with its size and VRAM, "unmeasured" rather than a guess', () => {
-        const [q4, q8, f16] = aceMusic('q8_0', ['q8_0']).precisions;
-        expect(precisionOptionText(q8)).toBe('Q8_0 — 6.77 GB, peak VRAM 9.30 GiB, downloaded');
-        expect(precisionOptionText(q4)).toBe('Q4_0 — 4.89 GB, VRAM unmeasured');
-        expect(precisionOptionText(f16)).toBe('F16 — 10.30 GB, VRAM unmeasured');
     });
 });

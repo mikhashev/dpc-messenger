@@ -850,6 +850,11 @@ class MusicCapabilities:
         on_audiocpp = choice == js.YUE2_STOCK and (backbones.get(js.YUE2_STOCK, {}).get("audiocpp") or {}).get("present")
         if choice in backbones and not backbones[choice].get("present") and not on_audiocpp:
             raise js.ParamsError("backbone", f"backbone {choice!r}: {backbones[choice].get('reason') or 'its file is missing'}")
+        if on_audiocpp and not backbones[choice].get("present") and params.get("adapters"):
+            # The package exists only for audio.cpp, which loads no adapter: the runner sends an adapter job to
+            # yue2.cpp (`runner.yue2_on_audiocpp`), which has no 3B file to load.
+            raise js.ParamsError("adapters", f"backbone {choice!r} is here only for audio.cpp, which takes no adapter "
+                                             f"(yue2.cpp lacks its file: {backbones[choice].get('reason') or 'missing'})")
         if choice in js.YUE2_AUDIOCPP_BACKBONES:
             return  # no adapter on audio.cpp (`job_schemas.check_audiocpp_backbone`)
         found = {a.get("name") for a in info.get("adapters") or []}
