@@ -205,6 +205,18 @@ describe('where stock runs', () => {
 });
 
 describe('the dialog and the notice', () => {
+    // Seen live 2026-12-19: an exact 1378-byte file read «~1.4 KB», and «(cc-by-nc-4.0)— licence text».
+    it('a size is "about" only when the download says it is not exact', () => {
+        expect(dialog).toContain("$: exact = sizeSource == null || sizeSource === 'package';");
+        expect(dialog).toContain("$: about = (n: number) => `${exact ? '' : '~'}${formatSize(n)}`;");
+        expect(dialog).toContain("`${about(sizeBytes)}${sizeSource === 'hf_api' ? ' (approximate, from Hugging Face)' : ''}`");
+        expect(dialog).toContain('`downloads ${upTo}${about(sizeBytes)}`');
+    });
+
+    it('the licence link keeps its space after the licence text', () => {
+        expect(dialog).toContain('{licenceLine}{#if licenceLink}&nbsp;— <a href={licenceLink}');
+    });
+
     it('while it downloads, Hide in words; Esc and a click outside hide it too', () => {
         expect(dialog).toMatch(/\{#if downloading\}\s*<button class="btn-download" on:click=\{handleClose\}>Hide<\/button>/);
         expect(dialog).toContain("if (open && event.key === 'Escape') handleClose();");

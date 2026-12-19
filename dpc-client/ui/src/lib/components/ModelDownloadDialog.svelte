@@ -46,8 +46,10 @@
   const dispatch = createEventDispatcher();
 
   const gb = (n: number) => (n / 1e9).toFixed(2);
-  // A size as formatSize writes it, so a 1.4 KB file does not read as ~0.00 GB; '~' unless the size is exact.
-  const about = (n: number) => `${sizeSource === 'package' ? '' : '~'}${formatSize(n)}`;
+  // A size as formatSize writes it, so a 1.4 KB file does not read as ~0.00 GB; '~' unless the size is exact. No
+  // size_source means exact: a download module whose size is not states how (model_download_service._OTHER_DOWNLOADS).
+  $: exact = sizeSource == null || sizeSource === 'package';
+  $: about = (n: number) => `${exact ? '' : '~'}${formatSize(n)}`;
   $: shownName = displayName || modelName;
   $: state = stateLine(progress, rate);
   $: heading = fileHeading(progress);
@@ -62,7 +64,7 @@
       ? modelTableSizeText(sizeBytes)
     : sizeSource === 'package_max'
       ? `up to ~${(sizeBytes / 1e9).toFixed(1)} GB (the exact size depends on this machine's card)`
-      : `${sizeSource === 'package' ? '' : '~'}${formatSize(sizeBytes)}${sizeSource === 'hf_api' ? ' (approximate, from Hugging Face)' : ''}`;
+      : `${about(sizeBytes)}${sizeSource === 'hf_api' ? ' (approximate, from Hugging Face)' : ''}`;
 
   // The backend's space rule, said first (downloadSpace.ts): with 'package_max'
   // only the smallest variant refuses and the largest warns.
@@ -149,7 +151,7 @@
           <dt>Disk</dt><dd class:space-short={shortOfSpace}>{spaceText}{shortOfSpace ? ' — not enough; free some space first' : ''}</dd>
           {#if providerAlias}<dt>Provider</dt><dd>{providerAlias}</dd>{/if}
           {#if licenceLine}
-            <dt>Licence</dt><dd class="licence-line" data-download-licence>{licenceLine}{#if licenceLink} — <a href={licenceLink} target="_blank" rel="noopener noreferrer">licence text</a>{/if}</dd>
+            <dt>Licence</dt><dd class="licence-line" data-download-licence>{licenceLine}{#if licenceLink}&nbsp;— <a href={licenceLink} target="_blank" rel="noopener noreferrer">licence text</a>{/if}</dd>
           {/if}
         </dl>
         {#if extrasLine}<p class="space-warning">{extrasLine}</p>{/if}
