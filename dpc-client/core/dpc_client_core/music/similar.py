@@ -336,6 +336,8 @@ class SongDress:
     style_sent: Optional[str] = None
     request_title: Optional[str] = None
     variants: int = 1
+    # The engine that made the takes when it is not the one the params name (a YuE2 song that ran on audio.cpp).
+    engine_id: Optional[str] = None
 
     @property
     def relation(self) -> str:
@@ -364,7 +366,7 @@ class SongDress:
         return {"relation": self.relation, "variant": variant, "source_track_id": self.params["source_track_id"],
                 "source_name": self.params["source_title"],
                 "caption": self.style_sent if self.style_sent is not None else caption_sent(self.params),
-                "engine": ENGINE_IDS[self.params["engine"]]}
+                "engine": self.engine_id or ENGINE_IDS[self.params["engine"]]}
 
     def patch(self, rec: Dict[str, Any], variant: int = 1) -> Dict[str, Any]:
         rec["relation"] = self.relation
@@ -446,6 +448,12 @@ def sweep_temp_parts(generated_root: Path, active: Optional[set] = None) -> List
     return removed
 
 
+def cover_lease_vram(song_mib: Optional[int], score_mib: Optional[int]) -> Optional[int]:
+    """The MiB a cover on audio.cpp asks of the card: the larger of its two models' figures when both are measured,
+    else None (unknown), since an unmeasured model is not a model that needs nothing."""
+    return max(song_mib, score_mib) if song_mib is not None and score_mib is not None else None
+
+
 def on_audiocpp(runner: Any, job: Mapping[str, Any]) -> bool:
     """Whether a song job runs on audio.cpp, as `runner.yue2_runs_on_audiocpp` decided at the start of its run (a
     backbone only audio.cpp runs, which the door lets through for `generate_from_lyrics` only, or `stock` from
@@ -480,16 +488,16 @@ async def run_song_job(runner: Any, job: dict) -> None:
             runner._song_precision[job_id] = precision
             vram_mib = precision.vram_mib
             if job["type"] == js.COVER:
-                # The score comes first, from SheetSage2 on the same server: the lease holds the larger known figure.
+                # The score comes first, from SheetSage2 on the same server: the lease holds the larger of the two
+                # figures, and an unmeasured model makes the lease's figure unknown (never 0).
                 sheet = getattr(engine, "sheetsage2_problem", None)
-                problem = sheet() if callable(sheet) else "audio.cpp does not report its SheetSage2 package"
+                problem = (await asyncio.to_thread(sheet) if callable(sheet)
+                           else "audio.cpp does not report its SheetSage2 package")
                 if problem:
                     await runner._refuse(job_id, f"a cover on YuE2 backbone {backbone} runs on audio.cpp, which needs "
                                                  f"SheetSage2 for the score: {problem}")
                     return
-                known = [v for v in (vram_mib, ac.SHEETSAGE2_PRECISIONS[ac.SHEETSAGE2_PRECISION].vram_mib)
-                         if v is not None]
-                vram_mib = max(known) if known else None
+                vram_mib = cover_lease_vram(vram_mib, ac.SHEETSAGE2_PRECISIONS[ac.SHEETSAGE2_PRECISION].vram_mib)
         try:
             prepared = await _prepare(runner, job, out_dir, source_wav)
         except (_JobFailure, MusicJobError, MusicEngineError) as exc:
@@ -698,7 +706,8 @@ async def _prepare(runner: Any, job: dict, out_dir: Path, source_wav: Path) -> _
     dress = SongDress(job_type, params, parent, song, song_payload_sha=song_sha,
                       inherit_licence=audio is not None or params.get("lyrics_source") == "stored",
                       request_title=job_request_title(job),
-                      variants=int(params.get("variants") or 1))
+                      variants=int(params.get("variants") or 1),
+                      engine_id="audio.cpp" if on_audiocpp(runner, job) else None)
     if style is not None:
         dress.style_sent = style
         dress.prompt_cut_s = section_s_of(params)
@@ -1106,13 +1115,18 @@ async def _score_on_audiocpp(runner: Any, job_id: str, engine: Any, heard: Path,
     """SheetSage2 on audio.cpp (`/v1/tasks/run`, the levelled mono source at the model's rate): the `score` artifact's
     text, as the bytes `{"abc": ..., "engine": "audio.cpp"}` the job stores like yue2.cpp's `/transcribe` answer."""
     from . import audiocpp as ac
-    from .runner import _JobFailure
+    from .runner import _artifact_text, _JobFailure
     await runner._check(job_id)
     timeout_s = transcribe_timeout_s(runner.engine_job_timeout_s, source_s)
     result = await runner._engine_call(job_id, engine, engine.run_task(
         ac.SHEETSAGE2_MODEL_ID, {}, source=heard, rate=ac.SHEETSAGE2_INPUT_RATE, channels=1, timeout_s=timeout_s))
-    abc = next((a.get("payload") for a in (result.get("artifacts") or [])
+    raw = next((a.get("payload") for a in (result.get("artifacts") or [])
                 if isinstance(a, Mapping) and a.get("id") == "score"), None)
+    # The server sends every artifact as Base64 (`runner._artifact_text`); text that already opens with an ABC header
+    # field (`X:`; Base64 has no colon) is taken as it is.
+    abc = _artifact_text(raw)
+    if abc is None and isinstance(raw, str) and re.match(r"\s*[A-Za-z]:", raw):
+        abc = raw
     if not isinstance(abc, str) or not abc.strip():
         raise _JobFailure("SheetSage2 on audio.cpp answered no score for the source; a cover needs one (try acestep)")
     return json.dumps({"abc": abc, "engine": ac.ENGINE_ID}, ensure_ascii=False).encode("utf-8")
@@ -1139,9 +1153,11 @@ async def _cover_on_audiocpp(runner: Any, job: dict, prepared: _Prepared, engine
     await runner._progress(job_id, 0.02)
     precision = runner._song_precision.get(job_id) or engine.yue2_precision(backbone)
     sheet_precision = ac.SHEETSAGE2_PRECISIONS[ac.SHEETSAGE2_PRECISION]
-    mismatch = await asyncio.to_thread(engine.package_pin_problem, ac.SHEETSAGE2_FAMILY, sheet_precision)
-    if mismatch:
-        raise MusicEngineError("not_installed", mismatch)
+    # Both packages are checked against their pins before the score run, so a bad YuE2 package fails first.
+    for family, chosen, which in ((ac.YUE2_FAMILY, precision, backbone), (ac.SHEETSAGE2_FAMILY, sheet_precision, None)):
+        mismatch = await asyncio.to_thread(engine.package_pin_problem, family, chosen, *([which] if which else []))
+        if mismatch:
+            raise MusicEngineError("not_installed", mismatch)
     # One start registers both: the server holds one model at a time and loads each at its first run, so the score
     # and the song need no restart between them (`AudioCppServer._serves`).
     await runner._start_engine(job_id, ac.KEY, engine,
@@ -1189,7 +1205,7 @@ async def _cover_on_audiocpp(runner: Any, job: dict, prepared: _Prepared, engine
                             "semantic_max_tokens",
                       "context": context}
     await runner._progress(job_id, 0.1)
-    await runner._produce_yue2_on_audiocpp(job_id, view, prepared.seed, engine, precision)
+    await runner._produce_yue2_on_audiocpp(job_id, view, prepared.seed, engine, precision, progress_from=0.1)
 
 
 # -- same style on yue2.cpp: the describer, the codes, the section ---------------------------------------

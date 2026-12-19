@@ -4,8 +4,9 @@ import { describe, it, expect } from 'vitest';
 import similar from '../components/music/MusicSimilar.svelte?raw';
 import { liveEngineKeyOf, runsOnText, sheetsage2Present, stockOnAudioCpp, type MusicCapabilities } from './musicCreate';
 
-const caps = (yue2Package: boolean, sheetsage2?: boolean) =>
+const caps = (yue2Package: boolean, sheetsage2?: boolean, door?: { status: string; reason?: string }) =>
     ({
+        features: door ? { cover: { cover_engines: { yue2: door } } } : undefined,
         engines: { yue2: { backbones: { stock: { present: true, audiocpp: { present: yue2Package } } } } },
         audiocpp: { packages: sheetsage2 === undefined ? [] : [{ family: 'sheetsage2', present: sheetsage2 }] },
     }) as unknown as MusicCapabilities;
@@ -31,6 +32,23 @@ describe('a cover on audio.cpp', () => {
             .toBe("Runs on yue2.cpp: audio.cpp's YuE2 3B package is not downloaded.");
         expect(runsOnText(caps(false, false), 'stock', null, null, null, false, 'cover'))
             .toBe("Runs on yue2.cpp: audio.cpp's YuE2 3B package is not downloaded.");
+    });
+
+    it('follows the door: no "Runs on yue2.cpp" while the report says the cover cannot run (the decision table)', () => {
+        const refused = { status: 'unsupported', reason: 'yue2.cpp cover: a cover on audio.cpp needs SheetSage2 for the score' };
+        // yue2.cpp absent, SheetSage2 absent, the 3B package here: the line is the door's reason, not yue2.cpp.
+        expect(runsOnText(caps(true, false, refused), 'stock', null, null, null, false, 'cover')).toBe(refused.reason);
+        // SheetSage2 here but no 3B package (an RS-FTW package alone): still the door's reason.
+        const noStock = { status: 'unsupported', reason: 'yue2.cpp cover: audio.cpp has no YuE2 package for backbone stock' };
+        expect(runsOnText(caps(false, true, noStock), 'stock', null, null, null, false, 'cover')).toBe(noStock.reason);
+        // Supported by yue2.cpp alone: the old line stays.
+        const ok = { status: 'supported' };
+        expect(runsOnText(caps(true, false, ok), 'stock', null, null, null, false, 'cover'))
+            .toBe("Runs on yue2.cpp: audio.cpp's SheetSage2 package is not downloaded.");
+        // Both packages here: audio.cpp whatever the door says about yue2.cpp.
+        expect(runsOnText(caps(true, true, ok), 'stock', null, null, null, false, 'cover')).toBe('Runs on audio.cpp.');
+        // A song from text is not judged by the cover's door.
+        expect(runsOnText(caps(true, false, refused), 'stock', '', null)).toBe('Runs on audio.cpp.');
     });
 
     it('leaves a song from text as it was, whether or not SheetSage2 is here', () => {

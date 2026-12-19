@@ -2,10 +2,12 @@
 2026-12-19): the score comes from SheetSage2 on audio.cpp (`POST /v1/tasks/run`, the levelled mono source at 48 kHz),
 then YuE2 on audio.cpp sings from that score (`options.abc`, `semantic_min_tokens` at the source's own frame count,
 `semantic_max_tokens` at the cap yue2.cpp's request gives), both on one start of the server under the job's one lease.
-When audio.cpp cannot (no SheetSage2 package, no YuE2 package for the backbone, an adapter) the cover stays on yue2.cpp.
-A cover is let through for an RS-FTW backbone too; same style on RS-FTW is still refused at the door.
+When audio.cpp cannot (no SheetSage2 package, no YuE2 package for the backbone, an adapter) a stock cover stays on
+yue2.cpp, if yue2.cpp can transcribe. One rule decides at the door, in `check_params` and in the runner, for the
+backbone the job names (`MusicCapabilities._cover_problem`). Same style on RS-FTW is still refused at the door.
 """
 
+import itertools
 import json
 import math
 from types import SimpleNamespace
@@ -16,6 +18,7 @@ from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music import provenance as mp_prov
 from dpc_client_core.music import similar
+from dpc_client_core.music.capabilities import EngineStatus, MusicCapabilities
 from dpc_client_core.music.jobs import MusicJobStore
 from dpc_client_core.music.runner import build_yue2_audiocpp_body, yue2_on_audiocpp
 from tests._music_job_commands_helpers import Service, without_tools
@@ -113,13 +116,13 @@ def test_a_from_text_body_carries_no_score_and_no_floor():
 # -- what the capability report says -----------------------------------------------------------
 
 
-def _engine_at(tmp_path, monkeypatch, sheetsage2=True, stock=True, rs_ftw=False):
+def _engine_at(tmp_path, monkeypatch, sheetsage2=True, stock=True, rs_ftw=False, pinned=True):
     home = tmp_path / "dpc"
     install_binary(home)
     engine = make_engine(home)
     models_dir = ac.default_models_dir(home)
     if stock:
-        _stock_package(models_dir, monkeypatch)
+        _stock_package(models_dir, monkeypatch if pinned else None)
     if rs_ftw:
         _package(models_dir, monkeypatch, V2)
     if sheetsage2:
@@ -130,26 +133,88 @@ def _engine_at(tmp_path, monkeypatch, sheetsage2=True, stock=True, rs_ftw=False)
     return home, engine
 
 
-@pytest.mark.parametrize("sheetsage2,stock,rs_ftw,status", [
-    (True, True, False, "supported"),
-    (True, False, True, "supported"),           # an RS-FTW package alone is a YuE2 package for the cover too
-    (False, True, False, "unsupported"),        # yue2.cpp reports no transcriber here either: nothing runs it
-    (True, False, False, "unsupported"),
-], ids=["both packages", "sheetsage2 and rs-ftw", "no SheetSage2 package", "no YuE2 package"])
-def test_the_cover_is_offered_when_audio_cpp_can_run_it_and_yue2_cpp_cannot_transcribe(
-        tmp_path, monkeypatch, sheetsage2, stock, rs_ftw, status):
+def _yue2_cpp(kind):
+    """yue2.cpp as a stand-in: not installed, installed with its transcriber, or installed without it (the engine's
+    own refusal names a folder on this machine)."""
+    state = "not_installed" if kind == "absent" else "stopped"
+    problem = None if kind != "no transcriber" else (
+        "the SheetSage2 transcriber is missing in C:\\Users\\<user>\\models (looked for sheetsage2.gguf)")
+    return SimpleNamespace(status=lambda: EngineStatus(state=state, reason=f"yue2.cpp {state}", supervised=True),
+                           transcriber_problem=lambda: problem)
+
+
+def _caps_with(engine, cpp):
+    stopped = lambda: EngineStatus(state="stopped", reason="ok", supervised=True)  # noqa: E731
+    return MusicCapabilities(engines={js.ENGINE_YUE2: _yue2_cpp(cpp), js.ENGINE_ACESTEP: stopped, ac.KEY: engine},
+                             ffmpeg_probe=lambda: True)
+
+
+TABLE = list(itertools.product(("absent", "no transcriber", "with transcriber"), (True, False), (True, False),
+                               (True, False)))
+
+
+@pytest.mark.parametrize("cpp,sheetsage2,stock,rs_ftw", TABLE,
+                         ids=[f"cpp {c}, sheet {int(a)}, 3b {int(b)}, rs {int(d)}" for c, a, b, d in TABLE])
+def test_one_rule_decides_a_cover_at_the_door_in_check_params_and_in_the_runner(
+        tmp_path, monkeypatch, cpp, sheetsage2, stock, rs_ftw):
     _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2, stock, rs_ftw)
-    caps = _caps(engine)
-    got = caps.song_engine_status(js.COVER, js.ENGINE_YUE2, needs_audio=True)
-    assert got["status"] == status, got
-    if status == "unsupported":
-        assert "yue2.cpp cover" in got["reason"]
+    caps = _caps_with(engine, cpp)
+    for backbone, on_audio in ((STOCK, sheetsage2 and stock), (V2, sheetsage2 and rs_ftw)):
+        params = {"engine": "yue2", "backbone": backbone}
+        # A stock cover is also supported by yue2.cpp alone when it can transcribe; an RS-FTW one never is.
+        expected = on_audio or (backbone == STOCK and cpp == "with transcriber")
+        got = caps.song_engine_status(js.COVER, js.ENGINE_YUE2, needs_audio=True, params=params)
+        assert (got["status"] == "supported") is expected, (backbone, got)
+        assert (caps.unsupported_reason(js.COVER, params) is None) is expected
+        if expected:
+            caps.check_params(js.COVER, params)
+        else:
+            with pytest.raises(js.ParamsError) as err:
+                caps.check_params(js.COVER, params)
+            assert err.value.field == "backbone"
+            for text in (err.value.message, got["reason"]):
+                assert "C:\\" not in text and str(tmp_path) not in text and tmp_path.name not in text
+        # The runner agrees on where a supported cover runs: audio.cpp exactly when audio.cpp can run both steps.
+        if backbone == STOCK:
+            assert yue2_on_audiocpp(js.COVER, params, engine) is bool(on_audio)
+        elif expected:
+            assert yue2_on_audiocpp(js.COVER, params, engine) is True
+
+
+@pytest.mark.parametrize("cpp,sheetsage2,stock,rs_ftw,backbone,words", [
+    ("absent", False, True, False, STOCK, ["SheetSage2"]),          # the old transcriber files do not make it supported
+    ("absent", True, False, True, STOCK, ["3B"]),                   # SheetSage2 and RS-FTW are not a 3B package
+    ("absent", False, False, True, V2, ["SheetSage2"]),
+    ("no transcriber", False, True, False, STOCK, ["SheetSage2", "transcriber"]),
+    ("with transcriber", False, True, False, V2, ["SheetSage2"]),   # yue2.cpp cannot sing an RS-FTW backbone
+], ids=["no yue2.cpp, no SheetSage2", "RS-FTW package is no 3B", "rs-ftw cover without SheetSage2",
+        "yue2.cpp lacks the transcriber", "rs-ftw refused though yue2.cpp is here"])
+def test_the_refusal_names_what_is_missing_and_no_folder_of_this_machine(
+        tmp_path, monkeypatch, cpp, sheetsage2, stock, rs_ftw, backbone, words):
+    _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2, stock, rs_ftw)
+    reason = _caps_with(engine, cpp).unsupported_reason(js.COVER, {"engine": "yue2", "backbone": backbone})
+    assert reason and all(w in reason for w in words), reason
+    assert "C:\\" not in reason and "someone" not in reason and tmp_path.name not in reason
+
+
+def test_a_cover_with_an_adapter_needs_yue2_cpp_whatever_audio_cpp_has(tmp_path, monkeypatch):
+    _home, engine = _engine_at(tmp_path, monkeypatch)
+    params = {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "voice"}]}
+    assert _caps_with(engine, "absent").unsupported_reason(js.COVER, params)
+    assert _caps_with(engine, "with transcriber").unsupported_reason(js.COVER, params) is None
+
+
+def test_the_report_judges_the_cover_for_the_stock_backbone_the_form_sends(tmp_path, monkeypatch):
+    _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2=True, stock=False, rs_ftw=True)
+    st = _caps_with(engine, "absent").song_engine_status(js.COVER, js.ENGINE_YUE2, needs_audio=True)
+    assert st["status"] == "unsupported" and "3B" in st["reason"]      # an RS-FTW package alone does not enable Create
 
 
 # -- the run -----------------------------------------------------------------------------------
 
 
-async def _cover_run(tmp_path, monkeypatch, cot="melody", vocal_only=False, seconds=SOURCE_S):
+async def _cover_run(tmp_path, monkeypatch, cot="melody", vocal_only=False, seconds=SOURCE_S, pinned=True,
+                     progress=None):
     """One cover job on a stock backbone with both packages here; returns what a test reads afterwards."""
     from dpc_client_core.music.identity import MediaTools
     from dpc_client_core.music.library import MusicLibrary
@@ -157,7 +222,7 @@ async def _cover_run(tmp_path, monkeypatch, cot="melody", vocal_only=False, seco
     fake_env(monkeypatch, rec, "yue2,sheetsage2")
     monkeypatch.setattr(mp_prov, "_DEVICE_CACHE", {"gpu": "Test GPU", "driver": "580.0", "source": "test"})
     without_tools(monkeypatch)
-    home, engine = _engine_at(tmp_path, monkeypatch)
+    home, engine = _engine_at(tmp_path, monkeypatch, pinned=pinned)
     svc = Service(home)
     store = MusicJobStore(home, capabilities=_caps(engine))
     store.open()
@@ -165,6 +230,13 @@ async def _cover_run(tmp_path, monkeypatch, cot="melody", vocal_only=False, seco
     await library.open()
     runner = _runner(store, engine, svc, home)
     runner._decode_control = fake_decoder
+    if progress is not None:
+        real = runner._progress
+
+        async def seen(job_id, value, *a, **k):
+            progress.append(value)
+            return await real(job_id, value, *a, **k)
+        runner._progress = seen
 
     async def the_library():
         return library
@@ -182,10 +254,13 @@ async def _cover_run(tmp_path, monkeypatch, cot="melody", vocal_only=False, seco
         with stubs[0], stubs[1]:
             await runner.run_job(job["id"])
         done = store.get_job(job["id"])
+        if not pinned:
+            return SimpleNamespace(rec=rec, job=done, runs=_recorded(rec, "tasks-run"), starts=starts(rec))
         assert done["state"] == js.REVIEW, done.get("state_reason")
         take = store.list_takes(job["id"])[0]
+        lineage = library.get_entry(take["library_track_id"])["source"]["lineage"]
         return SimpleNamespace(rec=rec, store=store, job=done, take=take, runs=_recorded(rec, "tasks-run"),
-                               side=sidecar_of(take), job_id=job["id"])
+                               side=sidecar_of(take), job_id=job["id"], lineage=lineage)
     finally:
         await engine.shutdown()
         await library.stop()
@@ -245,3 +320,93 @@ async def test_vocal_only_sends_the_score_with_the_instrument_voice_silenced(tmp
     stored = json.loads(vocal.store.read_payload(vocal.job_id, "transcribe.result.json"))["abc"]
     assert stored == whole
     assert vocal.side["song"]["score_sent_sha256"] == mp_prov.text_sha256(sent) != vocal.side["song"]["score_abc_sha256"]
+
+
+@pytest.mark.asyncio
+async def test_the_library_lineage_names_audio_cpp_as_the_take_and_the_record_do(tmp_path, monkeypatch):
+    got = await _cover_run(tmp_path, monkeypatch)
+    assert got.lineage["engine"] == got.take["engine"] == got.side["engine"] == "audio.cpp"
+    assert got.lineage["relation"] == "cover of"
+
+
+def _dress(engine_id=None):
+    params = {"engine": "yue2", "source_track_id": "trk_1", "source_title": "t", "caption": "x"}
+    return similar.SongDress(js.COVER, params, {}, {}, engine_id=engine_id)
+
+
+def test_a_yue2_cpp_song_keeps_yue2_cpp_in_its_lineage_and_an_audio_cpp_song_names_audio_cpp():
+    assert _dress().lineage(1)["engine"] == "yue2.cpp"
+    assert _dress("audio.cpp").lineage(1)["engine"] == "audio.cpp"
+    acestep = _dress()
+    acestep.params = {**acestep.params, "engine": "acestep"}
+    assert acestep.lineage(1)["engine"] == "acestep.cpp"
+
+
+@pytest.mark.parametrize("song,score,expected", [
+    (4852, 4306, 4852), (4306, 4852, 4852), (4306, 4306, 4306),
+    (None, 4306, None), (4852, None, None), (None, None, None),
+], ids=["song larger", "score larger", "equal", "song unmeasured", "score unmeasured", "both unmeasured"])
+def test_a_covers_lease_is_the_larger_figure_only_when_both_are_known(song, score, expected):
+    assert similar.cover_lease_vram(song, score) == expected
+
+
+def test_sheetsage2_carries_the_figure_measured_on_2026_12_19():
+    chosen = ac.SHEETSAGE2_PRECISIONS[ac.SHEETSAGE2_PRECISION]
+    assert chosen.vram_mib == 4306 and "attention_tile_rows 1024" in chosen.vram_note and "5:17" in chosen.vram_note
+    assert similar.cover_lease_vram(ac.YUE2_PRECISIONS[STOCK]["q8_0"].vram_mib, chosen.vram_mib) == 4852
+    assert similar.cover_lease_vram(ac.YUE2_PRECISIONS[V2]["bf16"].vram_mib, chosen.vram_mib) is None
+
+
+class _Runner:
+    async def _check(self, job_id):
+        return None
+
+    async def _engine_call(self, job_id, engine, call):
+        return await call
+
+    engine_job_timeout_s = 600.0
+
+
+class _Engine:
+    def __init__(self, payload):
+        self.payload = payload
+
+    async def run_task(self, *_a, **_k):
+        return {"artifacts": [{"id": "semantic", "payload": "WzFd"}, {"id": "score", "payload": self.payload}]}
+
+
+ABC = "X:1\nT:night\nM:4/4\nK:C\n|CDEF|\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [ABC, "  " + ABC, None], ids=["plain", "indented", "base64"])
+async def test_the_score_is_read_as_plain_abc_or_as_audio_cpps_base64(payload):
+    import base64
+    payload = payload or base64.b64encode(ABC.encode()).decode()
+    for sent in (payload, "data:text/vnd.abc;base64," + base64.b64encode(ABC.encode()).decode()):
+        raw = await similar._score_on_audiocpp(_Runner(), "job_1", _Engine(sent), None, 6.0)
+        doc = json.loads(raw)
+        assert doc["engine"] == "audio.cpp" and doc["abc"].strip() == ABC.strip()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", ["", "   ", None, "%%%not base64%%%"], ids=["empty", "blank", "none", "garbage"])
+async def test_a_score_that_is_neither_abc_nor_base64_is_a_failure(payload):
+    from dpc_client_core.music.runner import _JobFailure
+    with pytest.raises(_JobFailure):
+        await similar._score_on_audiocpp(_Runner(), "job_1", _Engine(payload), None, 6.0)
+
+
+@pytest.mark.asyncio
+async def test_a_bad_yue2_package_fails_the_cover_before_the_score_run(tmp_path, monkeypatch):
+    got = await _cover_run(tmp_path, monkeypatch, pinned=False)
+    assert got.job["state"] == js.FAILED, got.job.get("state_reason")
+    assert got.runs == [] and got.starts == []          # no server start, no SheetSage2 run
+    assert "YuE2" in got.job["state_reason"] and str(tmp_path) not in got.job["state_reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_covers_progress_only_goes_forward(tmp_path, monkeypatch):
+    seen = []
+    await _cover_run(tmp_path, monkeypatch, progress=seen)
+    assert seen and all(b >= a for a, b in zip(seen, seen[1:])), seen

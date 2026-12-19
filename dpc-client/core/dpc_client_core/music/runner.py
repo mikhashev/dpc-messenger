@@ -1781,14 +1781,14 @@ class MusicJobRunner:
     # -- YuE2 on audio.cpp: one /v1/tasks/run per variant -------------------------------------
 
     async def _produce_yue2_on_audiocpp(self, job_id: str, params: Mapping[str, Any], seed: int, engine: Any,
-                                        precision: Optional[Any] = None) -> None:
+                                        precision: Optional[Any] = None, progress_from: float = 0.05) -> None:
         """Start the server with the job's YuE2 package registered at the precision the job captured (`precision`,
         else read now), once its sha256 matches the pin, run each variant's stored body (the first run loads the
         package) and store its WAV as a take, with the score and the codes the run gave back."""
         from .capabilities import yue2_audiocpp_model_entry
         backbone = params["backbone"]
         variants = int(params["variants"])
-        await self._progress(job_id, 0.05)
+        await self._progress(job_id, progress_from)     # a cover's score is done by then: progress never goes back
         await self._check(job_id)
         precision = precision or engine.yue2_precision(backbone)
         if precision is None:

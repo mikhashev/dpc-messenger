@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import re
 import shutil
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
@@ -194,6 +195,15 @@ SONG_WORDS = {
                        "here (the same steps)",
 }
 # What a yue2 cover's refusal offers instead (Mike 2026-11-26: acestep.cpp cover is the fallback).
+_PATH_LIKE = re.compile(r"[A-Za-z]:[\\/]|(?:^|[\s(])/[\w.~-]+/")
+
+
+def _without_path(reason: str) -> str:
+    """An engine's own refusal as the capability report may carry it: one that names a folder on this machine says
+    only that the transcriber is missing (the report reaches peers)."""
+    return "its SheetSage2 transcriber is missing" if _PATH_LIKE.search(reason) else reason
+
+
 COVER_FALLBACK_WORDS = "a cover on acestep.cpp runs without it and needs no lyrics (engine acestep)"
 AUDIO_REFERENCE_WORDS = ("; the source's audio goes as acestep.cpp's ref_audio, a timbre reference (whether it steers "
                          "the style beyond timbre is not verified)")
@@ -577,8 +587,12 @@ class MusicCapabilities:
     # -- song jobs from a source track (music/similar.py) ---------------------------------------
 
     def _yue2_transcriber_problem(self) -> Optional[str]:
-        """Why yue2.cpp cannot transcribe a source to a score (`--transcriber`), or None. A stand-in
-        engine that does not say (a single test probe) cannot."""
+        """Why yue2.cpp cannot transcribe a source to a score (`--transcriber`), or None: the binary is not available
+        here, or its SheetSage2 transcriber is missing. A stand-in engine that does not say (a single test probe)
+        cannot."""
+        own = self._safe(self._probe_of(js.ENGINE_YUE2), js.ENGINE_YUE2)
+        if not own.available:
+            return f"yue2.cpp is not available here ({own.state})"
         engine = self._engines.get(js.ENGINE_YUE2)
         ask = getattr(engine, "transcriber_problem", None)
         if not callable(ask):
@@ -588,20 +602,40 @@ class MusicCapabilities:
         except Exception as exc:
             return f"checking the SheetSage2 transcriber failed: {exc}"
 
-    def _cover_on_audiocpp_ready(self) -> bool:
-        """Whether a YuE2 cover can run on audio.cpp here: its SheetSage2 package for the score and a YuE2 package
-        for the song (`runner.yue2_on_audiocpp`), so yue2.cpp's own transcriber is not needed."""
-        sheet = getattr(self._engines.get(AUDIOCPP_KEY), "sheetsage2_problem", None)
+    def _cover_on_audiocpp_problem(self, backbone: str, adapters: bool = False) -> Optional[str]:
+        """Why a YuE2 cover with `backbone` cannot run on audio.cpp (`runner.yue2_on_audiocpp`: the server, SheetSage2's
+        package for the score, that backbone's package, and no adapter), or None. No path: the report reaches peers."""
+        engine = self._engines.get(AUDIOCPP_KEY)
+        if engine is None:
+            return "audio.cpp is not set up in this DPC"
+        sheet = getattr(engine, "sheetsage2_problem", None)
         if not callable(sheet):
-            return False
+            return "audio.cpp does not report its SheetSage2 package"
         try:
-            if sheet() is not None:
-                return False
+            problem = sheet()
         except Exception:
             logger.warning("music: asking audio.cpp whether SheetSage2 is here failed", exc_info=True)
-            return False
-        return any(info.get("present") for info in {**self._yue2_audiocpp_backbones(),
-                                                    **self._yue2_audiocpp_backbones(js.YUE2_STOCK)}.values())
+            return "asking audio.cpp whether SheetSage2 is here failed"
+        if problem:
+            return f"a cover on audio.cpp needs SheetSage2 for the score: {problem}"
+        if adapters:
+            return "audio.cpp takes no adapter"
+        info = self._yue2_audiocpp_backbones(backbone).get(backbone)
+        if not info or not info.get("present"):
+            return str((info or {}).get("reason") or f"audio.cpp has no YuE2 package for backbone {backbone}")
+        return None
+
+    def _cover_problem(self, backbone: str = js.YUE2_STOCK, adapters: bool = False) -> Optional[str]:
+        """The one rule for a YuE2 cover with `backbone`, or None when it is supported: audio.cpp runs it
+        (`_cover_on_audiocpp_problem`), or it is `stock` and yue2.cpp can (its binary and its transcriber). Else what
+        is missing; the door, `check_params` and the form all say it from here."""
+        audio = self._cover_on_audiocpp_problem(backbone, adapters)
+        if backbone != js.YUE2_STOCK:
+            return audio        # only audio.cpp runs an RS-FTW backbone
+        cpp = self._yue2_transcriber_problem()
+        if audio is None or cpp is None:
+            return None
+        return f"{audio}; yue2.cpp: {_without_path(cpp)}"
 
     def _yue2_tokenizer_problem(self) -> Optional[str]:
         """Why yue2.cpp cannot read a source's codes (`--tokenizer`), or None. A stand-in engine that does not say
@@ -628,8 +662,10 @@ class MusicCapabilities:
                 "alias": st.get("alias"), "reason": str(st.get("reason") or "")}
 
     def song_engine_status(self, job_type: str, key: str, *, needs_audio: bool,
-                           statuses: Optional[Mapping[str, EngineStatus]] = None) -> Dict[str, str]:
-        """`{status, reason}` of one song job type on one engine (`job_schemas.SONG_ENGINES`)."""
+                           statuses: Optional[Mapping[str, EngineStatus]] = None,
+                           params: Optional[Mapping[str, Any]] = None) -> Dict[str, str]:
+        """`{status, reason}` of one song job type on one engine (`job_schemas.SONG_ENGINES`); a YuE2 cover with
+        `params` is judged for the backbone they name."""
         engine = (statuses or {}).get(key) or self.engine_status(key)
         same_style_yue2 = job_type == js.GENERATE_SIMILAR and key == js.ENGINE_YUE2
         needs_audio = needs_audio or same_style_yue2       # it always reads the source's codes
@@ -639,8 +675,10 @@ class MusicCapabilities:
             return {"status": UNSUPPORTED, "reason": "ffmpeg is not on PATH; the source is decoded with it for the "
                                                      "engine (install ffmpeg)"}
         if job_type == js.COVER and key == js.ENGINE_YUE2:
-            problem = self._yue2_transcriber_problem()
-            if problem and not self._cover_on_audiocpp_ready():
+            # The form sends the stock backbone, so a report without params judges that one.
+            problem = self._cover_problem((params or {}).get("backbone") or js.YUE2_STOCK,
+                                          bool((params or {}).get("adapters")))
+            if problem:
                 return {"status": UNSUPPORTED, "reason": f"yue2.cpp cover: {problem}; {COVER_FALLBACK_WORDS}"}
         if same_style_yue2:
             problem = self._yue2_tokenizer_problem()
@@ -663,7 +701,7 @@ class MusicCapabilities:
         needs_audio = job_type == js.COVER or bool(params and params.get("reference") == "audio")
         reasons = []
         for key in keys:
-            st = self.song_engine_status(job_type, key, needs_audio=needs_audio, statuses=statuses)
+            st = self.song_engine_status(job_type, key, needs_audio=needs_audio, statuses=statuses, params=params)
             if st["status"] == SUPPORTED:
                 return st
             reasons.append(st["reason"])
@@ -851,9 +889,17 @@ class MusicCapabilities:
 
     def check_params(self, job_type: str, params: Mapping[str, Any]) -> None:
         """Raise `job_schemas.ParamsError` when normalized `generate_from_text` params name a
-        YuE2 backbone whose file is missing or an adapter the adapters folder does not hold.
+        YuE2 backbone whose file is missing or an adapter the adapters folder does not hold, or a YuE2 `cover`
+        names a backbone nothing here can sing it on (`_cover_problem`).
         Without a supervisor that reports them (a test stand-in), or while the engine is not
         installed, nothing is checked."""
+        if job_type == js.COVER and js.engine_of(params) == js.ENGINE_YUE2:
+            # A cover names the backbone it sings on; the same rule as the door (`_cover_problem`).
+            problem = self._cover_problem(params.get("backbone") or js.YUE2_STOCK, bool(params.get("adapters")))
+            if problem:
+                raise js.ParamsError("backbone", f"a cover on backbone {params.get('backbone') or js.YUE2_STOCK!r} "
+                                                 f"cannot run here: {problem}")
+            return
         if job_type != js.GENERATE_FROM_TEXT or js.engine_of(params) != js.ENGINE_YUE2:
             return
         if not self.engine_status(js.ENGINE_YUE2).available:

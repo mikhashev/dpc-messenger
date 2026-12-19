@@ -98,8 +98,8 @@ class TestThePackagesTable:
         assert row["download_name"] == KEY and row["install_key"] == "sheetsage2"
         assert row["licence"]["key"] == "cc-by-nc-4.0"
         [p] = row["precisions"]
-        assert (p["precision"], p["label"], p["size_bytes"], p["vram_mib"]) == ("orig", "ORIG", SIZE, None)
-        assert p["vram_note"] == "unmeasured"
+        assert (p["precision"], p["label"], p["size_bytes"], p["vram_mib"]) == ("orig", "ORIG", SIZE, 4306)
+        assert "5:17" in p["vram_note"] and "attention_tile_rows 1024" in p["vram_note"]
 
     def test_the_others_keep_their_rows_and_their_settings(self, tmp_path):
         _, engine = _engine(tmp_path)
@@ -188,6 +188,13 @@ class TestTheDownloadService:
         assert mmf.AUDIOCPP_SHEETSAGE2_MODELS.display_name_of({"precision": "q8_0"}) == "SheetSage2 for audio.cpp"
         # the neighbours still name theirs
         assert mmf.AUDIOCPP_ACE_MUSIC_MODELS.display_name_of({"precision": "f16"}) == "ACE Music V1 Flash (F16) for audio.cpp"
+
+    def test_the_purpose_offers_no_other_precision_when_there_is_only_one(self):
+        purpose = mmf.AUDIOCPP_SHEETSAGE2_MODELS.purpose_of()
+        assert "peak VRAM" in purpose and "another precision" not in purpose
+        # the neighbour with several precisions still points at the engine settings
+        assert "another precision in the engine settings" in mmf.AUDIOCPP_ACE_MUSIC_MODELS.purpose_of(
+            {"precision": "f16"})
 
     @pytest.mark.asyncio
     async def test_the_offer_carries_name_licence_size_and_source(self, host):

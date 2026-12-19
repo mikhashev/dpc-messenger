@@ -219,8 +219,9 @@ holding backbone, VAE, tokenizer and configuration, pinned at Q8_0 and BF16 from
 is one `POST /v1/tasks/run` per variant with yue2.cpp's 32 midpoint steps (the same ODE step count yue2.cpp calls
 `steps`; audio.cpp's own default is 8), the cap as `semantic_max_tokens` and `export_semantic` on; the score and
 the codes the run gives back go into the record, so the take keeps a genome (its codes, under audio.cpp's engine
-id). `[music] audiocpp_yue2_precision` (`q8_0` default) chooses for every YuE2 package. A cover, same style, an
-adapter and another node's call are refused for RS-FTW with the reason; while yue2.cpp is missing, YuE2 is offered
+id). `[music] audiocpp_yue2_precision` (`q8_0` default) chooses for every YuE2 package. Same style, an
+adapter and another node's call are refused for RS-FTW with the reason (a cover is let through since the third
+slice below); while yue2.cpp is missing, YuE2 is offered
 on audio.cpp for these backbones. Measured on the local build on 2026-12-18 (RS-FTW v2 Q8_0, two 60 s songs, cot
 full, 32 steps): 21.0 and 20.2 s each, peak VRAM 5928 and 6488 MiB. Next slices: the 3B package (a folder of
 model, VAE and four configuration files), then cover, the adapters, same style and the peer call.
@@ -230,8 +231,19 @@ It is the folder `Yue2-3B-GGUF` with the main GGUF at the chosen precision (Q8_0
 sidecars, all pinned at `a27951ca` (CC BY-NC 4.0); the server registers the folder and loads the files by the
 session options `yue2.model_gguf` and `yue2.vae_gguf`. A `stock` job runs on audio.cpp when the package is here and
 the job is from text or from lyrics with no adapter, decided once at the start of its run; anything else (a voice or
-the instrumental adapter, a cover, same style) stays on yue2.cpp until its own slice. Download
+the instrumental adapter, same style) stays on yue2.cpp; a cover moved in the third slice. Download
 `audiocpp-yue2-stock-models`.
+
+YuE2, third slice (Mike's call, team chat 783 and 791, 2026-12-19): a YuE2 cover runs on audio.cpp. SheetSage2 (a
+`midi`-task package, `SheetSage2-GGUF`, CC BY-NC 4.0) makes the source's ABC score on the same server, from the
+levelled mono source at 48 kHz (`POST /v1/tasks/run`; its peak VRAM was 4306 MiB for a 5:17 source, alone on an
+empty card, with `sheetsage2.attention_tile_rows` 1024); YuE2 then sings from that score (`options.abc`, a token
+floor at the source's own frame count and a cap as yue2.cpp's request gives), under the job's one lease and one start
+of the server. One rule decides, for the backbone the job names, at the door, in `check_params`, in the runner and
+in the form: a cover is supported when audio.cpp has the server, SheetSage2 and that backbone's package (no
+adapter), or when it is `stock` and yue2.cpp can transcribe; the refusal names what is missing, without a path. An
+RS-FTW cover therefore needs SheetSage2. The lease's figure is the larger of the two models' only when both are
+measured, else unknown.
 
 Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
 (this ADR), DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,

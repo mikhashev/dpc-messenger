@@ -328,6 +328,8 @@ export interface MusicCapabilities {
     /** What each rule would choose now (core `MusicCapabilities.engine_choice_rules`). */
     engine_choice_rules?: Record<string, Omit<EngineChoice, 'at' | 'fell_back'> | null>;
     job_types?: Record<string, { status: string; reason: string }>;
+    /** The cover's status per engine, for the backbone the form sends (core `MusicCapabilities._cover_problem`). */
+    features?: { cover?: { cover_engines?: Record<string, { status: string; reason?: string }> } };
     /** Each comment / edit action's `{status, reason}` (SPEC §7 `actions`). */
     actions?: Record<string, { status: string; reason: string }>;
     limits?: { generate_from_text?: Partial<FromTextLimits> & Record<string, any>; edit?: Record<string, any> };
@@ -840,6 +842,11 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
     if (runsOnAudioCpp(backbone)) return 'Runs on audio.cpp.';
     if (backbone !== 'stock') return 'Runs on yue2.cpp.';
     if (stockOnAudioCpp(caps, backbone, voice, instrumental, jobType)) return 'Runs on audio.cpp.';
+    if (jobType === 'cover') {
+        // One rule with the door (core `_cover_problem`): yue2.cpp is named only while the report says it can run it.
+        const door = caps?.features?.cover?.cover_engines?.yue2;
+        if (door && door.status !== 'supported') return door.reason || 'A cover cannot run here.';
+    }
     const onAudioCpp = caps?.engines?.yue2?.backbones?.stock?.audiocpp;
     if (!onAudioCpp) return 'Runs on yue2.cpp.';
     if (jobType === 'cover') {

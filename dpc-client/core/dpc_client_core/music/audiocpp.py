@@ -243,7 +243,10 @@ SHEETSAGE2_NAME = "SheetSage2"
 SHEETSAGE2_INPUT_RATE = 48000   # the rate its run takes the source at (measured on the live server, 2026-12-19)
 SHEETSAGE2_PRECISION = "orig"
 SHEETSAGE2_PRECISIONS: Dict[str, PackagePrecision] = {
-    SHEETSAGE2_PRECISION: PackagePrecision(SHEETSAGE2_PRECISION, Path("SheetSage2-GGUF") / "sheetsage2-orig.gguf"),
+    SHEETSAGE2_PRECISION: PackagePrecision(
+        SHEETSAGE2_PRECISION, Path("SheetSage2-GGUF") / "sheetsage2-orig.gguf", 4306,
+        "a 5:17 source, measured alone on an empty card on 2026-12-19, with session option "
+        "sheetsage2.attention_tile_rows 1024"),
 }
 SHEETSAGE2_PACKAGE = SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION].package
 SHEETSAGE2_SESSION_OPTIONS: Tuple[Tuple[str, str], ...] = (("sheetsage2.attention_tile_rows", "1024"),)
