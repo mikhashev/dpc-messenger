@@ -1267,17 +1267,17 @@ class MusicLibrary:
         music_keys = keys(self.root)
         for candidate in (chosen, real):
             if candidate.parent == candidate or str(candidate) == candidate.anchor:
-                raise MusicLibraryError("protected_folder", f"a filesystem root cannot be watched: {chosen}. {_PICK_INSIDE}")
+                raise MusicLibraryError("protected_folder", f"A filesystem root cannot be watched: {chosen}. {_PICK_INSIDE}")
             key = path_key(str(candidate))
             if key in home_keys:
-                raise MusicLibraryError("protected_folder", f"the home folder itself cannot be watched: {chosen}. {_PICK_INSIDE}")
+                raise MusicLibraryError("protected_folder", f"The home folder itself cannot be watched: {chosen}. {_PICK_INSIDE}")
             if any(_is_inside(key, m) for m in music_keys):
                 continue  # the DPC home's own music/ subtree is allowed
             if any(_is_inside(key, d) for d in dpc_keys):
-                raise MusicLibraryError("protected_folder", f"inside the DPC home, which cannot be watched: {chosen}. "
+                raise MusicLibraryError("protected_folder", f"This folder is inside the DPC home, which cannot be watched: {chosen}. "
                                        f"{self._where_instead()}")
             if any(_is_inside(d, key) for d in dpc_keys):
-                raise MusicLibraryError("protected_folder", f"contains the DPC home, which cannot be watched: {chosen}. "
+                raise MusicLibraryError("protected_folder", f"This folder contains the DPC home, which cannot be watched: {chosen}. "
                                        f"{_PICK_INSIDE}")
 
     async def add_folder(self, path: str, *, watch: bool = True, scan: bool = True) -> dict:

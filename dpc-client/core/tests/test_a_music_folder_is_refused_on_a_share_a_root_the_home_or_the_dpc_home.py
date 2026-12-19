@@ -162,3 +162,10 @@ async def test_each_refusal_says_where_the_files_can_go(tmp_path, monkeypatch):
     for msg in (around, root, user_home):
         assert "Pick the folder that holds the music" in msg, msg
     assert "Copy the files to a folder on a local drive" in unc
+    # Each reads as a sentence of its own: the player's banner shows it as it is (Mike, team chat 800, 2026-12-19,
+    # saw «inside the DPC home, which…» with no subject).
+    assert inside.startswith("This folder is inside the DPC home"), inside
+    assert dpc_itself.startswith("This folder is inside the DPC home"), dpc_itself
+    assert around.startswith("This folder contains the DPC home"), around
+    assert root.startswith("A filesystem root cannot be watched"), root
+    assert user_home.startswith("The home folder itself cannot be watched"), user_home
