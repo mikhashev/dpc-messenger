@@ -967,7 +967,13 @@ def _lyrics_against_score(params: Mapping[str, Any], abc: str, *,
             "blocks": cs.counts_of(match["blocks"]), "sections_added": len(match["filled"]),
             "sections_copied": sum(1 for f in match["filled"] if f.get("copied_from") is not None),
             "by": "Match sections, after Ruach Studio's approach, reimplemented in DPC"}
-    return (None if match["unchanged"] else match["lyrics"]), said
+    # "unchanged" is measured against what was matched: the pre-tagged lines when the lyrics had no tags. Those tags
+    # are the point (the score's verse and chorus on the lyrics), so they are sent even when nothing else moved; only
+    # lyrics that came tagged and stayed so go as they are. Until 2026-12-19 a cover whose every block landed in its
+    # section sent the untagged lines, and YuE2 had no chorus to sing (Mike, team chat 817).
+    if match["unchanged"]:
+        return (match["lyrics"] if tagged is not None else None), said
+    return match["lyrics"], said
 
 
 def cover_context(params: Mapping[str, Any], source_s: float, style: Optional[str], lyrics: Optional[str],

@@ -383,3 +383,31 @@ async def test_the_runner_sweeps_stale_song_job_temp_files_when_it_starts(tmp_pa
                 break
             await __import__("asyncio").sleep(0.02)
         assert not (stale / similar.SOURCE_PART).exists()
+
+
+# Mike, team chat 817, 2026-12-19: a cover "does not know where the chorus is". When every block of untagged lyrics
+# landed in its own section, Match sections reported "unchanged" against the pre-tagged lines and the cover sent the
+# lyrics without their tags.
+_NO_INTRO_ABC = "\n".join([
+    "X:1", "T:", "M:4/4", "L:1/16", "Q:1/4=120",
+    'V: Vocal clef=treble name="Vocal Melody" snm="Vocal"', 'V: Ins clef=treble name="Ins Melody" snm="Inst."',
+    "K:C",
+    "% verse", "V: Vocal", '"C"C4D4E4F4|"G"G4A4B4c4|', "V: Ins", "Z2|",
+    "% chorus", "V: Vocal", '"F"c4B4A4G4|"C"F4E4D4C4|', "V: Ins", "Z2|", ""])
+
+
+def test_untagged_lyrics_that_fill_every_section_are_sent_with_the_scores_tags():
+    from dpc_client_core.music import similar
+    lyrics, said = similar._lyrics_against_score(
+        {"lyrics": UNTAGGED, "lyrics_times": [0.1, 2.0, 4.1, 6.0]}, _NO_INTRO_ABC)
+    assert said["pre_tagged"] is True and said["status"] == "unchanged"
+    assert lyrics is not None and "[Verse]" in lyrics and "[Chorus]" in lyrics, lyrics
+    assert lyrics.index("neon in the rain") < lyrics.index("[Chorus]") < lyrics.index("we never stop")
+
+
+def test_lyrics_that_came_tagged_and_fit_are_still_sent_as_they_are():
+    from dpc_client_core.music import similar
+    tagged = ["[Verse]", "night drive, city lights", "neon in the rain", "", "[Chorus]", "we never stop", "we never stop"]
+    lyrics, said = similar._lyrics_against_score(
+        {"lyrics": tagged, "lyrics_times": [None, 0.1, 2.0, None, None, 4.1, 6.0]}, _NO_INTRO_ABC)
+    assert said["pre_tagged"] is False and lyrics is None, (said, lyrics)
