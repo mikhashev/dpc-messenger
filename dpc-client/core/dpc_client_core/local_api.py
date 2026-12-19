@@ -268,6 +268,7 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "download_model",
     "decline_model_download",
     "reset_model_download_decline",
+    "cancel_model_download",
     "get_model_download_status",
     "get_voice_transcription_config",
     "save_voice_transcription_config",

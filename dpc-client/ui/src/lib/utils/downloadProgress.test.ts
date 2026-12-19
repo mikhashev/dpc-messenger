@@ -225,7 +225,7 @@ describe('the dialog and the notice', () => {
     });
 
     it('while it downloads, Hide in words; Esc and a click outside hide it too', () => {
-        expect(dialog).toMatch(/\{#if downloading\}\s*<button class="btn-download" on:click=\{handleClose\}>Hide<\/button>/);
+        expect(dialog).toMatch(/\{#if downloading\}\s*(?:\{#if cancellable\}[^]*?\{\/if\}\s*)?<button class="btn-download" on:click=\{handleClose\}>Hide<\/button>/);
         expect(dialog).toContain("if (open && event.key === 'Escape') handleClose();");
         expect(dialog).toContain('if (event.target === event.currentTarget) handleClose();');
         expect(dialog).toContain('on:click={onOverlayClick}');

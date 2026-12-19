@@ -17,6 +17,14 @@ export const OFF_BY_EXTRA: Record<string, string> = {
 
 // `shownName`: the download's display_name when the panel knows it; else the model_name is shown.
 export function modelDownloadFailedToast(payload: ModelDownloadFailedEvent, shownName?: string | null): ModelDownloadFailedToast {
+    if (payload.cancelled) {
+        // Not an error: the person asked for it, and the next Download continues from the kept part.
+        return {
+            message: `${shownName || payload.model_name} download cancelled; the next Download continues from what arrived`,
+            type: 'info',
+            command: null,
+        };
+    }
     const off = payload.extra ? OFF_BY_EXTRA[payload.extra] : undefined;
     if (!payload.extra || !payload.command || !off) {
         return {

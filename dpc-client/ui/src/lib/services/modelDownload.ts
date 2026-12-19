@@ -39,6 +39,11 @@ export async function resetModelDownloadDecline(modelName: string, sendCmd: Send
     return sendCmd('reset_model_download_decline', { model_name: modelName });
 }
 
+// Stop a running download that can stop (its .part is kept); the outcome comes as model_download_failed with cancelled.
+export async function cancelModelDownload(modelName: string, sendCmd: SendCommandFn): Promise<any> {
+    return sendCmd('cancel_model_download', { model_name: modelName });
+}
+
 // An optional extra (voice-memory, graph-ner): the dialog follows, or a refusal with the terminal command.
 export async function installOptionalExtra(extra: string, sendCmd: SendCommandFn): Promise<any> {
     return sendCmd('install_optional_extra', { extra });

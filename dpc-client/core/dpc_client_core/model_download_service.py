@@ -50,6 +50,9 @@ PROGRESS_MIN_INTERVAL_S = 0.5
 # those fetched now. Mike's call, team chat 751, with Anti's points in 750.
 PROGRESS_DETAIL_KEYS = ("stage", "host", "attempt", "max_attempts", "file", "file_index", "file_count")
 
+# The error text of a download the person cancelled (`emit_failed(..., cancelled=True)`); the .part is kept.
+CANCELLED_TEXT = "Cancelled by the person"
+
 # A non-Hugging-Face download starts only with this much more free space than the
 # archives plus their unpacked tree, both on the destination's volume (team
 # consensus, 2026-11-01).
@@ -313,6 +316,8 @@ class ModelDownloadService:
         # one of them is refused rather than started beside the first.
         self._in_flight: set = set()
         self._progress_futures: set = set()
+        # One flag per running download whose module can stop (`CANCELLABLE`); the download thread reads it.
+        self._cancel_flags: Dict[str, threading.Event] = {}
         self._clock = time.monotonic  # a test drives the throttle through this
 
     def _allowed_model_names(self) -> set:
@@ -403,10 +408,13 @@ class ModelDownloadService:
             logger.debug("Could not list the files of %s", model_name, exc_info=True)
             return {}
 
-    def _set_status(self, model_name: str, state: str, error: Optional[str] = None) -> None:
+    def _set_status(self, model_name: str, state: str, error: Optional[str] = None,
+                    cancellable: Optional[bool] = None) -> None:
         entry: Dict[str, Any] = {"state": state}
         if error is not None:
             entry["error"] = error
+        if cancellable is not None and state == "downloading":
+            entry["cancellable"] = cancellable
         self._status[model_name] = entry
 
     def _missing_package(self, model_name: str) -> Optional[str]:
@@ -696,7 +704,22 @@ class ModelDownloadService:
             fut.add_done_callback(self._progress_futures.discard)
 
         report.detail = detail  # type: ignore[attr-defined]
+        flag = self._cancel_flags.get(model_name)
+        if flag is not None:
+            report.cancelled = flag.is_set  # type: ignore[attr-defined]
         return report
+
+    async def cancel_download(self, model_name: str) -> Dict[str, Any]:
+        """Ask the running download of `model_name` to stop at its next chunk; the .part stays for the next
+        Download. The outcome arrives as `model_download_failed` with `cancelled: true` when the thread stops.
+        Nothing running, or a download that cannot stop (Hugging Face), says so and does nothing."""
+        flag = self._cancel_flags.get(model_name)
+        if flag is None:
+            running = model_name in self._in_flight
+            reason = "this download cannot be cancelled" if running else "nothing is downloading under that name"
+            return {"status": "success", "cancelled": False, "reason": reason}
+        flag.set()
+        return {"status": "success", "cancelled": True}
 
     async def emit_progress(self, model_name: str, bytes_done: int, total_bytes: Optional[int],
                             detail: Optional[Dict[str, Any]] = None) -> None:
@@ -793,25 +816,35 @@ class ModelDownloadService:
             await self.emit_failed(model_name, error, command=getattr(other, "COMMAND", None))
             return {"status": "error", "error": error}
         logger.info("Download of %s confirmed by the owner, starting", model_name)
-        await self.emit_started(model_name)
+        cancellable = bool(getattr(other, "CANCELLABLE", False))
+        if cancellable:
+            self._cancel_flags[model_name] = threading.Event()
+        await self.emit_started(model_name, cancellable=cancellable)
         try:
             fetch = functools.partial(other.download, self.progress_reporter(model_name))
             result = await asyncio.to_thread(_for_alias, fetch, config)
+        except music_model_fetcher.DownloadCancelled:
+            logger.info("Download of %s cancelled by the person; its .part is kept", model_name)
+            await self.emit_failed(model_name, CANCELLED_TEXT, cancelled=True)
+            return {"status": "success", "cancelled": True, "model_name": model_name}
         except Exception as e:
             logger.error("Download of %s failed: %s", model_name, e, exc_info=True)
             # An optional extra names the terminal command that adds it, for the notice that offers it again.
             await self.emit_failed(model_name, str(e), command=getattr(other, "COMMAND", None))
             return {"status": "error", "error": str(e)}
+        finally:
+            self._cancel_flags.pop(model_name, None)
         if model_name == strata_model_fetcher.DOWNLOAD_NAME:
             await self.emit_completed(model_name, run_config=result)
         else:
             await self.emit_completed(model_name)
         return {"status": "success", "model_name": model_name}
 
-    async def emit_started(self, model_name: str) -> None:
-        self._set_status(model_name, "downloading")
+    async def emit_started(self, model_name: str, cancellable: bool = False) -> None:
+        self._set_status(model_name, "downloading", cancellable=cancellable)
         try:
-            await self.local_api.broadcast_event("model_download_started", {"model_name": model_name})
+            await self.local_api.broadcast_event(
+                "model_download_started", {"model_name": model_name, "cancellable": cancellable})
         except Exception:
             logger.debug("broadcast_event(model_download_started) failed", exc_info=True)
 
@@ -823,13 +856,20 @@ class ModelDownloadService:
             logger.debug("broadcast_event(model_download_completed) failed", exc_info=True)
 
     async def emit_failed(
-        self, model_name: str, error: str, *, extra: Optional[str] = None, command: Optional[str] = None
+        self, model_name: str, error: str, *, extra: Optional[str] = None, command: Optional[str] = None,
+        cancelled: bool = False,
     ) -> None:
         # `extra` and `command` say "nothing failed, an optional extra is not installed":
         # the UI shows a notice with the command instead of the red error. `command` alone is
         # an optional extra's own install that failed: the notice offers it again.
-        self._set_status(model_name, "failed", error=error)
+        # A cancel is no failure: the status goes back to `missing`, so the ask-again notice shows.
+        if cancelled:
+            self._set_status(model_name, "missing")
+        else:
+            self._set_status(model_name, "failed", error=error)
         payload: Dict[str, Any] = {"model_name": model_name, "error": error}
+        if cancelled:
+            payload["cancelled"] = True
         if extra is not None:
             payload["extra"] = extra
         if command is not None:

@@ -599,6 +599,8 @@ export interface DownloadLicence {
 
 export interface ModelDownloadStartedEvent {
     model_name: string;
+    // The download can be stopped (cancel_model_download); false for Hugging Face and other modules.
+    cancellable?: boolean;
 }
 
 export interface ModelDownloadCompletedEvent {
@@ -614,6 +616,8 @@ export interface ModelDownloadFailedEvent {
     extra?: 'voice-memory' | 'graph-ner';
     // Also set alone when an optional extra's own install failed (model_name is the extra).
     command?: string;
+    // The person cancelled it: nothing failed, the .part is kept and the next Download continues from it.
+    cancelled?: boolean;
 }
 
 // At most one per 0.5 s per download (model_download_service.py,
@@ -640,6 +644,8 @@ export type ModelDownloadStatusState = 'cached' | 'missing' | 'downloading' | 'f
 export interface ModelDownloadStatusEntry {
     state: ModelDownloadStatusState;
     error?: string;
+    // While state is 'downloading': whether cancel_model_download can stop it.
+    cancellable?: boolean;
     // Present while state is 'downloading' and a progress report has arrived.
     bytes_done?: number;
     total_bytes?: number | null;

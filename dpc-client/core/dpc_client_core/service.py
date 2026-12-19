@@ -6170,6 +6170,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         re_asked = await self.model_download_service.reset_decline(model_name)
         return {"status": "success", "re_asked": re_asked}
 
+    async def cancel_model_download(self, model_name: str) -> dict:
+        """Stop a running download that can stop; its .part is kept for the next Download."""
+        return await self.model_download_service.cancel_download(model_name)
+
     async def get_model_download_status(self, model_name: str | None = None) -> dict:
         if model_name:
             return {"status": "success", "models": {model_name: self.model_download_service.get_status(model_name)}}

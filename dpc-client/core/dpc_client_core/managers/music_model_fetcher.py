@@ -169,6 +169,15 @@ class DownloadError(RuntimeError):
     """A file did not arrive whole; what is in its .part is kept for the next try."""
 
 
+class DownloadCancelled(Exception):
+    """The person cancelled the download. Not a DownloadError, so it is never retried; the .part is kept."""
+
+
+def _check_cancelled(cancelled: Optional[Callable[[], bool]]) -> None:
+    if cancelled is not None and cancelled():
+        raise DownloadCancelled("Cancelled by the person")
+
+
 class _RangeNotContinued(DownloadError):
     """The server answered the range from another byte: the .part cannot be continued."""
 
@@ -363,7 +372,8 @@ class _Landed:
 
 def _one_request(pinned: PinnedFile, part: Path, landed: _Landed,
                  progress: Optional[Callable[[int], None]],
-                 stage: Optional[Callable[..., None]] = None) -> None:
+                 stage: Optional[Callable[..., None]] = None,
+                 cancelled: Optional[Callable[[], bool]] = None) -> None:
     """One GET of the rest of the file into `part`. Raises on a dropped connection, after
     keeping what arrived (`landed` stays in step with the .part)."""
     headers = {"Range": f"bytes={landed.have}-"} if landed.have else {}
@@ -401,6 +411,9 @@ def _one_request(pinned: PinnedFile, part: Path, landed: _Landed,
                 landed.have += len(chunk)
                 if progress:
                     progress(landed.have)
+                if cancelled is not None and cancelled():
+                    out.flush()          # what arrived stays in the .part for the next try
+                    raise DownloadCancelled("Cancelled by the person")
             # On disk before it can be renamed: "present" is read from the size alone (Zcode #177).
             out.flush()
             os.fsync(out.fileno())
@@ -411,12 +424,15 @@ _DROPPED = (ConnectionError, TimeoutError, socket.timeout, http.client.HTTPExcep
 
 
 def fetch_file(pinned: PinnedFile, dest: Path, progress: Optional[Callable[[int], None]] = None,
-               attempts: int = _ATTEMPTS, stage: Optional[Callable[..., None]] = None) -> None:
+               attempts: int = _ATTEMPTS, stage: Optional[Callable[..., None]] = None,
+               cancelled: Optional[Callable[[], bool]] = None) -> None:
     """Bring `pinned` to `dest`, continuing a `.part` beside it; blocking. `progress(bytes)` gets
     the bytes of this file on disk so far; `stage(name, **detail)` what it is doing (`verifying` a .part
     it continues, `connecting` / `retrying` with `host`, `attempt`, `max_attempts`, then `receiving`).
     ValueError on a sha256 or size the pin does not match (the .part is deleted); DownloadError when
-    the file did not arrive whole (kept)."""
+    the file did not arrive whole (kept). `cancelled()` is read before each try and after each chunk;
+    true raises DownloadCancelled with the .part kept."""
+    _check_cancelled(cancelled)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = _part_of(dest, pinned)
     _drop_parts(dest, keep=part)
@@ -432,13 +448,14 @@ def fetch_file(pinned: PinnedFile, dest: Path, progress: Optional[Callable[[int]
     for attempt in range(1, attempts + 1):
         if landed.have >= pinned.size:
             break
+        _check_cancelled(cancelled)
         if stage:
             stage("connecting" if attempt == 1 else "retrying", host=urllib.parse.urlsplit(pinned.url()).hostname,
                   attempt=attempt, max_attempts=attempts)
         if attempt > 1 and _RETRY_PAUSE_S:
             time.sleep(_RETRY_PAUSE_S * (attempt - 1))
         try:
-            _one_request(pinned, part, landed, progress, stage)
+            _one_request(pinned, part, landed, progress, stage, cancelled)
         except _RangeNotContinued as e:
             logger.warning("%s: %s; starting again", pinned.name, e)
             part.unlink(missing_ok=True)
@@ -480,6 +497,9 @@ def fetch_file(pinned: PinnedFile, dest: Path, progress: Optional[Callable[[int]
 class MusicModelSet:
     """One engine's model files as a download module (`DOWNLOAD_NAME`, `PURPOSE`,
     `CONSEQUENCE_IF_DECLINED`, `LICENCE`, `is_present`, `size_bytes`, `location`, `download`)."""
+
+    # Its `download` reads the reporter's `cancelled()` and raises `DownloadCancelled`, keeping the .part.
+    CANCELLABLE = True
 
     def __init__(self, *, engine: str, download_name: str, purpose: str, consequence: str,
                  licence: Dict[str, str], files: Sequence[PinnedFile], models_subdir: Tuple[str, ...],
@@ -607,6 +627,7 @@ class MusicModelSet:
         self.drop_parts_of_present(config, todo)
         total = sum(f.size for f in todo)
         detail = getattr(on_progress, "detail", None)
+        cancelled = getattr(on_progress, "cancelled", None)   # the service's reporter; None elsewhere
         seen = [0]
         done = 0
         for index, pinned in enumerate(todo, 1):
@@ -623,7 +644,7 @@ class MusicModelSet:
                     detail(seen[0], total, stage=name, file=pinned.name, file_index=index, file_count=len(todo),
                            **extra)
 
-            fetch_file(pinned, dest, _report, stage=_stage)
+            fetch_file(pinned, dest, _report, stage=_stage, cancelled=cancelled)
             done += pinned.size
             seen[0] = done
         if on_progress and total:

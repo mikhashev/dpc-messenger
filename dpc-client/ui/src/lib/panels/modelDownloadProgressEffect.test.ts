@@ -43,7 +43,7 @@ describe('the progress effect', () => {
 describe('the started effect', () => {
     it('tracks the event and hands the writes over untracked', () => {
         const body = effectOf('$modelDownloadStarted');
-        expect(body).toContain('if (payload) untrack(() => recordStarted(payload.model_name));');
+        expect(body).toContain('if (payload) untrack(() => recordStarted(payload.model_name, !!payload.cancellable));');
         expect(body).not.toMatch(/runningModels|isDownloadingModel/);
     });
 

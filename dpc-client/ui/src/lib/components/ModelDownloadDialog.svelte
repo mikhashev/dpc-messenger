@@ -39,6 +39,8 @@
   // The files this download brings, with their sizes (a music engine's model files); empty: no list.
   export let missingFiles: MissingFile[] = [];
   export let downloading: boolean = false;
+  // The running download can be stopped (the backend says so in model_download_started): Cancel shows.
+  export let cancellable: boolean = false;
   // The latest model_download_progress for it, null until the first one; and its speed in bytes/s.
   export let progress: ModelDownloadProgressEvent | null = null;
   export let rate: number | null = null;
@@ -92,6 +94,11 @@
   function handleNotNow(event?: Event) {
     logAction('reject', modelName || 'model_download', event, 'not_now');
     dispatch('decline', { remember: false });
+  }
+
+  function handleCancelDownload(event?: Event) {
+    logAction('reject', modelName || 'model_download', event, 'cancel_download');
+    dispatch('cancel');
   }
 
   function handleDontRemind(event?: Event) {
@@ -170,6 +177,9 @@
 
       <div class="modal-footer">
         {#if downloading}
+          {#if cancellable}
+            <button class="btn-cancel" data-cancel-download on:click={handleCancelDownload}>Cancel</button>
+          {/if}
           <button class="btn-download" on:click={handleClose}>Hide</button>
         {:else}
           <button class="btn-remind" on:click={handleDontRemind}>Don't remind me</button>
