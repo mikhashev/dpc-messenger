@@ -847,12 +847,12 @@ class AudioCppServer(SupervisedEngine):
 
     def qwen3_asr_problem(self) -> Optional[str]:
         """Why Qwen3-ASR 1.7B cannot run here, without paths, or None when it can: the server binary and the chosen
-        package are both here. No job is routed to it yet."""
+        package are both here. The lyrics' Transcribe asks it when `[music] lyrics_transcriber` names this model."""
         return self._package_problem(lambda: self.qwen3_asr_precision(), QWEN3_ASR_NAME)
 
     def gigaam_asr_problem(self) -> Optional[str]:
         """Why GigaAM v4 cannot run here, without paths, or None when it can: the server binary and the chosen package
-        are both here. No job is routed to it yet."""
+        are both here. The lyrics' Transcribe asks it when `[music] lyrics_transcriber` names this model."""
         return self._package_problem(lambda: self.gigaam_asr_precision(), GIGAAM_ASR_NAME)
 
     def gigaam_vad_problem(self) -> Optional[str]:

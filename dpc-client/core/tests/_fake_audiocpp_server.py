@@ -6,7 +6,8 @@ the field names of app/server/api.md and errors in its `Error` shape. As the rea
 any other loads at once, and a missing path fails the start), the start exits with code 1 on an empty
 `models` unless `ui_management` is on, `/v1/models/load` answers 403 without `ui_management`, and a run of an
 id not registered is refused (400). A run of a model whose task is
-`asr` answers a transcript; any other answers a short Base64 WAV as `audio` and two `named_audio_outputs`
+`asr` answers a transcript (a `gigaam_asr` one answers two `segments` in samples, as GigaAM v4 does; a `qwen3_asr` one answers
+`text` and `language`, and `segments` only under the mode `qwen_segments`); any other answers a short Base64 WAV as `audio` and two `named_audio_outputs`
 (under the mode `separation`, a run of a `sep` model answers as Mel-Band RoFormer does: only the two
 `named_audio_outputs`, `vocals` and `instrumental`, each a short 44.1 kHz stereo WAV whose samples are 1
 and 2, so a test can tell them apart; under the mode `ace_music`, a run of a `gen` model of family `ace_music`
@@ -25,7 +26,7 @@ read from that file's WAV header (null when it is not a WAV).
 config says),
 `fail_run` (400 `invalid_request_error`), `ace_music` (above), `sheetsage2` (a run of a `midi` model of family `sheetsage2`
 answers a Base64 ABC `score` artifact and an `events` one; it needs audio input), `yue2` (above), `busy_run` (503 `server_busy`), `unload_fails` (500),
-`separation` (above), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
+`separation` (above), `qwen_segments` and `qwen_refuses_timestamps` (a run of a `qwen3_asr` model, below), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
 other requests meanwhile).
 `FAKE_AUDIOCPP_RECORD`, when set, is a folder where the start (`000-start.json`: argv and the config of the
 latest start; every start is one more line of `starts.jsonl`) and each POST body (`<n>-<route>.json`,
@@ -239,6 +240,26 @@ def main():
             return web.json_response({"audio": base64.b64encode(song).decode("ascii"), "sample_rate": 48000,
                                       "channels": 2, "artifacts": artifacts,
                                       "timing": {"wall_ms": 1.0, "audio_duration_ms": frames * 40.0}})
+        if registered[model]["task"] == "asr" and registered[model]["family"] == "gigaam_asr":
+            # As GigaAM v4 answers a long recording (measured live): `text` and `segments` with `start_sample` and
+            # `end_sample` at 16 kHz (no `sample_rate` in the result), `confidence` 0, and `timing`. No language is
+            # echoed. Two segments, 0-24.8 s and 24.8-30 s.
+            return web.json_response({"text": "first line second line", "segments": [
+                {"start_sample": 0, "end_sample": 396800, "confidence": 0, "text": "first line"},
+                {"start_sample": 396800, "end_sample": 480000, "confidence": 0, "text": "second line"}],
+                "timing": {"wall_ms": 1.0, "audio_duration_ms": 30000.0}})
+        if registered[model]["task"] == "asr" and registered[model]["family"] == "qwen3_asr":
+            # As Qwen3-ASR answers (measured live): `text`, `language`, `timing`, no segments. Mode `qwen_segments`:
+            # `return_timestamps` gives `segments` too; mode `qwen_refuses_timestamps`: it is refused (400) without
+            # the aligner the real server needs for it.
+            if request.get("return_timestamps") and "qwen_refuses_timestamps" in modes:
+                return error(400, "return_timestamps requires qwen3_asr.forced_aligner_path", "invalid_request_error")
+            answer = {"text": "alpha beta", "language": request.get("language", "ru"),
+                      "timing": {"wall_ms": 1.0, "audio_duration_ms": 12000.0}}
+            if request.get("return_timestamps") and "qwen_segments" in modes:
+                answer["segments"] = [{"start_sample": 16000, "end_sample": 32000, "text": "alpha"},
+                                      {"start_sample": 48000, "end_sample": 64000, "text": "beta"}]
+            return web.json_response(answer)
         if registered[model]["task"] == "asr":
             return web.json_response({"text": "hello from the fake", "language": request.get("language", "en"),
                                       "timing": {"wall_ms": 1.0, "audio_duration_ms": 10.0, "rtf": 0.1}})

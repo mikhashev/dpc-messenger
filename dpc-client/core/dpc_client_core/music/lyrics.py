@@ -137,6 +137,14 @@ CACHEABLE_RESULTS = FOUND_RESULTS + NEGATIVE_RESULTS
 
 # The stored source of transcribed lyrics: SPEC §4's word, already in schemas.LYRICS_SOURCES.
 TRANSCRIBE_SOURCE = "transcribe"
+
+# `[music] lyrics_transcriber`: which speech-recognition model the lyrics' Transcribe runs
+# (docs/GLOSSARY.md, "Speech-recognition model word"): `whisper` is the voice provider, today's
+# path; `qwen3_asr` and `gigaam_asr` are audio.cpp's families, run on the track's separated vocals
+# (`MusicCommandsMixin._music_transcribe_on_audiocpp`). Mike's call, team chat 850-858, 2026-12-19:
+# the default stays `whisper` until DPC installs the audio.cpp server itself, then it becomes `qwen3_asr`.
+LYRICS_TRANSCRIBERS = ("whisper", "qwen3_asr", "gigaam_asr")
+DEFAULT_LYRICS_TRANSCRIBER = "whisper"
 # The stored source of forced-aligned lyrics (verbatim known lines aligned to Whisper word timestamps).
 ALIGNED_SOURCE = "aligned"
 # Existing synced lyrics sources protected from silent overwrite without `overwrite_manual=True` (ADR-051).
@@ -341,6 +349,31 @@ def _finite(value: Any) -> Optional[float]:
         return None
     v = float(value)
     return v if math.isfinite(v) else None
+
+
+def segments_from_audiocpp(result: Any, rate: int) -> List[dict]:
+    """`[{start, end, text}]` (seconds) from an audio.cpp `asr` result's `segments`, each one
+    `{start_sample, end_sample, text}` at the result's `sample_rate` (else `rate`, the rate the
+    audio was sent at): GigaAM v4 on the server answers them for a long recording (docs/models/
+    gigaam_asr.md "Server Timestamps"; measured live 2026-12-19, 18 segments for 5:17 of vocals at
+    16000 Hz). A result with no `segments` (Qwen3-ASR without its forced aligner answers the text
+    alone) gives `[]`, and the lyrics become unsynced lines. A segment without a whole-number start,
+    or with no text, is left out."""
+    if not isinstance(result, dict) or not isinstance(result.get("segments"), list):
+        return []
+    sample_rate = result.get("sample_rate")
+    sample_rate = sample_rate if isinstance(sample_rate, (int, float)) and not isinstance(sample_rate, bool) \
+        and sample_rate > 0 else rate
+    out: List[dict] = []
+    for seg in result["segments"]:
+        if not isinstance(seg, dict):
+            continue
+        text = str(seg.get("text") or "").strip()
+        start, end = _finite(seg.get("start_sample")), _finite(seg.get("end_sample"))
+        if not text or start is None:
+            continue
+        out.append({"start": start / sample_rate, "end": None if end is None else end / sample_rate, "text": text})
+    return out
 
 
 def lines_from_segments(segments: Any) -> List[dict]:

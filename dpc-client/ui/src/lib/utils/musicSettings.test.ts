@@ -8,6 +8,7 @@ import {
     ENGINE_DEVICES,
     MEL_BAND_ROFORMER_PRECISIONS,
     ACE_MUSIC_PRECISIONS,
+    LYRICS_TRANSCRIBERS,
 } from './musicSettings';
 
 describe('the option lists', () => {
@@ -109,5 +110,29 @@ describe('musicSettingsPayload', () => {
     it('sees a change back to the loaded value as no change', () => {
         const loaded = { ...emptyMusicSettings(), yue2_port: 8500 };
         expect(musicSettingsPayload(loaded, { ...loaded, yue2_port: 8500 })).toEqual({});
+    });
+});
+
+describe('lyrics_transcriber', () => {
+    it('offers the three speech-recognition models in audio.cpp\'s words, Whisper first', () => {
+        expect(LYRICS_TRANSCRIBERS.map((t) => t.value)).toEqual(['whisper', 'qwen3_asr', 'gigaam_asr']);
+        expect(LYRICS_TRANSCRIBERS.map((t) => t.label)).toEqual([
+            'Whisper (voice provider)', 'Qwen3-ASR (audio.cpp)', 'GigaAM v4 (audio.cpp, Russian and English)']);
+    });
+    it('defaults to whisper and keeps a word the reader knows, lower-cased and trimmed', () => {
+        expect(emptyMusicSettings().lyrics_transcriber).toBe('whisper');
+        expect(normaliseMusicSettings({}).lyrics_transcriber).toBe('whisper');
+        expect(normaliseMusicSettings({ lyrics_transcriber: 'gigaam_asr' }).lyrics_transcriber).toBe('gigaam_asr');
+        expect(normaliseMusicSettings({ lyrics_transcriber: ' Qwen3_ASR ' }).lyrics_transcriber).toBe('qwen3_asr');
+    });
+    it('falls back to whisper for another word or another type', () => {
+        expect(normaliseMusicSettings({ lyrics_transcriber: 'voxtral' }).lyrics_transcriber).toBe('whisper');
+        expect(normaliseMusicSettings({ lyrics_transcriber: 3 }).lyrics_transcriber).toBe('whisper');
+        expect(normaliseMusicSettings({ lyrics_transcriber: '' }).lyrics_transcriber).toBe('whisper');
+    });
+    it('is saved alone when it is the one key the draft changed', () => {
+        const loaded = emptyMusicSettings();
+        expect(musicSettingsPayload(loaded, { ...loaded, lyrics_transcriber: 'qwen3_asr' })).toEqual({ lyrics_transcriber: 'qwen3_asr' });
+        expect(musicSettingsPayload(loaded, { ...loaded, auto_align_lyrics: false })).toEqual({ auto_align_lyrics: false });
     });
 });

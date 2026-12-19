@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 194 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 195 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -992,6 +992,7 @@ An empty default means the key is written blank and the feature stays off until 
 | `lrclib_enabled` | `true` | Allow the explicit "Find on LRCLIB" lookup (sends artist, title, album and duration to lrclib.net); false hides it. The automatic lyrics chain never goes online |
 | `default_engine` | `yue2` | Default music generation engine for new jobs (yue2 or acestep) |
 | `auto_align_lyrics` | `true` | Align generated vocal takes' known lyrics to audio with local Whisper when available (writes synced .lrc + library lyrics) |
+| `lyrics_transcriber` | `whisper` | What the music player's lyrics Transcribe recognises the words with: whisper (the voice provider, today's path), qwen3_asr (Qwen3-ASR on audio.cpp) or gigaam_asr (GigaAM v4 on audio.cpp, Russian and English). With qwen3_asr or gigaam_asr the track's vocals are separated first (Mel-Band RoFormer on audio.cpp), and a missing server or package is a refusal, never a Whisper run behind your back. Read at every Transcribe; it governs only the player's lyrics, not chat or voice transcription. Stays whisper until DPC installs the audio.cpp server itself; then the default becomes qwen3_asr |
 | `acestep_binary` | *(empty)* | The acestep.cpp server DPC starts for music jobs (ADR-051 D30). Empty = <DPC home>/engines/acestep.cpp/build/ace-server(.exe), or the first one found a few folders down in that build folder |
 | `acestep_models_dir` | *(empty)* | The ACE-Step GGUF folder. Empty = <DPC home>/models/music/ace-step. Needs acestep-5Hz-lm-4B-Q8_0, acestep-v15-turbo-Q8_0, Qwen3-Embedding-0.6B-Q8_0 and vae-BF16 (.gguf) |
 | `acestep_port` | `9995` | The loopback port of the acestep.cpp server (always 127.0.0.1). 0 = a free port at each start |
@@ -1012,8 +1013,8 @@ An empty default means the key is written blank and the feature stays off until 
 | `audiocpp_models_dir` | *(empty)* | The audio.cpp model packages folder, one folder per package (the server's models_root). Empty = <DPC home>/models/audio-cpp. Vocal separation runs on audio.cpp when the chosen Mel-Band RoFormer package is in it and vocal_separator_device is not cpu, else on the Python venv (vocal_separator_*); the song engine acemusic is offered when the chosen ACE Music package is |
 | `audiocpp_mel_band_roformer_precision` | `f16` | The Mel-Band RoFormer package audio.cpp separates vocals with: f16 (456.5 MB, peak VRAM 1.75 GiB measured) or q8_0 (251.7 MB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings |
 | `audiocpp_ace_music_precision` | `q8_0` | The ACE Music V1 Flash package audio.cpp makes songs with: q4_0 (4.89 GB, VRAM unmeasured), q8_0 (6.77 GB, peak VRAM 9.3 GiB for 60 s) or f16 (10.30 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings |
-| `audiocpp_qwen3_asr_precision` | `q8_0` | The Qwen3-ASR 1.7B package audio.cpp recognises speech with: q8_0 (2.47 GB, VRAM unmeasured) or f16 (4.09 GB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; no job runs on it yet |
-| `audiocpp_gigaam_asr_precision` | `f16` | The GigaAM v4 package audio.cpp recognises speech with: f16 (489.3 MB, VRAM unmeasured) or q8_0 (270.9 MB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; no job runs on it yet |
+| `audiocpp_qwen3_asr_precision` | `q8_0` | The Qwen3-ASR 1.7B package audio.cpp recognises speech with: q8_0 (2.47 GB, VRAM unmeasured) or f16 (4.09 GB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; the lyrics' Transcribe runs on it when [music] lyrics_transcriber says so |
+| `audiocpp_gigaam_asr_precision` | `f16` | The GigaAM v4 package audio.cpp recognises speech with: f16 (489.3 MB, VRAM unmeasured) or q8_0 (270.9 MB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; the lyrics' Transcribe runs on it when [music] lyrics_transcriber says so |
 | `audiocpp_yue2_precision` | `q8_0` | The precision of the YuE2 packages audio.cpp makes songs with (backbones rs-ftw-4.6b-v2 and rs-ftw-4.6b): q8_0 (5.60 GB, peak VRAM 6.3 GiB for 60 s with v2) or bf16 (9.54 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings |
 | `agent_queue_max` | `2` | An agent's music jobs queued or running at once, read at every propose |
 | `turn_jobs_max` | `1` | An agent's music jobs per turn, read at every propose |

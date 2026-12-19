@@ -52,6 +52,16 @@ idle_unload_s` frees it later) stays loaded, and so does one
 another transcription is using at that moment: the provider counts its running
 transcriptions under its load lock and refuses the unload while any is running.
 
+**The lyrics transcriber** (`[music] lyrics_transcriber`, `whisper` by default; Mike's call, team chat 850-858,
+2026-12-19): `whisper` is the path above. `qwen3_asr` and `gigaam_asr` run on audio.cpp
+(`_music_transcribe_on_audiocpp`): the track's vocals are separated first by Mel-Band RoFormer, as `separate_vocals`
+runs it, and the vocal stem is recognised by that model, all in one use of audio.cpp's lease `music:audiocpp`; the
+lines take their times from the model's segments (`lyrics.segments_from_audiocpp`). The key is read at every
+Transcribe and governs only the player's lyrics. When the server or a package is missing, Transcribe answers
+`transcription_unavailable`, naming what is missing and saying where to download it or that Whisper can be chosen;
+Whisper never starts behind the person's back. The default becomes `qwen3_asr` when DPC installs the audio.cpp server
+itself.
+
 **The track stream** (`get_music_stream_info`, ADR-051 N8 decided as option (i), D28):
 `start_music_stream` opens `music/stream.py`'s loopback listener on `[music] stream_port`
 (default 9996), which serves a library track's bytes by `track_id` with HTTP `Range`, a
@@ -126,6 +136,8 @@ import base64
 import logging
 import math
 import os
+import shutil
+import uuid
 import wave
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -135,6 +147,7 @@ from urllib.request import url2pathname
 from ..local_api import slow_command
 from . import job_schemas as js
 from .acestep import AceStepServer, read_config
+from . import audiocpp as ac
 from .audiocpp import KEY as AUDIOCPP_KEY, AudioCppServer, read_config as read_audiocpp_config
 from .comments import ORIGINAL_VERSION_ID, MusicComments
 from .capabilities import EngineStatus, MusicCapabilities, merge_peer_reports
@@ -150,7 +163,7 @@ from .loudness import LoudnessError, measure_loudness, track_loudness
 from .qa import qa_summary
 from .lineage import LineageError, build_lineage, write_lineage_files
 from .store import music_dir_of
-from .lyrics import MusicLyrics
+from .lyrics import DEFAULT_LYRICS_TRANSCRIBER, LYRICS_TRANSCRIBERS, MusicLyrics, segments_from_audiocpp
 from . import lyrics_align
 from . import lyrics_prep
 from . import provenance as mp_provenance
@@ -163,6 +176,8 @@ from .vocal_separator import VocalSeparator, read_config as read_vocal_separator
 from .yue2 import Yue2Server, read_config as read_yue2_config, scan_adapters
 
 LOCAL_WHISPER_TYPE = "local_whisper"
+# The rate audio.cpp's speech-recognition models take (docs/models/qwen3_asr.md and gigaam_asr.md: 16 kHz mono WAV).
+ASR_RATE = 16000
 DEFAULT_LOCAL_TRANSCRIPTION_MAX_MB = 25
 
 
@@ -561,6 +576,109 @@ class MusicCommandsMixin:
                     return provider, None
         return None, None
 
+    def _music_lyrics_transcriber(self) -> str:
+        """`[music] lyrics_transcriber`: `whisper`, `qwen3_asr` or `gigaam_asr`, case ignored; an unknown or
+        unreadable value is `whisper`, with a warning."""
+        raw = self._music_config_value("lyrics_transcriber", DEFAULT_LYRICS_TRANSCRIBER)
+        text = str(raw if raw is not None else "").strip().lower()
+        if not text:
+            return DEFAULT_LYRICS_TRANSCRIBER
+        if text in LYRICS_TRANSCRIBERS:
+            return text
+        logger.warning("[music] lyrics_transcriber %r is not one of %s; using %s", raw,
+                       ", ".join(LYRICS_TRANSCRIBERS), DEFAULT_LYRICS_TRANSCRIBER)
+        return DEFAULT_LYRICS_TRANSCRIBER
+
+    async def _music_transcribe_on_audiocpp(self, which: str, path: Path) -> Dict[str, Any]:
+        """The lyrics' Transcribe on audio.cpp (`which`: `qwen3_asr` or `gigaam_asr`): the track is separated by
+        Mel-Band RoFormer (a 44.1 kHz stereo WAV in, the named output `vocals` back, as `runner._separate_on_audiocpp`),
+        and that vocal stem goes to the speech-recognition model as a 16 kHz mono WAV, all inside one use of the
+        engine's lease. GigaAM v4 gets no language (Russian and English, docs/models/gigaam_asr.md: the language hint
+        belongs to Multilingual-v2) and answers `segments` in samples; Qwen3-ASR gets no language either (it
+        detects it) and `return_timestamps`, and answers `language` and the text, with segments only where the
+        server can give them (its timestamps need a forced aligner DPC does not register: a server that refuses
+        the option is asked again without it). The refusals (`transcription_unavailable`) name what is missing;
+        Whisper is never started here."""
+        if which == "qwen3_asr":
+            name, family, model_id = ac.QWEN3_ASR_NAME, ac.QWEN3_ASR_FAMILY, ac.QWEN3_ASR_MODEL_ID
+        else:
+            name, family, model_id = ac.GIGAAM_ASR_NAME, ac.GIGAAM_ASR_FAMILY, ac.GIGAAM_ASR_MODEL_ID
+        label = f"{name} (audio.cpp)"
+
+        def refuse(why: str) -> MusicLibraryError:
+            return MusicLibraryError(
+                "transcription_unavailable",
+                f"Lyrics transcription is set to {label}, which cannot run: {why.rstrip('.')}. Download what is "
+                "missing in the Music Player's engine settings, or switch Lyrics transcription to Whisper there.")
+
+        try:
+            engine = self._music_engine_set().find(AUDIOCPP_KEY)
+        except Exception:
+            engine = None
+        if engine is None:
+            raise refuse("audio.cpp is not available in this build")
+        problems: List[str] = []
+        for problem in (engine.vocal_separation_problem(),
+                        engine.qwen3_asr_problem() if which == "qwen3_asr" else engine.gigaam_asr_problem()):
+            if problem and problem not in problems:
+                problems.append(problem)
+        if problems:
+            raise refuse("; ".join(problems))
+        sep_precision = engine.mel_band_roformer_precision()
+        asr_precision = engine.qwen3_asr_precision() if which == "qwen3_asr" else engine.gigaam_asr_precision()
+        for fam, precision in ((ac.MEL_BAND_ROFORMER_FAMILY, sep_precision), (family, asr_precision)):
+            mismatch = await asyncio.to_thread(engine.package_pin_problem, fam, precision)
+            if mismatch:
+                raise refuse(mismatch)
+        sep_registration = engine.mel_band_roformer_registration(sep_precision)
+        asr_registration = (engine.qwen3_asr_registration(asr_precision) if which == "qwen3_asr"
+                            else engine.gigaam_asr_registration(asr_precision))
+        from ..providers.whisper_provider import card_wait_words
+        from .lyrics import show_card_wait
+
+        def on_wait(estimate: Dict[str, Any]) -> None:
+            show_card_wait({"text": card_wait_words(estimate), "behind": list(estimate.get("behind") or []),
+                            "wait_s": estimate.get("wait_s"), "known": bool(estimate.get("known"))})
+
+        known_vram = [p.vram_mib for p in (sep_precision, asr_precision) if p.vram_mib]
+        work_dir = music_dir_of(self.settings.dpc_home_dir) / f"transcribe-{uuid.uuid4().hex[:12]}"
+        try:
+            async with engine.in_use("music Transcribe", wait_s=None, on_wait=on_wait,
+                                     vram_mib=max(known_vram) if known_vram else None):
+                async with self._music_engine_set().exclusive(AUDIOCPP_KEY):
+                    await engine.start(models=[sep_registration, asr_registration])
+                await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
+                separated = await engine.run_task(
+                    ac.MEL_BAND_ROFORMER_MODEL_ID, {}, source=path, rate=ac.MEL_BAND_ROFORMER_RATE,
+                    channels=ac.MEL_BAND_ROFORMER_CHANNELS, named_dir=work_dir)
+                vocals = next((Path(item["audio_file"]) for item in separated.get("named_audio_outputs") or []
+                               if isinstance(item, dict) and item.get("id") == ac.MEL_BAND_ROFORMER_VOCALS
+                               and isinstance(item.get("audio_file"), str)), None)
+                if vocals is None or not vocals.is_file():
+                    raise MusicLibraryError("transcription_failed",
+                                            "audio.cpp's vocal separation answered no vocals to transcribe")
+                request: Dict[str, Any] = {"return_timestamps": True} if which == "qwen3_asr" else {}
+                try:
+                    result = await engine.run_task(model_id, request, source=vocals, rate=ASR_RATE, channels=1)
+                except MusicEngineError as exc:
+                    if not request or exc.code != "engine_refused":
+                        raise
+                    logger.info("music: %s refused return_timestamps (%s); asking for the text alone", name, exc.message)
+                    result = await engine.run_task(model_id, {}, source=vocals, rate=ASR_RATE, channels=1)
+        except MusicEngineError as exc:
+            raise MusicLibraryError("transcription_failed", f"{label}: {exc.message}") from exc
+        finally:
+            await asyncio.to_thread(shutil.rmtree, work_dir, True)
+        segments = segments_from_audiocpp(result, ASR_RATE)
+        text = str(result.get("text") or "").strip() or " ".join(seg["text"] for seg in segments)
+        language = result.get("language")
+        timing = result.get("timing") if isinstance(result.get("timing"), dict) else {}
+        duration_ms = timing.get("audio_duration_ms")
+        return {"text": text, "language": language if isinstance(language, str) else None,
+                "duration": duration_ms / 1000.0 if isinstance(duration_ms, (int, float))
+                and not isinstance(duration_ms, bool) else None,
+                "provider": ac.ENGINE_ID, "model": name, "segments": segments}
+
     def _music_pick_local_whisper(self) -> Any:
         """Pick a configured `local_whisper` provider for alignment: prefer `voice_provider`
         when it names one, otherwise search all configured providers in `llm_manager.providers`.
@@ -588,6 +706,9 @@ class MusicCommandsMixin:
 
     async def _music_transcribe_audio(self, path: Path) -> Dict[str, Any]:
         """One transcription of a track's file, for `MusicLyrics.transcribe`."""
+        chosen = self._music_lyrics_transcriber()
+        if chosen != DEFAULT_LYRICS_TRANSCRIBER:
+            return await self._music_transcribe_on_audiocpp(chosen, path)
         whisper, alias = self._music_pick_transcriber()
         if whisper is not None:
             return await self._music_transcribe_with_whisper(whisper, path)

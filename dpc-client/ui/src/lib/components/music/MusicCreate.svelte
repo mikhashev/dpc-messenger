@@ -118,6 +118,7 @@
   import {
     ENGINE_DEVICES,
     VOCAL_SEPARATOR_DEVICES,
+    LYRICS_TRANSCRIBERS,
     YUE2_BACKBONES,
     emptyMusicSettings,
     type MusicSettings,
@@ -725,6 +726,15 @@
             <span class="small">LRCLIB lookup</span>
           </label>
           <span class="muted tiny">both apply at once</span>
+        </div>
+        <div class="field">
+          <label class="field-label" for="ms-lyrics-transcriber">Lyrics transcription</label>
+          <select id="ms-lyrics-transcriber" class="list-select" bind:value={settingsDraft.lyrics_transcriber}>
+            {#each LYRICS_TRANSCRIBERS as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
+          </select>
+          <span class="muted tiny">what the player's Transcribe hears the words with; the audio.cpp models separate the vocals first and need audio.cpp and their packages (download them above) — applies at once</span>
         </div>
       </div>
       {#if settingsError}

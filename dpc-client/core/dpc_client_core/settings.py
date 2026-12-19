@@ -751,6 +751,7 @@ class Settings:
             'lrclib_enabled': 'true',  # Allow the explicit "Find on LRCLIB" lookup (sends artist, title, album and duration to lrclib.net); false hides it. The automatic lyrics chain never goes online
             'default_engine': _SEEDED_KEYS[('music', 'default_engine')][0],  # Default music generation engine for new jobs (yue2 or acestep)
             'auto_align_lyrics': _SEEDED_KEYS[('music', 'auto_align_lyrics')][0],  # Align generated vocal takes' known lyrics to audio with local Whisper when available (writes synced .lrc + library lyrics)
+            'lyrics_transcriber': 'whisper',  # What the music player's lyrics Transcribe recognises the words with: whisper (the voice provider, today's path), qwen3_asr (Qwen3-ASR on audio.cpp) or gigaam_asr (GigaAM v4 on audio.cpp, Russian and English). With qwen3_asr or gigaam_asr the track's vocals are separated first (Mel-Band RoFormer on audio.cpp), and a missing server or package is a refusal, never a Whisper run behind your back. Read at every Transcribe; it governs only the player's lyrics, not chat or voice transcription. Stays whisper until DPC installs the audio.cpp server itself; then the default becomes qwen3_asr
             'acestep_binary': '',  # The acestep.cpp server DPC starts for music jobs (ADR-051 D30). Empty = <DPC home>/engines/acestep.cpp/build/ace-server(.exe), or the first one found a few folders down in that build folder
             'acestep_models_dir': '',  # The ACE-Step GGUF folder. Empty = <DPC home>/models/music/ace-step. Needs acestep-5Hz-lm-4B-Q8_0, acestep-v15-turbo-Q8_0, Qwen3-Embedding-0.6B-Q8_0 and vae-BF16 (.gguf)
             'acestep_port': '9995',  # The loopback port of the acestep.cpp server (always 127.0.0.1). 0 = a free port at each start
@@ -771,8 +772,8 @@ class Settings:
             'audiocpp_models_dir': '',  # The audio.cpp model packages folder, one folder per package (the server's models_root). Empty = <DPC home>/models/audio-cpp. Vocal separation runs on audio.cpp when the chosen Mel-Band RoFormer package is in it and vocal_separator_device is not cpu, else on the Python venv (vocal_separator_*); the song engine acemusic is offered when the chosen ACE Music package is
             'audiocpp_mel_band_roformer_precision': 'f16',  # The Mel-Band RoFormer package audio.cpp separates vocals with: f16 (456.5 MB, peak VRAM 1.75 GiB measured) or q8_0 (251.7 MB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
             'audiocpp_ace_music_precision': 'q8_0',  # The ACE Music V1 Flash package audio.cpp makes songs with: q4_0 (4.89 GB, VRAM unmeasured), q8_0 (6.77 GB, peak VRAM 9.3 GiB for 60 s) or f16 (10.30 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
-            'audiocpp_qwen3_asr_precision': 'q8_0',  # The Qwen3-ASR 1.7B package audio.cpp recognises speech with: q8_0 (2.47 GB, VRAM unmeasured) or f16 (4.09 GB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; no job runs on it yet
-            'audiocpp_gigaam_asr_precision': 'f16',  # The GigaAM v4 package audio.cpp recognises speech with: f16 (489.3 MB, VRAM unmeasured) or q8_0 (270.9 MB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; no job runs on it yet
+            'audiocpp_qwen3_asr_precision': 'q8_0',  # The Qwen3-ASR 1.7B package audio.cpp recognises speech with: q8_0 (2.47 GB, VRAM unmeasured) or f16 (4.09 GB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; the lyrics' Transcribe runs on it when [music] lyrics_transcriber says so
+            'audiocpp_gigaam_asr_precision': 'f16',  # The GigaAM v4 package audio.cpp recognises speech with: f16 (489.3 MB, VRAM unmeasured) or q8_0 (270.9 MB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; the lyrics' Transcribe runs on it when [music] lyrics_transcriber says so
             'audiocpp_yue2_precision': 'q8_0',  # The precision of the YuE2 packages audio.cpp makes songs with (backbones rs-ftw-4.6b-v2 and rs-ftw-4.6b): q8_0 (5.60 GB, peak VRAM 6.3 GiB for 60 s with v2) or bf16 (9.54 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
             'agent_queue_max': '2',  # An agent's music jobs queued or running at once, read at every propose
             'turn_jobs_max': '1',  # An agent's music jobs per turn, read at every propose
@@ -2062,6 +2063,7 @@ class Settings:
             MEL_BAND_ROFORMER_DEFAULT_PRECISION, MEL_BAND_ROFORMER_PRECISIONS, QWEN3_ASR_DEFAULT_PRECISION,
             QWEN3_ASR_PRECISIONS, YUE2_DEFAULT_PRECISION, YUE2_PRECISION_WORDS,
         )
+        from .music.lyrics import DEFAULT_LYRICS_TRANSCRIBER, LYRICS_TRANSCRIBERS
         from .music.job_schemas import YUE2_BACKBONE_DEFAULT, YUE2_CPP_BACKBONES as YUE2_BACKBONES
         backbone = self._music_form_text('yue2_backbone') or YUE2_BACKBONE_DEFAULT
         return {
@@ -2103,6 +2105,7 @@ class Settings:
             "describe_alias": self._music_form_text('describe_alias') or 'auto',
             # live lyrics keys
             "auto_align_lyrics": self._music_form_flag('auto_align_lyrics', True),
+            "lyrics_transcriber": self._music_form_choice('lyrics_transcriber', LYRICS_TRANSCRIBERS, DEFAULT_LYRICS_TRANSCRIBER),
             "lrclib_enabled": self._music_form_flag('lrclib_enabled', True),
             # the player's keys
             "export_dir": self._music_form_text('export_dir'),
@@ -2125,7 +2128,8 @@ class Settings:
         yue2_device: Optional[str] = None, yue2_max_seq: Optional[int] = None,
         agent_queue_max: Optional[int] = None, turn_jobs_max: Optional[int] = None,
         describe_alias: Optional[str] = None, auto_align_lyrics: Optional[bool] = None,
-        lrclib_enabled: Optional[bool] = None, export_dir: Optional[str] = None,
+        lrclib_enabled: Optional[bool] = None, lyrics_transcriber: Optional[str] = None,
+        export_dir: Optional[str] = None,
         stream_ranges_linux: Optional[bool] = None, stream_port: Optional[int] = None,
         poll_interval_s: Optional[float] = None,
         vocal_separator_python: Optional[str] = None,
@@ -2249,6 +2253,11 @@ class Settings:
                 if not isinstance(given, bool):
                     raise ValueError(f"music.{key} must be true or false.")
                 values[key] = 'true' if given else 'false'
+        if lyrics_transcriber is not None:
+            from .music.lyrics import LYRICS_TRANSCRIBERS
+            if not isinstance(lyrics_transcriber, str) or lyrics_transcriber.strip().lower() not in LYRICS_TRANSCRIBERS:
+                raise ValueError(f"music.lyrics_transcriber must be one of {', '.join(LYRICS_TRANSCRIBERS)}.")
+            values['lyrics_transcriber'] = lyrics_transcriber.strip().lower()
         if export_dir is not None:
             if not isinstance(export_dir, str):
                 raise ValueError("music.export_dir must be an absolute path (empty = the default export "

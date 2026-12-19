@@ -50,6 +50,8 @@ export interface MusicSettings {
     // live lyrics keys
     auto_align_lyrics: boolean;
     lrclib_enabled: boolean;
+    /** Which speech-recognition model the lyrics' Transcribe runs (`LYRICS_TRANSCRIBERS`) — read at every Transcribe. */
+    lyrics_transcriber: string;
     // the player's keys
     export_dir: string;
     stream_ranges_linux: boolean;
@@ -75,6 +77,14 @@ export const QWEN3_ASR_PRECISIONS: readonly string[] = ['q8_0', 'f16'];
 export const GIGAAM_ASR_PRECISIONS: readonly string[] = ['q8_0', 'f16'];
 export const YUE2_PRECISIONS: readonly string[] = ['q8_0', 'bf16'];
 
+/** The speech-recognition models the lyrics' Transcribe can run, in audio.cpp's family words (core
+ *  `music/lyrics.py` LYRICS_TRANSCRIBERS). `whisper` is the voice provider and the default for now. */
+export const LYRICS_TRANSCRIBERS: readonly { value: string; label: string }[] = [
+    { value: 'whisper', label: 'Whisper (voice provider)' },
+    { value: 'qwen3_asr', label: 'Qwen3-ASR (audio.cpp)' },
+    { value: 'gigaam_asr', label: 'GigaAM v4 (audio.cpp, Russian and English)' },
+];
+
 /** Vocal separator device options (`auto`, `cuda`, `mps`, `cpu`). */
 export const VOCAL_SEPARATOR_DEVICES: readonly string[] = ['auto', 'cuda', 'mps', 'cpu'];
 
@@ -91,7 +101,7 @@ export function emptyMusicSettings(): MusicSettings {
         audiocpp_qwen3_asr_precision: 'q8_0', audiocpp_gigaam_asr_precision: 'f16',
         audiocpp_yue2_precision: 'q8_0',
         agent_queue_max: 2, turn_jobs_max: 1, describe_alias: 'auto',
-        auto_align_lyrics: true, lrclib_enabled: true,
+        auto_align_lyrics: true, lrclib_enabled: true, lyrics_transcriber: 'whisper',
         export_dir: '', stream_ranges_linux: true, stream_port: 9996, poll_interval_s: 60,
         vocal_separator_python: '', vocal_separator_models_dir: '', vocal_separator_device: 'auto',
     };
@@ -153,6 +163,7 @@ export function normaliseMusicSettings(data: any): MusicSettings {
         describe_alias: text('describe_alias', base.describe_alias),
         auto_align_lyrics: flag('auto_align_lyrics', base.auto_align_lyrics),
         lrclib_enabled: flag('lrclib_enabled', base.lrclib_enabled),
+        lyrics_transcriber: choice('lyrics_transcriber', LYRICS_TRANSCRIBERS.map((t) => t.value), base.lyrics_transcriber),
         export_dir: text('export_dir', base.export_dir),
         stream_ranges_linux: flag('stream_ranges_linux', base.stream_ranges_linux),
         stream_port: figure('stream_port', base.stream_port, 1),
