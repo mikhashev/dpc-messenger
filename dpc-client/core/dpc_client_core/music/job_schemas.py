@@ -1264,14 +1264,14 @@ def _cover_score_choice(params: Mapping[str, Any]) -> Dict[str, Any]:
 
 def check_audiocpp_backbone(backbone: str, *, job_type: str = GENERATE_FROM_TEXT, adapters: Any = ()) -> None:
     """`ParamsError` when a YuE2 job names a backbone audio.cpp runs (`YUE2_AUDIOCPP_BACKBONES`) for what it does not
-    run there yet: a job type other than from text and from lyrics (a cover reads a score yue2.cpp transcribes, same
-    style reads codes yue2.cpp tokenizes), or an adapter (audio.cpp takes one AR and one NAR adapter per session, and
-    the 3B adapters need their layers remapped for RS-FTW's 38)."""
+    run there yet: a job type other than from text, from lyrics and a cover (a cover takes SheetSage2's score on
+    audio.cpp and uses no adapter; same style reads codes yue2.cpp tokenizes), or an adapter (audio.cpp takes one AR
+    and one NAR adapter per session, and the 3B adapters need their layers remapped for RS-FTW's 38)."""
     if backbone not in YUE2_AUDIOCPP_BACKBONES:
         return
-    if job_type not in (GENERATE_FROM_TEXT, GENERATE_FROM_LYRICS):
-        raise ParamsError("backbone", f"backbone {backbone} runs on audio.cpp, which makes songs from text and from "
-                                      f"lyrics only in this DPC; a {job_type} job on YuE2 runs on yue2.cpp with "
+    if job_type not in (GENERATE_FROM_TEXT, GENERATE_FROM_LYRICS, COVER):
+        raise ParamsError("backbone", f"backbone {backbone} runs on audio.cpp, which makes songs from text, from "
+                                      f"lyrics and covers only in this DPC; a {job_type} job on YuE2 runs on yue2.cpp with "
                                       f"backbone {', '.join(YUE2_CPP_BACKBONES)}")
     if adapters:
         raise ParamsError("adapters", f"backbone {backbone} runs on audio.cpp, which takes no adapter in this DPC; "

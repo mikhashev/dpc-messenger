@@ -23,7 +23,8 @@ read from that file's WAV header (null when it is not a WAV).
 
 `FAKE_AUDIOCPP_MODE` (comma-separated): `exit_at_start`, `ui_management_on` (`/health` says true whatever the
 config says),
-`fail_run` (400 `invalid_request_error`), `ace_music` (above), `yue2` (above), `busy_run` (503 `server_busy`), `unload_fails` (500),
+`fail_run` (400 `invalid_request_error`), `ace_music` (above), `sheetsage2` (a run of a `midi` model of family `sheetsage2`
+answers a plain-text ABC `score` artifact and an `events` one; it needs audio input), `yue2` (above), `busy_run` (503 `server_busy`), `unload_fails` (500),
 `separation` (above), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
 other requests meanwhile).
 `FAKE_AUDIOCPP_RECORD`, when set, is a folder where the start (`000-start.json`: argv and the config of the
@@ -43,6 +44,15 @@ import struct
 import sys
 
 from aiohttp import web
+
+
+# SheetSage2's native two-voice dialect with named sections, as the live run gave it.
+SHEETSAGE2_ABC = "\n".join([
+    "X:1", "T:", "M:4/4", "L:1/16", "Q:1/4=120",
+    'V: Vocal clef=treble name="Vocal Melody" snm="Vocal"', 'V: Ins clef=treble name="Ins Melody" snm="Inst."',
+    "K:C", "% intro", "V: Vocal", 'Z|', "V: Ins", "c4d4e4f4|",
+    "% verse", "V: Vocal", '"C"C4D4E4F4|"G"G4A4B4c4|', "V: Ins", "Z2|",
+    "% chorus", "V: Vocal", '"F"c4B4A4G4|"C"F4E4D4C4|', "V: Ins", "e4d4c4B4|Z|", ""])
 
 
 def log(msg):
@@ -194,6 +204,18 @@ def main():
             song = wav16(n=int(round(seconds * 48000)), rate=48000, channels=2, sample=int(request.get("seed", 42)) % 1000)
             return web.json_response({"audio": base64.b64encode(song).decode("ascii"), "sample_rate": 48000,
                                       "channels": 2, "timing": {"wall_ms": 1.0}})
+        if "sheetsage2" in modes and registered[model]["family"] == "sheetsage2":
+            # As SheetSage2 answers (measured on the live server): a `score` artifact whose payload is the ABC text
+            # itself, plain, and an `events` artifact; the run takes a 48 kHz mono WAV and no options.
+            if registered[model]["task"] != "midi":
+                return error(500, "SheetSage2 requires the midi task", "server_error")
+            if audio is None:
+                return error(400, "SheetSage2 requires audio input", "invalid_request_error")
+            return web.json_response({"artifacts": [
+                {"id": "score", "kind": "custom", "payload": SHEETSAGE2_ABC,
+                 "meta": {"mime": "text/vnd.abc", "format": "abc"}},
+                {"id": "events", "kind": "custom", "payload": "[]", "meta": {"mime": "application/json"}}],
+                "timing": {"wall_ms": 1.0}})
         if "yue2" in modes and registered[model]["family"] == "yue2":
             options = request.get("options") or {}
             if registered[model]["task"] != "gen":

@@ -416,26 +416,34 @@ def build_ace_music_body(params: Mapping[str, Any], seed: int) -> bytes:
 
 def yue2_on_audiocpp(job_type: str, params: Mapping[str, Any], engine: Any) -> bool:
     """Whether a YuE2 job runs on audio.cpp (`engine`, the audio.cpp server or None): always for a backbone only
-    audio.cpp runs; for `stock` when the job is from text or from lyrics, names no adapter (yue2.cpp alone loads
-    them) and audio.cpp can run the 3B package now (`yue2_problem`). Blocking (a few `stat`s)."""
+    audio.cpp runs; for `stock` when the job is from text, from lyrics or a cover (which also needs SheetSage2's
+    package: `sheetsage2_problem`), names no adapter (yue2.cpp alone loads them) and audio.cpp can run the 3B
+    package now (`yue2_problem`). Blocking (a few `stat`s)."""
     if js.engine_of(params) != js.ENGINE_YUE2:
         return False
     backbone = params.get("backbone", js.YUE2_BACKBONE_DEFAULT)
     if backbone in js.YUE2_AUDIOCPP_BACKBONES:
         return True
-    if backbone != ac.YUE2_STOCK or job_type not in (js.GENERATE_FROM_TEXT, js.GENERATE_FROM_LYRICS):
-        return False
-    if params.get("adapters"):
+    if backbone != ac.YUE2_STOCK or params.get("adapters"):
         return False
     ask = getattr(engine, "yue2_problem", None)
+    if job_type == js.COVER:
+        # A cover also needs the score from SheetSage2 on audio.cpp (`similar._cover_on_audiocpp`).
+        sheet = getattr(engine, "sheetsage2_problem", None)
+        return callable(ask) and callable(sheet) and ask(ac.YUE2_STOCK) is None and sheet() is None
+    if job_type not in (js.GENERATE_FROM_TEXT, js.GENERATE_FROM_LYRICS):
+        return False
     return callable(ask) and ask(ac.YUE2_STOCK) is None
 
 
-def build_yue2_audiocpp_body(params: Mapping[str, Any], seed: int) -> bytes:
+def build_yue2_audiocpp_body(params: Mapping[str, Any], seed: int, *, abc: Optional[str] = None,
+                             min_tokens: Optional[int] = None, max_tokens: Optional[int] = None) -> bytes:
     """One variant's audio.cpp `/v1/tasks/run` body for YuE2 (docs/models/yue2.md), `{model, request}`: the lyrics as
     written (none for an instrumental: the model composes on its own), the seed, yue2.cpp's midpoint steps
     (`num_inference_steps` is the same ODE step count yue2.cpp calls `steps`) and, in `options`, the style, the cot,
-    the duration cap as `semantic_max_tokens` (25 codes a second) and `export_semantic`, so the codes come back."""
+    the duration cap as `semantic_max_tokens` (25 codes a second) and `export_semantic`, so the codes come back.
+    A cover (`similar._cover_on_audiocpp`) adds its score as `options.abc` and its length as `semantic_min_tokens`
+    and `semantic_max_tokens`, as the source's seconds give them."""
     backbone = params["backbone"]
     cap_tokens = int(round(float(params["duration_s"]) * ac.YUE2_FRAMES_PER_S))
     req: Dict[str, Any] = {
@@ -445,6 +453,12 @@ def build_yue2_audiocpp_body(params: Mapping[str, Any], seed: int) -> bytes:
         "options": {"style": params["style"], "cot": params.get("cot") or js.YUE2_COT_DEFAULT,
                     "semantic_max_tokens": cap_tokens, "export_semantic": True},
     }
+    if abc is not None:
+        req["options"]["abc"] = abc
+    if min_tokens is not None:
+        req["options"]["semantic_min_tokens"] = int(min_tokens)
+    if max_tokens is not None:
+        req["options"]["semantic_max_tokens"] = int(max_tokens)
     return json.dumps({"model": ac.yue2_model_id(backbone), "request": req}, ensure_ascii=False).encode("utf-8")
 
 

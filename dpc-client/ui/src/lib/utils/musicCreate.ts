@@ -813,29 +813,42 @@ function instrumentalTakesAdapter(caps: MusicCapabilities | null | undefined, in
     return !!instrumental && rule?.engine === 'yue2' && (rule.adapters?.length ?? 0) > 0;
 }
 
+/** Whether audio.cpp has its SheetSage2 package (the score of a cover, core `AudioCppServer.sheetsage2_problem`). */
+export function sheetsage2Present(caps: MusicCapabilities | null | undefined): boolean {
+    return !!caps?.audiocpp?.packages?.some(p => p.family === 'sheetsage2' && p.present);
+}
+
 /** Whether a stock job runs on audio.cpp: its 3B package is here (core `runner.yue2_on_audiocpp`), no voice is
- *  chosen and an Instrumental song would not be given yue2.cpp's instrumental adapter. */
+ *  chosen and an Instrumental song would not be given yue2.cpp's instrumental adapter. A cover (`jobType`
+ *  'cover') takes no voice and no instrumental adapter, and needs audio.cpp's SheetSage2 package for its score. */
 export function stockOnAudioCpp(caps: MusicCapabilities | null | undefined, backbone: string | null | undefined,
-                                voice?: string | null, instrumental?: boolean | null): boolean {
-    return backbone === 'stock' && !voice && !instrumentalTakesAdapter(caps, instrumental)
-        && !!caps?.engines?.yue2?.backbones?.stock?.audiocpp?.present;
+                                voice?: string | null, instrumental?: boolean | null, jobType?: string | null): boolean {
+    if (backbone !== 'stock' || !caps?.engines?.yue2?.backbones?.stock?.audiocpp?.present) return false;
+    if (jobType === 'cover') return sheetsage2Present(caps);
+    return !voice && !instrumentalTakesAdapter(caps, instrumental);
 }
 
 /** The line under the backbone: which engine a song from this form runs on, and why not audio.cpp when it
  *  could (the mock-up of 2026-12-18, team chat 751). `stockPackage` is audio.cpp's 3B package from the
- *  engine settings; empty for a song made on another node, which runs there. */
+ *  engine settings; empty for a song made on another node, which runs there. `jobType` 'cover' asks for a
+ *  cover, which also needs audio.cpp's SheetSage2 package (team chat 783, 2026-12-19). */
 export function runsOnText(caps: MusicCapabilities | null | undefined, backbone: string | null | undefined,
                            voice: string | null | undefined, computeNode: string | null | undefined,
-                           stockPackage?: AudioCppPackage | null, instrumental?: boolean | null): string {
+                           stockPackage?: AudioCppPackage | null, instrumental?: boolean | null,
+                           jobType?: string | null): string {
     if (computeNode) return '';
     if (runsOnAudioCpp(backbone)) return 'Runs on audio.cpp.';
     if (backbone !== 'stock') return 'Runs on yue2.cpp.';
-    if (stockOnAudioCpp(caps, backbone, voice, instrumental)) return 'Runs on audio.cpp.';
+    if (stockOnAudioCpp(caps, backbone, voice, instrumental, jobType)) return 'Runs on audio.cpp.';
     const onAudioCpp = caps?.engines?.yue2?.backbones?.stock?.audiocpp;
     if (!onAudioCpp) return 'Runs on yue2.cpp.';
-    if (onAudioCpp.present && voice) return 'Runs on yue2.cpp: a voice is chosen, and voices work only there for now.';
-    if (onAudioCpp.present && instrumentalTakesAdapter(caps, instrumental)) {
-        return "Runs on yue2.cpp: an Instrumental song takes yue2.cpp's instrumental adapter, which audio.cpp does not load.";
+    if (jobType === 'cover') {
+        if (onAudioCpp.present) return "Runs on yue2.cpp: audio.cpp's SheetSage2 package is not downloaded.";
+    } else {
+        if (onAudioCpp.present && voice) return 'Runs on yue2.cpp: a voice is chosen, and voices work only there for now.';
+        if (onAudioCpp.present && instrumentalTakesAdapter(caps, instrumental)) {
+            return "Runs on yue2.cpp: an Instrumental song takes yue2.cpp's instrumental adapter, which audio.cpp does not load.";
+        }
     }
     if (caps?.audiocpp?.install?.binary_present === false) return 'Runs on yue2.cpp: the audio.cpp server is not installed.';
     const partly = stockPackage ? missingFilesText(stockPackage.missing_files, stockPackage.file_count) : '';
@@ -851,9 +864,9 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
  *  package; else the selected engine's own. */
 export function liveEngineKeyOf(selected: string, backbone: string | null | undefined,
                                 caps: MusicCapabilities | null | undefined, voice?: string | null,
-                                instrumental?: boolean | null): string {
+                                instrumental?: boolean | null, jobType?: string | null): string {
     if (selected === 'acemusic' && caps?.engines?.acemusic?.available) return 'audiocpp';
-    if (selected === 'yue2' && (runsOnAudioCpp(backbone) || stockOnAudioCpp(caps, backbone, voice, instrumental))) return 'audiocpp';
+    if (selected === 'yue2' && (runsOnAudioCpp(backbone) || stockOnAudioCpp(caps, backbone, voice, instrumental, jobType))) return 'audiocpp';
     return selected;
 }
 

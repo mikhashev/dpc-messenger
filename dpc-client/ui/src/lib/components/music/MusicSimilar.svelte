@@ -54,7 +54,7 @@
     type SongMode,
     type SongSource,
   } from '$lib/utils/musicSimilar';
-  import { VOCAL_LANGUAGES, VOCAL_LANGUAGE_AUTO, VOCAL_LANGUAGE_AUTO_SOURCE, vocalLanguageLabel } from '$lib/utils/musicCreate';
+  import { VOCAL_LANGUAGES, VOCAL_LANGUAGE_AUTO, VOCAL_LANGUAGE_AUTO_SOURCE, runsOnText, vocalLanguageLabel } from '$lib/utils/musicCreate';
 
   let { source, mode = 'same_style', region = null, onclose, oncreate }: {
     source: SongSource;
@@ -74,6 +74,10 @@
   let support = $derived(songSupport(caps, form));
   let shownCaption = $derived(form.captionEdited || form.mode === 'cover' ? form.caption : captionFromKeep(form));
   let yue2Same = $derived(form.mode === 'same_style' && form.engine === 'yue2');
+  // The line under a cover's engine: audio.cpp when both its packages are here, else why it is yue2.cpp.
+  let coverRunsOn = $derived(form.mode === 'cover' && form.engine === 'yue2'
+    ? runsOnText(caps, 'stock', null, null, caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === 'stock') ?? null, false, 'cover')
+    : '');
   let describer = $derived(describerOf(caps));
   let selection = $derived(sectionFromRegion(region));
   let describing = $state(false);
@@ -348,6 +352,7 @@
       {/if}
     </div>
     {#if form.engine === 'yue2'}
+      {#if coverRunsOn}<p class="muted tiny" data-runs-on>{coverRunsOn}</p>{/if}
       <p class="muted tiny">{YUE2_COVER_CAVEATS}</p>
     {/if}
     {#if form.engine === 'acestep'}<p class="muted tiny">The cover is as long as the source; it works without lyrics.</p>{/if}

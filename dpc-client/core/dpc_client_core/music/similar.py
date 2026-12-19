@@ -479,6 +479,17 @@ async def run_song_job(runner: Any, job: dict) -> None:
                 return
             runner._song_precision[job_id] = precision
             vram_mib = precision.vram_mib
+            if job["type"] == js.COVER:
+                # The score comes first, from SheetSage2 on the same server: the lease holds the larger known figure.
+                sheet = getattr(engine, "sheetsage2_problem", None)
+                problem = sheet() if callable(sheet) else "audio.cpp does not report its SheetSage2 package"
+                if problem:
+                    await runner._refuse(job_id, f"a cover on YuE2 backbone {backbone} runs on audio.cpp, which needs "
+                                                 f"SheetSage2 for the score: {problem}")
+                    return
+                known = [v for v in (vram_mib, ac.SHEETSAGE2_PRECISIONS[ac.SHEETSAGE2_PRECISION].vram_mib)
+                         if v is not None]
+                vram_mib = max(known) if known else None
         try:
             prepared = await _prepare(runner, job, out_dir, source_wav)
         except (_JobFailure, MusicJobError, MusicEngineError) as exc:
@@ -636,6 +647,8 @@ async def _prepare(runner: Any, job: dict, out_dir: Path, source_wav: Path) -> _
                            endpoint="/synth")
     elif key == js.ENGINE_YUE2 and job_type == js.GENERATE_SIMILAR:
         pass        # its bodies wait for the codes, on the card (`_same_style_on_yue2`)
+    elif key == js.ENGINE_YUE2 and job_type == js.COVER and on_audiocpp(runner, job):
+        pass        # its bodies wait for the score, on the card (`_cover_on_audiocpp`)
     elif on_audiocpp(runner, job):
         from .runner import ace_music_request_name, build_yue2_audiocpp_body
         check_song_context(params)
@@ -723,6 +736,8 @@ async def _on_the_card(runner: Any, job: dict, prepared: _Prepared, engine: Any)
     try:
         if job_type == js.COVER and key == js.ENGINE_ACESTEP:
             await _cover_on_acestep(runner, job, prepared, engine, engine_job)
+        elif job_type == js.COVER and on_audiocpp(runner, job):
+            await _cover_on_audiocpp(runner, job, prepared, engine)
         elif job_type == js.COVER:
             await _cover_on_yue2(runner, job, prepared, engine, engine_job)
         elif job_type == js.GENERATE_SIMILAR and key == js.ENGINE_YUE2:
@@ -1073,6 +1088,108 @@ async def _cover_on_yue2(runner: Any, job: dict, prepared: _Prepared, engine: An
                       "context": context}
     await runner._progress(job_id, 0.1)
     await runner._produce_yue2(job_id, text_view(params), prepared.seed, engine, engine_job)
+
+
+def _score_of(raw: bytes, engine_name: str) -> str:
+    """The ABC score in a stored `transcribe.result.json` (`{"abc": ...}`); `_JobFailure` when it holds none."""
+    from .runner import _JobFailure
+    try:
+        abc = json.loads(raw.decode("utf-8")).get("abc")
+    except (ValueError, UnicodeDecodeError, AttributeError) as exc:
+        raise _JobFailure(f"the stored score is not the JSON {engine_name} returns: {exc}")
+    if not isinstance(abc, str) or not abc.strip():
+        raise _JobFailure("SheetSage2 heard no score in the source; a cover needs one (try acestep)")
+    return abc
+
+
+async def _score_on_audiocpp(runner: Any, job_id: str, engine: Any, heard: Path, source_s: float) -> bytes:
+    """SheetSage2 on audio.cpp (`/v1/tasks/run`, the levelled mono source at the model's rate): the `score` artifact's
+    text, as the bytes `{"abc": ..., "engine": "audio.cpp"}` the job stores like yue2.cpp's `/transcribe` answer."""
+    from . import audiocpp as ac
+    from .runner import _JobFailure
+    await runner._check(job_id)
+    timeout_s = transcribe_timeout_s(runner.engine_job_timeout_s, source_s)
+    result = await runner._engine_call(job_id, engine, engine.run_task(
+        ac.SHEETSAGE2_MODEL_ID, {}, source=heard, rate=ac.SHEETSAGE2_INPUT_RATE, channels=1, timeout_s=timeout_s))
+    abc = next((a.get("payload") for a in (result.get("artifacts") or [])
+                if isinstance(a, Mapping) and a.get("id") == "score"), None)
+    if not isinstance(abc, str) or not abc.strip():
+        raise _JobFailure("SheetSage2 on audio.cpp answered no score for the source; a cover needs one (try acestep)")
+    return json.dumps({"abc": abc, "engine": ac.ENGINE_ID}, ensure_ascii=False).encode("utf-8")
+
+
+def yue2_cover_tokens(source_s: float) -> Tuple[int, int]:
+    """`(semantic_min_tokens, semantic_max_tokens)` of a cover on audio.cpp: the floor is the source's own frame count
+    (`yue2_cover_length`), the cap the budget yue2.cpp's request gives (`job_schemas.yue2_semantic_budget`: the
+    source's seconds and one more, past the preset's 9000 only when the source needs it), never under the floor."""
+    length = yue2_cover_length(source_s)
+    floor = int(length["semantic_sampling"]["min_tokens"])
+    return floor, max(floor, js.yue2_semantic_budget(length))
+
+
+async def _cover_on_audiocpp(runner: Any, job: dict, prepared: _Prepared, engine: Any) -> None:
+    """The cover of `_cover_on_yue2` with both steps on audio.cpp under the job's one lease: SheetSage2's score of the
+    source (heard levelled when it is too loud), then the same preparation of style and lyrics against the score, then
+    YuE2 on audio.cpp with the score as each variant's `options.abc` and the source's length as its token floor."""
+    from . import audiocpp as ac
+    from .runner import ace_music_request_name, build_yue2_audiocpp_body, variant_seed
+    job_id, params = job["id"], job["params"]
+    backbone = params.get("backbone") or js.YUE2_BACKBONE_DEFAULT
+    out_dir = runner.generated_root / job_id
+    await runner._progress(job_id, 0.02)
+    precision = runner._song_precision.get(job_id) or engine.yue2_precision(backbone)
+    sheet_precision = ac.SHEETSAGE2_PRECISIONS[ac.SHEETSAGE2_PRECISION]
+    mismatch = await asyncio.to_thread(engine.package_pin_problem, ac.SHEETSAGE2_FAMILY, sheet_precision)
+    if mismatch:
+        raise MusicEngineError("not_installed", mismatch)
+    # One start registers both: the server holds one model at a time and loads each at its first run, so the score
+    # and the song need no restart between them (`AudioCppServer._serves`).
+    await runner._start_engine(job_id, ac.KEY, engine,
+                               models=[engine.sheetsage2_registration(), engine.yue2_registration(backbone, precision)])
+    have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
+    source_s = prepared.dress.qa_override["requested_s"] if prepared.dress.qa_override else float(params["duration_s"])
+    heard, level = await _level_for_transcriber(runner, prepared.source_wav, out_dir)
+    if TRANSCRIBE_PAYLOAD in have:
+        raw = await runner._call(runner.store.read_payload, job_id, TRANSCRIBE_PAYLOAD)
+    else:
+        raw = await _score_on_audiocpp(runner, job_id, engine, heard, source_s)
+        await runner._call(runner.store.write_payload, job_id, TRANSCRIBE_PAYLOAD, raw, endpoint="/v1/tasks/run")
+    abc = _score_of(raw, "audio.cpp")
+    score = cs.keep_vocal_voice(abc) if params.get("vocal_only") else abc
+    style, style_changes = cs.agree_style(caption_sent(params), score)
+    lyrics, matched = _lyrics_against_score(params, score)
+    lyrics, matched = _fit_without_copies(params, source_s, style, score, lyrics, matched)
+    context = check_cover_context(params, source_s, style, lyrics, score)
+    min_tokens, max_tokens = yue2_cover_tokens(source_s)
+    view = text_view(params, style)
+    if lyrics is not None:       # as `build_yue2_song_body` sends them: none matched leaves the job's own lines
+        view["lyrics"] = lyrics
+    for index in range(int(params["variants"])):
+        name = ace_music_request_name(index + 1)
+        if name not in have:
+            body = build_yue2_audiocpp_body(view, variant_seed(prepared.seed, index), abc=score,
+                                            min_tokens=min_tokens, max_tokens=max_tokens)
+            await runner._call(runner.store.write_payload, job_id, name, body, endpoint="/v1/tasks/run")
+    now = await runner._get(job_id)
+    sha = next((p["sha256"] for p in (now or {}).get("payloads") or [] if p["name"] == TRANSCRIBE_PAYLOAD), None)
+    if sha:
+        prepared.dress.extra_payloads[TRANSCRIBE_PAYLOAD] = sha
+    song = prepared.dress.song
+    song["score_abc_sha256"] = prov.text_sha256(abc)
+    if score != abc:
+        song["score_sent_sha256"] = prov.text_sha256(score)
+    song["transcribe_level"] = level
+    song["style_sent"] = style
+    song["style_changes"] = style_changes
+    song["section_match"] = matched
+    song["length"] = {"source_s": round(source_s, 3), "semantic_min_tokens": min_tokens,
+                      "semantic_max_tokens": max_tokens,
+                      "by": "the floor at the source's own frame count, the cap after Ruach Studio's rule for a song "
+                            "over a backing (yue2_cover_length), sent as audio.cpp's semantic_min_tokens and "
+                            "semantic_max_tokens",
+                      "context": context}
+    await runner._progress(job_id, 0.1)
+    await runner._produce_yue2_on_audiocpp(job_id, view, prepared.seed, engine, precision)
 
 
 # -- same style on yue2.cpp: the describer, the codes, the section ---------------------------------------

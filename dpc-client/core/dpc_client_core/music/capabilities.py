@@ -190,7 +190,8 @@ SONG_WORDS = {
     ("cover", "yue2"): "yue2.cpp (the default cover engine): SheetSage2 /transcribe makes the source's ABC score "
                        "(levelled first when too loud), then /synth sings it with the lyrics matched to its sections, "
                        "in the target style agreed with the score's tempo and key, as long as the source (Ruach "
-                       "Studio's cover chain)",
+                       "Studio's cover chain); on audio.cpp instead when its SheetSage2 and YuE2 packages are "
+                       "here (the same steps)",
 }
 # What a yue2 cover's refusal offers instead (Mike 2026-11-26: acestep.cpp cover is the fallback).
 COVER_FALLBACK_WORDS = "a cover on acestep.cpp runs without it and needs no lyrics (engine acestep)"
@@ -422,8 +423,8 @@ class MusicCapabilities:
 
     def _yue2_on_audiocpp_status(self, cpp: EngineStatus) -> EngineStatus:
         """YuE2's status when yue2.cpp is not available (`cpp`): audio.cpp's, under YuE2's key, while a YuE2 backbone
-        is ready there; else `cpp` itself. A job then names that backbone (`check_params`); a cover and same style
-        stay on yue2.cpp, whose own checks refuse them."""
+        is ready there; else `cpp` itself. A job then names that backbone (`check_params`); same style
+        stays on yue2.cpp, whose own checks refuse it; a cover runs here when SheetSage2's package is too."""
         ready = [b for b, info in {**self._yue2_audiocpp_backbones(),
                                    **self._yue2_audiocpp_backbones(js.YUE2_STOCK)}.items() if info.get("present")]
         engine = self._engines.get(AUDIOCPP_KEY)
@@ -587,6 +588,21 @@ class MusicCapabilities:
         except Exception as exc:
             return f"checking the SheetSage2 transcriber failed: {exc}"
 
+    def _cover_on_audiocpp_ready(self) -> bool:
+        """Whether a YuE2 cover can run on audio.cpp here: its SheetSage2 package for the score and a YuE2 package
+        for the song (`runner.yue2_on_audiocpp`), so yue2.cpp's own transcriber is not needed."""
+        sheet = getattr(self._engines.get(AUDIOCPP_KEY), "sheetsage2_problem", None)
+        if not callable(sheet):
+            return False
+        try:
+            if sheet() is not None:
+                return False
+        except Exception:
+            logger.warning("music: asking audio.cpp whether SheetSage2 is here failed", exc_info=True)
+            return False
+        return any(info.get("present") for info in {**self._yue2_audiocpp_backbones(),
+                                                    **self._yue2_audiocpp_backbones(js.YUE2_STOCK)}.values())
+
     def _yue2_tokenizer_problem(self) -> Optional[str]:
         """Why yue2.cpp cannot read a source's codes (`--tokenizer`), or None. A stand-in engine that does not say
         (a single test probe) cannot."""
@@ -624,7 +640,7 @@ class MusicCapabilities:
                                                      "engine (install ffmpeg)"}
         if job_type == js.COVER and key == js.ENGINE_YUE2:
             problem = self._yue2_transcriber_problem()
-            if problem:
+            if problem and not self._cover_on_audiocpp_ready():
                 return {"status": UNSUPPORTED, "reason": f"yue2.cpp cover: {problem}; {COVER_FALLBACK_WORDS}"}
         if same_style_yue2:
             problem = self._yue2_tokenizer_problem()

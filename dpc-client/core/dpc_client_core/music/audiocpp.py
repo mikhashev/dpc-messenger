@@ -234,12 +234,13 @@ ACE_MUSIC_ATTRIBUTION = {"text": "ACE Music", "url": "https://acemusic.ai"}
 # an ABC score artifact out). One package, in the original precision (`orig`): the spec offers no other and its docs
 # say Q8 is not supported, so there is no `[music]` precision setting for it and the settings table shows the word
 # without a choice. The session option `attention_tile_rows` 1024 bounds each encoder score tensor below 512 MiB for
-# the 300 s window (the spec's own advice). This slice only downloads and registers the package; no job runs on it yet
-# (Mike's call, team chat 791, 2026-12-19). Peak VRAM unmeasured. Licence: CC BY-NC 4.0 (the repository card).
+# the 300 s window (the spec's own advice). A cover job runs it for the score (`similar._cover_on_audiocpp`, Mike's call,
+# team chat 783 and 791, 2026-12-19). Peak VRAM unmeasured. Licence: CC BY-NC 4.0 (the repository card).
 SHEETSAGE2_MODEL_ID = "sheetsage2"
 SHEETSAGE2_FAMILY = "sheetsage2"
 SHEETSAGE2_TASK = "midi"
 SHEETSAGE2_NAME = "SheetSage2"
+SHEETSAGE2_INPUT_RATE = 48000   # the rate its run takes the source at (measured on the live server, 2026-12-19)
 SHEETSAGE2_PRECISION = "orig"
 SHEETSAGE2_PRECISIONS: Dict[str, PackagePrecision] = {
     SHEETSAGE2_PRECISION: PackagePrecision(SHEETSAGE2_PRECISION, Path("SheetSage2-GGUF") / "sheetsage2-orig.gguf"),
@@ -747,7 +748,7 @@ class AudioCppServer(SupervisedEngine):
 
     def sheetsage2_problem(self) -> Optional[str]:
         """Why SheetSage2 cannot run here, without paths (the capability report reaches peers), or None when it can:
-        the server binary and the SheetSage2 package are both here. No job is routed to it yet."""
+        the server binary and the SheetSage2 package are both here. A cover job asks it before taking SheetSage2's score (`runner.yue2_on_audiocpp`)."""
         return self._package_problem(lambda: SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION], SHEETSAGE2_NAME)
 
     def yue2_problem(self, backbone: str) -> Optional[str]:
