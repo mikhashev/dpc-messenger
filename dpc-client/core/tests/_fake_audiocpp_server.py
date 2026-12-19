@@ -26,7 +26,8 @@ read from that file's WAV header (null when it is not a WAV).
 config says),
 `fail_run` (400 `invalid_request_error`), `ace_music` (above), `sheetsage2` (a run of a `midi` model of family `sheetsage2`
 answers a Base64 ABC `score` artifact and an `events` one; it needs audio input), `yue2` (above), `busy_run` (503 `server_busy`), `unload_fails` (500),
-`separation` (above), `qwen_segments` and `qwen_refuses_timestamps` (a run of a `qwen3_asr` model, below), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
+`separation` (above), `asr_by_length` (a run of an `asr` model answers `phrase <ms>` from its input's length; exactly one second answers
+`\u2026`; a `gigaam_vad` run answers five spans whatever the mode), `qwen_segments` and `qwen_refuses_timestamps` (a run of a `qwen3_asr` model, below), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
 other requests meanwhile).
 `FAKE_AUDIOCPP_RECORD`, when set, is a folder where the start (`000-start.json`: argv and the config of the
 latest start; every start is one more line of `starts.jsonl`) and each POST body (`<n>-<route>.json`,
@@ -81,6 +82,27 @@ def wav_format(path):
         return None
     channels, rate = struct.unpack("<HI", head[22:28])
     return {"rate": rate, "channels": channels}
+
+
+def wav_frames(path):
+    """The frame count of a canonical WAV (a 44-byte header, then the data), or None."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(44)
+    except (OSError, TypeError):
+        return None
+    if len(head) < 44 or head[:4] != b"RIFF" or head[36:40] != b"data":
+        return None
+    channels, bits = struct.unpack("<H", head[22:24])[0], struct.unpack("<H", head[34:36])[0]
+    return struct.unpack("<I", head[40:44])[0] // max(1, channels * (bits // 8))
+
+
+def phrase_text(path):
+    """Mode `asr_by_length`: what a recognition of this input answers, from its length alone: `phrase <ms>`, and
+    `\u2026` (punctuation only) for exactly one second."""
+    fmt, frames = wav_format(path), wav_frames(path)
+    ms = round(frames * 1000 / fmt["rate"]) if fmt and frames is not None else 0
+    return "\u2026" if ms == 1000 else f"phrase {ms}"
 
 
 def error(status, message, kind):
@@ -171,7 +193,8 @@ def main():
     async def run(req):
         body = await req.json()
         audio_in = (body.get("request") or {}).get("audio")
-        recorded("tasks-run", {**body, "_input_wav": wav_format(audio_in)} if audio_in else body)
+        recorded("tasks-run", {**body, "_input_wav": wav_format(audio_in), "_input_frames": wav_frames(audio_in)}
+                 if audio_in else body)
         model = body.get("model")
         if model not in registered:
             return error(400, f"unknown model id: {model}", "invalid_request_error")
@@ -240,6 +263,16 @@ def main():
             return web.json_response({"audio": base64.b64encode(song).decode("ascii"), "sample_rate": 48000,
                                       "channels": 2, "artifacts": artifacts,
                                       "timing": {"wall_ms": 1.0, "audio_duration_ms": frames * 40.0}})
+        if registered[model]["task"] == "vad" and registered[model]["family"] == "gigaam_vad":
+            # As GigaAM VAD answers (measured live): `segments` in samples at the input's 16 kHz, `confidence`, and
+            # `timing`. Five spans of a 10 s stem; a run of any other length is not asked.
+            return web.json_response({"segments": [
+                {"start_sample": a, "end_sample": b, "confidence": 0.98} for a, b in (
+                    (16000, 48000), (64000, 72000), (80000, 82000), (90000, 130000), (136000, 152000))],
+                "timing": {"wall_ms": 1.0}})
+        if "asr_by_length" in modes and registered[model]["task"] == "asr":
+            return web.json_response({"text": phrase_text(audio), "language": request.get("language", "ru"),
+                                      "timing": {"wall_ms": 1.0}})
         if registered[model]["task"] == "asr" and registered[model]["family"] == "gigaam_asr":
             # As GigaAM v4 answers a long recording (measured live): `text` and `segments` with `start_sample` and
             # `end_sample` at 16 kHz (no `sample_rate` in the result), `confidence` 0, and `timing`. No language is

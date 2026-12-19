@@ -376,6 +376,51 @@ def segments_from_audiocpp(result: Any, rate: int) -> List[dict]:
     return out
 
 
+# The shortest phrase GigaAM VAD's span is recognised on its own: a shorter span (a breath, an interjection)
+# is joined to the span after it, or to the one before it at the end of the track, and the line keeps the
+# earlier start. Half a second is a guess, not a measured limit of the models (unconfirmed live).
+VAD_MIN_PHRASE_S = 0.5
+
+
+def phrases_from_vad(result: Any, rate: int, total: int, min_s: float = VAD_MIN_PHRASE_S) -> List[Tuple[int, int]]:
+    """`[(start_sample, end_sample)]` at `rate` Hz, one per sung phrase, from an audio.cpp `vad` result's
+    `segments` (`{start_sample, end_sample, confidence}`, at the result's `sample_rate` else `rate`): sorted by
+    start, clamped to `total` samples, a span with no whole-number start or end, or with no length, left out.
+    A span shorter than `min_s` is joined to the next one (the cut runs from its start to the next one's end),
+    and a short last span to the one before it. No usable segment gives `[]`."""
+    if not isinstance(result, dict) or not isinstance(result.get("segments"), list):
+        return []
+    sample_rate = result.get("sample_rate")
+    sample_rate = sample_rate if isinstance(sample_rate, (int, float)) and not isinstance(sample_rate, bool) \
+        and sample_rate > 0 else rate
+    scale = rate / sample_rate
+    spans: List[Tuple[int, int]] = []
+    for seg in result["segments"]:
+        if not isinstance(seg, dict):
+            continue
+        a, b = _finite(seg.get("start_sample")), _finite(seg.get("end_sample"))
+        if a is None or b is None:
+            continue
+        start, end = int(round(a * scale)), min(int(round(b * scale)), total)
+        if start >= 0 and end > start:
+            spans.append((start, end))
+    spans.sort()
+    floor = int(round(min_s * rate))
+    out: List[List[int]] = []
+    i = 0
+    while i < len(spans):
+        start, end = spans[i]
+        while end - start < floor and i + 1 < len(spans):
+            i += 1
+            end = max(end, spans[i][1])
+        out.append([start, end])
+        i += 1
+    if len(out) > 1 and out[-1][1] - out[-1][0] < floor:
+        out[-2][1] = max(out[-2][1], out[-1][1])
+        out.pop()
+    return [(a, b) for a, b in out]
+
+
 def lines_from_segments(segments: Any) -> List[dict]:
     """Timed `mp.lyrics/1` lines from `[{start, end, text}]` segments: one line per
     segment with text, whitespace collapsed, sorted by start; `t_end` kept when it is
