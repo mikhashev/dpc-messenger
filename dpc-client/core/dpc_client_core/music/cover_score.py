@@ -411,13 +411,68 @@ def _section_at(parts: Sequence[Mapping[str, Any]], seconds: float) -> int:
 
 # -- pre-tagging untagged lyrics --------------------------------------------------------------------------
 
+SNAP_BARS = 2           # a section opens on the line starting within this many bars of the score's boundary
+CHORUS_MIN_LINES = 4    # a chorus's opening line only starts a new chorus after this many lines: "hey, hey" stays one
+
+
+def _opening_starts(parts: Sequence[Mapping[str, Any]], sung_times: Sequence[Tuple[int, float]], bar: float,
+                    pickup: float) -> List[float]:
+    """Per part, the time from which a line belongs to it: the start of the nearest unused later line when that is
+    within `SNAP_BARS` bars of the boundary (the singer's phrase, not the score's grid, opens the section), else the
+    boundary less the pickup. A part with no notes is never snapped: the line nearest it is the end of the sung part
+    before. Never earlier than the part before."""
+    starts: List[float] = [float("-inf")]
+    used: set = set()
+    last_index = -1
+    for part in parts[1:]:
+        boundary = part["start_s"]
+        best: Optional[Tuple[int, float]] = None
+        for index, stamp in (sung_times if part["sung"] else ()):
+            if index <= last_index or index in used:
+                continue
+            if abs(stamp - boundary) <= SNAP_BARS * bar and (best is None or abs(stamp - boundary) < abs(best[1] - boundary)):
+                best = (index, stamp)
+        if best is None:
+            starts.append(max(starts[-1], boundary - pickup))
+        else:
+            used.add(best[0])
+            last_index = best[0]
+            starts.append(max(starts[-1], best[1]))
+    return starts
+
+
+def _tag_of_part(parts: Sequence[Mapping[str, Any]], index: int) -> str:
+    """The tag a score part is written under: a silence after the last sung part is the `Outro` (a leading one stays
+    the `Intro`); no tag is invented, only a part that gets lines is named."""
+    last_sung = max((i for i, p in enumerate(parts) if p["sung"]), default=None)
+    if last_sung is not None and index > last_sung and _clean_label(parts[index]["label"]) == "silence":
+        return "Outro"
+    return _tag_for(parts[index]["label"])
+
+
+def _part_opened_by(opens: Sequence[float], seconds: float) -> int:
+    """The index of the last part opened by `seconds` (`_opening_starts`), the first part when none is."""
+    here = 0
+    for i, begun in enumerate(opens):
+        if begun <= seconds:
+            here = i
+    return here
+
+
+def _opening_key(line: str) -> str:
+    """The first three words of a line, lowercase and without punctuation: what a repeated chorus opening is
+    recognised by."""
+    return " ".join(re.sub(r"[^\w\s]", "", line.lower()).split()[:3])
+
 
 def pre_tag(lines: Sequence[str], times: Sequence[Any], abc: str) -> Optional[List[str]]:
     """Untagged lyrics cut into blocks at the score's section boundaries by their line times, each block under
     its section's tag; or None when they should not be pre-tagged (a tag line already, no named section in the
     score, times not one per line, or a sung line without a time).
 
-    Half a bar of pickup is allowed. A line that is not sung (a `(cue)`) uses its time when it has one, and
+    A section opens on the line nearest its boundary within `SNAP_BARS` bars, else half a bar of pickup is allowed.
+    A chorus splits where its opening line returns after at least `CHORUS_MIN_LINES` lines; a silence after the last
+    sung part is the `Outro`. A line that is not sung (a `(cue)`) uses its time when it has one, and
     otherwise stays with the block around it (before the first timed line, with the first block)."""
     if any(_tag_of(line) is not None for line in lines):
         return None
@@ -431,15 +486,23 @@ def pre_tag(lines: Sequence[str], times: Sequence[Any], abc: str) -> Optional[Li
         return None
     if any(_is_sung(line) and stamp is None for line, stamp in zip(lines, stamps)):
         return None
-    pickup = (bar_seconds(abc) or 2.0) / 2
+    bar = bar_seconds(abc) or 2.0
+    pickup = bar / 2
+    sung_times = [(i, stamp) for i, (line, stamp) in enumerate(zip(lines, stamps))
+                  if stamp is not None and _is_sung(line)]
+    opens = _opening_starts(parts, sung_times, bar, pickup)
+
     out: List[str] = []
     waiting: List[str] = []            # lines before the first one with a time
     section: Optional[int] = None
+    tag = ""
+    first_key: Optional[str] = None    # the opening of the current block, to split a long chorus where it returns
+    sung_in_block = 0
     for line, stamp in zip(lines, stamps):
         if not line.strip() or stamp is None:
             (waiting if section is None else out).append(line)
             continue
-        here = _section_at(parts, stamp + pickup)
+        here = _part_opened_by(opens, stamp)
         if here != section:
             if section is None:
                 lead = 0
@@ -449,10 +512,22 @@ def pre_tag(lines: Sequence[str], times: Sequence[Any], abc: str) -> Optional[Li
                 waiting = waiting[lead:]
             if out and out[-1].strip():
                 out.append("")
-            out.append(f"[{_tag_for(parts[here]['label'])}]")
+            tag = _tag_of_part(parts, here)
+            out.append(f"[{tag}]")
             out.extend(waiting)
+            first_key = next((_opening_key(w) for w in waiting if _is_sung(w)), None) or None
+            sung_in_block = sum(1 for w in waiting if _is_sung(w))
             waiting = []
             section = here
+        if tag == "Chorus" and _is_sung(line):
+            key = _opening_key(line)
+            if first_key is None:
+                first_key = key or None
+            elif key == first_key and sung_in_block >= CHORUS_MIN_LINES:
+                out.extend(["", "[Chorus]"])
+                sung_in_block = 0
+        if _is_sung(line):
+            sung_in_block += 1
         out.append(line)
     out.extend(waiting)
     return out
@@ -508,16 +583,17 @@ def _line_times(blocks: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str,
 
 
 def _assign_sections(heard: Sequence[Optional[float]], parts: Sequence[Mapping[str, Any]],
-                     bar: float) -> List[Optional[int]]:
-    """The section each block belongs to: where it is heard, a bar of pickup allowed; a block heard late in a
-    section belongs there only when it continues the block before; never back to an earlier section."""
+                     bar: float, opens: Optional[Sequence[float]] = None) -> List[Optional[int]]:
+    """The section each block belongs to: where it is heard, the section opened by the line nearest its boundary
+    (`opens`, as `pre_tag` cuts), else a bar of pickup allowed; a block heard late in a section belongs there only
+    when it continues the block before; never back to an earlier section."""
     out: List[Optional[int]] = []
     last: Optional[int] = None
     for h in heard:
         if h is None:
             out.append(None)
             continue
-        candidate = _section_at(parts, h + bar)
+        candidate = _part_opened_by(opens, h) if opens is not None else _section_at(parts, h + bar)
         part = parts[candidate]
         share = (h - part["start_s"]) / max(1e-6, part["end_s"] - part["start_s"])
         if share > LATE_SHARE and candidate != last:
@@ -552,13 +628,15 @@ def match_sections(abc: str, lines: Sequence[str], rows: Sequence[Mapping[str, A
     times = _line_times(blocks, rows)
     heard = [times[b["first"]] if b["first"] is not None else None for b in blocks]
     bar = bar_seconds(abc) or 2.0
-    sections = _assign_sections(heard, parts, bar)
+    sung_rows = [(j, stamp) for j, row in enumerate(rows) if isinstance(row, Mapping) and not row.get("guessed")
+                 for stamp in [_reading(row.get("start"))] if stamp is not None]
+    sections = _assign_sections(heard, parts, bar, _opening_starts(parts, sung_rows, bar, bar))
 
     tagged = [b["tag"] for b in blocks if b["tag"]]
     lower = sum(1 for t in tagged if t[0].islower()) * 2 > len(tagged)
 
     def written_tag(index: int) -> str:
-        tag = _tag_for(parts[index]["label"])
+        tag = _tag_of_part(parts, index)
         return tag.lower() if lower else tag
 
     chunks: List[str] = []
@@ -600,6 +678,11 @@ def match_sections(abc: str, lines: Sequence[str], rows: Sequence[Mapping[str, A
         current = state["current"]
         if not block["body"].strip():
             entry.update(new_tag=None, section=None, at=None, status="dropped")
+        elif (section is not None and section == current and state["placed"] and block["tag"]
+              and match_kind(block["tag"]) == "chorus" == match_kind(parts[section]["label"])):
+            # one long score section can hold several choruses (pre_tag splits them): each keeps its own tag
+            chunks.append(f"[{block['tag']}]\n{block['body']}")
+            entry.update(new_tag=block["tag"], section=section + 1, at=h, status="kept")
         elif section is not None and section == current and state["placed"]:
             chunks[-1] += "\n\n" + block["body"]
             entry.update(new_tag=None, section=section + 1, at=h, status="merged")
