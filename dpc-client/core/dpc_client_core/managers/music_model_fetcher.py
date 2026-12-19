@@ -169,6 +169,16 @@ class DownloadError(RuntimeError):
     """A file did not arrive whole; what is in its .part is kept for the next try."""
 
 
+def _pause(seconds: float, cancelled: Optional[Callable[[], bool]]) -> None:
+    """Sleep `seconds`, in short steps so a cancel ends the wait."""
+    end = time.monotonic() + seconds
+    while True:
+        left = end - time.monotonic()
+        if left <= 0 or (cancelled is not None and cancelled()):
+            return
+        time.sleep(min(0.1, left))
+
+
 class DownloadCancelled(Exception):
     """The person cancelled the download. Not a DownloadError, so it is never retried; the .part is kept."""
 
@@ -379,6 +389,7 @@ def _one_request(pinned: PinnedFile, part: Path, landed: _Landed,
     headers = {"Range": f"bytes={landed.have}-"} if landed.have else {}
     request = urllib.request.Request(pinned.url(), headers=headers)
     with urlopen(request, timeout=_TIMEOUT_S) as resp:
+        _check_cancelled(cancelled)   # before anything touches the .part (a 200 would restart it)
         status = getattr(resp, "status", None) or resp.getcode()
         if landed.have and status == 206:
             start = _range_start(resp.headers.get("Content-Range"))
@@ -453,7 +464,8 @@ def fetch_file(pinned: PinnedFile, dest: Path, progress: Optional[Callable[[int]
             stage("connecting" if attempt == 1 else "retrying", host=urllib.parse.urlsplit(pinned.url()).hostname,
                   attempt=attempt, max_attempts=attempts)
         if attempt > 1 and _RETRY_PAUSE_S:
-            time.sleep(_RETRY_PAUSE_S * (attempt - 1))
+            _pause(_RETRY_PAUSE_S * (attempt - 1), cancelled)
+            _check_cancelled(cancelled)
         try:
             _one_request(pinned, part, landed, progress, stage, cancelled)
         except _RangeNotContinued as e:
@@ -480,6 +492,7 @@ def fetch_file(pinned: PinnedFile, dest: Path, progress: Optional[Callable[[int]
             logger.info("%s: %d of %d bytes after try %d (%s); continuing", pinned.name, landed.have,
                         pinned.size, attempt, last_error or "the connection ended early")
     if landed.have < pinned.size:
+        _check_cancelled(cancelled)   # a cancel that met a network error is still a cancel
         raise DownloadError(
             f"{pinned.name}: the download stopped at {landed.have} of {pinned.size} bytes "
             f"({last_error or 'the connection ended early'}); install again to continue from there")
@@ -756,6 +769,8 @@ class AudioCppPackageSet(MusicModelSet):
         offered = audiocpp.precisions_of(self.FAMILY, self.BACKBONE)[precision]
         vram = (f"expected peak VRAM {offered.vram_mib / 1024:.2f} GiB ({offered.vram_note})" if offered.vram_mib
                 else "expected peak VRAM unmeasured")
+        if len(self.PRECISIONS) == 1:   # nothing else to choose in the engine settings
+            return f"{self.PURPOSE} ({vram})"
         return f"{self.PURPOSE} ({vram}; another precision in the engine settings)"
 
 

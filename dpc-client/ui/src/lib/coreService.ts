@@ -1129,7 +1129,9 @@ export async function connectToCoreService() {
                     modelDownloadProgress.set(message.payload);
                 }
                 else if (message.event === "model_download_failed") {
-                    console.error("Model download failed:", message.payload);
+                    // A cancel the person asked for is no error.
+                    if (message.payload?.cancelled) console.info("Model download cancelled:", message.payload);
+                    else console.error("Model download failed:", message.payload);
                     modelDownloadFailed.set(message.payload);
                 }
                 // Agent Telegram linking events (v0.15.0+)

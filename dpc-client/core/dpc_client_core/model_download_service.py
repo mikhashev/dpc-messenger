@@ -413,8 +413,8 @@ class ModelDownloadService:
         entry: Dict[str, Any] = {"state": state}
         if error is not None:
             entry["error"] = error
-        if cancellable is not None and state == "downloading":
-            entry["cancellable"] = cancellable
+        if cancellable and state == "downloading":   # absent unless true, as the progress detail fields
+            entry["cancellable"] = True
         self._status[model_name] = entry
 
     def _missing_package(self, model_name: str) -> Optional[str]:
@@ -843,8 +843,10 @@ class ModelDownloadService:
     async def emit_started(self, model_name: str, cancellable: bool = False) -> None:
         self._set_status(model_name, "downloading", cancellable=cancellable)
         try:
-            await self.local_api.broadcast_event(
-                "model_download_started", {"model_name": model_name, "cancellable": cancellable})
+            payload: Dict[str, Any] = {"model_name": model_name}
+            if cancellable:
+                payload["cancellable"] = True
+            await self.local_api.broadcast_event("model_download_started", payload)
         except Exception:
             logger.debug("broadcast_event(model_download_started) failed", exc_info=True)
 

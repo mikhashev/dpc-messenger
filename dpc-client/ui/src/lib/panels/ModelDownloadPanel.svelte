@@ -71,6 +71,8 @@
   let runningModels = $state<string[]>([]);
   // model_name -> whether the running download can be cancelled (from the started event or the status).
   let cancellableMap = $state<Record<string, boolean>>({});
+  // model_name -> Cancel was pressed and the download has not ended yet ("Cancelling…", button disabled).
+  let cancellingMap = $state<Record<string, boolean>>({});
   // model_name -> the speed worked out from its progress events (downloadProgress.ts nextRate).
   let rateMap = $state<Record<string, RateSample>>({});
 
@@ -105,9 +107,12 @@
         }
         // A download that was running before this UI (re)connected.
         for (const [name, entry] of Object.entries(result.models)) {
+          // Also for a download the progress event listed first: its Cancel must not vanish after a reconnect.
+          if (entry.state === 'downloading' && entry.cancellable && !cancellableMap[name]) {
+            cancellableMap = { ...cancellableMap, [name]: true };
+          }
           if (entry.state === 'downloading' && !runningModels.includes(name)) {
             runningModels = [...runningModels, name];
-            if (entry.cancellable) cancellableMap = { ...cancellableMap, [name]: true };
             if (entry.bytes_done != null) {
               progressMap = { ...progressMap, [name]: {
                 model_name: name,
@@ -232,6 +237,8 @@
     untrack(() => {
       const { [modelName]: _can, ...cans } = cancellableMap;
       cancellableMap = cans;
+      const { [modelName]: _cancelling, ...rest2 } = cancellingMap;
+      cancellingMap = rest2;
     });
   }
 
@@ -344,9 +351,16 @@
     showModelDownloadDialog = true;
   }
 
+  function clearCancelling(modelName: string) {
+    const { [modelName]: _cancelling, ...rest } = cancellingMap;
+    cancellingMap = rest;
+  }
+
   // Cancel on the dialog or a running notice: the backend stops the download at its next chunk and
   // answers with model_download_failed (cancelled), which the effect above turns into the closed dialog.
   async function handleCancel(modelName: string) {
+    if (cancellingMap[modelName]) return;   // a second press would only be told "nothing to cancel"
+    cancellingMap = { ...cancellingMap, [modelName]: true };
     try {
       const answer = await cancelModelDownload(modelName, sendCommand);
       if (answer && answer.cancelled === false) {
@@ -355,9 +369,11 @@
         modelDownloadToastCommand = null;
         showModelDownloadToast = true;
         refreshStatus();
+        clearCancelling(modelName);
       }
     } catch (e) {
       console.error('[ModelDownload] cancel_model_download failed:', e);
+      clearCancelling(modelName);
     }
   }
 
@@ -461,6 +477,7 @@
   missingFiles={current?.missing_files ?? []}
   downloading={isDownloadingModel}
   cancellable={current ? !!cancellableMap[current.model_name] : false}
+  cancelling={current ? !!cancellingMap[current.model_name] : false}
   on:cancel={() => current && handleCancel(current.model_name)}
   progress={current ? (progressMap[current.model_name] ?? null) : null}
   rate={current ? (rateMap[current.model_name]?.rate ?? null) : null}
@@ -504,8 +521,8 @@
           <div class="notice-top">
             <span class="notice-text"><strong>{shownName(name)}</strong></span>
             <span class="notice-links">
-              {#if cancellableMap[name]}<button class="notice-link" data-cancel-download onclick={() => handleCancel(name)}>Cancel</button>{/if}
-              {#if rememberedInfo[name]}<button class="notice-link" onclick={() => showDownload(name)}>Show</button>{/if}
+              {#if cancellableMap[name]}<button type="button" class="notice-link" data-cancel-download disabled={!!cancellingMap[name]} onclick={() => handleCancel(name)}>{cancellingMap[name] ? 'Cancelling…' : 'Cancel'}</button>{/if}
+              {#if rememberedInfo[name]}<button type="button" class="notice-link" onclick={() => showDownload(name)}>Show</button>{/if}
             </span>
           </div>
           <div class="notice-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={p?.progress_percent ?? undefined}>

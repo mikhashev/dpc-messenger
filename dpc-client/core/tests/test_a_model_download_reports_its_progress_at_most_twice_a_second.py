@@ -133,7 +133,7 @@ def test_the_browser_download_runs_in_the_background_and_reports_bytes(tmp_path,
     middle, result = asyncio.run(run())
 
     assert middle == {
-        "state": "downloading", "cancellable": False, "bytes_done": 250, "total_bytes": 1000,
+        "state": "downloading", "bytes_done": 250, "total_bytes": 1000,
         "progress_percent": 25.0,
     }
     assert result["status"] == "success"

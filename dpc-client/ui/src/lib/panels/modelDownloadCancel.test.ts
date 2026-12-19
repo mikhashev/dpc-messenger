@@ -3,6 +3,7 @@
 // without the Svelte plugin), so the markup is checked in the source and the service call by a stub.
 import { describe, it, expect, vi } from 'vitest';
 import panelRaw from './ModelDownloadPanel.svelte?raw';
+import coreRaw from '../coreService.ts?raw';
 import dialogRaw from '../components/ModelDownloadDialog.svelte?raw';
 import { cancelModelDownload } from '../services/modelDownload';
 import { modelDownloadFailedToast } from '../utils/modelDownloadFailedToast';
@@ -17,7 +18,7 @@ describe('the dialog footer', () => {
         const hide = footer.indexOf('>Hide</button>');
         expect(cancel).toBeGreaterThan(footer.indexOf('{#if downloading}'));
         expect(cancel).toBeLessThan(hide);
-        expect(footer).toContain("on:click={handleCancelDownload}>Cancel</button>");
+        expect(footer).toContain("on:click={handleCancelDownload}>{cancelling ? 'Cancelling…' : 'Cancel'}</button>");
         expect(dialog).toContain("dispatch('cancel');");
         expect(dialog).toContain('export let cancellable: boolean = false;');
     });
@@ -29,7 +30,7 @@ describe('the dialog footer', () => {
 
 describe('the running notice', () => {
     it('has a Cancel link beside Show only when that download is cancellable', () => {
-        expect(panel).toContain('{#if cancellableMap[name]}<button class="notice-link" data-cancel-download onclick={() => handleCancel(name)}>Cancel</button>{/if}');
+        expect(panel).toContain('{#if cancellableMap[name]}<button type="button" class="notice-link" data-cancel-download disabled={!!cancellingMap[name]} onclick={() => handleCancel(name)}>{cancellingMap[name] ? \'Cancelling…\' : \'Cancel\'}</button>{/if}');
         expect(panel.indexOf('data-cancel-download')).toBeLessThan(panel.indexOf('showDownload(name)}>Show'));
     });
 
@@ -45,6 +46,50 @@ describe('the running notice', () => {
         expect(body).toContain('showModelDownloadDialog = false;');
         expect(body).toContain('refreshStatus();');
         expect(body).not.toMatch(/cancellableMap/);
+    });
+});
+
+describe('Cancel is pressed once', () => {
+    it('both buttons are type=button, disabled and read "Cancelling…" from the press', () => {
+        expect(dialog).toContain('<button type="button" class="btn-cancel" data-cancel-download disabled={cancelling}');
+        expect(panel).toContain('<button type="button" class="notice-link" data-cancel-download disabled={!!cancellingMap[name]}');
+        expect(panel).toContain('cancelling={current ? !!cancellingMap[current.model_name] : false}');
+    });
+
+    it('a second press is ignored, and a "cancelled: false" answer or an error frees the button', () => {
+        const at = panel.indexOf('async function handleCancel');
+        const body = panel.slice(at, panel.indexOf('\n  }\n', at));
+        expect(body).toContain('if (cancellingMap[modelName]) return;');
+        expect(body.indexOf('cancellingMap = {')).toBeLessThan(body.indexOf('await cancelModelDownload'));
+        expect(body.match(/clearCancelling\(modelName\)/g)).toHaveLength(2);   // refusal and error
+    });
+
+    it('the end of the download (finishRunning, called by the failed event) clears it too', () => {
+        const at = panel.indexOf('function finishRunning');
+        expect(panel.slice(at, panel.indexOf('\n  }\n', at))).toContain('cancellingMap = rest2;');
+    });
+});
+
+describe('Cancel survives a reconnect', () => {
+    it('refreshStatus fills cancellableMap for every downloading entry, not only an unlisted one', () => {
+        const at = panel.indexOf('async function refreshStatus');
+        const body = panel.slice(at, panel.indexOf('} catch', at));
+        const fill = body.indexOf("entry.state === 'downloading' && entry.cancellable && !cancellableMap[name]");
+        const listed = body.indexOf("entry.state === 'downloading' && !runningModels.includes(name)");
+        expect(fill).toBeGreaterThan(-1);
+        expect(fill).toBeLessThan(listed);
+        // the fill is not inside the unlisted-only branch
+        expect(body.slice(listed)).not.toContain('cancellableMap = {');
+    });
+});
+
+describe('a cancelled failure is logged as info', () => {
+    it('coreService does not console.error a failed event with cancelled: true', () => {
+        const core = coreRaw.replace(/\r\n/g, '\n');
+        const at = core.indexOf('message.event === "model_download_failed"');
+        const body = core.slice(at, core.indexOf('modelDownloadFailed.set', at));
+        expect(body).toContain('if (message.payload?.cancelled) console.info(');
+        expect(body).toContain('else console.error("Model download failed:"');
     });
 });
 

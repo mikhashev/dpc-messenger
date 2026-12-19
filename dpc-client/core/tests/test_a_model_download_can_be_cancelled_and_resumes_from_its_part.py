@@ -3,7 +3,7 @@
 Mike's call, team chat 795-796 (card A-MODEL-DOWNLOAD-CANNOT-BE-CANCELLED-ONCE-IT-STARTS). The music model sets
 read a cancel check the service's reporter carries; the fetch stops at the next chunk, keeps the .part, the status
 goes back to `missing`, and `model_download_failed` says `cancelled`. A Hugging Face download reports
-`cancellable: false` and cannot be stopped.
+carries no `cancellable` and cannot be stopped.
 """
 
 import asyncio
@@ -227,8 +227,8 @@ class TestHuggingFaceIsNotCancellable:
     async def test_started_and_status_say_cancellable_false(self, service):
         await service.emit_started("BAAI/bge-m3")
         assert service.local_api.named("model_download_started") == [
-            {"model_name": "BAAI/bge-m3", "cancellable": False}]
-        assert service.get_status("BAAI/bge-m3")["cancellable"] is False
+            {"model_name": "BAAI/bge-m3"}]          # the key is absent unless true
+        assert "cancellable" not in service.get_status("BAAI/bge-m3")
 
     @pytest.mark.asyncio
     async def test_a_finished_download_carries_no_cancellable(self, service):
@@ -245,7 +245,7 @@ class TestHuggingFaceIsNotCancellable:
             is_present=lambda config=None: False)
         monkeypatch.setitem(mds._OTHER_DOWNLOADS, "other-dl", other)
         await service.download_model("other-dl")
-        assert service.local_api.named("model_download_started")[0]["cancellable"] is False
+        assert "cancellable" not in service.local_api.named("model_download_started")[0]
         assert seen == [False]                                      # the reporter has no cancel check
 
 
@@ -254,3 +254,81 @@ class TestAFailureIsStillAFailure:
         asyncio.run(service.emit_failed("m", "boom"))
         assert service.get_status("m")["state"] == "failed"
         assert service.local_api.named("model_download_failed") == [{"model_name": "m", "error": "boom"}]
+
+
+class _Resp:
+    """A response that answers 200 with a body, as a server that ignored the Range."""
+    status = 200
+    headers = {"Content-Length": str(len(BODY))}
+
+    def __init__(self):
+        self._body = BODY
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, n):
+        chunk, self._body = self._body[:n], self._body[n:]
+        return chunk
+
+
+class TestCancelInTheFetchLoop:
+    def _pin_and_dest(self, tmp_path):
+        pinned = mmf.PinnedFile(REPO, REV, "a.gguf", "a.gguf", len(BODY), hashlib.sha256(BODY).hexdigest(), "x")
+        return pinned, tmp_path / "a.gguf"
+
+    def test_a_cancel_during_the_retry_pause_ends_the_wait_and_makes_no_new_request(self, tmp_path, monkeypatch):
+        import time
+        pinned, dest = self._pin_and_dest(tmp_path)
+        flag, calls = threading.Event(), []
+        monkeypatch.setattr(mmf, "_RETRY_PAUSE_S", 30)
+
+        def fake(request, timeout):
+            calls.append(1)
+            if len(calls) == 1:
+                threading.Timer(0.2, flag.set).start()      # the person presses Cancel during the pause
+            raise ConnectionError("dropped")
+        monkeypatch.setattr(mmf, "urlopen", fake)
+        started = time.monotonic()
+        with pytest.raises(mmf.DownloadCancelled):
+            mmf.fetch_file(pinned, dest, cancelled=flag.is_set)
+        assert time.monotonic() - started < 5                # not the 30 s pause
+        assert calls == [1]
+
+    def test_a_cancel_then_a_200_answer_leaves_the_part_alone(self, tmp_path, monkeypatch):
+        pinned, dest = self._pin_and_dest(tmp_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = mmf._part_of(dest, pinned)
+        part.write_bytes(BODY[:12])
+        flag = threading.Event()
+
+        def fake(request, timeout):
+            flag.set()                                       # the cancel lands while connecting
+            return _Resp()
+        monkeypatch.setattr(mmf, "urlopen", fake)
+        with pytest.raises(mmf.DownloadCancelled):
+            mmf.fetch_file(pinned, dest, cancelled=flag.is_set)
+        assert part.read_bytes() == BODY[:12]                # not truncated by a restart
+
+    def test_a_cancel_then_a_network_error_on_the_last_try_ends_cancelled(self, tmp_path, monkeypatch):
+        pinned, dest = self._pin_and_dest(tmp_path)
+        flag = threading.Event()
+
+        def fake(request, timeout):
+            flag.set()
+            raise ConnectionError("dropped")
+        monkeypatch.setattr(mmf, "urlopen", fake)
+        with pytest.raises(mmf.DownloadCancelled):
+            mmf.fetch_file(pinned, dest, attempts=1, cancelled=flag.is_set)
+
+    def test_the_same_error_without_a_cancel_is_still_a_failure(self, tmp_path, monkeypatch):
+        pinned, dest = self._pin_and_dest(tmp_path)
+
+        def fake(request, timeout):
+            raise ConnectionError("dropped")
+        monkeypatch.setattr(mmf, "urlopen", fake)
+        with pytest.raises(mmf.DownloadError):
+            mmf.fetch_file(pinned, dest, attempts=1, cancelled=lambda: False)

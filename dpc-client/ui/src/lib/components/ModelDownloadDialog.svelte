@@ -41,6 +41,8 @@
   export let downloading: boolean = false;
   // The running download can be stopped (the backend says so in model_download_started): Cancel shows.
   export let cancellable: boolean = false;
+  // Cancel was pressed and the download has not stopped yet: the button reads "Cancelling…" and is disabled.
+  export let cancelling: boolean = false;
   // The latest model_download_progress for it, null until the first one; and its speed in bytes/s.
   export let progress: ModelDownloadProgressEvent | null = null;
   export let rate: number | null = null;
@@ -178,7 +180,7 @@
       <div class="modal-footer">
         {#if downloading}
           {#if cancellable}
-            <button class="btn-cancel" data-cancel-download on:click={handleCancelDownload}>Cancel</button>
+            <button type="button" class="btn-cancel" data-cancel-download disabled={cancelling} on:click={handleCancelDownload}>{cancelling ? 'Cancelling…' : 'Cancel'}</button>
           {/if}
           <button class="btn-download" on:click={handleClose}>Hide</button>
         {:else}
