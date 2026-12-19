@@ -106,7 +106,9 @@ def _runs(record: Path):
 
 
 def _leftovers(home: Path):
-    return list((home / "music").glob("transcribe-*"))
+    """The run's scratch folder is gone: it lives under `temp/audio-cpp/` (a crash leaves it to the server's sweep),
+    never in the music folder."""
+    return list((home / "music").glob("transcribe-*")) + list((home / "temp" / "audio-cpp").glob(ac.WORK_PREFIX + "*"))
 
 
 # -- gigaam_asr: the vocals, then the model, times from the samples ---------------------------------
@@ -434,3 +436,43 @@ def test_segments_in_samples_become_seconds_at_the_results_rate_else_the_sent_ra
         assert segments_from_audiocpp(bad, 16000)[0]["start"] == 1.0
     for none in ({"text": "x"}, {"segments": None}, {"segments": []}, None, "x"):
         assert segments_from_audiocpp(none, 16000) == []
+
+
+# -- the lease's size: named only when every model of the run is measured (ADR-052 L11; Anti, team chat 887) --
+
+class _Lease:
+    def __init__(self, engine):
+        self.sizes = []
+        self.inner = engine.in_use
+
+    def __call__(self, *args, **kwargs):
+        self.sizes.append(kwargs.get("vram_mib"))
+        return self.inner(*args, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asr_mib, expected", [(None, None), (3000, 3000), (1000, None)],
+                         ids=["the model unmeasured: unknown", "all measured: the largest",
+                              "the VAD unmeasured: unknown"])
+async def test_the_transcribe_lease_names_a_size_only_when_every_model_is_measured(tmp_path, monkeypatch, asr_mib,
+                                                                                  expected):
+    import dataclasses
+    precisions = dict(ac.GIGAAM_ASR_PRECISIONS)
+    chosen = precisions[ac.GIGAAM_ASR_DEFAULT_PRECISION]
+    precisions[ac.GIGAAM_ASR_DEFAULT_PRECISION] = dataclasses.replace(chosen, vram_mib=asr_mib)
+    monkeypatch.setattr(ac, "GIGAAM_ASR_PRECISIONS", precisions)
+    if asr_mib == 3000:   # the all-measured case gives the VAD a size too
+        vad = dict(ac.GIGAAM_VAD_PRECISIONS)
+        vad[ac.GIGAAM_VAD_PRECISION] = dataclasses.replace(vad[ac.GIGAAM_VAD_PRECISION], vram_mib=200)
+        monkeypatch.setattr(ac, "GIGAAM_VAD_PRECISIONS", vad)
+    svc, tid, record, engine = await _setup(tmp_path, monkeypatch, transcriber="gigaam_asr",
+                                            packages=(SEP, GIGAAM, VAD), modes=PHRASES,
+                                            ffmpeg=StemFfmpeg())
+    lease = _Lease(engine)
+    monkeypatch.setattr(engine, "in_use", lease)
+    try:
+        answer = await svc.transcribe_music_lyrics(track_id=tid)
+        assert answer["status"] == "ok"
+        assert lease.sizes == [expected]
+    finally:
+        await engine.shutdown()

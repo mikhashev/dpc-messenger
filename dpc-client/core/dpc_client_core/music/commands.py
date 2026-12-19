@@ -136,8 +136,6 @@ import base64
 import logging
 import math
 import os
-import shutil
-import uuid
 import wave
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -624,8 +622,8 @@ class MusicCommandsMixin:
         if engine is None:
             raise refuse("audio.cpp is not available in this build")
         problems: List[str] = []
-        for problem in (engine.vocal_separation_problem(),
-                        engine.qwen3_asr_problem() if which == "qwen3_asr" else engine.gigaam_asr_problem()):
+        asr_problem = engine.qwen3_asr_problem if which == "qwen3_asr" else engine.gigaam_asr_problem
+        for problem in (await asyncio.to_thread(engine.vocal_separation_problem), await asyncio.to_thread(asr_problem)):
             if problem and problem not in problems:
                 problems.append(problem)
         if problems:
@@ -647,20 +645,23 @@ class MusicCommandsMixin:
                             "wait_s": estimate.get("wait_s"), "known": bool(estimate.get("known"))})
 
         models = [sep_registration, asr_registration]
-        vad_problem = engine.gigaam_vad_problem() or await asyncio.to_thread(
-            engine.package_pin_problem, ac.GIGAAM_VAD_FAMILY, ac.GIGAAM_VAD_PRECISIONS[ac.GIGAAM_VAD_PRECISION])
+        vad_precision = ac.GIGAAM_VAD_PRECISIONS[ac.GIGAAM_VAD_PRECISION]
+        vad_problem = await asyncio.to_thread(engine.gigaam_vad_problem) or await asyncio.to_thread(
+            engine.package_pin_problem, ac.GIGAAM_VAD_FAMILY, vad_precision)
+        used = [sep_precision, asr_precision]
         if vad_problem:
             logger.info("music: lyrics Transcribe runs on the whole vocal stem, without GigaAM VAD: %s", vad_problem)
         else:
             models.append(engine.gigaam_vad_registration())
-        known_vram = [p.vram_mib for p in (sep_precision, asr_precision) if p.vram_mib]
-        work_dir = music_dir_of(self.settings.dpc_home_dir) / f"transcribe-{uuid.uuid4().hex[:12]}"
+            used.append(vad_precision)
+        # ADR-052 L11: the lease names a size only when every model of this run has been measured, else unknown.
+        vram_mib = max(p.vram_mib for p in used) if all(p.vram_mib for p in used) else None
+        work_dir: Optional[Path] = None
         try:
-            async with engine.in_use("music Transcribe", wait_s=None, on_wait=on_wait,
-                                     vram_mib=max(known_vram) if known_vram else None):
+            async with engine.in_use("music Transcribe", wait_s=None, on_wait=on_wait, vram_mib=vram_mib):
                 async with self._music_engine_set().exclusive(AUDIOCPP_KEY):
                     await engine.start(models=models)
-                await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
+                work_dir = await asyncio.to_thread(engine.work_dir)
                 separated = await engine.run_task(
                     ac.MEL_BAND_ROFORMER_MODEL_ID, {}, source=path, rate=ac.MEL_BAND_ROFORMER_RATE,
                     channels=ac.MEL_BAND_ROFORMER_CHANNELS, named_dir=work_dir)
@@ -686,7 +687,8 @@ class MusicCommandsMixin:
         except MusicEngineError as exc:
             raise MusicLibraryError("transcription_failed", f"{label}: {exc.message}") from exc
         finally:
-            await asyncio.to_thread(shutil.rmtree, work_dir, True)
+            if work_dir is not None:
+                await asyncio.to_thread(engine.release_work_dir, work_dir)
         segments = result["segments"] if result.get("phrases") else segments_from_audiocpp(result, ASR_RATE)
         text = str(result.get("text") or "").strip() or " ".join(seg["text"] for seg in segments)
         language = result.get("language")

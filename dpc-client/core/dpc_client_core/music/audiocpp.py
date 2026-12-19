@@ -83,6 +83,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import time
 from dataclasses import dataclass
@@ -122,6 +123,8 @@ CANCEL_STOP = "cancelled"
 # The input WAVs `run_task` writes, under `<DPC home>/temp/audio-cpp/`.
 INPUT_PREFIX = "input-"
 INPUT_GLOB = INPUT_PREFIX + "*.wav"
+# A caller's scratch folder beside them (`work_dir`), swept the same way when a crash left it.
+WORK_PREFIX = "work-"
 # ffmpeg's bound for one input, as the runner's decoder has it (runner.FFMPEG_TIMEOUT_S).
 DECODE_TIMEOUT_S = 600.0
 # A named output becomes `<id>.wav`: only plain names, never a path.
@@ -1124,10 +1127,36 @@ class AudioCppServer(SupervisedEngine):
                 pass
             except OSError:
                 kept += 1
+        try:
+            folders = [p for p in self.inputs_dir.glob(WORK_PREFIX + "*") if p.is_dir()]
+        except OSError:
+            folders = []
+        for path in folders:
+            if path in self._inputs_in_use:
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            if path.exists():
+                kept += 1
+            else:
+                removed += 1
         if removed or kept:
-            logger.info("audio.cpp: removed %d leftover input WAV(s) %s%s", removed, when,
+            logger.info("audio.cpp: removed %d leftover input(s) %s%s", removed, when,
                         f"; {kept} could not be removed" if kept else "")
         return removed
+
+    def work_dir(self) -> Path:
+        """A new scratch folder under `temp/audio-cpp/` held as in use until `release_work_dir`; a crash leaves it
+        to the next sweep, not to the music folder. Blocking."""
+        folder = self.inputs_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        path = Path(tempfile.mkdtemp(prefix=WORK_PREFIX, dir=folder))
+        self._inputs_in_use.add(path)
+        return path
+
+    def release_work_dir(self, path: Path) -> None:
+        """Remove a folder `work_dir` gave, and stop holding it. Blocking; never raises."""
+        shutil.rmtree(path, ignore_errors=True)
+        self._inputs_in_use.discard(path)
 
     async def run_task(self, model_id: str, request: Mapping[str, Any], *, source: Optional[Path] = None,
                        rate: Optional[int] = None, channels: int = 1, dest: Optional[Path] = None,

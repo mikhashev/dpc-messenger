@@ -3233,13 +3233,16 @@ class MusicJobRunner:
             # One loudness for every generated take (take_level.py): the engine's bytes stay named by wav_md5 and
             # wav_sha (engine_output); the audio that is converted, hashed and registered is the levelled one.
             level: Optional[Dict[str, Any]] = None
+            before: Optional[Dict[str, Any]] = None
             audio_md5 = wav_md5
             if not take_level.is_exempt(lineage):
-                level = take_level.plan(await self._measure_loudness(wav_part, job_id, variant))
+                before = await self._measure_loudness(wav_part, job_id, variant)
+                level = take_level.plan(before)
                 if level["applied"]:
                     await asyncio.to_thread(take_level.apply_gain, wav_part, level_part, level["gain_db"])
                     os.replace(level_part, wav_part)
-                    audio_md5, _sha = await asyncio.to_thread(pcm_md5_and_sha256, wav_part, read_wav_info(wav_part))
+                    audio_md5, _sha = await asyncio.to_thread(
+                        lambda: pcm_md5_and_sha256(wav_part, read_wav_info(wav_part)))
             all_tags = {
                 "TITLE": title,
                 "ARTIST": artist,
@@ -3255,8 +3258,8 @@ class MusicJobRunner:
             if info is None:
                 raise _JobFailure(f"variant {variant}: the converter did not write a FLAC file")
             if info.md5 != audio_md5:
-                raise _JobFailure(f"variant {variant}: the FLAC's decoded audio (md5 {info.md5}) is not the engine's "
-                                  f"PCM (md5 {audio_md5}); the conversion was not lossless")
+                raise _JobFailure(f"variant {variant}: the FLAC's decoded audio (md5 {info.md5}) is not the PCM it was "
+                                  f"made from (md5 {audio_md5}); the conversion was not lossless")
             # Advisory only (decision 29): the received length against what the engine's codes
             # promise. Never fails the job.
             if window_s is not None and info.duration_s is not None:
@@ -3265,7 +3268,9 @@ class MusicJobRunner:
                     logger.warning("music: variant %s of job %s is %.2f s long, its codes promise %.2f s",
                                    variant, job_id, info.duration_s, window_s)
             # Loudness of the staged FLAC: advisory (decision 29), and the provenance record holds it.
-            loudness = await self._measure_loudness(flac_part, job_id, variant)
+            # A take left unlevelled holds the PCM measured before, so that reading stands (Anti, team chat 887).
+            unchanged = level is not None and not level["applied"] and before is not None
+            loudness = before if unchanged else await self._measure_loudness(flac_part, job_id, variant)
             if level is not None and level["applied"]:
                 level["after"] = ({"lufs_i": loudness.get("lufs_i"), "true_peak_dbtp": loudness.get("true_peak_dbtp")}
                                   if loudness else None)

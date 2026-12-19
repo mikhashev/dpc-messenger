@@ -753,15 +753,21 @@ async def test_a_start_sweeps_the_inputs_a_crash_left_and_keeps_one_a_run_holds(
     inputs.mkdir(parents=True)
     for i in range(stale):
         (inputs / f"input-crash{i}.wav").write_bytes(b"RIFF" + b"\0" * 64)
+    if stale:                                      # a caller's scratch folder a crash left
+        (inputs / "work-crash").mkdir()
+        (inputs / "work-crash" / "vocals.wav").write_bytes(b"RIFF")
     (inputs / "other.wav").write_bytes(b"RIFF")   # not an input: never touched
     held = engine._input_wav()                     # a run of this backend holds this one
+    held_dir = await asyncio.to_thread(engine.work_dir)   # and this scratch folder
     try:
         with caplog.at_level(logging.INFO, logger="dpc_client_core.music.audiocpp"):
             async with engine.in_use("a test"):
                 await engine.start([whisper(tmp_path)])
-        assert sorted(p.name for p in inputs.iterdir()) == sorted(["other.wav", held.name])
+        assert sorted(p.name for p in inputs.iterdir()) == sorted(["other.wav", held.name, held_dir.name])
         swept = [r.getMessage() for r in caplog.records if "leftover input" in r.getMessage()]
-        assert swept == ([f"audio.cpp: removed {stale} leftover input WAV(s) at the start"] if stale else [])
+        assert swept == ([f"audio.cpp: removed {stale + 1} leftover input(s) at the start"] if stale else [])
+        engine.release_work_dir(held_dir)
+        assert not held_dir.exists()
     finally:
         await engine.shutdown()
 
