@@ -102,14 +102,17 @@ def _connect(address: Tuple[str, int], timeout: Any = socket._GLOBAL_DEFAULT_TIM
     host, port = address
     errors: List[OSError] = []
     for family, kind, proto, _, sockaddr in _addresses(host, port):
-        sock = socket.socket(family, kind, proto)
+        sock = None
         try:
+            # Inside the try: a family the system cannot open (IPv6 off in the kernel, EAFNOSUPPORT) moves on.
+            sock = socket.socket(family, kind, proto)
             sock.settimeout(_CONNECT_TIMEOUT_S)
             if source_address:
                 sock.bind(source_address)
             sock.connect(sockaddr)
         except OSError as e:
-            sock.close()
+            if sock is not None:
+                sock.close()
             errors.append(e)
             continue
         sock.settimeout(None if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout)
@@ -142,12 +145,10 @@ class _HTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_HTTPSConnection, req, context=self._context)
 
 
-_OPENER = urllib.request.build_opener(_HTTPHandler, _HTTPSHandler)
-
-
 def urlopen(request: urllib.request.Request, timeout: float) -> Any:
-    """`urllib.request.urlopen` through `_connect` (redirects, proxies and TLS as urllib does them)."""
-    return _OPENER.open(request, timeout=timeout)
+    """`urllib.request.urlopen` through `_connect` (redirects, proxies and TLS as urllib does them). The opener
+    is built per call, so it reads the proxy settings of now, not of the import (a VPN turned on later)."""
+    return urllib.request.build_opener(_HTTPHandler, _HTTPSHandler).open(request, timeout=timeout)
 
 
 @dataclass(frozen=True)
