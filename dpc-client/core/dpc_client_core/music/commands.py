@@ -162,10 +162,8 @@ from .qa import qa_summary
 from .lineage import LineageError, build_lineage, write_lineage_files
 from .store import music_dir_of
 from .lyrics import (
-    DEFAULT_LYRICS_TRANSCRIBER, LYRICS_TRANSCRIBERS, MusicLyrics, phrases_from_vad, segments_from_audiocpp,
+    DEFAULT_LYRICS_TRANSCRIBER, LYRICS_TRANSCRIBERS, MusicLyrics, segments_from_audiocpp,
 )
-from .lyrics_filter import MAX_LINE_S as LYRICS_MAX_LINE_S
-from .region_edit import read_pcm, write_wav_s24
 from . import lyrics_align
 from . import lyrics_prep
 from . import provenance as mp_provenance
@@ -596,13 +594,12 @@ class MusicCommandsMixin:
         Mel-Band RoFormer (a 44.1 kHz stereo WAV in, the named output `vocals` back, as `runner._separate_on_audiocpp`),
         and that vocal stem goes to the speech-recognition model as a 16 kHz mono WAV, all inside one use of the
         engine's lease. GigaAM v4 gets no language (Russian and English, docs/models/gigaam_asr.md: the language hint
-        belongs to Multilingual-v2) and answers `segments` in samples; Qwen3-ASR gets no language either (it
-        detects it) and `return_timestamps`, and answers `language` and the text, with segments only where the
-        server can give them (its timestamps need a forced aligner DPC does not register: a server that refuses
-        the option is asked again without it). With the GigaAM VAD package present the stem is not recognised whole:
-        `_music_transcribe_phrases` recognises each speech span on its own, one line per span, timed by its start
-        (both models); without the package, or when the VAD gives nothing, it is as described above. The refusals (`transcription_unavailable`) name what is missing;
-        Whisper is never started here."""
+        belongs to Multilingual-v2); both models get `return_timestamps`. GigaAM v4 answers each word's times, and
+        the lines are cut from them (`lyrics.lines_from_words`; no voice-activity detector for lyrics, Mike, team
+        chat 896); Qwen3-ASR answers `language` and the text, with segments only where the server can give them
+        (its timestamps need a forced aligner DPC does not register). A server that refuses the option is asked
+        again without it. The refusals (`transcription_unavailable`) name what is missing; Whisper is never
+        started here."""
         if which == "qwen3_asr":
             name, family, model_id = ac.QWEN3_ASR_NAME, ac.QWEN3_ASR_FAMILY, ac.QWEN3_ASR_MODEL_ID
         else:
@@ -645,15 +642,7 @@ class MusicCommandsMixin:
                             "wait_s": estimate.get("wait_s"), "known": bool(estimate.get("known"))})
 
         models = [sep_registration, asr_registration]
-        vad_precision = ac.GIGAAM_VAD_PRECISIONS[ac.GIGAAM_VAD_PRECISION]
-        vad_problem = await asyncio.to_thread(engine.gigaam_vad_problem) or await asyncio.to_thread(
-            engine.package_pin_problem, ac.GIGAAM_VAD_FAMILY, vad_precision)
         used = [sep_precision, asr_precision]
-        if vad_problem:
-            logger.info("music: lyrics Transcribe runs on the whole vocal stem, without GigaAM VAD: %s", vad_problem)
-        else:
-            models.append(engine.gigaam_vad_registration())
-            used.append(vad_precision)
         # ADR-052 L11: the lease names a size only when every model of this run has been measured, else unknown.
         vram_mib = max(p.vram_mib for p in used) if all(p.vram_mib for p in used) else None
         work_dir: Optional[Path] = None
@@ -671,25 +660,21 @@ class MusicCommandsMixin:
                 if vocals is None or not vocals.is_file():
                     raise MusicLibraryError("transcription_failed",
                                             "audio.cpp's vocal separation answered no vocals to transcribe")
-                result = None
-                if not vad_problem:
-                    result = await self._music_transcribe_phrases(engine, model_id, name, vocals, work_dir)
-                if result is None:
-                    request: Dict[str, Any] = {"return_timestamps": True} if which == "qwen3_asr" else {}
-                    try:
-                        result = await engine.run_task(model_id, request, source=vocals, rate=ASR_RATE, channels=1)
-                    except MusicEngineError as exc:
-                        if not request or exc.code != "engine_refused":
-                            raise
-                        logger.info("music: %s refused return_timestamps (%s); asking for the text alone", name,
-                                    exc.message)
-                        result = await engine.run_task(model_id, {}, source=vocals, rate=ASR_RATE, channels=1)
+                try:
+                    result = await engine.run_task(model_id, {"return_timestamps": True}, source=vocals,
+                                                   rate=ASR_RATE, channels=1)
+                except MusicEngineError as exc:
+                    if exc.code != "engine_refused":
+                        raise
+                    logger.info("music: %s refused return_timestamps (%s); asking for the text alone", name,
+                                exc.message)
+                    result = await engine.run_task(model_id, {}, source=vocals, rate=ASR_RATE, channels=1)
         except MusicEngineError as exc:
             raise MusicLibraryError("transcription_failed", f"{label}: {exc.message}") from exc
         finally:
             if work_dir is not None:
                 await asyncio.to_thread(engine.release_work_dir, work_dir)
-        segments = result["segments"] if result.get("phrases") else segments_from_audiocpp(result, ASR_RATE)
+        segments = segments_from_audiocpp(result, ASR_RATE)
         text = str(result.get("text") or "").strip() or " ".join(seg["text"] for seg in segments)
         language = result.get("language")
         timing = result.get("timing") if isinstance(result.get("timing"), dict) else {}
@@ -698,54 +683,6 @@ class MusicCommandsMixin:
                 "duration": duration_ms / 1000.0 if isinstance(duration_ms, (int, float))
                 and not isinstance(duration_ms, bool) else None,
                 "provider": ac.ENGINE_ID, "model": name, "segments": segments}
-
-    async def _music_transcribe_phrases(self, engine: AudioCppServer, model_id: str, name: str, vocals: Path,
-                                        work_dir: Path) -> Optional[Dict[str, Any]]:
-        """One line per sung phrase (team chat 875, 2026-12-19): GigaAM VAD runs on the vocal stem (a 16 kHz mono
-        copy), and each speech span is cut out and recognised on its own, so a line is what stands between two
-        pauses and its time is the span's start. The VAD asks for `segmentation=longform` (the only mode that
-        takes `max_segment_duration_sec`, docs/models/gigaam_vad.md) with the cap at `lyrics_filter.MAX_LINE_S`: a
-        longer span would be cut again, by characters, in `clean_transcript`; the VAD cuts it at its least likely
-        speech frame instead. The other options keep the model's defaults. Spans shorter than
-        `lyrics.VAD_MIN_PHRASE_S` are joined to a neighbour. Returns `{text, language, segments, phrases, duration}`,
-        or None (logged) when the VAD cannot give phrases, and the whole stem is recognised as before. A failed
-        recognition raises `MusicEngineError`."""
-        stem = work_dir / "vocals-16k.wav"
-        try:
-            await asyncio.to_thread(ac.decode_to_wav, vocals, stem, rate=ASR_RATE, channels=1)
-            vad = await engine.run_task(
-                ac.GIGAAM_VAD_MODEL_ID,
-                {"options": {"segmentation": "longform", "max_segment_duration_sec": LYRICS_MAX_LINE_S}},
-                source=stem, rate=ASR_RATE, channels=1)
-            pcm = await asyncio.to_thread(read_pcm, stem)
-        except (MusicEngineError, OSError, ValueError) as exc:
-            logger.info("music: GigaAM VAD gave no phrases (%s); recognising the whole vocal stem", exc)
-            return None
-        if pcm.rate != ASR_RATE:
-            logger.info("music: the vocal stem is %s Hz, not %s; recognising it whole", pcm.rate, ASR_RATE)
-            return None
-        phrases = phrases_from_vad(vad, ASR_RATE, pcm.frames)
-        if not phrases:
-            logger.info("music: GigaAM VAD found no speech; recognising the whole vocal stem")
-            return None
-        segments: List[Dict[str, Any]] = []
-        language: Optional[str] = None
-        for n, (start, end) in enumerate(phrases):
-            piece = work_dir / f"phrase-{n}.wav"
-            await asyncio.to_thread(write_wav_s24, piece, [pcm.data[start:end, :1]], rate=ASR_RATE, channels=1)
-            answer = await engine.run_task(model_id, {}, source=piece, rate=ASR_RATE, channels=1)
-            piece.unlink(missing_ok=True)
-            text = str(answer.get("text") or "").strip() or " ".join(
-                str(seg.get("text") or "").strip() for seg in answer.get("segments") or [] if isinstance(seg, dict))
-            text = text.strip()
-            if not any(ch.isalnum() for ch in text):
-                continue
-            if language is None and isinstance(answer.get("language"), str) and answer["language"].strip():
-                language = answer["language"].strip()
-            segments.append({"start": start / ASR_RATE, "end": end / ASR_RATE, "text": text})
-        logger.info("music: %s recognised %d of %d GigaAM VAD phrases", name, len(segments), len(phrases))
-        return {"text": " ".join(seg["text"] for seg in segments), "language": language, "segments": segments,
-                "phrases": True, "timing": {"audio_duration_ms": pcm.frames * 1000.0 / ASR_RATE}}
 
     def _music_pick_local_whisper(self) -> Any:
         """Pick a configured `local_whisper` provider for alignment: prefer `voice_provider`

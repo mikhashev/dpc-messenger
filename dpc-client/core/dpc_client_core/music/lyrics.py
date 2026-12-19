@@ -351,19 +351,34 @@ def _finite(value: Any) -> Optional[float]:
     return v if math.isfinite(v) else None
 
 
-def segments_from_audiocpp(result: Any, rate: int) -> List[dict]:
-    """`[{start, end, text}]` (seconds) from an audio.cpp `asr` result's `segments`, each one
-    `{start_sample, end_sample, text}` at the result's `sample_rate` (else `rate`, the rate the
-    audio was sent at): GigaAM v4 on the server answers them for a long recording (docs/models/
-    gigaam_asr.md "Server Timestamps"; measured live 2026-12-19, 18 segments for 5:17 of vocals at
-    16000 Hz). A result with no `segments` (Qwen3-ASR without its forced aligner answers the text
-    alone) gives `[]`, and the lyrics become unsynced lines. A segment without a whole-number start,
-    or with no text, is left out."""
-    if not isinstance(result, dict) or not isinstance(result.get("segments"), list):
-        return []
+def _sample_rate_of(result: dict, rate: int) -> float:
     sample_rate = result.get("sample_rate")
-    sample_rate = sample_rate if isinstance(sample_rate, (int, float)) and not isinstance(sample_rate, bool) \
+    return sample_rate if isinstance(sample_rate, (int, float)) and not isinstance(sample_rate, bool) \
         and sample_rate > 0 else rate
+
+
+def segments_from_audiocpp(result: Any, rate: int) -> List[dict]:
+    """`[{start, end, text}]` (seconds) from an audio.cpp `asr` result, at the result's `sample_rate` (else `rate`,
+    the rate the audio was sent at). With `words` (`{word, start_sample, end_sample}`: GigaAM v4 asked for
+    `return_timestamps`, docs/models/gigaam_asr.md) the lines are cut from the words (`lines_from_words`); else
+    from `segments` (`{start_sample, end_sample, text}`, several sung lines each). A result with neither (Qwen3-ASR
+    without its forced aligner answers the text alone) gives `[]`, and the lyrics become unsynced lines. A segment
+    or word without a whole-number start, or with no text, is left out."""
+    if not isinstance(result, dict):
+        return []
+    sample_rate = _sample_rate_of(result, rate)
+    words: List[Tuple[str, float, float]] = []
+    for item in result.get("words") if isinstance(result.get("words"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("word") or "").strip()
+        start, end = _finite(item.get("start_sample")), _finite(item.get("end_sample"))
+        if text and start is not None:
+            words.append((text, start / sample_rate, (end if end is not None and end >= start else start) / sample_rate))
+    if words:
+        return lines_from_words(words)
+    if not isinstance(result.get("segments"), list):
+        return []
     out: List[dict] = []
     for seg in result["segments"]:
         if not isinstance(seg, dict):
@@ -376,49 +391,48 @@ def segments_from_audiocpp(result: Any, rate: int) -> List[dict]:
     return out
 
 
-# The shortest phrase GigaAM VAD's span is recognised on its own: a shorter span (a breath, an interjection)
-# is joined to the span after it, or to the one before it at the end of the track, and the line keeps the
-# earlier start. Half a second is a guess, not a measured limit of the models (unconfirmed live).
-VAD_MIN_PHRASE_S = 0.5
+# Where a sung line ends, read from the gaps between recognised words (Mike, team chat 890 and 896, 2026-12-19:
+# lyrics lines come from the words' times and their punctuation, not from a voice-activity detector). Tried on
+# one 5:17 Russian vocal stem: 60 lines, none longer than `lyrics_filter.MAX_LINE_S`, against 64 from VAD phrases.
+LINE_GAP_S = 0.8        # a pause this long ends a line whatever the punctuation
+SENTENCE_GAP_S = 0.15   # after . ! ? a shorter pause is enough
+CLAUSE_GAP_S = 0.5      # after , ; : a middling one
+LINE_MIN_WORDS = 2      # a line is never one word cut off at its start ("I" / "am dying ...")
+_SENTENCE_END = ".!?…"
+_CLAUSE_END = ",;:"
 
 
-def phrases_from_vad(result: Any, rate: int, total: int, min_s: float = VAD_MIN_PHRASE_S) -> List[Tuple[int, int]]:
-    """`[(start_sample, end_sample)]` at `rate` Hz, one per sung phrase, from an audio.cpp `vad` result's
-    `segments` (`{start_sample, end_sample, confidence}`, at the result's `sample_rate` else `rate`): sorted by
-    start, clamped to `total` samples, a span with no whole-number start or end, or with no length, left out.
-    A span shorter than `min_s` is joined to the next one (the cut runs from its start to the next one's end),
-    and a short last span to the one before it. No usable segment gives `[]`."""
-    if not isinstance(result, dict) or not isinstance(result.get("segments"), list):
+def lines_from_words(words: List[Tuple[str, float, float]]) -> List[dict]:
+    """`[{start, end, text}]` from `(word, start_s, end_s)` in sung order: a line ends at a pause of `LINE_GAP_S`,
+    or after a sentence's end at `SENTENCE_GAP_S`, or after a clause's at `CLAUSE_GAP_S`, once it holds
+    `LINE_MIN_WORDS`; a line still longer than `lyrics_filter.MAX_LINE_S` is cut at its widest pause (punctuation
+    counts 0.3 s more), again until each part fits."""
+    if not words:
         return []
-    sample_rate = result.get("sample_rate")
-    sample_rate = sample_rate if isinstance(sample_rate, (int, float)) and not isinstance(sample_rate, bool) \
-        and sample_rate > 0 else rate
-    scale = rate / sample_rate
-    spans: List[Tuple[int, int]] = []
-    for seg in result["segments"]:
-        if not isinstance(seg, dict):
-            continue
-        a, b = _finite(seg.get("start_sample")), _finite(seg.get("end_sample"))
-        if a is None or b is None:
-            continue
-        start, end = int(round(a * scale)), min(int(round(b * scale)), total)
-        if start >= 0 and end > start:
-            spans.append((start, end))
-    spans.sort()
-    floor = int(round(min_s * rate))
-    out: List[List[int]] = []
-    i = 0
-    while i < len(spans):
-        start, end = spans[i]
-        while end - start < floor and i + 1 < len(spans):
-            i += 1
-            end = max(end, spans[i][1])
-        out.append([start, end])
-        i += 1
-    if len(out) > 1 and out[-1][1] - out[-1][0] < floor:
-        out[-2][1] = max(out[-2][1], out[-1][1])
-        out.pop()
-    return [(a, b) for a, b in out]
+    lines: List[List[Tuple[str, float, float]]] = [[words[0]]]
+    for before, word in zip(words, words[1:]):
+        gap = word[1] - before[2]
+        mark = before[0][-1:]
+        ends = (gap >= LINE_GAP_S or (mark in _SENTENCE_END and gap >= SENTENCE_GAP_S)
+                or (mark in _CLAUSE_END and gap >= CLAUSE_GAP_S))
+        if ends and len(lines[-1]) >= LINE_MIN_WORDS:
+            lines.append([word])
+        else:
+            lines[-1].append(word)
+    fitted: List[List[Tuple[str, float, float]]] = []
+
+    def fit(line: List[Tuple[str, float, float]]) -> None:
+        if len(line) < 2 or line[-1][2] - line[0][1] <= lyrics_filter.MAX_LINE_S:
+            fitted.append(line)
+            return
+        widest = max(range(len(line) - 1), key=lambda i: (
+            line[i + 1][1] - line[i][2] + (0.3 if line[i][0][-1:] in _SENTENCE_END + _CLAUSE_END else 0.0), -i))
+        fit(line[:widest + 1])
+        fit(line[widest + 1:])
+
+    for line in lines:
+        fit(line)
+    return [{"start": line[0][1], "end": line[-1][2], "text": " ".join(w[0] for w in line)} for line in fitted]
 
 
 def lines_from_segments(segments: Any) -> List[dict]:
