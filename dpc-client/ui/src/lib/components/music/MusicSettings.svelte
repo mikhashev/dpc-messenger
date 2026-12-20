@@ -49,6 +49,7 @@
     commitsOnEnter,
     createAutosave,
     downloadState,
+    fixFirstText,
     mergeLoaded,
     adoptSaved,
     type MusicSettingsSection,
@@ -484,6 +485,8 @@
                   <button type="button" class="small-btn" data-audiocpp-download={pkg.backbone ?? pkg.family}
                     onclick={() => downloadAudioCppPackage(offer.installKey, audioCppDownloadKeys(pkg.family, !!pkg.setting))} disabled={acDownloadBusy !== null}
                     aria-label="Download the {offer.label} package">{acDownloadBusy === offer.installKey ? 'Asking…' : `Download ${offer.sizeBytes != null ? formatSize(offer.sizeBytes) : ''}`}</button>
+                {:else if dl === 'unsaved' && offer?.kind === 'download'}
+                  <span class="muted tiny" data-audiocpp-fix-first>{fixFirstText(audioCppDownloadKeys(pkg.family, !!pkg.setting), settingsDraft, $musicSettings)}</span>
                 {/if}
               </td>
             </tr>
@@ -528,6 +531,9 @@
             disabled={sepInstallBusy || downloadOf(SEPARATOR_DOWNLOAD_KEYS) !== 'ready'}>
             {sepInstallBusy ? 'Asking…' : 'Install model files (Vocal separator)'}
           </button>
+          {#if downloadOf(SEPARATOR_DOWNLOAD_KEYS) === 'unsaved'}
+            <span class="muted tiny" data-separator-fix-first>{fixFirstText(SEPARATOR_DOWNLOAD_KEYS, settingsDraft, $musicSettings)}</span>
+          {/if}
         {/if}
         <span class="muted tiny">downloads Mel-Band RoFormer weights (~871 MB, MIT) after you agree</span>
       </div>

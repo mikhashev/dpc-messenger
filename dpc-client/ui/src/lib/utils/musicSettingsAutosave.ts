@@ -123,6 +123,27 @@ export const SEPARATOR_DOWNLOAD_KEYS: readonly string[] = [
     'vocal_separator_python', 'vocal_separator_models_dir', 'vocal_separator_device',
 ];
 
+/** The names of the fields a Download depends on, as the gear shows them (a precision sits in the package's own row). */
+const DOWNLOAD_KEY_NAMES: Record<string, string> = {
+    audiocpp_binary: '"audio.cpp server" above',
+    audiocpp_models_dir: '"audio.cpp model packages folder" above',
+    vocal_separator_python: '"Vocal separator Python" above',
+    vocal_separator_models_dir: '"Vocal separator checkpoint folder" above',
+    vocal_separator_device: '"Vocal separator device" above',
+};
+
+/**
+ * What an `unsaved` Download says (Mike, team chat 945: the person must see what to do): the fields among `keys`
+ * whose form value is not the stored one, named as on screen, e.g.
+ * `Fix "audio.cpp model packages folder" above, then Download.`; '' when none differs.
+ */
+export function fixFirstText(keys: readonly string[], form: MusicSettings, stored: MusicSettings): string {
+    const f = form as unknown as Record<string, unknown>;
+    const s = stored as unknown as Record<string, unknown>;
+    const names = keys.filter(k => f[k] !== s[k]).map(k => DOWNLOAD_KEY_NAMES[k] ?? 'the precision in this row');
+    return names.length ? `Fix ${[...new Set(names)].join(' and ')}, then Download.` : '';
+}
+
 /**
  * Whether a Download may run: `busy` while a save for one of `keys` is queued or in flight, or the
  * follow-up reload of the jobs is running; `unsaved` when the form differs from the stored copy

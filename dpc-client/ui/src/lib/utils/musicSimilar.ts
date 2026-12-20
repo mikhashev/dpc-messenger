@@ -439,7 +439,7 @@ export function coverFormFromJob(source: SongSource, job: Pick<MusicJob, 'params
     if (f.engine === 'yue2') {
         if (typeof p.backbone === 'string' && BACKBONE_CHOICES.some(b => b.key === p.backbone)) f.backbone = p.backbone;
         f.coverScore = p.cot === 'full' ? 'full' : p.vocal_only === true ? 'vocal' : 'melody';
-        if (p.vocal_notes === 'sheetsage2' || p.vocal_notes === 'rosvot') f.vocalNotes = p.vocal_notes;
+        // vocal_notes is not carried (Mike, team chat 946): ROSVOT is put off, and a hidden choice is worse than none
     } else {
         if (typeof p.cover_strength === 'number' && p.cover_strength >= 0 && p.cover_strength <= 1) f.coverStrength = p.cover_strength;
         if (typeof p.vocal_language === 'string') f.vocalLanguage = p.vocal_language;

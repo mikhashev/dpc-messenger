@@ -263,9 +263,17 @@ describe('Open in form on a cover job (the form from the job\'s parameters)', ()
             cot: 'melody', vocal_only: true, lyrics_mode: 'reuse', vocal_notes: 'rosvot',
         }));
         expect(f).toMatchObject({ mode: 'cover', engine: 'yue2', engineChosen: true, backbone: 'rs-ftw-4.6b-v2',
-            caption: 'bossa nova, nylon guitar', seed: '4242', variants: 3, coverScore: 'vocal', coverLyrics: 'reuse', vocalNotes: 'rosvot' });
+            caption: 'bossa nova, nylon guitar', seed: '4242', variants: 3, coverScore: 'vocal', coverLyrics: 'reuse', vocalNotes: '' });   // Mike, team chat 946: not carried
         expect(sent(f)).toEqual({ caption: 'bossa nova, nylon guitar', variants: 3, engine: 'yue2', lyrics_mode: 'reuse',
-            cot: 'melody', vocal_only: true, backbone: 'rs-ftw-4.6b-v2', vocal_notes: 'rosvot', seed: 4242 });
+            cot: 'melody', vocal_only: true, backbone: 'rs-ftw-4.6b-v2', seed: 4242 });
+    });
+
+    it('carries no vocal notes from a job, ROSVOT or SheetSage2, and sends none', () => {
+        for (const notes of ['rosvot', 'sheetsage2']) {
+            const f = coverFormFromJob(local, job({ engine: 'yue2', caption: 'x', vocal_notes: notes }));
+            expect(f.vocalNotes).toBe('');
+            expect(sent(f)).not.toHaveProperty('vocal_notes');
+        }
     });
 
     it('takes no lyrics from the job: the form asks the core for the track\'s current ones', () => {

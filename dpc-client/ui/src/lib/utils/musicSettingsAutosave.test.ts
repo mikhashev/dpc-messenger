@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { emptyMusicSettings, musicSettingsPayload, type MusicSettings } from './musicSettings';
 import {
     adoptSaved, audioCppDownloadKeys, commitsOnEnter, createAutosave, createSerialRunner, downloadState, draftForKeys,
-    isMissingNumber, mergeLoaded, NUMBER_NEEDED_TEXT,
+    fixFirstText, isMissingNumber, mergeLoaded, NUMBER_NEEDED_TEXT,
 } from './musicSettingsAutosave';
 import type { MusicAnswer } from './musicPlayer';
 
@@ -480,5 +480,22 @@ describe('Download waits for its own keys\' reload only (P2)', () => {
         expect(downloadState(keys, { ...ctx, refreshingKeys: ['lrclib_enabled'] })).toBe('ready');
         expect(downloadState(keys, { ...ctx, refreshingKeys: ['audiocpp_models_dir'] })).toBe('busy');
         expect(downloadState(keys, { ...ctx, refreshingKeys: [] })).toBe('ready');
+    });
+});
+
+describe('fixFirstText: an unsaved Download names what to fix (Mike, team chat 945)', () => {
+    const stored = emptyMusicSettings();
+    it('names the folder field above when its value is not the stored one', () => {
+        const form = { ...stored, audiocpp_models_dir: 'D:/new' };
+        expect(fixFirstText(['audiocpp_gigaam_asr_precision', 'audiocpp_models_dir', 'audiocpp_binary'], form, stored))
+            .toBe('Fix "audio.cpp model packages folder" above, then Download.');
+    });
+    it('names the row\'s precision and a second field together', () => {
+        const form = { ...stored, audiocpp_gigaam_asr_precision: 'f32', audiocpp_binary: 'x.exe' } as typeof stored;
+        expect(fixFirstText(['audiocpp_gigaam_asr_precision', 'audiocpp_models_dir', 'audiocpp_binary'], form, stored))
+            .toBe('Fix the precision in this row and "audio.cpp server" above, then Download.');
+    });
+    it('says nothing when every field is stored', () => {
+        expect(fixFirstText(['audiocpp_models_dir'], { ...stored }, stored)).toBe('');
     });
 });
