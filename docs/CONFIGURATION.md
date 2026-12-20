@@ -1165,8 +1165,12 @@ null and the default `0.7` stay on audio.cpp, which is sent no temperature and d
 transformers Whisper do), and
 `temperature_fallback`, `compression_ratio_threshold`, `logprob_threshold`, `no_speech_threshold`
 or `condition_on_prev_tokens` other than their defaults. An answer from the server with no text is an
-error, not an empty transcript; a text of nothing is "no speech". This routing is the current behaviour;
-the owner may still change it.
+error, not an empty transcript; a text of nothing is "no speech". When audio.cpp fails at a call (the
+server does not start, times out, answers an error or something malformed), its server is stopped and the
+call is heard by the transformers Whisper with one WARNING; a cancel, a refusal of the card's line and the
+refusal of `auto` stay what they are, and a file ffmpeg cannot convert leaves the server running. The voice
+settings say which alias is on the transformers Whisper and why (`audiocpp_fallbacks`). Mike's call, team
+chat 975.
 
 **Background model child (`[background_models]` and per-provider `local_whisper` timeouts):**
 `[background_models] model_child` defaults to `false` (keep the in-process
