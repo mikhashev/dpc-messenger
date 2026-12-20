@@ -267,17 +267,19 @@ ACE-Step 1.5 (ACE-STEP-RUNS-ON-ACESTEP-CPP-AND-ITS-AUDIO-CPP-ROUTES-ARE-UNCHECKE
 real server): the engine word `acestep` runs on audio.cpp, family `ace_step`, task `gen`, when the server and the chosen
 ACE-Step 1.5 Turbo package are both here, else on acestep.cpp as before. One rule (`music/audiocpp.py`
 `ace_step_audiocpp_problem`) decides for the runner (once per run), the door and the capability report, which names the
-engine in the status reason and in `runs_on` per job type. Three job types move: a new song from text (route `text2music`),
+engine in the status reason and in `runs_on_by_job` per job type. Three job types move: a new song from text (route `text2music`),
 a cover (`cover`, no planner) and the region edits `regenerate_region` and `fix_seam` (`repaint`; `remove_region` needs no
 engine); same style and a song from a track's lyrics stay on acestep.cpp, because their lyrics may be left to the
 planner to write, which audio.cpp's planner does not do, and their reference audio is not wired. The request carries
 acestep.cpp's own caption, lyrics (`[Instrumental]` and `unknown` for none), language, duration, 8 turbo steps and
 seed, one run per variant at `seed + i` as acestep.cpp's batch gives them, so one seed can be compared; the planner's
-sampling and the sampler are each engine's own. The package is one self-contained GGUF pinned at BF16 (10.09 GB, audio.cpp's
+sampling and the sampler are each engine's own, and so is the planner: audio.cpp's is the 1.7B one, acestep.cpp's the 4B,
+so one seed does not give one song. The package is one self-contained GGUF pinned at BF16 (10.09 GB, audio.cpp's
 default) and Q8_0 (6.19 GB; audio.cpp's own matrix grades its Q8_0 planner "sampling can fail") by commit, sha256 and size
 from the Hugging Face listing of the pinned commit, `[music] audiocpp_ace_step_precision`, download
 `audiocpp-ace-step-models`; acestep.cpp's four GGUFs are another layout and cannot serve it. audio.cpp returns no audio
-codes, so these takes have no genome id. Not done: a live A/B of the two engines on one seed and region. Review of
+codes, so these takes have no genome id. Mike's A/B of the two engines, as reported in team chat 1027 (not rerun here): the
+audio.cpp takes are not worse than acestep.cpp's, and ACE-Step itself is weaker than YuE2. Review of
 2026-12-20 (Anti and Zcode, team chat 1013-1015): the report's per-job map is `engines.acestep.runs_on_by_job`, and every
 `runs_on*` value is one of `audio.cpp`, `llama-server`, `acestep.cpp`, `yue2.cpp` (`job_schemas.RUNS_ON_ENGINES`); the
 package key is `ace_step` (audio.cpp's family) and never `acestep` (DPC's key for acestep.cpp, whose download it would
