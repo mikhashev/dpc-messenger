@@ -354,7 +354,7 @@ def _finite(value: Any) -> Optional[float]:
 def _sample_rate_of(result: dict, rate: int) -> float:
     sample_rate = result.get("sample_rate")
     return sample_rate if isinstance(sample_rate, (int, float)) and not isinstance(sample_rate, bool) \
-        and sample_rate > 0 else rate
+        and math.isfinite(sample_rate) and sample_rate > 0 else rate
 
 
 def segments_from_audiocpp(result: Any, rate: int) -> List[dict]:
@@ -400,19 +400,42 @@ CLAUSE_GAP_S = 0.5      # after , ; : a middling one
 LINE_MIN_WORDS = 2      # a line is never one word cut off at its start ("I" / "am dying ...")
 _SENTENCE_END = ".!?…"
 _CLAUSE_END = ",;:"
+_CLOSERS = "\"'\u00bb\u201d\u2019\u203a)]}"   # closing quotes and brackets that follow a sentence's mark
+
+
+def _mark_of(word: str) -> str:
+    """The punctuation mark a word ends with, looking past closing quotes and brackets."""
+    return word.rstrip(_CLOSERS)[-1:]
+
+
+def _too_long(line: List[Tuple[str, float, float]]) -> bool:
+    return (line[-1][2] - line[0][1] > lyrics_filter.MAX_LINE_S
+            or sum(len(w[0]) for w in line) + len(line) - 1 > lyrics_filter.MAX_LINE_CHARS)
+
+
+def _cut_of(line: List[Tuple[str, float, float]]) -> int:
+    """The index after which a too long line is cut: the widest pause (punctuation counts 0.3 s more), both
+    parts keeping `LINE_MIN_WORDS` where the line allows it, the cut nearest the middle on a tie."""
+    n = len(line)
+    first, last = (LINE_MIN_WORDS - 1, n - LINE_MIN_WORDS - 1) if n >= 2 * LINE_MIN_WORDS else (0, n - 2)
+    return max(range(first, last + 1), key=lambda i: (
+        round(line[i + 1][1] - line[i][2] + (0.3 if _mark_of(line[i][0]) in _SENTENCE_END + _CLAUSE_END else 0.0), 3),
+        -abs(i + 1 - n / 2)))
 
 
 def lines_from_words(words: List[Tuple[str, float, float]]) -> List[dict]:
-    """`[{start, end, text}]` from `(word, start_s, end_s)` in sung order: a line ends at a pause of `LINE_GAP_S`,
-    or after a sentence's end at `SENTENCE_GAP_S`, or after a clause's at `CLAUSE_GAP_S`, once it holds
-    `LINE_MIN_WORDS`; a line still longer than `lyrics_filter.MAX_LINE_S` is cut at its widest pause (punctuation
-    counts 0.3 s more), again until each part fits."""
+    """`[{start, end, text}]` from `(word, start_s, end_s)` (put in order of start): a line ends at a pause of
+    `LINE_GAP_S`, or after a sentence's end at `SENTENCE_GAP_S`, or after a clause's at `CLAUSE_GAP_S`, once it
+    holds `LINE_MIN_WORDS`; a line still longer than `lyrics_filter.MAX_LINE_S` seconds or `MAX_LINE_CHARS`
+    characters (the filter would cut it by characters and lose the times) is cut at its widest pause
+    (punctuation counts 0.3 s more), again until each part fits."""
     if not words:
         return []
+    words = sorted(((w, s, max(s, e)) for w, s, e in words), key=lambda x: x[1])
     lines: List[List[Tuple[str, float, float]]] = [[words[0]]]
     for before, word in zip(words, words[1:]):
         gap = word[1] - before[2]
-        mark = before[0][-1:]
+        mark = _mark_of(before[0])
         ends = (gap >= LINE_GAP_S or (mark in _SENTENCE_END and gap >= SENTENCE_GAP_S)
                 or (mark in _CLAUSE_END and gap >= CLAUSE_GAP_S))
         if ends and len(lines[-1]) >= LINE_MIN_WORDS:
@@ -420,18 +443,14 @@ def lines_from_words(words: List[Tuple[str, float, float]]) -> List[dict]:
         else:
             lines[-1].append(word)
     fitted: List[List[Tuple[str, float, float]]] = []
-
-    def fit(line: List[Tuple[str, float, float]]) -> None:
-        if len(line) < 2 or line[-1][2] - line[0][1] <= lyrics_filter.MAX_LINE_S:
+    todo = lines[::-1]
+    while todo:
+        line = todo.pop()
+        if len(line) < 2 or not _too_long(line):
             fitted.append(line)
-            return
-        widest = max(range(len(line) - 1), key=lambda i: (
-            line[i + 1][1] - line[i][2] + (0.3 if line[i][0][-1:] in _SENTENCE_END + _CLAUSE_END else 0.0), -i))
-        fit(line[:widest + 1])
-        fit(line[widest + 1:])
-
-    for line in lines:
-        fit(line)
+            continue
+        cut = _cut_of(line) + 1
+        todo.extend((line[cut:], line[:cut]))   # the left part is popped first
     return [{"start": line[0][1], "end": line[-1][2], "text": " ".join(w[0] for w in line)} for line in fitted]
 
 
