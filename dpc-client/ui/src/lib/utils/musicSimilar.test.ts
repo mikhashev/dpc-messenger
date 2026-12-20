@@ -4,6 +4,8 @@ import {
     applyDescription,
     buildSimilarRequest,
     captionFromKeep,
+    coverFormFromJob,
+    coverJobSourceId,
     defaultCoverEngine,
     defaultEngine,
     defaultSameStyleEngine,
@@ -245,5 +247,73 @@ describe('the generate-similar dialog', () => {
         expect(similarFieldOf('duration_s')).toBe('duration');
         expect(similarFieldOf('track_id')).toBe('source');
         expect(similarFieldOf('lyrics')).toBe('form');
+    });
+});
+
+describe('Open in form on a cover job (the form from the job\'s parameters)', () => {
+    const job = (params: Record<string, unknown>) => ({ params: { source_track_id: 'trk_1', ...params } });
+    const sent = (f: ReturnType<typeof coverFormFromJob>) => {
+        const v = validateSimilarForm(f);
+        return v.ok ? v.params : null;
+    };
+
+    it('keeps RS-FTW v2, the seed, the style and the score of a yue2 cover, and sends them', () => {
+        const f = coverFormFromJob(local, job({
+            engine: 'yue2', backbone: 'rs-ftw-4.6b-v2', caption: 'bossa nova, nylon guitar', seed: 4242, variants: 3,
+            cot: 'melody', vocal_only: true, lyrics_mode: 'reuse', vocal_notes: 'rosvot',
+        }));
+        expect(f).toMatchObject({ mode: 'cover', engine: 'yue2', engineChosen: true, backbone: 'rs-ftw-4.6b-v2',
+            caption: 'bossa nova, nylon guitar', seed: '4242', variants: 3, coverScore: 'vocal', coverLyrics: 'reuse', vocalNotes: 'rosvot' });
+        expect(sent(f)).toEqual({ caption: 'bossa nova, nylon guitar', variants: 3, engine: 'yue2', lyrics_mode: 'reuse',
+            cot: 'melody', vocal_only: true, backbone: 'rs-ftw-4.6b-v2', vocal_notes: 'rosvot', seed: 4242 });
+    });
+
+    it('takes no lyrics from the job: the form asks the core for the track\'s current ones', () => {
+        const f = coverFormFromJob(local, job({ engine: 'yue2', caption: 'x', lyrics: ['old line'], lyrics_times: [1.5],
+            lyrics_source: 'stored', lyrics_mode: 'reuse' }));
+        const p = sent(f)!;
+        expect(p).not.toHaveProperty('lyrics');
+        expect(p).not.toHaveProperty('lyrics_times');
+        expect(p).not.toHaveProperty('lyrics_source');
+        expect(p.lyrics_mode).toBe('reuse');
+    });
+
+    it('reads a job without a backbone as stock (not sent, the core default), and full score as full', () => {
+        const f = coverFormFromJob(local, job({ engine: 'yue2', caption: 'punk', cot: 'full' }));
+        expect(f.backbone).toBe('stock');
+        expect(f.coverScore).toBe('full');
+        expect(sent(f)).not.toHaveProperty('backbone');
+        // an unknown backbone word does not become a choice either
+        expect(coverFormFromJob(local, job({ engine: 'yue2', caption: 'a', backbone: 'nope' })).backbone).toBe('stock');
+    });
+
+    it('maps an acestep cover: strength, vocal language, no backbone, no score', () => {
+        const f = coverFormFromJob(local, job({ engine: 'acestep', caption: 'jazz', cover_strength: 0.4, seed: 7,
+            lyrics_mode: 'none', vocal_language: 'en', backbone: 'rs-ftw-4.6b-v2' }));
+        expect(f).toMatchObject({ engine: 'acestep', coverStrength: 0.4, coverLyrics: 'none', backbone: 'stock', seed: '7' });
+        expect(sent(f)).toEqual({ caption: 'jazz', variants: 2, engine: 'acestep', lyrics_mode: 'none', cover_strength: 0.4, seed: 7 });
+    });
+
+    it('leaves an empty or bad seed to the core, and refuses an out-of-range one typed in the form', () => {
+        expect(coverFormFromJob(local, job({ engine: 'yue2', caption: 'a', seed: null })).seed).toBe('');
+        const f = coverFormFromJob(local, job({ engine: 'yue2', caption: 'a' }));
+        expect(sent(f)).not.toHaveProperty('seed');
+        expect(validateSimilarForm({ ...f, seed: '99999999999' }).ok).toBe(false);
+        expect(validateSimilarForm({ ...f, seed: 'abc' }).ok).toBe(false);
+        expect(validateSimilarForm({ ...f, seed: ' 12 ' })).toMatchObject({ ok: true, params: { seed: 12 } });
+    });
+
+    it('finds the source track in params, else in the job', () => {
+        expect(coverJobSourceId({ params: { source_track_id: 'a' }, track_id: 'b' })).toBe('a');
+        expect(coverJobSourceId({ params: {}, track_id: 'b' })).toBe('b');
+        expect(coverJobSourceId({ params: {} })).toBeNull();
+    });
+
+    it('a plain Cover form still sends no backbone and no seed', () => {
+        const f = { ...emptySimilarForm(local, 'cover'), caption: 'bossa', captionEdited: true };
+        const p = sent(f)!;
+        expect(p).not.toHaveProperty('backbone');
+        expect(p).not.toHaveProperty('seed');
+        expect(p).not.toHaveProperty('vocal_notes');
     });
 });

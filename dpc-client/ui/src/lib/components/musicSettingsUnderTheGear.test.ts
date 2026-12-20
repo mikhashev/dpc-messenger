@@ -75,8 +75,8 @@ describe('a setting saves as it changes', () => {
 describe('Create keeps a link to the Engines section', () => {
     it('"Engine settings…" asks the player to open the gear at Engines', () => {
         expect(create).toMatch(/onclick=\{\(\) => onopensettings\?\.\('engines'\)\}\s+title="The \[music\] keys of config\.ini the engine line owns">Engine settings…<\/button>/);
-        expect(create).toContain("let { onopensettings }: { onopensettings?: (section: 'engines') => void } = $props();");
-        expect(player).toContain('<MusicCreate onopensettings={openSettings} />');
+        expect(create).toContain("onopensettings?: (section: 'engines') => void;");
+        expect(player).toContain('<MusicCreate onopensettings={openSettings} onopencover={openCoverFromJob} />');
         expect(player).toMatch(/function openSettings\(section: MusicSettingsSection\) \{\s*settingsOpen = true;\s*settingsSection = section;\s*settingsJump \+= 1;/);
     });
 

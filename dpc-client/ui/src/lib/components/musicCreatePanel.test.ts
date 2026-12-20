@@ -22,7 +22,7 @@ describe('the Create panel is opened from the controls row and Listen stays the 
         expect(player).toContain(`onclick={() => (view = 'create')} title="Make a song from your own text">Create</button>`);
         expect(player).toContain('title="Back to listening"\n            >Listen</button>'.replace(/\n/g, player.includes('\r\n') ? '\r\n' : '\n'));
         expect(player).not.toContain("{view === 'create' ? 'Listen' : 'Create'}");
-        expect(player).toContain('<MusicCreate onopensettings={openSettings} />');
+        expect(player).toContain('<MusicCreate onopensettings={openSettings} onopencover={openCoverFromJob} />');
     });
 
     it('the window leaves the panel its own keys', () => {

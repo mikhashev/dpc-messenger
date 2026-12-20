@@ -57,7 +57,8 @@
   import MusicComments from './MusicComments.svelte';
   import MusicEvolution from './MusicEvolution.svelte';
   import MusicSimilar from './MusicSimilar.svelte';
-  import type { SongMode, SongSource } from '$lib/utils/musicSimilar';
+  import { coverFormFromJob, coverJobSourceId, type SimilarForm, type SongMode, type SongSource } from '$lib/utils/musicSimilar';
+  import type { MusicJob } from '$lib/utils/musicCreate';
   import MusicWaveform from './MusicWaveform.svelte';
   import MarqueeText from '../MarqueeText.svelte';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
@@ -234,6 +235,9 @@
   let view = $state<'listen' | 'create'>('listen');
   // The generate-similar dialog's mode while it is open on the current track (null: closed).
   let similarMode = $state<SongMode | null>(null);
+  // "Open in form" on a cover job: the dialog opens on that job's source track with the form filled from its parameters.
+  let coverFromJob = $state<{ source: SongSource; form: SimilarForm; n: number } | null>(null);
+  let coverFromJobCount = 0;
 
   // -- the music settings (config-parity card, order 7) ------------------------------------
   //
@@ -778,7 +782,22 @@
   function openSimilar(mode: SongMode) {
     if (minimised) toggleMinimised();
     view = 'listen';
+    coverFromJob = null;
     similarMode = mode;
+  }
+
+  function openCoverFromJob(job: MusicJob) {
+    const id = coverJobSourceId(job);
+    const entry = id ? $musicEntriesById.get(id) : null;
+    if (!entry) return;
+    const source: SongSource = {
+      id: entry.id, title: entry.title, kind: entry.source?.kind ?? 'local', durationS: entry.duration_s ?? null,
+      hashState: entry.hash_state ?? null,
+    };
+    if (minimised) toggleMinimised();
+    view = 'listen';
+    coverFromJob = { source, form: coverFormFromJob(source, job), n: ++coverFromJobCount };
+    similarMode = 'cover';
   }
 
   let sepBusy = $state(false);
@@ -1179,7 +1198,7 @@
         {/if}
 
         {#if view === 'create'}
-          <MusicCreate onopensettings={openSettings} />
+          <MusicCreate onopensettings={openSettings} onopencover={openCoverFromJob} />
         {:else}
         <div class="mp-columns">
           <div class="col-player">
@@ -1246,8 +1265,11 @@
               <p class="muted tiny">Space play/pause · N next · P previous · Shift+S shuffle · Shift+R repeat · ← → seek · C comment · R region · L loop selection · S spectrogram</p>
             </section>
 
-            {#if similarMode && similarSource}
-              <MusicSimilar source={similarSource} mode={similarMode} region={draftRegion} onclose={() => (similarMode = null)} />
+            {#if similarMode && (coverFromJob?.source ?? similarSource)}
+              {#key coverFromJob?.n ?? 0}
+                <MusicSimilar source={(coverFromJob?.source ?? similarSource)!} mode={similarMode} region={draftRegion}
+                  initial={coverFromJob?.form ?? null} onclose={() => { similarMode = null; coverFromJob = null; }} />
+              {/key}
             {/if}
 
             <MusicLyrics entry={cur} currentTime={loaded ? p.currentTime : 0} duration={shownDuration} {loaded} />

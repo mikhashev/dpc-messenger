@@ -9,7 +9,7 @@
 // fills the source's facts and the reused lyrics; this module only shapes the request and says what the
 // capability report already says.
 
-import type { MusicRequest } from './musicCreate';
+import { BACKBONE_CHOICES, type MusicJob, type MusicRequest } from './musicCreate';
 
 export type SongMode = 'same_style' | 'cover';
 export type SongEngine = 'acestep' | 'yue2';
@@ -61,6 +61,7 @@ export const KEEP_FROM_SOURCE: KeepKey[] = ['genre', 'bpm', 'key', 'timesig', 'm
 /** The opening section's bounds (core job_schemas.SIMILAR_SECTION_*) and the cap of section + new part. */
 export const SECTION = { min: 10, max: 60, default: 30 } as const;
 export const SAME_STYLE_MAX_TOTAL_S = 360;
+const SEED_MAX = 2 ** 32 - 1;
 
 export interface SongSource {
     id: string;
@@ -93,6 +94,12 @@ export interface SimilarForm {
     coverScore: CoverScore;
     coverLyrics: 'reuse' | 'none';
     coverStrength: number;
+    /** A yue2 cover's backbone (the Create form's choices); `stock` is the core's default and is not sent. */
+    backbone: string;
+    /** The job's `seed` as text; '' leaves it to the core. */
+    seed: string;
+    /** A yue2 cover's `vocal_notes`, carried from a job that had it ('' sends none). */
+    vocalNotes: string;
     variants: number;
     durationS: string;
     /** acestep only, sung lyrics: the job's `vocal_language`; '' leaves it to the core. */
@@ -110,7 +117,7 @@ export function emptySimilarForm(source: SongSource, mode: SongMode = 'same_styl
     return {
         mode, title: '', source, keep: { ...KEEP_DEFAULT }, keepValues, caption: '', captionEdited: false, lyricsMode: 'none',
         lyricsTheme: '', reference: 'description', engine: 'yue2', engineChosen: false, coverScore: 'melody',
-        coverLyrics: 'reuse', coverStrength: 1, sectionStart: '0', sectionEnd: String(end), sectionWordsFirst: true,
+        coverLyrics: 'reuse', coverStrength: 1, backbone: 'stock', seed: '', vocalNotes: '', sectionStart: '0', sectionEnd: String(end), sectionWordsFirst: true,
         variants: 2, durationS: String(Math.min(Math.max(d, DURATION.acestep.min), DURATION.acestep.max)),
         vocalLanguage: '',
     };
@@ -311,6 +318,14 @@ export function validateSimilarForm(form: SimilarForm): SimilarValidation {
             params.cot = form.coverScore === 'full' ? 'full' : 'melody';
             if (form.coverScore === 'vocal') params.vocal_only = true;
             if (form.coverLyrics === 'none') errors.form = MISSING_LYRICS;
+            if (form.backbone && form.backbone !== 'stock') params.backbone = form.backbone;
+            if (form.vocalNotes) params.vocal_notes = form.vocalNotes;
+        }
+        const seedText = (form.seed ?? '').trim();
+        if (seedText !== '') {
+            const n = Number(seedText);
+            if (!/^\d+$/.test(seedText) || !Number.isSafeInteger(n) || n > SEED_MAX) errors.form = `Seed must be a whole number from 0 to ${SEED_MAX}, or empty to draw one.`;
+            else params.seed = n;
         }
     } else {
         params.keep = keptValues(form);
@@ -347,6 +362,9 @@ export function buildSimilarRequest(form: SimilarForm, params: Record<string, un
     if (params.reference !== undefined) payloadForm.reference = params.reference;
     if (params.cot !== undefined) payloadForm.cot = params.cot;
     if (params.vocal_only !== undefined) payloadForm.vocal_only = params.vocal_only;
+    if (params.backbone !== undefined) payloadForm.backbone = params.backbone;
+    if (params.seed !== undefined) payloadForm.seed = params.seed;
+    if (params.vocal_notes !== undefined) payloadForm.vocal_notes = params.vocal_notes;
     if (params.cover_strength !== undefined) payloadForm.cover_strength = params.cover_strength;
     if (params.vocal_language !== undefined) payloadForm.vocal_language = params.vocal_language;
     if (params.variants !== undefined) payloadForm.variants = params.variants;
@@ -376,4 +394,36 @@ export function similarFieldOf(field: string | undefined): keyof SimilarErrors {
     if (field === 'keep') return 'keep';
     if (field === 'track_id' || field === 'source_track_id') return 'source';
     return 'form';
+}
+
+/** The track a cover job was made from: `params.source_track_id`, else the job's `track_id`. */
+export function coverJobSourceId(job: Pick<MusicJob, 'params' | 'track_id'>): string | null {
+    const id = job.params?.source_track_id ?? job.track_id;
+    return typeof id === 'string' && id ? id : null;
+}
+
+/** The Cover form filled with a finished cover job's parameters ("Open in form"): engine, backbone, style, score
+ *  (`cot`, `vocal_only`), variants, seed, lyrics mode, `vocal_notes`, and the strength and vocal language on acestep.
+ *  The lyrics (and their times) are never taken from the job: the core reads the track's current ones when the form
+ *  is sent. A job without a backbone is a stock one. Nothing is sent: Create stays the person's click. */
+export function coverFormFromJob(source: SongSource, job: Pick<MusicJob, 'params'>): SimilarForm {
+    const p = job.params ?? {};
+    const f = emptySimilarForm(source, 'cover');
+    f.engine = p.engine === 'acestep' ? 'acestep' : 'yue2';
+    f.engineChosen = true;
+    const caption = typeof p.caption === 'string' ? p.caption : typeof p.style === 'string' ? p.style : '';
+    f.caption = caption;
+    f.captionEdited = true;
+    f.coverLyrics = p.lyrics_mode === 'none' ? 'none' : 'reuse';
+    if (Number.isInteger(p.variants) && p.variants >= VARIANTS_MIN && p.variants <= VARIANTS_MAX) f.variants = p.variants;
+    if (typeof p.seed === 'number' && Number.isSafeInteger(p.seed) && p.seed >= 0) f.seed = String(p.seed);
+    if (f.engine === 'yue2') {
+        if (typeof p.backbone === 'string' && BACKBONE_CHOICES.some(b => b.key === p.backbone)) f.backbone = p.backbone;
+        f.coverScore = p.cot === 'full' ? 'full' : p.vocal_only === true ? 'vocal' : 'melody';
+        if (p.vocal_notes === 'sheetsage2' || p.vocal_notes === 'rosvot') f.vocalNotes = p.vocal_notes;
+    } else {
+        if (typeof p.cover_strength === 'number' && p.cover_strength >= 0 && p.cover_strength <= 1) f.coverStrength = p.cover_strength;
+        if (typeof p.vocal_language === 'string') f.vocalLanguage = p.vocal_language;
+    }
+    return f;
 }

@@ -108,11 +108,22 @@
   } from '$lib/services/musicJobs';
   import MusicReview from './MusicReview.svelte';
   import { editJobLine } from '$lib/utils/musicEdit';
+  import { musicEntriesById } from '$lib/services/music';
+  import { coverJobSourceId } from '$lib/utils/musicSimilar';
   import MusicLyricsPrep from './MusicLyricsPrep.svelte';
   import { stressMarkNote, undoInsertedMarks, type LyricsPrepState } from '$lib/utils/musicLyricsPrep';
 
   // The player opens its settings card at a section (Create's "Engine settings…" asks for Engines).
-  let { onopensettings }: { onopensettings?: (section: 'engines') => void } = $props();
+  // "Open in form" on a cover job asks the player for the Cover form filled with the job's parameters.
+  let { onopensettings, onopencover }: {
+    onopensettings?: (section: 'engines') => void;
+    onopencover?: (job: MusicJob) => void;
+  } = $props();
+
+  function canOpenInForm(job: MusicJob): boolean {
+    const id = coverJobSourceId(job);
+    return !!onopencover && job.type === 'cover' && !isActive(job) && !!id && $musicEntriesById.has(id);
+  }
 
   const JOB_ROWS = 20;
 
@@ -648,6 +659,9 @@
             {/each}
             {#if isActive(job)}
               <button type="button" class="small-btn" onclick={() => cancel(job)} disabled={jobBusy === `cancel:${job.id}`} aria-label="Cancel {jobTitle(job, 40)}">Cancel</button>
+            {/if}
+            {#if canOpenInForm(job)}
+              <button type="button" class="small-btn" onclick={() => onopencover?.(job)}>Open in form</button>
             {/if}
             {#if hasTakes(job)}
               <button type="button" class="small-btn primary" onclick={() => openReview(job)} aria-pressed={job.id === $musicReviewJobId}>

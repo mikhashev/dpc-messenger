@@ -54,18 +54,22 @@
     type SongMode,
     type SongSource,
   } from '$lib/utils/musicSimilar';
-  import { VOCAL_LANGUAGES, VOCAL_LANGUAGE_AUTO, VOCAL_LANGUAGE_AUTO_SOURCE, runsOnText, vocalLanguageLabel } from '$lib/utils/musicCreate';
+  import {
+    BACKBONE_CHOICES, VOCAL_LANGUAGES, VOCAL_LANGUAGE_AUTO, VOCAL_LANGUAGE_AUTO_SOURCE, backboneBlocked, runsOnText, vocalLanguageLabel,
+  } from '$lib/utils/musicCreate';
 
-  let { source, mode = 'same_style', region = null, onclose, oncreate }: {
+  let { source, mode = 'same_style', region = null, initial = null, onclose, oncreate }: {
     source: SongSource;
     mode?: SongMode;
+    /** A form to start from ("Open in form" on a cover job); nothing is sent until the person presses Create. */
+    initial?: SimilarForm | null;
     /** The waveform selection, if any: it can become the opening section of a same-style song on yue2. */
     region?: { start: number; end: number } | null;
     onclose: () => void;
     oncreate?: () => void;
   } = $props();
 
-  let form = $state<SimilarForm>(untrack(() => emptySimilarForm(source, mode)));
+  let form = $state<SimilarForm>(untrack(() => initial ?? emptySimilarForm(source, mode)));
   let errors = $state<SimilarErrors>({});
   let refusalCode = $state('');
   let busy = $state(false);
@@ -76,7 +80,7 @@
   let yue2Same = $derived(form.mode === 'same_style' && form.engine === 'yue2');
   // The line under a cover's engine: audio.cpp when both its packages are here, else why it is yue2.cpp.
   let coverRunsOn = $derived(form.mode === 'cover' && form.engine === 'yue2'
-    ? runsOnText(caps, 'stock', null, null, caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === 'stock') ?? null, false, 'cover')
+    ? runsOnText(caps, form.backbone, null, null, caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === form.backbone) ?? null, false, 'cover')
     : '');
   let describer = $derived(describerOf(caps));
   let selection = $derived(sectionFromRegion(region));
@@ -328,6 +332,15 @@
       </label>
       {#if form.engine === 'yue2'}
         <label class="field">
+          <span class="field-label">Backbone</span>
+          <select class="list-select" bind:value={form.backbone}>
+            {#each BACKBONE_CHOICES as b (b.key)}
+              {@const blocked = backboneBlocked(caps, b.key, null)}
+              <option value={b.key} disabled={!!blocked}>{b.label}{blocked ? ` (${blocked})` : ''}</option>
+            {/each}
+          </select>
+        </label>
+        <label class="field">
           <span class="field-label">Score</span>
           <select class="list-select" bind:value={form.coverScore}>
             <option value="melody">Lead melody (voice + instruments)</option>
@@ -342,6 +355,10 @@
           <option value="reuse">Keep this track's lyrics</option>
           <option value="none">Without lyrics</option>
         </select>
+      </label>
+      <label class="field">
+        <span class="field-label">Seed (optional)</span>
+        <input class="text-input num" type="text" inputmode="numeric" placeholder="random" bind:value={form.seed} />
       </label>
       {#if form.engine === 'acestep'}
         <label class="field">
