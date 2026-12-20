@@ -29,7 +29,6 @@
 -->
 
 <script lang="ts">
-  import { formatSize } from '$lib/utils/downloadProgress';
   import { onDestroy, onMount } from 'svelte';
   import { connectionStatus } from '$lib/coreService';
   import {
@@ -84,12 +83,7 @@
     engineAttribution,
     showsAceMusicCredit,
     takesVocalLanguage,
-    audioCppPackageOffer,
-    packageStatusText,
-    precisionChoiceText,
-    precisionShown,
     runsOnText,
-    AUDIOCPP_SERVER_MISSING_TEXT,
     type AudioCppPackage,
     type EngineKey,
     type FormErrors,
@@ -100,33 +94,25 @@
     cancelJob,
     installEngineModelFiles,
     loadMusicJobs,
-    loadMusicSettings,
     musicCreateDraft,
     musicJobs,
     musicReviewJobId,
-    musicSettings,
     noteDraftEngineChosen,
     proposeFromText,
     loadRemoteMusicSources,
-    saveMusicSettingsForm,
     setDefaultEngine,
     startEngine,
     startJobWatch,
     stopCardHolder,
     stopEngine,
   } from '$lib/services/musicJobs';
-  import {
-    ENGINE_DEVICES,
-    VOCAL_SEPARATOR_DEVICES,
-    LYRICS_TRANSCRIBERS,
-    YUE2_BACKBONES,
-    emptyMusicSettings,
-    type MusicSettings,
-  } from '$lib/utils/musicSettings';
   import MusicReview from './MusicReview.svelte';
   import { editJobLine } from '$lib/utils/musicEdit';
   import MusicLyricsPrep from './MusicLyricsPrep.svelte';
   import { stressMarkNote, undoInsertedMarks, type LyricsPrepState } from '$lib/utils/musicLyricsPrep';
+
+  // The player opens its settings card at a section (Create's "Engine settings…" asks for Engines).
+  let { onopensettings }: { onopensettings?: (section: 'engines') => void } = $props();
 
   const JOB_ROWS = 20;
 
@@ -164,7 +150,6 @@
   let stopWatch: (() => void) | null = null;
   onMount(() => {
     void loadMusicJobs();
-    void loadMusicSettings();
     void loadRemoteMusicSources();
     stopWatch = startJobWatch();
   });
@@ -226,97 +211,13 @@
     }
   }
 
-  let sepInstallBusy = $state(false);
-  let sepInstallError = $state('');
-  let vsEngine = $derived(caps?.vocal_separator ?? null);
-  let vsInstallOffer = $derived(engineInstallOffer(vsEngine, vsEngine));
-
-  async function installSeparatorModelFiles() {
-    sepInstallBusy = true;
-    sepInstallError = '';
-    try {
-      const a = await installEngineModelFiles('vocal_separator');
-      if (!a.ok) sepInstallError = a.message;
-    } finally {
-      sepInstallBusy = false;
-    }
-  }
-
-  // audio.cpp's model packages (ADR-058): each with its precision choice and, when the chosen one is
-  // missing, its Download through the same consent dialog (size, free space, licence first).
+  // audio.cpp's model packages (ADR-058), for the line under the backbone; their precisions and Download are in
+  // the player's settings (MusicSettings.svelte).
   let acPackages = $derived<AudioCppPackage[]>(caps?.audiocpp?.packages ?? []);
-  let acBinaryPresent = $derived(!!caps?.audiocpp?.install?.binary_present);
-  let acDownloadBusy = $state<string | null>(null);
-  // The YuE2 rows share one precision setting: one choice cell spans them.
-  let firstYue2 = $derived(acPackages.findIndex(p => p.family === 'yue2'));
-  let yue2Rows = $derived(acPackages.filter(p => p.family === 'yue2').length);
   let stockPackage = $derived(acPackages.find(p => p.family === 'yue2' && p.backbone === 'stock') ?? null);
   // The line under the backbone: which engine this song runs on, and why not audio.cpp when it could.
   let runsOn = $derived(runsOnText(caps, $musicCreateDraft.backbone, $musicCreateDraft.voice, $musicCreateDraft.computeNode,
                                     stockPackage, $musicCreateDraft.instrumental));
-  let acDownloadError = $state('');
-
-  async function downloadAudioCppPackage(installKey: string) {
-    acDownloadBusy = installKey;
-    acDownloadError = '';
-    try {
-      const a = await installEngineModelFiles(installKey);
-      if (!a.ok) acDownloadError = a.message;
-    } finally {
-      acDownloadBusy = null;
-    }
-  }
-
-  // -- the [music] engine settings (config-parity card, order 7) ----------------------
-  //
-  // Beside the engine line, like the default engine above it: the config.ini keys each
-  // engine start reads, the agent job limits, the describer alias and the two live lyrics
-  // keys. The draft follows the shared loaded copy (services/musicJobs.ts), and a save
-  // sends only the changed keys — a key left alone keeps its stored value.
-
-  let settingsOpen = $state(false);
-  let settingsDraft = $state<MusicSettings>(emptyMusicSettings());
-  let settingsBusy = $state(false);
-  let settingsError = $state('');
-  let settingsSaved = $state(false);
-  let settingsLoadedRef: MusicSettings | null = null;
-
-  $effect(() => {
-    const loaded = $musicSettings;
-    if (loaded !== settingsLoadedRef) {
-      settingsLoadedRef = loaded;
-      settingsDraft = { ...loaded };
-      settingsSaved = false;
-      settingsError = '';
-    }
-  });
-
-  // The precision chosen in the form for a package, before Save ('' = the default, which the backend chose).
-  function draftPrecision(pkg: AudioCppPackage): string {
-    if (!pkg.setting) return '';   // one precision, nothing to choose
-    if (pkg.family === 'mel_band_roformer') return settingsDraft.audiocpp_mel_band_roformer_precision ?? '';
-    if (pkg.family === 'yue2') return settingsDraft.audiocpp_yue2_precision ?? '';
-    if (pkg.family === 'qwen3_asr') return settingsDraft.audiocpp_qwen3_asr_precision ?? '';
-    if (pkg.family === 'gigaam_asr') return settingsDraft.audiocpp_gigaam_asr_precision ?? '';
-    return settingsDraft.audiocpp_ace_music_precision ?? '';
-  }
-
-  async function saveEngineSettings() {
-    settingsBusy = true;
-    settingsError = '';
-    settingsSaved = false;
-    try {
-      const a = await saveMusicSettingsForm(settingsDraft);
-      if (!a.ok) settingsError = a.message;
-      else {
-        settingsSaved = true;
-        // A package precision chosen anew changes what the engines can run and what Download fetches.
-        void loadMusicJobs();
-      }
-    } finally {
-      settingsBusy = false;
-    }
-  }
 
   // -- the form --------------------------------------------------------------------
 
@@ -503,251 +404,10 @@
     <p id="mc-default-engine-error" class="field-error" role="alert">{defaultEngineError}</p>
 
     <div class="form-row">
-      <button type="button" class="small-btn" onclick={() => (settingsOpen = !settingsOpen)} aria-expanded={settingsOpen}
+      <button type="button" class="small-btn" onclick={() => onopensettings?.('engines')}
         title="The [music] keys of config.ini the engine line owns">Engine settings…</button>
       <span class="muted tiny">binary, folders, port, idle stop and device of each engine — applied the next time that engine starts; a running engine keeps its current value until it is stopped</span>
     </div>
-    {#if settingsOpen}
-      <div class="form-row">
-        <div class="field">
-          <label class="field-label" for="ms-yue2-binary">YuE2 binary</label>
-          <input id="ms-yue2-binary" class="text-input" type="text" placeholder="(the build folder's yue-server)" bind:value={settingsDraft.yue2_binary} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-models">YuE2 weights folder</label>
-          <input id="ms-yue2-models" class="text-input" type="text" placeholder="(the models folder)" bind:value={settingsDraft.yue2_models_dir} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-backbone">Backbone</label>
-          <select id="ms-yue2-backbone" class="list-select" bind:value={settingsDraft.yue2_backbone}>
-            {#each YUE2_BACKBONES as b (b)}
-              <option value={b}>{b}</option>
-            {/each}
-          </select>
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-port">Port</label>
-          <input id="ms-yue2-port" class="text-input num" type="number" min="0" max="65535" step="1" bind:value={settingsDraft.yue2_port} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-idle">Idle stop (s)</label>
-          <input id="ms-yue2-idle" class="text-input num" type="number" min="0" step="1" bind:value={settingsDraft.yue2_idle_stop_s} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-device">Device</label>
-          <select id="ms-yue2-device" class="list-select" bind:value={settingsDraft.yue2_device}>
-            {#each ENGINE_DEVICES as d (d)}
-              <option value={d}>{d === '' ? '(the engine picks)' : d}</option>
-            {/each}
-          </select>
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-max-seq">Max sequence</label>
-          <input id="ms-yue2-max-seq" class="text-input num" type="number" min="0" step="1" bind:value={settingsDraft.yue2_max_seq}
-            aria-describedby="ms-yue2-max-seq-note" />
-          <span id="ms-yue2-max-seq-note" class="muted tiny">0 = the model context (24576); lower trades song length for VRAM</span>
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-adapters">Voice adapters folder</label>
-          <input id="ms-yue2-adapters" class="text-input" type="text" placeholder="(the models folder's loras)" bind:value={settingsDraft.yue2_adapters_dir} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-instrumental">Instrumental adapter</label>
-          <input id="ms-yue2-instrumental" class="text-input" type="text" placeholder="(YuE2-instrumental-cot-full-loras)" bind:value={settingsDraft.yue2_instrumental_adapter} />
-          <span class="muted tiny">a name in the adapters folders, or none; empty = the default adapter</span>
-        </div>
-      </div>
-      <div class="form-row">
-        <div class="field">
-          <label class="field-label" for="ms-ace-binary">ACE-Step binary</label>
-          <input id="ms-ace-binary" class="text-input" type="text" placeholder="(the build folder's ace-server)" bind:value={settingsDraft.acestep_binary} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-ace-models">ACE-Step GGUF folder</label>
-          <input id="ms-ace-models" class="text-input" type="text" placeholder="(the models folder)" bind:value={settingsDraft.acestep_models_dir} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-ace-port">Port</label>
-          <input id="ms-ace-port" class="text-input num" type="number" min="0" max="65535" step="1" bind:value={settingsDraft.acestep_port} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-ace-idle">Idle stop (s)</label>
-          <input id="ms-ace-idle" class="text-input num" type="number" min="0" step="1" bind:value={settingsDraft.acestep_idle_stop_s} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-ace-device">Device</label>
-          <select id="ms-ace-device" class="list-select" bind:value={settingsDraft.acestep_device}>
-            {#each ENGINE_DEVICES as d (d)}
-              <option value={d}>{d === '' ? '(the engine picks)' : d}</option>
-            {/each}
-          </select>
-        </div>
-      </div>
-      <div class="form-row">
-        <div class="field">
-          <label class="field-label" for="ms-ac-binary">audio.cpp server</label>
-          <input id="ms-ac-binary" class="text-input" type="text" placeholder="(~/.dpc/engines/audio.cpp/v0.9.8-mr3-acemusic/audiocpp_server)" bind:value={settingsDraft.audiocpp_binary} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-ac-port">Port</label>
-          <input id="ms-ac-port" class="text-input num" type="number" min="0" max="65535" step="1" bind:value={settingsDraft.audiocpp_port} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-ac-idle">Idle stop (s)</label>
-          <input id="ms-ac-idle" class="text-input num" type="number" min="0" step="1" bind:value={settingsDraft.audiocpp_idle_stop_s} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-ac-models">audio.cpp model packages folder</label>
-          <input id="ms-ac-models" class="text-input" type="text" placeholder="(~/.dpc/models/audio-cpp)" bind:value={settingsDraft.audiocpp_models_dir} />
-          <span class="muted tiny">vocal separation, ACE Music and YuE2 run on audio.cpp when their packages are in it</span>
-        </div>
-      </div>
-      {#if acPackages.length}
-        <table class="ac-packages" data-audiocpp-packages>
-          <thead>
-            <tr><th>Model</th><th>Precision</th><th>Size</th><th>Peak VRAM</th><th>On this machine</th><th></th></tr>
-          </thead>
-          <tbody>
-            {#each acPackages as pkg, i (pkg.install_key)}
-              {@const offer = audioCppPackageOffer(pkg, acBinaryPresent)}
-              {@const draft = draftPrecision(pkg)}
-              {@const chosen = precisionShown(pkg, draft)}
-              {@const status = packageStatusText(pkg)}
-              {@const unsaved = !!draft && draft !== pkg.precision}
-              <tr data-audiocpp-package={pkg.backbone ?? pkg.family}>
-                <td>{pkg.name}</td>
-                {#if pkg.family !== 'yue2' || i === firstYue2}
-                  <td rowspan={pkg.family === 'yue2' ? yue2Rows : 1}>
-                    {#if pkg.family === 'mel_band_roformer'}
-                      <select id="ms-ac-precision-{pkg.install_key}" class="list-select" aria-label="{pkg.name} precision" bind:value={settingsDraft.audiocpp_mel_band_roformer_precision}>
-                        {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionChoiceText(p)}</option>{/each}
-                      </select>
-                    {:else if pkg.family === 'yue2'}
-                      <!-- One setting for every YuE2 package: one choice for the rows it spans. -->
-                      <select id="ms-ac-precision-{pkg.install_key}" class="list-select" aria-label="YuE2 precision" bind:value={settingsDraft.audiocpp_yue2_precision}>
-                        <!-- No size here: the choice spans rows whose packages differ in size; each row's Size column says it. -->
-                        {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{p.label}</option>{/each}
-                      </select>
-                      {#if yue2Rows > 1}<div class="muted tiny">one choice for all YuE2</div>{/if}
-                    {:else if pkg.family === 'qwen3_asr'}
-                      <select id="ms-ac-precision-{pkg.install_key}" class="list-select" aria-label="{pkg.name} precision" bind:value={settingsDraft.audiocpp_qwen3_asr_precision}>
-                        {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionChoiceText(p)}</option>{/each}
-                      </select>
-                    {:else if pkg.family === 'gigaam_asr'}
-                      <select id="ms-ac-precision-{pkg.install_key}" class="list-select" aria-label="{pkg.name} precision" bind:value={settingsDraft.audiocpp_gigaam_asr_precision}>
-                        {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionChoiceText(p)}</option>{/each}
-                      </select>
-                    {:else if !pkg.setting}
-                      <!-- One precision, no `[music]` key: the word, no choice. -->
-                      <span data-audiocpp-one-precision>{pkg.precision.toUpperCase()}</span>
-                    {:else}
-                      <select id="ms-ac-precision-{pkg.install_key}" class="list-select" aria-label="{pkg.name} precision" bind:value={settingsDraft.audiocpp_ace_music_precision}>
-                        {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionChoiceText(p)}</option>{/each}
-                      </select>
-                    {/if}
-                  </td>
-                {/if}
-                <td>{chosen ? formatSize(chosen.size_bytes) : '—'}</td>
-                <td>{chosen?.vram_mib ? `${(chosen.vram_mib / 1024).toFixed(2)} GiB` : 'not measured'}</td>
-                <td class="pkg-status {status.kind}">{status.text}</td>
-                <td>
-                  {#if unsaved}
-                    <!-- Anti's point (team chat 750): a Download before Save would fetch the saved precision. -->
-                    <span class="muted tiny" data-audiocpp-save-first>Save to use {draft.toUpperCase()}</span>
-                  {:else if offer?.kind === 'download'}
-                    <button type="button" class="small-btn" data-audiocpp-download={pkg.backbone ?? pkg.family}
-                      onclick={() => downloadAudioCppPackage(offer.installKey)} disabled={acDownloadBusy !== null}
-                      aria-label="Download the {offer.label} package">{acDownloadBusy === offer.installKey ? 'Asking…' : `Download ${offer.sizeBytes != null ? formatSize(offer.sizeBytes) : ''}`}</button>
-                  {/if}
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-        <p class="muted tiny">DPC never picks a lower precision for you: choose, Save, then Download. Download shows the size, free space and licence before anything is fetched.</p>
-      {/if}
-      {#if acPackages.some(pkg => audioCppPackageOffer(pkg, acBinaryPresent)?.kind === 'server_missing')}
-        <p class="muted tiny" data-audiocpp-server-missing>{AUDIOCPP_SERVER_MISSING_TEXT}</p>
-      {/if}
-      {#if acDownloadError}<p class="field-error" role="alert">{acDownloadError}</p>{/if}
-      <div class="form-row">
-        <div class="field">
-          <label class="field-label" for="ms-vs-python">Vocal separator Python</label>
-          <input id="ms-vs-python" class="text-input" type="text" placeholder="(~/.dpc/engines/vocal-separator/.venv/...)" bind:value={settingsDraft.vocal_separator_python} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-vs-models">Vocal separator checkpoint folder</label>
-          <input id="ms-vs-models" class="text-input" type="text" placeholder="(~/.dpc/models/music/vocal-separator)" bind:value={settingsDraft.vocal_separator_models_dir} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-vs-device">Vocal separator device</label>
-          <select id="ms-vs-device" class="list-select" bind:value={settingsDraft.vocal_separator_device}>
-            {#each VOCAL_SEPARATOR_DEVICES as d (d)}
-              <option value={d}>{d}</option>
-            {/each}
-          </select>
-          <span class="muted tiny">cpu runs it on the Python venv, never on audio.cpp (no GPU card lease); the others use audio.cpp when its package is here</span>
-        </div>
-      </div>
-      {#if vsInstallOffer?.kind === 'model_files'}
-        <div class="form-row" data-install-vocal-separator-files>
-          <button type="button" class="small-btn" onclick={installSeparatorModelFiles} disabled={sepInstallBusy}>
-            {sepInstallBusy ? 'Asking…' : 'Install model files (Vocal separator)'}
-          </button>
-          <span class="muted tiny">downloads Mel-Band RoFormer weights (~871 MB, MIT) after you agree</span>
-        </div>
-      {:else if vsInstallOffer?.kind === 'program_missing'}
-        <p class="muted tiny">Vocal separator venv missing — run <code>tools/music/install_vocal_separator.py</code> first, then download model files.</p>
-      {/if}
-      {#if sepInstallError}<p class="field-error" role="alert">{sepInstallError}</p>{/if}
-      <div class="form-row">
-        <div class="field">
-          <label class="field-label" for="ms-agent-queue">Agent queue max</label>
-          <input id="ms-agent-queue" class="text-input num" type="number" min="1" step="1" bind:value={settingsDraft.agent_queue_max} />
-          <span class="muted tiny">an agent's jobs queued or running at once — applies to the next job</span>
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-turn-jobs">Jobs per turn max</label>
-          <input id="ms-turn-jobs" class="text-input num" type="number" min="1" step="1" bind:value={settingsDraft.turn_jobs_max} />
-          <span class="muted tiny">applies to the next job</span>
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-describe-alias">Describe provider</label>
-          <input id="ms-describe-alias" class="text-input" type="text" placeholder="auto" bind:value={settingsDraft.describe_alias} />
-          <span class="muted tiny">the alias that describes a same-style song's source: auto, none, or a loaded provider</span>
-        </div>
-        <div class="field">
-          <label class="check">
-            <input type="checkbox" bind:checked={settingsDraft.auto_align_lyrics} />
-            <span class="small">Auto-align lyrics</span>
-          </label>
-          <label class="check">
-            <input type="checkbox" bind:checked={settingsDraft.lrclib_enabled} />
-            <span class="small">LRCLIB lookup</span>
-          </label>
-          <span class="muted tiny">both apply at once</span>
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-lyrics-transcriber">Lyrics transcription</label>
-          <select id="ms-lyrics-transcriber" class="list-select" bind:value={settingsDraft.lyrics_transcriber}>
-            {#each LYRICS_TRANSCRIBERS as option (option.value)}
-              <option value={option.value}>{option.label}</option>
-            {/each}
-          </select>
-          <span class="muted tiny">what the player's Transcribe hears the words with; the audio.cpp models separate the vocals first and need audio.cpp and their packages (download them above) — applies at once</span>
-        </div>
-      </div>
-      {#if settingsError}
-        <p class="field-error" role="alert">{settingsError}</p>
-      {:else if settingsSaved}
-        <p class="muted tiny" role="status">Saved. Engine keys apply the next time each engine starts; the job limits to the next job; the lyrics keys at once.</p>
-      {/if}
-      <div class="form-row">
-        <button type="button" class="small-btn primary" onclick={saveEngineSettings} disabled={settingsBusy}>
-          {settingsBusy ? 'Saving…' : 'Save engine settings'}
-        </button>
-      </div>
-    {/if}
   </section>
 
   {#if reviewJob}
@@ -1042,18 +702,6 @@
   .mc-root :global(.banner.info) { background: #1d2a3d; color: #b6d4ff; }
   .mc-root :global(.banner.error) { background: #3d1d1d; color: #f5a5a5; }
 
-  .ac-packages { width: 100%; border-collapse: collapse; font-size: 13px; margin: 6px 0 2px; }
-  .ac-packages th { text-align: left; font-weight: 500; font-size: 12px; color: var(--text-secondary, #a9b0bb);
-                    padding: 4px 8px; border-bottom: 1px solid #34373d; }
-  /* One height for every row: a row with a precision select was taller than one with a word or none, so the lines
-     between rows were spaced unevenly (Mike, 2026-12-19). */
-  .ac-packages td { padding: 6px 8px; border-bottom: 1px solid #2b2e33; vertical-align: middle; height: 42px;
-                    box-sizing: border-box; }
-  .ac-packages tr:last-child td { border-bottom: 0; }
-  .ac-packages .list-select { width: auto; min-width: 150px; }
-  .pkg-status.ok { color: #3fb68b; }
-  .pkg-status.partial { color: #e3b341; }
-  .pkg-status.none { color: var(--text-secondary, #a9b0bb); }
   .mc-root :global(.small-btn) {
     padding: 3px 10px;
     border-radius: 6px;

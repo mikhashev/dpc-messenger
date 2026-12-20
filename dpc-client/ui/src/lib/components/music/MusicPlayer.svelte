@@ -52,6 +52,8 @@
   import { confirmAsync } from '$lib/utils/dialog';
   import MusicLyrics from './MusicLyrics.svelte';
   import MusicCreate from './MusicCreate.svelte';
+  import MusicSettings from './MusicSettings.svelte';
+  import type { MusicSettingsSection } from '$lib/utils/musicSettingsAutosave';
   import MusicComments from './MusicComments.svelte';
   import MusicEvolution from './MusicEvolution.svelte';
   import MusicSimilar from './MusicSimilar.svelte';
@@ -75,13 +77,9 @@
     musicExportStatus,
   } from '$lib/services/musicExports';
   import {
-    loadMusicSettings,
     musicJobs,
-    musicSettings,
     proposeSeparateVocals,
-    saveMusicSettingsForm,
   } from '$lib/services/musicJobs';
-  import { emptyMusicSettings, type MusicSettings } from '$lib/utils/musicSettings';
   import {
     EXPORT_PRESETS,
     exportChip,
@@ -237,47 +235,26 @@
   // The generate-similar dialog's mode while it is open on the current track (null: closed).
   let similarMode = $state<SongMode | null>(null);
 
-  // -- the player's settings (config-parity card, order 7) --------------------------------
+  // -- the music settings (config-parity card, order 7) ------------------------------------
   //
   // A small affordance in the header (beside minimise and close — the window's own
   // controls, the least intrusive spot; the ⋯ menus are per-track and wrong for node-level
-  // keys) opening one card of the player's [music] keys: the export folder and the Linux
-  // stream question are live, the stream port and the library poll apply after the next
-  // backend start. The draft and the save are the music jobs service's, shared with the
-  // Create panel's engine form, so the two never rewrite each other's keys.
+  // keys) opening one card of every music setting, in four sections: Player, Engines, Lyrics,
+  // Describe (MusicSettings.svelte). They save as they change. Create's "Engine settings…"
+  // opens the card at Engines; `settingsJump` makes a second press scroll there again.
   let settingsOpen = $state(false);
-  let settingsDraft = $state<MusicSettings>(emptyMusicSettings());
-  let settingsBusy = $state(false);
-  let settingsError = $state('');
-  let settingsSaved = $state(false);
-  let settingsLoadedRef: MusicSettings | null = null;
-
-  $effect(() => {
-    const loaded = $musicSettings;
-    if (loaded !== settingsLoadedRef) {
-      settingsLoadedRef = loaded;
-      settingsDraft = { ...loaded };
-      settingsSaved = false;
-      settingsError = '';
-    }
-  });
+  let settingsSection = $state<MusicSettingsSection | null>(null);
+  let settingsJump = $state(0);
 
   function toggleSettings() {
     settingsOpen = !settingsOpen;
-    if (settingsOpen) void loadMusicSettings();
+    settingsSection = null;
   }
 
-  async function savePlayerSettings() {
-    settingsBusy = true;
-    settingsError = '';
-    settingsSaved = false;
-    try {
-      const a = await saveMusicSettingsForm(settingsDraft);
-      if (!a.ok) settingsError = a.message;
-      else settingsSaved = true;
-    } finally {
-      settingsBusy = false;
-    }
+  function openSettings(section: MusicSettingsSection) {
+    settingsOpen = true;
+    settingsSection = section;
+    settingsJump += 1;
   }
 
   // Each opening takes the remembered boxes, fitted to the viewport as it is now.
@@ -1158,8 +1135,8 @@
             type="button"
             class="mp-button"
             onclick={toggleSettings}
-            aria-label="Music player settings (export folder, track stream, library poll)"
-            title="Player settings: export folder, track stream, library poll"
+            aria-label="Music settings (player, engines, lyrics, describe)"
+            title="Music settings: player, engines, lyrics, describe"
             aria-pressed={settingsOpen}
           >⚙</button>
         {/if}
@@ -1198,50 +1175,11 @@
         </div>
 
         {#if settingsOpen}
-          <section class="card player-settings" aria-labelledby="mp-settings-label">
-            <div class="section-head">
-              <span id="mp-settings-label" class="section-label">PLAYER SETTINGS</span>
-              <button type="button" class="small-btn" onclick={() => (settingsOpen = false)} aria-label="Close the player settings">Close</button>
-            </div>
-            <div class="form-row">
-              <div class="field">
-                <label class="field-label" for="mps-export-dir">Export folder</label>
-                <input id="mps-export-dir" class="text-input" type="text" placeholder="(<DPC home>/exports/music)" bind:value={settingsDraft.export_dir} />
-                <span class="muted tiny">Where Export puts its MP3 and Opus copies. A full path, never a drive root; empty means the default folder. Applies at once.</span>
-              </div>
-              <div class="field">
-                <label class="field-label" for="mps-stream-port">Stream port</label>
-                <input id="mps-stream-port" class="text-input" type="number" min="0" max="65535" step="1" bind:value={settingsDraft.stream_port} />
-                <span class="muted tiny">The port on this computer the player reads tracks from. Applies after the next backend restart. Keep 9996: another port works only after the app itself is rebuilt.</span>
-              </div>
-              <div class="field">
-                <label class="field-label" for="mps-poll">Library check (seconds)</label>
-                <input id="mps-poll" class="text-input" type="number" min="1" step="1" bind:value={settingsDraft.poll_interval_s} />
-                <span class="muted tiny">How often the library looks for new files in its folders. Applies after the next backend restart.</span>
-              </div>
-            </div>
-            <div class="form-row">
-              <label class="check">
-                <input type="checkbox" bind:checked={settingsDraft.stream_ranges_linux} />
-                <span class="small">Track stream: byte ranges on Linux</span>
-              </label>
-              <span class="muted tiny">Applies at once. On by default. Off sends Linux the whole file in one answer, the older mode, in which a large FLAC may not play. Windows and macOS are not affected.</span>
-            </div>
-            {#if settingsError}
-              <p class="field-error" role="alert">{settingsError}</p>
-            {:else if settingsSaved}
-              <p class="muted tiny" role="status">Saved. The export folder and the Linux stream question apply at once; the stream port and the library check after the next backend restart.</p>
-            {/if}
-            <div class="form-row">
-              <button type="button" class="small-btn primary" onclick={savePlayerSettings} disabled={settingsBusy}>
-                {settingsBusy ? 'Saving…' : 'Save player settings'}
-              </button>
-            </div>
-          </section>
+          <MusicSettings section={settingsSection} jump={settingsJump} onclose={() => (settingsOpen = false)} />
         {/if}
 
         {#if view === 'create'}
-          <MusicCreate />
+          <MusicCreate onopensettings={openSettings} />
         {:else}
         <div class="mp-columns">
           <div class="col-player">
@@ -1942,20 +1880,6 @@
   .small { font-size: 13px; }
   .tiny { font-size: 12px; }
   p.muted { margin: 0; }
-
-  /* The player-settings card (config-parity card, order 7): the Create panel's form-row
-     shapes, local to this card so the listening columns' own rows are untouched. */
-  .player-settings { gap: 8px; }
-  .player-settings .form-row { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
-  .player-settings .field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 200px; min-width: 0; }
-  .player-settings .field-label { font-size: 13px; color: #c9d1d9; }
-  .player-settings .field-error { margin: 0; font-size: 12px; color: #f5a5a5; }
-  .player-settings .check { display: flex; align-items: center; gap: 6px; cursor: pointer; }
-  /* The card's own inputs: the row toolbars' .text-input basis would be a height in
-     this column, and .num is the list's track-number column, not an input. */
-  .player-settings .text-input { flex: 0 0 auto; width: 100%; min-width: 0; box-sizing: border-box; }
-  .player-settings input[type='number'] { width: 9rem; color-scheme: dark; }
-  .player-settings p { margin: 0; }
 
   .sr-only {
     position: absolute;

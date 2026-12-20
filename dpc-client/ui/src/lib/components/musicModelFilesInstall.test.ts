@@ -2,13 +2,14 @@ import { describe, it, expect } from 'vitest';
 import dialogRaw from './ModelDownloadDialog.svelte?raw';
 import panelRaw from '../panels/ModelDownloadPanel.svelte?raw';
 import createRaw from './music/MusicCreate.svelte?raw';
+import settingsRaw from './music/MusicSettings.svelte?raw';
 import jobsRaw from '../services/musicJobs.ts?raw';
 import coreRaw from '../coreService.ts?raw';
 
 // No mount harness: the wiring is checked in the source (as musicCreatePanel.test.ts does); the
 // rules are tested in utils/musicEngineInstall.test.ts and utils/downloadLicence.test.ts.
 const lf = (s: string) => s.replace(/\r\n/g, '\n');
-const dialog = lf(dialogRaw), panel = lf(panelRaw), create = lf(createRaw), jobs = lf(jobsRaw), core = lf(coreRaw);
+const dialog = lf(dialogRaw), panel = lf(panelRaw), create = lf(createRaw), settings = lf(settingsRaw), jobs = lf(jobsRaw), core = lf(coreRaw);
 
 describe('the consent dialog shows the licence before the person agrees', () => {
     it('a licence prop, null by default, and its line only when one is stated', () => {
@@ -46,12 +47,12 @@ describe('the Create panel\'s install line', () => {
     });
 });
 
-describe('the engine settings\' audio.cpp packages', () => {
+describe('the music settings\' audio.cpp packages', () => {
     it('one precision choice and one Download per package, beside the audio.cpp fields, through the same dialog', () => {
-        const fields = create.indexOf('id="ms-ac-models"');
+        const fields = settings.indexOf('id="ms-ac-models"');
         // Keyed by the install key: the two YuE2 packages share their family.
-        const block = create.slice(create.indexOf('{#each acPackages as pkg, i (pkg.install_key)}'), create.indexOf('id="ms-vs-python"'));
-        expect(create.indexOf('{#each acPackages as pkg, i (pkg.install_key)}')).toBeGreaterThan(fields);
+        const block = settings.slice(settings.indexOf('{#each acPackages as pkg, i (pkg.install_key)}'), settings.indexOf('id="ms-vs-python"'));
+        expect(settings.indexOf('{#each acPackages as pkg, i (pkg.install_key)}')).toBeGreaterThan(fields);
         expect(block).toContain('bind:value={settingsDraft.audiocpp_mel_band_roformer_precision}');
         expect(block).toContain('bind:value={settingsDraft.audiocpp_ace_music_precision}');
         expect(block).toContain('bind:value={settingsDraft.audiocpp_yue2_precision}');
@@ -66,11 +67,12 @@ describe('the engine settings\' audio.cpp packages', () => {
         expect(block).toContain("`Download ${offer.sizeBytes != null ? formatSize(offer.sizeBytes) : ''}`");
         expect(block).toContain('{AUDIOCPP_SERVER_MISSING_TEXT}');
         // the press is the same command as Install model files: the core raises the consent dialog
-        expect(create).toMatch(/async function downloadAudioCppPackage\(installKey: string\) \{[\s\S]{0,200}await installEngineModelFiles\(installKey\)/);
+        expect(settings).toMatch(/async function downloadAudioCppPackage\(installKey: string\) \{[\s\S]{0,200}await installEngineModelFiles\(installKey\)/);
         expect(block).not.toContain('ModelDownloadDialog');
     });
 
     it('a save reads the engines again, so the package line follows a precision chosen anew', () => {
-        expect(create).toMatch(/saveMusicSettingsForm\(settingsDraft\);[\s\S]{0,200}void loadMusicJobs\(\);/);
+        // the autosave sends through saveMusicSettingsForm; its saved handler reads the engines again
+        expect(settings).toMatch(/save: saveMusicSettingsForm,[\s\S]{0,400}onSaved: \(keys\) => \{[\s\S]{0,300}void loadMusicJobs\(\);/);
     });
 });

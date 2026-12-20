@@ -4,6 +4,7 @@ import { describe, it, expect } from 'vitest';
 import dialogRaw from '../components/ModelDownloadDialog.svelte?raw';
 import panelRaw from '../panels/ModelDownloadPanel.svelte?raw';
 import createRaw from '../components/music/MusicCreate.svelte?raw';
+import settingsRaw from '../components/music/MusicSettings.svelte?raw';
 import {
     fileHeading, filesHeading, finishedDownloads, formatSize, formatTimeLeft, missingBytes, missingFilesText, nextRate,
     rateAfter, stateLine,
@@ -12,7 +13,7 @@ import { audioCppPackageOffer, packageStatusText, runsOnText, type AudioCppPacka
 import type { ModelDownloadProgressEvent } from '$lib/types';
 
 const lf = (s: string) => s.replace(/\r\n/g, '\n');
-const dialog = lf(dialogRaw), panel = lf(panelRaw), create = lf(createRaw);
+const dialog = lf(dialogRaw), panel = lf(panelRaw), create = lf(createRaw), settings = lf(settingsRaw);
 
 const ev = (over: Partial<ModelDownloadProgressEvent>): ModelDownloadProgressEvent =>
     ({ model_name: 'm', bytes_done: 0, total_bytes: 4_530_000_000, progress_percent: 0, ...over });
@@ -245,9 +246,11 @@ describe('the dialog and the notice', () => {
         expect(panel).toContain("{partly ? `Download ${formatSize(missingBytes(entry.missing_files))}` : 'Download…'}");
     });
 
-    it('settings: a precision chosen but not saved asks for Save before any Download (Anti, team chat 750)', () => {
-        expect(create).toContain('{@const unsaved = !!draft && draft !== pkg.precision}');
-        expect(create).toMatch(/\{#if unsaved\}[\s\S]{0,200}Save to use \{draft\.toUpperCase\(\)\}[\s\S]{0,60}\{:else if offer\?\.kind === 'download'\}/);
-        expect(create).toContain('<td rowspan={pkg.family === \'yue2\' ? yue2Rows : 1}>');
+    it('settings: a precision chosen and not yet stored offers no Download (Anti, team chat 750); the save is automatic', () => {
+        expect(settings).toContain('{@const unsaved = !!draft && draft !== pkg.precision}');
+        // No "Save to use" prompt any more: nothing to press, so the row says "Saving…" while the save runs, and no Download shows.
+        expect(settings).not.toContain('Save to use');
+        expect(settings).toMatch(/\{#if unsaved\}[\s\S]{0,300}\{#if saving\}[\s\S]{0,120}Saving…[\s\S]{0,80}\{:else if offer\?\.kind === 'download'\}/);
+        expect(settings).toContain('<td rowspan={pkg.family === \'yue2\' ? yue2Rows : 1}>');
     });
 });

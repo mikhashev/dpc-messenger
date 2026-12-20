@@ -1,13 +1,17 @@
 import { describe, it, expect } from 'vitest';
-import player from './music/MusicPlayer.svelte?raw';
+import playerRaw from './music/MusicPlayer.svelte?raw';
+import settingsRaw from './music/MusicSettings.svelte?raw';
 
 // No mount harness: the settings card is checked in the source, the way the
-// other component guards do. Its inputs sit in a flex-column .field, so the
+// other component guards do. The card is MusicSettings.svelte now (the Player section is its first). Its inputs sit in a flex-column .field, so the
 // row toolbars' .text-input basis would be a height there, and the list's .num
 // column is not an input class — both mistakes are guarded against here.
 
-const cardStart = player.indexOf('<section class="card player-settings"');
-const card = player.slice(cardStart, player.indexOf('</section>', cardStart));
+const lf = (x: string) => x.replace(/\r\n/g, '\n');
+const player = lf(playerRaw);
+const settings = lf(settingsRaw);
+const cardStart = settings.indexOf('data-settings-section="player"');
+const card = settings.slice(cardStart, settings.indexOf('data-settings-section="engines"'));
 const hints = card.match(/<span class="muted tiny">([\s\S]*?)<\/span>/g) ?? [];
 
 describe('the player settings card inputs are styled as card fields', () => {
@@ -18,8 +22,8 @@ describe('the player settings card inputs are styled as card fields', () => {
     });
 
     it('the card overrides the toolbars\' flex on its own inputs only', () => {
-        expect(player).toMatch(/\.player-settings \.text-input \{[^}]*flex: 0 0 auto;/);
-        expect(player).toMatch(/\.player-settings input\[type='number'\] \{[^}]*width:/);
+        expect(settings).toMatch(/\.text-input \{[^}]*flex: 0 0 auto;/);
+        expect(settings).toMatch(/\.ms-player input\[type='number'\] \{[^}]*width:/);
         // Outside the card nothing changes: the list column and the toolbar rules stay.
         expect(player).toContain(
             '.num { width: 26px; flex: 0 0 26px; text-align: right; font-size: 12px; color: var(--text-secondary, #a9b0bb); font-variant-numeric: tabular-nums; }'

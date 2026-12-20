@@ -1,11 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import createRaw from './music/MusicCreate.svelte?raw';
+import createRaw from './music/MusicSettings.svelte?raw';
 
-// The engine settings block of the Create panel carries the "Lyrics transcription" select, bound to the draft's
+// The Lyrics section of the music settings (under the player's gear) carries the "Lyrics transcription" select, bound to the draft's
 // `lyrics_transcriber`, one option per `LYRICS_TRANSCRIBERS` entry (Mike's call, team chat 850-858, 2026-12-19).
 const create = createRaw.replace(/\r\n/g, '\n');
 
-describe('the Lyrics transcription select in the engine settings', () => {
+describe('the Lyrics transcription select in the music settings', () => {
     const at = create.indexOf('id="ms-lyrics-transcriber"');
     const field = create.slice(create.lastIndexOf('<div class="field">', at), create.indexOf('</div>', at));
 

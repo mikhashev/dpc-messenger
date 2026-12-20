@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import createRaw from './music/MusicCreate.svelte?raw';
+import createRaw from './music/MusicSettings.svelte?raw';
 import {
     audioCppPackageOffer, packageStatusText, precisionShown, type AudioCppPackage,
 } from '../utils/musicCreate';
@@ -20,7 +20,7 @@ const sheet = (over: Partial<AudioCppPackage> = {}): AudioCppPackage => ({
 describe('a package with one precision in the engine settings table', () => {
     it('shows the precision as a word, with no select and no setting bound', () => {
         const block = create.slice(create.indexOf('{#each acPackages as pkg, i (pkg.install_key)}'), create.indexOf('id="ms-vs-python"'));
-        const one = block.slice(block.indexOf('{:else if !pkg.setting}'), block.indexOf('{:else}\n                      <select'));
+        const one = block.slice(block.indexOf('{:else if !pkg.setting}'), block.search(/\{:else\}\s*<select/));
         expect(one).toContain('data-audiocpp-one-precision');
         expect(one).toContain('pkg.precision.toUpperCase()');
         expect(one).not.toContain('<select');
@@ -60,7 +60,7 @@ describe('the Size, Download and status of such a package', () => {
 
 describe('the package table rows', () => {
     it('every row has one height, select or not (Mike, 2026-12-19)', async () => {
-        const raw = (await import('./music/MusicCreate.svelte?raw')).default.replace(/\r\n/g, '\n');
+        const raw = (await import('./music/MusicSettings.svelte?raw')).default.replace(/\r\n/g, '\n');
         expect(raw).toMatch(/\.ac-packages td \{[^}]*height: 42px;/);
     });
 });
