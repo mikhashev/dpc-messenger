@@ -10,7 +10,7 @@ engine, ACE Music V1 Flash, when its package is (`ace_music_problem`), and YuE2 
 an RS-FTW 4.6B backbone (`yue2_problem`, one package per backbone), and with the 3B backbone (`stock`) when its
 package is here and the job needs nothing yue2.cpp alone has yet (`runner.yue2_on_audiocpp`: from text, from lyrics, a
 cover with SheetSage2's package, same style with the YuE2 audio tokenizer's, `audio_tokenizer_problem`), and the describer, Music
-Flamingo 2601, when `[music] describe_alias` is `audiocpp` (`music_flamingo_problem`); later slices move the adapters and
+Flamingo 2601, when `[music] describe_alias` is `auto` or `audiocpp` (`music_flamingo_problem`); later slices move the adapters and
 speech to text here.
 
 **What is shared.** The child, its log file, the process registry, the stop (CTRL_BREAK_EVENT on
@@ -396,7 +396,7 @@ WHISPER_LICENCE = "mit"
 
 # Music Flamingo 2601 Q8_0 (audio.cpp family `audio_flamingo`, task `asr`, offline: docs/models/audio_flamingo.md,
 # model_specs/audio_flamingo.json, package `music_flamingo_2601_q8_0`), the describer's audio model when `[music]
-# describe_alias` is `audiocpp` (`music/describe.py`, `MusicCommandsMixin._music_describe_on_audiocpp`). A run takes a
+# describe_alias` is `auto` or `audiocpp` (`music/describe.py`, `MusicCommandsMixin._music_describe_on_audiocpp`). A run takes a
 # 16 kHz mono WAV and `options.instruct` (the question) and answers `text`; its audio limit is 20 minutes
 # (`processor_config.json` `max_audio_len` 1200, enforced at src/models/audio_flamingo/frontend.cpp:47). audio.cpp
 # publishes this checkpoint at Q8_0 only, so no `[music]` key chooses a precision. `MUSIC_FLAMINGO_PACKAGE_KEY` is the
@@ -1109,7 +1109,7 @@ class AudioCppServer(SupervisedEngine):
 
     def music_flamingo_problem(self) -> Optional[str]:
         """Why Music Flamingo 2601 cannot run on audio.cpp here, without paths, or None when it can: the server binary
-        and the package are both here. `[music] describe_alias audiocpp` asks it (the capability report too)."""
+        and the package are both here. `[music] describe_alias` `auto` and `audiocpp` ask it (the capability report too)."""
         return self._package_problem(lambda: MUSIC_FLAMINGO_PRECISIONS[MUSIC_FLAMINGO_PRECISION],
                                      MUSIC_FLAMINGO_NAME)
 

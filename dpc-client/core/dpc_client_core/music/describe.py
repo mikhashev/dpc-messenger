@@ -7,12 +7,14 @@ takes sensible and its scores flat (10 of 10 on every take, ai-studio `measureme
 so nothing here scores, orders or judges. The answer fills what the person did not type: the style when the caption
 is empty, and each Keep box checked with no value (`params.keep_from_source`). A typed value always wins.
 
-**The describer** is the alias `[music] describe_alias` names (`DPC_MUSIC_DESCRIBE_ALIAS`): by default
-`music_flamingo` when that alias is a loaded provider, else none; `none` (or `off`) turns it off. It must be an
+**The describer** is what `[music] describe_alias` (`DPC_MUSIC_DESCRIBE_ALIAS`) chooses: `auto` (the default) is
+Music Flamingo 2601 on audio.cpp where its server and package are here and usable, else the alias `music_flamingo`
+when that is a loaded provider, else none; `audiocpp` is audio.cpp only (never an alias instead); `none` (or `off`)
+turns it off; any other word names a provider alias. An alias must be an
 audio-capable llama-server alias (`supports_audio`, `generate_with_audio`), the judge's engine (`qc.py`); its first
 call starts the child through the card lease like any local engine, so it waits for a card a running engine holds.
 
-**On audio.cpp** (`[music] describe_alias audiocpp`, ADR-058): the describer is Music Flamingo 2601, the audio.cpp
+**On audio.cpp** (`[music] describe_alias` `auto` where it is usable, or `audiocpp`; ADR-058): the describer is Music Flamingo 2601, the audio.cpp
 package `music_flamingo_2601` (`audiocpp.py`), asked through `POST /v1/tasks/run` with a 16 kHz mono WAV and
 `options.instruct` (the question) and `options.max_tokens`; it answers `text`. `AudioCppDescriber` quacks as the
 provider `describe_audio` reads, so the windows, the two turns, the parse and the cache are the same. What audio.cpp
@@ -107,7 +109,7 @@ DEFAULT_CONTEXT = 16384
 WINDOW_S = 120.0
 MAX_WINDOWS = 3
 DECODE_RATE = 16000                # what the audio encoder hears (a Whisper-type encoder at 16 kHz mono)
-# The describer on audio.cpp (module docstring). `describe_alias` names it by this word, and a record's `alias` says it.
+# The describer on audio.cpp (module docstring). `describe_alias audiocpp` names it by this word, and a record's `alias` says it (the report's `alias` is None).
 AUDIOCPP_ALIAS = "audiocpp"
 # What the package's file is called in a record's `model` (`audiocpp.MUSIC_FLAMINGO_PACKAGE`).
 AUDIOCPP_MODEL = "music-flamingo-2601-q8_0"

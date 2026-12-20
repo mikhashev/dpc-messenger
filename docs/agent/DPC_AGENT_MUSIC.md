@@ -333,9 +333,9 @@ like: vocals, genre, instruments, mood, BPM, key, style. It describes; it never 
 ranks. On a cache miss it **borrows the GPU** (about 9.5 GB) and gives the card back to your
 turn's model afterwards; a cached description returns at once and uses no GPU. Pass lists
 (`track_ids`, `take_ids`) for several items so they share one swap. `refresh: true` re-runs
-it. It needs an audio-capable describer provider (`[music] describe_alias`, by default
-`music_flamingo` when loaded) or, with `describe_alias audiocpp`, Music Flamingo 2601 on
-audio.cpp (the server and the package must be here); without one you get `no_describer`. When someone other than the
+it. It needs a describer: Music Flamingo 2601 on audio.cpp (`[music] describe_alias auto`, the default, when
+the server and the package are here; `audiocpp` insists on it) or an audio-capable provider (`music_flamingo` when
+loaded, or the alias named); without one you get `no_describer`. When someone other than the
 owner asked, the owner is asked first, with the GPU cost on the card.
 
 ---

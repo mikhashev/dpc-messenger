@@ -113,9 +113,11 @@ resolves a take to its file path and facts without the job's request. A caller t
 holder's alias from `job.card_wait.holders`; nothing here stops another engine.
 
 **The describer of a same-style song** (`music/describe.py`, Mike 2026-11-26 option 3 "both"): the audio alias
-`[music] describe_alias` names (`DPC_MUSIC_DESCRIBE_ALIAS`; unset means `music_flamingo` when that alias is a loaded
-provider, `none` turns it off, `audiocpp` runs it on audio.cpp's Music Flamingo 2601 when the server and the package
-are here: no fallback to a llama-server alias behind the person's back) describes a source for Same style. `describe_music_track {track_id, refresh?}` is the
+`[music] describe_alias` names (`DPC_MUSIC_DESCRIBE_ALIAS`; `auto`, the default, runs it on audio.cpp's Music Flamingo
+2601 when the server and the package are here and usable, else `music_flamingo` when that alias is a loaded provider,
+the report saying why audio.cpp was not used; `none` turns it off; `audiocpp` is strictly audio.cpp: when it cannot run
+the describer is off with the reason, no fallback to a llama-server alias behind the person's back; any other word is
+that alias) describes a source for Same style. `describe_music_track {track_id, refresh?}` is the
 form's "Describe source": it decodes the track's file, asks the describer once (or answers the description kept for
 the same audio hash, unless `refresh`), keeps it by the hash and answers `{description, suggestion}` (the style line
 and the Keep values the form fills, for the person to edit before Create). A same-style job on yue2.cpp asks the same
@@ -1985,8 +1987,12 @@ class MusicCommandsMixin:
     # -- the describer of a same-style song (music/describe.py) -------------------------------
 
     def _music_describe_alias(self) -> Tuple[Optional[str], str]:
-        """`(alias, reason)`: the alias `[music] describe_alias` names, or `music_flamingo` when unset and loaded;
-        `(None, why)` when there is none, it is turned off, or the named alias is not a loaded provider."""
+        """`(alias, reason)` of the describer `[music] describe_alias` chooses: `mp_describe.AUDIOCPP_ALIAS` when it is
+        Music Flamingo 2601 on audio.cpp, an alias of a loaded provider, or `(None, why)` when there is none.
+        `audiocpp` is strict: audio.cpp or nothing, with the reason, never an alias behind the person's back. `auto`
+        (the default) is audio.cpp's Music Flamingo 2601 where its server and package are here and usable (Mike's call,
+        team chat 1010), else `music_flamingo` when that alias is loaded, with the reason audio.cpp was not used in
+        the words. A named alias is that alias."""
         raw = self._music_config_value("describe_alias", "auto")
         text = str(raw).strip() if raw is not None else "auto"
         providers = dict(getattr(getattr(self, "llm_manager", None), "providers", None) or {})
@@ -2000,18 +2006,28 @@ class MusicCommandsMixin:
             return mp_describe.AUDIOCPP_ALIAS, (f"{ac.MUSIC_FLAMINGO_NAME} on audio.cpp "
                                                 f"([music] describe_alias {mp_describe.AUDIOCPP_ALIAS})")
         if text.lower() == "auto":
+            problem = self._music_describe_audiocpp_problem()
+            if not problem:
+                return mp_describe.AUDIOCPP_ALIAS, (f"{ac.MUSIC_FLAMINGO_NAME} on audio.cpp "
+                                                     "([music] describe_alias auto)")
+            not_used = f"audio.cpp's {ac.MUSIC_FLAMINGO_NAME} is not used: {problem.rstrip('.')}"
             if mp_describe.DEFAULT_DESCRIBE_ALIAS in providers:
-                return mp_describe.DEFAULT_DESCRIBE_ALIAS, f"{mp_describe.DEFAULT_DESCRIBE_ALIAS} (the default)"
-            return None, (f"no describer: [music] describe_alias is unset and no {mp_describe.DEFAULT_DESCRIBE_ALIAS} "
-                          "provider is loaded")
+                return mp_describe.DEFAULT_DESCRIBE_ALIAS, f"{mp_describe.DEFAULT_DESCRIBE_ALIAS} (the default); {not_used}"
+            return None, (f"no describer: [music] describe_alias is auto and no {mp_describe.DEFAULT_DESCRIBE_ALIAS} "
+                          f"provider is loaded; {not_used}")
         if text not in providers:
             return None, f"the describe alias {text!r} is not a loaded provider"
         return text, f"{text} ([music] describe_alias)"
 
+    def _music_describe_is_auto(self) -> bool:
+        raw = self._music_config_value("describe_alias", "auto")
+        return (str(raw).strip().lower() if raw is not None else "auto") == "auto"
+
     def _music_describe_audiocpp_problem(self) -> Optional[str]:
         """Why the describer cannot run on audio.cpp here, without paths, or None when the server and Music Flamingo
-        2601's package are both here (`AudioCppServer.music_flamingo_problem`). The pinned file's hash is checked at the
-        run (`_music_describe_on_audiocpp`), not here: this answers the capability report."""
+        2601's package are both here (`AudioCppServer.music_flamingo_problem`), and a run has not refused the package as
+        it stands (`_music_describe_audiocpp_refused`: the pinned file's hash is checked at the run, not here, because
+        hashing the package would block the capability report)."""
         try:
             engine = self._music_engine_set().find(AUDIOCPP_KEY)
         except Exception:
@@ -2019,10 +2035,32 @@ class MusicCommandsMixin:
         if engine is None:
             return "audio.cpp is not available in this build"
         try:
-            return engine.music_flamingo_problem()
+            problem = engine.music_flamingo_problem()
         except Exception:
             logger.debug("music: checking audio.cpp for the describer failed", exc_info=True)
             return "audio.cpp could not be checked"
+        if problem:
+            return problem
+        refused = self.__dict__.get("_music_describe_audiocpp_refused")
+        if refused:
+            try:
+                stat = engine.package_path(ac.MUSIC_FLAMINGO_PRECISIONS[ac.MUSIC_FLAMINGO_PRECISION].package).stat()
+                same = (stat.st_size, stat.st_mtime_ns) == refused[1]
+            except OSError:
+                same = False
+            if same:
+                return refused[0]
+            self.__dict__.pop("_music_describe_audiocpp_refused", None)   # the file changed: ask again
+        return None
+
+    def _music_describe_audiocpp_refuse(self, engine: Any, problem: str) -> None:
+        """Keep a run's refusal of the package (`problem`) until the file changes, so the next choice and the report say
+        it instead of asking the same hash again."""
+        try:
+            stat = engine.package_path(ac.MUSIC_FLAMINGO_PRECISIONS[ac.MUSIC_FLAMINGO_PRECISION].package).stat()
+        except OSError:
+            return
+        self.__dict__["_music_describe_audiocpp_refused"] = (problem.rstrip("."), (stat.st_size, stat.st_mtime_ns))
 
     def _music_describer(self) -> Tuple[Any, str]:
         """The describer's provider and alias, or `DescribeError` naming why there is none. A describer on audio.cpp is
@@ -2044,18 +2082,22 @@ class MusicCommandsMixin:
         return provider, alias
 
     def _music_describer_status(self) -> Dict[str, Any]:
-        """The capability report's `features.describe` (`MusicCapabilities.describer_status`)."""
+        """The capability report's `features.describe` (`MusicCapabilities.describer_status`). On audio.cpp `alias` is
+        None (it is no provider's alias) and `runs_on` says `audio.cpp`; under `auto` the reason names why audio.cpp is
+        not used when an alias describes instead."""
         said = ("describes the source (genre, tags, instruments, vocals, tempo, key, time signature, mood); it never "
                 "ranks a take")
         alias, reason = self._music_describe_alias()
         if alias == mp_describe.AUDIOCPP_ALIAS:
-            return {"status": "supported", "alias": alias, "runs_on": "audio.cpp",
+            return {"status": "supported", "alias": None, "runs_on": js.RUNS_ON_AUDIOCPP,
                     "reason": f"{ac.MUSIC_FLAMINGO_NAME} on audio.cpp {said}"}
         try:
             _provider, alias = self._music_describer()
         except mp_describe.DescribeError as exc:
             return {"status": "unsupported", "alias": None, "runs_on": None, "reason": exc.message}
-        return {"status": "supported", "alias": alias, "runs_on": "llama-server", "reason": f"{alias} {said}"}
+        note = reason.split("; ", 1)[1] if self._music_describe_is_auto() and "; " in reason else ""
+        return {"status": "supported", "alias": alias, "runs_on": js.RUNS_ON_LLAMA_SERVER,
+                "reason": f"{alias} {said}" + (f"; {note}" if note else "")}
 
     async def _music_describe_source(self, path: Path, content_hash: Optional[str], source_s: float, work_dir: Path,
                                      *, refresh: bool = False) -> Dict[str, Any]:
@@ -2069,9 +2111,23 @@ class MusicCommandsMixin:
                 kept = await asyncio.to_thread(mp_describe.read_cached, home, content_hash)
                 if kept is not None:
                     return {**kept, "cached": True}
+            doc = None
             if self._music_describe_alias()[0] == mp_describe.AUDIOCPP_ALIAS:
-                doc = await self._music_describe_on_audiocpp(Path(path), content_hash, source_s, work_dir)
-            else:
+                try:
+                    doc = await self._music_describe_on_audiocpp(Path(path), content_hash, source_s, work_dir)
+                except mp_describe.DescribeError as exc:
+                    # Under `auto` a package the run refuses (not the pinned file) is the describer's absence, not the
+                    # describer's failure: the alias describes, as it did before audio.cpp could, and the refusal stays
+                    # in the report until the file changes. `audiocpp` is strict and raises.
+                    if exc.code != "no_describer" or not self._music_describe_is_auto():
+                        raise
+                    engine = self._music_engine_set().find(AUDIOCPP_KEY)
+                    self._music_describe_audiocpp_refuse(engine, exc.message.split("which cannot run: ", 1)[-1])
+                    if self._music_describe_alias()[0] in (None, mp_describe.AUDIOCPP_ALIAS):
+                        raise
+                    logger.warning("music: Describe on audio.cpp was refused under describe_alias auto, "
+                                   "describing with %s: %s", self._music_describe_alias()[0], exc.message)
+            if doc is None:
                 provider, alias = self._music_describer()
                 doc = await mp_describe.describe_audio(provider, alias, Path(path), source_s=source_s,
                                                        content_hash=content_hash, work_dir=work_dir)

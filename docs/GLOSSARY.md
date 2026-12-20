@@ -1907,6 +1907,13 @@ line under each agent in the sidebar; the open chat shows no line of its own (Mi
 - **Meaning:** A field of the music capability report's `engines.acestep`: for each ACE-Step job type, `{engine, reason}`, the program that runs it now (`audio.cpp` when its server and the chosen ACE-Step package are here, else `acestep.cpp`) and why. It is the map; `runs_on` is a plain string (`features.describe.runs_on`) naming the one program that does a thing. Every `runs_on*` value is one of the same words: `audio.cpp`, `llama-server`, `acestep.cpp`, `yue2.cpp` (`job_schemas.RUNS_ON_ENGINES`). Anti and Zcode, team chat 1013-1015, 2026-12-20.
 - **Defined in:** [music/capabilities.py — `acestep_runs_on_by_job`](../dpc-client/core/dpc_client_core/music/capabilities.py), [music/job_schemas.py — `RUNS_ON_ENGINES`](../dpc-client/core/dpc_client_core/music/job_schemas.py)
 
+### `describe_alias`
+
+- **Term note:** (`[music] describe_alias`, `DPC_MUSIC_DESCRIBE_ALIAS`)
+- **Met in:** code, config, screen
+- **Meaning:** The setting that chooses the describer of Describe source and same style. `auto` (the default) is Music Flamingo 2601 on audio.cpp when its server and package are here and usable, else the alias `music_flamingo` when loaded, and `features.describe.reason` says why audio.cpp was not used; `audiocpp` is strictly audio.cpp, so a missing or refused package turns the describer off with the reason and never hands the job to an alias; `none` turns it off; any other word names a provider alias. On audio.cpp the report's `features.describe.alias` is null and `runs_on` is `audio.cpp`. Mike's calls, team chat 1010 and 1017, 2026-12-20.
+- **Defined in:** [music/commands.py — `_music_describe_alias`](../dpc-client/core/dpc_client_core/music/commands.py), [music/describe.py](../dpc-client/core/dpc_client_core/music/describe.py)
+
 ### `whisper` / `qwen3_asr` / `gigaam_asr`
 
 - **Term note:** (`[music] lyrics_transcriber`, `lyrics.LYRICS_TRANSCRIBERS`, `MusicCommandsMixin._music_transcribe_on_audiocpp`; a voice-transcription key later uses the same words)

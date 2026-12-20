@@ -256,7 +256,7 @@
     {/if}
     <div class="form-row">
       <button type="button" class="small-btn" onclick={describe} disabled={describing || !describer.ok}
-        title={describer.ok ? `Ask ${describer.alias} to describe this track and fill the fields` : describer.reason}>
+        title={describer.ok ? `Ask ${describer.alias ?? 'audio.cpp'} to describe this track and fill the fields` : describer.reason}>
         {describing ? 'Describing…' : 'Describe source'}</button>
       <span class="muted tiny" role="status">{described
         || (!describer.ok ? `No describer: ${describer.reason}` : yue2Same ? DESCRIBE_NOTE : 'Fills the empty fields from the track; edit before Create.')}</span>

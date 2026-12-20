@@ -827,8 +827,9 @@ class MusicCapabilities:
 
     def describer_status(self) -> Dict[str, Any]:
         """`{status, alias, runs_on, reason}` of the describer (`describe.py`): `supported` when an audio alias is set
-        up or audio.cpp's Music Flamingo is chosen and here; `runs_on` says where it runs (`llama-server` or
-        `audio.cpp`, None when it does not). It is advice, so a same-style song runs without it, from what the person
+        up or audio.cpp's Music Flamingo is chosen and here; `runs_on` says where it runs (`js.RUNS_ON_LLAMA_SERVER` or
+        `js.RUNS_ON_AUDIOCPP`, None when it does not); `alias` is the provider's alias, None on audio.cpp, where
+        `reason` names the model. It is advice, so a same-style song runs without it, from what the person
         types."""
         if self._describer_probe is None:
             return {"status": UNSUPPORTED, "alias": None, "runs_on": None, "reason": "no describer is set up in this DPC"}
@@ -873,7 +874,8 @@ class MusicCapabilities:
             if problem:
                 return {"status": UNSUPPORTED, "reason": f"yue2.cpp same style: {problem}; {SAME_STYLE_FALLBACK_WORDS}"}
             d = self.describer_status()
-            told = (f"; describer {d['alias']}" + (f" on {d['runs_on']}" if d["runs_on"] else "")
+            told = (f"; describer {d['alias'] or d['runs_on']}"
+                    + (f" on {d['runs_on']}" if d["runs_on"] and d["alias"] else "")
                     if d["status"] == SUPPORTED else
                     f"; no describer ({d['reason']}): the style comes from what is typed")
             on_audiocpp = backbone in js.YUE2_AUDIOCPP_BACKBONES or (
