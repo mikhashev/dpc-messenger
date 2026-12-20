@@ -226,17 +226,15 @@ async def test_a_start_registers_the_package_when_it_is_here_and_not_when_it_is_
         await engine.shutdown()
 
 
-def test_the_packages_table_has_the_row_with_its_choice_pins_and_no_setting_the_form_could_misread(tmp_path,
-                                                                                                    monkeypatch):
+def test_the_packages_table_has_the_row_with_its_choice_pins_and_its_own_setting(tmp_path, monkeypatch):
     home = tmp_path / "dpc"
     _package(ac.default_models_dir(home), "bf16", monkeypatch)   # pinned as it is: complete, not only present
     rows = {(r["family"], r["backbone"]): r for r in make_engine(home).packages()}
     row = rows[("ace_step", None)]
     assert (row["name"], row["precision"], row["offered"], row["present"]) == ("ACE-Step 1.5 Turbo", "bf16", True, True)
     assert row["install_key"] == "ace_step" and row["download_name"] == "audiocpp-ace-step-models"
-    # The engine settings' table binds a row that carries a setting and an unknown family to ACE Music's choice, so
-    # this row carries none until the form has its own control; the key in config.ini still chooses.
-    assert row["setting"] is None
+    # The engine settings' form binds the row to its own key, never to ACE Music's (team chat 1013-1015).
+    assert row["setting"] == "audiocpp_ace_step_precision"
     assert {p["precision"]: (p["size_bytes"], p["vram_mib"], p["present"]) for p in row["precisions"]} == {
         "q8_0": (6185468096, None, False), "bf16": (len(PACKAGE_BYTES), None, True)}
     assert row["licence"]["key"] == "mit"

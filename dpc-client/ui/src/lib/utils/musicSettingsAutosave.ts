@@ -18,7 +18,8 @@ export const SETTINGS_SECTION_OF: Record<keyof MusicSettings, MusicSettingsSecti
     yue2_device: 'engines', yue2_max_seq: 'engines',
     audiocpp_binary: 'engines', audiocpp_port: 'engines', audiocpp_idle_stop_s: 'engines',
     audiocpp_models_dir: 'engines', audiocpp_mel_band_roformer_precision: 'engines',
-    audiocpp_ace_music_precision: 'engines', audiocpp_qwen3_asr_precision: 'engines',
+    audiocpp_ace_music_precision: 'engines', audiocpp_ace_step_precision: 'engines',
+    audiocpp_qwen3_asr_precision: 'engines',
     audiocpp_gigaam_asr_precision: 'engines', audiocpp_yue2_precision: 'engines',
     vocal_separator_python: 'engines', vocal_separator_models_dir: 'engines', vocal_separator_device: 'engines',
     agent_queue_max: 'engines', turn_jobs_max: 'engines',
@@ -126,11 +127,14 @@ export function draftForKeys(stored: MusicSettings, form: MusicSettings, keys: I
 export function audioCppDownloadKeys(family: string, hasSetting: boolean): string[] {
     const precision: Record<string, string> = {
         mel_band_roformer: 'audiocpp_mel_band_roformer_precision',
+        ace_music: 'audiocpp_ace_music_precision',
+        ace_step: 'audiocpp_ace_step_precision',
         yue2: 'audiocpp_yue2_precision',
         qwen3_asr: 'audiocpp_qwen3_asr_precision',
         gigaam_asr: 'audiocpp_gigaam_asr_precision',
     };
-    const own = hasSetting ? [precision[family] ?? 'audiocpp_ace_music_precision'] : [];
+    // A family without its own key depends on none: never another family's precision.
+    const own = hasSetting && precision[family] ? [precision[family]] : [];
     return [...own, 'audiocpp_models_dir', 'audiocpp_binary'];
 }
 

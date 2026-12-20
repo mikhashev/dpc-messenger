@@ -38,6 +38,8 @@ export interface MusicSettings {
     // the precision of each audio.cpp package (audio.cpp's own words) — read at every job
     audiocpp_mel_band_roformer_precision: string;
     audiocpp_ace_music_precision: string;
+    /** ACE-Step 1.5 Turbo on audio.cpp (family `ace_step`; acestep.cpp's own key is `acestep`, a different word). */
+    audiocpp_ace_step_precision: string;
     audiocpp_qwen3_asr_precision: string;
     audiocpp_gigaam_asr_precision: string;
     /** One precision for every YuE2 package audio.cpp runs (RS-FTW 4.6B v2 and v1). */
@@ -73,6 +75,7 @@ export const ENGINE_DEVICES: readonly string[] = ['', 'CUDA0', 'Vulkan0', 'MTL0'
 /** The precisions audio.cpp offers for each package DPC runs (core `music/audiocpp.py` *_PRECISIONS). */
 export const MEL_BAND_ROFORMER_PRECISIONS: readonly string[] = ['q8_0', 'f16'];
 export const ACE_MUSIC_PRECISIONS: readonly string[] = ['q4_0', 'q8_0', 'f16'];
+export const ACE_STEP_PRECISIONS: readonly string[] = ['bf16', 'q8_0'];
 export const QWEN3_ASR_PRECISIONS: readonly string[] = ['q8_0', 'f16'];
 export const GIGAAM_ASR_PRECISIONS: readonly string[] = ['q8_0', 'f16'];
 export const YUE2_PRECISIONS: readonly string[] = ['q8_0', 'bf16'];
@@ -98,6 +101,7 @@ export function emptyMusicSettings(): MusicSettings {
         yue2_device: '', yue2_max_seq: 0,
         audiocpp_binary: '', audiocpp_port: 9993, audiocpp_idle_stop_s: 300, audiocpp_models_dir: '',
         audiocpp_mel_band_roformer_precision: 'f16', audiocpp_ace_music_precision: 'q8_0',
+        audiocpp_ace_step_precision: 'bf16',
         audiocpp_qwen3_asr_precision: 'q8_0', audiocpp_gigaam_asr_precision: 'f16',
         audiocpp_yue2_precision: 'q8_0',
         agent_queue_max: 2, turn_jobs_max: 1, describe_alias: 'auto',
@@ -153,6 +157,8 @@ export function normaliseMusicSettings(data: any): MusicSettings {
                                                      base.audiocpp_mel_band_roformer_precision),
         audiocpp_ace_music_precision: choice('audiocpp_ace_music_precision', ACE_MUSIC_PRECISIONS,
                                              base.audiocpp_ace_music_precision),
+        audiocpp_ace_step_precision: choice('audiocpp_ace_step_precision', ACE_STEP_PRECISIONS,
+                                            base.audiocpp_ace_step_precision),
         audiocpp_qwen3_asr_precision: choice('audiocpp_qwen3_asr_precision', QWEN3_ASR_PRECISIONS,
                                              base.audiocpp_qwen3_asr_precision),
         audiocpp_gigaam_asr_precision: choice('audiocpp_gigaam_asr_precision', GIGAAM_ASR_PRECISIONS,

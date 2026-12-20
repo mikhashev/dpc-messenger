@@ -1288,10 +1288,7 @@ class AudioCppServer(SupervisedEngine):
         rows = [(MEL_BAND_ROFORMER_FAMILY, None, MEL_BAND_ROFORMER_PRECISION_SETTING,
                  self.mel_band_roformer_precision().precision),
                 (ACE_MUSIC_FAMILY, None, ACE_MUSIC_PRECISION_SETTING, self.ace_music_precision().precision),
-                # `[music] audiocpp_ace_step_precision` chooses it, but the engine settings have no control for it yet (a
-                # row with a `setting` and an unknown family would be bound to ACE Music's choice there), so the row
-                # carries no `setting`: the table shows the chosen word without a choice.
-                (ACE_STEP_FAMILY, None, None, self.ace_step_precision().precision),
+                (ACE_STEP_FAMILY, None, ACE_STEP_PRECISION_SETTING, self.ace_step_precision().precision),
                 # One precision, so no `[music]` key (`setting` None): the table shows the word without a choice.
                 (SHEETSAGE2_FAMILY, None, None, SHEETSAGE2_PRECISION),
                 (QWEN3_ASR_FAMILY, None, QWEN3_ASR_PRECISION_SETTING, self.qwen3_asr_precision().precision),

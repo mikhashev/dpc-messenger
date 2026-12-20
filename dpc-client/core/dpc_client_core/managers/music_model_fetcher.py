@@ -868,7 +868,8 @@ class AudioCppPackageSet(MusicModelSet):
                      "ace_music": config.ace_music_precision,
                      "ace_step": config.ace_step_precision,
                      "qwen3_asr": config.qwen3_asr_precision,
-                     "gigaam_asr": config.gigaam_asr_precision}.get(self.FAMILY, config.yue2_precision)
+                     "gigaam_asr": config.gigaam_asr_precision,
+                     "yue2": config.yue2_precision}.get(self.FAMILY, self.DEFAULT_PRECISION)   # never another family's
         return {"models_dir": str(config.models_dir), "precision": precision}
 
     def models_dir(self, config: Optional[Dict[str, Any]] = None) -> Path:

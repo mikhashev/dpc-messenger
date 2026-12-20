@@ -242,6 +242,7 @@
     if (pkg.family === 'yue2') return settingsDraft.audiocpp_yue2_precision ?? '';
     if (pkg.family === 'qwen3_asr') return settingsDraft.audiocpp_qwen3_asr_precision ?? '';
     if (pkg.family === 'gigaam_asr') return settingsDraft.audiocpp_gigaam_asr_precision ?? '';
+    if (pkg.family === 'ace_step') return settingsDraft.audiocpp_ace_step_precision ?? '';
     return settingsDraft.audiocpp_ace_music_precision ?? '';
   }
 
@@ -468,6 +469,11 @@
                       {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionChoiceText(p)}</option>{/each}
                     </select>
                     {@render note('audiocpp_gigaam_asr_precision')}
+                  {:else if pkg.family === 'ace_step'}
+                    <select id="ms-ac-precision-{pkg.install_key}" class="list-select" aria-label="{pkg.name} precision" bind:value={settingsDraft.audiocpp_ace_step_precision} onchange={() => commit('audiocpp_ace_step_precision')}>
+                      {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionChoiceText(p)}</option>{/each}
+                    </select>
+                    {@render note('audiocpp_ace_step_precision')}
                   {:else if !pkg.setting}
                     <!-- One precision, no `[music]` key: the word, no choice. -->
                     <span data-audiocpp-one-precision>{pkg.precision.toUpperCase()}</span>

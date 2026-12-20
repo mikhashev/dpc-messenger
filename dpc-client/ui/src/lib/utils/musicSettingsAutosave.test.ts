@@ -448,6 +448,11 @@ describe('the Download waits for the saves', () => {
         expect(keys).toEqual(expect.arrayContaining(['audiocpp_yue2_precision', 'audiocpp_models_dir', 'audiocpp_binary']));
         expect(audioCppDownloadKeys('x', false)).toEqual(['audiocpp_models_dir', 'audiocpp_binary']);
         expect(audioCppDownloadKeys('mel_band_roformer', true)[0]).toBe('audiocpp_mel_band_roformer_precision');
+        // Each family depends on its own key: ACE-Step's download never waits on ACE Music's or YuE2's precision.
+        expect(audioCppDownloadKeys('ace_step', true)[0]).toBe('audiocpp_ace_step_precision');
+        expect(audioCppDownloadKeys('ace_music', true)[0]).toBe('audiocpp_ace_music_precision');
+        // A family with a setting but no key known here waits on no other family's.
+        expect(audioCppDownloadKeys('unknown_family', true)).toEqual(['audiocpp_models_dir', 'audiocpp_binary']);
     });
 
     it('precision flipped q8_0 -> bf16 -> q8_0 during save #1: held stays until both saves are done', async () => {

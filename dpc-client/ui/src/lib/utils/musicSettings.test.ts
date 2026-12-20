@@ -8,6 +8,7 @@ import {
     ENGINE_DEVICES,
     MEL_BAND_ROFORMER_PRECISIONS,
     ACE_MUSIC_PRECISIONS,
+    ACE_STEP_PRECISIONS,
     LYRICS_TRANSCRIBERS,
 } from './musicSettings';
 
@@ -45,6 +46,14 @@ describe('normaliseMusicSettings', () => {
         expect([t.audiocpp_ace_music_precision, t.audiocpp_mel_band_roformer_precision]).toEqual(['q8_0', 'f16']);
         expect(MEL_BAND_ROFORMER_PRECISIONS).toEqual(['q8_0', 'f16']);
         expect(ACE_MUSIC_PRECISIONS).toEqual(['q4_0', 'q8_0', 'f16']);
+    });
+    it('keeps ACE-Step 1.5 Turbo on audio.cpp its own precision: bf16 default, q8_0 offered, q4_0 is ACE Music\'s', () => {
+        expect(emptyMusicSettings().audiocpp_ace_step_precision).toBe('bf16');
+        expect(ACE_STEP_PRECISIONS).toEqual(['bf16', 'q8_0']);
+        const s = normaliseMusicSettings({ audiocpp_ace_step_precision: 'Q8_0', audiocpp_ace_music_precision: 'f16' });
+        expect([s.audiocpp_ace_step_precision, s.audiocpp_ace_music_precision]).toEqual(['q8_0', 'f16']);
+        const t = normaliseMusicSettings({ audiocpp_ace_step_precision: 'q4_0', audiocpp_ace_music_precision: 'bf16' });
+        expect([t.audiocpp_ace_step_precision, t.audiocpp_ace_music_precision]).toEqual(['bf16', 'q8_0']);
     });
     it('keeps the speech-recognition package precisions: Qwen3-ASR defaults q8_0, GigaAM f16, another word falls back', () => {
         expect(emptyMusicSettings().audiocpp_qwen3_asr_precision).toBe('q8_0');
