@@ -100,7 +100,8 @@ export interface SimilarForm {
     backbone: string;
     /** The job's `seed` as text; '' leaves it to the core. */
     seed: string;
-    /** A yue2 cover's `vocal_notes`, carried from a job that had it ('' sends none). */
+    /** A yue2 cover's `vocal_notes` to send ('' sends none). No control sets it and "Open in form" does not carry
+     *  it (team chat 946), so it stays '' in the app; `buildSimilarParams` still sends a value put here. */
     vocalNotes: string;
     variants: number;
     durationS: string;
@@ -421,7 +422,7 @@ export function coverJobSourceId(job: Pick<MusicJob, 'params' | 'track_id'>): st
 }
 
 /** The Cover form filled with a finished cover job's parameters ("Open in form"): engine, backbone, style, score
- *  (`cot`, `vocal_only`), variants, seed, lyrics mode, `vocal_notes`, and the strength and vocal language on acestep.
+ *  (`cot`, `vocal_only`), variants, seed, lyrics mode, and the strength and vocal language on acestep.
  *  The lyrics (and their times) are never taken from the job: the core reads the track's current ones when the form
  *  is sent. A job without a backbone is a stock one. Nothing is sent: Create stays the person's click. */
 export function coverFormFromJob(source: SongSource, job: Pick<MusicJob, 'params'> & { request?: MusicRequest | null }): SimilarForm {

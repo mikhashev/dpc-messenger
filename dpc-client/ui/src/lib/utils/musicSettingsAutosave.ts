@@ -29,6 +29,9 @@ export const SETTINGS_SECTION_OF: Record<keyof MusicSettings, MusicSettingsSecti
 /** Shown beside a number field that is empty or not a number; nothing is sent for it. */
 export const NUMBER_NEEDED_TEXT = 'Enter a number';
 
+/** Same value, NaN included (`NaN === NaN` is false, which would make a refused NaN look like a new edit for ever). */
+const same = (a: unknown, b: unknown): boolean => Object.is(a, b) || a === b;
+
 /** An empty or invalid number input binds null or undefined (or NaN): not a value to send. */
 export function isMissingNumber(stored: unknown, value: unknown): boolean {
     return typeof stored === 'number' && (typeof value !== 'number' || !Number.isFinite(value));
@@ -66,6 +69,19 @@ export function adoptSaved(
     const d = draft as unknown as Record<string, unknown>;
     const s = stored as unknown as Record<string, unknown>;
     for (const k of keys) if (k in sent && d[k] === sent[k] && k in s) out[k] = s[k];
+    return out as unknown as MusicSettings;
+}
+
+/**
+ * The copy the form was last merged with, after keys were saved: those keys now stand at the value that was sent.
+ * Without it a key put back to its older value during the save (A, then B sent, then A again, no blur) looks
+ * unchanged against the older copy and the load of B overwrites the person's A.
+ */
+export function markSent(
+    previous: MusicSettings, sent: Readonly<Record<string, unknown>>, keys: Iterable<string>,
+): MusicSettings {
+    const out = { ...previous } as unknown as Record<string, unknown>;
+    for (const k of keys) if (k in sent) out[k] = sent[k];
     return out as unknown as MusicSettings;
 }
 
@@ -135,13 +151,22 @@ const DOWNLOAD_KEY_NAMES: Record<string, string> = {
 /**
  * What an `unsaved` Download says (Mike, team chat 945: the person must see what to do): the fields among `keys`
  * whose form value is not the stored one, named as on screen, e.g.
- * `Fix "audio.cpp model packages folder" above, then Download.`; '' when none differs.
+ * `Fix "audio.cpp model packages folder" above, then Download.`; '' when none differs. `action` is the button's
+ * word ('Install model files' beside the separator's). With `refused` given (the keys the core refused), only those
+ * are named: a value still being typed is not told to be fixed. Three or more read "A, B and C".
  */
-export function fixFirstText(keys: readonly string[], form: MusicSettings, stored: MusicSettings): string {
+export function fixFirstText(
+    keys: readonly string[], form: MusicSettings, stored: MusicSettings, action = 'Download', refused?: Iterable<string>,
+): string {
     const f = form as unknown as Record<string, unknown>;
     const s = stored as unknown as Record<string, unknown>;
-    const names = keys.filter(k => f[k] !== s[k]).map(k => DOWNLOAD_KEY_NAMES[k] ?? 'the precision in this row');
-    return names.length ? `Fix ${[...new Set(names)].join(' and ')}, then Download.` : '';
+    const only = refused ? new Set(refused) : null;
+    const names = [...new Set(
+        keys.filter(k => !same(f[k], s[k]) && (!only || only.has(k))).map(k => DOWNLOAD_KEY_NAMES[k] ?? 'the precision in this row'),
+    )];
+    if (!names.length) return '';
+    const list = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0];
+    return `Fix ${list}, then ${action}.`;
 }
 
 /**
@@ -211,10 +236,14 @@ export function createAutosave(deps: AutosaveDeps) {
     function notify() {
         deps.onBusy?.([...held()]);
     }
-    function refuse(keys: string[], message: string) {
-        const form = asRecord(deps.form());
-        for (const k of keys) refusedAt.set(k, form[k]);
-        deps.onRefused(keys, message);
+    /** `sent` is the form as the attempt read it: a refusal belongs to the value that was sent, not to what the
+     *  field holds by now. A key already changed since is remembered at the sent value and shows no message. */
+    function refuse(keys: string[], message: string, sent: MusicSettings) {
+        const now = asRecord(deps.form());
+        const was = asRecord(sent);
+        for (const k of keys) refusedAt.set(k, was[k]);
+        const show = keys.filter(k => same(now[k], was[k]));
+        if (show.length) deps.onRefused(show, message);
     }
 
     /** Send `keys` as they stand now; a refusal that cannot be pinned to one key is retried per key. */
@@ -222,9 +251,9 @@ export function createAutosave(deps: AutosaveDeps) {
         const stored = deps.stored();
         const form = deps.form();
         // A change put back to the stored value sends nothing and shows nothing.
-        const changed = keys.filter(k => asRecord(form)[k] !== asRecord(stored)[k]);
+        const changed = keys.filter(k => !same(asRecord(form)[k], asRecord(stored)[k]));
         const bad = changed.filter(k => isMissingNumber(asRecord(stored)[k], asRecord(form)[k]));
-        if (bad.length) refuse(bad, NUMBER_NEEDED_TEXT);
+        if (bad.length) refuse(bad, NUMBER_NEEDED_TEXT, form);
         const send = changed.filter(k => !bad.includes(k));
         if (!send.length) return;
         for (const k of send) { inFlight.add(k); sentAt.set(k, asRecord(form)[k]); }
@@ -236,13 +265,13 @@ export function createAutosave(deps: AutosaveDeps) {
                 deps.onSaved(send, Object.fromEntries(send.map(k => [k, asRecord(form)[k]])));
             } else if (a.field && send.includes(a.field)) {
                 // The core named the key at fault and wrote nothing: that key shows the refusal, the others go again.
-                refuse([a.field], a.message);
+                refuse([a.field], a.message, form);
                 for (const k of send) if (k !== a.field) dirty.add(k);
             } else if (send.length > 1) {
                 // The core refused the batch without naming a key (field "config"): find the bad one alone.
                 for (const k of send) await attempt([k]);
             } else {
-                refuse(send, a.message);
+                refuse(send, a.message, form);
             }
         } finally {
             for (const k of send) { inFlight.delete(k); sentAt.delete(k); }
@@ -281,9 +310,9 @@ export function createAutosave(deps: AutosaveDeps) {
             const stored = asRecord(deps.stored());
             const form = asRecord(deps.form());
             for (const k of Object.keys(form)) {
-                if (form[k] === stored[k]) continue;
-                if (refusedAt.has(k) && refusedAt.get(k) === form[k]) continue;
-                if (sentAt.has(k) && sentAt.get(k) === form[k]) continue;
+                if (same(form[k], stored[k])) continue;
+                if (refusedAt.has(k) && same(refusedAt.get(k), form[k])) continue;
+                if (sentAt.has(k) && same(sentAt.get(k), form[k])) continue;
                 dirty.add(k);
             }
             notify();

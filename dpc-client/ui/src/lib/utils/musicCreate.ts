@@ -839,8 +839,23 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
                            stockPackage?: AudioCppPackage | null, instrumental?: boolean | null,
                            jobType?: string | null): string {
     if (computeNode) return '';
-    if (runsOnAudioCpp(backbone)) return 'Runs on audio.cpp.';
-    if (backbone !== 'stock') return 'Runs on yue2.cpp.';
+    if (runsOnAudioCpp(backbone)) {
+        // An RS-FTW cover has no other engine: without SheetSage2 or its own package it runs nowhere, so the line
+        // gives the reason Create gives (or nothing when the backbone picker already says "not installed").
+        if (jobType === 'cover') {
+            if (backbonePresent(caps, backbone!) === false) return '';
+            if (!sheetsage2Present(caps)) return "audio.cpp's SheetSage2 package is not downloaded.";
+        }
+        return 'Runs on audio.cpp.';
+    }
+    if (backbone !== 'stock') {
+        // RS-TW sings on yue2.cpp only: the same door as the stock one (core `_cover_problem`).
+        if (jobType === 'cover') {
+            const door = caps?.features?.cover?.cover_engines?.yue2;
+            if (door && door.status !== 'supported') return door.reason || 'A cover cannot run here.';
+        }
+        return 'Runs on yue2.cpp.';
+    }
     if (stockOnAudioCpp(caps, backbone, voice, instrumental, jobType)) return 'Runs on audio.cpp.';
     if (jobType === 'cover') {
         // One rule with the door (core `_cover_problem`): yue2.cpp is named only while the report says it can run it.

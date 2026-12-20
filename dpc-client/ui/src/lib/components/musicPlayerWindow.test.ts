@@ -49,9 +49,10 @@ describe('playback outlives the window', () => {
     });
 
     it('closing the window changes nothing in playback', () => {
+        // Review #954: it first lets an open settings card keep a refused edit in view; nothing else but the flag.
         const close = player.match(/function close\(\) \{([\s\S]*?)\n {2}\}/);
         expect(close).not.toBeNull();
-        expect(close![1].trim()).toBe('open = false;');
+        expect(close![1].trim()).toBe('if (!(await settingsClosedFirst())) return;\n    open = false;');
     });
 });
 

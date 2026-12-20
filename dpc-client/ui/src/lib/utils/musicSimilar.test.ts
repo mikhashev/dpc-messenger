@@ -331,7 +331,7 @@ describe('a cover on another backbone (review P1-6, P2)', () => {
     const capsOf = (opts: { stock?: string; sheet?: boolean; rsftw?: boolean; rstw?: boolean }) => ({
         engines: { yue2: { backbones: {
             stock: { present: true }, 'rs-tw': { present: opts.rstw ?? true },
-            'rs-ftw-4.6b-v2': { present: false, audiocpp: { present: opts.rsftw ?? true } },
+            'rs-ftw-4.6b-v2': { present: opts.rsftw ?? true },   // the real shape: `present` on the backbone (capabilities.py)
         } } },
         audiocpp: { packages: [{ family: 'sheetsage2', present: opts.sheet ?? true }] },
         features: { cover: { cover_engines: { yue2: door(opts.stock ?? 'unsupported', 'stock door shut'), acestep: door('supported') } } },

@@ -2,9 +2,11 @@ import { describe, it, expect } from 'vitest';
 import { emptyMusicSettings, musicSettingsPayload, type MusicSettings } from './musicSettings';
 import {
     adoptSaved, audioCppDownloadKeys, commitsOnEnter, createAutosave, createSerialRunner, downloadState, draftForKeys,
-    fixFirstText, isMissingNumber, mergeLoaded, NUMBER_NEEDED_TEXT,
+    fixFirstText, isMissingNumber, markSent, mergeLoaded, NUMBER_NEEDED_TEXT,
 } from './musicSettingsAutosave';
 import type { MusicAnswer } from './musicPlayer';
+import settingsCard from '../components/music/MusicSettings.svelte?raw';
+import player from '../components/music/MusicPlayer.svelte?raw';
 
 // The rules of the autosave under the player's gear (components/music/MusicSettings.svelte).
 
@@ -497,5 +499,105 @@ describe('fixFirstText: an unsaved Download names what to fix (Mike, team chat 9
     });
     it('says nothing when every field is stored', () => {
         expect(fixFirstText(['audiocpp_models_dir'], { ...stored }, stored)).toBe('');
+    });
+});
+
+describe('review #954: a refusal belongs to the value that was sent', () => {
+    it('P1-1: a value corrected while the refused save ran is still saved on close, and the old message stays off it', async () => {
+        let release!: () => void;
+        const gate = new Promise<void>(res => { release = res; });
+        const r = rig(async p => { if (p.yue2_port === 70000) { await gate; return refused('port out of range'); } return ok(); });
+        r.form.yue2_port = 70000;
+        const first = r.auto.commit('yue2_port');
+        await Promise.resolve();
+        r.form.yue2_port = 9998;                       // corrected while the save of 70000 is in flight
+        release();
+        await first;
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual([]);   // no message beside 9998
+        await r.auto.flush();
+        expect(r.sent.at(-1)).toEqual({ yue2_port: 9998 });
+        expect(r.stored().yue2_port).toBe(9998);
+    });
+
+    it('P1-1 neighbour: a value left as sent keeps its message and is not sent again by flush', async () => {
+        const r = rig(() => refused('port out of range'));
+        r.form.yue2_port = 70000;
+        await r.auto.commit('yue2_port');
+        expect(r.log).toContain('refused:yue2_port:port out of range');
+        const n = r.sent.length;
+        await r.auto.flush();
+        expect(r.sent.length).toBe(n);
+    });
+
+    it('P2-3: a NaN number is refused once and flush does not resend it for ever', async () => {
+        const r = rig();
+        (r.form as any).yue2_port = NaN;
+        await r.auto.commit('yue2_port');
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual([`refused:yue2_port:${NUMBER_NEEDED_TEXT}`]);
+        await r.auto.flush();
+        await r.auto.flush();
+        expect(r.log.filter(l => l.startsWith('refused:')).length).toBe(1);
+        expect(r.sent).toEqual([]);
+        // neighbour: a number typed after the NaN is sent
+        r.form.yue2_port = 9000;
+        await r.auto.flush();
+        expect(r.sent).toEqual([{ yue2_port: 9000 }]);
+    });
+
+    it('P2-1: a value put back to its older one while a save ran survives the load of the saved one', () => {
+        const a = { ...emptyMusicSettings(), export_dir: 'A' };
+        const b = { ...a, export_dir: 'B' };
+        // lastLoaded was A; B was sent and saved; the form went back to A without a blur; the store now holds B.
+        const prev = markSent(a, { export_dir: 'B' }, ['export_dir']);
+        expect(mergeLoaded(a, b, new Set(), prev).export_dir).toBe('A');
+        // without markSent the older copy made A look unchanged and B won
+        expect(mergeLoaded(a, b, new Set(), a).export_dir).toBe('B');
+    });
+
+    it('P2-1 neighbour: a key that stayed at what was sent takes the stored one, and other keys are untouched', () => {
+        const a = { ...emptyMusicSettings(), export_dir: 'A', stream_port: 1 };
+        const prev = markSent(a, { export_dir: 'B' }, ['export_dir']);
+        expect(prev.stream_port).toBe(1);
+        const stored = { ...a, export_dir: 'B', stream_port: 2 };
+        const merged = mergeLoaded({ ...a, export_dir: 'B' }, stored, new Set(), prev);
+        expect(merged.export_dir).toBe('B');
+        expect(merged.stream_port).toBe(2);
+    });
+});
+
+describe('review #954: fixFirstText wording and when it speaks', () => {
+    const stored = emptyMusicSettings();
+    const keys = ['audiocpp_gigaam_asr_precision', 'audiocpp_models_dir', 'audiocpp_binary'];
+    it('P2-2: three fields read "A, B and C"', () => {
+        const form = { ...stored, audiocpp_gigaam_asr_precision: 'f32', audiocpp_models_dir: 'D:/x', audiocpp_binary: 'x.exe' } as typeof stored;
+        expect(fixFirstText(keys, form, stored))
+            .toBe('Fix the precision in this row, "audio.cpp model packages folder" above and "audio.cpp server" above, then Download.');
+    });
+    it('P2-2: the separator names its own button', () => {
+        const form = { ...stored, vocal_separator_python: 'py' };
+        expect(fixFirstText(['vocal_separator_python', 'vocal_separator_models_dir'], form, stored, 'Install model files'))
+            .toBe('Fix "Vocal separator Python" above, then Install model files.');
+    });
+    it('P2-2: with the refused keys given, a value still being typed is not told to be fixed', () => {
+        const form = { ...stored, audiocpp_models_dir: 'D:/x', audiocpp_binary: 'x.exe' };
+        expect(fixFirstText(keys, form, stored, 'Download', [])).toBe('');
+        expect(fixFirstText(keys, form, stored, 'Download', ['audiocpp_binary'])).toBe('Fix "audio.cpp server" above, then Download.');
+    });
+});
+
+describe('review #954: the card and the player are wired to those rules (source guards)', () => {
+    it('P2-1: the card marks saved keys on the copy it merges with', () => {
+        expect(settingsCard).toMatch(/lastLoaded = markSent\(lastLoaded, sent, keys\)/);
+    });
+    it('P2-2: both fix-first cells pass their button word and the refused keys', () => {
+        expect(settingsCard).toMatch(/settingsDraft, \$musicSettings, 'Download', Object\.keys\(errors\)/);
+        expect(settingsCard).toMatch(/SEPARATOR_DOWNLOAD_KEYS, settingsDraft, \$musicSettings, 'Install model files', Object\.keys\(errors\)/);
+    });
+    it('P3: Close stays open when the gear was pressed again while it saved', () => {
+        expect(settingsCard).toMatch(/const asked = jump;[\s\S]*jump !== asked\) return;/);
+    });
+    it('P3: minimising and closing the player go through the card\'s Close first', () => {
+        expect(player).toMatch(/async function close\(\) \{\s*if \(!\(await settingsClosedFirst\(\)\)\) return;/);
+        expect(player).toMatch(/if \(!minimised && !\(await settingsClosedFirst\(\)\)\) return;/);
     });
 });

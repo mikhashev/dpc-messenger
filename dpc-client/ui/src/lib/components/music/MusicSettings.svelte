@@ -50,6 +50,7 @@
     createAutosave,
     downloadState,
     fixFirstText,
+    markSent,
     mergeLoaded,
     adoptSaved,
     type MusicSettingsSection,
@@ -161,6 +162,8 @@
     onBusy: (keys) => { if (!destroyed) busyKeys = keys; },
     onSaved: (keys, sent) => {
       showSaved(keys);
+      // The keys now stand at what was sent: a value put back before the load lands is an edit, not the old copy.
+      lastLoaded = markSent(lastLoaded, sent, keys);
       // The core stores a value normalised (a path stripped): the form takes it, or Download would wait for ever.
       if (!destroyed) settingsDraft = adoptSaved(settingsDraft, get(musicSettings), sent, keys);
       // A package precision chosen anew changes what the engines can run and what Download fetches;
@@ -198,8 +201,10 @@
   // open when that save is refused, so the message is seen.
   export async function close() {
     const before = refusals;
+    const asked = jump;
     await autosave.flush();
-    if (destroyed || refusals !== before) return;
+    // A refusal keeps the card open; so does a press of "Engine settings…" that came while the save ran.
+    if (destroyed || refusals !== before || jump !== asked) return;
     onclose?.();
   }
 
@@ -486,7 +491,7 @@
                     onclick={() => downloadAudioCppPackage(offer.installKey, audioCppDownloadKeys(pkg.family, !!pkg.setting))} disabled={acDownloadBusy !== null}
                     aria-label="Download the {offer.label} package">{acDownloadBusy === offer.installKey ? 'Asking…' : `Download ${offer.sizeBytes != null ? formatSize(offer.sizeBytes) : ''}`}</button>
                 {:else if dl === 'unsaved' && offer?.kind === 'download'}
-                  <span class="muted tiny" data-audiocpp-fix-first>{fixFirstText(audioCppDownloadKeys(pkg.family, !!pkg.setting), settingsDraft, $musicSettings)}</span>
+                  <span class="muted tiny" data-audiocpp-fix-first>{fixFirstText(audioCppDownloadKeys(pkg.family, !!pkg.setting), settingsDraft, $musicSettings, 'Download', Object.keys(errors))}</span>
                 {/if}
               </td>
             </tr>
@@ -532,7 +537,7 @@
             {sepInstallBusy ? 'Asking…' : 'Install model files (Vocal separator)'}
           </button>
           {#if downloadOf(SEPARATOR_DOWNLOAD_KEYS) === 'unsaved'}
-            <span class="muted tiny" data-separator-fix-first>{fixFirstText(SEPARATOR_DOWNLOAD_KEYS, settingsDraft, $musicSettings)}</span>
+            <span class="muted tiny" data-separator-fix-first>{fixFirstText(SEPARATOR_DOWNLOAD_KEYS, settingsDraft, $musicSettings, 'Install model files', Object.keys(errors))}</span>
           {/if}
         {/if}
         <span class="muted tiny">downloads Mel-Band RoFormer weights (~871 MB, MIT) after you agree</span>

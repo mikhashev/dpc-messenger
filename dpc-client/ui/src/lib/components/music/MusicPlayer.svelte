@@ -290,11 +290,21 @@
     });
   });
 
-  function close() {
+  /** Closes the settings card through its own Close first (a focused field's edit is sent, and the card stays open
+   *  with the refusal beside the field when the core refuses it); true when the card is gone or was never open. */
+  async function settingsClosedFirst(): Promise<boolean> {
+    if (settingsOpen && settingsCard) await settingsCard.close();
+    return !settingsOpen;
+  }
+
+  async function close() {
+    if (!(await settingsClosedFirst())) return;
     open = false;
   }
 
-  function toggleMinimised() {
+  async function toggleMinimised() {
+    // Minimising or closing would drop the card with an edit the core refused, unseen: it stays open instead.
+    if (!minimised && !(await settingsClosedFirst())) return;
     minimised = !minimised;
   }
 

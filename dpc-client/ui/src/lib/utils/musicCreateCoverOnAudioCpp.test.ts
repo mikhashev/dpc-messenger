@@ -70,3 +70,30 @@ describe('a cover on audio.cpp', () => {
         expect(form).toContain("'cover')");
     });
 });
+
+describe('review #954 P1-2: a cover on RS-FTW or RS-TW says only what is true', () => {
+    const withBackbones = (sheet: boolean | undefined, ftw: boolean, door?: { status: string; reason?: string }) => {
+        const c = caps(true, sheet, door) as any;
+        c.engines.yue2.backbones['rs-ftw-4.6b-v2'] = { present: ftw };
+        c.engines.yue2.backbones['rs-tw'] = { present: true };
+        return c as MusicCapabilities;
+    };
+    const cover = (c: MusicCapabilities, b: string) => runsOnText(c, b, null, null, null, false, 'cover');
+
+    it('RS-FTW without SheetSage2 gives the reason, not "Runs on audio.cpp."', () => {
+        expect(cover(withBackbones(false, true), 'rs-ftw-4.6b-v2')).toBe("audio.cpp's SheetSage2 package is not downloaded.");
+        expect(cover(withBackbones(undefined, true), 'rs-ftw-4.6b-v2')).toBe("audio.cpp's SheetSage2 package is not downloaded.");
+    });
+    it('RS-FTW with SheetSage2 and its package runs on audio.cpp; without its package the line stays silent', () => {
+        expect(cover(withBackbones(true, true), 'rs-ftw-4.6b-v2')).toBe('Runs on audio.cpp.');
+        expect(cover(withBackbones(true, false), 'rs-ftw-4.6b-v2')).toBe('');
+    });
+    it('a song (not a cover) on RS-FTW is unchanged', () => {
+        expect(runsOnText(withBackbones(false, true), 'rs-ftw-4.6b-v2', null, null)).toBe('Runs on audio.cpp.');
+    });
+    it('RS-TW cover with the yue2.cpp door shut gives the door reason; with it open it runs on yue2.cpp', () => {
+        expect(cover(withBackbones(true, true, { status: 'unsupported', reason: 'yue2.cpp is not here' }), 'rs-tw')).toBe('yue2.cpp is not here');
+        expect(cover(withBackbones(true, true, { status: 'supported' }), 'rs-tw')).toBe('Runs on yue2.cpp.');
+        expect(cover(withBackbones(true, true), 'rs-tw')).toBe('Runs on yue2.cpp.');
+    });
+});
