@@ -842,7 +842,8 @@ def build_edit_record(*, job_id: str, variant: int, created_at: str, action: str
                       payloads: Optional[Mapping[str, str]] = None,
                       device: Optional[Mapping[str, Any]] = None,
                       requested_by: Optional[Mapping[str, Any]] = None,
-                      job_request: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+                      job_request: Optional[Mapping[str, Any]] = None,
+                      variant_seed: Optional[int] = None) -> Dict[str, Any]:
     """The `mp.provenance/1` record of one region-edit take (`region_edit`): what was edited (`parents`:
     the base track's library id, audio hash, version and the take it came from when it is one), how
     (`edit`: the action, the three zones, the engine window, the seams and their shapes), the repaint
@@ -852,7 +853,8 @@ def build_edit_record(*, job_id: str, variant: int, created_at: str, action: str
     rec = _base(engine=engine, job_id=job_id, variant=variant, created_at=created_at, identity=identity,
                 device=device, payloads=payloads)
     _add_request_provenance(rec, requested_by, job_request)
-    rec["licence"] = _with_parent_licence(licence_record(engine), parent.get("licence_key"))
+    rec["licence"] = _with_parent_licence(licence_record(engine, models=identity.get("models")),
+                                          parent.get("licence_key"))
     req = dict(request or {})
     rec.update({
         "task_type": task_type,
@@ -863,7 +865,8 @@ def build_edit_record(*, job_id: str, variant: int, created_at: str, action: str
         "lyrics": req.get("lyrics"),
         "instrumental": None,
         "seed": seed if seed is not None else NOT_STORED,
-        "variant_seed": (seed + (batch_index or 0)) if seed is not None else NOT_STORED,
+        "variant_seed": (variant_seed if variant_seed is not None else (seed + (batch_index or 0))
+                         if seed is not None else NOT_STORED),
         "inference_steps": _sent_or_default(req, "inference_steps") if req else NOT_STORED,
         "synth_model": req.get("synth_model") or NOT_STORED,
         "vae": req.get("vae") or NOT_STORED,

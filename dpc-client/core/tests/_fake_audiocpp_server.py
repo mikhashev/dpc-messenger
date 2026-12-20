@@ -116,16 +116,31 @@ def wav_format(path):
 
 
 def wav_frames(path):
-    """The frame count of a canonical WAV (a 44-byte header, then the data), or None."""
+    """The frame count of a PCM WAV (the chunks walked, so a `LIST` chunk before `data`, as ffmpeg writes one, is
+    read), or None."""
     try:
         with open(path, "rb") as f:
-            head = f.read(44)
-    except (OSError, TypeError):
+            head = f.read(12)
+            if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+                return None
+            channels = bits = 0
+            while True:
+                chunk = f.read(8)
+                if len(chunk) < 8:
+                    return None
+                cid, size = chunk[:4], struct.unpack("<I", chunk[4:8])[0]
+                if cid == b"fmt ":
+                    body = f.read(size)
+                    channels, bits = struct.unpack("<H", body[2:4])[0], struct.unpack("<H", body[14:16])[0]
+                    f.seek(size % 2, 1)
+                elif cid == b"data":
+                    if not channels or not bits:
+                        return None
+                    return size // max(1, channels * (bits // 8))
+                else:
+                    f.seek(size + size % 2, 1)
+    except (OSError, TypeError, struct.error):
         return None
-    if len(head) < 44 or head[:4] != b"RIFF" or head[36:40] != b"data":
-        return None
-    channels, bits = struct.unpack("<H", head[22:24])[0], struct.unpack("<H", head[34:36])[0]
-    return struct.unpack("<I", head[40:44])[0] // max(1, channels * (bits // 8))
 
 
 def phrase_text(path):
@@ -284,7 +299,7 @@ def main():
                     return error(400, "ACE-Step reads a 48 kHz stereo WAV", "invalid_request_error")
                 frames = wav_frames(audio)
                 if frames is None:
-                    return error(400, "this stand-in reads a canonical 44-byte-header WAV", "invalid_request_error")
+                    return error(400, "this stand-in could not read the source's frames", "invalid_request_error")
                 if route == "repaint":
                     start, end = request.get("repaint_start"), request.get("repaint_end")
                     if start is None or end is None:
