@@ -112,7 +112,9 @@ def test_the_download_names_both_files_and_their_sizes_until_they_are_in_place_a
     assert models.file_count(config) == 2 and len(models.missing_files(config)) == 2        # a short file is missing
     settings = SimpleNamespace(dpc_home_dir=tmp_path / "home", get=lambda s, k, f=None: f)
     assert models.download_config(settings) == {"models_dir": str(ac.default_models_dir(tmp_path / "home")),
-                                                "precision": "q8_0"}
+                                                "precision": "q8_0",
+                                                # where yue2.cpp's copies are looked for (used in place, team chat 1036)
+                                                "yue2_models_dir": str(tmp_path / "home" / "models" / "music" / "yue2")}
     assert "5494 MiB" in models.purpose_of(config)   # measured live on 2026-12-21, said as measured
 
 

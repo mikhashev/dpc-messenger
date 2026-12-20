@@ -31,7 +31,10 @@ the engine reads it (`read_config`), so a folder the person set is the one fille
 
 **Present** means the pinned file is at its place with the pinned size, or (yue2.cpp) the
 engine finds that role's file at another place it reads; nothing is hashed to say so. A
-present file is never downloaded again.
+present file is never downloaded again. The one exception to "nothing is hashed": audio.cpp's YuE2 audio tokenizer
+package (the head and MERT) is present when yue2.cpp's copy of each file is on disk (`serveurperso/` or `converted/` of
+`[music] yue2_models_dir`) and its size and sha256 match the pin (`yue2_cpp_copy`, hashed once per size and mtime): the
+files are used in place, not copied and not downloaded again (Mike's call, team chat 1036).
 
 **Resume.** A file lands in `<name>.part` beside its place. A connection that drops mid-way
 is continued from the `.part` with an HTTP Range request, a few times in one download and
@@ -167,6 +170,51 @@ class PinnedFile:
 
     def url(self) -> str:
         return f"{HF_BASE}/{self.repo}/resolve/{self.revision}/{self.name}"
+
+
+YUE2_AUDIO_TOKENIZER_FAMILY = "yue2_audio_tokenizer"
+# The folders of yue2.cpp's models folder whose copies of the audio tokenizer's two files audio.cpp uses in place, in the
+# order they are tried (`music/yue2.py` TOKENIZER_FILES names the same two before the folder itself).
+YUE2_CPP_COPY_FOLDERS: Tuple[str, ...] = ("serveurperso", "converted")
+# `(path, size, mtime_ns)` -> whether the file hashed to its pin: a file is hashed once per size and mtime, not at every look.
+_COPY_VERDICTS: Dict[Tuple[str, int, int], bool] = {}
+
+
+def yue2_cpp_copy_paths(pinned: PinnedFile, yue2_models_dir: Any) -> List[Path]:
+    """Where yue2.cpp's own copy of `pinned` may be, in the order tried (nothing without its folder): the file's name
+    under each of `YUE2_CPP_COPY_FOLDERS` in `yue2_models_dir`."""
+    if not yue2_models_dir:
+        return []
+    return [Path(yue2_models_dir) / sub / Path(pinned.target).name for sub in YUE2_CPP_COPY_FOLDERS]
+
+
+def _matches_pin(path: Path, pinned: PinnedFile) -> bool:
+    """Whether `path` is a file of the pinned size whose sha256 is the pinned one (hashed once per size and mtime): a file
+    of the right size with other contents is not the pin."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if not path.is_file() or st.st_size != pinned.size:
+        return False
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    verdict = _COPY_VERDICTS.get(key)
+    if verdict is None:
+        digest = hashlib.sha256()
+        try:
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(chunk)
+        except OSError:
+            return False
+        verdict = _COPY_VERDICTS[key] = digest.hexdigest() == pinned.sha256
+    return verdict
+
+
+def yue2_cpp_copy(pinned: PinnedFile, yue2_models_dir: Any) -> Optional[Path]:
+    """yue2.cpp's copy of `pinned` that is the pinned file, the first of `yue2_cpp_copy_paths`, else None. Blocking the
+    first time a file is seen (it is hashed); the answer is kept per size and mtime."""
+    return next((p for p in yue2_cpp_copy_paths(pinned, yue2_models_dir) if _matches_pin(p, pinned)), None)
 
 
 class DownloadError(RuntimeError):
@@ -684,23 +732,37 @@ class MusicModelSet:
             return Path(raw)
         return local_engine_pin_fetcher.current_dpc_home().joinpath("models", "music", *self._models_subdir)
 
-    def _elsewhere(self, role: str) -> Sequence[str]:
-        """The other places the engine reads `role`'s file from (relative), beside the target."""
+    def _elsewhere(self, role: str, config: Optional[Dict[str, Any]] = None,
+                   pinned: Optional[PinnedFile] = None) -> Sequence[str]:
+        """The other places the engine reads `role`'s file from, beside the target: relative to the models folder, or
+        absolute where the file is another engine's own (audio.cpp's YuE2 audio tokenizer reads yue2.cpp's copy of
+        its two files, `yue2_cpp_copy_paths`, and `_present` hashes those against the pin)."""
         if self.ENGINE == "yue2":
             from ..music import yue2
             return {"backbone": tuple(yue2.BACKBONE_FILES["stock"]), "vae": tuple(yue2.VAE_FILES)}.get(role, ())
+        if getattr(self, "FAMILY", None) == YUE2_AUDIO_TOKENIZER_FAMILY and pinned is not None:
+            return tuple(str(p) for p in yue2_cpp_copy_paths(pinned, (config or {}).get("yue2_models_dir")))
         return ()
 
     # -- the reads ---------------------------------------------------------------------
 
-    def _present(self, pinned: PinnedFile, folder: Path) -> bool:
+    def _present(self, pinned: PinnedFile, folder: Path, config: Optional[Dict[str, Any]] = None) -> bool:
         target = folder / pinned.target
         try:
             if target.is_file() and target.stat().st_size == pinned.size:
                 return True
         except OSError:
             pass
-        return any((folder / rel).is_file() for rel in self._elsewhere(pinned.role) if rel != pinned.target)
+        for rel in self._elsewhere(pinned.role, config, pinned):
+            if rel == pinned.target:
+                continue
+            if Path(rel).is_absolute():
+                # Another engine's own copy: used in place, so only a file that is the pinned one counts.
+                if _matches_pin(Path(rel), pinned):
+                    return True
+            elif (folder / rel).is_file():
+                return True
+        return False
 
     def files(self, config: Optional[Dict[str, Any]] = None) -> Tuple[PinnedFile, ...]:
         """The files this download brings: all of `FILES` (an audio.cpp package: the chosen precision's)."""
@@ -708,7 +770,7 @@ class MusicModelSet:
 
     def missing(self, config: Optional[Dict[str, Any]] = None) -> List[PinnedFile]:
         folder = self.models_dir(config)
-        return [f for f in self.files(config) if not self._present(f, folder)]
+        return [f for f in self.files(config) if not self._present(f, folder, config)]
 
     def is_present(self, config: Optional[Dict[str, Any]] = None) -> bool:
         return not self.missing(config)
@@ -863,7 +925,10 @@ class AudioCppPackageSet(MusicModelSet):
         from ..music.audiocpp import read_config
         config = read_config(settings.get, Path(settings.dpc_home_dir))
         if len(self.PRECISIONS) == 1:   # no `[music]` key chooses it
-            return {"models_dir": str(config.models_dir), "precision": next(iter(self.PRECISIONS))}
+            out = {"models_dir": str(config.models_dir), "precision": next(iter(self.PRECISIONS))}
+            if self.FAMILY == YUE2_AUDIO_TOKENIZER_FAMILY:
+                out["yue2_models_dir"] = str(config.yue2_models_dir)   # where yue2.cpp's copies are looked for
+            return out
         precision = {"mel_band_roformer": config.mel_band_roformer_precision,
                      "ace_music": config.ace_music_precision,
                      "ace_step": config.ace_step_precision,

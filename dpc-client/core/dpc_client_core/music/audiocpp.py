@@ -495,6 +495,9 @@ YUE2_AUDIO_TOKENIZER_PRECISIONS: Dict[str, PackagePrecision] = {
         5500, "a same-style job (a 30 s section, two 60 s takes on the stock 3B Q8_0, which shares the session) peaked "
               "at 5494 MiB on an empty card on 2026-12-21, rounded up", companions=(YUE2_MERT,)),
 }
+YUE2_AUDIO_TOKENIZER_HEAD = YUE2_AUDIO_TOKENIZER_PRECISIONS[YUE2_AUDIO_TOKENIZER_PRECISION].package
+# The two files of the package: where they may be used in place from yue2.cpp's folder (`AudioCppServer.package_path`).
+_YUE2_AUDIO_TOKENIZER_FILES = frozenset({YUE2_AUDIO_TOKENIZER_HEAD, YUE2_MERT})
 YUE2_AUDIO_TOKENIZER_LICENCE = "cc-by-nc-4.0"
 
 
@@ -624,6 +627,9 @@ class AudioCppConfig:
     # `--backend` of the server (audio.cpp's own word: `cpu`, `cuda`, `metal`, ...); None passes none, and the server
     # takes its default (cuda). Only the transcriber's CPU twin sets it (`AudioCppTranscriber`).
     backend: Optional[str] = None
+    # yue2.cpp's models folder (`[music] yue2_models_dir`): its copies of the YuE2 audio tokenizer's two files are used in
+    # place when audio.cpp's folder has none (`AudioCppServer.package_path`). None looks nowhere.
+    yue2_models_dir: Optional[Path] = None
 
 
 def default_binary(dpc_home: Path) -> Path:
@@ -658,7 +664,8 @@ def read_config(get: Callable[[str, str, str], Any], dpc_home: Path) -> AudioCpp
                           gigaam_asr_precision=_precision(s, GIGAAM_ASR_PRECISION_SETTING, GIGAAM_ASR_PRECISIONS,
                                                           GIGAAM_ASR_DEFAULT_PRECISION),
                           yue2_precision=_precision(s, YUE2_PRECISION_SETTING, YUE2_PRECISION_WORDS,
-                                                    YUE2_DEFAULT_PRECISION))
+                                                    YUE2_DEFAULT_PRECISION),
+                          yue2_models_dir=s.path("yue2_models_dir") or home / "models" / "music" / "yue2")
 
 
 def _precision(s: SettingsReader, key: str, offered: Mapping[str, PackagePrecision], default: str) -> str:
@@ -1077,8 +1084,21 @@ class AudioCppServer(SupervisedEngine):
     # -- vocal separation (Mel-Band RoFormer) ----------------------------------------------
 
     def package_path(self, package: Path) -> Path:
-        """A model package's file under `[music] audiocpp_models_dir`."""
-        return self.config.models_dir / package
+        """A model package's file under `[music] audiocpp_models_dir`; for the YuE2 audio tokenizer's two files, when that
+        folder has none, yue2.cpp's copy that is the pinned file (`music_model_fetcher.yue2_cpp_copy`: `serveurperso/`,
+        then `converted/`, of `[music] yue2_models_dir`), used in place and never copied. The folder's own file wins when
+        it is there, so a differing one is named by `package_pin_problem` as before. Blocking the first time a copy is
+        seen (it is hashed once per size and mtime)."""
+        own = self.config.models_dir / package
+        if package in _YUE2_AUDIO_TOKENIZER_FILES and not own.is_file():
+            from ..managers import music_model_fetcher as mmf
+            models = mmf.for_package(YUE2_AUDIO_TOKENIZER_FAMILY)
+            pinned = (models.PRECISIONS[YUE2_AUDIO_TOKENIZER_PRECISION] if package == YUE2_AUDIO_TOKENIZER_HEAD
+                      else models.COMPANIONS[package.as_posix()])
+            copy = mmf.yue2_cpp_copy(pinned, self.config.yue2_models_dir)
+            if copy is not None:
+                return copy
+        return own
 
     def package_present(self, precision: PackagePrecision) -> bool:
         """Whether every file of a package is under the models folder: its GGUF and its companions. A file of
@@ -1407,7 +1427,10 @@ class AudioCppServer(SupervisedEngine):
                 (YUE2_AUDIO_TOKENIZER_FAMILY, None, None, YUE2_AUDIO_TOKENIZER_PRECISION),
                 (MUSIC_FLAMINGO_PACKAGE_KEY, None, None, MUSIC_FLAMINGO_PRECISION)]
         rows += [(YUE2_FAMILY, backbone, YUE2_PRECISION_SETTING, word) for backbone in YUE2_PRECISIONS]
-        folder = {"models_dir": str(self._settings_now().models_dir)}
+        now = self._settings_now()
+        # yue2.cpp's folder too: the audio tokenizer's files are used in place from it (`package_path`).
+        folder = {"models_dir": str(now.models_dir),
+                  "yue2_models_dir": str(now.yue2_models_dir) if now.yue2_models_dir else ""}
         for family, backbone, setting, chosen in rows:
             models = mmf.for_package(family, backbone)
             offered = precisions_of(family, backbone)
