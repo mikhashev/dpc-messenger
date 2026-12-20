@@ -237,6 +237,40 @@ ACE_MUSIC_VRAM_MIB = 9523
 ACE_MUSIC_LICENCE = "ace-music-v1-flash-community"
 ACE_MUSIC_ATTRIBUTION = {"text": "ACE Music", "url": "https://acemusic.ai"}
 
+# ACE-Step 1.5 Turbo on audio.cpp (docs/models/ace_step.md; model_specs/ace_step.json: family `ace_step`, task `gen`; the
+# route is the request's `route`, `text2music`, `cover` and `repaint` here). One self-contained GGUF holds the DiT, the
+# planner LM (1.7B), the text encoder and the VAE; the file name picks the DiT (`turbo`), so no load option is sent
+# (src/models/ace_step/loader.cpp:21-29). audio.cpp's spec offers Turbo, Base and the XL variants at BF16 and Q8_0; DPC runs
+# the Turbo package, the DiT acestep.cpp runs here (`js.FROM_TEXT_DIT_MODEL`), at `bf16` (audio.cpp's own default package)
+# or `q8_0`, which audio.cpp's matrix grades "No (planner sampling can fail)" (docs/gguf.md), so it is offered and not the
+# default. Peak VRAM unmeasured at both (the Q8_0 file is 5.8 GiB, the BF16 one 9.4 GiB); the card is asked for none, as for
+# every package with no figure. Licence: MIT (docs/model_licenses.md, the `ace_step` row; ACE-Step/Ace-Step1.5). The files
+# acestep.cpp runs (separate DiT, LM, text-encoder and VAE GGUFs of another layout) cannot serve it, so this is a
+# separate download.
+ACE_STEP_MODEL_ID = "ace_step"
+ACE_STEP_FAMILY = "ace_step"
+ACE_STEP_TASK = "gen"
+ACE_STEP_NAME = "ACE-Step 1.5 Turbo"
+ACE_STEP_PRECISIONS: Dict[str, PackagePrecision] = {
+    "q8_0": PackagePrecision("q8_0", Path("ACE-Step1.5-GGUF") / "turbo" / "ace-step-1.5-turbo-q8_0.gguf", None,
+                             "unmeasured; audio.cpp grades its Q8_0 planner as one whose sampling can fail"),
+    "bf16": PackagePrecision("bf16", Path("ACE-Step1.5-GGUF") / "turbo" / "ace-step-1.5-turbo-bf16.gguf"),
+}
+ACE_STEP_DEFAULT_PRECISION = "bf16"
+ACE_STEP_PRECISION_SETTING = "audiocpp_ace_step_precision"
+ACE_STEP_PACKAGE = ACE_STEP_PRECISIONS[ACE_STEP_DEFAULT_PRECISION].package
+ACE_STEP_LICENCE = "mit"
+# The routes DPC sends (`request.route`, model_specs/ace_step.json) and the rate and channels of the source a route reads
+# (src/models/ace_step/vae_encoder.cpp and repaint.cpp: stereo 48 kHz; the engine takes a WAV and does not resample).
+ACE_STEP_ROUTE_TEXT2MUSIC = "text2music"
+ACE_STEP_ROUTE_COVER = "cover"
+ACE_STEP_ROUTE_REPAINT = "repaint"
+ACE_STEP_RATE = 48000
+ACE_STEP_CHANNELS = 2
+# audio.cpp's own defaults DPC leaves alone, so both ACE-Step engines run the same sampler where their fields agree: the
+# steps (8, the turbo cap) are sent, as acestep.cpp's are (`job_schemas.FROM_TEXT_INFERENCE_STEPS`); the sampler, the
+# shift, the guidance and the planner's sampling are the engine's own and are not sent.
+
 # SheetSage2, audio to a score (audio.cpp model_specs/sheetsage2.json: family `sheetsage2`, task `midi`, a recording in,
 # an ABC score artifact out). One package, in the original precision (`orig`): the spec offers no other and its docs
 # say Q8 is not supported, so there is no `[music]` precision setting for it and the settings table shows the word
@@ -481,6 +515,8 @@ def precisions_of(family: str, backbone: Optional[str] = None) -> Dict[str, Pack
         return MEL_BAND_ROFORMER_PRECISIONS
     if family == ACE_MUSIC_FAMILY:
         return ACE_MUSIC_PRECISIONS
+    if family == ACE_STEP_FAMILY:
+        return ACE_STEP_PRECISIONS
     if family == SHEETSAGE2_FAMILY:
         return SHEETSAGE2_PRECISIONS
     if family == QWEN3_ASR_FAMILY:
@@ -508,6 +544,8 @@ def package_name(family: str, backbone: Optional[str] = None) -> str:
         return MEL_BAND_ROFORMER_NAME
     if family == ACE_MUSIC_FAMILY:
         return ACE_MUSIC_NAME
+    if family == ACE_STEP_FAMILY:
+        return ACE_STEP_NAME
     if family == SHEETSAGE2_FAMILY:
         return SHEETSAGE2_NAME
     if family == QWEN3_ASR_FAMILY:
@@ -545,6 +583,7 @@ class AudioCppConfig:
     # `audiocpp_qwen3_asr_precision`, `audiocpp_gigaam_asr_precision`, `audiocpp_yue2_precision`, the last one for every YuE2 backbone).
     mel_band_roformer_precision: str = MEL_BAND_ROFORMER_DEFAULT_PRECISION
     ace_music_precision: str = ACE_MUSIC_DEFAULT_PRECISION
+    ace_step_precision: str = ACE_STEP_DEFAULT_PRECISION
     qwen3_asr_precision: str = QWEN3_ASR_DEFAULT_PRECISION
     gigaam_asr_precision: str = GIGAAM_ASR_DEFAULT_PRECISION
     yue2_precision: str = YUE2_DEFAULT_PRECISION
@@ -578,6 +617,8 @@ def read_config(get: Callable[[str, str, str], Any], dpc_home: Path) -> AudioCpp
                                                                  MEL_BAND_ROFORMER_DEFAULT_PRECISION),
                           ace_music_precision=_precision(s, ACE_MUSIC_PRECISION_SETTING, ACE_MUSIC_PRECISIONS,
                                                          ACE_MUSIC_DEFAULT_PRECISION),
+                          ace_step_precision=_precision(s, ACE_STEP_PRECISION_SETTING, ACE_STEP_PRECISIONS,
+                                                        ACE_STEP_DEFAULT_PRECISION),
                           qwen3_asr_precision=_precision(s, QWEN3_ASR_PRECISION_SETTING, QWEN3_ASR_PRECISIONS,
                                                          QWEN3_ASR_DEFAULT_PRECISION),
                           gigaam_asr_precision=_precision(s, GIGAAM_ASR_PRECISION_SETTING, GIGAAM_ASR_PRECISIONS,
@@ -743,6 +784,7 @@ class AudioCppServer(SupervisedEngine):
         out = dict(self._wanted)
         present = [(self.mel_band_roformer_registration(), self.mel_band_roformer_precision()),
                    (self.ace_music_registration(), self.ace_music_precision()),
+                   (self.ace_step_registration(), self.ace_step_precision()),
                    (self.sheetsage2_registration(), SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION]),
                    (self.qwen3_asr_registration(), self.qwen3_asr_precision()),
                    (self.gigaam_asr_registration(), self.gigaam_asr_precision()),
@@ -949,6 +991,10 @@ class AudioCppServer(SupervisedEngine):
         """The ACE Music precision `[music] audiocpp_ace_music_precision` chooses."""
         return ACE_MUSIC_PRECISIONS[self._settings_now().ace_music_precision]
 
+    def ace_step_precision(self) -> PackagePrecision:
+        """The ACE-Step 1.5 Turbo precision `[music] audiocpp_ace_step_precision` chooses."""
+        return ACE_STEP_PRECISIONS[self._settings_now().ace_step_precision]
+
     def qwen3_asr_precision(self) -> PackagePrecision:
         """The Qwen3-ASR 1.7B precision `[music] audiocpp_qwen3_asr_precision` chooses."""
         return QWEN3_ASR_PRECISIONS[self._settings_now().qwen3_asr_precision]
@@ -996,6 +1042,12 @@ class AudioCppServer(SupervisedEngine):
         chosen = precision or self.ace_music_precision()
         return ModelRegistration(ACE_MUSIC_MODEL_ID, self.package_path(chosen.package), ACE_MUSIC_FAMILY,
                                  ACE_MUSIC_TASK)
+
+    def ace_step_registration(self, precision: Optional[PackagePrecision] = None) -> ModelRegistration:
+        """ACE-Step 1.5 Turbo's registration at `precision` (default: the chosen one): family `ace_step`, task `gen`; the
+        route (text2music, cover or repaint) is each run's own."""
+        chosen = precision or self.ace_step_precision()
+        return ModelRegistration(ACE_STEP_MODEL_ID, self.package_path(chosen.package), ACE_STEP_FAMILY, ACE_STEP_TASK)
 
     def sheetsage2_registration(self) -> ModelRegistration:
         """SheetSage2's registration: its one package, with the encoder's attention tiled (`SHEETSAGE2_SESSION_OPTIONS`)."""
@@ -1054,6 +1106,12 @@ class AudioCppServer(SupervisedEngine):
         when it can: the server binary and the chosen ACE Music package are both here. The runner and the
         capability report both ask this."""
         return self._package_problem(lambda: self.ace_music_precision(), ACE_MUSIC_NAME)
+
+    def ace_step_problem(self) -> Optional[str]:
+        """Why ACE-Step 1.5 cannot run on audio.cpp here, without paths (the capability report reaches peers), or None
+        when it can: the server binary and the chosen ACE-Step package are both here. The one rule for every job that may
+        run there (`runs_on_audiocpp`): the runner, the door and the capability report all ask this."""
+        return self._package_problem(lambda: self.ace_step_precision(), ACE_STEP_NAME)
 
     def sheetsage2_problem(self) -> Optional[str]:
         """Why SheetSage2 cannot run here, without paths (the capability report reaches peers), or None when it can:
@@ -1158,6 +1216,8 @@ class AudioCppServer(SupervisedEngine):
             return self.mel_band_roformer_precision()
         if family == ACE_MUSIC_FAMILY:
             return self.ace_music_precision()
+        if family == ACE_STEP_FAMILY:
+            return self.ace_step_precision()
         if family == SHEETSAGE2_FAMILY:
             return SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION]
         if family == QWEN3_ASR_FAMILY:
@@ -1201,6 +1261,10 @@ class AudioCppServer(SupervisedEngine):
         rows = [(MEL_BAND_ROFORMER_FAMILY, None, MEL_BAND_ROFORMER_PRECISION_SETTING,
                  self.mel_band_roformer_precision().precision),
                 (ACE_MUSIC_FAMILY, None, ACE_MUSIC_PRECISION_SETTING, self.ace_music_precision().precision),
+                # `[music] audiocpp_ace_step_precision` chooses it, but the engine settings have no control for it yet (a
+                # row with a `setting` and an unknown family would be bound to ACE Music's choice there), so the row
+                # carries no `setting`: the table shows the chosen word without a choice.
+                (ACE_STEP_FAMILY, None, None, self.ace_step_precision().precision),
                 # One precision, so no `[music]` key (`setting` None): the table shows the word without a choice.
                 (SHEETSAGE2_FAMILY, None, None, SHEETSAGE2_PRECISION),
                 (QWEN3_ASR_FAMILY, None, QWEN3_ASR_PRECISION_SETTING, self.qwen3_asr_precision().precision),

@@ -23,7 +23,15 @@ a Recording"): `options.semantic_prefix_audio` names a WAV and needs the model's
 with `options.stop_after` `prefix` the answer is the `semantic` artifact alone, one code per 25th of a second of the WAV
 (`(7 * i + first sample) % 32768`, so a test can tell two sections apart), no audio; `options.semantic_prefix` (a JSON
 array, or its text) is forced history: it needs `semantic_max_tokens` at least as long, a `cot` off (else an `abc`),
-and the `semantic` artifact of the song starts with it. No GPU, no model is
+and the `semantic` artifact of the song starts with it.
+Under the mode `ace_step`, a run of a `gen` model of family `ace_step` answers as ACE-Step does
+(docs/models/ace_step.md, src/models/ace_step/task_route.cpp): the route is `task_route` (or `route`, or
+`options.route`; default `text2music`), `text2music` takes a `text` caption and ignores audio (a 48 kHz stereo WAV of
+`duration_sec` seconds, default 30), `cover` and `cover-nofsq` take a caption and need audio (the answer is as long as
+the source), `repaint` needs audio and a `repaint_start` and `repaint_end` inside it (as long as the source); the
+samples are the seed modulo 1000, so a test can tell the seeds apart; the source must be a 48 kHz stereo WAV as the
+engine reads it, else the run is refused (400); another route is refused as `Unsupported ACE-Step route`; the numbers
+of `repaint_start` and `repaint_end` are read as `std::to_string(float)` writes them, six decimals). No GPU, no model is
 read: a registration or a load only checks that the path exists.
 A run whose `request.audio` names a file has `_input_wav` in its recorded body: the rate and channels
 read from that file's WAV header (null when it is not a WAV).
@@ -37,7 +45,7 @@ one when unset) when `options.instruct` asks for a JSON object, else a free desc
 
 `FAKE_AUDIOCPP_MODE` (comma-separated): `exit_at_start`, `ui_management_on` (`/health` says true whatever the
 config says),
-`fail_run` (400 `invalid_request_error`), `ace_music` (above), `sheetsage2` (a run of a `midi` model of family `sheetsage2`
+`fail_run` (400 `invalid_request_error`), `ace_music` (above), `ace_step` (above), `sheetsage2` (a run of a `midi` model of family `sheetsage2`
 answers a Base64 ABC `score` artifact and an `events` one; it needs audio input), `yue2` (above), `busy_run` (503 `server_busy`), `unload_fails` (500),
 `separation` (above), `asr_by_length` (a run of an `asr` model answers `phrase <ms>` from its input's length; exactly one second answers
 `\u2026`; a `gigaam_vad` run answers five spans whatever the mode; a `rosvot` run answers `ROSVOT_NOTES` as JSON whatever the mode), `qwen_segments` and `qwen_refuses_timestamps` (a run of a `qwen3_asr` model, below), `gigaam_empty` and `gigaam_text_only` (a run of a `gigaam_asr` model answers no speech, or a text with no times), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
@@ -250,6 +258,40 @@ def main():
                              "invalid_request_error")
             seconds = float(request.get("duration_sec", 30))
             song = wav16(n=int(round(seconds * 48000)), rate=48000, channels=2, sample=int(request.get("seed", 42)) % 1000)
+            return web.json_response({"audio": base64.b64encode(song).decode("ascii"), "sample_rate": 48000,
+                                      "channels": 2, "timing": {"wall_ms": 1.0}})
+        if "ace_step" in modes and registered[model]["family"] == "ace_step":
+            if registered[model]["task"] != "gen":
+                return error(500, "ACE-Step requires the gen task", "server_error")
+            options = request.get("options") or {}
+            route = request.get("task_route") or request.get("route") or options.get("route") or "text2music"
+            if route not in ("text2music", "complete", "lego", "extract", "cover", "cover-nofsq", "repaint"):
+                return error(500, f"Unsupported ACE-Step route: {route}", "server_error")
+            if not request.get("text"):
+                return error(400, "ACE-Step requires text_input", "invalid_request_error")
+            seed = int(request.get("seed", 1234))
+            if not 0 <= seed <= 4294967295:
+                return error(400, "seed must be an unsigned 32-bit integer", "invalid_request_error")
+            if route == "text2music":
+                if audio is not None:
+                    return error(400, "this stand-in refuses source audio on text2music", "invalid_request_error")
+                frames = int(round(float(request.get("duration_sec", 30)) * 48000))
+            else:
+                if audio is None:
+                    return error(500, f"ACE-Step route {route} requires source audio", "server_error")
+                fmt = wav_format(audio)
+                if fmt != {"rate": 48000, "channels": 2}:
+                    return error(400, "ACE-Step reads a 48 kHz stereo WAV", "invalid_request_error")
+                frames = wav_frames(audio)
+                if frames is None:
+                    return error(400, "this stand-in reads a canonical 44-byte-header WAV", "invalid_request_error")
+                if route == "repaint":
+                    start, end = request.get("repaint_start"), request.get("repaint_end")
+                    if start is None or end is None:
+                        return error(500, "ACE-Step repaint requires repainting_start and repainting_end", "server_error")
+                    if not (0 <= float(start) < float(end) <= frames / 48000 + 1.0):
+                        return error(500, "ACE-Step repaint span is invalid", "server_error")
+            song = wav16(n=frames, rate=48000, channels=2, sample=seed % 1000)
             return web.json_response({"audio": base64.b64encode(song).decode("ascii"), "sample_rate": 48000,
                                       "channels": 2, "timing": {"wall_ms": 1.0}})
         if "sheetsage2" in modes and registered[model]["family"] == "sheetsage2":

@@ -275,6 +275,20 @@ ACE_MUSIC_FILES: Dict[str, PinnedFile] = {
                       "b6cc18103fd0ab6292abfed3390697f4767b4ee9f6d897f8ad54a9d85cccfb92", "f16"),
 }
 
+# ACE-Step 1.5 Turbo (audio.cpp model_specs/ace_step.json, `ace_step_turbo_q8_0` and `ace_step_turbo_bf16`: one self-contained
+# GGUF each, DiT + planner LM + text encoder + VAE), in audio.cpp's own repository at the commit above. Size and sha256 are
+# the `lfs` fields of Hugging Face's tree listing of that commit (`/api/models/audio-cpp/audio.cpp-gguf/tree/<commit>/
+# ACE-Step1.5-GGUF?recursive=true`), read 2026-12-20; neither file was downloaded for this pin. The Base and XL packages
+# are not pinned: DPC runs the Turbo DiT (8 steps), as acestep.cpp does.
+ACE_STEP_FILES: Dict[str, PinnedFile] = {
+    "q8_0": PinnedFile(AUDIOCPP_GGUF_REPO, AUDIOCPP_GGUF_REVISION, "ACE-Step1.5-GGUF/turbo/ace-step-1.5-turbo-q8_0.gguf",
+                       "ACE-Step1.5-GGUF/turbo/ace-step-1.5-turbo-q8_0.gguf", 6185468096,
+                       "1f0015f81c10a1182531e6207c7aeaa060b8cad3470a2f88daa3cb74ed636e63", "q8_0"),
+    "bf16": PinnedFile(AUDIOCPP_GGUF_REPO, AUDIOCPP_GGUF_REVISION, "ACE-Step1.5-GGUF/turbo/ace-step-1.5-turbo-bf16.gguf",
+                       "ACE-Step1.5-GGUF/turbo/ace-step-1.5-turbo-bf16.gguf", 10090406336,
+                       "7aa8cc911bb7e47647bba619cf25afc22a42e35c568a102cd9a3b28a54b94013", "bf16"),
+}
+
 # SheetSage2's one package (audio.cpp model_specs/sheetsage2.json), read 2026-12-19; no other precision exists.
 SHEETSAGE2_REPO = "audio-cpp/SheetSage2-GGUF"
 SHEETSAGE2_REVISION = "4e88814450385334524e50df43724af583f74206"
@@ -852,6 +866,7 @@ class AudioCppPackageSet(MusicModelSet):
             return {"models_dir": str(config.models_dir), "precision": next(iter(self.PRECISIONS))}
         precision = {"mel_band_roformer": config.mel_band_roformer_precision,
                      "ace_music": config.ace_music_precision,
+                     "ace_step": config.ace_step_precision,
                      "qwen3_asr": config.qwen3_asr_precision,
                      "gigaam_asr": config.gigaam_asr_precision}.get(self.FAMILY, config.yue2_precision)
         return {"models_dir": str(config.models_dir), "precision": precision}
@@ -906,6 +921,20 @@ AUDIOCPP_ACE_MUSIC_MODELS = AudioCppPackageSet(
                       "USD 500,000, then a separate licence is needed, and a service whose main purpose is "
                       "generating music for others always needs one; no training other models on it or its "
                       "output")},
+)
+
+AUDIOCPP_ACE_STEP_MODELS = AudioCppPackageSet(
+    engine="ace_step",
+    family="ace_step",
+    setting="audiocpp_ace_step_precision",
+    default_precision="bf16",
+    precisions=ACE_STEP_FILES,
+    download_name="audiocpp-ace-step-models",
+    purpose="Making songs, covers and region edits with ACE-Step 1.5 Turbo on audio.cpp instead of acestep.cpp",
+    consequence="ACE-Step 1.5 keeps running on acestep.cpp until its audio.cpp package is downloaded.",
+    licence={"key": "mit",
+             "url": f"https://huggingface.co/{AUDIOCPP_GGUF_REPO}/blob/{AUDIOCPP_GGUF_REVISION}/README.md",
+             "note": "MIT (the original weights, ACE-Step/Ace-Step1.5): commercial use allowed"},
 )
 
 _RS_FTW_NOTE = ("CC BY-NC-SA 4.0 (goldhub's finetune of YuE2 3B): non-commercial use only; what is shared from it "
@@ -1089,6 +1118,7 @@ SETS: Dict[str, MusicModelSet] = {
     "vocal_separator": VOCAL_SEPARATOR_MODELS,
     "mel_band_roformer": AUDIOCPP_MEL_BAND_ROFORMER_MODELS,
     "acemusic": AUDIOCPP_ACE_MUSIC_MODELS,
+    "ace_step": AUDIOCPP_ACE_STEP_MODELS,
     "sheetsage2": AUDIOCPP_SHEETSAGE2_MODELS,
     "qwen3_asr": AUDIOCPP_QWEN3_ASR_MODELS,
     "gigaam_asr": AUDIOCPP_GIGAAM_ASR_MODELS,
@@ -1106,6 +1136,7 @@ SETS: Dict[str, MusicModelSet] = {
 AUDIOCPP_PACKAGE_SETS: Dict[str, AudioCppPackageSet] = {
     "mel_band_roformer": AUDIOCPP_MEL_BAND_ROFORMER_MODELS,
     "acemusic": AUDIOCPP_ACE_MUSIC_MODELS,
+    "ace_step": AUDIOCPP_ACE_STEP_MODELS,
     "sheetsage2": AUDIOCPP_SHEETSAGE2_MODELS,
     "qwen3_asr": AUDIOCPP_QWEN3_ASR_MODELS,
     "gigaam_asr": AUDIOCPP_GIGAAM_ASR_MODELS,

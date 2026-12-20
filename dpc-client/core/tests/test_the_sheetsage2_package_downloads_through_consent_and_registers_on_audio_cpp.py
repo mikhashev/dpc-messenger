@@ -108,7 +108,7 @@ class TestThePackagesTable:
         assert rows[("ace_music", None)] == "audiocpp_ace_music_precision"
         assert rows[("yue2", "stock")] == "audiocpp_yue2_precision"
         assert [r["family"] for r in engine.packages() if r["setting"] is None] == [
-            "sheetsage2", "gigaam_vad", "rosvot", "whisper_large_v3_turbo", "yue2_audio_tokenizer",
+            "ace_step", "sheetsage2", "gigaam_vad", "rosvot", "whisper_large_v3_turbo", "yue2_audio_tokenizer",
             "music_flamingo_2601"]
 
     def test_without_the_file_it_is_missing_and_with_it_present(self, tmp_path):
