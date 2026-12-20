@@ -1728,6 +1728,20 @@ class MusicCommandsMixin:
                 f"(loaded: {', '.join(sorted(providers)) or 'none'}); use auto, none or audiocpp.",
                 field="describe_alias")
 
+    def _music_describe_shadowed_alias(self, word: Any) -> Optional[str]:
+        """The loaded provider alias that the reserved describer word `audiocpp` hides, or None: `describe_alias`
+        `audiocpp` means Music Flamingo on audio.cpp, never a provider alias of that name, so such an alias is not
+        used as the describer whatever its provider is. `word` is the setting's text."""
+        if not isinstance(word, str) or word.strip().lower() != mp_describe.AUDIOCPP_ALIAS:
+            return None
+        return next((name for name in self._music_settings_describe_providers()
+                     if isinstance(name, str) and name.lower() == mp_describe.AUDIOCPP_ALIAS), None)
+
+    @staticmethod
+    def _music_describe_shadow_note(alias: str) -> str:
+        return (f"the provider alias {alias!r} is not the describer: the word {mp_describe.AUDIOCPP_ALIAS} is reserved "
+                "for Music Flamingo on audio.cpp; rename the alias to use it")
+
     def _music_settings_check_instrumental_adapter(self, config: Mapping[str, Any]) -> None:
         """Refuse a `yue2_instrumental_adapter` the adapters folders do not hold. The reader
         takes any name — an absent one means the engine's `missing` state and Instrumental
@@ -1800,6 +1814,7 @@ class MusicCommandsMixin:
                 raise MusicJobError("invalid_params", f"unknown [music] key(s): {', '.join(sorted(unknown))}",
                                     field="config")
             self._music_settings_check_describe_alias(config)
+            shadowed = self._music_describe_shadowed_alias(config.get("describe_alias"))
             await asyncio.to_thread(self._music_settings_check_instrumental_adapter, config)
             try:
                 await asyncio.to_thread(
@@ -1809,8 +1824,11 @@ class MusicCommandsMixin:
                 raise MusicJobError("invalid_params", str(exc), field="config") from exc
             if self._vocal_separator_instance is not None and not self._vocal_separator_instance.alive():
                 self._vocal_separator_instance.reload_config()
-            return {"status": "ok", "message": "Music settings saved.",
-                    **await asyncio.to_thread(getter)}
+            warnings = [self._music_describe_shadow_note(shadowed)] if shadowed else []
+            for warning in warnings:
+                logger.warning("music: describe_alias %s saved, but %s", mp_describe.AUDIOCPP_ALIAS, warning)
+            return {"status": "ok", "message": " ".join(["Music settings saved."] + [f"Warning: {w}." for w in warnings]),
+                    **({"warnings": warnings} if warnings else {}), **await asyncio.to_thread(getter)}
         except Exception as exc:
             return _error(exc)
 
@@ -2055,7 +2073,9 @@ class MusicCommandsMixin:
 
     def _music_describe_audiocpp_refuse(self, engine: Any, problem: str) -> None:
         """Keep a run's refusal of the package (`problem`) until the file changes, so the next choice and the report say
-        it instead of asking the same hash again."""
+        it instead of asking the same hash again. No audio.cpp (None) has no package file to remember."""
+        if engine is None:
+            return
         try:
             stat = engine.package_path(ac.MUSIC_FLAMINGO_PRECISIONS[ac.MUSIC_FLAMINGO_PRECISION].package).stat()
         except OSError:
@@ -2088,13 +2108,15 @@ class MusicCommandsMixin:
         said = ("describes the source (genre, tags, instruments, vocals, tempo, key, time signature, mood); it never "
                 "ranks a take")
         alias, reason = self._music_describe_alias()
+        shadowed = self._music_describe_shadowed_alias(self._music_config_value("describe_alias", "auto"))
+        shadow = f"; {self._music_describe_shadow_note(shadowed)}" if shadowed else ""
         if alias == mp_describe.AUDIOCPP_ALIAS:
             return {"status": "supported", "alias": None, "runs_on": js.RUNS_ON_AUDIOCPP,
-                    "reason": f"{ac.MUSIC_FLAMINGO_NAME} on audio.cpp {said}"}
+                    "reason": f"{ac.MUSIC_FLAMINGO_NAME} on audio.cpp {said}{shadow}"}
         try:
             _provider, alias = self._music_describer()
         except mp_describe.DescribeError as exc:
-            return {"status": "unsupported", "alias": None, "runs_on": None, "reason": exc.message}
+            return {"status": "unsupported", "alias": None, "runs_on": None, "reason": exc.message + shadow}
         note = reason.split("; ", 1)[1] if self._music_describe_is_auto() and "; " in reason else ""
         return {"status": "supported", "alias": alias, "runs_on": js.RUNS_ON_LLAMA_SERVER,
                 "reason": f"{alias} {said}" + (f"; {note}" if note else "")}
@@ -2193,10 +2215,30 @@ class MusicCommandsMixin:
             return result
 
         describer = mp_describe.AudioCppDescriber(ask, model=ac.MUSIC_FLAMINGO_PACKAGE.stem)
+        mine: Any = None   # this call's own use of the lease, once it is open
+
+        async def stop_before_the_use_ends() -> None:
+            # Inside the use, as `AudioCppTranscriber` stops inside its own: a contender waiting in the lease line
+            # is granted the card the moment the use ends, and must not find a server still running our abandoned
+            # request. The grant stays (`keep_the_card`) until `release_when_empty` below returns it with the stop.
+            if holder is not None and holder is not engine.card_lease and engine.alive():
+                # Beside a job on another engine: the card goes back to that job, not to a warm audio.cpp.
+                try:
+                    await engine.stop(stop_why, keep_the_card=True)
+                except Exception:
+                    logger.warning("music: stopping audio.cpp after %s failed", purpose, exc_info=True)
+            elif (stop_why == ac.CANCEL_STOP and on_the_server and engine.alive()
+                  and not any(use is not own_use and use is not mine for use in uses)):
+                try:
+                    await engine.stop(stop_why, keep_the_card=True)
+                except Exception:
+                    logger.warning("music: stopping audio.cpp after an abandoned %s failed", purpose, exc_info=True)
+
         try:
-            try:
-                # The lease names a size only when it was measured (ADR-052 L11); Music Flamingo's is not.
-                async with engine.in_use(purpose, vram_mib=precision.vram_mib):
+            # The lease names a size only when it was measured (ADR-052 L11); Music Flamingo's is not.
+            async with engine.in_use(purpose, vram_mib=precision.vram_mib):
+                mine = uses[-1] if uses else None
+                try:
                     if holder is not None:
                         await engine.start(models=[registration])   # the job's engine is stopped: waiting for it is waiting on itself
                     else:
@@ -2205,31 +2247,18 @@ class MusicCommandsMixin:
                     doc = await mp_describe.describe_audio(
                         describer, mp_describe.AUDIOCPP_ALIAS, Path(path), source_s=source_s,
                         content_hash=content_hash, work_dir=work_dir)
-            except asyncio.CancelledError:
-                stop_why = ac.CANCEL_STOP   # a cancel's run is still on the server: stop without waiting for the unload
-                raise
+                except asyncio.CancelledError:
+                    stop_why = ac.CANCEL_STOP   # a cancel's run is still on the server: stop without waiting for the unload
+                    raise
+                finally:
+                    await stop_before_the_use_ends()
         except MusicEngineError as exc:
             raise mp_describe.DescribeError("failed", f"audio.cpp: {exc.message}") from exc
         finally:
-            try:
-                if holder is not None and holder is not engine.card_lease and engine.alive():
-                    # Beside a job on another engine: the card goes back to that job, not to a warm audio.cpp.
-                    try:
-                        await engine.stop(stop_why)
-                    except Exception:
-                        logger.warning("music: stopping audio.cpp after %s failed", purpose, exc_info=True)
-                elif (stop_why == ac.CANCEL_STOP and on_the_server and engine.alive()
-                      and not any(use is not own_use for use in uses)):
-                    try:
-                        await engine.stop(stop_why, keep_the_card=own_use is not None and own_use in uses)
-                    except Exception:
-                        logger.warning("music: stopping audio.cpp after an abandoned %s failed", purpose,
-                                       exc_info=True)
-            finally:
-                # A grant this call opened that brought no server up goes back; a running server keeps it for the
-                # idle stop, and the job's own open use keeps its grant.
-                engine.card_lease.release_when_empty("music: audio.cpp's run ended with no engine running",
-                                                     holds=engine.alive)
+            # A grant this call opened that brought no server up goes back; a running server keeps it for the idle
+            # stop, and the job's own open use keeps its grant.
+            engine.card_lease.release_when_empty("music: audio.cpp's run ended with no engine running",
+                                                 holds=engine.alive)
         return doc
 
     async def _music_describe_for_job(self, path: Path, content_hash: Optional[str], source_s: float,
