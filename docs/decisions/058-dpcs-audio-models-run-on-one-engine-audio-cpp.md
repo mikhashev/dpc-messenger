@@ -277,8 +277,28 @@ sampling and the sampler are each engine's own. The package is one self-containe
 default) and Q8_0 (6.19 GB; audio.cpp's own matrix grades its Q8_0 planner "sampling can fail") by commit, sha256 and size
 from the Hugging Face listing of the pinned commit, `[music] audiocpp_ace_step_precision`, download
 `audiocpp-ace-step-models`; acestep.cpp's four GGUFs are another layout and cannot serve it. audio.cpp returns no audio
-codes, so these takes have no genome id. Not done: a live A/B of the two engines on one seed and region, and a control for
-the precision in the engine settings.
+codes, so these takes have no genome id. Not done: a live A/B of the two engines on one seed and region. Review of
+2026-12-20 (Anti and Zcode, team chat 1013-1015): the report's per-job map is `engines.acestep.runs_on_by_job`, and every
+`runs_on*` value is one of `audio.cpp`, `llama-server`, `acestep.cpp`, `yue2.cpp` (`job_schemas.RUNS_ON_ENGINES`); the
+package key is `ace_step` (audio.cpp's family) and never `acestep` (DPC's key for acestep.cpp, whose download it would
+capture); the engine settings have a control for `audiocpp_ace_step_precision`; same style on `acestep` and a song from a
+track's lyrics are refused while acestep.cpp is missing, and a peer's ACE-Step step needs acestep.cpp itself.
+
+Music Flamingo 2601 (the describer, built, not run live): Describe source and same style listen with audio.cpp's
+`audio_flamingo` package (`audio-cpp/Audio-Flamingo-GGUF`, Q8_0, the NVIDIA OneWay Noncommercial License, listed as
+non-commercial) when `[music] describe_alias` is `auto` (the default) and the server and the package are here and usable
+(owner's call, team chat 1010), else the llama-server alias `music_flamingo`, with `features.describe.reason` saying why
+audio.cpp was not used; `audiocpp` is the strict value, audio.cpp or no describer with the reason (owner's call, team chat
+1017); any other word names an alias. On audio.cpp the report's `alias` is null and `runs_on` is `audio.cpp`. A package
+that the run finds not to be the pinned file sends `auto` to the alias, once, with a WARNING, and the report keeps the reason
+until the file changes. YuE2 same style takes a `backbone` as a cover does (`check_params`, the Create form).
+
+The server has an API key (Mike's call, team chat 634; the fork branch `feat/server-api-key`, README "API key"): every
+`audiocpp_server` DPC starts, the music server and each Whisper server, gets a fresh `secrets.token_urlsafe(32)` at every
+start, written as `api_key` in the config file DPC writes (never on the command line), sent as `Authorization: Bearer` by
+every call; one `GET /v1/models` without it after the start must answer 401, and a 200 (an older build that ignores the
+field) logs one WARNING and the start goes on. The status says `server_args.api_key_enforced`. This is DPC's side of
+THE-AUDIO-CPP-SERVER-ANSWERS-ANY-LOCAL-REQUEST-WITHOUT-A-KEY; a build without the fork's change stays as before.
 
 Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
 (this ADR), DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,
