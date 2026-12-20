@@ -1195,6 +1195,12 @@ class MusicJobRunner:
                 while True:
                     fell: Optional[_FallBack] = None
                     key = js.engine_of(job["params"])
+                    if key == js.ENGINE_ACESTEP and await self.acestep_runs_on_audiocpp(job):
+                        # A job that fell back to ACE-Step (from YuE2 with no adapter room) is decided again for the
+                        # engine it now names: audio.cpp's server runs it as for a job that began here, the job
+                        # already `running` (`started`), so `start_job` is not called twice.
+                        await self._run_ace_music(job, ace_step=True, started=started)
+                        return
                     engine = self.engines.find(key)
                     if engine is None:
                         logger.error("music: job %s names engine %s, which this DPC has not set up", job_id, key)
@@ -1639,28 +1645,30 @@ class MusicJobRunner:
 
     # -- ACE Music on audio.cpp: one /v1/tasks/run per variant -------------------------------------
 
-    async def _run_ace_music(self, job: dict, *, ace_step: bool = False) -> None:
+    async def _run_ace_music(self, job: dict, *, ace_step: bool = False, started: bool = False) -> None:
         """A `generate_from_text` job on ACE Music, or with `ace_step` on ACE-Step 1.5 (both on the audio.cpp server;
         module docstring): the checks and the payloads before the card, then one use of audio.cpp's lease for the whole
-        job, as `run_job` holds a song engine's."""
+        job, as `run_job` holds a song engine's. `started`: the job is already `running` (it fell back here from YuE2),
+        so it is failed, not refused, and `start_job` is not called again."""
         job_id = job["id"]
+        problem_ends = self._fail if started else self._refuse
         engine = self.engines.find(ac.KEY)
         name = ac.ACE_STEP_NAME if ace_step else ac.ACE_MUSIC_NAME
         ask = getattr(engine, "ace_step_problem" if ace_step else "ace_music_problem", None)
         if engine is None or not callable(ask):
-            await self._refuse(job_id, f"audio.cpp is not set up in this DPC; {name} runs on it")
+            await problem_ends(job_id, f"audio.cpp is not set up in this DPC; {name} runs on it")
             return
         # The precision is read once, here: the card's estimate, the registration and the record all name it,
         # whatever the setting says by the time the card comes.
         chosen = engine.ace_step_precision if ace_step else engine.ace_music_precision
         problem, precision = await asyncio.to_thread(lambda: (ask(), chosen()))
         if problem:
-            await self._refuse(job_id, problem)
+            await problem_ends(job_id, problem)
             return
         try:
             seed = await self._ace_music_payloads(job, build_ace_step_body if ace_step else build_ace_music_body)
         except MusicJobError as exc:
-            await self._refuse(job_id, exc.message)
+            await problem_ends(job_id, exc.message)
             return
         shown = _CardWait(self, job_id, engine.card_lease)
         try:
@@ -1670,7 +1678,7 @@ class MusicJobRunner:
                                          vram_mib=precision.vram_mib):
                     await shown.settled()
                     await self._run_on_the_card(job_id, job, js.ENGINE_ACESTEP if ace_step else js.ENGINE_ACEMUSIC,
-                                                engine, b"", seed, precision=precision)
+                                                engine, b"", seed, started=started, precision=precision)
                     await self._align_in_the_jobs_use(job_id, engine)
             except _Cancelled:
                 await shown.settled()
@@ -1774,7 +1782,10 @@ class MusicJobRunner:
         """Await an audio.cpp call while reading the person's cancel every `engine_poll_s`. A cancel drops the
         request and stops the server at once (`cancelled`, Mike's call, 2026-12-17): it has no cancel for a run,
         and would finish the dropped one with the model on the card. The next job starts it again. A stop that
-        fails is logged; the cancel goes on."""
+        fails is logged; the cancel goes on. The same stop ends a request that gave up waiting (`ac._timed_out`:
+        the run goes on at the server with the card), and a cancel of this task itself (`CancelledError`) when its
+        request had gone out (`request_in_flight`): a cancel that came in the conversion left nothing there. The job's
+        own grant of the card stays with its use, which gives it back (`keep_the_card`)."""
         run = asyncio.ensure_future(call)
         try:
             while not run.done():
@@ -1783,16 +1794,27 @@ class MusicJobRunner:
                     await self._check(job_id)
         except BaseException as exc:
             dropped = not run.done()
+            reached = bool(getattr(engine, "request_in_flight", False))   # read before the cancel below clears it
             run.cancel()
             with contextlib.suppress(BaseException):
                 await run
-            if dropped and isinstance(exc, Exception):
-                try:
-                    await engine.stop(ac.CANCEL_STOP)
-                except Exception:
-                    logger.warning("music: job %s: stopping audio.cpp after the cancel failed", job_id, exc_info=True)
+            if dropped and (isinstance(exc, Exception) or reached):
+                await self._stop_after_abandoned_run(job_id, engine, "the cancel")
             raise
-        return run.result()
+        try:
+            return run.result()
+        except MusicEngineError as exc:
+            if ac._timed_out(exc):
+                await self._stop_after_abandoned_run(job_id, engine, "the request's timeout")
+            raise
+
+    async def _stop_after_abandoned_run(self, job_id: str, engine: Any, after: str) -> None:
+        """Stop audio.cpp without the unload (`ac.CANCEL_STOP`), keeping the job's own grant of the card; a failure
+        is logged."""
+        try:
+            await engine.stop(ac.CANCEL_STOP, keep_the_card=True)
+        except Exception:
+            logger.warning("music: job %s: stopping audio.cpp after %s failed", job_id, after, exc_info=True)
 
     async def _produce_ace_music(self, job_id: str, params: Mapping[str, Any], seed: int, engine: Any,
                                  precision: Optional[Any] = None, *, ace_step: bool = False,

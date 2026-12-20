@@ -776,6 +776,9 @@ class AudioCppServer(SupervisedEngine):
         super().__init__(*a, **kw)
         # Model ids the server holds now, by package file name (no paths), and what the running child registered.
         self._loaded: Dict[str, str] = {}
+        # `/v1/tasks/run` requests that have gone out and are not answered (`run_task`): a cancel in that window
+        # leaves a run on the server (`request_in_flight`).
+        self._runs_in_flight = 0
         self._registered: Dict[str, ModelRegistration] = {}
         # What the start under way was asked to register (`start`).
         self._wanted: Dict[str, ModelRegistration] = {}
@@ -1559,6 +1562,12 @@ class AudioCppServer(SupervisedEngine):
         shutil.rmtree(path, ignore_errors=True)
         self._inputs_in_use.discard(path)
 
+    @property
+    def request_in_flight(self) -> bool:
+        """Whether a `run_task` request has gone out and is not answered: a caller cancelled now leaves a run on the
+        server, which has no cancel (the runner's `_engine_call` stops it)."""
+        return self._runs_in_flight > 0
+
     async def run_task(self, model_id: str, request: Mapping[str, Any], *, source: Optional[Path] = None,
                        rate: Optional[int] = None, channels: int = 1, dest: Optional[Path] = None,
                        named_dir: Optional[Path] = None, busy_timeout_ms: Optional[int] = None,
@@ -1594,9 +1603,13 @@ class AudioCppServer(SupervisedEngine):
             # (only it, under `max_loaded_models` 1): the status says so before the answer comes.
             reg = self._registered.get(model_id)
             self._loaded = {model_id: reg.path.name if reg is not None else model_id}
-            if on_sent is not None:
-                on_sent()
-            result = await self._post_json("/v1/tasks/run", body, limit)
+            self._runs_in_flight += 1
+            try:
+                if on_sent is not None:
+                    on_sent()
+                result = await self._post_json("/v1/tasks/run", body, limit)
+            finally:
+                self._runs_in_flight -= 1
         finally:
             if temp is not None:
                 self._inputs_in_use.discard(temp)
