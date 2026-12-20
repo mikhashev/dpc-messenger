@@ -47,7 +47,8 @@ stays resident until the server exits otherwise). Model weights keep their own l
    there are three:
    - **YuE2 same style** needs the source's section turned into semantic tokens; audio.cpp's
      YuE2 continues from `semantic_prefix` but has no audio-to-token route. Same style stays on
-     yue2.cpp until it has (AUDIO-CPP-YUE2-CANNOT-TURN-AUDIO-INTO-SEMANTIC-TOKENS-SO-SAME-STYLE-CANNOT-MOVE).
+     yue2.cpp until it has (AUDIO-CPP-YUE2-CANNOT-TURN-AUDIO-INTO-SEMANTIC-TOKENS-SO-SAME-STYLE-CANNOT-MOVE;
+     DPC's own build has it since 2026-12-17 and the fourth YuE2 slice of Implementation Status uses it).
    - **Whisper language**: audio.cpp's Whisper (the crisperwhisper family) does not detect the
      language and defaults to English, so Russian speech comes back translated. Speech to text
      stays on transformers Whisper (which reports the language since 14051fb7) until it does
@@ -244,6 +245,23 @@ in the form: a cover is supported when audio.cpp has the server, SheetSage2 and 
 adapter), or when it is `stock` and yue2.cpp can transcribe; the refusal names what is missing, without a path. An
 RS-FTW cover therefore needs SheetSage2. The lease's figure is the larger of the two models' only when both are
 measured, else unknown.
+
+YuE2, fourth slice (CC, 2026-12-20; the cards YUE2-RUNS-ON-YUE2-CPP-WHERE-AUDIO-CPP-COULD-RUN-ALL-BUT-SAME-STYLE and
+AUDIO-CPP-YUE2-CANNOT-TURN-AUDIO-INTO-SEMANTIC-TOKENS-SO-SAME-STYLE-CANNOT-MOVE, whose route is DPC's own build,
+`feat/yue2-audio-to-semantic`): a same-style song runs on audio.cpp. audio.cpp normalises the codes over the whole file
+it is given, so DPC cuts the section into its own WAV (`similar.write_section`), has the YuE2 session tokenize it
+alone (`stop_after` `prefix`, `semantic_prefix_audio`; the codes come back as the `semantic` artifact and are kept as
+the job's payload `tokenize.result.json` and by the section's sha256), and sends each variant with the codes as
+`options.semantic_prefix`, the cot off and `guidance_scale` 2.0 (yue2.cpp's `cfg_scale`); the floor and the cap count
+the forced frames, as audio.cpp counts the whole stream. The tokenizer is its own package, pinned from the repository
+yue2.cpp already pins (`Serveurperso/YuE2-GGUF` at `e630f2b8`): the head `yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf`
+and the MERT file it reads, in one folder, CC BY-NC 4.0, download `audiocpp-yue2-audio-tokenizer-models`; the session
+names both by absolute path, which only a same-style job's registration does. One rule decides at the door, in the report
+(`features.same_style.same_style_by_backbone`) and in the runner: a stock song runs on audio.cpp when the 3B package and
+the tokenizer are here, an RS-FTW song only there, `rs-tw` on yue2.cpp; the refusal names what is missing. The lease's
+figure is unknown until the tokenizer's peak is measured. Not measured: a live run (the session that wrote this had no
+GPU). Still on yue2.cpp: the adapters (audio.cpp takes one AR and one NAR adapter per session, and the 3B adapters need
+their layers remapped for RS-FTW's 38) and another node's call.
 
 Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
 (this ADR), DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,

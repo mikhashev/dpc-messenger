@@ -82,6 +82,10 @@
   let coverRunsOn = $derived(form.mode === 'cover' && form.engine === 'yue2'
     ? runsOnText(caps, form.backbone, null, null, caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === form.backbone) ?? null, false, 'cover')
     : '');
+  // The line under a same-style song's engine: audio.cpp when the 3B package and its audio tokenizer are here, else why it is yue2.cpp.
+  let sameStyleRunsOn = $derived(yue2Same
+    ? runsOnText(caps, 'stock', null, null, caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === 'stock') ?? null, false, 'same_style')
+    : '');
   let describer = $derived(describerOf(caps));
   let selection = $derived(sectionFromRegion(region));
   let describing = $state(false);
@@ -243,6 +247,7 @@
       {/if}
     </div>
     {#if yue2Same}
+      {#if sameStyleRunsOn}<p class="muted tiny" data-runs-on>{sameStyleRunsOn}</p>{/if}
       <p class="muted tiny">{YUE2_SAME_STYLE_NOTE}</p>
       <label class="words-first" title={SECTION_WORDS_FIRST_NOTE}>
         <input type="checkbox" bind:checked={form.sectionWordsFirst} />

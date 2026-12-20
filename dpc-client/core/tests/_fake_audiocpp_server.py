@@ -17,7 +17,13 @@ run of a `gen` model of family `yue2` answers as YuE2 does (docs/models/yue2.md)
 with audio input, else one `audio`, a 48 kHz stereo WAV as long as `options.semantic_max_tokens` codes at 25 a second
 (default 30 s) whose samples are the seed modulo 1000, a `score` artifact (ABC) and, with `export_semantic`, a
 `semantic` artifact (a JSON array of that many codes, `truncated` "true"); an artifact's payload is Base64, as the real
-server sends it). No GPU, no model is
+server sends it). Under the same mode the run answers the audio tokenizer's route (docs/models/yue2.md, "Continuing From
+a Recording"): `options.semantic_prefix_audio` names a WAV and needs the model's session options
+`yue2.audio_tokenizer_gguf` and `yue2.mert_gguf` (500 without them, or when either names a file that is not there);
+with `options.stop_after` `prefix` the answer is the `semantic` artifact alone, one code per 25th of a second of the WAV
+(`(7 * i + first sample) % 32768`, so a test can tell two sections apart), no audio; `options.semantic_prefix` (a JSON
+array, or its text) is forced history: it needs `semantic_max_tokens` at least as long, a `cot` off (else an `abc`),
+and the `semantic` artifact of the song starts with it. No GPU, no model is
 read: a registration or a load only checks that the path exists.
 A run whose `request.audio` names a file has `_input_wav` in its recorded body: the rate and channels
 read from that file's WAV header (null when it is not a WAV).
@@ -166,7 +172,7 @@ def main():
         sys.exit(1)
     eager = []
     for item in models:
-        registered[item["id"]] = {k: item.get(k) for k in ("path", "family", "task", "mode")}
+        registered[item["id"]] = {k: item.get(k) for k in ("path", "family", "task", "mode", "session_options")}
         if not item.get("lazy", config.get("lazy_load", False)):
             if not os.path.exists(item.get("path") or ""):
                 log(f"model path does not exist: {item.get('path')}")
@@ -259,7 +265,47 @@ def main():
                 return error(500, "Yue2 requires non-empty style", "server_error")
             if audio is not None:
                 return error(500, "Yue2 does not consume audio_input", "server_error")
+            prefix = options.get("semantic_prefix")
+            if isinstance(prefix, str) and prefix.strip():
+                try:
+                    prefix = json.loads(prefix)
+                except ValueError:
+                    return error(500, "Yue2 semantic_prefix must be a JSON array", "server_error")
+            prefix = prefix if isinstance(prefix, list) else []
+            listened = options.get("semantic_prefix_audio")
+            if listened and not prefix:
+                session = registered[model].get("session_options") or {}
+                head, mert = session.get("yue2.audio_tokenizer_gguf"), session.get("yue2.mert_gguf")
+                if not head:
+                    return error(500, "Yue2 semantic_prefix_audio requires the yue2.audio_tokenizer_gguf session option",
+                                 "server_error")
+                if not os.path.isfile(head) or not (mert and os.path.isfile(mert)):
+                    return error(500, "yue2.mert_gguf is unset or does not exist", "server_error")
+                if not os.path.isfile(listened):
+                    return error(500, f"Yue2 semantic_prefix_audio does not exist: {listened}", "server_error")
+                fmt, count = wav_format(listened), wav_frames(listened)
+                if fmt is None or count is None or count < fmt["rate"]:
+                    return error(500, "Yue2 semantic_prefix_audio is shorter than one second", "server_error")
+                with open(listened, "rb") as f:
+                    f.seek(44)
+                    first = f.read(2).hex()
+                prefix = [(7 * i + int(first or "0", 16)) % 32768 for i in range(round(count / fmt["rate"] * 25))]
+                if options.get("stop_after") == "prefix":
+                    return web.json_response({"artifacts": [
+                        {"id": "semantic", "kind": "custom", "payload": base64.b64encode(json.dumps(prefix).encode()).decode("ascii"),
+                         "meta": {"mime": "application/vnd.yue2.semantic+json", "frames": str(len(prefix)),
+                                  "truncated": "false"}}],
+                        "timing": {"wall_ms": 1.0}})
+            if options.get("stop_after") == "prefix":
+                return error(500, "Yue2 stop_after=prefix requires semantic_prefix_audio", "server_error")
             frames = int(options.get("semantic_max_tokens", 750))
+            if prefix:
+                if frames < len(prefix):
+                    return error(500, "Yue2 semantic prefix is longer than semantic_max_tokens", "server_error")
+                if int(options.get("semantic_min_tokens", 0)) > frames:
+                    return error(500, "Yue2 semantic_max_tokens must be at least semantic_min_tokens", "server_error")
+                if options.get("cot", "full") != "off" and not options.get("abc"):
+                    return error(500, "Yue2 semantic prefix requires abc or abc_file unless cot=off", "server_error")
             seed = int(request.get("seed", 1234))
             song = wav16(n=frames * 48000 // 25, rate=48000, channels=2, sample=seed % 1000)
             def b64(text):
@@ -267,7 +313,7 @@ def main():
             artifacts = [{"id": "score", "kind": "custom", "payload": b64(f"X:1\nT:{seed}\nK:C\nCDEF|"),
                           "meta": {"mime": "text/vnd.abc", "format": "abc", "truncated": "false"}}]
             if options.get("export_semantic") in (True, "true"):
-                codes = [(seed + i) % 32768 for i in range(frames)]
+                codes = [int(c) for c in prefix] + [(seed + i) % 32768 for i in range(len(prefix), frames)]
                 artifacts.append({"id": "semantic", "kind": "custom", "payload": b64(json.dumps(codes)),
                                   "meta": {"mime": "application/vnd.yue2.semantic+json", "frames": str(frames),
                                            "truncated": "true"}})

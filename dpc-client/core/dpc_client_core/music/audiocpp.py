@@ -8,8 +8,9 @@ separation (`separate_vocals`) runs on it when the Mel-Band RoFormer package is 
 (`vocal_separation_problem`; the runner falls back to the Python venv otherwise), the `acemusic` song
 engine, ACE Music V1 Flash, when its package is (`ace_music_problem`), and YuE2 from text and from lyrics with
 an RS-FTW 4.6B backbone (`yue2_problem`, one package per backbone), and with the 3B backbone (`stock`) when its
-package is here and the job needs nothing yue2.cpp alone has yet (`runner.yue2_on_audiocpp`); later slices move the
-rest of YuE2 and speech to text here.
+package is here and the job needs nothing yue2.cpp alone has yet (`runner.yue2_on_audiocpp`: from text, from lyrics, a
+cover with SheetSage2's package, same style with the YuE2 audio tokenizer's, `audio_tokenizer_problem`); later slices
+move the adapters and speech to text here.
 
 **What is shared.** The child, its log file, the process registry, the stop (CTRL_BREAK_EVENT on
 Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` and the card lease are
@@ -400,6 +401,26 @@ YUE2_PRECISION_SETTING = "audiocpp_yue2_precision"
 # The codec's frame rate: `semantic_max_tokens` is the duration cap times this (docs/models/yue2.md).
 YUE2_FRAMES_PER_S = 25
 
+# The YuE2 audio tokenizer (docs/models/yue2.md, "Continuing From a Recording"): a head on MERT-v2-FullSong that turns a
+# WAV into the semantic codes a same-style song opens on (`semantic_prefix_audio`, with `stop_after` `prefix` the codes
+# alone). It is not part of a YuE2 package: the session names the head (`yue2.audio_tokenizer_gguf`) and the MERT file it
+# reads (`yue2.mert_gguf`), both in yue2.cpp's GGUF conversion. One precision, Q8_0 (0.9 GB together, released after each
+# request by audio.cpp's `yue2.mem_saver`), so no `[music]` precision setting; its peak VRAM is unmeasured. The two files
+# share a folder, as the head wants MERT of its own quant beside it. CC BY-NC 4.0.
+YUE2_AUDIO_TOKENIZER_FAMILY = "yue2_audio_tokenizer"
+YUE2_AUDIO_TOKENIZER_NAME = "YuE2 audio tokenizer"
+YUE2_AUDIO_TOKENIZER_PRECISION = "q8_0"
+YUE2_AUDIO_TOKENIZER_OPTION = "yue2.audio_tokenizer_gguf"
+YUE2_MERT_OPTION = "yue2.mert_gguf"
+_YUE2_AUDIO_TOKENIZER_DIR = Path("YuE2-Audio-Tokenizer-GGUF")
+YUE2_MERT = _YUE2_AUDIO_TOKENIZER_DIR / "MERT-v2-FullSong-Q8_0.gguf"
+YUE2_AUDIO_TOKENIZER_PRECISIONS: Dict[str, PackagePrecision] = {
+    YUE2_AUDIO_TOKENIZER_PRECISION: PackagePrecision(
+        YUE2_AUDIO_TOKENIZER_PRECISION, _YUE2_AUDIO_TOKENIZER_DIR / "yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf",
+        companions=(YUE2_MERT,)),
+}
+YUE2_AUDIO_TOKENIZER_LICENCE = "cc-by-nc-4.0"
+
 
 def yue2_model_id(backbone: str) -> str:
     """The id a YuE2 package is registered and run under: one per backbone, so both can be registered at once."""
@@ -445,6 +466,8 @@ def precisions_of(family: str, backbone: Optional[str] = None) -> Dict[str, Pack
         return ROSVOT_PRECISIONS
     if family == WHISPER_PACKAGE_KEY:
         return WHISPER_PRECISIONS
+    if family == YUE2_AUDIO_TOKENIZER_FAMILY:
+        return YUE2_AUDIO_TOKENIZER_PRECISIONS
     if family == YUE2_FAMILY and backbone in YUE2_PRECISIONS:
         return YUE2_PRECISIONS[str(backbone)]
     raise KeyError(f"{family} {backbone or ''}".strip())
@@ -468,6 +491,8 @@ def package_name(family: str, backbone: Optional[str] = None) -> str:
         return ROSVOT_NAME
     if family == WHISPER_PACKAGE_KEY:
         return WHISPER_NAME
+    if family == YUE2_AUDIO_TOKENIZER_FAMILY:
+        return YUE2_AUDIO_TOKENIZER_NAME
     return YUE2_NAMES[str(backbone)]
 
 
@@ -905,17 +930,28 @@ class AudioCppServer(SupervisedEngine):
         package is not offered at it (`yue2_problem` says so; DPC never picks another precision for the person)."""
         return YUE2_PRECISIONS[backbone].get(self._settings_now().yue2_precision)
 
-    def yue2_registration(self, backbone: str, precision: Optional[PackagePrecision] = None) -> ModelRegistration:
-        """A YuE2 backbone's registration at `precision` (default: the chosen one, which must be offered)."""
+    def yue2_registration(self, backbone: str, precision: Optional[PackagePrecision] = None, *,
+                          audio_tokenizer: bool = False) -> ModelRegistration:
+        """A YuE2 backbone's registration at `precision` (default: the chosen one, which must be offered). With
+        `audio_tokenizer` the session also names the tokenizer head and its MERT file by absolute path
+        (`yue2.audio_tokenizer_gguf`, `yue2.mert_gguf`), which a same-style song needs (`semantic_prefix_audio`); the
+        session checks that they exist when it opens, so a registration without them is the one every other job gets
+        and a server holding the one is restarted for the other (`start`)."""
         chosen = precision or self.yue2_precision(backbone)
         if chosen is None:
             raise MusicEngineError("not_installed", self.yue2_problem(backbone) or f"no {backbone} package")
+        tokenizer: Tuple[Tuple[str, str], ...] = ()
+        if audio_tokenizer:
+            head = YUE2_AUDIO_TOKENIZER_PRECISIONS[YUE2_AUDIO_TOKENIZER_PRECISION]
+            tokenizer = ((YUE2_AUDIO_TOKENIZER_OPTION, str(self.package_path(head.package))),
+                         (YUE2_MERT_OPTION, str(self.package_path(YUE2_MERT))))
         if chosen.companions:
             # The session loads the main GGUF and the VAE named relative to the package folder.
             return ModelRegistration(yue2_model_id(backbone), self.package_path(chosen.package.parent), YUE2_FAMILY,
                                      YUE2_TASK, session_options=(("yue2.model_gguf", chosen.package.name),
-                                                                 ("yue2.vae_gguf", YUE2_STOCK_VAE.name)))
-        return ModelRegistration(yue2_model_id(backbone), self.package_path(chosen.package), YUE2_FAMILY, YUE2_TASK)
+                                                                 ("yue2.vae_gguf", YUE2_STOCK_VAE.name)) + tokenizer)
+        return ModelRegistration(yue2_model_id(backbone), self.package_path(chosen.package), YUE2_FAMILY, YUE2_TASK,
+                                 session_options=tokenizer)
 
     def mel_band_roformer_registration(self, precision: Optional[PackagePrecision] = None) -> ModelRegistration:
         """Mel-Band RoFormer's registration at `precision` (default: the chosen one)."""
@@ -1001,6 +1037,13 @@ class AudioCppServer(SupervisedEngine):
         here. A cover that takes its vocal notes from it asks this (`capabilities._cover_problem`)."""
         return self._package_problem(lambda: ROSVOT_PRECISIONS[ROSVOT_PRECISION], ROSVOT_NAME)
 
+    def audio_tokenizer_problem(self) -> Optional[str]:
+        """Why YuE2's audio tokenizer cannot run on audio.cpp here, without paths, or None when it can: the server
+        binary, the tokenizer head and the MERT file beside it are all here. A same-style song asks it, with
+        `yue2_problem` for its backbone (`runner.yue2_on_audiocpp`, `capabilities._same_style_on_audiocpp_problem`)."""
+        return self._package_problem(lambda: YUE2_AUDIO_TOKENIZER_PRECISIONS[YUE2_AUDIO_TOKENIZER_PRECISION],
+                                     YUE2_AUDIO_TOKENIZER_NAME)
+
     def yue2_problem(self, backbone: str) -> Optional[str]:
         """Why YuE2 with `backbone` cannot run on audio.cpp, without paths (the capability report reaches peers), or
         None when it can: the backbone is one audio.cpp runs here, the server binary is here, the chosen precision is
@@ -1084,6 +1127,8 @@ class AudioCppServer(SupervisedEngine):
             return ROSVOT_PRECISIONS[ROSVOT_PRECISION]
         if family == WHISPER_PACKAGE_KEY:
             return WHISPER_PRECISIONS[WHISPER_PRECISION]
+        if family == YUE2_AUDIO_TOKENIZER_FAMILY:
+            return YUE2_AUDIO_TOKENIZER_PRECISIONS[YUE2_AUDIO_TOKENIZER_PRECISION]
         return self.yue2_precision(str(backbone))
 
     def package_install_info(self, family: str, backbone: Optional[str] = None) -> Dict[str, Any]:
@@ -1117,7 +1162,8 @@ class AudioCppServer(SupervisedEngine):
                 (GIGAAM_ASR_FAMILY, None, GIGAAM_ASR_PRECISION_SETTING, self.gigaam_asr_precision().precision),
                 (GIGAAM_VAD_FAMILY, None, None, GIGAAM_VAD_PRECISION),
                 (ROSVOT_FAMILY, None, None, ROSVOT_PRECISION),
-                (WHISPER_PACKAGE_KEY, None, None, WHISPER_PRECISION)]
+                (WHISPER_PACKAGE_KEY, None, None, WHISPER_PRECISION),
+                (YUE2_AUDIO_TOKENIZER_FAMILY, None, None, YUE2_AUDIO_TOKENIZER_PRECISION)]
         rows += [(YUE2_FAMILY, backbone, YUE2_PRECISION_SETTING, word) for backbone in YUE2_PRECISIONS]
         folder = {"models_dir": str(self._settings_now().models_dir)}
         for family, backbone, setting, chosen in rows:

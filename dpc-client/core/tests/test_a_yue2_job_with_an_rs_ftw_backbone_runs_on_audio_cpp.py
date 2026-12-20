@@ -7,8 +7,8 @@ under `yue2-<backbone>`; each variant is one `POST /v1/tasks/run` with the lyric
 midpoint steps (`num_inference_steps`), and in `options` the style, the cot, the cap as `semantic_max_tokens` (25
 codes a second) and `export_semantic`. The score and the codes the run gives back are kept as a payload and go into
 the record, which names audio.cpp, the package by file and sha256, and its CC BY-NC-SA 4.0 licence; the take's
-genome is its codes under audio.cpp's engine id, and its duration is a cap. Same style, an adapter and a
-call to another node are refused for RS-FTW at the door (a cover is let through since 2026-12-19). The server is `_fake_audiocpp_server.py` (mode `yue2`).
+genome is its codes under audio.cpp's engine id, and its duration is a cap. An adapter and a
+call to another node are refused for RS-FTW at the door (a cover is let through since 2026-12-19, same style since 2026-12-20). The server is `_fake_audiocpp_server.py` (mode `yue2`).
 """
 
 import hashlib
@@ -241,14 +241,18 @@ async def test_a_song_from_a_tracks_lyrics_runs_on_audio_cpp_with_the_lines(tmp_
 # -- the door ----------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("job_type,extra", [(js.GENERATE_SIMILAR, {"lyrics_mode": "none"})])
-def test_same_style_on_rs_ftw_is_refused(job_type, extra):
-    # A cover is let through since 2026-12-19 (`test_a_yue2_cover_runs_on_audio_cpp_when_sheetsage2_...`).
-    params = {"caption": "x", "engine": "yue2", "backbone": V2, "source_title": "t", **extra,
-              "source_content_hash": "sha256:" + "a" * 64, "source_duration_s": 30.0, "source_kind": "local"}
-    with pytest.raises(js.ParamsError) as err:
-        js.normalize_params_song(job_type, params, track_id="trk_1")
-    assert err.value.field == "backbone" and "runs on audio.cpp" in err.value.message
+@pytest.mark.parametrize("backbone", [V2, V1])
+def test_same_style_on_rs_ftw_is_let_through_the_door_with_the_cot_off_only(backbone):
+    # Same style runs on audio.cpp since 2026-12-20 (`test_a_same_style_song_runs_on_audio_cpp_...`), as a cover has
+    # since 2026-12-19 (`test_a_yue2_cover_runs_on_audio_cpp_when_sheetsage2_...`).
+    params = {"caption": "x", "engine": "yue2", "backbone": backbone, "source_title": "t", "lyrics_mode": "none",
+              "source_content_hash": "sha256:" + "a" * 64, "source_duration_s": 60.0, "source_kind": "local"}
+    out = js.normalize_params_song(js.GENERATE_SIMILAR, params, track_id="trk_1")
+    assert out["backbone"] == backbone and out["cot"] == "off"
+    for bad in ({"cot": "full"}, {"adapters": [{"name": "voice"}]}):     # the neighbours keep their refusals
+        with pytest.raises(js.ParamsError) as err:
+            js.normalize_params_song(js.GENERATE_SIMILAR, {**params, **bad}, track_id="trk_1")
+        assert err.value.field in ("cot", "adapters")
 
 
 @pytest.mark.parametrize("backbone,adapters,ok", [

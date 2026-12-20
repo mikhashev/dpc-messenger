@@ -331,7 +331,11 @@ export interface MusicCapabilities {
     /** The cover's status per engine for the stock backbone, and `cover_by_backbone` for each YuE2 backbone (core
      *  `MusicCapabilities._cover_problem`; an older core, a peer, has no `cover_by_backbone`). */
     features?: { cover?: { cover_engines?: Record<string, { status: string; reason?: string }>;
-                           cover_by_backbone?: Record<string, { status: string; reason?: string }> } };
+                           cover_by_backbone?: Record<string, { status: string; reason?: string }> };
+                 /** Same style on yue2: the status per engine, and for each YuE2 backbone (core
+                  *  `MusicCapabilities._same_style_problem`, the rule the job's refusal uses too). */
+                 same_style?: { same_style_engines?: Record<string, { status: string; reason?: string }>;
+                                same_style_by_backbone?: Record<string, { status: string; reason?: string }> } };
     /** Each comment / edit action's `{status, reason}` (SPEC §7 `actions`). */
     actions?: Record<string, { status: string; reason: string }>;
     limits?: { generate_from_text?: Partial<FromTextLimits> & Record<string, any>; edit?: Record<string, any> };
@@ -810,6 +814,19 @@ export function coverVerdict(caps: MusicCapabilities | null | undefined,
     return caps?.features?.cover?.cover_by_backbone?.[backbone || 'stock'] ?? null;
 }
 
+/** The report's verdict on a YuE2 same-style song for `backbone` (`features.same_style.same_style_by_backbone`), or null
+ *  when this core does not report it (an older one): the caller then reads what the report does say. */
+export function sameStyleVerdict(caps: MusicCapabilities | null | undefined,
+                                 backbone: string | null | undefined): { status: string; reason?: string } | null {
+    return caps?.features?.same_style?.same_style_by_backbone?.[backbone || 'stock'] ?? null;
+}
+
+/** Whether audio.cpp has its YuE2 audio tokenizer package (core `AudioCppServer.audio_tokenizer_problem`): what a
+ *  same-style song needs beside the backbone's package, to turn its section into codes. */
+export function audioTokenizerPresent(caps: MusicCapabilities | null | undefined): boolean {
+    return !!caps?.audiocpp?.packages?.some(p => p.family === 'yue2_audio_tokenizer' && p.present);
+}
+
 /** Why a backbone cannot be picked in the form, or null: an audio.cpp one on another node, or a file not here. */
 export function backboneBlocked(caps: MusicCapabilities | null | undefined, backbone: string,
                                 computeNode: string | null | undefined): string | null {
@@ -831,11 +848,13 @@ export function sheetsage2Present(caps: MusicCapabilities | null | undefined): b
 
 /** Whether a stock job runs on audio.cpp: its 3B package is here (core `runner.yue2_on_audiocpp`), no voice is
  *  chosen and an Instrumental song would not be given yue2.cpp's instrumental adapter. A cover (`jobType`
- *  'cover') takes no voice and no instrumental adapter, and needs audio.cpp's SheetSage2 package for its score. */
+ *  'cover') takes no voice and no instrumental adapter, and needs audio.cpp's SheetSage2 package for its score; a
+ *  same-style song (`jobType` 'same_style') likewise, and needs its YuE2 audio tokenizer package for its codes. */
 export function stockOnAudioCpp(caps: MusicCapabilities | null | undefined, backbone: string | null | undefined,
                                 voice?: string | null, instrumental?: boolean | null, jobType?: string | null): boolean {
     if (backbone !== 'stock' || !caps?.engines?.yue2?.backbones?.stock?.audiocpp?.present) return false;
     if (jobType === 'cover') return sheetsage2Present(caps);
+    if (jobType === 'same_style') return audioTokenizerPresent(caps);
     return !voice && !instrumentalTakesAdapter(caps, instrumental);
 }
 
@@ -850,7 +869,8 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
     if (computeNode) return '';
     backbone = backbone || 'stock';   // the core's default, as `coverVerdict` reads it
     // A cover on a backbone: the report's verdict for it (core `_cover_problem`, the door's own rule), when it has one.
-    const verdict = jobType === 'cover' ? coverVerdict(caps, backbone) : null;
+    const verdict = jobType === 'cover' ? coverVerdict(caps, backbone)
+        : jobType === 'same_style' ? sameStyleVerdict(caps, backbone) : null;
     if (runsOnAudioCpp(backbone)) {
         // An RS-FTW cover has no other engine: without SheetSage2 or its own package it runs nowhere, so the line
         // gives the reason Create gives (or nothing when the backbone picker already says "not installed").
@@ -858,6 +878,12 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
             if (backbonePresent(caps, backbone!) === false) return '';
             if (verdict) return verdict.status === 'supported' ? 'Runs on audio.cpp.' : verdict.reason || 'A cover cannot run here.';
             if (!sheetsage2Present(caps)) return "audio.cpp's SheetSage2 package is not downloaded.";
+        }
+        // The same for a same-style song, which needs the audio tokenizer's package instead of SheetSage2's.
+        if (jobType === 'same_style') {
+            if (backbonePresent(caps, backbone!) === false) return '';
+            if (verdict) return verdict.status === 'supported' ? 'Runs on audio.cpp.' : verdict.reason || 'A same-style song cannot run here.';
+            if (!audioTokenizerPresent(caps)) return "audio.cpp's YuE2 audio tokenizer package is not downloaded.";
         }
         return 'Runs on audio.cpp.';
     }
@@ -869,6 +895,11 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
             const door = verdict ?? caps?.features?.cover?.cover_engines?.yue2;
             if (door && door.status !== 'supported') return door.reason || 'A cover cannot run here.';
         }
+        if (jobType === 'same_style') {
+            if (backbonePresent(caps, backbone!) === false) return '';
+            const door = verdict ?? caps?.features?.same_style?.same_style_engines?.yue2;
+            if (door && door.status !== 'supported') return door.reason || 'A same-style song cannot run here.';
+        }
         return 'Runs on yue2.cpp.';
     }
     if (jobType === 'cover') {
@@ -876,11 +907,18 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
         const door = verdict ?? caps?.features?.cover?.cover_engines?.yue2;
         if (door && door.status !== 'supported') return door.reason || 'A cover cannot run here.';
     }
+    if (jobType === 'same_style') {
+        // The same rule as the door (core `_same_style_problem`), first.
+        const door = verdict ?? caps?.features?.same_style?.same_style_engines?.yue2;
+        if (door && door.status !== 'supported') return door.reason || 'A same-style song cannot run here.';
+    }
     if (stockOnAudioCpp(caps, backbone, voice, instrumental, jobType)) return 'Runs on audio.cpp.';
     const onAudioCpp = caps?.engines?.yue2?.backbones?.stock?.audiocpp;
     if (!onAudioCpp) return 'Runs on yue2.cpp.';
     if (jobType === 'cover') {
         if (onAudioCpp.present) return "Runs on yue2.cpp: audio.cpp's SheetSage2 package is not downloaded.";
+    } else if (jobType === 'same_style') {
+        if (onAudioCpp.present) return "Runs on yue2.cpp: audio.cpp's YuE2 audio tokenizer package is not downloaded.";
     } else {
         if (onAudioCpp.present && voice) return 'Runs on yue2.cpp: a voice is chosen, and voices work only there for now.';
         if (onAudioCpp.present && instrumentalTakesAdapter(caps, instrumental)) {

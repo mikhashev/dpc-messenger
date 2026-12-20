@@ -51,6 +51,14 @@ run (`listen_only_source`, `track_not_ready`, `missing_lyrics`).
   far before it), else at the section's length, and `song.prompt_cut` records which; the share of the lyric's
   distinct words heard in the cut take is its QC `lyrics_heard`, and the job's takes are ranked by it
   (`qc.rank_takes`). Whisper runs inside the job's own use of the card (`runner._transcribe_in_the_jobs_use`).
+- `generate_similar` on audio.cpp (`_same_style_on_audiocpp`), where audio.cpp can run it (the YuE2 package for the
+  backbone and the YuE2 audio tokenizer's package are both here, `runner.yue2_on_audiocpp`; an RS-FTW backbone only
+  there): the same describer, section words, cut and hearing, but audio.cpp normalises the codes over the whole file it
+  is given, so the section is cut into its own WAV and the YuE2 session tokenizes that alone (`stop_after` `prefix`,
+  `semantic_prefix_audio`); the codes are the payload `tokenize.result.json` (the same name and `{"codes": ...}` shape as
+  yue2.cpp's, kept across jobs by the section WAV's sha256 and the tokenizer's), and each variant's `/v1/tasks/run`
+  carries them as `options.semantic_prefix` with the cot off, `guidance_scale` `SIMILAR_CFG_SCALE`, a floor of the
+  section's frames plus the least new music and a cap of the section plus the new part (the forced frames count in both).
 - `cover` on acestep.cpp: `task_type: cover`, the source as the `audio` part of one `/synth` with every
   variant, no LM (`run_cover`: the source is VAE-encoded and degraded by an FSQ round trip, the caption
   steers the style); `cover_strength` is `audio_cover_strength`. The take is as long as the source.
@@ -453,7 +461,8 @@ def sweep_temp_parts(generated_root: Path, active: Optional[set] = None) -> List
 def cover_lease_vram(song_mib: Optional[int], score_mib: Optional[int], *more_mib: Optional[int]) -> Optional[int]:
     """The MiB a cover on audio.cpp asks of the card: the largest of its models' figures when every one is measured
     (SheetSage2 and YuE2; with ROSVOT's notes also Mel-Band RoFormer and ROSVOT), else None (unknown), since an
-    unmeasured model is not a model that needs nothing."""
+    unmeasured model is not a model that needs nothing. A same-style song on audio.cpp asks it for YuE2 and the audio
+    tokenizer."""
     figures = (song_mib, score_mib, *more_mib)
     return max(figures) if all(f is not None for f in figures) else None
 
@@ -518,6 +527,18 @@ async def run_song_job(runner: Any, job: dict) -> None:
                                                 ac.ROSVOT_PRECISIONS[ac.ROSVOT_PRECISION].vram_mib)
                 else:
                     vram_mib = cover_lease_vram(vram_mib, sheet_mib)
+            elif job["type"] == js.GENERATE_SIMILAR:
+                # The audio tokenizer (a head on MERT) runs in the YuE2 session before the song, so its package is
+                # needed too; its peak is not measured, which makes the lease's figure unknown (`cover_lease_vram`).
+                ask_tokenizer = getattr(engine, "audio_tokenizer_problem", None)
+                problem = (await asyncio.to_thread(ask_tokenizer) if callable(ask_tokenizer)
+                           else "audio.cpp does not report its audio tokenizer package")
+                if problem:
+                    await runner._refuse(job_id, f"same style on YuE2 backbone {backbone} runs on audio.cpp, which "
+                                                 f"needs the audio tokenizer: {problem}")
+                    return
+                vram_mib = cover_lease_vram(vram_mib, ac.YUE2_AUDIO_TOKENIZER_PRECISIONS[
+                    ac.YUE2_AUDIO_TOKENIZER_PRECISION].vram_mib)
         try:
             prepared = await _prepare(runner, job, out_dir, source_wav)
         except (_JobFailure, MusicJobError, MusicEngineError) as exc:
@@ -714,7 +735,8 @@ async def _prepare(runner: Any, job: dict, out_dir: Path, source_wav: Path) -> _
         song["reference_role"] = "acestep.cpp ref_audio: a timbre reference; style steering not verified"
     style: Optional[str] = None
     if job_type == js.GENERATE_SIMILAR and key == js.ENGINE_YUE2:
-        song["reference_role"] = f"yue2.cpp source_tokens: {SIMILAR_UNVERIFIED}"
+        song["reference_role"] = (f"audio.cpp semantic_prefix: {SIMILAR_UNVERIFIED}" if on_audiocpp(runner, job)
+                                  else f"yue2.cpp source_tokens: {SIMILAR_UNVERIFIED}")
         for k in ("source_section", "keep_from_source"):
             song[k] = params[k]
         doc = await _describe_for_job(runner, job, have, Path(path), audio, entry)
@@ -775,6 +797,8 @@ async def _on_the_card(runner: Any, job: dict, prepared: _Prepared, engine: Any)
             await _cover_on_audiocpp(runner, job, prepared, engine)
         elif job_type == js.COVER:
             await _cover_on_yue2(runner, job, prepared, engine, engine_job)
+        elif job_type == js.GENERATE_SIMILAR and key == js.ENGINE_YUE2 and on_audiocpp(runner, job):
+            await _same_style_on_audiocpp(runner, job, prepared, engine)
         elif job_type == js.GENERATE_SIMILAR and key == js.ENGINE_YUE2:
             await _same_style_on_yue2(runner, job, prepared, engine, engine_job)
         elif on_audiocpp(runner, job):
@@ -1507,6 +1531,35 @@ async def _source_codes(runner: Any, job: dict, prepared: _Prepared, engine: Any
     return raw, cached
 
 
+async def _words_before_the_engine(runner: Any, job: dict, prepared: _Prepared, engine: Any,
+                                   names: set) -> Tuple[Optional[str], Dict[str, Any]]:
+    """`_section_words` for a same-style job whose request payloads (`names`) are not all written yet, or that has the
+    words' own payload (a kept payload is read again, never heard twice); else `(None, unchanged)`: the job's requests
+    were written before this run and carry their words already. Before the engine is up: Whisper is granted the job's
+    card while the engine is down."""
+    have = {p["name"] for p in (await runner._get(job["id"]) or {}).get("payloads") or []}
+    if names - have or SECTION_WORDS_PAYLOAD in have:
+        return await _section_words(runner, job, prepared, engine)
+    return None, {"status": "unchanged", "reason": "the job's requests were written before this run"}
+
+
+def _context_with_words(params: Mapping[str, Any], style: str, words_first: Optional[str],
+                        words_said: Dict[str, Any]) -> Tuple[Dict[str, int], Optional[str], Dict[str, Any]]:
+    """`check_song_context` for the text a same-style song sends, with the section's words first; when only they make it
+    overflow, the lyrics go as they are and the take's `song.section_words` says why. `(context, words, said)`;
+    `_JobFailure` when the text overflows without them too."""
+    from .runner import _JobFailure
+    try:
+        return check_song_context(params, style, words_first), words_first, words_said
+    except _JobFailure:
+        if words_first is None:
+            raise
+        return (check_song_context(params, style), None,
+                {**words_said, "status": "dropped",
+                 "reason": "with the section's words first the text did not fit yue2.cpp's context; the lyrics "
+                           "are sent as they are"})
+
+
 async def _same_style_on_yue2(runner: Any, job: dict, prepared: _Prepared, engine: Any,
                               engine_job: List[Optional[str]]) -> None:
     """The section's words (`_section_words`, before the engine is up: Whisper is granted the job's card while the
@@ -1519,12 +1572,7 @@ async def _same_style_on_yue2(runner: Any, job: dict, prepared: _Prepared, engin
     backbone = params.get("backbone") or js.YUE2_BACKBONE_DEFAULT
     await runner._progress(job_id, 0.02)
     names = {yue2_request_name(i + 1) for i in range(int(params["variants"]))}
-    have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
-    words_first: Optional[str] = None
-    if names - have or SECTION_WORDS_PAYLOAD in have:      # a kept payload is read again, never heard twice
-        words_first, words_said = await _section_words(runner, job, prepared, engine)
-    else:
-        words_said = {"status": "unchanged", "reason": "the job's requests were written before this run"}
+    words_first, words_said = await _words_before_the_engine(runner, job, prepared, engine, names)
     await runner._start_engine(job_id, js.ENGINE_YUE2, engine, backbone=backbone, adapters=[])
     problem = getattr(engine, "tokenizer_problem", lambda: "the supervisor does not report an audio tokenizer")()
     if problem:
@@ -1542,17 +1590,7 @@ async def _same_style_on_yue2(runner: Any, job: dict, prepared: _Prepared, engin
                           f"({len(codes) / js.YUE2_FRAME_RATE:g} s at {js.YUE2_FRAME_RATE} a second)")
     tokens = ",".join(str(c) for c in codes)
     style = prepared.style if prepared.style is not None else caption_sent(params)
-    try:
-        context = check_song_context(params, style, words_first)
-    except _JobFailure:
-        if words_first is None:
-            raise
-        # The section's words are what overflows: the lyrics go as they are, said why.
-        context = check_song_context(params, style)
-        words_first = None
-        words_said = {**words_said, "status": "dropped",
-                      "reason": "with the section's words first the text did not fit yue2.cpp's context; the lyrics "
-                                "are sent as they are"}
+    context, words_first, words_said = _context_with_words(params, style, words_first, words_said)
     have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
     for index in range(int(params["variants"])):
         name = yue2_request_name(index + 1)
@@ -1584,6 +1622,175 @@ async def _same_style_on_yue2(runner: Any, job: dict, prepared: _Prepared, engin
                       "context": context}
     await runner._progress(job_id, 0.1)
     await runner._produce_yue2(job_id, text_view(params, style), prepared.seed, engine, engine_job)
+
+
+# -- same style on audio.cpp: the section as its own WAV, its codes, the song -------------------------------------
+
+
+def write_section(source: Path, start_s: float, end_s: float, dest: Path) -> float:
+    """The WAV at `source` from `start_s` to `end_s` seconds as its own 24-bit file at `dest` (its channels and rate kept:
+    audio.cpp mixes down and resamples itself), and its seconds. audio.cpp normalises the codes over the whole file it
+    is given, so the section is cut here rather than named by bounds (docs/models/yue2.md, "Continuing From a
+    Recording"). Blocking. ValueError when less than a second is there to cut."""
+    from . import region_edit as re_
+    pcm = re_.read_pcm(source)
+    first = max(0, int(round(float(start_s) * pcm.rate)))
+    last = min(pcm.frames, int(round(float(end_s) * pcm.rate)))
+    if last - first < pcm.rate:
+        raise ValueError(f"the section {start_s:g}-{end_s:g} s holds less than a second of the {pcm.frames / pcm.rate:.2f} "
+                         "s source")
+    re_.write_wav_s24(dest, [pcm.data[first:last]], rate=pcm.rate, channels=pcm.channels)
+    return (last - first) / pcm.rate
+
+
+def _codes_payload(codes: List[int], extra: Mapping[str, Any]) -> bytes:
+    """The payload `tokenize.result.json` of a same-style job on audio.cpp: `{"codes": "1,2,3", ...}` as yue2.cpp's
+    `/tokenize` answers (`parse_codes` reads both), with what made them beside."""
+    return json.dumps({"codes": ",".join(str(c) for c in codes), **dict(extra)}, ensure_ascii=False).encode("utf-8")
+
+
+async def _section_codes_on_audiocpp(runner: Any, job: dict, prepared: _Prepared, engine: Any, style: str,
+                                     backbone: str) -> Tuple[bytes, bool]:
+    """The codes of the job's section, from its payload `tokenize.result.json`, else from the ones kept for the same
+    section WAV and tokenizer, else from audio.cpp: the section is cut into its own WAV (`write_section`, under the
+    engine's scratch folder) and the YuE2 session tokenizes it alone (`stop_after` `prefix`, `semantic_prefix_audio`),
+    the `semantic` artifact being the codes. Written as the payload and kept by the WAV's sha256 and the tokenizer's.
+    `(raw, cached)`. `_JobFailure` when the run gives no codes."""
+    from . import audiocpp as ac
+    from ..managers import music_model_fetcher as mmf
+    from .runner import _file_sha256, _JobFailure, yue2_audiocpp_replay
+    job_id, params = job["id"], job["params"]
+    have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
+    if TOKENIZE_PAYLOAD in have:
+        return await runner._call(runner.store.read_payload, job_id, TOKENIZE_PAYLOAD), True
+    sec = params["source_section"]
+    tokenizer = mmf.for_package(ac.YUE2_AUDIO_TOKENIZER_FAMILY).PRECISIONS[ac.YUE2_AUDIO_TOKENIZER_PRECISION]
+    work = await asyncio.to_thread(engine.work_dir)
+    try:
+        wav = work / "section.wav"
+        try:
+            section_s = await asyncio.to_thread(write_section, prepared.source_wav, float(sec["start_s"]),
+                                                float(sec["end_s"]), wav)
+        except (OSError, ValueError) as exc:
+            raise _JobFailure(f"the section could not be cut for the audio tokenizer: {exc}")
+        wav_sha = await asyncio.to_thread(_file_sha256, wav)
+        cache = tokens_cache_path(runner.generated_root, f"audiocpp-{wav_sha.split(':')[-1]}-{tokenizer.sha256[:12]}")
+        raw: Optional[bytes] = None
+        cached = False
+        if cache is not None:
+            try:
+                raw = await asyncio.to_thread(cache.read_bytes)
+                parse_codes(raw)
+                cached = True
+            except (OSError, ValueError):
+                raw = None
+        if raw is None:
+            await runner._check(job_id)
+            request = {"lyrics": "", "seed": int(prepared.seed),
+                       "options": {"style": style, "stop_after": "prefix", "semantic_prefix_audio": str(wav)}}
+            result = await runner._engine_call(job_id, engine, engine.run_task(
+                ac.yue2_model_id(backbone), request,
+                timeout_s=transcribe_timeout_s(runner.engine_job_timeout_s, section_s)))
+            codes_text = yue2_audiocpp_replay(result)["semantic_tokens"]
+            if not codes_text:
+                raise _JobFailure("audio.cpp's audio tokenizer gave no codes for the section")
+            try:
+                codes = parse_codes(json.dumps({"codes": codes_text}).encode("utf-8"))
+            except ValueError as exc:
+                raise _JobFailure(f"the codes audio.cpp's audio tokenizer gave are not codes: {exc}")
+            raw = _codes_payload(codes, {
+                "engine": ac.ENGINE_ID, "section": {"start_s": float(sec["start_s"]), "end_s": float(sec["end_s"]),
+                                                    "wav_sha256": wav_sha},
+                "tokenizer": {"file": tokenizer.name, "sha256": "sha256:" + tokenizer.sha256}})
+            if cache is not None:
+                def keep() -> None:
+                    cache.parent.mkdir(parents=True, exist_ok=True)
+                    from .store import atomic_write_text
+                    atomic_write_text(cache, raw.decode("utf-8"))
+                try:
+                    await asyncio.to_thread(keep)
+                except OSError:
+                    logger.warning("music: the codes of job %s were not kept", job_id, exc_info=True)
+    finally:
+        await asyncio.to_thread(engine.release_work_dir, work)
+    await runner._call(runner.store.write_payload, job_id, TOKENIZE_PAYLOAD, raw, endpoint="/v1/tasks/run")
+    return raw, cached
+
+
+async def _same_style_on_audiocpp(runner: Any, job: dict, prepared: _Prepared, engine: Any) -> None:
+    """`_same_style_on_yue2` with both steps on audio.cpp under the job's one lease: the section's words (Whisper, before
+    the engine is up), the section cut into its own WAV and turned into codes by the YuE2 audio tokenizer in the session
+    (`_section_codes_on_audiocpp`), then each variant's `/v1/tasks/run` opening on those codes (`options.semantic_prefix`,
+    the cot off, `guidance_scale` `SIMILAR_CFG_SCALE`; the floor counts the section's frames, as audio.cpp counts the
+    whole stream), the takes heard and cut at our first line as on yue2.cpp (`hear_takes`)."""
+    from . import audiocpp as ac
+    from .runner import _JobFailure, ace_music_request_name, build_yue2_audiocpp_body, variant_seed
+    job_id, params = job["id"], job["params"]
+    backbone = params.get("backbone") or js.YUE2_BACKBONE_DEFAULT
+    await runner._progress(job_id, 0.02)
+    precision = runner._song_precision.get(job_id) or engine.yue2_precision(backbone)
+    tokenizer = ac.YUE2_AUDIO_TOKENIZER_PRECISIONS[ac.YUE2_AUDIO_TOKENIZER_PRECISION]
+    # Every package is checked against its pin before the run, so a bad one fails the job before the server starts.
+    for family, chosen, which in ((ac.YUE2_FAMILY, precision, backbone), (ac.YUE2_AUDIO_TOKENIZER_FAMILY, tokenizer, None)):
+        mismatch = await asyncio.to_thread(engine.package_pin_problem, family, chosen, *([which] if which else []))
+        if mismatch:
+            raise MusicEngineError("not_installed", mismatch)
+    names = {ace_music_request_name(i + 1) for i in range(int(params["variants"]))}
+    words_first, words_said = await _words_before_the_engine(runner, job, prepared, engine, names)
+    registration = engine.yue2_registration(backbone, precision, audio_tokenizer=True)
+    await runner._start_engine(job_id, ac.KEY, engine, models=[registration])
+    style = prepared.style if prepared.style is not None else caption_sent(params)
+    raw, cached = await _section_codes_on_audiocpp(runner, job, prepared, engine, style, backbone)
+    try:
+        codes = parse_codes(raw)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise _JobFailure(f"the stored codes of the section do not parse: {exc}")
+    section_frames = round(section_s_of(params) * js.YUE2_FRAME_RATE)
+    if abs(len(codes) - section_frames) > 1:
+        raise _JobFailure(f"the audio tokenizer gave {len(codes)} codes for the {section_s_of(params):g} s section; "
+                          f"{section_frames} were expected at {js.YUE2_FRAME_RATE} a second")
+    context, words_first, words_said = _context_with_words(params, style, words_first, words_said)
+    have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
+    view = text_view(params, style)
+    if words_first is not None:
+        view["lyrics"] = words_first
+    # audio.cpp counts the forced frames in both bounds: the floor is the section and the least new music, the cap the
+    # section and the new part (`text_view`'s duration), never under the floor.
+    floor = len(codes) + int(min(SIMILAR_MIN_NEW_S, float(params["duration_s"])) * js.YUE2_FRAME_RATE)
+    cap = max(floor, int(round(float(view["duration_s"]) * js.YUE2_FRAME_RATE)))
+    for index in range(int(params["variants"])):
+        name = ace_music_request_name(index + 1)
+        if name not in have:
+            body = build_yue2_audiocpp_body(view, variant_seed(prepared.seed, index), min_tokens=floor, max_tokens=cap,
+                                            prefix=codes, guidance_scale=SIMILAR_CFG_SCALE)
+            await runner._call(runner.store.write_payload, job_id, name, body, endpoint="/v1/tasks/run")
+    now = await runner._get(job_id)
+    sha = next((p["sha256"] for p in (now or {}).get("payloads") or [] if p["name"] == TOKENIZE_PAYLOAD), None)
+    if sha:
+        prepared.dress.extra_payloads[TOKENIZE_PAYLOAD] = sha
+    song = prepared.dress.song
+    song["codes"] = {"payload": TOKENIZE_PAYLOAD, "count": len(codes), "frame_rate": js.YUE2_FRAME_RATE,
+                     "kept_across_jobs": cached,
+                     "by": "audio.cpp's YuE2 audio tokenizer (stop_after prefix, semantic_prefix_audio) on the section "
+                           "cut into its own WAV"}
+    song["prompt_cut"] = {"cut": True, "section_s": section_s_of(params), "fade_in_ms": PROMPT_CUT_FADE_MS,
+                          "at": "the section's length x the take's sample rate, in whole samples"}
+    song["cfg_scale"] = SIMILAR_CFG_SCALE
+    song["section_words"] = words_said
+    now = await runner._get(job_id)
+    sha = next((p["sha256"] for p in (now or {}).get("payloads") or [] if p["name"] == SECTION_WORDS_PAYLOAD), None)
+    if sha:
+        prepared.dress.extra_payloads[SECTION_WORDS_PAYLOAD] = sha
+    if lyric_words(params.get("lyrics")):
+        prepared.dress.hear_takes = hear_takes
+    else:
+        song["prompt_cut"]["why_not_measured"] = "the job has no lyrics, so there is no first line to cut at"
+    song["length"] = {"section_s": section_s_of(params), "new_part_s": float(params["duration_s"]),
+                      "duration_sent_s": round(float(params["duration_s"]) + section_s_of(params), 3),
+                      "semantic_min_tokens": floor, "semantic_max_tokens": cap, "context": context}
+    await runner._progress(job_id, 0.1)
+    await runner._produce_yue2_on_audiocpp(job_id, view, prepared.seed, engine, precision, progress_from=0.1,
+                                           registration=registration)
 
 
 # -- same style on yue2.cpp: the section's words, the cut at our first line, the words heard -------------------

@@ -4,7 +4,7 @@ then YuE2 on audio.cpp sings from that score (`options.abc`, `semantic_min_token
 `semantic_max_tokens` at the cap yue2.cpp's request gives), both on one start of the server under the job's one lease.
 When audio.cpp cannot (no SheetSage2 package, no YuE2 package for the backbone, an adapter) a stock cover stays on
 yue2.cpp, if yue2.cpp can transcribe. One rule decides at the door, in `check_params` and in the runner, for the
-backbone the job names (`MusicCapabilities._cover_problem`). Same style on RS-FTW is still refused at the door.
+backbone the job names (`MusicCapabilities._cover_problem`). Same style on RS-FTW is let through since 2026-12-20.
 """
 
 import itertools
@@ -74,14 +74,12 @@ def _cover_params(**extra):
 
 
 @pytest.mark.parametrize("backbone", [V2, "rs-ftw-4.6b", STOCK])
-def test_a_cover_is_let_through_the_door_for_every_backbone_and_same_style_only_for_the_one_yue2_cpp_runs(backbone):
+def test_a_cover_and_a_same_style_song_are_let_through_the_door_for_every_backbone(backbone):
     out = js.normalize_params_song(js.COVER, _cover_params(backbone=backbone), track_id="trk_1")
     assert out["backbone"] == backbone and out["cot"] == "melody"
-    if backbone in js.YUE2_AUDIOCPP_BACKBONES:
-        with pytest.raises(js.ParamsError) as err:
-            same = {k: v for k, v in _cover_params(backbone=backbone).items() if k != "lyrics"}
-            js.normalize_params_song(js.GENERATE_SIMILAR, {**same, "lyrics_mode": "none"}, track_id="trk_1")
-        assert err.value.field == "backbone" and "runs on audio.cpp" in err.value.message
+    same = {k: v for k, v in _cover_params(backbone=backbone).items() if k != "lyrics"}
+    again = js.normalize_params_song(js.GENERATE_SIMILAR, {**same, "lyrics_mode": "none"}, track_id="trk_1")
+    assert again["backbone"] == backbone and again["cot"] == "off"      # same style on audio.cpp since 2026-12-20
 
 
 # -- the length --------------------------------------------------------------------------------

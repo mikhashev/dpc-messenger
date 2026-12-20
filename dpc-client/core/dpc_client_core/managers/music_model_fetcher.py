@@ -6,7 +6,8 @@ Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): `y
 `vocal-separator-models` (the Python separator's checkpoint), and one per audio.cpp package DPC
 runs (ADR-058): `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
 `audiocpp-qwen3-asr-models`, `audiocpp-gigaam-asr-models`, `audiocpp-gigaam-vad-models`, `audiocpp-rosvot-models`,
-`audiocpp-whisper-large-v3-turbo-models`,
+`audiocpp-whisper-large-v3-turbo-models`, `audiocpp-yue2-audio-tokenizer-models` (the tokenizer head and the MERT
+file it reads, `AudioCppPackageSet.COMPANIONS`, for a same-style song on audio.cpp),
 `audiocpp-yue2-rs-ftw-4.6b-v2-models`, `audiocpp-yue2-rs-ftw-4.6b-models` and `audiocpp-yue2-stock-models`
 (the YuE2 3B main GGUF with its VAE and sidecars, `AudioCppPackageSet.COMPANIONS`). Each file is
 pinned by its repository, the revision commit, its sha256 and its size, all read from the
@@ -339,6 +340,26 @@ ROSVOT_FILES: Dict[str, PinnedFile] = {
                       "ROSVOT-GGUF/rosvot-f32.gguf", 456486848,
                       "2b034b15126b21bd3f8ba7008f35aca51500f0443e5c36bdc85eba957c02ee38", "f32"),
 }
+
+# The YuE2 audio tokenizer (audio.cpp docs/models/yue2.md, "Continuing From a Recording": `semantic_prefix_audio` with the
+# session options `yue2.audio_tokenizer_gguf` and `yue2.mert_gguf`), read 2026-12-20 from the Hugging Face API (the
+# repository's head commit and the tree of that commit). audio.cpp has no package of its own for it: it reads the GGUFs
+# yue2.cpp publishes, so they come from the repository `YUE2_REPO` already pins for yue2.cpp (the same commit). The
+# head is Mothersuperior's realaudio tokenizer v4 and MERT is m-a-p/MERT-v2-FullSong, both Q8_0 (the quant audio.cpp's
+# doc measured: 0.9 GB together); the head reads the MERT file of the same quant from beside it, so they share a
+# folder. The sha256 is the file's LFS oid; the files in the owner's yue2.cpp models folder hash to the same values.
+# F32 files exist in the repository (171 MB and 2.5 GB) and are not offered. Every file is CC BY-NC 4.0 (the cards of
+# the repository, of the head and of MERT).
+YUE2_AUDIO_TOKENIZER_FILES: Dict[str, PinnedFile] = {
+    "q8_0": PinnedFile(YUE2_REPO, YUE2_REVISION, "yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf",
+                       "YuE2-Audio-Tokenizer-GGUF/yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf", 46527328,
+                       "ab860529c61bcef0350d5e43d4291835b380e76246c48be4f26fa8839fe31ce5", "q8_0"),
+}
+YUE2_AUDIO_TOKENIZER_COMPANION_FILES: Tuple[PinnedFile, ...] = (
+    PinnedFile(YUE2_REPO, YUE2_REVISION, "MERT-v2-FullSong-Q8_0.gguf",
+               "YuE2-Audio-Tokenizer-GGUF/MERT-v2-FullSong-Q8_0.gguf", 902283712,
+               "35a6032ec7e8123c02becdefc7bfe10a3adb33faa8a1951dc0af864b4494b8ef", "mert"),
+)
 
 YUE2_RS_FTW_V2_FILES: Dict[str, PinnedFile] = {
     "q8_0": PinnedFile(YUE2_GGUF_REPO, YUE2_GGUF_REVISION, "rs-ftw-4.6b-v2/yue2-rs-ftw-4.6b-v2-q8_0.gguf",
@@ -963,6 +984,23 @@ AUDIOCPP_WHISPER_LARGE_V3_TURBO_MODELS = AudioCppPackageSet(
              "note": "MIT (the original weights, openai/whisper-large-v3-turbo): commercial use allowed"},
 )
 
+AUDIOCPP_YUE2_AUDIO_TOKENIZER_MODELS = AudioCppPackageSet(
+    engine="yue2_audio_tokenizer",
+    family="yue2_audio_tokenizer",
+    setting="",
+    default_precision="q8_0",
+    precisions=YUE2_AUDIO_TOKENIZER_FILES,
+    companions=YUE2_AUDIO_TOKENIZER_COMPANION_FILES,
+    download_name="audiocpp-yue2-audio-tokenizer-models",
+    purpose=("Turning a section of a track into the codes a same-style song opens on, with YuE2's audio tokenizer "
+             "(a head on MERT) on audio.cpp"),
+    consequence="Same style on YuE2 keeps running on yue2.cpp until the audio tokenizer package for audio.cpp is downloaded.",
+    licence={"key": "cc-by-nc-4.0",
+             "url": f"https://huggingface.co/{YUE2_REPO}/blob/{YUE2_REVISION}/LICENSE",
+             "note": ("CC BY-NC 4.0: non-commercial use only (Mothersuperior's realaudio tokenizer v4 head and "
+                      "m-a-p/MERT-v2-FullSong, in yue2.cpp's GGUF conversion)")},
+)
+
 AUDIOCPP_YUE2_RS_FTW_V2_MODELS = AudioCppPackageSet(
     engine="yue2-rs-ftw-4.6b-v2",
     family="yue2",
@@ -1021,6 +1059,7 @@ SETS: Dict[str, MusicModelSet] = {
     "gigaam_vad": AUDIOCPP_GIGAAM_VAD_MODELS,
     "rosvot": AUDIOCPP_ROSVOT_MODELS,
     "whisper_large_v3_turbo": AUDIOCPP_WHISPER_LARGE_V3_TURBO_MODELS,
+    "yue2_audio_tokenizer": AUDIOCPP_YUE2_AUDIO_TOKENIZER_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
     "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,
@@ -1036,6 +1075,7 @@ AUDIOCPP_PACKAGE_SETS: Dict[str, AudioCppPackageSet] = {
     "gigaam_vad": AUDIOCPP_GIGAAM_VAD_MODELS,
     "rosvot": AUDIOCPP_ROSVOT_MODELS,
     "whisper_large_v3_turbo": AUDIOCPP_WHISPER_LARGE_V3_TURBO_MODELS,
+    "yue2_audio_tokenizer": AUDIOCPP_YUE2_AUDIO_TOKENIZER_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
     "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,

@@ -244,7 +244,7 @@ def acemusic_prompt_chars(style: str, lyrics: Optional[str]) -> int:
 # yue2.cpp [P] (decision 40): the duration is a cap.
 YUE2_DURATION_MIN_S, YUE2_DURATION_MAX_S, YUE2_DURATION_DEFAULT_S = 30, 360, 180
 # The backbones yue2.cpp loads, and those audio.cpp runs (`music/audiocpp.py` YUE2_PRECISIONS, Mike's call,
-# 2026-12-18): a job's backbone picks the server. RS-FTW runs from text and from lyrics only in this slice, and
+# 2026-12-18): a job's backbone picks the server. RS-FTW runs from text, from lyrics, a cover and same style, and
 # with no adapter (`check_audiocpp_backbone`).
 YUE2_STOCK = "stock"   # the 3B backbone: yue2.cpp, or audio.cpp when its package is here (`runner.yue2_on_audiocpp`)
 YUE2_CPP_BACKBONES = (YUE2_STOCK, "rs-tw")
@@ -1274,15 +1274,16 @@ def _cover_score_choice(params: Mapping[str, Any]) -> Dict[str, Any]:
 
 def check_audiocpp_backbone(backbone: str, *, job_type: str = GENERATE_FROM_TEXT, adapters: Any = ()) -> None:
     """`ParamsError` when a YuE2 job names a backbone audio.cpp runs (`YUE2_AUDIOCPP_BACKBONES`) for what it does not
-    run there yet: a job type other than from text, from lyrics and a cover (a cover takes SheetSage2's score on
-    audio.cpp and uses no adapter; same style reads codes yue2.cpp tokenizes), or an adapter (audio.cpp takes one AR
-    and one NAR adapter per session, and the 3B adapters need their layers remapped for RS-FTW's 38)."""
+    run there yet: a job type other than from text, from lyrics, a cover and same style (a cover takes SheetSage2's
+    score on audio.cpp and uses no adapter; same style takes its codes from the audio tokenizer on audio.cpp), or an
+    adapter (audio.cpp takes one AR and one NAR adapter per session, and the 3B adapters need their layers remapped
+    for RS-FTW's 38)."""
     if backbone not in YUE2_AUDIOCPP_BACKBONES:
         return
-    if job_type not in (GENERATE_FROM_TEXT, GENERATE_FROM_LYRICS, COVER):
+    if job_type not in (GENERATE_FROM_TEXT, GENERATE_FROM_LYRICS, COVER, GENERATE_SIMILAR):
         raise ParamsError("backbone", f"backbone {backbone} runs on audio.cpp, which makes songs from text, from "
-                                      f"lyrics and covers only in this DPC; a {job_type} job on YuE2 runs on yue2.cpp with "
-                                      f"backbone {', '.join(YUE2_CPP_BACKBONES)}")
+                                      f"lyrics, covers and same-style songs only in this DPC; a {job_type} job on YuE2 "
+                                      f"runs on yue2.cpp with backbone {', '.join(YUE2_CPP_BACKBONES)}")
     if adapters:
         raise ParamsError("adapters", f"backbone {backbone} runs on audio.cpp, which takes no adapter in this DPC; "
                                       f"leave the adapters out, or use backbone {', '.join(YUE2_CPP_BACKBONES)}")
