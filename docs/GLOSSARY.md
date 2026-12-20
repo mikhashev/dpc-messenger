@@ -489,8 +489,8 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### `audiocpp_fallbacks`
 
 - **Met in:** code, wire, screen
-- **Meaning:** A field of the `get_voice_transcription_config` answer: each `local_whisper` alias whose voice messages are heard by the transformers Whisper although audio.cpp's Whisper is here, as `{alias, engine, why}` (`engine` is `transformers`). Two reasons put an alias there: a setting audio.cpp's Whisper has no key for (read live, so it goes with the setting), and a call audio.cpp failed on (kept until audio.cpp hears a call again). A file ffmpeg cannot convert is not one. The voice settings show one line per entry, "Voice messages on '<alias>': transformers Whisper â <why>". Mike's call, DPC Project team chat 975 (the behaviour) and 985 (the word), 2026-12-20; the word is CC's.
-- **Defined in:** [providers/whisper_provider.py â `audiocpp_fallbacks`](../dpc-client/core/dpc_client_core/providers/whisper_provider.py), [voice_service.py â `get_voice_transcription_config`](../dpc-client/core/dpc_client_core/voice_service.py)
+- **Meaning:** A field of the `get_voice_transcription_config` answer: each `local_whisper` alias whose voice messages are heard by the transformers Whisper although audio.cpp's Whisper is here, as `{alias, engine, why}` (`engine` is `transformers`). Two reasons put an alias there: a setting audio.cpp's Whisper has no key for (read live, so it goes with the setting), and a call audio.cpp failed on (kept until audio.cpp hears a call again). A file ffmpeg cannot convert is not one. The voice settings show one line per entry, "Voice messages on '<alias>': transformers Whisper — <why>". Mike's call, DPC Project team chat 975 (the behaviour) and 985 (the word), 2026-12-20; the word is CC's.
+- **Defined in:** [providers/whisper_provider.py — `audiocpp_fallbacks`](../dpc-client/core/dpc_client_core/providers/whisper_provider.py), [voice_service.py — `get_voice_transcription_config`](../dpc-client/core/dpc_client_core/voice_service.py)
 
 ### `cover_by_backbone`
 

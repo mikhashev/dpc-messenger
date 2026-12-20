@@ -1168,7 +1168,8 @@ or `condition_on_prev_tokens` other than their defaults. An answer from the serv
 error, not an empty transcript; a text of nothing is "no speech". When audio.cpp fails at a call (the
 server does not start, times out, answers an error or something malformed), its server is stopped and the
 call is heard by the transformers Whisper with one WARNING; a cancel, a refusal of the card's line and the
-refusal of `auto` stay what they are, and a file ffmpeg cannot convert leaves the server running. The voice
+refusal of `auto` stay what they are, and a file ffmpeg cannot convert does not stop the server (on a card,
+the lease may still ask the idle server to yield to the transformers model). The voice
 settings say which alias is on the transformers Whisper and why (`audiocpp_fallbacks`). Mike's call, team
 chat 975.
 
