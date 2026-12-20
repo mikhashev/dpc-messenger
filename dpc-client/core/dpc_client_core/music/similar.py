@@ -149,6 +149,9 @@ SYNTH_VARIANT_PART = re.compile(r"synth\.v[0-9]+\.multipart\.part")
 # What Whisper hears of a same-style job: a window of the section, the new part of a take (mono WAVs, removed once
 # heard). Matched by these exact shapes only.
 HEARD_PART = re.compile(r"(section\.w[0-9]+|take\.v[0-9]+)\.heard\.wav\.part")
+# One audio.cpp `/v1/tasks/run` answer's WAV while it is written (`MusicJobRunner._produce_ace_music` and the YuE2 and
+# repaint runs on audio.cpp); a crash in the middle leaves it. Matched by this exact shape only.
+RUN_VARIANT_PART = re.compile(r"run\.v[0-9]+\.wav\.part")
 # Same style on yue2.cpp's guidance (Mike's call, DPC Project team chat 410, 2026-12-17): yue2.cpp reads `cfg_scale`
 # (ec23c8f src/request.cpp:160) and, without it, guides a `cot` off request by 1.01 (src/prompt.h:135,
 # src/pipeline.h:513). 2.0 was in every take Mike liked in the 2026-12-16/17 rounds.
@@ -436,8 +439,8 @@ class _Prepared:
 
 
 def sweep_temp_parts(generated_root: Path, active: Optional[set] = None) -> List[Path]:
-    """Remove song jobs' temp files (`TEMP_PARTS`, a yue2 `synth.v<n>.multipart.part` and what Whisper hears,
-    `HEARD_PART`, by name only) left in
+    """Remove song jobs' temp files (`TEMP_PARTS`, a yue2 `synth.v<n>.multipart.part`, an audio.cpp
+    `run.v<n>.wav.part` and what Whisper hears, `HEARD_PART`, by name only) left in
     `generated/<job>/` by a crash, except under the jobs in `active`; the removed paths."""
     removed: List[Path] = []
     try:
@@ -449,7 +452,8 @@ def sweep_temp_parts(generated_root: Path, active: Optional[set] = None) -> List
             continue
         try:
             names = [n for n in os.listdir(folder)
-                     if n in TEMP_PARTS or SYNTH_VARIANT_PART.fullmatch(n) or HEARD_PART.fullmatch(n)]
+                     if n in TEMP_PARTS or SYNTH_VARIANT_PART.fullmatch(n) or HEARD_PART.fullmatch(n)
+                     or RUN_VARIANT_PART.fullmatch(n)]
         except OSError:
             continue
         for name in names:
@@ -1549,6 +1553,31 @@ async def _tokenize(runner: Any, job_id: str, engine: Any, wav: Path, engine_job
                           f"{timeout_s:g} s")
 
 
+YUE2_CODES_ENGINE = "yue2.cpp"
+
+
+def _codes_engine(raw: bytes) -> Optional[str]:
+    """The engine a `tokenize.result.json` names (`engine`), None for one that names none (made by yue2.cpp before the
+    payload said so) or that is not an object."""
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    word = doc.get("engine") if isinstance(doc, dict) else None
+    return word if isinstance(word, str) and word else None
+
+
+def _with_engine(raw: bytes, engine: str) -> bytes:
+    """`raw`, a `/tokenize` answer, with the engine that made it beside the codes; as it is when it is no object."""
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return raw
+    if not isinstance(doc, dict):
+        return raw
+    return json.dumps({**doc, "engine": engine}, ensure_ascii=False).encode("utf-8")
+
+
 async def _source_codes(runner: Any, job: dict, prepared: _Prepared, engine: Any,
                         engine_job: List[Optional[str]]) -> Tuple[bytes, bool]:
     """The source's codes for a same-style job: its payload, else the ones kept for the same decoded audio, else
@@ -1557,7 +1586,14 @@ async def _source_codes(runner: Any, job: dict, prepared: _Prepared, engine: Any
     job_id = job["id"]
     have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
     if TOKENIZE_PAYLOAD in have:
-        return await runner._call(runner.store.read_payload, job_id, TOKENIZE_PAYLOAD), True
+        stored = await runner._call(runner.store.read_payload, job_id, TOKENIZE_PAYLOAD)
+        made_by = _codes_engine(stored)
+        if made_by not in (None, YUE2_CODES_ENGINE):
+            # A route change between runs of one job (a restart): the codes in the payload are another engine's, and
+            # the record would say yue2.cpp made them.
+            raise _JobFailure(f"the job's stored codes were made by {made_by}'s audio tokenizer, not yue2.cpp's; "
+                              "propose the job again")
+        return stored, True
     audio = prepared.dress.song.get("source_audio") or {}
     cache = tokens_cache_path(runner.generated_root, audio.get("sha256") or "")
     raw: Optional[bytes] = None
@@ -1585,7 +1621,8 @@ async def _source_codes(runner: Any, job: dict, prepared: _Prepared, engine: Any
                 await asyncio.to_thread(keep)
             except OSError:
                 logger.warning("music: the codes of job %s were not kept", job_id, exc_info=True)
-    await runner._call(runner.store.write_payload, job_id, TOKENIZE_PAYLOAD, raw, endpoint="/tokenize")
+    await runner._call(runner.store.write_payload, job_id, TOKENIZE_PAYLOAD, _with_engine(raw, YUE2_CODES_ENGINE),
+                       endpoint="/tokenize")
     return raw, cached
 
 
@@ -1707,6 +1744,16 @@ def _codes_payload(codes: List[int], extra: Mapping[str, Any]) -> bytes:
     return json.dumps({"codes": ",".join(str(c) for c in codes), **dict(extra)}, ensure_ascii=False).encode("utf-8")
 
 
+def _written_section_s(raw: bytes, requested_s: float) -> float:
+    """The seconds of the section WAV the payload says were written (`section.written_s`), else `requested_s`."""
+    try:
+        written = json.loads(raw.decode("utf-8"))["section"]["written_s"]
+    except (ValueError, UnicodeDecodeError, KeyError, TypeError):
+        return requested_s
+    return float(written) if isinstance(written, (int, float)) and not isinstance(written, bool) and written > 0 \
+        else requested_s
+
+
 async def _section_codes_on_audiocpp(runner: Any, job: dict, prepared: _Prepared, engine: Any, style: str,
                                      backbone: str) -> Tuple[bytes, bool]:
     """The codes of the job's section, from its payload `tokenize.result.json`, else from the ones kept for the same
@@ -1719,10 +1766,19 @@ async def _section_codes_on_audiocpp(runner: Any, job: dict, prepared: _Prepared
     from .runner import _file_sha256, _JobFailure, yue2_audiocpp_replay
     job_id, params = job["id"], job["params"]
     have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
-    if TOKENIZE_PAYLOAD in have:
-        return await runner._call(runner.store.read_payload, job_id, TOKENIZE_PAYLOAD), True
-    sec = params["source_section"]
     tokenizer = mmf.for_package(ac.YUE2_AUDIO_TOKENIZER_FAMILY).PRECISIONS[ac.YUE2_AUDIO_TOKENIZER_PRECISION]
+    if TOKENIZE_PAYLOAD in have:
+        stored = await runner._call(runner.store.read_payload, job_id, TOKENIZE_PAYLOAD)
+        made_by = _codes_engine(stored)
+        if made_by != ac.ENGINE_ID:
+            raise _JobFailure(f"the job's stored codes were made by {made_by or YUE2_CODES_ENGINE}'s audio tokenizer, "
+                              f"not {ac.ENGINE_ID}'s; propose the job again")
+        pinned = (json.loads(stored.decode("utf-8")).get("tokenizer") or {}).get("sha256")
+        if pinned != "sha256:" + tokenizer.sha256:
+            raise _JobFailure("the job's stored codes were made with another audio tokenizer package than the one "
+                              "pinned now; propose the job again")
+        return stored, True
+    sec = params["source_section"]
     work = await asyncio.to_thread(engine.work_dir)
     try:
         wav = work / "section.wav"
@@ -1758,7 +1814,7 @@ async def _section_codes_on_audiocpp(runner: Any, job: dict, prepared: _Prepared
                 raise _JobFailure(f"the codes audio.cpp's audio tokenizer gave are not codes: {exc}")
             raw = _codes_payload(codes, {
                 "engine": ac.ENGINE_ID, "section": {"start_s": float(sec["start_s"]), "end_s": float(sec["end_s"]),
-                                                    "wav_sha256": wav_sha},
+                                                    "wav_sha256": wav_sha, "written_s": round(section_s, 6)},
                 "tokenizer": {"file": tokenizer.name, "sha256": "sha256:" + tokenizer.sha256}})
             if cache is not None:
                 def keep() -> None:
@@ -1803,9 +1859,11 @@ async def _same_style_on_audiocpp(runner: Any, job: dict, prepared: _Prepared, e
         codes = parse_codes(raw)
     except (ValueError, UnicodeDecodeError) as exc:
         raise _JobFailure(f"the stored codes of the section do not parse: {exc}")
-    section_frames = round(section_s_of(params) * js.YUE2_FRAME_RATE)
+    # The length `write_section` wrote (a source shorter than the section's end gives a shorter WAV), not the requested one.
+    written_s = _written_section_s(raw, section_s_of(params))
+    section_frames = round(written_s * js.YUE2_FRAME_RATE)
     if abs(len(codes) - section_frames) > 1:
-        raise _JobFailure(f"the audio tokenizer gave {len(codes)} codes for the {section_s_of(params):g} s section; "
+        raise _JobFailure(f"the audio tokenizer gave {len(codes)} codes for the {written_s:g} s section; "
                           f"{section_frames} were expected at {js.YUE2_FRAME_RATE} a second")
     context, words_first, words_said = _context_with_words(params, style, words_first, words_said)
     have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
