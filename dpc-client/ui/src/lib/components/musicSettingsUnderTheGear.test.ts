@@ -21,7 +21,7 @@ function sectionOf(name: string): string {
 describe('the gear opens one card with the four sections', () => {
     it('the player renders MusicSettings when the gear is on, and the card names Player, Engines, Lyrics, Describe', () => {
         expect(player).toContain('{#if settingsOpen}');
-        expect(player).toContain('<MusicSettings section={settingsSection} jump={settingsJump}');
+        expect(player).toContain('<MusicSettings bind:this={settingsCard} section={settingsSection} jump={settingsJump}');
         for (const word of ['PLAYER', 'ENGINES', 'LYRICS', 'DESCRIBE']) {
             expect(settings).toContain(`<span class="section-label">${word}</span>`);
         }
@@ -102,7 +102,7 @@ describe('closing, scrolling and the other review points', () => {
         expect(settings).toContain("{#if dl === 'busy'}");
         expect(settings).toContain("{:else if dl === 'ready' && offer?.kind === 'download'}");
         expect(settings).toContain("if (downloadOf(keys) !== 'ready') return;");
-        expect(settings).toContain('refreshing += 1;');
+        expect(settings).toContain('refreshingKeys = [...refreshingKeys, ...keys];');
         expect(settings).toContain('.finally(');
     });
 

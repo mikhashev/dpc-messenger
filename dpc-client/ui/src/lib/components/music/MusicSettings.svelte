@@ -50,6 +50,7 @@
     createAutosave,
     downloadState,
     mergeLoaded,
+    adoptSaved,
     type MusicSettingsSection,
   } from '$lib/utils/musicSettingsAutosave';
 
@@ -74,8 +75,9 @@
   let saved = $state<Record<string, boolean>>({});
   /** The keys queued or in flight: a Download that depends on one waits. */
   let busyKeys = $state<string[]>([]);
-  /** Reloads of the jobs that follow a save and are still running. */
-  let refreshing = $state(0);
+  /** The keys whose follow-up reload of the jobs is still running (one entry per save; a Download that
+   *  depends on one of them waits, an unrelated row does not). */
+  let refreshingKeys = $state<string[]>([]);
   /** Refusals so far (Close stays open when one arrives while it saves). */
   let refusals = 0;
   let destroyed = false;
@@ -156,13 +158,20 @@
     save: saveMusicSettingsForm,
     onSaving: () => {},
     onBusy: (keys) => { if (!destroyed) busyKeys = keys; },
-    onSaved: (keys) => {
+    onSaved: (keys, sent) => {
       showSaved(keys);
+      // The core stores a value normalised (a path stripped): the form takes it, or Download would wait for ever.
+      if (!destroyed) settingsDraft = adoptSaved(settingsDraft, get(musicSettings), sent, keys);
       // A package precision chosen anew changes what the engines can run and what Download fetches;
       // Download waits until this reload is done.
       if (destroyed) { void loadMusicJobs(); return; }
-      refreshing += 1;
-      void loadMusicJobs().finally(() => { if (!destroyed) refreshing -= 1; });
+      refreshingKeys = [...refreshingKeys, ...keys];
+      void loadMusicJobs().finally(() => {
+        if (destroyed) return;
+        const next = [...refreshingKeys];
+        for (const k of keys) { const i = next.indexOf(k); if (i >= 0) next.splice(i, 1); }
+        refreshingKeys = next;
+      });
     },
     onRefused: (keys, message) => {
       refusals += 1;
@@ -186,7 +195,7 @@
 
   // Close: a focused field's edit is sent first (WebKit does not blur it on a button click); the card stays
   // open when that save is refused, so the message is seen.
-  async function close() {
+  export async function close() {
     const before = refusals;
     await autosave.flush();
     if (destroyed || refusals !== before) return;
@@ -195,7 +204,7 @@
 
   /** Whether a Download that depends on `keys` may run now (live, for a click) and what its cell shows. */
   function downloadOf(keys: readonly string[]) {
-    return downloadState(keys, { held: new Set(busyKeys), refreshing: refreshing > 0, form: settingsDraft, stored: $musicSettings });
+    return downloadState(keys, { held: new Set(busyKeys), refreshing: false, refreshingKeys, form: settingsDraft, stored: $musicSettings });
   }
 
   // -- the audio.cpp packages (ADR-058): each with its precision choice and, when the chosen one is

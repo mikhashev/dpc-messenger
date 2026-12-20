@@ -9,7 +9,9 @@
 // fills the source's facts and the reused lyrics; this module only shapes the request and says what the
 // capability report already says.
 
-import { BACKBONE_CHOICES, type MusicJob, type MusicRequest } from './musicCreate';
+import {
+    BACKBONE_CHOICES, backboneBlocked, runsOnAudioCpp, sheetsage2Present, type MusicJob, type MusicRequest,
+} from './musicCreate';
 
 export type SongMode = 'same_style' | 'cover';
 export type SongEngine = 'acestep' | 'yue2';
@@ -241,6 +243,21 @@ export function songSupport(caps: any, form: SimilarForm): { ok: boolean; reason
         if (problem) return { ok: false, reason: problem };
         const st = caps.features?.cover?.cover_engines?.[form.engine];
         if (!st) return { ok: false, reason: 'This core does not report the cover engines.' };
+        const backbone = form.backbone || 'stock';
+        if (form.engine === 'yue2' && backbone !== 'stock') {
+            // The report judges the cover for the stock backbone only (core `song_engine_status`: no params), so
+            // another backbone is read from what the report does say per backbone: its file here, audio.cpp's
+            // SheetSage2 package for an RS-FTW one. The core's refusal has the last word.
+            const label = BACKBONE_CHOICES.find(b => b.key === backbone)?.label ?? backbone;
+            const blocked = backboneBlocked(caps, backbone, null);
+            if (blocked) return { ok: false, reason: `${label}: ${blocked}` };
+            if (runsOnAudioCpp(backbone)) {
+                return sheetsage2Present(caps) ? { ok: true, reason: '' }
+                    : { ok: false, reason: "audio.cpp's SheetSage2 package is not downloaded." };
+            }
+            // RS-TW runs on yue2.cpp only: when the stock door is shut, yue2.cpp's transcriber is missing too.
+            return st.status === 'supported' ? { ok: true, reason: '' } : { ok: false, reason: st.reason ?? '' };
+        }
         return { ok: st.status === 'supported', reason: st.reason ?? '' };
     }
     const st = caps.job_types?.generate_similar;
@@ -319,12 +336,13 @@ export function validateSimilarForm(form: SimilarForm): SimilarValidation {
             if (form.coverScore === 'vocal') params.vocal_only = true;
             if (form.coverLyrics === 'none') errors.form = MISSING_LYRICS;
             if (form.backbone && form.backbone !== 'stock') params.backbone = form.backbone;
-            if (form.vocalNotes) params.vocal_notes = form.vocalNotes;
+            // ROSVOT runs on audio.cpp only; RS-TW sings on yue2.cpp only, so the pair is never sent.
+            if (form.vocalNotes && !(form.vocalNotes === 'rosvot' && form.backbone === 'rs-tw')) params.vocal_notes = form.vocalNotes;
         }
         const seedText = (form.seed ?? '').trim();
         if (seedText !== '') {
             const n = Number(seedText);
-            if (!/^\d+$/.test(seedText) || !Number.isSafeInteger(n) || n > SEED_MAX) errors.form = `Seed must be a whole number from 0 to ${SEED_MAX}, or empty to draw one.`;
+            if (!/^\d+$/.test(seedText) || !Number.isSafeInteger(n) || n > SEED_MAX) errors.form ??= `Seed must be a whole number from 0 to ${SEED_MAX}, or empty to draw one.`;
             else params.seed = n;
         }
     } else {
@@ -406,9 +424,10 @@ export function coverJobSourceId(job: Pick<MusicJob, 'params' | 'track_id'>): st
  *  (`cot`, `vocal_only`), variants, seed, lyrics mode, `vocal_notes`, and the strength and vocal language on acestep.
  *  The lyrics (and their times) are never taken from the job: the core reads the track's current ones when the form
  *  is sent. A job without a backbone is a stock one. Nothing is sent: Create stays the person's click. */
-export function coverFormFromJob(source: SongSource, job: Pick<MusicJob, 'params'>): SimilarForm {
+export function coverFormFromJob(source: SongSource, job: Pick<MusicJob, 'params'> & { request?: MusicRequest | null }): SimilarForm {
     const p = job.params ?? {};
     const f = emptySimilarForm(source, 'cover');
+    if (typeof job.request?.title === 'string') f.title = job.request.title;
     f.engine = p.engine === 'acestep' ? 'acestep' : 'yue2';
     f.engineChosen = true;
     const caption = typeof p.caption === 'string' ? p.caption : typeof p.style === 'string' ? p.style : '';

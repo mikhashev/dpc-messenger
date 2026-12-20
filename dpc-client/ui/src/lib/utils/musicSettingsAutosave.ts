@@ -54,6 +54,22 @@ export function mergeLoaded(
 }
 
 /**
+ * The form after keys were saved: the core stores a value normalised (a path is stripped, a number
+ * coerced), so a saved key whose form value is still the one that was sent takes the stored one;
+ * a key the person changed again while the save ran keeps their newer value. Without this the form
+ * differs from the stored copy for good and a Download that waits on the key never opens.
+ */
+export function adoptSaved(
+    draft: MusicSettings, stored: MusicSettings, sent: Readonly<Record<string, unknown>>, keys: Iterable<string>,
+): MusicSettings {
+    const out = { ...draft } as unknown as Record<string, unknown>;
+    const d = draft as unknown as Record<string, unknown>;
+    const s = stored as unknown as Record<string, unknown>;
+    for (const k of keys) if (k in sent && d[k] === sent[k] && k in s) out[k] = s[k];
+    return out as unknown as MusicSettings;
+}
+
+/**
  * Runs `run` one at a time. A request that arrives while a run is going asks for one more run
  * after it, however many arrive: the run reads the form as it is then, so the latest value is
  * the one that is sent last and an older save can never land after a newer one. Every request
@@ -114,9 +130,15 @@ export const SEPARATOR_DOWNLOAD_KEYS: readonly string[] = [
  */
 export function downloadState(
     keys: readonly string[],
-    ctx: { held: ReadonlySet<string>; refreshing: boolean; form: MusicSettings; stored: MusicSettings },
+    ctx: {
+        held: ReadonlySet<string>; refreshing: boolean; form: MusicSettings; stored: MusicSettings;
+        /** The keys whose follow-up reload is running: when given, only a Download that depends on one waits for it
+         *  (`refreshing` is then ignored), so editing an unrelated field does not flash "Saving…" on every row. */
+        refreshingKeys?: readonly string[];
+    },
 ): 'busy' | 'unsaved' | 'ready' {
-    if (ctx.refreshing || keys.some(k => ctx.held.has(k))) return 'busy';
+    const reloading = ctx.refreshingKeys ? keys.some(k => ctx.refreshingKeys!.includes(k)) : ctx.refreshing;
+    if (reloading || keys.some(k => ctx.held.has(k))) return 'busy';
     const f = ctx.form as unknown as Record<string, unknown>;
     const s = ctx.stored as unknown as Record<string, unknown>;
     return keys.some(k => f[k] !== s[k]) ? 'unsaved' : 'ready';
@@ -138,7 +160,7 @@ export interface AutosaveDeps {
     save(draft: MusicSettings): Promise<MusicAnswer<Record<string, any>>>;
     onSaving(on: boolean): void;
     /** These keys were written: "Saved" shows beside them. */
-    onSaved(keys: string[]): void;
+    onSaved(keys: string[], sent: Readonly<Record<string, unknown>>): void;
     /** The core refused: the message shows beside these keys, and their values stay in the form. */
     onRefused(keys: string[], message: string): void;
     /** These keys start a new try: any earlier refusal or "Saved" beside them goes. */
@@ -158,6 +180,8 @@ export function createAutosave(deps: AutosaveDeps) {
     const inFlight = new Set<string>();
     /** The value each refused key had when it was refused: a flush does not send it again. */
     const refusedAt = new Map<string, unknown>();
+    /** The value each key in flight is being saved with: a flush does not send it again while it runs. */
+    const sentAt = new Map<string, unknown>();
     const asRecord = (x: MusicSettings) => x as unknown as Record<string, unknown>;
 
     function held(): ReadonlySet<string> {
@@ -182,13 +206,13 @@ export function createAutosave(deps: AutosaveDeps) {
         if (bad.length) refuse(bad, NUMBER_NEEDED_TEXT);
         const send = changed.filter(k => !bad.includes(k));
         if (!send.length) return;
-        for (const k of send) inFlight.add(k);
+        for (const k of send) { inFlight.add(k); sentAt.set(k, asRecord(form)[k]); }
         notify();
         try {
             const a = await deps.save(draftForKeys(stored, form, send));
             if (a.ok) {
                 for (const k of send) refusedAt.delete(k);
-                deps.onSaved(send);
+                deps.onSaved(send, Object.fromEntries(send.map(k => [k, asRecord(form)[k]])));
             } else if (a.field && send.includes(a.field)) {
                 // The core named the key at fault and wrote nothing: that key shows the refusal, the others go again.
                 refuse([a.field], a.message);
@@ -200,7 +224,7 @@ export function createAutosave(deps: AutosaveDeps) {
                 refuse(send, a.message);
             }
         } finally {
-            for (const k of send) inFlight.delete(k);
+            for (const k of send) { inFlight.delete(k); sentAt.delete(k); }
             notify();
         }
     }
@@ -238,6 +262,7 @@ export function createAutosave(deps: AutosaveDeps) {
             for (const k of Object.keys(form)) {
                 if (form[k] === stored[k]) continue;
                 if (refusedAt.has(k) && refusedAt.get(k) === form[k]) continue;
+                if (sentAt.has(k) && sentAt.get(k) === form[k]) continue;
                 dirty.add(k);
             }
             notify();

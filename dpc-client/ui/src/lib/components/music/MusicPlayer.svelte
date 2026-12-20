@@ -250,9 +250,14 @@
   let settingsSection = $state<MusicSettingsSection | null>(null);
   let settingsJump = $state(0);
 
+  let settingsCard: { close(): Promise<void> } | undefined = $state();
+
   function toggleSettings() {
-    settingsOpen = !settingsOpen;
     settingsSection = null;
+    // Closing goes through the card's own Close: a focused field's edit is sent first and the card stays open,
+    // with the refusal beside the field, when the core refuses it (collapsing would drop the edit unseen).
+    if (settingsOpen && settingsCard) { void settingsCard.close(); return; }
+    settingsOpen = !settingsOpen;
   }
 
   function openSettings(section: MusicSettingsSection) {
@@ -1194,7 +1199,7 @@
         </div>
 
         {#if settingsOpen}
-          <MusicSettings section={settingsSection} jump={settingsJump} onjumped={() => (settingsSection = null)} onclose={() => (settingsOpen = false)} />
+          <MusicSettings bind:this={settingsCard} section={settingsSection} jump={settingsJump} onjumped={() => (settingsSection = null)} onclose={() => (settingsOpen = false)} />
         {/if}
 
         {#if view === 'create'}

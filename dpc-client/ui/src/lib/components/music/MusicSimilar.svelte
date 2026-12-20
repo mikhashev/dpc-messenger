@@ -129,6 +129,7 @@
     form.caption = '';
     form.captionEdited = false;
     form.engineChosen = false;          // each mode starts on the engine the report gives it
+    form.vocalNotes = '';               // a cover's vocal notes belong to that cover; the core's default is used again
     if (caps) form.engine = defaultEngine(caps, m);
     errors = {};
     done = '';

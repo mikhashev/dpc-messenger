@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { emptyMusicSettings, musicSettingsPayload, type MusicSettings } from './musicSettings';
 import {
-    audioCppDownloadKeys, commitsOnEnter, createAutosave, createSerialRunner, downloadState, draftForKeys,
+    adoptSaved, audioCppDownloadKeys, commitsOnEnter, createAutosave, createSerialRunner, downloadState, draftForKeys,
     isMissingNumber, mergeLoaded, NUMBER_NEEDED_TEXT,
 } from './musicSettingsAutosave';
 import type { MusicAnswer } from './musicPlayer';
@@ -420,5 +420,65 @@ describe('Enter in a field commits it', () => {
         expect(commitsOnEnter({ key: 'a' }, { tagName: 'INPUT', type: 'text' })).toBe(false);
         expect(commitsOnEnter({ key: 'Enter', isComposing: true }, { tagName: 'INPUT', type: 'text' })).toBe(false);
         expect(commitsOnEnter({ key: 'Enter' }, null)).toBe(false);
+    });
+});
+
+describe('a value the core stores normalised (P1-5)', () => {
+    it('the form takes the stored form of a key just saved, so Download is not unsaved for ever', () => {
+        const stored = { ...emptyMusicSettings(), audiocpp_models_dir: 'D:/models' };
+        const draft = { ...emptyMusicSettings(), audiocpp_models_dir: 'D:/models ' };
+        const form = adoptSaved(draft, stored, { audiocpp_models_dir: 'D:/models ' }, ['audiocpp_models_dir']);
+        expect(form.audiocpp_models_dir).toBe('D:/models');
+        const keys = audioCppDownloadKeys('yue2', true);
+        expect(downloadState(keys, { held: new Set(), refreshing: false, form: draft, stored })).toBe('unsaved');
+        expect(downloadState(keys, { held: new Set(), refreshing: false, form, stored })).toBe('ready');
+    });
+
+    it('a neighbour: a key edited again during the save keeps the newer value; an unsent key is untouched', () => {
+        const stored = { ...emptyMusicSettings(), audiocpp_models_dir: 'D:/models', export_dir: 'E:/x' };
+        const draft = { ...emptyMusicSettings(), audiocpp_models_dir: 'D:/models2', export_dir: 'E:/y ' };
+        const form = adoptSaved(draft, stored, { audiocpp_models_dir: 'D:/models ' }, ['audiocpp_models_dir']);
+        expect(form.audiocpp_models_dir).toBe('D:/models2');
+        expect(form.export_dir).toBe('E:/y ');
+    });
+
+    it('the autosave reports the values it sent', async () => {
+        const seen: Record<string, unknown>[] = [];
+        const form = { ...emptyMusicSettings(), export_dir: 'D:/a ' };
+        const stored = emptyMusicSettings();
+        const auto = createAutosave({
+            stored: () => stored, form: () => ({ ...form }), save: async () => ok(),
+            onSaving: () => {}, onSaved: (_k, sent) => seen.push(sent), onRefused: () => {}, onCleared: () => {},
+        });
+        await auto.commit('export_dir');
+        expect(seen).toEqual([{ export_dir: 'D:/a ' }]);
+    });
+});
+
+describe('Close right after a blur does not send twice (P2)', () => {
+    it('a flush while the same value is in flight sends nothing more; the neighbour: a newer value goes after it', async () => {
+        let release: () => void = () => {};
+        const gate = new Promise<void>(res => { release = res; });
+        const r = rig(async () => { await gate; return refused('no', 'yue2_port'); });
+        r.form.yue2_port = 70000;
+        void r.auto.commit('yue2_port');          // the blur
+        const done = r.auto.flush();               // the click on Close
+        release();
+        await done;
+        expect(r.sent.length).toBe(1);
+        r.form.yue2_port = 70001;
+        await r.auto.flush();
+        expect(r.sent.length).toBe(2);
+    });
+});
+
+describe('Download waits for its own keys\' reload only (P2)', () => {
+    const base = emptyMusicSettings();
+    const keys = audioCppDownloadKeys('yue2', true);
+    const ctx = { held: new Set<string>(), refreshing: false, form: base, stored: base };
+    it('a reload after an unrelated key leaves the row ready; after its own key it is busy', () => {
+        expect(downloadState(keys, { ...ctx, refreshingKeys: ['lrclib_enabled'] })).toBe('ready');
+        expect(downloadState(keys, { ...ctx, refreshingKeys: ['audiocpp_models_dir'] })).toBe('busy');
+        expect(downloadState(keys, { ...ctx, refreshingKeys: [] })).toBe('ready');
     });
 });

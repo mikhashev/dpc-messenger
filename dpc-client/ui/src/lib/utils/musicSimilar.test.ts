@@ -317,3 +317,66 @@ describe('Open in form on a cover job (the form from the job\'s parameters)', ()
         expect(p).not.toHaveProperty('vocal_notes');
     });
 });
+
+describe('a cover on another backbone (review P1-6, P2)', () => {
+    const door = (status: string, reason = '') => ({ status, reason });
+    const capsOf = (opts: { stock?: string; sheet?: boolean; rsftw?: boolean; rstw?: boolean }) => ({
+        engines: { yue2: { backbones: {
+            stock: { present: true }, 'rs-tw': { present: opts.rstw ?? true },
+            'rs-ftw-4.6b-v2': { present: false, audiocpp: { present: opts.rsftw ?? true } },
+        } } },
+        audiocpp: { packages: [{ family: 'sheetsage2', present: opts.sheet ?? true }] },
+        features: { cover: { cover_engines: { yue2: door(opts.stock ?? 'unsupported', 'stock door shut'), acestep: door('supported') } } },
+    });
+    const cover = (backbone: string) => ({ ...emptySimilarForm(local, 'cover'), backbone });
+
+    it('RS-FTW runs without the stock door, but not without SheetSage2 or its package', () => {
+        expect(songSupport(capsOf({}), cover('rs-ftw-4.6b-v2')).ok).toBe(true);
+        expect(songSupport(capsOf({ sheet: false }), cover('rs-ftw-4.6b-v2'))).toEqual({ ok: false, reason: "audio.cpp's SheetSage2 package is not downloaded." });
+        expect(songSupport(capsOf({ rsftw: false }), cover('rs-ftw-4.6b-v2')).reason).toBe('RS-FTW 4.6B v2 (audio.cpp): not installed');
+    });
+
+    it('RS-TW follows the door (it runs on yue2.cpp only) and needs its file; stock is the door as before', () => {
+        expect(songSupport(capsOf({ stock: 'supported' }), cover('rs-tw')).ok).toBe(true);
+        expect(songSupport(capsOf({}), cover('rs-tw'))).toEqual({ ok: false, reason: 'stock door shut' });
+        expect(songSupport(capsOf({ stock: 'supported', rstw: false }), cover('rs-tw')).ok).toBe(false);
+        expect(songSupport(capsOf({}), cover('stock'))).toEqual({ ok: false, reason: 'stock door shut' });
+        expect(songSupport(capsOf({ stock: 'supported' }), cover('stock')).ok).toBe(true);
+    });
+
+    it('an acestep cover ignores the backbone', () => {
+        expect(songSupport(capsOf({ sheet: false }), { ...cover('rs-ftw-4.6b-v2'), engine: 'acestep' }).ok).toBe(true);
+    });
+
+    it('seed 0 is a seed: it is carried and sent; the neighbour, 1', () => {
+        const f = coverFormFromJob(local, { params: { source_track_id: 't', engine: 'yue2', caption: 'a', seed: 0 } });
+        expect(f.seed).toBe('0');
+        expect(validateSimilarForm(f)).toMatchObject({ ok: true, params: { seed: 0 } });
+        expect(coverFormFromJob(local, { params: { engine: 'yue2', caption: 'a', seed: 1 } }).seed).toBe('1');
+        const v = validateSimilarForm({ ...f, seed: '0' });
+        expect(v.ok && buildSimilarRequest(f, v.params).form).toMatchObject({ seed: 0 });
+    });
+
+    it('opening a job carries its title', () => {
+        const f = coverFormFromJob(local, { params: { engine: 'yue2', caption: 'a' }, request: { title: 'My rework' } });
+        expect(f.title).toBe('My rework');
+        expect(coverFormFromJob(local, { params: { engine: 'yue2', caption: 'a' }, request: null }).title).toBe('');
+        expect(coverFormFromJob(local, { params: { engine: 'yue2', caption: 'a' } }).title).toBe('');
+    });
+
+    it('ROSVOT is not sent with RS-TW (only audio.cpp runs it); the neighbours: stock and RS-FTW still send it', () => {
+        const base = { ...emptySimilarForm(local, 'cover'), caption: 'a', captionEdited: true, vocalNotes: 'rosvot' };
+        const p = (backbone: string) => { const v = validateSimilarForm({ ...base, backbone }); return v.ok ? v.params : null; };
+        expect(p('rs-tw')).not.toHaveProperty('vocal_notes');
+        expect(p('stock')).toMatchObject({ vocal_notes: 'rosvot' });
+        expect(p('rs-ftw-4.6b-v2')).toMatchObject({ vocal_notes: 'rosvot' });
+    });
+
+    it('a seed error does not hide the missing-lyrics error that carries the acestep offer', () => {
+        const f = { ...emptySimilarForm(local, 'cover'), caption: 'a', captionEdited: true, coverLyrics: 'none' as const, seed: 'abc' };
+        const v = validateSimilarForm(f);
+        expect(!v.ok && v.errors.form).toBe(MISSING_LYRICS);
+        const w = validateSimilarForm({ ...f, coverLyrics: 'reuse' });
+        expect(!w.ok && w.errors.form).toMatch(/Seed must be/);
+    });
+});
