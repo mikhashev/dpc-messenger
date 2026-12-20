@@ -29,6 +29,9 @@
     default_sample_rate: '48000', default_channels: '1', default_codec: 'opus', auto_transcribe: true,
   };
 
+  // Local Whisper aliases whose voice messages the transformers Whisper hears though audio.cpp's Whisper is here, and why.
+  let audiocppFallbacks: { alias: string; engine: string; why: string }[] = [];
+
   let loading = false;
   let loadError = '';
   let vtBusy = false, ltBusy = false, vmBusy = false;
@@ -49,6 +52,7 @@
         sendCommand('get_voice_messages_config', {}),
       ]);
       if (vt?.status === 'success') {
+        audiocppFallbacks = Array.isArray(vt.audiocpp_fallbacks) ? vt.audiocpp_fallbacks : [];
         // The get answers the cache switch as `cache_enabled`; the save writes the
         // config.ini key `cache_transcriptions`, which is what the draft holds.
         vtDraft = {
@@ -317,6 +321,11 @@
             Who transcribes a voice message and how the attempt is made. Read live by the running
             backend: a save takes effect without a restart.
           </p>
+          {#each audiocppFallbacks as note (note.alias)}
+            <p class="section-hint" data-testid="audiocpp-fallback">
+              <strong>Voice messages on '{note.alias}':</strong> {note.engine} Whisper — {note.why}
+            </p>
+          {/each}
           {#if vtError}
             <p class="section-error">{vtError}</p>
           {:else if vtSaved}

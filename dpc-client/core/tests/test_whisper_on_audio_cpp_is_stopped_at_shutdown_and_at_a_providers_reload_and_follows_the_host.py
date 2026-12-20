@@ -116,6 +116,7 @@ async def test_the_managers_shutdown_stops_every_server_even_one_no_provider_hol
 async def test_a_warm_server_is_a_loaded_model_and_the_estimates_and_the_cold_twin_read_it(tmp_path, monkeypatch):
     audiocpp_here(tmp_path, monkeypatch)
     p = provider(monkeypatch, device="auto")
+    monkeypatch.setattr("platform.system", lambda: "Linux")      # `auto` on a Mac is Metal, whatever the host says of a card
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     monkeypatch.setattr(wp.shutil, "which", lambda name: "nvidia-smi" if name == "nvidia-smi" else None)
     monkeypatch.delitem(sys.modules, "torch", raising=False)
@@ -155,8 +156,8 @@ async def test_a_reload_stops_the_server_of_a_provider_removed_and_keeps_the_one
         turbo, other = wp._AUDIOCPP_SLOTS[("turbo", False)].engine, wp._AUDIOCPP_SLOTS[("other", True)].engine
         assert turbo.alive() and other.alive()
         save(llm, "other")                                 # `turbo` is gone from providers.json
-        await until(lambda: not turbo.alive(), "the removed alias's server to stop")
-        assert ("turbo", False) not in wp._AUDIOCPP_SLOTS
+        await until(lambda: not turbo.alive() and ("turbo", False) not in wp._AUDIOCPP_SLOTS,
+                    "the removed alias's server to stop and leave the slots")
         assert other.alive() and wp._AUDIOCPP_SLOTS[("other", True)].engine is other
         # the neighbour: a reload that changes only the idle seconds keeps the server and its slot
         save(llm, "other", idle_unload_s=120)
@@ -178,8 +179,8 @@ async def test_a_reload_that_sends_the_calls_elsewhere_stops_the_server_it_leave
         body = dict(llm.test_body)
         body["providers"] = [{**body["providers"][0], **change}]
         llm.save_config(body)
-        await until(lambda: not engine.alive(), "the server the alias left")
-        assert ("turbo", False) not in wp._AUDIOCPP_SLOTS
+        await until(lambda: not engine.alive() and ("turbo", False) not in wp._AUDIOCPP_SLOTS,
+                    "the server the alias left to stop and leave the slots")
     finally:
         await stop_all()
 
@@ -237,12 +238,16 @@ def test_auto_on_a_mac_is_metal_and_on_apple_silicon_with_mlx_it_is_mlx_whispers
 @pytest.mark.parametrize("hidden,torch_says,which,seen", [
     ("-1", None, "nvidia-smi", False),    # CUDA_VISIBLE_DEVICES hides the cards: no card, nvidia-smi or not
     ("", None, "nvidia-smi", False),
-    ("0", None, "nvidia-smi", True),      # no torch imported: nvidia-smi on the PATH
+    ("0", None, "nvidia-smi", True),      # nvidia-smi on the PATH
     ("0", None, None, False),
-    (None, True, None, True),             # a torch the backend imported answers
-    (None, False, "nvidia-smi", False),
+    (None, None, "nvidia-smi", True),
+    (None, None, None, False),
+    # torch is never asked, imported or not: a CPU-only torch on a host with a card must not flip the answer
+    (None, False, "nvidia-smi", True),
+    (None, True, None, False),
+    ("0", False, "nvidia-smi", True),
 ])
-def test_a_card_is_seen_from_the_environment_a_torch_already_imported_or_nvidia_smi(
+def test_a_card_is_seen_from_the_environment_and_nvidia_smi_never_from_torch(
         monkeypatch, hidden, torch_says, which, seen):
     import types
     if hidden is None:
@@ -252,15 +257,34 @@ def test_a_card_is_seen_from_the_environment_a_torch_already_imported_or_nvidia_
     if torch_says is None:
         monkeypatch.delitem(sys.modules, "torch", raising=False)
     else:
+        def refuses():
+            raise AssertionError("torch was asked")
         monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(
-            cuda=types.SimpleNamespace(is_available=lambda: torch_says)))
+            cuda=types.SimpleNamespace(is_available=lambda: refuses())))
     monkeypatch.setattr(wp.shutil, "which", lambda name: which)
     assert wp._card_seen() is seen
+
+
+def test_importing_torch_mid_session_does_not_flip_a_cuda_slot_to_the_cpu(monkeypatch):
+    """The slot a warm CUDA server holds is `(alias, False)`: an alias that read torch for the card would have turned to
+    `(alias, True)` the moment a CPU-only torch was imported, and orphaned it."""
+    import types
+    audiocpp_here_source(monkeypatch)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(wp.shutil, "which", lambda name: "nvidia-smi")
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    p = provider(monkeypatch, device="auto")
+    before = p._audiocpp_target()
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False)))
+    assert before == (False, None) and p._audiocpp_target() == before
 
 
 @pytest.mark.asyncio
 async def test_an_auto_alias_on_a_host_with_no_card_runs_the_server_backend_cpu_with_no_lease(tmp_path, monkeypatch):
     audiocpp_here(tmp_path, monkeypatch)
+    monkeypatch.setattr("platform.system", lambda: "Linux")      # `auto` on a Mac is Metal, whatever the host says of a card
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
     p = provider(monkeypatch, device="auto")
     try:

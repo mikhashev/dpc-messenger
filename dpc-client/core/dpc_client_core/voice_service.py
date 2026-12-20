@@ -481,6 +481,17 @@ class VoiceService:
         logger.warning(f"No transcription providers found in priority list: {provider_priority}")
         return False
 
+    def _audiocpp_fallbacks(self) -> list:
+        """Each local Whisper alias whose voice messages the transformers Whisper hears though audio.cpp's Whisper is
+        here, with why (`audiocpp_fallbacks`); the voice settings show it. Two file stats at most, so it runs inline.
+        Never fails the settings read."""
+        try:
+            from .providers.whisper_provider import audiocpp_fallbacks
+            return audiocpp_fallbacks(dict(self.llm_manager.providers))
+        except Exception:
+            logger.warning("Reading why audio.cpp's Whisper does not hear a voice provider failed", exc_info=True)
+            return []
+
     async def get_voice_transcription_config(self) -> Dict[str, Any]:
         """
         Get voice transcription configuration.
@@ -493,6 +504,7 @@ class VoiceService:
         try:
             return {
                 "status": "success",
+                "audiocpp_fallbacks": self._audiocpp_fallbacks(),
                 "enabled": self.settings.get_voice_transcription_enabled(),
                 "sender_transcribes": self.settings.get_voice_transcription_sender_transcribes(),
                 "recipient_delay_seconds": self.settings.get_voice_transcription_recipient_delay_seconds(),

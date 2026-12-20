@@ -136,3 +136,26 @@ describe('the form loads its three sections and opens from the sidebar', () => {
     expect(page).toContain('bind:open={showVoiceSettingsEditor}');
   });
 });
+
+describe('the voice section says why a voice message is heard by the transformers Whisper', () => {
+  it('reads the notes from the voice transcription get and lists each one with its alias and reason', () => {
+    expect(editor).toContain('audiocppFallbacks = Array.isArray(vt.audiocpp_fallbacks) ? vt.audiocpp_fallbacks : [];');
+    expect(editor).toContain('{#each audiocppFallbacks as note (note.alias)}');
+    expect(editor).toContain("<strong>Voice messages on '{note.alias}':</strong> {note.engine} Whisper — {note.why}");
+  });
+
+  it('shows the notes above the form, in the voice transcription section, not in a save payload', () => {
+    const section = editor.indexOf('<h3>Voice transcription</h3>');
+    const notes = editor.indexOf('{#each audiocppFallbacks');
+    const next = editor.indexOf('<h3>Local transcription</h3>');
+    expect(section).toBeGreaterThan(-1);
+    expect(notes).toBeGreaterThan(section);
+    expect(notes).toBeLessThan(next);
+    const save = editor.match(/save_voice_transcription_config', \{\s*config: \{([\s\S]*?)\},\s*\}\)/);
+    expect(save![1]).not.toContain('audiocpp');
+  });
+
+  it('a get without the field leaves the list empty (an older backend)', () => {
+    expect(editor).toContain(': [];');
+  });
+});

@@ -403,10 +403,10 @@ async def test_l12_still_chooses_before_the_card_and_a_cpu_twin_that_does_not_st
     try:
         with pytest.raises(TwinDidNotLoad):
             await p2._the_cpu_twin().transcribe(str(a_voice(tmp_path)))
-        # the neighbour: a GPU alias whose server does not start fails the call with the reason
-        with pytest.raises(RuntimeError, match="Local Whisper transcription failed") as err:
-            await p2.transcribe(str(a_voice(tmp_path)))
-        assert not isinstance(err.value, TwinDidNotLoad)
+        # the neighbour: a GPU alias whose server does not start is heard by the transformers Whisper (Mike's call, team
+        # chat 975, 2026-12-20); the failure of the twin's start is the one that goes to the card's line
+        answer = await p2.transcribe(str(a_voice(tmp_path)))
+        assert answer["provider"] == "local_whisper" and len(p2.ran) == 1
     finally:
         await stop_all()
 

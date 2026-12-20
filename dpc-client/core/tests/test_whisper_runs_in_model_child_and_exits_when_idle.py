@@ -659,9 +659,9 @@ class TestErrorsReloadAndObservability:
             pid = p._child.pid
             assert pid is not None
 
-            snap = loaded_whisper_models()
+            # Only this provider's rows: in a long run other tests' providers may still be listed (a shared registry).
+            snap = [m for m in loaded_whisper_models() if m["name"] == "dictate"]
             assert len(snap) == 1
-            assert snap[0]["name"] == "dictate"
             assert snap[0]["in_process"] is False
             assert snap[0]["pid"] == pid
 
