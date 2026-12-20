@@ -82,6 +82,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -135,9 +136,10 @@ DECODE_TIMEOUT_S = 600.0
 # A named output becomes `<id>.wav`: only plain names, never a path.
 _PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # The server refuses a config with no models while model management is off (app/server/config.cpp).
-NOTHING_TO_REGISTER = ("audio.cpp has no model package to run: download Mel-Band RoFormer, ACE Music V1 Flash or a "
-                       "YuE2 RS-FTW package with its Download button in the Music Player's engine settings, beside the "
-                       "audio.cpp fields")
+NOTHING_TO_REGISTER = ("audio.cpp has no model package to run: download one of the packages it runs (Mel-Band "
+                       "RoFormer, ACE Music V1 Flash, ACE-Step 1.5 Turbo, a YuE2 package, SheetSage2, Qwen3-ASR, GigaAM, "
+                       "ROSVOT or Music Flamingo) with its Download button in the Music Player's engine settings, "
+                       "beside the audio.cpp fields")
 
 
 
@@ -816,6 +818,28 @@ class AudioCppServer(SupervisedEngine):
             config["api_key"] = api_key
         return config
 
+    @staticmethod
+    def _restrict_to_owner(path: Path) -> None:
+        """The config holds the API key: owner-only where the OS has modes (the temp file it was written through is
+        0600 already; this says so). Windows has no such mode, and its folder under the user's home is the user's."""
+        if os.name == "nt":
+            return
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            logger.warning("audio.cpp: could not restrict %s to its owner", path.name, exc_info=True)
+
+    def _remove_server_config(self) -> None:
+        """The key goes with the child that was given it: the file that holds it is removed once the server has ended
+        (the next start writes a new one with a new key)."""
+        try:
+            self.server_config_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("audio.cpp: could not remove %s after the server ended", self.server_config_path.name,
+                           exc_info=True)
+
     def build_command(self, port: int) -> List[str]:
         self._log_override_once()
         models = self._models_for_start()
@@ -824,6 +848,7 @@ class AudioCppServer(SupervisedEngine):
         self._api_key_enforced = None
         atomic_write_text(self.server_config_path,
                           json.dumps(self.server_config(port, models, self._api_key), indent=1))
+        self._restrict_to_owner(self.server_config_path)
         self._registered = {m.id: m for m in models}
         backend = ["--backend", self.config.backend] if getattr(self.config, "backend", None) else []
         return [str(self.config.binary), "--config", str(self.server_config_path), "--host", LOOPBACK,
@@ -917,9 +942,13 @@ class AudioCppServer(SupervisedEngine):
         # No run of this backend is in flight (it would hold its input): what is there was left by a crash.
         await asyncio.to_thread(self.sweep_inputs, "at the start")
         await super()._start_locked(previous_unloaded=previous_unloaded)
-        await self._probe_api_key()
 
     # -- the API key (app/server/README.md "API key", request_guard.h) -------------------
+
+    async def _after_healthy(self) -> None:
+        """The base start's hook, run before the state says `running`: a listener of that change reads
+        `api_key_enforced` already answered, never the `None` of a probe not yet made."""
+        await self._probe_api_key()
 
     def _client(self, timeout: float):
         """The shared HTTP client of every call: the key on each request as `Authorization: Bearer <key>` (`/health` needs
@@ -929,9 +958,10 @@ class AudioCppServer(SupervisedEngine):
         return httpx.AsyncClient(timeout=timeout, trust_env=False, headers=headers)
 
     async def _probe_api_key(self) -> None:
-        """Once the server is up: `GET /v1/models` with no key must answer 401. A 200 is a build that ignores the field
-        (it predates the key): one WARNING per binary, the start carries on and every call still sends the key. Nothing
-        else the probe could say fails the start, and `_api_key_enforced` is True, False or None (not known)."""
+        """Once the server is up: `GET /v1/models` with no key must answer 401. Any other answer (a 200 is a build that
+        ignores the field, it predates the key) is one WARNING per binary, the start carries on and every call still
+        sends the key. Nothing the probe could say fails the start, and `_api_key_enforced` is True, False (an answer
+        that was not 401) or None (no answer at all)."""
         if not self._api_key:
             return
         import httpx
@@ -943,16 +973,17 @@ class AudioCppServer(SupervisedEngine):
             logger.info("%s: asking whether the server enforces its API key failed: %s", self.DISPLAY,
                         type(exc).__name__)
             return
-        self._api_key_enforced = True if status == 401 else False if status == 200 else None
-        if self._api_key_enforced is False:
+        # Any answer but 401 is a server that did not turn the keyless request away: not enforced, said so, and not
+        # `None` (which is only "no answer", above).
+        self._api_key_enforced = status == 401
+        if not self._api_key_enforced:
             stamp = self._binary_key()
             if self._unenforced_logged != stamp:
                 self._unenforced_logged = stamp
-                logger.warning("%s: this audio.cpp build does not enforce the API key (GET /v1/models answered without "
-                               "one); its routes answer any local request, as before the key existed", self.DISPLAY)
-        elif self._api_key_enforced is None:
-            logger.info("%s: GET /v1/models without a key answered %s, neither 401 nor 200; whether the API key is "
-                        "enforced is not known", self.DISPLAY, status)
+                what = ("answered without one" if status == 200
+                        else f"answered {status}, not 401, without one")
+                logger.warning("%s: this audio.cpp build does not enforce the API key (GET /v1/models %s); its routes "
+                               "answer any local request, as before the key existed", self.DISPLAY, what)
 
     def _binary_key(self) -> tuple:
         binary = self.config.binary
@@ -1401,6 +1432,7 @@ class AudioCppServer(SupervisedEngine):
         self._registered.clear()
         self._api_key = None            # the next start makes its own
         self._api_key_enforced = None
+        self._remove_server_config()
 
     # -- letting go of the card -------------------------------------------------------
 
@@ -1722,8 +1754,13 @@ class NoCard:
 
 def transcriber_slug(alias: str, cpu: bool = False) -> str:
     """The alias as a file-name word, `-cpu` on a CPU server (a CPU twin's alias `x@cpu` already ends so), so two servers
-    of one alias, or a GPU alias and its CPU twin, never share a file."""
+    of one alias, or a GPU alias and its CPU twin, never share a file; a GPU alias whose own name ends `-cpu` gets a
+    short hash, so it never shares one with another alias's CPU server."""
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(alias)).strip("-.") or "whisper"
+    if not cpu and slug.endswith("-cpu"):
+        # A GPU alias that is itself named `x-cpu` would share `x`'s CPU server's files (config, log, inputs folder, and so
+        # the other's `sweep_inputs`): a short hash of the alias keeps them apart, and a twin's own `@cpu` is no such case.
+        return f"{slug}-{hashlib.sha256(str(alias).encode('utf-8')).hexdigest()[:6]}"
     return slug + ("-cpu" if cpu and not slug.endswith("-cpu") else "")
 
 

@@ -76,6 +76,14 @@ import sys
 from aiohttp import web
 
 
+def is_json_type(content_type: str) -> bool:
+    """request_guard.h's rule: the media type (parameters cut) is `application/json` or ends `+json`; a body of any
+    other type, or none named, is a 415."""
+    media = content_type.split(";", 1)[0].strip().lower()
+    return media == "application/json" or media.endswith("+json")
+
+
+
 # SheetSage2's native two-voice dialect with named sections, as the live run gave it.
 SHEETSAGE2_ABC = "\n".join([
     "X:1", "T:", "M:4/4", "L:1/16", "Q:1/4=120",
@@ -550,7 +558,7 @@ def main():
             resp = error(401, "missing or invalid API key; send Authorization: Bearer <api_key>", "authentication_error")
             resp.headers["WWW-Authenticate"] = "Bearer"
             return resp
-        if req.method == "POST" and req.can_read_body and "json" not in req.headers.get("Content-Type", "").lower():
+        if req.method == "POST" and req.can_read_body and not is_json_type(req.headers.get("Content-Type", "")):
             return error(415, "Content-Type must be application/json", "invalid_request_error")
         return await handler(req)
 

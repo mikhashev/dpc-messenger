@@ -697,6 +697,7 @@ class SupervisedEngine:
             props = await self._get_json(self.PROPS_PATH)
             self._answered_by(proc, self.PROPS_PATH)
             self._check_props(props)
+            await self._after_healthy()
         except BaseException as exc:
             try:
                 await self._stop_proc(proc, "failed_start")
@@ -718,6 +719,10 @@ class SupervisedEngine:
         self._watch_task = asyncio.ensure_future(self._watch(proc))
         if self._idle_task is None or self._idle_task.done():
             self._idle_task = asyncio.ensure_future(self._idle_loop())
+
+    async def _after_healthy(self) -> None:
+        """What an engine does once its child answers and before the state says `running` (audio.cpp asks whether its
+        server enforces its API key); a failure here fails the start like a failed `/props`. Nothing by default."""
 
     async def _spawn(self, cmd: List[str]) -> asyncio.subprocess.Process:
         proc = await asyncio.create_subprocess_exec(
