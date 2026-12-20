@@ -84,7 +84,7 @@
     : '');
   // The line under a same-style song's engine: audio.cpp when the 3B package and its audio tokenizer are here, else why it is yue2.cpp.
   let sameStyleRunsOn = $derived(yue2Same
-    ? runsOnText(caps, 'stock', null, null, caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === 'stock') ?? null, false, 'same_style')
+    ? runsOnText(caps, form.backbone, null, null, caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === (form.backbone || 'stock')) ?? null, false, 'same_style')
     : '');
   let describer = $derived(describerOf(caps));
   let selection = $derived(sectionFromRegion(region));
@@ -233,6 +233,15 @@
         </select>
       </label>
       {#if yue2Same}
+        <label class="field">
+          <span class="field-label">Backbone</span>
+          <select class="list-select" bind:value={form.backbone}>
+            {#each BACKBONE_CHOICES as b (b.key)}
+              {@const blocked = backboneBlocked(caps, b.key, null)}
+              <option value={b.key} disabled={!!blocked}>{b.label}{blocked ? ` (${blocked})` : ''}</option>
+            {/each}
+          </select>
+        </label>
         <label class="field">
           <span class="field-label">Opening from (s)</span>
           <input class="text-input num" type="text" inputmode="decimal" bind:value={form.sectionStart} />

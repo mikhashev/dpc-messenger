@@ -10,7 +10,7 @@
 // capability report already says.
 
 import {
-    BACKBONE_CHOICES, backboneBlocked, coverVerdict, runsOnAudioCpp, sheetsage2Present, type MusicJob, type MusicRequest,
+    BACKBONE_CHOICES, backboneBlocked, coverVerdict, runsOnAudioCpp, sameStyleVerdict, sheetsage2Present, type MusicJob, type MusicRequest,
 } from './musicCreate';
 
 export type SongMode = 'same_style' | 'cover';
@@ -96,7 +96,7 @@ export interface SimilarForm {
     coverScore: CoverScore;
     coverLyrics: 'reuse' | 'none';
     coverStrength: number;
-    /** A yue2 cover's backbone (the Create form's choices); `stock` is the core's default and is not sent. */
+    /** A yue2 cover's or same-style song's backbone (the Create form's choices); `stock` is the core's default and is not sent. */
     backbone: string;
     /** The job's `seed` as text; '' leaves it to the core. */
     seed: string;
@@ -274,6 +274,16 @@ export function songSupport(caps: any, form: SimilarForm): { ok: boolean; reason
         const problem = sourceAudioProblem(form, caps);
         if (problem) return { ok: false, reason: problem };
         if (!per) return { ok: false, reason: 'This core runs same style on acestep only.' };
+        // A named backbone is judged by the door's own rule for it (`features.same_style.same_style_by_backbone`); a
+        // backbone whose file is not here is said first, as the picker says it.
+        const backbone = form.backbone || 'stock';
+        if (backbone !== 'stock') {
+            const label = BACKBONE_CHOICES.find(b => b.key === backbone)?.label ?? backbone;
+            const blocked = backboneBlocked(caps, backbone, null);
+            if (blocked) return { ok: false, reason: `${label}: ${blocked}` };
+            const verdict = sameStyleVerdict(caps, backbone);
+            if (verdict) return { ok: verdict.status === 'supported', reason: verdict.reason ?? '' };
+        }
         return { ok: per.status === 'supported', reason: per.reason ?? '' };
     }
     if (per && per.status !== 'supported') return { ok: false, reason: per.reason ?? '' };
@@ -324,6 +334,8 @@ export function validateSimilarForm(form: SimilarForm): SimilarValidation {
             sectionS = b - a;
         }
         params.section_words_first = form.sectionWordsFirst !== false;
+        // The backbone a same-style song continues on (`generate_similar` takes it as a cover does); `stock` is not sent.
+        if (form.backbone && form.backbone !== 'stock') params.backbone = form.backbone;
     }
     // A cover is as long as its source on both engines: it sends no duration. Same style on yue2: the new part.
     if (form.mode !== 'cover') {

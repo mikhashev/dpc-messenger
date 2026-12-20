@@ -1097,7 +1097,8 @@ class MusicCapabilities:
     def check_params(self, job_type: str, params: Mapping[str, Any]) -> None:
         """Raise `job_schemas.ParamsError` when normalized `generate_from_text` params name a
         YuE2 backbone whose file is missing or an adapter the adapters folder does not hold, or a YuE2 `cover`
-        names a backbone nothing here can sing it on (`_cover_problem`).
+        names a backbone nothing here can sing it on (`_cover_problem`), or a YuE2 same-style song names a backbone nothing
+        here can continue on (`_same_style_problem`).
         Without a supervisor that reports them (a test stand-in), or while the engine is not
         installed, nothing is checked."""
         if job_type == js.COVER and js.engine_of(params) == js.ENGINE_YUE2:
@@ -1112,6 +1113,15 @@ class MusicCapabilities:
                 raise js.ParamsError(js.VOCAL_NOTES_PARAM if notes_only else "backbone",
                                      f"a cover on backbone {params.get('backbone') or js.YUE2_STOCK!r} "
                                      f"cannot run here: {problem}")
+            return
+        if job_type == js.GENERATE_SIMILAR and js.engine_of(params) == js.ENGINE_YUE2:
+            # A same-style song names the backbone it continues on, as a cover does; the same rule as the door.
+            if not self._engines:
+                return          # a single test probe reports nothing of audio.cpp or yue2.cpp's tokenizer
+            backbone = params.get("backbone") or js.YUE2_STOCK
+            problem = self._same_style_problem(backbone)
+            if problem:
+                raise js.ParamsError("backbone", f"a same-style song on backbone {backbone!r} cannot run here: {problem}")
             return
         if job_type != js.GENERATE_FROM_TEXT or js.engine_of(params) != js.ENGINE_YUE2:
             return

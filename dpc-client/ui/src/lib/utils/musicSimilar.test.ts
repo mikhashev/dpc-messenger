@@ -417,3 +417,41 @@ describe('a cover on another backbone (review P1-6, P2)', () => {
         expect(!w.ok && w.errors.form).toMatch(/Seed must be/);
     });
 });
+
+describe('a same-style song on another backbone (core generate_similar takes `backbone` as a cover does)', () => {
+    const sameStyle = (backbone: string) => ({ ...emptySimilarForm(local, 'same_style'), engine: 'yue2' as const, backbone });
+    const capsOf = (verdicts: Record<string, [string, string?]> | null) => ({
+        job_types: { generate_similar: { status: 'supported' } },
+        engines: { yue2: { backbones: { stock: { present: true }, 'rs-tw': { present: true }, 'rs-ftw-4.6b-v2': { present: true } } } },
+        features: { same_style: {
+            same_style_engines: { yue2: { status: 'supported', reason: 'stock door' }, acestep: { status: 'supported' } },
+            ...(verdicts ? { same_style_by_backbone: Object.fromEntries(
+                Object.entries(verdicts).map(([k, [status, reason = '']]) => [k, { status, reason }])) } : {}) } },
+    });
+
+    it('sends the backbone it names, and nothing for stock or on acestep', () => {
+        const rs = validateSimilarForm(sameStyle('rs-ftw-4.6b-v2'));
+        expect(rs.ok && rs.params.backbone).toBe('rs-ftw-4.6b-v2');
+        const stock = validateSimilarForm(sameStyle('stock'));
+        expect(stock.ok && 'backbone' in stock.params).toBe(false);
+        const empty = validateSimilarForm(sameStyle(''));
+        expect(empty.ok && 'backbone' in empty.params).toBe(false);
+        const onAcestep = validateSimilarForm({ ...sameStyle('rs-ftw-4.6b-v2'), engine: 'acestep' as const });
+        expect(onAcestep.ok && 'backbone' in onAcestep.params).toBe(false);
+    });
+
+    it('is judged by the backbone\'s own verdict, not the stock door', () => {
+        const caps = capsOf({ stock: ['supported'], 'rs-ftw-4.6b-v2': ['unsupported', 'needs the audio tokenizer'] });
+        expect(songSupport(caps, sameStyle('rs-ftw-4.6b-v2'))).toEqual({ ok: false, reason: 'needs the audio tokenizer' });
+        expect(songSupport(caps, sameStyle('stock')).ok).toBe(true);
+        const open = capsOf({ 'rs-ftw-4.6b-v2': ['supported'] });
+        expect(songSupport(open, sameStyle('rs-ftw-4.6b-v2'))).toEqual({ ok: true, reason: '' });
+    });
+
+    it('says a backbone whose file is not here first, and an older core without verdicts falls back to the engine door', () => {
+        const c = capsOf({ 'rs-ftw-4.6b-v2': ['supported'] }) as any;
+        c.engines.yue2.backbones['rs-ftw-4.6b-v2'].present = false;
+        expect(songSupport(c, sameStyle('rs-ftw-4.6b-v2')).reason).toBe('RS-FTW 4.6B v2 (audio.cpp): not installed');
+        expect(songSupport(capsOf(null), sameStyle('rs-tw'))).toEqual({ ok: true, reason: 'stock door' });
+    });
+});
