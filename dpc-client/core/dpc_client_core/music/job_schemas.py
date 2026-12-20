@@ -205,6 +205,14 @@ LEGACY_ACESTEP_ENGINE = "ace-step-1.5:text2music"  # the one value before 2026-1
 FROM_TEXT_ENGINE = LEGACY_ACESTEP_ENGINE           # the old name, kept for callers
 ENGINE_IDS = {ENGINE_YUE2: "yue2.cpp", ENGINE_ACESTEP: "acestep.cpp", ENGINE_ACEMUSIC: "audio.cpp"}
 
+# The words a capability report's `runs_on*` field takes for the program that does the work (one vocabulary:
+# `engines.acestep.runs_on_by_job[job].engine`, `features.describe.runs_on`).
+RUNS_ON_AUDIOCPP = "audio.cpp"
+RUNS_ON_LLAMA_SERVER = "llama-server"
+RUNS_ON_ACESTEP_CPP = "acestep.cpp"
+RUNS_ON_YUE2_CPP = "yue2.cpp"
+RUNS_ON_ENGINES = (RUNS_ON_AUDIOCPP, RUNS_ON_LLAMA_SERVER, RUNS_ON_ACESTEP_CPP, RUNS_ON_YUE2_CPP)
+
 # Both engines.
 VARIANTS_MIN, VARIANTS_MAX, VARIANTS_DEFAULT = 1, 4, 2
 SEED_MIN, SEED_MAX = 0, 2 ** 32 - 1

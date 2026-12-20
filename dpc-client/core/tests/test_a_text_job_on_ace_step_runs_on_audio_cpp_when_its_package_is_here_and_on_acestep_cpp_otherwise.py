@@ -328,7 +328,7 @@ def test_the_report_names_audio_cpp_for_the_jobs_it_carries_and_acestep_cpp_for_
     entry = report["engines"]["acestep"]
     assert (entry["state"], entry["available"], entry["id"]) == ("stopped", True, "audio.cpp")
     assert "ACE-Step 1.5 Turbo (audio.cpp)" in entry["reason"] and "(BF16)" in entry["reason"]
-    runs_on = entry["runs_on"]
+    runs_on = entry["runs_on_by_job"]
     assert {t: v["engine"] for t, v in runs_on.items()} == {
         "generate_from_text": "audio.cpp", "cover": "audio.cpp", "edit": "audio.cpp",
         "generate_similar": "acestep.cpp", "generate_from_lyrics": "acestep.cpp"}
@@ -355,8 +355,8 @@ def test_where_audio_cpp_cannot_the_report_follows_acestep_cpp_and_names_why_whe
     caps = _caps(audio)
     entry = caps.report()["engines"]["acestep"]
     assert (entry["state"], entry["id"]) == ("stopped", "acestep.cpp")      # acestep.cpp's own, as before
-    assert {v["engine"] for t, v in entry["runs_on"].items()} == {"acestep.cpp"}
-    assert why_in_reason in entry["runs_on"]["generate_from_text"]["reason"]
+    assert {v["engine"] for t, v in entry["runs_on_by_job"].items()} == {"acestep.cpp"}
+    assert why_in_reason in entry["runs_on_by_job"]["generate_from_text"]["reason"]
     assert str(tmp_path) not in json.dumps(caps.report()) and tmp_path.name not in json.dumps(caps.report())
     # Neither engine here: the reason says both.
     missing = _caps(audio, cpp_state="not_installed")
@@ -397,5 +397,5 @@ def test_the_other_precision_chosen_in_the_setting_makes_the_rule_follow_it(tmp_
 def test_a_single_test_probe_without_audio_cpp_among_the_engines_is_unchanged():
     caps = MusicCapabilities(lambda: EngineStatus(state="stopped", reason="the probe", supervised=True))
     report = caps.report()
-    assert report["engines"]["acestep"]["reason"] == "the probe" and "runs_on" not in report["engines"]["acestep"]
+    assert report["engines"]["acestep"]["reason"] == "the probe" and "runs_on_by_job" not in report["engines"]["acestep"] and "runs_on" not in report["engines"]["acestep"]
     assert report["actions"]["regenerate_region"]["status"] == "supported"

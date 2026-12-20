@@ -513,15 +513,16 @@ class MusicCapabilities:
                             name=ACE_STEP_ENGINE_NAME,
                             reason=f"{ACE_STEP_ENGINE_NAME}{f' ({label})' if label else ''}; acestep.cpp: {cpp.reason}")
 
-    def acestep_runs_on(self) -> Dict[str, Dict[str, Any]]:
+    def acestep_runs_on_by_job(self) -> Dict[str, Dict[str, Any]]:
         """Where each ACE-Step job type runs now, for the form's "runs on" words: `{job_type: {engine, reason}}`,
-        `engine` `audio.cpp` or `acestep.cpp`, `reason` what makes it so (the package is here, or what keeps the job on
+        `engine` `audio.cpp` or `acestep.cpp` (`js.RUNS_ON_ENGINES`'s words), `reason` what makes it so (the package is here, or what keeps the job on
         acestep.cpp). Built from the one rule (`acestep_audiocpp_problem`), so the report, the runner and a refusal agree."""
         out: Dict[str, Dict[str, Any]] = {}
         for job_type in (js.GENERATE_FROM_TEXT, js.COVER, "edit", js.GENERATE_SIMILAR, js.GENERATE_FROM_LYRICS):
             problem = self.acestep_audiocpp_problem(job_type)
-            out[job_type] = ({"engine": "audio.cpp", "reason": f"{ACE_STEP_ENGINE_NAME}: the server and the package are here"}
-                             if problem is None else {"engine": "acestep.cpp", "reason": _without_path(problem)})
+            out[job_type] = ({"engine": js.RUNS_ON_AUDIOCPP,
+                              "reason": f"{ACE_STEP_ENGINE_NAME}: the server and the package are here"}
+                             if problem is None else {"engine": js.RUNS_ON_ACESTEP_CPP, "reason": _without_path(problem)})
         return out
 
     def _ace_music_status(self) -> EngineStatus:
@@ -838,7 +839,7 @@ class MusicCapabilities:
                     "reason": f"checking the describer failed: {exc}"}
         runs_on = st.get("runs_on")
         return {"status": st.get("status") if st.get("status") in (SUPPORTED, UNSUPPORTED) else UNSUPPORTED,
-                "alias": st.get("alias"), "runs_on": runs_on if isinstance(runs_on, str) and runs_on else None,
+                "alias": st.get("alias"), "runs_on": runs_on if runs_on in js.RUNS_ON_ENGINES else None,
                 "reason": str(st.get("reason") or "")}
 
     def song_engine_status(self, job_type: str, key: str, *, needs_audio: bool,
@@ -1243,7 +1244,7 @@ class MusicCapabilities:
                 **_engine_licence_info(k),
                 **self._form_info(k),
                 **self._install_info(k),
-                **({"runs_on": self.acestep_runs_on()} if k == js.ENGINE_ACESTEP and self._engines else {}),
+                **({"runs_on_by_job": self.acestep_runs_on_by_job()} if k == js.ENGINE_ACESTEP and self._engines else {}),
             }
         vocal_separator_entry: Optional[Dict[str, Any]] = None
         if self._vocal_separator is not None:
