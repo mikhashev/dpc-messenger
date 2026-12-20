@@ -236,7 +236,8 @@ _SEEDED_KEYS: Dict[tuple, tuple] = {
     ('local_transcription', 'max_duration_seconds'): (
         '', 'Max audio duration in seconds for local Whisper; 0 = unlimited, empty = legacy max_file_size_mb'),
     ('music', 'auto_align_lyrics'): (
-        'true', 'Align generated vocal takes\' known lyrics to audio with local Whisper to create timed .lrc lyrics'),
+        'true', 'Align generated vocal takes\' known lyrics to audio, on GigaAM (audio.cpp) when [music] lyrics_transcriber '
+        'names it and it can serve, else local Whisper, to create timed .lrc lyrics'),
     ('music', 'default_engine'): (
         'yue2', 'Default music generation engine for new jobs (yue2 or acestep)'),
     ('comfyui', 'idle_unload_s'): (
