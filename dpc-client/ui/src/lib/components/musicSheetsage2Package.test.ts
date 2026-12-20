@@ -20,7 +20,9 @@ const sheet = (over: Partial<AudioCppPackage> = {}): AudioCppPackage => ({
 describe('a package with one precision in the engine settings table', () => {
     it('shows the precision as a word, with no select and no setting bound', () => {
         const block = create.slice(create.indexOf('{#each acPackages as pkg, i (pkg.install_key)}'), create.indexOf('id="ms-vs-python"'));
-        const one = block.slice(block.indexOf('{:else if !pkg.setting}'), block.search(/\{:else\}\s*<select/));
+        // the branch ends where the next one begins: ACE Music's own select (MusicSettings no longer has a catch-all select)
+        const start = block.indexOf('{:else if !pkg.setting}');
+        const one = block.slice(start, block.indexOf('{:else', start + 1));
         expect(one).toContain('data-audiocpp-one-precision');
         expect(one).toContain('pkg.precision.toUpperCase()');
         expect(one).not.toContain('<select');
