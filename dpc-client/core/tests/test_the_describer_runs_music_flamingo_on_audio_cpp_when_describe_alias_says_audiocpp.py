@@ -52,7 +52,7 @@ def test_the_earlier_turn_is_written_into_the_instruction_and_the_schema_into_wo
                                          earlier_turn=earlier)
     assert "A slow ballad." in text and describe.describe_free_prompt() in text and "Give the JSON." in text
     assert text.index("A slow ballad.") < text.index("Give the JSON.")           # the earlier turn comes first
-    assert text.endswith("no text before or after it.") and "JSON object only" in text
+    assert "no text before or after it" in text and "JSON object only" in text and text.endswith(".")
     # the neighbours: no response format, no JSON words; a blank earlier answer is no earlier turn
     assert "JSON object only" not in describe.audiocpp_instruction("Give it.", earlier_turn=earlier)
     for blank in ("", "   \n"):
@@ -504,3 +504,40 @@ def test_a_report_without_a_where_it_runs_says_none_and_a_llama_alias_says_llama
     assert caps.describer_status()["runs_on"] == "audio.cpp"
     caps._describer_probe = lambda: {"status": "supported", "alias": "a", "runs_on": 7, "reason": "z"}
     assert caps.describer_status()["runs_on"] is None                       # only a word counts
+
+
+# -- what Music Flamingo 2601 on audio.cpp answered live (2026-12-20): the object in Python's spelling ----------------
+
+
+GOOD = {"genre": "synth-pop", "tags": ["synth-pop", "melancholic"], "instruments": ["synth bass", "drums"],
+        "vocals": "male", "bpm": 136, "key": "E minor", "time_signature": "4/4", "mood": "melancholic",
+        "style": "synth-pop, electronic"}
+
+
+@pytest.mark.parametrize("text", [
+    json.dumps(GOOD),                                   # JSON, as a grammar gives it
+    repr(GOOD),                                         # single quotes: what the live model answered
+    "```json\n" + repr(GOOD) + "\n```",                 # the same inside a fence
+])
+def test_an_answer_in_json_or_in_pythons_spelling_parses_to_the_same_description(text):
+    assert describe.parse_describe_answer(text)["bpm"] == 136
+    assert describe.parse_describe_answer(text)["vocals"] == "male"
+
+
+@pytest.mark.parametrize("text", [
+    "{'genre': 'pop', 'tags': [",                       # cut off
+    "__import__('os').getcwd()",                        # code is never run: literals only
+    "['not', 'an', 'object']",                          # a literal, but not an object
+])
+def test_an_answer_that_is_neither_json_nor_a_literal_object_is_still_refused(text):
+    with pytest.raises(describe.DescribeError):
+        describe.parse_describe_answer(text)
+
+
+def test_the_instruction_for_a_model_without_a_grammar_names_every_key_and_the_vocals_list():
+    words = describe.audiocpp_instruction("Fill in the description.", response_format=describe.describe_response_format())
+    for key in describe.describe_schema()["required"]:
+        assert key in words
+    assert "exactly one of: none, male, female, mixed, choir, unknown" in words
+    assert "double quotes" in words
+    assert "Its keys" not in describe.audiocpp_instruction("Describe it.")    # the free turn carries no schema

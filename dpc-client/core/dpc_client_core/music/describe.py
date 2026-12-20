@@ -60,6 +60,7 @@ description asked for alone (`free_answer_blank`) is not kept either, for a read
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import logging
@@ -221,6 +222,14 @@ def _whole_object(text: str) -> Any:
     try:
         return json.loads(inner)
     except json.JSONDecodeError as exc:
+        # A model with no grammar (Music Flamingo on audio.cpp) may answer the object in Python's own spelling
+        # (single quotes): read as literals only, never evaluated as code.
+        try:
+            obj = ast.literal_eval(inner)
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            obj = None
+        if isinstance(obj, dict):
+            return obj
         raise DescribeError("failed", f"the describer's JSON does not parse: {exc.msg} at char {exc.pos}") from None
 
 
@@ -750,8 +759,26 @@ def audiocpp_instruction(prompt: str, *, response_format: Optional[Mapping[str, 
         text = (f"Earlier you were asked: {earlier_turn.get('prompt') or ''}\nYou described this recording like "
                 f"this:\n{str(earlier_turn['answer']).strip()}\n\nNow, about the same recording. {prompt}")
     if response_format:
-        text += " Answer with the JSON object only: no code fence, and no text before or after it."
+        text += (" Answer with the JSON object only: no code fence, and no text before or after it, with double quotes"
+                 " as JSON has them. " + _schema_in_words())
     return text
+
+
+def _schema_in_words() -> str:
+    """`describe_schema` as words, for a model with no grammar: the keys, what each holds, and the one closed list."""
+    schema = describe_schema()
+    parts = []
+    for key in schema["required"]:
+        spec = schema["properties"][key]
+        if "enum" in spec:
+            parts.append(f"{key} (exactly one of: {', '.join(spec['enum'])})")
+        elif spec["type"] == "array":
+            parts.append(f"{key} (a list of short texts)")
+        elif spec["type"] == "integer":
+            parts.append(f"{key} (a whole number from {spec['minimum']} to {spec['maximum']})")
+        else:
+            parts.append(f"{key} (text)")
+    return "Its keys, all of them and no others: " + "; ".join(parts) + "."
 
 
 def audiocpp_request(prompt: str, *, max_tokens: int, temperature: float = 0.0,
