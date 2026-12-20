@@ -549,13 +549,40 @@ def _precision(s: SettingsReader, key: str, offered: Mapping[str, PackagePrecisi
 _A_FOLDER_PATH = re.compile(r"(?<![\w.\-])(?:[A-Za-z]:)?[\\/](?:[^\s\\/:\"'|]+[\\/])+")
 
 
-def _without_paths(text: str, *paths: Path) -> str:
-    """`text` with the files `paths` (spelled with either slash), and any other path in it, cut down to the file's
-    name: an ffmpeg error quotes what it was given, and the message reaches a peer and the log."""
-    for path in paths:
-        full = str(path)
-        for spelled in {full, full.replace("\\", "/"), full.replace("/", "\\")}:
-            text = text.replace(spelled, Path(full).name)
+def _without_paths(text: str, *paths: Any) -> str:
+    """`text` with the files `paths` (a Path or a string) cut down to the file's name, their folders cut out, and any
+    other path in it cut to its tail: an ffmpeg error quotes what it was given, and the message reaches a peer and the log.
+    Each path is known as given and resolved, and matched with either slash at each separator, in any case; the
+    pattern `_A_FOLDER_PATH` is the last resort."""
+    found: Dict[str, Tuple[str, bool]] = {}   # spelled -> (what it becomes, whether it is a folder)
+    for given in paths:
+        if not given:
+            continue
+        here = Path(given)
+        spellings = {str(here)}
+        try:
+            spellings.add(str(here.resolve()))
+        except (OSError, RuntimeError, ValueError):
+            pass
+        for full in spellings:
+            found.setdefault(full, (Path(full).name, False))
+            for folder in Path(full).parents:
+                # An anchor alone (`C:\`, `/`, `.`) is no one's folder, nor is a bare relative name (`a`) one to cut
+                # out of every sentence.
+                if folder.name and any(sep in str(folder) for sep in "\\/"):
+                    found.setdefault(str(folder), ("", True))
+    for spelled in sorted(found, key=len, reverse=True):
+        if not any(sep in spelled for sep in "\\/"):
+            continue   # a bare name is left as it stands
+        replacement, is_folder = found[spelled]
+        pattern = "".join(r"[\\/]" if ch in "\\/" else re.escape(ch) for ch in spelled)
+        if is_folder:
+            # What follows a folder is another path of the same folder: a lone separator is left in front of it, for the
+            # pattern below to cut with the folders after it.
+            text = re.sub(pattern + r"(?:([\\/])|(?!\w))", lambda m: "/" if m.group(1) else "", text,
+                          flags=re.IGNORECASE)
+        else:
+            text = re.sub(pattern, lambda _m, r=replacement: r, text, flags=re.IGNORECASE)
     return _A_FOLDER_PATH.sub("", text)
 
 
@@ -571,7 +598,12 @@ def decode_to_wav(source: Path, dest: Path, *, rate: int, channels: int,
     if not found.ffmpeg:
         raise MusicEngineError("not_installed", "ffmpeg is not on PATH; audio.cpp takes WAV only at the model's own "
                                                 "rate, and DPC converts its input with ffmpeg (install ffmpeg)")
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        # The raw error names the folder; say the file's name and what kind of failure.
+        raise MusicEngineError("decode_failed", f"the folder for the WAV of {Path(source).name} could not be made "
+                                                f"({exc.__class__.__name__})") from None
     cmd = [found.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
            "-map", "0:a:0", "-vn", "-ac", str(channels), "-ar", str(rate), "-c:a", "pcm_s16le", "-f", "wav",
            str(dest)]
@@ -585,7 +617,8 @@ def decode_to_wav(source: Path, dest: Path, *, rate: int, channels: int,
         raise MusicEngineError("decode_failed", f"ffmpeg could not be run to convert {Path(source).name} to WAV "
                                                 f"({exc.__class__.__name__})") from None
     if result.returncode != 0:
-        err = _without_paths((result.stderr or b"").decode("utf-8", errors="replace"), source, dest).strip()[-400:]
+        err = _without_paths((result.stderr or b"").decode("utf-8", errors="replace"), source, dest,
+                             found.ffmpeg).strip()[-400:]
         raise MusicEngineError("decode_failed", f"ffmpeg could not convert {Path(source).name} to WAV at "
                                                 f"{rate} Hz (rc {result.returncode}): {err}")
 
@@ -704,9 +737,12 @@ class AudioCppServer(SupervisedEngine):
         # The card before any lock (ADR-052 section 3.2): asked for at once, never waited for.
         await self._card_for_a_start()
         async with self._start_lock():
-            if self.alive() and self._state == "running" and self._serves(list(wanted.values())):
-                self._consume_previous_unloaded()
-                return
+            # The look at a running server is taken under `_the_lock`, as the base start's is: a stop holds it while it
+            # unloads and signals, and a server in that stop is neither one to post to nor one to start on top of.
+            async with self._the_lock():
+                if self.alive() and self._state == "running" and self._serves(list(wanted.values())):
+                    self._consume_previous_unloaded()
+                    return
             swapped_previous = False
             try:
                 self._wanted = wanted
@@ -1638,7 +1674,7 @@ class AudioCppTranscriber(AudioCppServer):
         try:
             await self.stop(why)
         except Exception:
-            logger.warning("%s: stopping it after a cancelled call failed", self.DISPLAY, exc_info=True)
+            logger.warning("%s: stopping it after a cancelled or timed-out call failed", self.DISPLAY, exc_info=True)
 
     @staticmethod
     def _answer(result: Mapping[str, Any], asked: str, audio_s: Optional[float]) -> Dict[str, Any]:

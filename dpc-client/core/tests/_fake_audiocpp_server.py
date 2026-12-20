@@ -28,7 +28,7 @@ config says),
 answers a Base64 ABC `score` artifact and an `events` one; it needs audio input), `yue2` (above), `busy_run` (503 `server_busy`), `unload_fails` (500),
 `separation` (above), `asr_by_length` (a run of an `asr` model answers `phrase <ms>` from its input's length; exactly one second answers
 `\u2026`; a `gigaam_vad` run answers five spans whatever the mode; a `rosvot` run answers `ROSVOT_NOTES` as JSON whatever the mode), `qwen_segments` and `qwen_refuses_timestamps` (a run of a `qwen3_asr` model, below), `gigaam_empty` and `gigaam_text_only` (a run of a `gigaam_asr` model answers no speech, or a text with no times), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
-other requests meanwhile).
+other requests meanwhile; `FAKE_AUDIOCPP_SLOW_MODEL` names the one model id whose run is slow).
 `FAKE_AUDIOCPP_RECORD`, when set, is a folder where the start (`000-start.json`: argv and the config of the
 latest start; every start is one more line of `starts.jsonl`) and each POST body (`<n>-<route>.json`,
 numbered on from the files already there, so a restart overwrites none) are written. SIGTERM (POSIX) or SIGBREAK (Windows) stops it
@@ -220,7 +220,7 @@ def main():
         if audio is not None and not os.path.isfile(audio):
             return error(400, f"audio file not found: {audio}", "invalid_request_error")
         make_resident(model)
-        if "slow_run" in modes:
+        if "slow_run" in modes and os.environ.get("FAKE_AUDIOCPP_SLOW_MODEL", model) == model:
             await asyncio.sleep(float(os.environ.get("FAKE_AUDIOCPP_SLOW_S", "5")))
         if "separation" in modes and registered[model]["task"] == "sep":
             def stem(sample):

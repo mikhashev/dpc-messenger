@@ -775,7 +775,7 @@ class MusicCommandsMixin:
         on_the_server = False   # a request of this call is being run by the server: only then does a cancel leave a run
 
         async def run(model: str, request: Dict[str, Any], **kw: Any) -> Dict[str, Any]:
-            nonlocal on_the_server
+            nonlocal on_the_server, stop_why
 
             def request_goes_out() -> None:
                 nonlocal on_the_server
@@ -784,7 +784,11 @@ class MusicCommandsMixin:
                 result = await engine.run_task(model, request, on_sent=request_goes_out, **kw)
             except asyncio.CancelledError:
                 raise   # the run may still be there
-            except Exception:
+            except Exception as exc:
+                if on_the_server and isinstance(exc, MusicEngineError) and ac._timed_out(exc):
+                    # The request gave up waiting and the server runs it on: stopped as a cancel's run is.
+                    stop_why = ac.CANCEL_STOP
+                    raise
                 on_the_server = False   # refused or failed: the server is not running it
                 raise
             on_the_server = False
@@ -829,27 +833,35 @@ class MusicCommandsMixin:
                 raise MusicLibraryError("card_busy", f"{label} skipped: {exc.message}") from exc
             raise MusicLibraryError("transcription_failed", f"{label}: {exc.message}") from exc
         finally:
-            if work_dir is not None:
-                await asyncio.to_thread(engine.release_work_dir, work_dir)
-            if holder is not None and holder is not engine.card_lease and engine.alive():
-                # Beside a job on another engine: the card goes back to that job, not to a warm audio.cpp.
+            # Each step runs though the one before it was cancelled again (the work folder's removal is a thread's
+            # and goes on): the stop and the grant's return are what free the card.
+            try:
+                if work_dir is not None:
+                    await asyncio.to_thread(engine.release_work_dir, work_dir)
+            finally:
                 try:
-                    await engine.stop(stop_why)
-                except Exception:
-                    logger.warning("music: stopping audio.cpp after %s failed", purpose, exc_info=True)
-            elif (stop_why == ac.CANCEL_STOP and on_the_server and engine.alive()
-                  and not any(use is not own_use for use in uses)):
-                # A cancelled run is still on the server (this call's request reached it) and nothing else uses it
-                # (the job's own use does not count, open or already closed): no orphan inference on the card. The
-                # job's grant stays while its use is open; a grant this call opened goes with the stop.
-                try:
-                    await engine.stop(stop_why, keep_the_card=own_use is not None and own_use in uses)
-                except Exception:
-                    logger.warning("music: stopping audio.cpp after a cancelled %s failed", purpose, exc_info=True)
-            # A grant this call opened that brought no server up (refused, or failed before the spawn) goes back; a
-            # running server keeps it for the idle stop, and the job's own open use keeps its grant.
-            engine.card_lease.release_when_empty("music: audio.cpp's run ended with no engine running",
-                                                 holds=engine.alive)
+                    if holder is not None and holder is not engine.card_lease and engine.alive():
+                        # Beside a job on another engine: the card goes back to that job, not to a warm audio.cpp.
+                        try:
+                            await engine.stop(stop_why)
+                        except Exception:
+                            logger.warning("music: stopping audio.cpp after %s failed", purpose, exc_info=True)
+                    elif (stop_why == ac.CANCEL_STOP and on_the_server and engine.alive()
+                          and not any(use is not own_use for use in uses)):
+                        # A run is still on the server (a cancelled call's, or one that timed out; this call's request
+                        # reached it) and nothing else uses it (the job's own use does not count, open or already
+                        # closed): no orphan inference on the card. The job's grant stays while its use is open; a
+                        # grant this call opened goes with the stop.
+                        try:
+                            await engine.stop(stop_why, keep_the_card=own_use is not None and own_use in uses)
+                        except Exception:
+                            logger.warning("music: stopping audio.cpp after an abandoned %s failed", purpose,
+                                           exc_info=True)
+                finally:
+                    # A grant this call opened that brought no server up (refused, or failed before the spawn) goes
+                    # back; a running server keeps it for the idle stop, and the job's own open use keeps its grant.
+                    engine.card_lease.release_when_empty("music: audio.cpp's run ended with no engine running",
+                                                         holds=engine.alive)
         segments = segments_from_audiocpp(result, ASR_RATE)
         text = str(result.get("text") or "").strip() or " ".join(seg["text"] for seg in segments)
         language = result.get("language")

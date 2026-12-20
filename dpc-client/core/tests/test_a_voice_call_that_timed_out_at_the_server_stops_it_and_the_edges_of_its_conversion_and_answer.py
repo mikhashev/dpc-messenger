@@ -12,7 +12,6 @@ Server: `_fake_audiocpp_server.py`; ffmpeg is a stand-in.
 
 import asyncio
 import subprocess
-import threading
 from pathlib import Path
 
 import pytest
@@ -24,11 +23,9 @@ from tests.test_a_whisper_call_on_audio_cpp_is_serialized_cancelled_honestly_ans
     ffmpeg, here, runner_raising,
 )
 from tests.test_a_transcription_server_of_its_own_runs_whisper_on_audio_cpp_beside_the_music_server import (
-    a_voice, runs, until,
+    a_voice, runs,
 )
-from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_when_it_lets_go_of_the_card import (
-    RecordedFfmpeg, starts,
-)
+from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_when_it_lets_go_of_the_card import starts
 
 HOME = "C:/Users/<user>"
 
@@ -65,6 +62,7 @@ async def test_the_call_after_a_timeout_is_heard_on_a_server_started_again(tmp_p
         try:
             with pytest.raises(MusicEngineError):
                 await engine.transcribe(a_voice(tmp_path))
+            _short_timeout(engine, m, 30.0)      # the second call is not the one under test for a timeout
             monkeypatch.setenv("FAKE_AUDIOCPP_SLOW_S", "0")
             assert (await engine.transcribe(a_voice(tmp_path)))["text"]
             assert len(starts(record)) == 2 and engine.alive()
