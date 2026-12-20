@@ -74,3 +74,17 @@ def test_the_licence_changes_no_id_and_the_library_summary_carries_the_key():
     assert "licence_key" not in prov.summarize(rec)
     rec["licence"] = {"key": "mit", "non_commercial": "yes"}
     assert prov.summarize(rec)["non_commercial"] is None
+
+
+def test_music_flamingos_nvidia_licence_reads_as_non_commercial_and_a_neighbouring_licence_does_not():
+    nvidia = prov.licence_record("audio.cpp", models={
+        "describer": {"name": "Music Flamingo 2601", "file": "music-flamingo-2601-q8_0.gguf",
+                      "licence": "nvidia-oneway-noncommercial"}})
+    assert nvidia["non_commercial"] is True and "nvidia-oneway-noncommercial" in nvidia["key"]
+    assert "nvidia-oneway-noncommercial" in prov.NON_COMMERCIAL_LICENCES
+    mit = prov.licence_record("audio.cpp", models={
+        "separator": {"name": "Mel-Band RoFormer", "file": "mel-band-roformer-f16.gguf", "licence": "mit"}})
+    assert mit["non_commercial"] is False
+    # A derived take keeps it: a parent under the NVIDIA licence makes its child non-commercial too.
+    child = prov._with_parent_licence(mit, "nvidia-oneway-noncommercial", parent_name="Music Flamingo")
+    assert child["non_commercial"] is True

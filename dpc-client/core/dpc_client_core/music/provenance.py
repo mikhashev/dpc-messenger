@@ -143,7 +143,9 @@ _BIG_FIELDS = (
 # -- licences (module docstring, "Licence") ------------------------------------------------------
 
 LICENCE_UNKNOWN = "unknown"
-NON_COMMERCIAL_LICENCES = frozenset({"cc-by-nc-4.0", "cc-by-nc-sa-4.0"})
+# `nvidia-oneway-noncommercial`: Music Flamingo 2601's weights, the describer on audio.cpp (the NVIDIA OneWay
+# Noncommercial License); a take never carries it today, a record that does must read as non-commercial.
+NON_COMMERCIAL_LICENCES = frozenset({"cc-by-nc-4.0", "cc-by-nc-sa-4.0", "nvidia-oneway-noncommercial"})
 # Where each figure comes from: acestep.cpp and yue2.cpp code, and acestep.cpp's GGUF weights, are MIT
 # (ai-studio experiments/music-player/engine/acestep-cpp/BUILD.md "License", yue2-cpp/BUILD.md "Repo");
 # the stock YuE2 backbone is m-a-p/YuE2-3B, cc-by-nc-4.0 (yue2-cpp/BUILD.md "Official weights"), the RS-TW
