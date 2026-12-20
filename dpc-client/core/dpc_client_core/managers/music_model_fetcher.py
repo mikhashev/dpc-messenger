@@ -6,6 +6,7 @@ Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): `y
 `vocal-separator-models` (the Python separator's checkpoint), and one per audio.cpp package DPC
 runs (ADR-058): `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
 `audiocpp-qwen3-asr-models`, `audiocpp-gigaam-asr-models`, `audiocpp-gigaam-vad-models`, `audiocpp-rosvot-models`,
+`audiocpp-whisper-large-v3-turbo-models`,
 `audiocpp-yue2-rs-ftw-4.6b-v2-models`, `audiocpp-yue2-rs-ftw-4.6b-models` and `audiocpp-yue2-stock-models`
 (the YuE2 3B main GGUF with its VAE and sidecars, `AudioCppPackageSet.COMPANIONS`). Each file is
 pinned by its repository, the revision commit, its sha256 and its size, all read from the
@@ -311,6 +312,21 @@ GIGAAM_VAD_FILES: Dict[str, PinnedFile] = {
     "f32": PinnedFile(GIGAAM_ASR_REPO, GIGAAM_ASR_REVISION, "gigaam-vad-f32.gguf",
                       "GigaAM-VAD-GGUF/gigaam-vad-f32.gguf", 5387648,
                       "e520dc4193fc5f9f15f2a995db6341690368569b97c52b277fd3b8762bfd4cef", "f32"),
+}
+
+# Whisper large-v3-turbo Q8_0 (audio.cpp family `crisperwhisper`, which runs plain Whisper checkpoints: docs/models/
+# crisperwhisper.md, "Plain Whisper checkpoints"), read 2026-12-20 from the Hugging Face API (the repository's head
+# commit and the tree of that commit): amx-community's conversion of openai/whisper-large-v3-turbo, the repository
+# audio.cpp's model_specs/crisperwhisper.json names for the package `whisper_large_v3_turbo_q8_0` at this very revision.
+# audio.cpp's own repository (audio-cpp/audio.cpp-gguf) holds CrisperWhisper 2.0 only, whose licence is non-commercial,
+# so it is not used here. The sha256 is the file's LFS oid; the file on the owner's node hashes to it. The folder is the
+# one the node already has, named as the other packages' folders are.
+WHISPER_REPO = "amx-community/whisper-large-v3-turbo-GGUF"
+WHISPER_REVISION = "f9fa6fb36f38952b8d7fcce6e2272ae7429c78ea"
+WHISPER_LARGE_V3_TURBO_FILES: Dict[str, PinnedFile] = {
+    "q8_0": PinnedFile(WHISPER_REPO, WHISPER_REVISION, "whisper-large-v3-turbo-q8_0.gguf",
+                       "Whisper-Large-V3-Turbo-GGUF/whisper-large-v3-turbo-q8_0.gguf", 934337536,
+                       "434011140e91986a1964ca43bbab8568db40f7d53ffe7928daca94fb651c82b3", "q8_0"),
 }
 
 # ROSVOT (family rosvot), read 2026-12-19 from the Hugging Face API (tree of ROSVOT-GGUF and the repository's head
@@ -931,6 +947,21 @@ AUDIOCPP_ROSVOT_MODELS = AudioCppPackageSet(
                       "(audio.cpp docs/model_licenses.md, tests/rosvot/NOTICE): commercial use allowed, keep the notices")},
 )
 
+AUDIOCPP_WHISPER_LARGE_V3_TURBO_MODELS = AudioCppPackageSet(
+    engine="whisper_large_v3_turbo",
+    family="whisper_large_v3_turbo",
+    setting="",
+    default_precision="q8_0",
+    precisions=WHISPER_LARGE_V3_TURBO_FILES,
+    download_name="audiocpp-whisper-large-v3-turbo-models",
+    purpose="Hearing voice messages and transcribing audio with Whisper large-v3-turbo on audio.cpp",
+    consequence=("Voice messages and transcription stay on the transformers Whisper until its package is "
+                 "downloaded."),
+    licence={"key": "mit",
+             "url": f"https://huggingface.co/{WHISPER_REPO}/blob/{WHISPER_REVISION}/LICENSE",
+             "note": "MIT (the original weights, openai/whisper-large-v3-turbo): commercial use allowed"},
+)
+
 AUDIOCPP_YUE2_RS_FTW_V2_MODELS = AudioCppPackageSet(
     engine="yue2-rs-ftw-4.6b-v2",
     family="yue2",
@@ -988,6 +1019,7 @@ SETS: Dict[str, MusicModelSet] = {
     "gigaam_asr": AUDIOCPP_GIGAAM_ASR_MODELS,
     "gigaam_vad": AUDIOCPP_GIGAAM_VAD_MODELS,
     "rosvot": AUDIOCPP_ROSVOT_MODELS,
+    "whisper_large_v3_turbo": AUDIOCPP_WHISPER_LARGE_V3_TURBO_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
     "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,
@@ -1002,6 +1034,7 @@ AUDIOCPP_PACKAGE_SETS: Dict[str, AudioCppPackageSet] = {
     "gigaam_asr": AUDIOCPP_GIGAAM_ASR_MODELS,
     "gigaam_vad": AUDIOCPP_GIGAAM_VAD_MODELS,
     "rosvot": AUDIOCPP_ROSVOT_MODELS,
+    "whisper_large_v3_turbo": AUDIOCPP_WHISPER_LARGE_V3_TURBO_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
     "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,

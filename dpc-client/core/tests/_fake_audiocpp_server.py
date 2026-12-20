@@ -127,6 +127,7 @@ def main():
     ap.add_argument("--max-loaded-models", type=int, default=0)
     ap.add_argument("--idle-unload-ms", type=int, default=0)
     ap.add_argument("--log", action="store_true")
+    ap.add_argument("--backend", default=None)   # as the real server (main.cpp): cpu, cuda, metal, ...; only recorded
     args = ap.parse_args()
     with open(args.config, encoding="utf-8") as f:
         config = json.load(f)
@@ -297,6 +298,29 @@ def main():
                 {"start_sample": a, "end_sample": b, "confidence": 0.98} for a, b in (
                     (16000, 48000), (64000, 72000), (80000, 82000), (90000, 130000), (136000, 152000))],
                 "timing": {"wall_ms": 1.0}})
+        if "whisper_voice" in modes and registered[model]["task"] == "asr" and registered[model]["family"] == "crisperwhisper":
+            # Mode `whisper_voice`: Whisper on audio.cpp (family `crisperwhisper`, a plain Whisper checkpoint), for the voice provider. As
+            # DPC's own build answers: `language` "auto" detects (FAKE_AUDIOCPP_HEARD, default `ru`) and reports the
+            # language it found, any other language is echoed; `text`, `words` (`start_sample`/`end_sample` at 16 kHz)
+            # when `return_timestamps`, `timing`. Mode `whisper_upstream`: as an upstream build, `auto` fails the
+            # tokenizer lookup (500, assets.cpp) and no other language is detected. Mode `whisper_no_timestamps`:
+            # `return_timestamps` is refused (400).
+            language = request.get("language", "en")
+            if language == "auto" and "whisper_upstream" in modes:
+                return error(500, "CrisperWhisper tokenizer does not contain <|auto|>", "server_error")
+            if request.get("return_timestamps") and "whisper_no_timestamps" in modes:
+                return error(400, "return_timestamps is not supported by this stand-in", "invalid_request_error")
+            if language == "auto":
+                language = os.environ.get("FAKE_AUDIOCPP_HEARD", "ru")
+            answer = {"text": f"heard in {language}. second part", "language": language,
+                      "timing": {"wall_ms": 1.0, "audio_duration_ms": 4000.0}}
+            if request.get("return_timestamps"):
+                answer["words"] = [
+                    {"word": "heard", "start_sample": 16000, "end_sample": 24000},
+                    {"word": f"in {language}.", "start_sample": 24000, "end_sample": 40000},
+                    {"word": "second", "start_sample": 48000, "end_sample": 56000},
+                    {"word": "part", "start_sample": 56000, "end_sample": 64000}]
+            return web.json_response(answer)
         if "asr_by_length" in modes and registered[model]["task"] == "asr":
             return web.json_response({"text": phrase_text(audio), "language": request.get("language", "ru"),
                                       "timing": {"wall_ms": 1.0}})

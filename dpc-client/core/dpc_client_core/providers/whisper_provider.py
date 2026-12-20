@@ -1,6 +1,7 @@
 # dpc_client_core/providers/whisper_provider.py
 
 import asyncio
+import dataclasses
 import gc
 import math
 import os
@@ -266,6 +267,24 @@ def loaded_whisper_models() -> List[Dict[str, Any]]:
                 "ram_mb": tensor_mb if location != "vram" else None,
                 "vram_mib": tensor_mb if location == "vram" else None,
                 "pid": own_pid,
+            }
+        )
+    for (alias, cpu), slot in list(_AUDIOCPP_SLOTS.items()):
+        engine = slot.engine
+        pid = getattr(getattr(engine, "_proc", None), "pid", None)
+        if engine is None or not engine.alive() or pid is None:
+            continue
+        models.append(
+            {
+                "kind": "whisper",
+                "name": alias,
+                "model": "openai/whisper-large-v3-turbo",
+                "location": "ram" if cpu else "vram",
+                "device": "cpu" if cpu else slot.backend or "cuda",
+                "in_process": False,
+                "ram_mb": None,
+                "vram_mib": None,
+                "pid": pid,
             }
         )
     return models
@@ -564,6 +583,75 @@ def _shares_with_music(holder: Any) -> bool:
     """L11's one cell (decision 6): a Whisper lease may be granted beside a busy music lease, never
     beside another Whisper, an embedder or a supervisor (Mike #68)."""
     return getattr(holder, "kind", None) == "music"
+
+
+# -- Whisper on audio.cpp (Mike's call, DPC Project team chat 936-942, 2026-12-20) -----------------------------
+#
+# The provider type stays `local_whisper`; underneath, a call is heard by Whisper large-v3-turbo Q8_0 on an
+# `audiocpp_server` of this alias's own (`music/audiocpp.py` `AudioCppTranscriber`) when audio.cpp's binary and the
+# package are here, ffmpeg is on PATH, the alias asks for that model and nothing the audio.cpp Whisper lacks. Whatever
+# else (no binary, no package, an `mlx` device, another model, the music player's word-timestamp calls) is today's
+# transformers Whisper, untouched: the project is international, and nobody without this build loses a voice message.
+# The language is `auto` unless the caller sets one; no voice-activity detection, the file goes whole.
+_audiocpp_source: Optional[Callable[[], Any]] = None   # `[music]` audio.cpp settings as `audiocpp.AudioCppConfig`
+_audiocpp_home: Optional[Any] = None                   # the DPC home the engines' files live under
+_AUDIOCPP_SLOTS: Dict[Tuple[str, bool], "_AudioCppSlot"] = {}
+# `idle_stop_s` of a server that never idles out (`idle_unload_s` 0, as the transformers Whisper keeps its model).
+_NEVER_IDLE_S = 1e9
+# What the audio.cpp Whisper family has no key for, when the person set one: the provider says so naming it and the call
+# goes to the transformers Whisper, which has them. Their defaults, which a settings form may write out, refuse nothing.
+_TRANSFORMERS_ONLY_DEFAULTS = {
+    "temperature_fallback": (0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
+    "compression_ratio_threshold": 1.35,
+    "logprob_threshold": -1.0,
+    "no_speech_threshold": 0.6,
+    "condition_on_prev_tokens": False,
+}
+
+
+class _AudioCppSlot:
+    """One alias's audio.cpp server (`cpu` apart, so a GPU alias on a CPU device keeps files of its own) and what the
+    call that last used it said of it: the idle seconds and the backend, read by the engine's config source at its start."""
+
+    def __init__(self) -> None:
+        self.engine: Any = None
+        self.idle_fn: Callable[[], float] = lambda: 0.0
+        self.backend: Optional[str] = None
+
+
+def set_audiocpp_source(source: Optional[Callable[[], Any]], dpc_home: Any = None) -> None:
+    """Where providers read the audio.cpp settings (`[music] audiocpp_binary`, `audiocpp_models_dir`: a getter returning
+    `audiocpp.AudioCppConfig`, read at every start), and the DPC home. Injected by the service; None (a provider built
+    outside it) means no audio.cpp, today's path."""
+    global _audiocpp_source, _audiocpp_home
+    _audiocpp_source = source
+    _audiocpp_home = dpc_home
+
+
+def audiocpp_transcribers() -> List[Any]:
+    """The audio.cpp servers built so far, one per alias (and CPU twin)."""
+    return [slot.engine for slot in _AUDIOCPP_SLOTS.values() if slot.engine is not None]
+
+
+def audiocpp_unsupported_key(provider: Any, task: Optional[str]) -> Optional[str]:
+    """The first setting of `provider` (or the call's `task`) that the audio.cpp Whisper has no key for, as
+    `task=translate`, `no_speech_threshold`, ... or None. A key counts only when the person set it: `task` translate;
+    `temperature` other than 0 (audio.cpp decodes greedily; 0 is what it does); `temperature_fallback`,
+    `compression_ratio_threshold`, `logprob_threshold`, `no_speech_threshold` and `condition_on_prev_tokens` other
+    than the provider's own defaults. `batch_size`, `chunk_length_s`, `compile_model` and `use_flash_attention` are
+    the transformers' speed knobs and change no word, so they are not refused."""
+    if str(task if task is not None else getattr(provider, "task", "transcribe")).strip().lower() == "translate":
+        return "task=translate"
+    temperature = getattr(provider, "temperature", 0.7)
+    if temperature != 0.7 and not _a_zero(temperature):
+        return "temperature"
+    for key, default in _TRANSFORMERS_ONLY_DEFAULTS.items():
+        value = getattr(provider, key, default)
+        if isinstance(default, tuple):
+            value = tuple(value or ())
+        if value != default:
+            return key
+    return None
 
 
 _idle_unload_source: Optional[Callable[[], float]] = None
@@ -1487,6 +1575,164 @@ class LocalWhisperProvider(AIProvider):
         """The lease's `on_yield`: the object that owns the model now lets go."""
         return await self._current_owner().yield_card(why)
 
+    # -- Whisper on audio.cpp (see `set_audiocpp_source`) --
+
+    def _audiocpp_declines(self, task: Optional[str], with_detail: bool) -> Optional[Tuple[str, bool]]:
+        """`(reason, loud)` when this call is not for audio.cpp's Whisper, None when it may be (the binary and package
+        are asked next, `_audiocpp_engine`). `loud`: the person set something audio.cpp lacks, so the reason is said at
+        WARNING, once per key; the others are the ordinary routing of a call, said at DEBUG."""
+        if _audiocpp_source is None or _audiocpp_home is None:
+            return "audio.cpp is not configured here", False
+        if with_detail:
+            return "word timestamps with the hallucination options (the music player's Transcribe) stay on the transformers Whisper", False
+        from ..music.audiocpp import WHISPER_CHECKPOINT
+        if self.model_name != WHISPER_CHECKPOINT:
+            return f"audio.cpp has {WHISPER_CHECKPOINT}, this alias asks for {self.model_name}", False
+        if str(self.device).strip().lower() == "mlx":
+            return "an mlx device runs mlx-whisper", False
+        key = audiocpp_unsupported_key(self, task)
+        if key is not None:
+            return (f"audio.cpp's Whisper has no `{key}`, which '{self.alias}' sets: this call is heard by the "
+                    "transformers Whisper"), True
+        return None
+
+    def _audiocpp_slot(self) -> "_AudioCppSlot":
+        """This alias's slot (built once; a reloaded provider object of the same alias finds it again), with the idle
+        seconds and the backend this alias asks for now."""
+        from ..music import audiocpp
+        cpu = bool(self.is_cpu_twin or str(self.device).strip().lower() == "cpu")
+        slot = _AUDIOCPP_SLOTS.get((self.alias, cpu))
+        if slot is None:
+            slot = _AudioCppSlot()
+            _AUDIOCPP_SLOTS[(self.alias, cpu)] = slot
+            home = _audiocpp_home
+            alias = self.alias
+
+            def config_now() -> Any:
+                base = _audiocpp_source()
+                idle = slot.idle_fn()
+                slug = audiocpp.transcriber_slug(alias, cpu)
+                return dataclasses.replace(
+                    base, port=0, idle_stop_s=_NEVER_IDLE_S if idle <= 0 else idle, backend=slot.backend,
+                    log_path=home / "logs" / f"audiocpp-whisper-{slug}.log")
+
+            slot.engine = audiocpp.AudioCppTranscriber(
+                config_now(), alias=alias, dpc_home=home, cpu=cpu, config_source=config_now,
+                on_change=self._audiocpp_state_listener(alias))
+        slot.idle_fn = self._idle_unload_s
+        device = str(self.device).strip().lower()
+        slot.backend = "cpu" if cpu else ("metal" if device == "mps" else None)
+        return slot
+
+    @staticmethod
+    def _audiocpp_state_listener(alias: str) -> Callable[[Any], None]:
+        """The engine's state changes as the provider's unload notice: the UI's "warm" state drops when the server stops."""
+        seen = {"running": False}
+
+        def on_change(status: Any) -> None:
+            running = getattr(status, "state", None) == "running"
+            if seen["running"] and not running:
+                listener = _unloaded_listener
+                if listener is not None:
+                    try:
+                        listener(alias, "openai/whisper-large-v3-turbo", "idle_unload")
+                    except Exception:
+                        logger.debug("whisper unload listener failed", exc_info=True)
+            seen["running"] = running
+
+        return on_change
+
+    async def _audiocpp_engine(self, task: Optional[str], with_detail: bool) -> Optional[Any]:
+        """The audio.cpp server that hears this call, or None when the call goes to the transformers Whisper (the reason
+        is logged: once, at WARNING when the person set a key audio.cpp lacks). Asks the binary, the package, its pin and
+        ffmpeg in a thread."""
+        declined = self._audiocpp_declines(task, with_detail)
+        if declined is not None:
+            reason, loud = declined
+            self._note_audiocpp_decline(reason, loud)
+            return None
+        slot = self._audiocpp_slot()
+        problem = await asyncio.to_thread(slot.engine.problem)
+        if problem:
+            self._note_audiocpp_decline(f"audio.cpp cannot hear it here: {problem}", False)
+            return None
+        return slot.engine
+
+    def _note_audiocpp_decline(self, reason: str, loud: bool) -> None:
+        noted = self.__dict__.setdefault("_audiocpp_noted", set())
+        if reason in noted:
+            return
+        noted.add(reason)
+        (logger.warning if loud else logger.debug)("Whisper '%s': %s", self.alias, reason)
+
+    async def _transcribe_on_audiocpp(self, engine: Any, audio_path: str, release_if_loaded_here: bool,
+                                      language: Optional[str], *, purpose: Optional[str], wait_s: Optional[float],
+                                      expected_s: Optional[float], on_wait: Optional[Callable[[Dict[str, Any]], None]],
+                                      check: Optional[Callable[[], Awaitable[None]]], audio_s: Optional[float],
+                                      cpu_route: bool) -> Dict[str, Any]:
+        """One call on this alias's audio.cpp server (`AudioCppTranscriber.transcribe`): L12 first on a GPU alias (the
+        CPU twin may take it, `RoutedToCpu`), then the server's own card lease, the file whole, the language the caller
+        gave or `auto`. A binary that cannot detect the language is explained, never asked for another. A failure to start
+        before any audio is `TwinDidNotLoad` for a CPU twin (its caller goes to the card's line), as the transformers
+        twin's load failure is."""
+        from ..music.audiocpp import AUTO_UNSUPPORTED_CODE, MusicEngineError, TranscriberDidNotStart
+        what = purpose or "transcription"
+        if not engine.cpu and cpu_route:
+            routed = await self._choose_route(engine.card_lease, what, expected_s, audio_s, None)
+            if routed is not None:
+                raise routed
+        call_language = self.language if language is None else language
+        asked = None if asks_language(call_language) else language_code(call_language)
+        length = _a_positive(audio_s) or await asyncio.to_thread(audio_seconds, audio_path)
+        from pathlib import Path
+        owner = self._current_owner()
+        run = object()
+        was_alive = engine.alive()
+        owner._active_transcriptions += 1
+        owner._drained.clear()
+        if engine.cpu:
+            _CPU_RUNS[id(run)] = self.alias   # L12 point 3: CPU contention while it runs
+        try:
+            return await engine.transcribe(Path(audio_path), language=asked, audio_s=length, purpose=what,
+                                           wait_s=wait_s, expected_s=expected_s, on_wait=on_wait, check=check)
+        except TranscriberDidNotStart as exc:
+            if self.is_cpu_twin:
+                raise TwinDidNotLoad(exc.message) from exc
+            raise RuntimeError(f"Local Whisper transcription failed: {exc.message}") from exc
+        except MusicEngineError as exc:
+            if exc.code == AUTO_UNSUPPORTED_CODE:
+                logger.warning("Whisper '%s': %s", self.alias, exc.message)
+            else:
+                logger.error("Whisper '%s': audio.cpp failed: %s", self.alias, exc.message)
+            raise RuntimeError(f"Local Whisper transcription failed: {exc.message}") from exc
+        finally:
+            _CPU_RUNS.pop(id(run), None)
+            owner = self._current_owner()
+            if owner._active_transcriptions > 0:
+                owner._active_transcriptions -= 1
+            if owner._active_transcriptions == 0:
+                owner._drained.set()
+            if release_if_loaded_here and not was_alive and engine.alive():
+                try:
+                    await engine.stop("swap")
+                except Exception:
+                    logger.warning("Whisper '%s': releasing audio.cpp after the run failed", self.alias, exc_info=True)
+
+    async def _stop_audiocpp(self, why: str) -> None:
+        """An unload asked for, or the shutdown: this alias's audio.cpp servers are stopped unless one is hearing a file."""
+        for (alias, _cpu), slot in list(_AUDIOCPP_SLOTS.items()):
+            engine = slot.engine
+            if alias != self.alias or engine is None or not engine.alive():
+                continue
+            if engine.busy:
+                logger.info("Whisper '%s': audio.cpp is hearing a file; its stop (%s) is left to the idle stop",
+                            self.alias, why)
+                continue
+            try:
+                await engine.stop("swap")
+            except Exception:
+                logger.warning("Whisper '%s': stopping audio.cpp (%s) failed", self.alias, why, exc_info=True)
+
     # -- the CPU twin and L12 (ADR-052 S3d) --
 
     def _the_cpu_twin(self) -> "LocalWhisperProvider":
@@ -1876,6 +2122,8 @@ class LocalWhisperProvider(AIProvider):
         self._refuse_if_retired()
         if self.model_loaded:
             return
+        if await self._audiocpp_engine(None, False) is not None:
+            return   # audio.cpp's server starts on the first call (under a second); nothing is loaded ahead
         device, lease = await self._route_for_the_card()
         if lease is None:
             return await self._preload(None)
@@ -2098,6 +2346,7 @@ class LocalWhisperProvider(AIProvider):
         owner = self._current_owner()
         if owner is not self:
             return await owner.unload_model_async(reason)
+        await self._stop_audiocpp(reason)
         async with self._load_lock:
             child_running = getattr(self, "_child", None) is not None and self._child.is_running
             if not self.model_loaded and not child_running:
@@ -2128,6 +2377,7 @@ class LocalWhisperProvider(AIProvider):
             logger.warning("Whisper '%s': %d transcription(s) still running after %g s at shutdown; "
                            "unloading anyway", self.alias, self._active_transcriptions, timeout * 0.8)
         self.retire(detach_child=False)
+        await self._stop_audiocpp("shutdown")
 
         async def unload_under_lock():
             async with self._load_lock:
@@ -2639,6 +2889,13 @@ class LocalWhisperProvider(AIProvider):
                                             on_wait=on_wait, check=check, audio_s=audio_s,
                                             cpu_route=cpu_route, with_detail=with_detail)
         self._refuse_if_retired()
+        # audio.cpp's Whisper, when it is here and the call is one it can hear (`_audiocpp_engine`): its own server,
+        # its own card lease; the transformers Whisper below is every other call, as it always was.
+        engine = await self._audiocpp_engine(task, with_detail)
+        if engine is not None:
+            return await self._transcribe_on_audiocpp(
+                engine, audio_path, release_if_loaded_here, language, purpose=purpose, wait_s=wait_s,
+                expected_s=expected_s, on_wait=on_wait, check=check, audio_s=audio_s, cpu_route=cpu_route)
         device, lease = await self._route_for_the_card()
         if lease is None:
             return await self._transcribe_holding(audio_path, release_if_loaded_here, language, task, None,

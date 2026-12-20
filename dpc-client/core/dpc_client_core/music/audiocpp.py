@@ -79,6 +79,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import json
 import logging
 import os
@@ -320,6 +321,27 @@ ROSVOT_PACKAGE = ROSVOT_PRECISIONS[ROSVOT_PRECISION].package
 ROSVOT_LICENCE = "apache-2.0+mit"
 GIGAAM_ASR_LICENCE = "mit"
 
+# Whisper large-v3-turbo Q8_0 (audio.cpp family `crisperwhisper`, which runs plain Whisper checkpoints too:
+# docs/models/crisperwhisper.md), the model the voice provider `local_whisper` hears with when audio.cpp and this package are
+# here (Mike's call, DPC Project team chat 936-942, 2026-12-20; `AudioCppTranscriber`). One package, one precision, so no
+# `[music]` key chooses it; it is pinned in `managers/music_model_fetcher.py` (amx-community's conversion of
+# openai/whisper-large-v3-turbo, MIT). `WHISPER_PACKAGE_KEY` is the package's word for `precisions_of`, `package_name` and
+# the fetcher; the family audio.cpp is told is `crisperwhisper`. VRAM unmeasured by DPC.
+WHISPER_PACKAGE_KEY = "whisper_large_v3_turbo"
+WHISPER_MODEL_ID = "whisper_large_v3_turbo"
+WHISPER_FAMILY = "crisperwhisper"
+WHISPER_TASK = "asr"
+WHISPER_NAME = "Whisper large-v3-turbo"
+WHISPER_CHECKPOINT = "openai/whisper-large-v3-turbo"   # the provider's `model` this package stands for
+WHISPER_INPUT_RATE = 16000                              # the rate Whisper takes; a 16 kHz mono WAV
+WHISPER_PRECISION = "q8_0"
+WHISPER_PRECISIONS: Dict[str, PackagePrecision] = {
+    WHISPER_PRECISION: PackagePrecision(
+        WHISPER_PRECISION, Path("Whisper-Large-V3-Turbo-GGUF") / "whisper-large-v3-turbo-q8_0.gguf"),
+}
+WHISPER_PACKAGE = WHISPER_PRECISIONS[WHISPER_PRECISION].package
+WHISPER_LICENCE = "mit"
+
 # YuE2 on audio.cpp (audio.cpp docs/models/yue2.md: family `yue2`, task `gen`, lyrics and a style in, 48 kHz stereo
 # out, the ABC score and, with `export_semantic`, the semantic codes as artifacts). This slice runs the RS-FTW 4.6B
 # backbones (goldhub's finetunes of YuE2 3B with 38 layers instead of 28), each one GGUF file that holds the
@@ -413,6 +435,8 @@ def precisions_of(family: str, backbone: Optional[str] = None) -> Dict[str, Pack
         return GIGAAM_VAD_PRECISIONS
     if family == ROSVOT_FAMILY:
         return ROSVOT_PRECISIONS
+    if family == WHISPER_PACKAGE_KEY:
+        return WHISPER_PRECISIONS
     if family == YUE2_FAMILY and backbone in YUE2_PRECISIONS:
         return YUE2_PRECISIONS[str(backbone)]
     raise KeyError(f"{family} {backbone or ''}".strip())
@@ -434,6 +458,8 @@ def package_name(family: str, backbone: Optional[str] = None) -> str:
         return GIGAAM_VAD_NAME
     if family == ROSVOT_FAMILY:
         return ROSVOT_NAME
+    if family == WHISPER_PACKAGE_KEY:
+        return WHISPER_NAME
     return YUE2_NAMES[str(backbone)]
 
 
@@ -458,6 +484,9 @@ class AudioCppConfig:
     qwen3_asr_precision: str = QWEN3_ASR_DEFAULT_PRECISION
     gigaam_asr_precision: str = GIGAAM_ASR_DEFAULT_PRECISION
     yue2_precision: str = YUE2_DEFAULT_PRECISION
+    # `--backend` of the server (audio.cpp's own word: `cpu`, `cuda`, `metal`, ...); None passes none, and the server
+    # takes its default (cuda). Only the transcriber's CPU twin sets it (`AudioCppTranscriber`).
+    backend: Optional[str] = None
 
 
 def default_binary(dpc_home: Path) -> Path:
@@ -585,9 +614,10 @@ class AudioCppServer(SupervisedEngine):
         models = self._models_for_start()
         atomic_write_text(self.server_config_path, json.dumps(self.server_config(port, models), indent=1))
         self._registered = {m.id: m for m in models}
+        backend = ["--backend", self.config.backend] if getattr(self.config, "backend", None) else []
         return [str(self.config.binary), "--config", str(self.server_config_path), "--host", LOOPBACK,
                 "--port", str(port), "--max-loaded-models", str(MAX_LOADED_MODELS), "--idle-unload-ms", "0",
-                "--log"]
+                *backend, "--log"]
 
     def _models_for_start(self) -> List[ModelRegistration]:
         """What a start registers: what it was asked for, then every package present at its chosen precision
@@ -860,6 +890,15 @@ class AudioCppServer(SupervisedEngine):
         """ROSVOT's registration: its one package."""
         return ModelRegistration(ROSVOT_MODEL_ID, self.package_path(ROSVOT_PACKAGE), ROSVOT_FAMILY, ROSVOT_TASK)
 
+    def whisper_registration(self) -> ModelRegistration:
+        """Whisper large-v3-turbo's registration: its one package, family `crisperwhisper`, task `asr`."""
+        return ModelRegistration(WHISPER_MODEL_ID, self.package_path(WHISPER_PACKAGE), WHISPER_FAMILY, WHISPER_TASK)
+
+    def whisper_problem(self) -> Optional[str]:
+        """Why Whisper large-v3-turbo cannot run on audio.cpp here, without paths, or None when it can: the server
+        binary and the package are both here. The voice provider asks it (`AudioCppTranscriber.problem`)."""
+        return self._package_problem(lambda: WHISPER_PRECISIONS[WHISPER_PRECISION], WHISPER_NAME)
+
     def vocal_separation_problem(self) -> Optional[str]:
         """Why vocal separation cannot run on audio.cpp, without paths (the capability report reaches
         peers), or None when it can: the server binary and the chosen Mel-Band RoFormer package are both
@@ -978,6 +1017,8 @@ class AudioCppServer(SupervisedEngine):
             return GIGAAM_VAD_PRECISIONS[GIGAAM_VAD_PRECISION]
         if family == ROSVOT_FAMILY:
             return ROSVOT_PRECISIONS[ROSVOT_PRECISION]
+        if family == WHISPER_PACKAGE_KEY:
+            return WHISPER_PRECISIONS[WHISPER_PRECISION]
         return self.yue2_precision(str(backbone))
 
     def package_install_info(self, family: str, backbone: Optional[str] = None) -> Dict[str, Any]:
@@ -1010,7 +1051,8 @@ class AudioCppServer(SupervisedEngine):
                 (QWEN3_ASR_FAMILY, None, QWEN3_ASR_PRECISION_SETTING, self.qwen3_asr_precision().precision),
                 (GIGAAM_ASR_FAMILY, None, GIGAAM_ASR_PRECISION_SETTING, self.gigaam_asr_precision().precision),
                 (GIGAAM_VAD_FAMILY, None, None, GIGAAM_VAD_PRECISION),
-                (ROSVOT_FAMILY, None, None, ROSVOT_PRECISION)]
+                (ROSVOT_FAMILY, None, None, ROSVOT_PRECISION),
+                (WHISPER_PACKAGE_KEY, None, None, WHISPER_PRECISION)]
         rows += [(YUE2_FAMILY, backbone, YUE2_PRECISION_SETTING, word) for backbone in YUE2_PRECISIONS]
         folder = {"models_dir": str(self._settings_now().models_dir)}
         for family, backbone, setting, chosen in rows:
@@ -1278,3 +1320,268 @@ def _write_b64(data: str, dest: Path, what: str) -> None:
     tmp = dest.with_name(dest.name + ".part")
     tmp.write_bytes(raw)
     os.replace(tmp, dest)
+
+
+# -- the voice provider's own server: Whisper on audio.cpp -----------------------------
+
+
+# What an audio.cpp that has no `language=auto` answers: upstream builds default to `en`, take no `auto`, and the
+# tokenizer lookup for the language token fails (src/models/crisperwhisper/assets.cpp "tokenizer does not contain
+# <|auto|>"). DPC's own build (branch feat/whisper-language-detect, 5c3dc2aa) detects the language.
+AUTO_LANGUAGE_MARK = "<|auto|>"
+AUTO_UNSUPPORTED_CODE = "language_auto_unsupported"
+AUTO_UNSUPPORTED = ("this audio.cpp build cannot detect the language of speech (it has no language=auto): without a "
+                    "language audio.cpp's Whisper hears English and turns other speech into an English translation, so "
+                    "DPC does not ask it for one. Use DPC's own audio.cpp build, or set a language on the voice provider "
+                    "(its `language`, for example ru)")
+# The words of a sentence's end; a segment of the answer closes after one, or at the longest span below.
+_SENTENCE_END = (".", "?", "!", "\u2026", "\u3002", "\uff1f", "\uff01")
+SEGMENT_MAX_S = 30.0
+
+
+class TranscriberDidNotStart(MusicEngineError):
+    """The transcription server did not come up (not installed, port taken, refused by the host, failed start) before
+    any audio was processed: the CPU twin's caller goes on to the card's line (`providers/whisper_provider.py`)."""
+
+
+class NoCard:
+    """The lease of a server that holds no card: the transcriber's CPU twin runs `--backend cpu`, takes no place in the
+    card queue and is never asked to yield (ADR-052 3.1: a CPU device builds no lease). The surface `SupervisedEngine`
+    reads of a lease, all of it a no-op."""
+
+    granted = True
+    _grant_unloaded_holder = False
+    _starting = False
+    _draining = False
+
+    def __init__(self) -> None:
+        self._uses: Dict[Any, Any] = {}
+
+    def mark_starting(self) -> None:
+        pass
+
+    def mark_running(self) -> None:
+        pass
+
+    def release(self, why: str) -> None:
+        pass
+
+    def release_when_empty(self, why: str, holds: Optional[Callable[[], bool]] = None) -> None:
+        pass
+
+    def consume_grant_unloaded_holder(self) -> bool:
+        return False
+
+    async def acquire(self, what: str, **kw: Any) -> None:
+        pass
+
+    @contextlib.asynccontextmanager
+    async def use(self, what: str, **kw: Any):
+        yield
+
+
+def transcriber_slug(alias: str, cpu: bool = False) -> str:
+    """The alias as a file-name word, `-cpu` on a CPU server (a CPU twin's alias `x@cpu` already ends so), so two servers
+    of one alias, or a GPU alias and its CPU twin, never share a file."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(alias)).strip("-.") or "whisper"
+    return slug + ("-cpu" if cpu and not slug.endswith("-cpu") else "")
+
+
+def _shares_with_music(holder: Any) -> bool:
+    """L11's one cell (as `providers/whisper_provider.py`): a Whisper lease may be granted beside a busy music lease,
+    never beside another Whisper, an embedder or a supervisor."""
+    return getattr(holder, "kind", None) == "music"
+
+
+class AudioCppTranscriber(AudioCppServer):
+    """An `audiocpp_server` of its own that hears for one `local_whisper` alias (Mike's call, DPC Project team chat
+    936-942, 2026-12-20): Whisper large-v3-turbo Q8_0, nothing else registered, so a voice message neither waits for a
+    song generation on the music server nor unloads its model. What is its own, so that no sweep, lease or file of the
+    music server is touched:
+
+    - **its card lease** `whisper:<alias>:audio.cpp`, kind `transcription`, the `shares_with` rule Whisper's own lease has
+      (beside a busy music lease when the arithmetic fits); the transformers Whisper keeps `whisper:<alias>`, and the two
+      exclude each other in the card queue like any two holders. A CPU twin (`cpu=True`, `--backend cpu`) holds no lease
+      (`NoCard`);
+    - its config (`temp/audiocpp_whisper_<alias>.json`), log (`logs/audiocpp-whisper-<alias>.log`), identity cache and
+      input folder (`temp/audio-cpp-whisper-<alias>/`), so `sweep_inputs` at its start and stop removes only its own
+      leftovers, never a live WAV of the music server's `temp/audio-cpp/`;
+    - a free port (`port` 0), and the idle stop of the provider (`[local_transcription] idle_unload_s`, 0 = never): the
+      server is **stopped**, not only unloaded, when it is idle or yields the card, as a CUDA context of about 256 MiB
+      stays after an unload.
+
+    The calls are the provider's: `problem` says whether it can serve, `transcribe` runs one file."""
+
+    PORT_SETTING = "audiocpp_port"
+
+    def __init__(self, config: Any, *, alias: str, dpc_home: Path, cpu: bool = False,
+                 config_source: Optional[Callable[[], Any]] = None,
+                 on_change: Optional[Callable[[Any], None]] = None):
+        slug = transcriber_slug(alias, cpu)
+        self.alias = alias
+        self.cpu = bool(cpu)
+        self._slug = slug
+        # Instance words, set before the base builds its lease and hash cache from them.
+        self.KEY = f"whisper-{slug}"
+        self.DISPLAY = f"audio.cpp Whisper ({alias})"
+        self.NAME = f"{ENGINE_NAME}, {WHISPER_NAME}"
+        self.LOG_NAME = f"audiocpp-whisper-{slug}.log"
+        self.IDENTITY_CACHE = f"audiocpp_whisper_{slug}_identity_cache.json"
+        super().__init__(config, dpc_home=dpc_home, config_source=config_source, on_change=on_change)
+        # The binary that refused `language=auto`: asked again, it is not started (the answer would be the same).
+        self._auto_refused: Optional[tuple] = None
+
+    # -- what is its own ---------------------------------------------------------
+
+    def _new_card_lease(self) -> Any:
+        if self.cpu:
+            return NoCard()
+        from ..managers.card_lease import CardLease
+        return CardLease(
+            f"whisper:{self.alias}:audio.cpp", kind="transcription", engine=ENGINE_ID, display=self.DISPLAY,
+            vram_mib=None, yield_cost="engine", on_yield=self._yield_card, waits_for_engines=True,
+            shares_with=_shares_with_music, stop_hint="It lets go when idle; Stop stops it now.",
+            yield_bound_s=2 * _stop_grace_s())
+
+    @property
+    def server_config_path(self) -> Path:
+        return Path(self.dpc_home) / "temp" / f"audiocpp_whisper_{self._slug}.json"
+
+    @property
+    def inputs_dir(self) -> Path:
+        return Path(self.dpc_home) / "temp" / f"audio-cpp-whisper-{self._slug}"
+
+    def _models_for_start(self) -> List[ModelRegistration]:
+        """Whisper only: nothing of the music packages is registered here."""
+        out = dict(self._wanted)
+        if WHISPER_MODEL_ID not in out and self.package_present(WHISPER_PRECISIONS[WHISPER_PRECISION]):
+            out[WHISPER_MODEL_ID] = self.whisper_registration()
+        return list(out.values())
+
+    # -- can it serve ------------------------------------------------------------
+
+    def problem(self) -> Optional[str]:
+        """Why this server cannot hear a call now, without paths, or None when it can: the binary and the package are
+        here and the package is the one DPC pins, and ffmpeg is on PATH (audio.cpp takes WAV only at the model's rate,
+        and DPC converts with ffmpeg; the transformers Whisper decodes without it). A reason sends the call to the
+        transformers path. Blocking (a few `stat`s; the package's hash once per size and mtime): call it in a thread."""
+        why = self.whisper_problem()
+        if why:
+            return why
+        why = self.package_pin_problem(WHISPER_PACKAGE_KEY, WHISPER_PRECISIONS[WHISPER_PRECISION])
+        if why:
+            return why
+        if not MediaTools.discover().ffmpeg:
+            return ("ffmpeg is not on PATH; audio.cpp takes WAV only at the model's own rate, and DPC converts its "
+                    "input with ffmpeg")
+        return None
+
+    def _binary_key(self) -> tuple:
+        binary = self.config.binary
+        try:
+            st = binary.stat()
+            return (str(binary), st.st_size, st.st_mtime_ns)
+        except OSError:
+            return (str(binary), None, None)
+
+    # -- one call ------------------------------------------------------------------
+
+    async def transcribe(self, source: Path, *, language: Optional[str] = None, audio_s: Optional[float] = None,
+                         purpose: str = "transcription", wait_s: Optional[float] = None,
+                         expected_s: Optional[float] = None,
+                         on_wait: Optional[Callable[[Dict[str, Any]], None]] = None,
+                         check: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
+        """Hear `source` whole: no voice-activity detection, audio.cpp's Whisper windows it itself, 30 s at a time with
+        the previous words as context (docs/models/crisperwhisper.md; Mike's call, team chat 942). The language is
+        `auto` unless the caller gave one, which is passed on as it is; a binary that refuses `auto` is explained
+        (`AUTO_UNSUPPORTED_CODE`) and **never asked again without a language**: that would be an English translation of
+        other speech. Holds the card lease for the call (`in_use`: `wait_s`, `expected_s`, `on_wait` and `check` are
+        the lease line's), starts the server if it is not running, and leaves it running for the idle stop.
+
+        The answer is the provider's: `text`, `language` (what the server detected, else the one asked), `duration`,
+        `provider`, `segments` (`start`, `end`, `text`, cut from the word times)."""
+        lang = "auto" if language is None or not str(language).strip() else str(language).strip()
+        if lang.lower() == "auto":
+            lang = "auto"
+            if self._auto_refused is not None and self._auto_refused == self._binary_key():
+                raise MusicEngineError(AUTO_UNSUPPORTED_CODE, AUTO_UNSUPPORTED)
+        registration = self.whisper_registration()
+        timeout = 120.0 + 2.0 * float(audio_s) if isinstance(audio_s, (int, float)) and audio_s > 0 else None
+        try:
+            async with self.in_use(purpose, wait_s=wait_s, expected_s=expected_s, on_wait=on_wait, check=check,
+                                   vram_mib=None):
+                try:
+                    await self.start(models=[registration])
+                except MusicEngineError as exc:
+                    raise TranscriberDidNotStart(exc.code, exc.message) from exc
+                request: Dict[str, Any] = {"language": lang, "return_timestamps": True}
+                try:
+                    try:
+                        result = await self.run_task(WHISPER_MODEL_ID, request, source=Path(source),
+                                                     rate=WHISPER_INPUT_RATE, channels=1, timeout_s=timeout)
+                    except MusicEngineError as exc:
+                        if exc.code != "engine_refused" or "return_timestamps" not in exc.message:
+                            raise
+                        logger.info("%s: refused return_timestamps (%s); asking for the text alone", self.DISPLAY,
+                                    exc.message)
+                        request.pop("return_timestamps")
+                        result = await self.run_task(WHISPER_MODEL_ID, request, source=Path(source),
+                                                     rate=WHISPER_INPUT_RATE, channels=1, timeout_s=timeout)
+                except MusicEngineError as exc:
+                    if AUTO_LANGUAGE_MARK in exc.message and lang == "auto":
+                        self._auto_refused = self._binary_key()
+                        raise MusicEngineError(AUTO_UNSUPPORTED_CODE, AUTO_UNSUPPORTED) from exc
+                    raise
+        except asyncio.CancelledError:
+            # audio.cpp has no cancel for a run: stop the server (as a music job's cancel does), the card is free at once.
+            asyncio.ensure_future(self._stop_quietly(CANCEL_STOP))
+            raise
+        finally:
+            self.card_lease.release_when_empty("audio.cpp Whisper: the call ended with no server running",
+                                               holds=self.alive)
+        return self._answer(result, lang, audio_s)
+
+    async def _stop_quietly(self, why: str) -> None:
+        try:
+            await self.stop(why)
+        except Exception:
+            logger.warning("%s: stopping it after a cancelled call failed", self.DISPLAY, exc_info=True)
+
+    @staticmethod
+    def _answer(result: Mapping[str, Any], asked: str, audio_s: Optional[float]) -> Dict[str, Any]:
+        """The provider's answer from an `asr` result: the text, the language the server reports (the detected one for
+        `auto`; the one asked otherwise), the length, and segments cut from `words` (`{word, start_sample, end_sample}`
+        at the 16 kHz the file was sent at)."""
+        text = str(result.get("text") or "").strip()
+        reported = result.get("language")
+        language = reported.strip().lower() if isinstance(reported, str) and reported.strip() else (
+            "unknown" if asked == "auto" else asked.lower())
+        words: List[Tuple[str, float, float]] = []
+        for item in result.get("words") or []:
+            if not isinstance(item, dict):
+                continue
+            word, a, b = str(item.get("word") or "").strip(), item.get("start_sample"), item.get("end_sample")
+            if (not word or isinstance(a, bool) or not isinstance(a, (int, float))
+                    or isinstance(b, bool) or not isinstance(b, (int, float))):
+                continue
+            words.append((word, a / WHISPER_INPUT_RATE, max(a, b) / WHISPER_INPUT_RATE))
+        segments: List[Dict[str, Any]] = []
+        first = 0
+        for i, (word, start, end) in enumerate(words):
+            closes = word.endswith(_SENTENCE_END) or i == len(words) - 1 or words[i + 1][1] - words[first][1] > SEGMENT_MAX_S
+            if closes:
+                segments.append({"start": words[first][1], "end": end,
+                                 "text": " ".join(w for w, _a, _b in words[first:i + 1])})
+                first = i + 1
+        timing = result.get("timing") if isinstance(result.get("timing"), dict) else {}
+        ms = timing.get("audio_duration_ms")
+        duration = (ms / 1000.0 if isinstance(ms, (int, float)) and not isinstance(ms, bool) and ms > 0
+                    else (float(audio_s) if isinstance(audio_s, (int, float)) and audio_s > 0
+                          else (words[-1][2] if words else 0.0)))
+        return {"text": text, "language": language, "duration": duration, "provider": "local_whisper_audiocpp",
+                "segments": segments}
+
+
+def _stop_grace_s() -> float:
+    from .engine_base import STOP_GRACE_S
+    return STOP_GRACE_S

@@ -361,7 +361,12 @@ class SupervisedEngine:
         self._hashes = HashCache(music_dir_of(self.dpc_home) / self.IDENTITY_CACHE)
         # One standing on the card per engine (ADR-052 section 3.2): a job, a start by hand and a
         # contender's yield all go through it.
-        self.card_lease = CardLease(
+        self.card_lease = self._new_card_lease()
+
+    def _new_card_lease(self) -> Any:
+        """This engine's standing on the card: `music:<KEY>`, kind music. A server that is not a music
+        engine (the audio.cpp transcriber, `music/audiocpp.py`) builds its own."""
+        return CardLease(
             f"music:{self.KEY}", kind="music", engine=self.ENGINE, display=self.DISPLAY,
             vram_mib=self.VRAM_ESTIMATE_MIB, yield_cost="engine", on_yield=self._yield_card,
             waits_for_engines=True, stop_hint=_STOP_HINT,

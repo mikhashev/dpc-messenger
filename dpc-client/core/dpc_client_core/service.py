@@ -1299,6 +1299,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         embedding_model_child.set_circuit_open_listener(self._on_model_child_circuit_open)
         self.llm_manager = LLMManager(home / PROVIDERS_CONFIG)
         from .providers.whisper_provider import (
+            set_audiocpp_source,
             set_circuit_open_listener,
             set_cpu_route_source,
             set_idle_unload_source,
@@ -1310,6 +1311,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         set_model_child_source(self.settings.get_background_models_model_child)
         set_whisper_child_idle_source(self.settings.get_background_models_whisper_idle_s)
         set_cpu_route_source(self.settings.get_local_transcription_cpu_route)
+        # Whisper on audio.cpp when its binary and package are here (`[music] audiocpp_binary`, `audiocpp_models_dir`).
+        from .music import audiocpp as _audiocpp
+        set_audiocpp_source(lambda: _audiocpp.read_config(self.settings.get, home), home)
         set_unloaded_listener(self._on_whisper_unloaded)
         set_circuit_open_listener(self._on_model_child_circuit_open)
         from .managers.comfyui_card import (
