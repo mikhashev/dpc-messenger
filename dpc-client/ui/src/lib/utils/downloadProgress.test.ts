@@ -247,10 +247,10 @@ describe('the dialog and the notice', () => {
     });
 
     it('settings: a precision chosen and not yet stored offers no Download (Anti, team chat 750); the save is automatic', () => {
-        expect(settings).toContain('{@const unsaved = !!draft && draft !== pkg.precision}');
+        expect(settings).toContain('{@const dl = downloadOf(audioCppDownloadKeys(pkg.family, !!pkg.setting))}');
         // No "Save to use" prompt any more: nothing to press, so the row says "Saving…" while the save runs, and no Download shows.
         expect(settings).not.toContain('Save to use');
-        expect(settings).toMatch(/\{#if unsaved\}[\s\S]{0,300}\{#if saving\}[\s\S]{0,120}Saving…[\s\S]{0,80}\{:else if offer\?\.kind === 'download'\}/);
+        expect(settings).toMatch(/\{#if dl === 'busy'\}[\s\S]{0,300}Saving…[\s\S]{0,80}\{:else if dl === 'ready' && offer\?\.kind === 'download'\}/);
         expect(settings).toContain('<td rowspan={pkg.family === \'yue2\' ? yue2Rows : 1}>');
     });
 });

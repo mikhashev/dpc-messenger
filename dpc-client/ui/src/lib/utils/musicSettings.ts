@@ -6,7 +6,7 @@
  * payload of only the keys a save changed — a key left out keeps its stored value.
  *
  * The defaults and kinds mirror the backend readers, not guesses: the ports are
- * whole numbers (the form offers 1..65535), the idle figures numbers of at least 0,
+ * whole numbers 0..65535 (0 = a free port at each start, as the writer accepts), the idle figures numbers of at least 0,
  * `yue2_max_seq` a whole number of at least 0 (0 = the model context), the queue
  * limits at least 1, `yue2_backbone` stock or rs-tw, the devices CUDA0, Vulkan0,
  * MTL0, CPU or empty (the engine picks), and every path empty = its default folder.
@@ -133,13 +133,13 @@ export function normaliseMusicSettings(data: any): MusicSettings {
     return {
         acestep_binary: text('acestep_binary', base.acestep_binary),
         acestep_models_dir: text('acestep_models_dir', base.acestep_models_dir),
-        acestep_port: figure('acestep_port', base.acestep_port, 1),
+        acestep_port: figure('acestep_port', base.acestep_port, 0),
         acestep_idle_stop_s: figure('acestep_idle_stop_s', base.acestep_idle_stop_s, 0),
         acestep_device: ENGINE_DEVICES.includes(text('acestep_device', '')) ? text('acestep_device', '') : '',
         yue2_binary: text('yue2_binary', base.yue2_binary),
         yue2_models_dir: text('yue2_models_dir', base.yue2_models_dir),
         yue2_backbone: YUE2_BACKBONES.includes(backbone) ? backbone : base.yue2_backbone,
-        yue2_port: figure('yue2_port', base.yue2_port, 1),
+        yue2_port: figure('yue2_port', base.yue2_port, 0),
         yue2_idle_stop_s: figure('yue2_idle_stop_s', base.yue2_idle_stop_s, 0),
         yue2_adapters_dir: text('yue2_adapters_dir', base.yue2_adapters_dir),
         yue2_instrumental_adapter: text('yue2_instrumental_adapter', base.yue2_instrumental_adapter),
@@ -166,7 +166,7 @@ export function normaliseMusicSettings(data: any): MusicSettings {
         lyrics_transcriber: choice('lyrics_transcriber', LYRICS_TRANSCRIBERS.map((t) => t.value), base.lyrics_transcriber),
         export_dir: text('export_dir', base.export_dir),
         stream_ranges_linux: flag('stream_ranges_linux', base.stream_ranges_linux),
-        stream_port: figure('stream_port', base.stream_port, 1),
+        stream_port: figure('stream_port', base.stream_port, 0),
         poll_interval_s: figure('poll_interval_s', base.poll_interval_s, 0.1),
         vocal_separator_python: text('vocal_separator_python', base.vocal_separator_python),
         vocal_separator_models_dir: text('vocal_separator_models_dir', base.vocal_separator_models_dir),

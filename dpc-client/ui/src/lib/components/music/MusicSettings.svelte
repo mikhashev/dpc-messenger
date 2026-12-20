@@ -44,16 +44,22 @@
     type MusicSettings,
   } from '$lib/utils/musicSettings';
   import {
+    SEPARATOR_DOWNLOAD_KEYS,
+    audioCppDownloadKeys,
+    commitsOnEnter,
     createAutosave,
+    downloadState,
     mergeLoaded,
     type MusicSettingsSection,
   } from '$lib/utils/musicSettingsAutosave';
 
-  let { section = null, jump = 0, onclose }: {
+  let { section = null, jump = 0, onclose, onjumped }: {
     /** The section to scroll to when `jump` changes (and on the first draw). */
     section?: MusicSettingsSection | null;
     jump?: number;
     onclose?: () => void;
+    /** The scroll to `section` is done: the opener may forget it. */
+    onjumped?: () => void;
   } = $props();
 
   const SAVED_SHOWN_MS = 2500;
@@ -66,7 +72,15 @@
   let errors = $state<Record<string, string>>({});
   /** The keys whose "Saved" is showing. */
   let saved = $state<Record<string, boolean>>({});
-  let saving = $state(false);
+  /** The keys queued or in flight: a Download that depends on one waits. */
+  let busyKeys = $state<string[]>([]);
+  /** Reloads of the jobs that follow a save and are still running. */
+  let refreshing = $state(0);
+  /** Refusals so far (Close stays open when one arrives while it saves). */
+  let refusals = 0;
+  let destroyed = false;
+  /** The copy the form was last merged with: a form value that differs from it is an edit. */
+  let lastLoaded: MusicSettings = emptyMusicSettings();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
 
   onMount(() => {
@@ -74,13 +88,19 @@
     void loadMusicJobs();
   });
   onDestroy(() => {
+    // A field still focused when the card goes (a collapse, a WebKit Close) never got its change: send it now.
+    // Its answer lands after the unmount and touches nothing here.
+    destroyed = true;
+    void autosave.flush();
     for (const t of timers.values()) clearTimeout(t);
+    timers.clear();
   });
 
   $effect(() => {
     const loaded = $musicSettings;
     untrack(() => {
-      settingsDraft = mergeLoaded(settingsDraft, loaded, new Set([...autosave.pending(), ...Object.keys(errors)]));
+      settingsDraft = mergeLoaded(settingsDraft, loaded, new Set([...autosave.held(), ...Object.keys(errors)]), lastLoaded);
+      lastLoaded = loaded;
     });
   });
 
@@ -90,12 +110,18 @@
     if (!target) return;
     untrack(() => {
       void tick().then(() => {
-        rootEl?.querySelector(`[data-settings-section="${target}"]`)?.scrollIntoView?.({ block: 'start' });
+        if (destroyed) return;
+        const el = rootEl?.querySelector(`[data-settings-section="${target}"]`);
+        // Scroll to the heading above the section, not to the section under it.
+        const head = el?.previousElementSibling;
+        (head?.classList.contains('section-head') ? head : el)?.scrollIntoView?.({ block: 'start' });
+        onjumped?.();
       });
     });
   });
 
   function showSaved(keys: string[]) {
+    if (destroyed) return;
     const next = { ...saved };
     for (const k of keys) {
       next[k] = true;
@@ -110,22 +136,37 @@
   }
 
   function clearErrors(keys: string[]) {
+    if (destroyed) return;
     const next = { ...errors };
     for (const k of keys) delete next[k];
     errors = next;
+    // A new edit ends the earlier "Saved" beside the key.
+    const shown = { ...saved };
+    for (const k of keys) {
+      delete shown[k];
+      clearTimeout(timers.get(k));
+      timers.delete(k);
+    }
+    saved = shown;
   }
 
   const autosave = createAutosave({
     stored: () => get(musicSettings),
     form: () => $state.snapshot(settingsDraft) as MusicSettings,
     save: saveMusicSettingsForm,
-    onSaving: (on) => (saving = on),
+    onSaving: () => {},
+    onBusy: (keys) => { if (!destroyed) busyKeys = keys; },
     onSaved: (keys) => {
       showSaved(keys);
-      // A package precision chosen anew changes what the engines can run and what Download fetches.
-      void loadMusicJobs();
+      // A package precision chosen anew changes what the engines can run and what Download fetches;
+      // Download waits until this reload is done.
+      if (destroyed) { void loadMusicJobs(); return; }
+      refreshing += 1;
+      void loadMusicJobs().finally(() => { if (!destroyed) refreshing -= 1; });
     },
     onRefused: (keys, message) => {
+      refusals += 1;
+      if (destroyed) return;
       const next = { ...errors };
       for (const k of keys) next[k] = message;
       errors = next;
@@ -138,6 +179,25 @@
     void autosave.commit(key);
   }
 
+  // Enter in a text or number field commits it (a field outside a form does not on every webview).
+  function onRootKeydown(e: KeyboardEvent) {
+    if (commitsOnEnter(e, e.target as HTMLInputElement | null)) (e.target as HTMLInputElement).blur();
+  }
+
+  // Close: a focused field's edit is sent first (WebKit does not blur it on a button click); the card stays
+  // open when that save is refused, so the message is seen.
+  async function close() {
+    const before = refusals;
+    await autosave.flush();
+    if (destroyed || refusals !== before) return;
+    onclose?.();
+  }
+
+  /** Whether a Download that depends on `keys` may run now (live, for a click) and what its cell shows. */
+  function downloadOf(keys: readonly string[]) {
+    return downloadState(keys, { held: new Set(busyKeys), refreshing: refreshing > 0, form: settingsDraft, stored: $musicSettings });
+  }
+
   // -- the audio.cpp packages (ADR-058): each with its precision choice and, when the chosen one is
   // missing, its Download through the same consent dialog (size, free space, licence first).
   let acPackages = $derived<AudioCppPackage[]>(caps?.audiocpp?.packages ?? []);
@@ -148,7 +208,8 @@
   let firstYue2 = $derived(acPackages.findIndex(p => p.family === 'yue2'));
   let yue2Rows = $derived(acPackages.filter(p => p.family === 'yue2').length);
 
-  async function downloadAudioCppPackage(installKey: string) {
+  async function downloadAudioCppPackage(installKey: string, keys: readonly string[]) {
+    if (downloadOf(keys) !== 'ready') return;
     acDownloadBusy = installKey;
     acDownloadError = '';
     try {
@@ -176,6 +237,7 @@
   let vsInstallOffer = $derived(engineInstallOffer(vsEngine, vsEngine));
 
   async function installSeparatorModelFiles() {
+    if (downloadOf(SEPARATOR_DOWNLOAD_KEYS) !== 'ready') return;
     sepInstallBusy = true;
     sepInstallError = '';
     try {
@@ -195,11 +257,12 @@
   {/if}
 {/snippet}
 
-<section class="ms-root" aria-label="Music settings" bind:this={rootEl} data-music-settings>
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<section class="ms-root" aria-label="Music settings" bind:this={rootEl} data-music-settings onkeydown={onRootKeydown}>
   <div class="section-head">
     <span class="section-label">PLAYER</span>
     {#if onclose}
-      <button type="button" class="small-btn" onclick={onclose} aria-label="Close the player settings">Close</button>
+      <button type="button" class="small-btn" onclick={close} aria-label="Close the player settings">Close</button>
     {/if}
   </div>
   <div class="ms-section ms-player" data-settings-section="player">
@@ -351,6 +414,7 @@
       </div>
     </div>
     {#if acPackages.length}
+      <div class="ac-wrap">
       <table class="ac-packages" data-audiocpp-packages>
         <thead>
           <tr><th>Model</th><th>Precision</th><th>Size</th><th>Peak VRAM</th><th>On this machine</th><th></th></tr>
@@ -361,7 +425,7 @@
             {@const draft = draftPrecision(pkg)}
             {@const chosen = precisionShown(pkg, draft)}
             {@const status = packageStatusText(pkg)}
-            {@const unsaved = !!draft && draft !== pkg.precision}
+            {@const dl = downloadOf(audioCppDownloadKeys(pkg.family, !!pkg.setting))}
             <tr data-audiocpp-package={pkg.backbone ?? pkg.family}>
               <td>{pkg.name}</td>
               {#if pkg.family !== 'yue2' || i === firstYue2}
@@ -404,12 +468,12 @@
               <td>{chosen?.vram_mib ? `${(chosen.vram_mib / 1024).toFixed(2)} GiB` : 'not measured'}</td>
               <td class="pkg-status {status.kind}">{status.text}</td>
               <td>
-                {#if unsaved}
+                {#if dl === 'busy'}
                   <!-- Anti's point (team chat 750): a Download before the choice is stored would fetch the stored precision. -->
-                  {#if saving}<span class="muted tiny" data-audiocpp-save-first>Saving…</span>{/if}
-                {:else if offer?.kind === 'download'}
+                  <span class="muted tiny" data-audiocpp-save-first>Saving…</span>
+                {:else if dl === 'ready' && offer?.kind === 'download'}
                   <button type="button" class="small-btn" data-audiocpp-download={pkg.backbone ?? pkg.family}
-                    onclick={() => downloadAudioCppPackage(offer.installKey)} disabled={acDownloadBusy !== null}
+                    onclick={() => downloadAudioCppPackage(offer.installKey, audioCppDownloadKeys(pkg.family, !!pkg.setting))} disabled={acDownloadBusy !== null}
                     aria-label="Download the {offer.label} package">{acDownloadBusy === offer.installKey ? 'Asking…' : `Download ${offer.sizeBytes != null ? formatSize(offer.sizeBytes) : ''}`}</button>
                 {/if}
               </td>
@@ -417,6 +481,7 @@
           {/each}
         </tbody>
       </table>
+      </div>
       <p class="muted tiny">DPC never picks a lower precision for you: choose one, then Download. Download shows the size, free space and licence before anything is fetched.</p>
     {/if}
     {#if acPackages.some(pkg => audioCppPackageOffer(pkg, acBinaryPresent)?.kind === 'server_missing')}
@@ -447,9 +512,14 @@
     </div>
     {#if vsInstallOffer?.kind === 'model_files'}
       <div class="form-row" data-install-vocal-separator-files>
-        <button type="button" class="small-btn" onclick={installSeparatorModelFiles} disabled={sepInstallBusy}>
-          {sepInstallBusy ? 'Asking…' : 'Install model files (Vocal separator)'}
-        </button>
+        {#if downloadOf(SEPARATOR_DOWNLOAD_KEYS) === 'busy'}
+          <span class="muted tiny">Saving…</span>
+        {:else}
+          <button type="button" class="small-btn" onclick={installSeparatorModelFiles}
+            disabled={sepInstallBusy || downloadOf(SEPARATOR_DOWNLOAD_KEYS) !== 'ready'}>
+            {sepInstallBusy ? 'Asking…' : 'Install model files (Vocal separator)'}
+          </button>
+        {/if}
         <span class="muted tiny">downloads Mel-Band RoFormer weights (~871 MB, MIT) after you agree</span>
       </div>
     {:else if vsInstallOffer?.kind === 'program_missing'}
@@ -575,7 +645,8 @@
   .small-btn:hover:not(:disabled) { background: #2c3036; color: #ffffff; }
   .small-btn:disabled { opacity: 0.5; cursor: default; }
 
-  .ac-packages { width: 100%; border-collapse: collapse; font-size: 13px; margin: 6px 0 2px; }
+  .ac-wrap { overflow-x: auto; max-width: 100%; }
+  .ac-packages { width: 100%; min-width: 520px; border-collapse: collapse; font-size: 13px; margin: 6px 0 2px; }
   .ac-packages th { text-align: left; font-weight: 500; font-size: 12px; color: var(--text-secondary, #a9b0bb);
                     padding: 4px 8px; border-bottom: 1px solid #34373d; }
   /* One height for every row: a row with a precision select was taller than one with a word or none, so the lines

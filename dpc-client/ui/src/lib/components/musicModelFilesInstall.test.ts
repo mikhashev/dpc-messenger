@@ -62,12 +62,12 @@ describe('the music settings\' audio.cpp packages', () => {
         expect(yue2Select).toContain('{p.label}');
         expect(yue2Select).not.toContain('precisionChoiceText');
         expect(block).toContain('precisionShown(pkg, draft)');
-        expect(block).toMatch(/\{:else if offer\?\.kind === 'download'\}[\s\S]*onclick=\{\(\) => downloadAudioCppPackage\(offer\.installKey\)\}/);
+        expect(block).toMatch(/\{:else if dl === 'ready' && offer\?\.kind === 'download'\}[\s\S]*onclick=\{\(\) => downloadAudioCppPackage\(offer\.installKey, audioCppDownloadKeys\(pkg\.family, !!pkg\.setting\)\)\}/);
         // The button says what it fetches: the missing files' size, not the package's (team chat 751).
         expect(block).toContain("`Download ${offer.sizeBytes != null ? formatSize(offer.sizeBytes) : ''}`");
         expect(block).toContain('{AUDIOCPP_SERVER_MISSING_TEXT}');
         // the press is the same command as Install model files: the core raises the consent dialog
-        expect(settings).toMatch(/async function downloadAudioCppPackage\(installKey: string\) \{[\s\S]{0,200}await installEngineModelFiles\(installKey\)/);
+        expect(settings).toMatch(/async function downloadAudioCppPackage\(installKey: string, keys: readonly string\[\]\) \{[\s\S]{0,300}await installEngineModelFiles\(installKey\)/);
         expect(block).not.toContain('ModelDownloadDialog');
     });
 

@@ -30,6 +30,7 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
   import { getMusicLyrics, getMusicLyricsTranscriptRaw, saveMusicLyrics } from '$lib/coreService';
+  import { musicSettings } from '$lib/services/musicJobs';
   import { alignMusicLyrics, lookupLyricsOnLrclib, seekTo, transcribeMusicLyrics } from '$lib/services/music';
   import { confirmAsync } from '$lib/utils/dialog';
   import { filterNote, filterReportOf, type RawTranscriptAnswer } from '$lib/utils/musicLyricsFilter';
@@ -76,6 +77,11 @@
   let chain = $state<LyricsChainStep[]>([]);
   let lrclib = $state<LrclibOutcome | null>(null);
   let lrclibEnabled = $state(true);
+  // The gear can switch the lookup while this view stays open: follow the setting when it changes.
+  $effect(() => {
+    const on = $musicSettings.lrclib_enabled;
+    untrack(() => { lrclibEnabled = on; });
+  });
   let candidate = $state<Lyrics | null>(null);
   let expanded = $state(false);
   let editing = $state(false);

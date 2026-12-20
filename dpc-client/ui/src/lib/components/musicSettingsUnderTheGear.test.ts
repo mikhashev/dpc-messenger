@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import playerRaw from './music/MusicPlayer.svelte?raw';
 import createRaw from './music/MusicCreate.svelte?raw';
 import settingsRaw from './music/MusicSettings.svelte?raw';
+import lyricsRaw from './music/MusicLyrics.svelte?raw';
 import { emptyMusicSettings } from '../utils/musicSettings';
 import { MUSIC_SETTINGS_SECTIONS, SETTINGS_SECTION_OF } from '../utils/musicSettingsAutosave';
 
@@ -67,7 +68,7 @@ describe('a setting saves as it changes', () => {
         expect(settings).toContain('<span class="saved" role="status">Saved</span>');
         expect(settings).toContain('<span class="field-error" role="alert">{errors[key]}</span>');
         // a refused key is held, so a load that lands later does not put the stored value back over it
-        expect(settings).toContain('new Set([...autosave.pending(), ...Object.keys(errors)])');
+        expect(settings).toContain('new Set([...autosave.held(), ...Object.keys(errors)]), lastLoaded)');
     });
 });
 
@@ -82,5 +83,43 @@ describe('Create keeps a link to the Engines section', () => {
     it('the card scrolls to the section when asked', () => {
         expect(settings).toContain('[data-settings-section="${target}"]');
         expect(settings).toContain('scrollIntoView?.({ block: \'start\' })');
+    });
+});
+
+describe('closing, scrolling and the other review points', () => {
+    const lyrics = lf(lyricsRaw);
+
+    it('Close sends the focused field first; the card goes with it: a flush on destroy, nothing touched after', () => {
+        expect(settings).toContain('onclick={close} aria-label="Close the player settings"');
+        expect(settings).toMatch(/async function close\(\) \{[\s\S]*await autosave\.flush\(\);[\s\S]*onclose\?\.\(\);/);
+        expect(settings).toMatch(/onDestroy\(\(\) => \{[\s\S]*destroyed = true;[\s\S]*void autosave\.flush\(\);[\s\S]*clearTimeout/);
+        for (const fn of ['showSaved', 'clearErrors']) {
+            expect(settings).toMatch(new RegExp(`function ${fn}\\([^)]*\\) \\{\\s*if \\(destroyed\\) return;`));
+        }
+    });
+
+    it('a Download cell is Saving… or the button, and the click re-checks', () => {
+        expect(settings).toContain("{#if dl === 'busy'}");
+        expect(settings).toContain("{:else if dl === 'ready' && offer?.kind === 'download'}");
+        expect(settings).toContain("if (downloadOf(keys) !== 'ready') return;");
+        expect(settings).toContain('refreshing += 1;');
+        expect(settings).toContain('.finally(');
+    });
+
+    it('Engine settings scrolls to the heading above the section, then the opener forgets it', () => {
+        expect(settings).toContain("head?.classList.contains('section-head')");
+        expect(settings).toContain('onjumped?.();');
+        expect(player).toContain('onjumped={() => (settingsSection = null)}');
+    });
+
+    it('Enter commits through one handler on the card; the package table scrolls sideways', () => {
+        expect(settings).toContain('onkeydown={onRootKeydown}');
+        expect(settings).toContain('commitsOnEnter(e,');
+        expect(settings).toMatch(/\.ac-wrap \{ overflow-x: auto;/);
+        expect(settings).toMatch(/<div class="ac-wrap">\s*<table class="ac-packages"/);
+    });
+
+    it('the lyrics view follows the LRCLIB setting while it stays open', () => {
+        expect(lyrics).toMatch(/\$effect\(\(\) => \{\s*const on = \$musicSettings\.lrclib_enabled;\s*untrack\(\(\) => \{ lrclibEnabled = on; \}\);/);
     });
 });

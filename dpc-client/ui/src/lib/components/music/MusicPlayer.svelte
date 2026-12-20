@@ -1175,7 +1175,7 @@
         </div>
 
         {#if settingsOpen}
-          <MusicSettings section={settingsSection} jump={settingsJump} onclose={() => (settingsOpen = false)} />
+          <MusicSettings section={settingsSection} jump={settingsJump} onjumped={() => (settingsSection = null)} onclose={() => (settingsOpen = false)} />
         {/if}
 
         {#if view === 'create'}

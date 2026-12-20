@@ -59,6 +59,14 @@ describe('normaliseMusicSettings', () => {
         expect(normaliseMusicSettings({ audiocpp_port: 18180 }).audiocpp_port).toBe(18180);
         expect(normaliseMusicSettings({ audiocpp_port: -1 }).audiocpp_port).toBe(9993);
     });
+
+    it('0 is a valid port for every engine and the stream (a free port at each start); a negative falls back', () => {
+        for (const [k, dflt] of [['acestep_port', 9995], ['yue2_port', 9994], ['stream_port', 9996], ['audiocpp_port', 9993]] as const) {
+            expect(normaliseMusicSettings({ [k]: 0 })[k]).toBe(0);
+            expect(normaliseMusicSettings({ [k]: 1 })[k]).toBe(1);
+            expect(normaliseMusicSettings({ [k]: -1 })[k]).toBe(dflt);
+        }
+    });
     it('takes the command answer as it is', () => {
         const s = normaliseMusicSettings({
             yue2_port: 8500, yue2_backbone: 'rs-tw', yue2_idle_stop_s: 120.5,

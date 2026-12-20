@@ -1,6 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { emptyMusicSettings, musicSettingsPayload, type MusicSettings } from './musicSettings';
-import { createAutosave, createSerialRunner, draftForKeys, mergeLoaded } from './musicSettingsAutosave';
+import {
+    audioCppDownloadKeys, commitsOnEnter, createAutosave, createSerialRunner, downloadState, draftForKeys,
+    isMissingNumber, mergeLoaded, NUMBER_NEEDED_TEXT,
+} from './musicSettingsAutosave';
 import type { MusicAnswer } from './musicPlayer';
 
 // The rules of the autosave under the player's gear (components/music/MusicSettings.svelte).
@@ -15,6 +18,7 @@ function rig(answer: (payload: Record<string, unknown>) => Promise<MusicAnswer<R
     const form: MusicSettings = emptyMusicSettings();
     const sent: Record<string, unknown>[] = [];
     const log: string[] = [];
+    const busy: string[] = [];
     const auto = createAutosave({
         stored: () => stored,
         form: () => ({ ...form }),
@@ -29,8 +33,9 @@ function rig(answer: (payload: Record<string, unknown>) => Promise<MusicAnswer<R
         onSaved: (keys) => log.push(`saved:${keys.join(',')}`),
         onRefused: (keys, message) => log.push(`refused:${keys.join(',')}:${message}`),
         onCleared: (keys) => log.push(`cleared:${keys.join(',')}`),
+        onBusy: (keys) => busy.push([...keys].sort().join(',')),
     });
-    return { auto, form, sent, log, stored: () => stored };
+    return { auto, form, sent, log, busy, stored: () => stored, setStored: (x: Partial<MusicSettings>) => { stored = { ...stored, ...x }; } };
 }
 
 describe('a checkbox or a select saves at once', () => {
@@ -103,15 +108,63 @@ describe('a refused save', () => {
         expect(r.log).toContain('saved:auto_align_lyrics');
     });
 
-    it('when the core names one key of several, the others are sent again and the named one shows the message', async () => {
-        const r = rig(p => ('yue2_port' in p && 'lrclib_enabled' in p ? refused('bad port', 'yue2_port') : ok()));
+    /** A rig whose first save waits at a gate, so the next commits queue into one batch. */
+    function gated(answer: (p: Record<string, unknown>) => MusicAnswer<Record<string, any>>) {
+        let release: () => void = () => {};
+        const gate = new Promise<void>(res => { release = res; });
+        let first = true;
+        const r = rig(async (p) => {
+            if (first) { first = false; await gate; return ok(); }
+            return answer(p);
+        });
+        r.form.describe_alias = 'one';
+        const head = r.auto.commit('describe_alias');   // in flight, at the gate
+        return { r, release, head };
+    }
+
+    it('when the core names one key of several, that key shows the message and the others are sent again', async () => {
+        const { r, release, head } = gated(p => ('yue2_port' in p && 'lrclib_enabled' in p ? refused('bad port', 'yue2_port') : ok()));
         r.form.yue2_port = 70000;
         r.form.lrclib_enabled = false;
-        r.auto.pending();
-        const first = r.auto.commit('yue2_port');
-        void r.auto.commit('lrclib_enabled');   // arrives while the first save runs
-        await first;
-        expect(r.sent[0]).toEqual({ yue2_port: 70000 });
+        void r.auto.commit('yue2_port'); void r.auto.commit('lrclib_enabled');
+        release();
+        await head;
+        expect(r.sent[1]).toEqual({ lrclib_enabled: false, yue2_port: 70000 });
+        expect(r.log).toContain('refused:yue2_port:bad port');
+        expect(r.stored().lrclib_enabled).toBe(false);
+        expect(r.stored().yue2_port).toBe(emptyMusicSettings().yue2_port);
+    });
+
+    it('a batch of two refused as "config" is retried key by key: the bad one shows the message, the good one is saved', async () => {
+        const { r, release, head } = gated(p => (p.yue2_port === 70000 ? refused('port out of range', 'config') : ok()));
+        r.form.yue2_port = 70000;
+        r.form.lrclib_enabled = false;
+        void r.auto.commit('yue2_port'); void r.auto.commit('lrclib_enabled');
+        release();
+        await head;
+        expect(r.sent.slice(1)).toEqual([{ yue2_port: 70000, lrclib_enabled: false }, { yue2_port: 70000 }, { lrclib_enabled: false }]);
+        expect(r.log).toContain('refused:yue2_port:port out of range');
+        expect(r.log).not.toContain('refused:lrclib_enabled:port out of range');
+        expect(r.log).toContain('saved:lrclib_enabled');
+        expect(r.stored().lrclib_enabled).toBe(false);
+    });
+
+    it('a batch of two that are both bad: each shows its own message', async () => {
+        const { r, release, head } = gated(() => refused('no', 'config'));
+        r.form.yue2_port = 70000;
+        r.form.acestep_port = 70001;
+        void r.auto.commit('yue2_port'); void r.auto.commit('acestep_port');
+        release();
+        await head;
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:yue2_port:no', 'refused:acestep_port:no']);
+    });
+
+    it('a single key refused as "config" shows the message once and is not retried', async () => {
+        const r = rig(() => refused('bad', 'config'));
+        r.form.yue2_port = 70000;
+        await r.auto.commit('yue2_port');
+        expect(r.sent).toEqual([{ yue2_port: 70000 }]);
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:yue2_port:bad']);
     });
 
     it('editing the key again clears its message before the new try', async () => {
@@ -188,5 +241,184 @@ describe('draftForKeys', () => {
         const out = draftForKeys(stored, form, ['yue2_port']);
         expect(out.yue2_port).toBe(1);
         expect(out.acestep_port).toBe(stored.acestep_port);
+    });
+});
+
+describe('an emptied number field', () => {
+    it('is told "Enter a number" and nothing is sent (null, undefined and NaN alike)', async () => {
+        for (const empty of [null, undefined, NaN]) {
+            const r = rig();
+            (r.form as any).yue2_port = empty;
+            await r.auto.commit('yue2_port');
+            expect(r.sent).toEqual([]);
+            expect(r.log).toContain(`refused:yue2_port:${NUMBER_NEEDED_TEXT}`);
+            expect(r.log.some(l => l.startsWith('saved:'))).toBe(false);
+        }
+    });
+
+    it('a zero is a number and goes out; so does a text field that is emptied', async () => {
+        const r = rig();
+        r.form.yue2_idle_stop_s = 0;
+        r.form.export_dir = 'x';
+        await r.auto.commit('yue2_idle_stop_s');
+        await r.auto.commit('export_dir');
+        r.form.export_dir = '';
+        await r.auto.commit('export_dir');
+        expect(r.sent).toEqual([{ yue2_idle_stop_s: 0 }, { export_dir: 'x' }, { export_dir: '' }]);
+    });
+
+    it('in a batch the empty one is refused and the valid one is still saved', async () => {
+        let release: () => void = () => {};
+        const gate = new Promise<void>(res => { release = res; });
+        let first = true;
+        const r = rig(async () => { if (first) { first = false; await gate; } return ok(); });
+        r.form.describe_alias = 'one';
+        const head = r.auto.commit('describe_alias');
+        (r.form as any).acestep_port = null;
+        r.form.lrclib_enabled = false;
+        void r.auto.commit('acestep_port'); void r.auto.commit('lrclib_enabled');
+        release();
+        await head;
+        expect(r.sent).toEqual([{ describe_alias: 'one' }, { lrclib_enabled: false }]);
+        expect(r.log).toContain(`refused:acestep_port:${NUMBER_NEEDED_TEXT}`);
+    });
+
+    it('isMissingNumber: only a number-valued setting can be missing', () => {
+        expect(isMissingNumber(9994, null)).toBe(true);
+        expect(isMissingNumber(9994, 0)).toBe(false);
+        expect(isMissingNumber('', null)).toBe(false);
+        expect(isMissingNumber(true, undefined)).toBe(false);
+    });
+});
+
+describe('a load landing while a field is held', () => {
+    it('during a save in flight: the key being saved keeps the form value', async () => {
+        let release: () => void = () => {};
+        const gate = new Promise<void>(res => { release = res; });
+        const r = rig(async () => { await gate; return ok(); });
+        r.form.describe_alias = 'mine';
+        const p = r.auto.commit('describe_alias');
+        expect(r.auto.pending().size).toBe(0);                    // queue is empty: it is in flight
+        expect([...r.auto.held()]).toEqual(['describe_alias']);
+        const loaded = { ...emptyMusicSettings(), describe_alias: 'old', yue2_port: 1234 };
+        const merged = mergeLoaded(r.form, loaded, r.auto.held());
+        expect(merged.describe_alias).toBe('mine');
+        expect(merged.yue2_port).toBe(1234);
+        release();
+        await p;
+        expect([...r.auto.held()]).toEqual([]);
+        expect(r.busy[0]).toBe('describe_alias');
+        expect(r.busy[r.busy.length - 1]).toBe('');
+    });
+
+    it('during typing (no commit yet): a key that differs from the last merged copy is kept', () => {
+        const previous = emptyMusicSettings();
+        const draft = { ...previous, describe_alias: 'typ' };
+        const loaded = { ...previous, describe_alias: 'auto', lrclib_enabled: false };
+        const merged = mergeLoaded(draft, loaded, new Set(), previous);
+        expect(merged.describe_alias).toBe('typ');
+        expect(merged.lrclib_enabled).toBe(false);
+    });
+
+    it('a number being typed is kept, and a typed field put back to the merged value takes the load', () => {
+        const previous = emptyMusicSettings();
+        const typed = mergeLoaded({ ...previous, yue2_port: 77 }, { ...previous, yue2_port: 5 }, new Set(), previous);
+        expect(typed.yue2_port).toBe(77);
+        const back = mergeLoaded({ ...previous }, { ...previous, yue2_port: 5 }, new Set(), previous);
+        expect(back.yue2_port).toBe(5);
+    });
+});
+
+describe('flush on close', () => {
+    it('commits a field that never got its change event, and waits for the save', async () => {
+        const r = rig();
+        r.form.describe_alias = 'typed';
+        await r.auto.flush();
+        expect(r.sent).toEqual([{ describe_alias: 'typed' }]);
+        expect(r.stored().describe_alias).toBe('typed');
+    });
+
+    it('waits for a save already in flight and sends the newer value after it', async () => {
+        let release: () => void = () => {};
+        const gate = new Promise<void>(res => { release = res; });
+        let first = true;
+        const r = rig(async () => { if (first) { first = false; await gate; } return ok(); });
+        r.form.describe_alias = 'one';
+        void r.auto.commit('describe_alias');
+        r.form.describe_alias = 'two';
+        const done = r.auto.flush();
+        release();
+        await done;
+        expect(r.sent).toEqual([{ describe_alias: 'one' }, { describe_alias: 'two' }]);
+    });
+
+    it('does not send a refused value again unless it changed (the neighbour: it changed)', async () => {
+        const r = rig(() => refused('no'));
+        r.form.yue2_port = 70000;
+        await r.auto.commit('yue2_port');
+        await r.auto.flush();
+        expect(r.sent.length).toBe(1);
+        r.form.yue2_port = 70001;
+        await r.auto.flush();
+        expect(r.sent.length).toBe(2);
+    });
+
+    it('sends nothing when the form equals the stored copy', async () => {
+        const r = rig();
+        await r.auto.flush();
+        expect(r.sent).toEqual([]);
+    });
+});
+
+describe('the Download waits for the saves', () => {
+    const base = emptyMusicSettings();
+    const keys = audioCppDownloadKeys('yue2', true);
+    it('a key of the package queued or in flight is busy, an unrelated key is not', () => {
+        const ctx = { held: new Set(['audiocpp_yue2_precision']), refreshing: false, form: base, stored: base };
+        expect(downloadState(keys, ctx)).toBe('busy');
+        expect(downloadState(keys, { ...ctx, held: new Set(['describe_alias']) })).toBe('ready');
+    });
+
+    it('the reload after a save keeps it busy (the cell is never left empty), then it is ready', () => {
+        const ctx = { held: new Set<string>(), refreshing: true, form: base, stored: base };
+        expect(downloadState(keys, ctx)).toBe('busy');
+        expect(downloadState(keys, { ...ctx, refreshing: false })).toBe('ready');
+    });
+
+    it('a folder edited and not stored is unsaved; the precision and the folders are all keys', () => {
+        const form = { ...base, audiocpp_models_dir: 'D:/m' };
+        expect(downloadState(keys, { held: new Set(), refreshing: false, form, stored: base })).toBe('unsaved');
+        expect(keys).toEqual(expect.arrayContaining(['audiocpp_yue2_precision', 'audiocpp_models_dir', 'audiocpp_binary']));
+        expect(audioCppDownloadKeys('x', false)).toEqual(['audiocpp_models_dir', 'audiocpp_binary']);
+        expect(audioCppDownloadKeys('mel_band_roformer', true)[0]).toBe('audiocpp_mel_band_roformer_precision');
+    });
+
+    it('precision flipped q8_0 -> bf16 -> q8_0 during save #1: held stays until both saves are done', async () => {
+        let release: () => void = () => {};
+        const gate = new Promise<void>(res => { release = res; });
+        let first = true;
+        const r = rig(async () => { if (first) { first = false; await gate; } return ok(); });
+        r.form.audiocpp_yue2_precision = 'bf16';
+        const a = r.auto.commit('audiocpp_yue2_precision');
+        r.form.audiocpp_yue2_precision = 'q8_0';              // back to the stored value: form === stored
+        void r.auto.commit('audiocpp_yue2_precision');
+        const mid = downloadState(keys, { held: r.auto.held(), refreshing: false, form: r.form, stored: r.stored() });
+        expect(mid).toBe('busy');
+        release();
+        await a;
+        expect(r.sent).toEqual([{ audiocpp_yue2_precision: 'bf16' }, { audiocpp_yue2_precision: 'q8_0' }]);
+        expect(downloadState(keys, { held: r.auto.held(), refreshing: false, form: r.form, stored: r.stored() })).toBe('ready');
+    });
+});
+
+describe('Enter in a field commits it', () => {
+    it('text and number inputs; not a select, a checkbox, another key, or a composing IME', () => {
+        expect(commitsOnEnter({ key: 'Enter' }, { tagName: 'INPUT', type: 'text' })).toBe(true);
+        expect(commitsOnEnter({ key: 'Enter' }, { tagName: 'INPUT', type: 'number' })).toBe(true);
+        expect(commitsOnEnter({ key: 'Enter' }, { tagName: 'INPUT', type: 'checkbox' })).toBe(false);
+        expect(commitsOnEnter({ key: 'Enter' }, { tagName: 'SELECT' })).toBe(false);
+        expect(commitsOnEnter({ key: 'a' }, { tagName: 'INPUT', type: 'text' })).toBe(false);
+        expect(commitsOnEnter({ key: 'Enter', isComposing: true }, { tagName: 'INPUT', type: 'text' })).toBe(false);
+        expect(commitsOnEnter({ key: 'Enter' }, null)).toBe(false);
     });
 });
