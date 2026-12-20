@@ -143,3 +143,35 @@ describe('a cover line from the per-backbone verdict (features.cover.cover_by_ba
         expect(cover(c, 'rs-tw')).toBe('');
     });
 });
+
+describe('a stock cover line agrees with the form on an older core (no cover_by_backbone)', () => {
+    const shut = { status: 'unsupported', reason: 'yue2.cpp cover: ffmpeg is not on PATH' };
+    const cover = (c: MusicCapabilities, b: string | null | undefined) => runsOnText(c, b, null, null, null, false, 'cover');
+
+    it('both audio.cpp packages here but the door shut: the door reason, not "Runs on audio.cpp."', () => {
+        expect(cover(caps(true, true, shut), 'stock')).toBe(shut.reason);
+        // the neighbours: the door open, and no door in the report, keep the old line
+        expect(cover(caps(true, true, { status: 'supported' }), 'stock')).toBe('Runs on audio.cpp.');
+        expect(cover(caps(true, true), 'stock')).toBe('Runs on audio.cpp.');
+    });
+    it('a song (not a cover) is not judged by the cover door', () => {
+        expect(runsOnText(caps(true, true, shut), 'stock', '', null)).toBe('Runs on audio.cpp.');
+    });
+});
+
+describe('an empty backbone is the stock one', () => {
+    const shut = { status: 'unsupported', reason: 'no ffmpeg' };
+    const cover = (c: MusicCapabilities, b: string | null | undefined) => runsOnText(c, b, null, null, null, false, 'cover');
+
+    it.each(['', null, undefined])('%j reads as stock for a cover, a shut door and a song', (b) => {
+        expect(cover(caps(true, true), b)).toBe(cover(caps(true, true), 'stock'));
+        expect(cover(caps(true, true), b)).toBe('Runs on audio.cpp.');
+        expect(cover(caps(true, true, shut), b)).toBe('no ffmpeg');
+        expect(runsOnText(caps(true, true), b, '', null)).toBe('Runs on audio.cpp.');
+        expect(runsOnText(caps(true, true), b, 'reader-a', null))
+            .toBe('Runs on yue2.cpp: a voice is chosen, and voices work only there for now.');
+    });
+    it('the neighbour, a named yue2.cpp backbone, is not turned into stock', () => {
+        expect(cover(caps(true, true), 'rs-tw')).toBe('Runs on yue2.cpp.');
+    });
+});

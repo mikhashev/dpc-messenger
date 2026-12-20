@@ -848,6 +848,7 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
                            stockPackage?: AudioCppPackage | null, instrumental?: boolean | null,
                            jobType?: string | null): string {
     if (computeNode) return '';
+    backbone = backbone || 'stock';   // the core's default, as `coverVerdict` reads it
     // A cover on a backbone: the report's verdict for it (core `_cover_problem`, the door's own rule), when it has one.
     const verdict = jobType === 'cover' ? coverVerdict(caps, backbone) : null;
     if (runsOnAudioCpp(backbone)) {
@@ -870,13 +871,12 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
         }
         return 'Runs on yue2.cpp.';
     }
-    if (verdict && verdict.status !== 'supported') return verdict.reason || 'A cover cannot run here.';
-    if (stockOnAudioCpp(caps, backbone, voice, instrumental, jobType)) return 'Runs on audio.cpp.';
     if (jobType === 'cover') {
-        // One rule with the door (core `_cover_problem`): yue2.cpp is named only while the report says it can run it.
+        // One rule with the door (core `_cover_problem`), first: a shut door says why, audio.cpp's packages or not.
         const door = verdict ?? caps?.features?.cover?.cover_engines?.yue2;
         if (door && door.status !== 'supported') return door.reason || 'A cover cannot run here.';
     }
+    if (stockOnAudioCpp(caps, backbone, voice, instrumental, jobType)) return 'Runs on audio.cpp.';
     const onAudioCpp = caps?.engines?.yue2?.backbones?.stock?.audiocpp;
     if (!onAudioCpp) return 'Runs on yue2.cpp.';
     if (jobType === 'cover') {

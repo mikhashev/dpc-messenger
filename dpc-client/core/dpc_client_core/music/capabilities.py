@@ -198,10 +198,10 @@ SONG_WORDS = {
 _PATH_LIKE = re.compile(r"[A-Za-z]:[\\/]|(?:^|[\s(])/[\w.~-]+/")
 
 
-def _without_path(reason: str) -> str:
+def _without_path(reason: str, said: str = "its SheetSage2 transcriber is missing") -> str:
     """An engine's own refusal as the capability report may carry it: one that names a folder on this machine says
-    only that the transcriber is missing (the report reaches peers)."""
-    return "its SheetSage2 transcriber is missing" if _PATH_LIKE.search(reason) else reason
+    `said` instead (the report reaches peers)."""
+    return said if _PATH_LIKE.search(reason) else reason
 
 
 COVER_FALLBACK_WORDS = "a cover on acestep.cpp runs without it and needs no lyrics (engine acestep)"
@@ -602,6 +602,29 @@ class MusicCapabilities:
         except Exception as exc:
             return f"checking the SheetSage2 transcriber failed: {exc}"
 
+    def _yue2_cpp_backbone_problem(self, backbone: str) -> Optional[str]:
+        """Why yue2.cpp has no file for `backbone` (its own file, not audio.cpp's package), or None. No path: the report
+        reaches peers. A stand-in that does not report its files (a test probe) is not asked, as `check_params` does."""
+        ask = getattr(self._engines.get(js.ENGINE_YUE2), "form_info", None)
+        if not callable(ask):
+            return None
+        try:
+            entry = (dict(ask()).get("backbones") or {}).get(backbone)
+        except Exception:
+            logger.warning("music: asking yue2.cpp for its backbones failed", exc_info=True)
+            return f"asking yue2.cpp whether its {backbone} backbone is here failed"
+        if entry is None or entry.get("present"):
+            return None
+        return f"the {backbone} backbone file is not in its models folder"
+
+    def _yue2_cpp_cover_problem(self, backbone: str) -> Optional[str]:
+        """Why yue2.cpp cannot sing a cover on `backbone`, or None: its binary, its transcriber and the backbone's own
+        file, each as yue2.cpp itself reports it. No path."""
+        problem = self._yue2_transcriber_problem()
+        if problem:
+            return _without_path(problem)
+        return self._yue2_cpp_backbone_problem(backbone)
+
     def _cover_on_audiocpp_problem(self, backbone: str, adapters: bool = False,
                                    vocal_notes: str = js.VOCAL_NOTES_DEFAULT) -> Optional[str]:
         """Why a YuE2 cover with `backbone` cannot run on audio.cpp (`runner.yue2_on_audiocpp`: the server, SheetSage2's
@@ -642,22 +665,22 @@ class MusicCapabilities:
     def _cover_problem(self, backbone: str = js.YUE2_STOCK, adapters: bool = False,
                        vocal_notes: str = js.VOCAL_NOTES_DEFAULT) -> Optional[str]:
         """The one rule for a YuE2 cover with `backbone`, or None when it is supported: audio.cpp runs it
-        (`_cover_on_audiocpp_problem`), or it is `stock` and yue2.cpp can (its binary and its transcriber). Else what
-        is missing; the door, `check_params` and the form all say it from here. Vocal notes from ROSVOT run on audio.cpp
-        alone, so yue2.cpp never stands in for it."""
+        (`_cover_on_audiocpp_problem`), or yue2.cpp can (`_yue2_cpp_cover_problem`: its binary, its transcriber and that
+        backbone's own file; `stock` or `rs-tw`). Else what is missing; the door, `check_params` and the form all say
+        it from here. Vocal notes from ROSVOT run on audio.cpp alone, so yue2.cpp never stands in for it."""
         if vocal_notes == js.VOCAL_NOTES_ROSVOT:
             return self._cover_on_audiocpp_problem(backbone, adapters, vocal_notes)
         if backbone in js.YUE2_AUDIOCPP_BACKBONES:
             return self._cover_on_audiocpp_problem(backbone, adapters)   # only audio.cpp runs an RS-FTW backbone
-        cpp = self._yue2_transcriber_problem()
+        cpp = self._yue2_cpp_cover_problem(backbone)
         if backbone != js.YUE2_STOCK:
             # A yue2.cpp-only backbone (rs-tw): only yue2.cpp sings it (Anti, team chat 819: it was refused as if
             # audio.cpp had to).
-            return None if cpp is None else f"yue2.cpp: {_without_path(cpp)}"
+            return None if cpp is None else f"yue2.cpp: {cpp}"
         audio = self._cover_on_audiocpp_problem(backbone, adapters)
         if audio is None or cpp is None:
             return None
-        return f"{audio}; yue2.cpp: {_without_path(cpp)}"
+        return f"{audio}; yue2.cpp: {cpp}"
 
     def _yue2_tokenizer_problem(self) -> Optional[str]:
         """Why yue2.cpp cannot read a source's codes (`--tokenizer`), or None. A stand-in engine that does not say
@@ -692,7 +715,8 @@ class MusicCapabilities:
         same_style_yue2 = job_type == js.GENERATE_SIMILAR and key == js.ENGINE_YUE2
         needs_audio = needs_audio or same_style_yue2       # it always reads the source's codes
         if not engine.available:
-            return {"status": UNSUPPORTED, "reason": f"{ENGINE_WORDS.get(key, key)}: {engine.reason}"}
+            said = _without_path(engine.reason, f"not available here ({engine.state})")
+            return {"status": UNSUPPORTED, "reason": f"{ENGINE_WORDS.get(key, key)}: {said}"}
         if needs_audio and not self._ffmpeg():
             return {"status": UNSUPPORTED, "reason": "ffmpeg is not on PATH; the source is decoded with it for the "
                                                      "engine (install ffmpeg)"}
@@ -742,7 +766,7 @@ class MusicCapabilities:
         cover = {k: self.song_engine_status(js.COVER, k, needs_audio=True, statuses=statuses)
                  for k in js.SONG_ENGINES[js.COVER]}
         # The same verdict per YuE2 backbone, from the same rule (`_cover_problem`); stock is the one `cover_engines` gives.
-        by_backbone = {b: (cover[js.ENGINE_YUE2] if b == js.YUE2_STOCK else
+        by_backbone = {b: (dict(cover[js.ENGINE_YUE2]) if b == js.YUE2_STOCK else
                            self.song_engine_status(js.COVER, js.ENGINE_YUE2, needs_audio=True, statuses=statuses,
                                                    params={"backbone": b}))
                        for b in js.YUE2_BACKBONES}

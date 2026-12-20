@@ -133,20 +133,26 @@ def _engine_at(tmp_path, monkeypatch, sheetsage2=True, stock=True, rs_ftw=False,
     return home, engine
 
 
-def _yue2_cpp(kind):
+def _yue2_cpp(kind, files=None, reason=None):
     """yue2.cpp as a stand-in: not installed, installed with its transcriber, or installed without it (the engine's
-    own refusal names a folder on this machine)."""
+    own refusal names a folder on this machine). `files` names the backbone files it holds (`form_info`, as the real
+    engine says it); None is a stand-in that does not report them."""
     state = "not_installed" if kind == "absent" else "stopped"
     problem = None if kind != "no transcriber" else (
         "the SheetSage2 transcriber is missing in C:\\Users\\<user>\\models (looked for sheetsage2.gguf)")
-    return SimpleNamespace(status=lambda: EngineStatus(state=state, reason=f"yue2.cpp {state}", supervised=True),
-                           transcriber_problem=lambda: problem)
+    own = SimpleNamespace(status=lambda: EngineStatus(state=state, reason=reason or f"yue2.cpp {state}", supervised=True),
+                          transcriber_problem=lambda: problem)
+    if files is not None:
+        own.form_info = lambda: {"backbones": {b: {"present": b in files, "file": b + ".gguf",
+                                                   "reason": None if b in files else f"C:/Users/<user>/models/{b}.gguf does not exist"}
+                                               for b in js.YUE2_CPP_BACKBONES}}
+    return own
 
 
-def _caps_with(engine, cpp):
+def _caps_with(engine, cpp, files=None, reason=None):
     stopped = lambda: EngineStatus(state="stopped", reason="ok", supervised=True)  # noqa: E731
-    return MusicCapabilities(engines={js.ENGINE_YUE2: _yue2_cpp(cpp), js.ENGINE_ACESTEP: stopped, ac.KEY: engine},
-                             ffmpeg_probe=lambda: True)
+    return MusicCapabilities(engines={js.ENGINE_YUE2: _yue2_cpp(cpp, files, reason), js.ENGINE_ACESTEP: stopped,
+                                      ac.KEY: engine}, ffmpeg_probe=lambda: True)
 
 
 TABLE = list(itertools.product(("absent", "no transcriber", "with transcriber"), (True, False), (True, False),
@@ -242,11 +248,16 @@ def test_each_backbone_verdict_is_what_the_door_says_for_that_backbone(tmp_path,
     for backbone, verdict in got.items():
         alone = caps.song_engine_status(js.COVER, js.ENGINE_YUE2, needs_audio=True, params={"backbone": backbone})
         assert verdict == alone, backbone
-        if ffmpeg and cpp != "absent" or ffmpeg:
-            # with ffmpeg and a yue2.cpp that is here the door (`check_params`) says the same as the report
-            if cpp != "absent":
-                door = caps.unsupported_reason(js.COVER, {"engine": "yue2", "backbone": backbone})
-                assert (verdict["status"] == "supported") is (door is None), (backbone, verdict, door)
+        # Every cell: the job's own refusal says the same as the report, and with ffmpeg so does `check_params`.
+        params = {"engine": "yue2", "backbone": backbone}
+        door = caps.unsupported_reason(js.COVER, params)
+        assert (verdict["status"] == "supported") is (door is None), (backbone, verdict, door)
+        if ffmpeg:
+            if verdict["status"] == "supported":
+                caps.check_params(js.COVER, params)
+            else:
+                with pytest.raises(js.ParamsError):
+                    caps.check_params(js.COVER, params)
         assert "C:\\" not in verdict["reason"] and tmp_path.name not in verdict["reason"]
 
 
@@ -265,6 +276,71 @@ def test_rs_ftw_is_judged_by_the_whole_rule_not_by_its_package_and_sheetsage2_al
     no_ffmpeg = _by_backbone(_caps_ffmpeg(engine, "with transcriber", ffmpeg=False))
     assert no_ffmpeg[V2]["status"] == "unsupported" and "ffmpeg" in no_ffmpeg[V2]["reason"]
     assert no_ffmpeg["rs-tw"]["status"] == "unsupported" and "ffmpeg" in no_ffmpeg["rs-tw"]["reason"]
+
+
+def test_the_stock_verdict_is_a_copy_not_the_cover_engines_own_dict(tmp_path, monkeypatch):
+    _home, engine = _engine_at(tmp_path, monkeypatch)
+    report = _caps_with(engine, "with transcriber").song_features()["cover"]
+    stock, engines = report["cover_by_backbone"][STOCK], report["cover_engines"]["yue2"]
+    assert stock == engines and stock is not engines
+    stock["status"] = "changed"
+    assert engines["status"] == "supported"
+    assert report["cover_by_backbone"]["rs-tw"] is not stock         # the neighbour: each backbone has its own
+
+
+BOTH = (STOCK, "rs-tw")
+
+
+@pytest.mark.parametrize("files,sheetsage2,stock_pkg", itertools.product(
+    ((), (STOCK,), ("rs-tw",), BOTH), (True, False), (True, False)))
+def test_a_yue2_cpp_backbone_is_sung_by_yue2_cpp_only_when_its_own_file_is_there(
+        tmp_path, monkeypatch, files, sheetsage2, stock_pkg):
+    """A usual yue2.cpp install (stock and the transcriber, no rs-tw) does not sing an rs-tw cover; only rs-tw there
+    does not sing a stock one, unless audio.cpp does (SheetSage2 and the 3B package)."""
+    _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2, stock_pkg)
+    caps = _caps_with(engine, "with transcriber", files)
+    got = _by_backbone(caps)
+    expected = {"rs-tw": "rs-tw" in files, STOCK: (sheetsage2 and stock_pkg) or STOCK in files}
+    for backbone, ok in expected.items():
+        verdict = got[backbone]
+        params = {"engine": "yue2", "backbone": backbone}
+        assert (verdict["status"] == "supported") is ok, (backbone, verdict)
+        assert (caps.unsupported_reason(js.COVER, params) is None) is ok
+        if ok:
+            caps.check_params(js.COVER, params)
+        else:
+            with pytest.raises(js.ParamsError) as err:      # the form and the door agree
+                caps.check_params(js.COVER, params)
+            assert err.value.field == "backbone"
+            assert f"the {backbone} backbone file is not in its models folder" in verdict["reason"]
+            for text in (err.value.message, verdict["reason"]):
+                assert "C:" not in text and "<user>" not in text and tmp_path.name not in text
+
+
+def test_an_rs_tw_cover_is_refused_with_no_yue2_cpp_binary_though_its_file_and_audio_cpp_packages_are_here(
+        tmp_path, monkeypatch):
+    _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2=True, stock=True, rs_ftw=True)
+    got = _by_backbone(_caps_with(engine, "absent", BOTH))
+    assert got["rs-tw"]["status"] == "unsupported" and "yue2.cpp is not available" in got["rs-tw"]["reason"]
+    assert got[STOCK]["status"] == "supported" and got[V2]["status"] == "supported"   # audio.cpp sings these
+    # the neighbour: the same files with the binary here
+    assert _by_backbone(_caps_with(engine, "with transcriber", BOTH))["rs-tw"]["status"] == "supported"
+
+
+@pytest.mark.parametrize("reason,kept", [
+    ("the yue2.cpp server binary is missing (no yue2-server.exe in C:\\Users\\<user>\\bin)", False),
+    ("the yue2.cpp server binary is missing (no yue2-server in /home/<user>/bin/)", False),
+    ("yue2.cpp is not built in this DPC", True),
+], ids=["windows path", "posix path", "no path"])
+def test_a_refusal_for_the_missing_yue2_cpp_carries_no_folder_of_this_machine(tmp_path, monkeypatch, reason, kept):
+    _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2=False, stock=False)    # no audio.cpp package either
+    caps = _caps_with(engine, "absent", BOTH, reason=reason)
+    for got in (caps.song_engine_status(js.COVER, js.ENGINE_YUE2, needs_audio=True),
+                *_by_backbone(caps).values()):
+        assert got["status"] == "unsupported"
+        assert ("not built in this DPC" in got["reason"]) is kept
+        assert "C:" not in got["reason"] and "<user>" not in got["reason"] and "/home" not in got["reason"]
+        assert "not_installed" in got["reason"] or kept
 
 
 def test_a_missing_package_or_sheetsage2_names_itself_per_backbone(tmp_path, monkeypatch):
