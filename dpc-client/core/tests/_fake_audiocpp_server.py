@@ -304,7 +304,9 @@ def main():
             # language it found, any other language is echoed; `text`, `words` (`start_sample`/`end_sample` at 16 kHz)
             # when `return_timestamps`, `timing`. Mode `whisper_upstream`: as an upstream build, `auto` fails the
             # tokenizer lookup (500, assets.cpp) and no other language is detected. Mode `whisper_no_timestamps`:
-            # `return_timestamps` is refused (400).
+            # `return_timestamps` is refused (400). The real ASR answer's `timing` has no `audio_duration_ms`: only
+            # mode `whisper_audio_duration` adds it; mode `whisper_no_text` answers a body with no `text` (a
+            # malformed answer), and mode `whisper_no_speech` answers the real server's "no speech": `text` "" and no words.
             language = request.get("language", "en")
             if language == "auto" and "whisper_upstream" in modes:
                 return error(500, "CrisperWhisper tokenizer does not contain <|auto|>", "server_error")
@@ -312,9 +314,15 @@ def main():
                 return error(400, "return_timestamps is not supported by this stand-in", "invalid_request_error")
             if language == "auto":
                 language = os.environ.get("FAKE_AUDIOCPP_HEARD", "ru")
-            answer = {"text": f"heard in {language}. second part", "language": language,
-                      "timing": {"wall_ms": 1.0, "audio_duration_ms": 4000.0}}
-            if request.get("return_timestamps"):
+            answer = {"text": "" if "whisper_no_speech" in modes else f"heard in {language}. second part",
+                      "language": language, "timing": {"wall_ms": 1.0}}
+            if "whisper_audio_duration" in modes:
+                answer["timing"]["audio_duration_ms"] = 4000.0
+            if "whisper_no_text" in modes:
+                del answer["text"]
+            if request.get("return_timestamps") and "whisper_no_speech" in modes:
+                answer["words"] = []
+            elif request.get("return_timestamps"):
                 answer["words"] = [
                     {"word": "heard", "start_sample": 16000, "end_sample": 24000},
                     {"word": f"in {language}.", "start_sample": 24000, "end_sample": 40000},

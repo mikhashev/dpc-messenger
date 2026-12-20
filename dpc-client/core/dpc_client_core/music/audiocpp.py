@@ -85,6 +85,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
@@ -326,7 +327,9 @@ GIGAAM_ASR_LICENCE = "mit"
 # here (Mike's call, DPC Project team chat 936-942, 2026-12-20; `AudioCppTranscriber`). One package, one precision, so no
 # `[music]` key chooses it; it is pinned in `managers/music_model_fetcher.py` (amx-community's conversion of
 # openai/whisper-large-v3-turbo, MIT). `WHISPER_PACKAGE_KEY` is the package's word for `precisions_of`, `package_name` and
-# the fetcher; the family audio.cpp is told is `crisperwhisper`. VRAM unmeasured by DPC.
+# the fetcher; the family audio.cpp is told is `crisperwhisper`. VRAM: `WHISPER_VRAM_MIB` below. The folder is written as
+# audio.cpp's own spec has it (`model_specs/crisperwhisper.json`, `target_directory` of `whisper_large_v3_turbo_q8_0`),
+# lower case: a package its model manager fetched is found on a case-sensitive file system too.
 WHISPER_PACKAGE_KEY = "whisper_large_v3_turbo"
 WHISPER_MODEL_ID = "whisper_large_v3_turbo"
 WHISPER_FAMILY = "crisperwhisper"
@@ -335,9 +338,14 @@ WHISPER_NAME = "Whisper large-v3-turbo"
 WHISPER_CHECKPOINT = "openai/whisper-large-v3-turbo"   # the provider's `model` this package stands for
 WHISPER_INPUT_RATE = 16000                              # the rate Whisper takes; a 16 kHz mono WAV
 WHISPER_PRECISION = "q8_0"
+# VRAM: measured 2026-12-20 on an RTX PRO 4500 Blackwell (CUDA 13) with the server alone on an otherwise empty card:
+# the card's memory.used, which includes the CUDA context, peaked at 1364 MiB, flat across inputs of 6, 21, 45 and 56 s
+# (1360 to 1364), and read 0 MiB after the stop. Declared as 1400, rounded up a little. The CPU server holds none.
+WHISPER_VRAM_MIB = 1400
 WHISPER_PRECISIONS: Dict[str, PackagePrecision] = {
     WHISPER_PRECISION: PackagePrecision(
-        WHISPER_PRECISION, Path("Whisper-Large-V3-Turbo-GGUF") / "whisper-large-v3-turbo-q8_0.gguf"),
+        WHISPER_PRECISION, Path("whisper-large-v3-turbo-GGUF") / "whisper-large-v3-turbo-q8_0.gguf", WHISPER_VRAM_MIB,
+        "the server alone on the card, context included, measured at 1364 MiB, rounded up"),
 }
 WHISPER_PACKAGE = WHISPER_PRECISIONS[WHISPER_PRECISION].package
 WHISPER_LICENCE = "mit"
@@ -554,7 +562,15 @@ def decode_to_wav(source: Path, dest: Path, *, rate: int, channels: int,
     cmd = [found.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
            "-map", "0:a:0", "-vn", "-ac", str(channels), "-ar", str(rate), "-c:a", "pcm_s16le", "-f", "wav",
            str(dest)]
-    result = found.runner(cmd, timeout=DECODE_TIMEOUT_S)
+    try:
+        result = found.runner(cmd, timeout=DECODE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        # The raw exception carries the whole command line, paths included; say the file's name and the bound.
+        raise MusicEngineError("decode_failed", f"ffmpeg took longer than {DECODE_TIMEOUT_S:g} s to convert "
+                                                f"{Path(source).name} to WAV at {rate} Hz") from None
+    except OSError as exc:
+        raise MusicEngineError("decode_failed", f"ffmpeg could not be run to convert {Path(source).name} to WAV "
+                                                f"({exc.__class__.__name__})") from None
     if result.returncode != 0:
         err = (result.stderr or b"").decode("utf-8", errors="replace").strip()[-400:]
         raise MusicEngineError("decode_failed", f"ffmpeg could not convert {Path(source).name} to WAV at "
@@ -1240,14 +1256,17 @@ class AudioCppServer(SupervisedEngine):
     async def run_task(self, model_id: str, request: Mapping[str, Any], *, source: Optional[Path] = None,
                        rate: Optional[int] = None, channels: int = 1, dest: Optional[Path] = None,
                        named_dir: Optional[Path] = None, busy_timeout_ms: Optional[int] = None,
-                       timeout_s: Optional[float] = None, tools: Optional[MediaTools] = None) -> Dict[str, Any]:
+                       timeout_s: Optional[float] = None, tools: Optional[MediaTools] = None,
+                       on_sent: Optional[Callable[[], None]] = None) -> Dict[str, Any]:
         """`POST /v1/tasks/run` with `{"model": model_id, "request": request}` (api.md, `NestedRunRequest`);
         the `TaskResult` back. With `source`, the file is converted to WAV at `rate` Hz and `channels`
         channels first (`decode_to_wav`) and goes as `request.audio`, a server-local path. With `dest`,
         the result's `audio` (Base64 WAV) is written there and replaced by `audio_file`; with `named_dir`,
         each `named_audio_outputs` entry is written as `<id>.wav` there likewise. Artifacts come back as
         the server sent them. The timeout is an upload's for the input's size unless `timeout_s` says
-        more (a long generation passes its own), plus the package's load time when this run loads it."""
+        more (a long generation passes its own), plus the package's load time when this run loads it. `on_sent`
+        is called once the input is converted, right before the request goes out: from there a cancel leaves a run
+        on the server (before it, nothing of this call is there)."""
         if not isinstance(model_id, str) or not model_id.strip():
             raise MusicEngineError("invalid_params", "model_id must be a non-empty string")
         body_request = dict(request or {})
@@ -1269,6 +1288,8 @@ class AudioCppServer(SupervisedEngine):
             # (only it, under `max_loaded_models` 1): the status says so before the answer comes.
             reg = self._registered.get(model_id)
             self._loaded = {model_id: reg.path.name if reg is not None else model_id}
+            if on_sent is not None:
+                on_sent()
             result = await self._post_json("/v1/tasks/run", body, limit)
         finally:
             if temp is not None:
@@ -1400,7 +1421,8 @@ class AudioCppTranscriber(AudioCppServer):
     music server is touched:
 
     - **its card lease** `whisper:<alias>:audio.cpp`, kind `transcription`, the `shares_with` rule Whisper's own lease has
-      (beside a busy music lease when the arithmetic fits); the transformers Whisper keeps `whisper:<alias>`, and the two
+      (beside a busy music lease when the arithmetic fits: it declares `WHISPER_VRAM_MIB`, so L11 has a figure to fit);
+      the transformers Whisper keeps `whisper:<alias>`, and the two
       exclude each other in the card queue like any two holders. A CPU twin (`cpu=True`, `--backend cpu`) holds no lease
       (`NoCard`);
     - its config (`temp/audiocpp_whisper_<alias>.json`), log (`logs/audiocpp-whisper-<alias>.log`), identity cache and
@@ -1410,7 +1432,8 @@ class AudioCppTranscriber(AudioCppServer):
       server is **stopped**, not only unloaded, when it is idle or yields the card, as a CUDA context of about 256 MiB
       stays after an unload.
 
-    The calls are the provider's: `problem` says whether it can serve, `transcribe` runs one file."""
+    The calls are the provider's: `problem` says whether it can serve, `transcribe` runs one file, one at a time on the
+    server (a gate), and a cancel stops the server only when that call's own request had reached it."""
 
     PORT_SETTING = "audiocpp_port"
 
@@ -1430,6 +1453,10 @@ class AudioCppTranscriber(AudioCppServer):
         super().__init__(config, dpc_home=dpc_home, config_source=config_source, on_change=on_change)
         # The binary that refused `language=auto`: asked again, it is not started (the answer would be the same).
         self._auto_refused: Optional[tuple] = None
+        # One call on the server at a time (the lease's use is re-entrant, and audio.cpp's own queue would hold a
+        # second request up to its busy timeout), and the stop a cancelled run left under way: the next call waits for it.
+        self._run_gate: Optional[asyncio.Lock] = None
+        self._cancel_stop: Optional["asyncio.Future[None]"] = None
 
     # -- what is its own ---------------------------------------------------------
 
@@ -1439,7 +1466,7 @@ class AudioCppTranscriber(AudioCppServer):
         from ..managers.card_lease import CardLease
         return CardLease(
             f"whisper:{self.alias}:audio.cpp", kind="transcription", engine=ENGINE_ID, display=self.DISPLAY,
-            vram_mib=None, yield_cost="engine", on_yield=self._yield_card, waits_for_engines=True,
+            vram_mib=WHISPER_VRAM_MIB, yield_cost="engine", on_yield=self._yield_card, waits_for_engines=True,
             shares_with=_shares_with_music, stop_hint="It lets go when idle; Stop stops it now.",
             yield_bound_s=2 * _stop_grace_s())
 
@@ -1506,40 +1533,79 @@ class AudioCppTranscriber(AudioCppServer):
             if self._auto_refused is not None and self._auto_refused == self._binary_key():
                 raise MusicEngineError(AUTO_UNSUPPORTED_CODE, AUTO_UNSUPPORTED)
         registration = self.whisper_registration()
-        timeout = 120.0 + 2.0 * float(audio_s) if isinstance(audio_s, (int, float)) and audio_s > 0 else None
+        timeout = self._run_timeout_s(audio_s)
+        sent = False
+
+        def request_goes_out() -> None:
+            nonlocal sent
+            sent = True
+
         try:
             async with self.in_use(purpose, wait_s=wait_s, expected_s=expected_s, on_wait=on_wait, check=check,
-                                   vram_mib=None):
-                try:
-                    await self.start(models=[registration])
-                except MusicEngineError as exc:
-                    raise TranscriberDidNotStart(exc.code, exc.message) from exc
-                request: Dict[str, Any] = {"language": lang, "return_timestamps": True}
-                try:
+                                   vram_mib=WHISPER_VRAM_MIB):
+                async with self._the_run_gate():
                     try:
-                        result = await self.run_task(WHISPER_MODEL_ID, request, source=Path(source),
-                                                     rate=WHISPER_INPUT_RATE, channels=1, timeout_s=timeout)
-                    except MusicEngineError as exc:
-                        if exc.code != "engine_refused" or "return_timestamps" not in exc.message:
+                        await self._finish_cancel_stop()
+                        try:
+                            await self.start(models=[registration])
+                        except MusicEngineError as exc:
+                            raise TranscriberDidNotStart(exc.code, exc.message) from exc
+                        request: Dict[str, Any] = {"language": lang, "return_timestamps": True}
+                        try:
+                            try:
+                                result = await self.run_task(WHISPER_MODEL_ID, request, source=Path(source),
+                                                             rate=WHISPER_INPUT_RATE, channels=1, timeout_s=timeout,
+                                                             on_sent=request_goes_out)
+                            except MusicEngineError as exc:
+                                if exc.code != "engine_refused" or "return_timestamps" not in exc.message:
+                                    raise
+                                logger.info("%s: refused return_timestamps (%s); asking for the text alone",
+                                            self.DISPLAY, exc.message)
+                                request.pop("return_timestamps")
+                                result = await self.run_task(WHISPER_MODEL_ID, request, source=Path(source),
+                                                             rate=WHISPER_INPUT_RATE, channels=1, timeout_s=timeout,
+                                                             on_sent=request_goes_out)
+                        except MusicEngineError as exc:
+                            if AUTO_LANGUAGE_MARK in exc.message and lang == "auto":
+                                self._auto_refused = self._binary_key()
+                                raise MusicEngineError(AUTO_UNSUPPORTED_CODE, AUTO_UNSUPPORTED) from exc
                             raise
-                        logger.info("%s: refused return_timestamps (%s); asking for the text alone", self.DISPLAY,
-                                    exc.message)
-                        request.pop("return_timestamps")
-                        result = await self.run_task(WHISPER_MODEL_ID, request, source=Path(source),
-                                                     rate=WHISPER_INPUT_RATE, channels=1, timeout_s=timeout)
-                except MusicEngineError as exc:
-                    if AUTO_LANGUAGE_MARK in exc.message and lang == "auto":
-                        self._auto_refused = self._binary_key()
-                        raise MusicEngineError(AUTO_UNSUPPORTED_CODE, AUTO_UNSUPPORTED) from exc
-                    raise
-        except asyncio.CancelledError:
-            # audio.cpp has no cancel for a run: stop the server (as a music job's cancel does), the card is free at once.
-            asyncio.ensure_future(self._stop_quietly(CANCEL_STOP))
-            raise
+                    except asyncio.CancelledError:
+                        # audio.cpp has no cancel for a run: stop the server (as a music job's cancel does) so the card is
+                        # free at once, but only when this call's own request reached it; a call cancelled in the lease's
+                        # line, at the gate, in the conversion or in the start left nothing there, and the server may be
+                        # hearing another call. The stop is awaited under the gate, so no call starts on the dying server.
+                        if sent:
+                            self._cancel_stop = asyncio.ensure_future(self._stop_quietly(CANCEL_STOP))
+                            try:
+                                await asyncio.shield(self._cancel_stop)
+                            except asyncio.CancelledError:
+                                pass   # cancelled again: the stop goes on, and the next call waits for it
+                        raise
         finally:
             self.card_lease.release_when_empty("audio.cpp Whisper: the call ended with no server running",
                                                holds=self.alive)
         return self._answer(result, lang, audio_s)
+
+    def _the_run_gate(self) -> asyncio.Lock:
+        if self._run_gate is None:
+            self._run_gate = asyncio.Lock()
+        return self._run_gate
+
+    async def _finish_cancel_stop(self) -> None:
+        """A cancelled call's stop still running (it was cancelled again while it waited): the next call starts after it."""
+        stop = self._cancel_stop
+        if stop is not None and not stop.done():
+            await asyncio.shield(stop)
+
+    def _run_timeout_s(self, audio_s: Optional[float]) -> Optional[float]:
+        """The most one request may take, from the audio's length; None (the upload's own bound) when it is not known.
+        A GPU server hears at 10x real time or better; DPC's measured CPU figures for Whisper are about real time
+        (`providers/whisper_provider.py` `_START_FIGURES`, from 0.9x) and audio.cpp's CPU speed is unmeasured, so a
+        CPU server gets the bound the transformers child has (6 times the audio plus 300 s) rather than twice it."""
+        if not isinstance(audio_s, (int, float)) or isinstance(audio_s, bool) or audio_s <= 0:
+            return None
+        return 300.0 + 6.0 * float(audio_s) if self.cpu else 120.0 + 2.0 * float(audio_s)
 
     async def _stop_quietly(self, why: str) -> None:
         try:
@@ -1551,13 +1617,23 @@ class AudioCppTranscriber(AudioCppServer):
     def _answer(result: Mapping[str, Any], asked: str, audio_s: Optional[float]) -> Dict[str, Any]:
         """The provider's answer from an `asr` result: the text, the language the server reports (the detected one for
         `auto`; the one asked otherwise), the length, and segments cut from `words` (`{word, start_sample, end_sample}`
-        at the 16 kHz the file was sent at)."""
-        text = str(result.get("text") or "").strip()
-        reported = result.get("language")
-        language = reported.strip().lower() if isinstance(reported, str) and reported.strip() else (
-            "unknown" if asked == "auto" else asked.lower())
+        at the 16 kHz the file was sent at).
+
+        An answer with no `text` string is an error (`engine_refused`), not a transcript of nothing: the server's
+        "no speech" is `"text": ""`, and that is the one empty answer that succeeds. `language` is the project's own
+        word for it (`language_code`: a code, a full name made a code, "unknown" when nothing is named)."""
+        text = result.get("text")
+        if not isinstance(text, str):
+            raise MusicEngineError("engine_refused", "audio.cpp answered a transcription with no `text` string "
+                                                     f"(its fields: {', '.join(sorted(map(str, result))[:8]) or 'none'})")
+        text = text.strip()
+        from ..model_child.whisper_handler import language_code
+        language = language_code(result.get("language"))
+        if language == "unknown" and asked != "auto":
+            language = language_code(asked)
         words: List[Tuple[str, float, float]] = []
-        for item in result.get("words") or []:
+        listed = result.get("words")
+        for item in listed if isinstance(listed, list) else []:
             if not isinstance(item, dict):
                 continue
             word, a, b = str(item.get("word") or "").strip(), item.get("start_sample"), item.get("end_sample")

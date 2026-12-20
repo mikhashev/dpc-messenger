@@ -319,13 +319,14 @@ GIGAAM_VAD_FILES: Dict[str, PinnedFile] = {
 # commit and the tree of that commit): amx-community's conversion of openai/whisper-large-v3-turbo, the repository
 # audio.cpp's model_specs/crisperwhisper.json names for the package `whisper_large_v3_turbo_q8_0` at this very revision.
 # audio.cpp's own repository (audio-cpp/audio.cpp-gguf) holds CrisperWhisper 2.0 only, whose licence is non-commercial,
-# so it is not used here. The sha256 is the file's LFS oid; the file on the owner's node hashes to it. The folder is the
-# one the node already has, named as the other packages' folders are.
+# so it is not used here. The sha256 is the file's LFS oid; the file on the owner's node hashes to it. The folder is
+# written as audio.cpp's own spec has it (model_specs/crisperwhisper.json, `target_directory`), lower case, as the other
+# packages' folders are written as their specs have them: a case-sensitive file system finds one name only.
 WHISPER_REPO = "amx-community/whisper-large-v3-turbo-GGUF"
 WHISPER_REVISION = "f9fa6fb36f38952b8d7fcce6e2272ae7429c78ea"
 WHISPER_LARGE_V3_TURBO_FILES: Dict[str, PinnedFile] = {
     "q8_0": PinnedFile(WHISPER_REPO, WHISPER_REVISION, "whisper-large-v3-turbo-q8_0.gguf",
-                       "Whisper-Large-V3-Turbo-GGUF/whisper-large-v3-turbo-q8_0.gguf", 934337536,
+                       "whisper-large-v3-turbo-GGUF/whisper-large-v3-turbo-q8_0.gguf", 934337536,
                        "434011140e91986a1964ca43bbab8568db40f7d53ffe7928daca94fb651c82b3", "q8_0"),
 }
 

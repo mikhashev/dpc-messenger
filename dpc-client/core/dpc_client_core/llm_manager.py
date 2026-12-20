@@ -629,7 +629,9 @@ class LLMManager:
         for alias, provider in old_whisper.items():
             if getattr(provider, '_child', None) is not None:
                 continue
+            # `model_loaded` too: a warm audio.cpp server makes `is_model_loaded` true with no pipeline to carry.
             if (hasattr(provider, 'is_model_loaded') and provider.is_model_loaded()
+                    and getattr(provider, 'model_loaded', True)
                     and not getattr(provider, '_unloading', False)):
                 whisper_state[alias] = {
                     'pipeline': provider.pipeline,
@@ -674,6 +676,13 @@ class LLMManager:
             old.hand_over_to(new)
             if hasattr(new, 'schedule_idle_unload'):
                 new.schedule_idle_unload()
+
+        # An audio.cpp Whisper server of an alias that is gone, or whose provider no longer sends its calls there.
+        try:
+            from .providers.whisper_provider import retire_audiocpp_slots
+            retire_audiocpp_slots(self.providers.values())
+        except Exception as audiocpp_err:
+            logger.warning("Retiring audio.cpp Whisper servers after a providers reload failed: %s", audiocpp_err)
 
         if self._on_providers_reload_callback:
             try:
@@ -1284,6 +1293,14 @@ class LLMManager:
                     await provider.shutdown()
                 except Exception as e:
                     logger.warning(f"Error shutting down provider '{alias}': {e}")
+
+        # The audio.cpp Whisper servers (one per alias, a CPU twin's too) are children no provider object owns once a
+        # reload dropped it, and the provider's own shutdown only retires it: the last word is the slots' (as below).
+        try:
+            from .providers.whisper_provider import shutdown_audiocpp_transcribers
+            await shutdown_audiocpp_transcribers()
+        except Exception as e:
+            logger.warning(f"Error stopping the audio.cpp Whisper servers: {e}")
 
         # A llama-server child can outlive the provider that started it — a config
         # reload drops provider objects without closing them — so the last word on

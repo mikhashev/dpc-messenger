@@ -19,7 +19,7 @@ from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_whe
 )
 
 KEY = "audiocpp-whisper-large-v3-turbo-models"
-FILE = "Whisper-Large-V3-Turbo-GGUF/whisper-large-v3-turbo-q8_0.gguf"
+FILE = "whisper-large-v3-turbo-GGUF/whisper-large-v3-turbo-q8_0.gguf"
 SIZE = 934337536
 SHA = "434011140e91986a1964ca43bbab8568db40f7d53ffe7928daca94fb651c82b3"
 SET = mmf.AUDIOCPP_WHISPER_LARGE_V3_TURBO_MODELS
@@ -65,7 +65,8 @@ def test_its_name_is_one_the_front_end_picks_up_and_the_dialog_says_what_it_is()
     assert re.fullmatch(r"^audiocpp-[a-z0-9][a-z0-9.-]*-models$", KEY)
     assert SET.display_name_of() == "Whisper large-v3-turbo for audio.cpp"
     assert SET.display_name_of({"precision": "f16"}) == "Whisper large-v3-turbo for audio.cpp"   # one precision only
-    assert "voice messages" in SET.purpose_of().lower() and "unmeasured" in SET.purpose_of()
+    assert "voice messages" in SET.purpose_of().lower() and "1.37 GiB" in SET.purpose_of()
+    assert "measured at 1364 MiB" in SET.purpose_of()                  # the dialog says what the figure is, not a guess
     assert "transformers" in SET.CONSEQUENCE_IF_DECLINED
 
 
@@ -88,7 +89,7 @@ def test_the_row_the_registration_and_the_problem(tmp_path):
     row = _row(engine)
     assert row["name"] == "Whisper large-v3-turbo" and row["setting"] is None and row["precision"] == "q8_0"
     assert row["download_name"] == KEY and row["present"] is False and row["licence"]["key"] == "mit"
-    assert row["precisions"][0]["size_bytes"] == SIZE and row["precisions"][0]["vram_mib"] is None
+    assert row["precisions"][0]["size_bytes"] == SIZE and row["precisions"][0]["vram_mib"] == 1400
     reg = engine.whisper_registration()
     assert (reg.id, reg.family, reg.task) == ("whisper_large_v3_turbo", "crisperwhisper", "asr")
     assert reg.path == ac.default_models_dir(home) / FILE
