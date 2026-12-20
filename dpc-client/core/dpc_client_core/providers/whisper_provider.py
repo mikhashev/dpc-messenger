@@ -849,6 +849,13 @@ def retire_audiocpp_slots(providers: Any) -> None:
         _apply_to_running(slot)
 
 
+def _slot_is_routed(slot: "_AudioCppSlot") -> bool:
+    """Whether a providers reload still sends calls to `slot`: it is among the slots and no reload is retiring it. The
+    reload decides by the same fact (`retire_audiocpp_slots` retires or drops a slot whose key nothing wants, and clears
+    the alias's note), so a note is written only for an alias it would not have cleared."""
+    return slot.retiring is None and any(held is slot for held in _AUDIOCPP_SLOTS.values())
+
+
 async def _stop_a_retired_server(alias: str, slot: "_AudioCppSlot") -> None:
     engine = slot.engine
     deadline = time.monotonic() + _RETIRE_WAIT_S
@@ -3351,7 +3358,10 @@ class LocalWhisperProvider(AIProvider):
                         raise RuntimeError(f"{failed} (the transformers Whisper could not take over: "
                                            f"{str(cannot) or type(cannot).__name__})") from cannot
                     raise
-                if failed.note is not None and slot.heard == heard:   # no later call has been heard by audio.cpp
+                # No later call has been heard by audio.cpp, and a providers reload during the fallback has not dropped
+                # the alias (a GPU alias that went to the CPU no longer routes its `<alias>@cpu` twin): a note written
+                # after `retire_audiocpp_slots` cleared the dict would say a thing of an alias that is gone.
+                if failed.note is not None and slot.heard == heard and _slot_is_routed(slot):
                     _AUDIOCPP_FALLBACKS[self.alias] = failed.note
                 return answer
         return await self._transcribe_on_transformers(audio_path, release_if_loaded_here, language, task,
