@@ -97,6 +97,17 @@ def test_a_silence_with_notes_written_in_it_is_named_by_its_place_not_called_an_
     assert cs.pre_tag(lines, times, abc)[:2] == ["[Intro]", "line one"]
 
 
+def test_a_sung_intro_is_not_copied_into_a_late_silence_that_has_notes_in_it():
+    # Anti, team chat 919: a late "silence" with notes was filed under the kind "intro" and got the Intro's words
+    rows = [{"text": "la la", "start": 1.0}, {"text": "line one", "start": 5.0}]
+    lyrics = ["[Intro]", "la la", "", "[Verse]", "line one"]
+    abc = _score(("% silence", [S] * 2), ("% verse", [S] * 4), ("% silence", [S] * 2))
+    assert cs.match_sections(abc, lyrics, rows)["lyrics"] == "[Intro]\nla la\n\n[Verse]\nline one"
+    # the neighbour: a sung verse the lyrics skip still gets the last verse's words again
+    abc = _score(("% silence", [S] * 2), ("% verse", [S] * 4), ("% verse", [S] * 2))
+    assert cs.match_sections(abc, lyrics, rows)["lyrics"] == "[Intro]\nla la\n\n[Verse]\nline one\n\n[Verse]\nline one"
+
+
 def test_match_sections_keeps_a_users_chorus_that_opens_just_before_the_boundary():
     rows = [{"text": "line one", "start": 2.0}, {"text": "line two", "start": 15.5}, {"text": "line three", "start": 16.2}]
     lyrics = ["[Verse]", "line one", "", "[Chorus]", "line two", "line three"]

@@ -372,7 +372,8 @@ def test_without_a_package_the_cover_is_refused_naming_it_and_yue2_cpp_does_not_
     assert "C:\\" not in reason and tmp_path.name not in reason
     with pytest.raises(js.ParamsError) as err:
         caps.check_params(js.COVER, ROSVOT_COVER)
-    assert err.value.field == "backbone" and all(w in err.value.message for w in words)
+    # the backbone alone could sing it, so the refusal names ROSVOT's side (Anti, team chat 919)
+    assert err.value.field == VOCAL_NOTES and all(w in err.value.message for w in words)
     assert yue2_on_audiocpp(js.COVER, ROSVOT_COVER, engine) is True      # audio.cpp refuses it; yue2.cpp never sings it
     # the default word is the cover it was before
     assert yue2_on_audiocpp(js.COVER, {"engine": "yue2", "backbone": STOCK, VOCAL_NOTES: "sheetsage2"}, engine) is True
@@ -687,3 +688,33 @@ def test_the_first_result_artifact_is_the_one_read_and_a_rest_is_not_a_note_hear
     assert rs.notes_of({"artifacts": [second, first]}) == [(72, 0.0, 1.0)]
     _out, report = rs.replace_vocal(_score("4/4", "1/16", 120), [(60, 0.0, 0.5), (0, 0.5, 1.0), (62, 1.0, 1.5)])
     assert report["notes_heard"] == 2 and report["notes_written"] == 2
+
+
+def test_a_rosvot_cover_on_a_backbone_nothing_here_sings_is_refused_on_the_backbone(tmp_path, monkeypatch):
+    # the neighbour of the field above: the backbone itself is what is missing, so the field stays "backbone"
+    _home, engine = _with_packages(tmp_path, monkeypatch, False, False)
+    caps = _caps_with(engine, "with transcriber")
+    cover = {"engine": "yue2", "backbone": "rs-ftw-4.6b-v2", VOCAL_NOTES: ROSVOT}
+    assert caps.unsupported_reason(js.COVER, {"engine": "yue2", "backbone": "rs-ftw-4.6b-v2"})
+    with pytest.raises(js.ParamsError) as err:
+        caps.check_params(js.COVER, cover)
+    assert err.value.field == "backbone"
+
+
+class _FakeEngineWithRests(_FakeEngine):
+    async def run_task(self, model_id, request, *, source=None, rate=None, channels=1, timeout_s=None):
+        await super().run_task(model_id, request, source=source, rate=rate, channels=channels, timeout_s=timeout_s)
+        return {"text": json.dumps({"notes": [{"pitch": 60, "start": 1.0, "end": 2.0, "word_index": 1},
+                                              {"pitch": 0, "start": 2.0, "end": 3.0, "word_index": 0},
+                                              {"pitch": 62, "start": 3.0, "end": 4.0, "word_index": 2}]})}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_class,counted", [(_FakeEngineWithRests, 2), (_FakeEngine, 1)],
+                         ids=["a rest in the answer", "no rest"])
+async def test_a_chunks_note_count_leaves_out_the_rests_as_notes_heard_does(tmp_path, engine_class, counted):
+    # Anti, team chat 919: the chunk counted pitch-0 rests, the report's notes_heard did not
+    stem = _stem(tmp_path / "vocals.wav", 100.0)
+    runner, engine = _FakeRunner(stem, 100.0), engine_class(tmp_path)
+    doc = json.loads(await similar._rosvot_on_audiocpp(runner, "job_1", engine, tmp_path / "source.wav", 100.0))
+    assert [c["notes"] for c in doc["chunks"]] == [counted]

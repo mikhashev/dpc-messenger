@@ -921,8 +921,13 @@ class MusicCapabilities:
             problem = self._cover_problem(params.get("backbone") or js.YUE2_STOCK, bool(params.get("adapters")),
                                           params.get(js.VOCAL_NOTES_PARAM) or js.VOCAL_NOTES_DEFAULT)
             if problem:
-                raise js.ParamsError("backbone", f"a cover on backbone {params.get('backbone') or js.YUE2_STOCK!r} "
-                                                 f"cannot run here: {problem}")
+                # the backbone alone could sing it: what is missing is ROSVOT's side, so the field is vocal_notes
+                notes_only = (params.get(js.VOCAL_NOTES_PARAM) == js.VOCAL_NOTES_ROSVOT
+                              and self._cover_problem(params.get("backbone") or js.YUE2_STOCK,
+                                                      bool(params.get("adapters"))) is None)
+                raise js.ParamsError(js.VOCAL_NOTES_PARAM if notes_only else "backbone",
+                                     f"a cover on backbone {params.get('backbone') or js.YUE2_STOCK!r} "
+                                     f"cannot run here: {problem}")
             return
         if job_type != js.GENERATE_FROM_TEXT or js.engine_of(params) != js.ENGINE_YUE2:
             return

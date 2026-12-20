@@ -1199,7 +1199,7 @@ async def _rosvot_on_audiocpp(runner: Any, job_id: str, engine: Any, source: Pat
                 raise _JobFailure(f"ROSVOT on audio.cpp: {exc}")
             notes += rs.shift(heard, first / pcm.rate)
             chunks.append({"start_s": round(first / pcm.rate, 3), "end_s": round(last / pcm.rate, 3),
-                           "notes": len(heard)})
+                           "notes": sum(1 for n in heard if n[0] != 0)})   # rests are not notes, as `notes_heard`
     finally:
         await asyncio.to_thread(engine.release_work_dir, work)
     body = {"engine": ac.ENGINE_ID, "stem_s": round(pcm.frames / pcm.rate, 3), "chunks": chunks,

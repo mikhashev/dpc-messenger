@@ -497,6 +497,14 @@ def _tag_of_part(parts: Sequence[Mapping[str, Any]], index: int) -> str:
     return "Outro" if index > sections[-1] else "Interlude"
 
 
+def _kind_of_part(parts: Sequence[Mapping[str, Any]], index: int) -> str:
+    """The kind a part's blocks are filed and copied under: a silence's comes from its place (`_tag_of_part`), so a
+    sung Intro is never copied into a late silence ROSVOT wrote notes in; any other part's from its label."""
+    if _clean_label(parts[index]["label"]) == "silence":
+        return match_kind(_tag_of_part(parts, index))
+    return match_kind(parts[index]["label"])
+
+
 def _part_opened_by(opens: Sequence[float], seconds: float) -> int:
     """The index of the last part opened by `seconds` (`_opening_starts`), the first part when none is."""
     here = 0
@@ -707,7 +715,7 @@ def match_sections(abc: str, lines: Sequence[str], rows: Sequence[Mapping[str, A
             if part["sung"]:
                 if instrumental_only or state["unsure"]:
                     continue
-                source = by_kind.get(match_kind(part["label"]))
+                source = by_kind.get(_kind_of_part(parts, s))
                 if source is None:
                     continue
             tag = written_tag(s)
@@ -753,7 +761,7 @@ def match_sections(abc: str, lines: Sequence[str], rows: Sequence[Mapping[str, A
                 new_tag, status = written_tag(section), "renamed"
             chunks.append(f"[{new_tag}]\n{block['body']}")
             entry.update(new_tag=new_tag, section=section + 1, at=h, status=status)
-            by_kind[match_kind(label)] = index
+            by_kind[_kind_of_part(parts, section)] = index
             done.add(section)
             state.update(current=section, unsure=False, placed=True)
         report.append(entry)
