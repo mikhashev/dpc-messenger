@@ -210,6 +210,73 @@ def test_the_report_judges_the_cover_for_the_stock_backbone_the_form_sends(tmp_p
     assert st["status"] == "unsupported" and "3B" in st["reason"]      # an RS-FTW package alone does not enable Create
 
 
+
+def _caps_ffmpeg(engine, cpp, ffmpeg=True):
+    caps = _caps_with(engine, cpp)
+    caps._ffmpeg_probe = lambda: ffmpeg
+    return caps
+
+
+def _by_backbone(caps):
+    return caps.song_features()["cover"]["cover_by_backbone"]
+
+
+def test_the_report_gives_the_cover_verdict_for_every_yue2_backbone_in_the_shape_of_cover_engines(tmp_path, monkeypatch):
+    _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2=True, stock=True, rs_ftw=True)
+    report = _caps_with(engine, "with transcriber").song_features()["cover"]
+    got = report["cover_by_backbone"]
+    assert list(got) == list(js.YUE2_BACKBONES)
+    assert all(set(v) >= {"status", "reason"} for v in got.values())
+    assert got[STOCK] == report["cover_engines"]["yue2"]       # stock is the verdict the engine key already gives
+    assert {k: v["status"] for k, v in got.items()} == {STOCK: "supported", "rs-tw": "supported",
+                                                          V2: "supported", "rs-ftw-4.6b": "unsupported"}
+
+
+@pytest.mark.parametrize("cpp,sheetsage2,stock,rs_ftw,ffmpeg", itertools.product(
+    ("absent", "no transcriber", "with transcriber"), (True, False), (True, False), (True, False), (True, False)))
+def test_each_backbone_verdict_is_what_the_door_says_for_that_backbone(tmp_path, monkeypatch, cpp, sheetsage2, stock,
+                                                                    rs_ftw, ffmpeg):
+    _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2, stock, rs_ftw)
+    caps = _caps_ffmpeg(engine, cpp, ffmpeg)
+    got = _by_backbone(caps)
+    for backbone, verdict in got.items():
+        alone = caps.song_engine_status(js.COVER, js.ENGINE_YUE2, needs_audio=True, params={"backbone": backbone})
+        assert verdict == alone, backbone
+        if ffmpeg and cpp != "absent" or ffmpeg:
+            # with ffmpeg and a yue2.cpp that is here the door (`check_params`) says the same as the report
+            if cpp != "absent":
+                door = caps.unsupported_reason(js.COVER, {"engine": "yue2", "backbone": backbone})
+                assert (verdict["status"] == "supported") is (door is None), (backbone, verdict, door)
+        assert "C:\\" not in verdict["reason"] and tmp_path.name not in verdict["reason"]
+
+
+def test_rs_tw_is_refused_when_yue2_cpp_lacks_the_transcriber_though_stock_runs_on_audio_cpp(tmp_path, monkeypatch):
+    _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2=True, stock=True, rs_ftw=True)
+    got = _by_backbone(_caps_with(engine, "no transcriber"))
+    assert got[STOCK]["status"] == "supported" and got[V2]["status"] == "supported"
+    assert got["rs-tw"]["status"] == "unsupported" and "transcriber" in got["rs-tw"]["reason"]
+    assert "C:\\" not in got["rs-tw"]["reason"] and tmp_path.name not in got["rs-tw"]["reason"]
+
+
+def test_rs_ftw_is_judged_by_the_whole_rule_not_by_its_package_and_sheetsage2_alone(tmp_path, monkeypatch):
+    _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2=True, stock=True, rs_ftw=True)
+    ready = _by_backbone(_caps_ffmpeg(engine, "with transcriber", ffmpeg=True))
+    assert ready[V2]["status"] == "supported"
+    no_ffmpeg = _by_backbone(_caps_ffmpeg(engine, "with transcriber", ffmpeg=False))
+    assert no_ffmpeg[V2]["status"] == "unsupported" and "ffmpeg" in no_ffmpeg[V2]["reason"]
+    assert no_ffmpeg["rs-tw"]["status"] == "unsupported" and "ffmpeg" in no_ffmpeg["rs-tw"]["reason"]
+
+
+def test_a_missing_package_or_sheetsage2_names_itself_per_backbone(tmp_path, monkeypatch):
+    _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2=True, stock=True, rs_ftw=False)
+    got = _by_backbone(_caps_with(engine, "absent"))
+    assert got[STOCK]["status"] == "supported" and got["rs-tw"]["status"] == "unsupported"
+    assert got[V2]["status"] == "unsupported" and got["rs-ftw-4.6b"]["status"] == "unsupported"
+    _home, engine = _engine_at(tmp_path / "b", monkeypatch, sheetsage2=False, stock=True, rs_ftw=True)
+    got = _by_backbone(_caps_with(engine, "absent"))
+    assert "SheetSage2" in got[V2]["reason"] and "SheetSage2" in got[STOCK]["reason"]
+
+
 # -- the run -----------------------------------------------------------------------------------
 
 

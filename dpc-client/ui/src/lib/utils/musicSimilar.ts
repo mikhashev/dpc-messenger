@@ -10,7 +10,7 @@
 // capability report already says.
 
 import {
-    BACKBONE_CHOICES, backboneBlocked, runsOnAudioCpp, sheetsage2Present, type MusicJob, type MusicRequest,
+    BACKBONE_CHOICES, backboneBlocked, coverVerdict, runsOnAudioCpp, sheetsage2Present, type MusicJob, type MusicRequest,
 } from './musicCreate';
 
 export type SongMode = 'same_style' | 'cover';
@@ -246,18 +246,24 @@ export function songSupport(caps: any, form: SimilarForm): { ok: boolean; reason
         if (!st) return { ok: false, reason: 'This core does not report the cover engines.' };
         const backbone = form.backbone || 'stock';
         if (form.engine === 'yue2' && backbone !== 'stock') {
-            // The report judges the cover for the stock backbone only (core `song_engine_status`: no params), so
-            // another backbone is read from what the report does say per backbone: its file here, audio.cpp's
-            // SheetSage2 package for an RS-FTW one. The core's refusal has the last word.
+            // A backbone whose file is not here is said first, as the picker says it.
             const label = BACKBONE_CHOICES.find(b => b.key === backbone)?.label ?? backbone;
             const blocked = backboneBlocked(caps, backbone, null);
             if (blocked) return { ok: false, reason: `${label}: ${blocked}` };
+            // The core judges each backbone by the door's own rule (`features.cover.cover_by_backbone`).
+            const verdict = coverVerdict(caps, backbone);
+            if (verdict) return { ok: verdict.status === 'supported', reason: verdict.reason ?? '' };
+            // An older core (a peer) does not: read what its report does say per backbone, the core's refusal
+            // has the last word. RS-FTW: audio.cpp's SheetSage2 package; RS-TW: the stock door (yue2.cpp only).
             if (runsOnAudioCpp(backbone)) {
                 return sheetsage2Present(caps) ? { ok: true, reason: '' }
                     : { ok: false, reason: "audio.cpp's SheetSage2 package is not downloaded." };
             }
-            // RS-TW runs on yue2.cpp only: when the stock door is shut, yue2.cpp's transcriber is missing too.
             return st.status === 'supported' ? { ok: true, reason: '' } : { ok: false, reason: st.reason ?? '' };
+        }
+        if (form.engine === 'yue2') {
+            const verdict = coverVerdict(caps, 'stock');
+            if (verdict) return { ok: verdict.status === 'supported', reason: verdict.reason ?? '' };
         }
         return { ok: st.status === 'supported', reason: st.reason ?? '' };
     }

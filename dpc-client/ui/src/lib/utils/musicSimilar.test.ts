@@ -352,6 +352,35 @@ describe('a cover on another backbone (review P1-6, P2)', () => {
         expect(songSupport(capsOf({ stock: 'supported' }), cover('stock')).ok).toBe(true);
     });
 
+    describe('with the per-backbone verdict (features.cover.cover_by_backbone)', () => {
+        const verdicts = (v: Record<string, [string, string?]>, opts = {}) => {
+            const c = capsOf(opts) as any;
+            c.features.cover.cover_by_backbone = Object.fromEntries(
+                Object.entries(v).map(([k, [status, reason = '']]) => [k, { status, reason }]));
+            return c;
+        };
+        it('RS-FTW follows its own verdict, whatever the packages list or the stock door say', () => {
+            const ok = verdicts({ stock: ['unsupported', 'x'], 'rs-ftw-4.6b-v2': ['supported'] }, { sheet: false });
+            expect(songSupport(ok, cover('rs-ftw-4.6b-v2'))).toEqual({ ok: true, reason: '' });
+            const no = verdicts({ 'rs-ftw-4.6b-v2': ['unsupported', 'ffmpeg is not on PATH'] });
+            expect(songSupport(no, cover('rs-ftw-4.6b-v2'))).toEqual({ ok: false, reason: 'ffmpeg is not on PATH' });
+        });
+        it('RS-TW follows its own verdict, not the stock door (stock on audio.cpp, no yue2.cpp transcriber)', () => {
+            const c = verdicts({ stock: ['supported'], 'rs-tw': ['unsupported', 'yue2.cpp: transcriber missing'] }, { stock: 'supported' });
+            expect(songSupport(c, cover('rs-tw'))).toEqual({ ok: false, reason: 'yue2.cpp: transcriber missing' });
+            expect(songSupport(c, cover('stock')).ok).toBe(true);
+            const open = verdicts({ stock: ['unsupported', 's'], 'rs-tw': ['supported'] });
+            expect(songSupport(open, cover('rs-tw')).ok).toBe(true);
+        });
+        it('a backbone file that is not here is said first, and a backbone the report omits falls back', () => {
+            const c = verdicts({ 'rs-tw': ['supported'] }, { rstw: false });
+            expect(songSupport(c, cover('rs-tw')).reason).toMatch(/not installed/);
+            const partial = verdicts({ stock: ['supported'] }, { stock: 'supported' });
+            expect(songSupport(partial, cover('rs-tw')).ok).toBe(true);                       // fallback: the stock door
+            expect(songSupport(partial, cover('rs-ftw-4.6b-v2')).ok).toBe(true);              // fallback: SheetSage2 here
+        });
+    });
+
     it('an acestep cover ignores the backbone', () => {
         expect(songSupport(capsOf({ sheet: false }), { ...cover('rs-ftw-4.6b-v2'), engine: 'acestep' }).ok).toBe(true);
     });

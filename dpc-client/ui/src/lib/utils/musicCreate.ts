@@ -328,8 +328,10 @@ export interface MusicCapabilities {
     /** What each rule would choose now (core `MusicCapabilities.engine_choice_rules`). */
     engine_choice_rules?: Record<string, Omit<EngineChoice, 'at' | 'fell_back'> | null>;
     job_types?: Record<string, { status: string; reason: string }>;
-    /** The cover's status per engine, for the backbone the form sends (core `MusicCapabilities._cover_problem`). */
-    features?: { cover?: { cover_engines?: Record<string, { status: string; reason?: string }> } };
+    /** The cover's status per engine for the stock backbone, and `cover_by_backbone` for each YuE2 backbone (core
+     *  `MusicCapabilities._cover_problem`; an older core, a peer, has no `cover_by_backbone`). */
+    features?: { cover?: { cover_engines?: Record<string, { status: string; reason?: string }>;
+                           cover_by_backbone?: Record<string, { status: string; reason?: string }> } };
     /** Each comment / edit action's `{status, reason}` (SPEC §7 `actions`). */
     actions?: Record<string, { status: string; reason: string }>;
     limits?: { generate_from_text?: Partial<FromTextLimits> & Record<string, any>; edit?: Record<string, any> };
@@ -801,6 +803,13 @@ export function runsOnAudioCpp(backbone: string | null | undefined): boolean {
     return !!backbone && AUDIOCPP_BACKBONES.includes(backbone);
 }
 
+/** The report's verdict on a YuE2 cover for `backbone` (`features.cover.cover_by_backbone`), or null when this core
+ *  does not report it (an older one): the caller then reads what the report does say. */
+export function coverVerdict(caps: MusicCapabilities | null | undefined,
+                             backbone: string | null | undefined): { status: string; reason?: string } | null {
+    return caps?.features?.cover?.cover_by_backbone?.[backbone || 'stock'] ?? null;
+}
+
 /** Why a backbone cannot be picked in the form, or null: an audio.cpp one on another node, or a file not here. */
 export function backboneBlocked(caps: MusicCapabilities | null | undefined, backbone: string,
                                 computeNode: string | null | undefined): string | null {
@@ -839,29 +848,33 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
                            stockPackage?: AudioCppPackage | null, instrumental?: boolean | null,
                            jobType?: string | null): string {
     if (computeNode) return '';
+    // A cover on a backbone: the report's verdict for it (core `_cover_problem`, the door's own rule), when it has one.
+    const verdict = jobType === 'cover' ? coverVerdict(caps, backbone) : null;
     if (runsOnAudioCpp(backbone)) {
         // An RS-FTW cover has no other engine: without SheetSage2 or its own package it runs nowhere, so the line
         // gives the reason Create gives (or nothing when the backbone picker already says "not installed").
         if (jobType === 'cover') {
             if (backbonePresent(caps, backbone!) === false) return '';
+            if (verdict) return verdict.status === 'supported' ? 'Runs on audio.cpp.' : verdict.reason || 'A cover cannot run here.';
             if (!sheetsage2Present(caps)) return "audio.cpp's SheetSage2 package is not downloaded.";
         }
         return 'Runs on audio.cpp.';
     }
     if (backbone !== 'stock') {
-        // RS-TW sings on yue2.cpp only: the same door as the stock one (core `_cover_problem`). Not installed: the
-        // backbone picker says so, and the line stays silent as it does for RS-FTW.
+        // RS-TW sings on yue2.cpp only (core `_cover_problem`). Not installed: the backbone picker says so, and the
+        // line stays silent as it does for RS-FTW. A core without the per-backbone verdict is read by the stock door.
         if (jobType === 'cover') {
             if (backbonePresent(caps, backbone!) === false) return '';
-            const door = caps?.features?.cover?.cover_engines?.yue2;
+            const door = verdict ?? caps?.features?.cover?.cover_engines?.yue2;
             if (door && door.status !== 'supported') return door.reason || 'A cover cannot run here.';
         }
         return 'Runs on yue2.cpp.';
     }
+    if (verdict && verdict.status !== 'supported') return verdict.reason || 'A cover cannot run here.';
     if (stockOnAudioCpp(caps, backbone, voice, instrumental, jobType)) return 'Runs on audio.cpp.';
     if (jobType === 'cover') {
         // One rule with the door (core `_cover_problem`): yue2.cpp is named only while the report says it can run it.
-        const door = caps?.features?.cover?.cover_engines?.yue2;
+        const door = verdict ?? caps?.features?.cover?.cover_engines?.yue2;
         if (door && door.status !== 'supported') return door.reason || 'A cover cannot run here.';
     }
     const onAudioCpp = caps?.engines?.yue2?.backbones?.stock?.audiocpp;

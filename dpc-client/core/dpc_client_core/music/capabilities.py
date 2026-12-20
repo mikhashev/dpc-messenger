@@ -734,13 +734,18 @@ class MusicCapabilities:
                       default_engine: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
         """`features.audio_reference` (a same-style song with the source as acestep.cpp's timbre
         reference), `features.cover`, per engine for the cover (`cover_engines`, the default and the fallback
-        engine with why), `features.same_style` in the same shape (`same_style_engines`: yue2 needs the audio
+        engine with why; `cover_by_backbone`: the yue2 verdict per backbone), `features.same_style` in the same shape (`same_style_engines`: yue2 needs the audio
         tokenizer, and says whether a describer is set up), `features.describe` (the describer, `describe.py`)
         and `features.web_source_audio` (planned: the streaming integration)."""
         configured = default_engine or self.configured_default_engine
         ref = self.song_engine_status(js.GENERATE_SIMILAR, js.ENGINE_ACESTEP, needs_audio=True, statuses=statuses)
         cover = {k: self.song_engine_status(js.COVER, k, needs_audio=True, statuses=statuses)
                  for k in js.SONG_ENGINES[js.COVER]}
+        # The same verdict per YuE2 backbone, from the same rule (`_cover_problem`); stock is the one `cover_engines` gives.
+        by_backbone = {b: (cover[js.ENGINE_YUE2] if b == js.YUE2_STOCK else
+                           self.song_engine_status(js.COVER, js.ENGINE_YUE2, needs_audio=True, statuses=statuses,
+                                                   params={"backbone": b}))
+                       for b in js.YUE2_BACKBONES}
         any_cover = next((v for v in cover.values() if v["status"] == SUPPORTED), None)
         default = configured if configured in js.SONG_ENGINES[js.COVER] else js.SONG_DEFAULT_ENGINE[js.COVER]
         fallback = None
@@ -761,7 +766,7 @@ class MusicCapabilities:
                 "status": SUPPORTED, "reason": AUDIO_REFERENCE_WORDS.lstrip("; "), "verified": False},
             "cover": {**(any_cover or {"status": UNSUPPORTED,
                                        "reason": "; ".join(v["reason"] for v in cover.values())}),
-                      "cover_engines": cover, "default_engine": default,
+                      "cover_engines": cover, "cover_by_backbone": by_backbone, "default_engine": default,
                       "fallback_engine": fallback,
                       "fallback_reason": cover[default]["reason"] if fallback else None},
             # Same style per engine (Mike 2026-11-26: yue2 by default, acestep the second), the same shape as cover.

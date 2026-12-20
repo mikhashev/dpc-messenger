@@ -108,3 +108,38 @@ describe('review #954 P1-2: a cover on RS-FTW or RS-TW says only what is true', 
         expect(runsOnText(notHere({ status: 'supported' }), 'rs-tw', null, null)).toBe('Runs on yue2.cpp.');
     });
 });
+
+describe('a cover line from the per-backbone verdict (features.cover.cover_by_backbone)', () => {
+    const withVerdicts = (v: Record<string, [string, string?]>, door?: { status: string; reason?: string }) => {
+        const c = caps(true, true, door) as any;
+        for (const b of ['rs-ftw-4.6b-v2', 'rs-tw']) c.engines.yue2.backbones[b] = { present: true };
+        c.features = { cover: { ...(c.features?.cover ?? {}), cover_by_backbone: Object.fromEntries(
+            Object.entries(v).map(([k, [status, reason = '']]) => [k, { status, reason }])) } };
+        return c as MusicCapabilities;
+    };
+    const cover = (c: MusicCapabilities, b: string) => runsOnText(c, b, null, null, null, false, 'cover');
+
+    it('RS-FTW says its verdict: ready runs on audio.cpp, a refusal is the core words (ffmpeg, not only SheetSage2)', () => {
+        expect(cover(withVerdicts({ 'rs-ftw-4.6b-v2': ['supported'] }), 'rs-ftw-4.6b-v2')).toBe('Runs on audio.cpp.');
+        expect(cover(withVerdicts({ 'rs-ftw-4.6b-v2': ['unsupported', 'ffmpeg is not on PATH'] }), 'rs-ftw-4.6b-v2'))
+            .toBe('ffmpeg is not on PATH');
+        expect(cover(withVerdicts({ 'rs-ftw-4.6b-v2': ['unsupported', 'ffmpeg is not on PATH'] }), 'rs-ftw-4.6b-v2'))
+            .not.toBe("audio.cpp's SheetSage2 package is not downloaded.");
+    });
+    it('RS-TW follows its own verdict although the stock door is open', () => {
+        const c = withVerdicts({ 'rs-tw': ['unsupported', 'yue2.cpp: transcriber missing'] }, { status: 'supported' });
+        expect(cover(c, 'rs-tw')).toBe('yue2.cpp: transcriber missing');
+        expect(cover(withVerdicts({ 'rs-tw': ['supported'] }, { status: 'unsupported', reason: 'stock shut' }), 'rs-tw'))
+            .toBe('Runs on yue2.cpp.');
+    });
+    it('stock reads its verdict; a song (not a cover) ignores the verdicts', () => {
+        expect(cover(withVerdicts({ stock: ['unsupported', 'no ffmpeg'] }), 'stock')).toBe('no ffmpeg');
+        expect(cover(withVerdicts({ stock: ['supported'] }), 'stock')).toBe('Runs on audio.cpp.');
+        expect(runsOnText(withVerdicts({ 'rs-tw': ['unsupported', 'x'] }), 'rs-tw', null, null)).toBe('Runs on yue2.cpp.');
+    });
+    it('a verdict is not asked of a backbone that is not installed: the line stays silent', () => {
+        const c = withVerdicts({ 'rs-tw': ['unsupported', 'x'] }) as any;
+        c.engines.yue2.backbones['rs-tw'] = { present: false };
+        expect(cover(c, 'rs-tw')).toBe('');
+    });
+});
