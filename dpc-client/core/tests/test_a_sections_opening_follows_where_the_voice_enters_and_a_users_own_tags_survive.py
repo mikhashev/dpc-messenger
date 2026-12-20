@@ -83,6 +83,20 @@ def test_a_leading_silence_with_a_pickup_note_gives_the_first_line_to_the_verse(
                                              "line three"]
 
 
+def test_a_silence_with_notes_written_in_it_is_named_by_its_place_not_called_an_intro():
+    # ROSVOT writes notes for the speech over a song's last "silence": that part is still the Outro
+    lines, times = ["line one", "line two", "line three", "line four"], [1.0, 9.0, 17.0, 20.0]
+    abc = _score(("% verse", [S] * 4), ("% chorus", [S] * 4), ("% silence", [S] * 4))
+    assert cs.pre_tag(lines, times, abc) == ["[Verse]", "line one", "", "[Chorus]", "line two", "", "[Outro]",
+                                             "line three", "line four"]
+    # the neighbours: between two sections it is the Interlude, before the first one the Intro
+    abc = _score(("% verse", [S] * 4), ("% silence", [S] * 4), ("% chorus", [S] * 4))
+    assert cs.pre_tag(lines, times, abc) == ["[Verse]", "line one", "", "[Interlude]", "line two", "", "[Chorus]",
+                                             "line three", "line four"]
+    abc = _score(("% silence", [S] * 4), ("% verse", [S] * 4), ("% chorus", [S] * 4))
+    assert cs.pre_tag(lines, times, abc)[:2] == ["[Intro]", "line one"]
+
+
 def test_match_sections_keeps_a_users_chorus_that_opens_just_before_the_boundary():
     rows = [{"text": "line one", "start": 2.0}, {"text": "line two", "start": 15.5}, {"text": "line three", "start": 16.2}]
     lyrics = ["[Verse]", "line one", "", "[Chorus]", "line two", "line three"]

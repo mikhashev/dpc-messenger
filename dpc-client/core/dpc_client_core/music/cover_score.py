@@ -485,12 +485,16 @@ def _opening_starts(parts: Sequence[Mapping[str, Any]], sung_times: Sequence[Tup
 
 
 def _tag_of_part(parts: Sequence[Mapping[str, Any]], index: int) -> str:
-    """The tag a score part is written under: a silence after the last sung part is the `Outro` (a leading one stays
-    the `Intro`); no tag is invented, only a part that gets lines is named."""
-    last_sung = max((i for i, p in enumerate(parts) if p["sung"]), default=None)
-    if last_sung is not None and index > last_sung and _clean_label(parts[index]["label"]) == "silence":
-        return "Outro"
-    return _tag_for(parts[index]["label"])
+    """The tag a score part is written under: a silence after the last sung section is the `Outro`, one between two
+    sections the `Interlude`, a leading one the `Intro`. A silence counts as no section even when notes were written
+    in it (ROSVOT writes notes for speech over the outro), so its place decides; no tag is invented, only a part that
+    gets lines is named."""
+    if _clean_label(parts[index]["label"]) != "silence":
+        return _tag_for(parts[index]["label"])
+    sections = [i for i, p in enumerate(parts) if p["sung"] and _clean_label(p["label"]) != "silence"]
+    if not sections or index < sections[0]:
+        return "Intro"
+    return "Outro" if index > sections[-1] else "Interlude"
 
 
 def _part_opened_by(opens: Sequence[float], seconds: float) -> int:
