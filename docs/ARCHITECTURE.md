@@ -364,7 +364,12 @@ Configuration: `[voice_messages]` in [CONFIGURATION.md](CONFIGURATION.md).
   - macOS: Requires Info.plist permissions
 
 **Transcription:**
-- **Local Whisper**: `LocalWhisperProvider` in `providers/whisper_provider.py`
+- **Local Whisper**: `LocalWhisperProvider` in `providers/whisper_provider.py`. When audio.cpp's binary, the pinned
+  Whisper large-v3-turbo package and ffmpeg are here, the alias asks for that model, the device is not `mlx` and the
+  call is not the music player's word-timestamp call, the file goes whole (no VAD) to a second `audiocpp_server` of the
+  alias's own (`AudioCppTranscriber` in `music/audiocpp.py`: its own lease `whisper:<alias>:audio.cpp`, files and port,
+  stopped when idle or yielding; the CPU twin runs it with `--backend cpu`), apart from the music server; every other
+  call takes the transformers path below ([CONFIGURATION.md](CONFIGURATION.md), "Voice transcription on audio.cpp")
 - **GPU acceleration**:
   - MLX (Apple Silicon M1/M2/M3/M4) - Optional via `uv sync --extra mlx --inexact`
   - CUDA (NVIDIA GPUs) - Auto-detected

@@ -1138,6 +1138,30 @@ is set (`0` or positive seconds), local Whisper checks audio duration (falling b
 (`openai` / `openai_compatible`, including fallback). When `max_duration_seconds` is empty,
 `[voice_messages] max_size_mb` bounds the voice transcription request before provider routing.
 
+**Voice transcription on audio.cpp (`local_whisper`, Mike's call, team chat 936-942, 2026-12-20):**
+the provider type stays `local_whisper`. A call is heard by Whisper large-v3-turbo (Q8_0) on an
+`audiocpp_server` of the alias's own when all of these hold: audio.cpp's binary is here
+(`[music] audiocpp_binary`, or the pinned release folder), its package is here and is the pinned one
+(download `audiocpp-whisper-large-v3-turbo-models`, repository
+`amx-community/whisper-large-v3-turbo-GGUF`, MIT, asked through the consent dialog), ffmpeg is on
+`PATH`, the alias's `model` is `openai/whisper-large-v3-turbo`, its device is not `mlx`, and the call is not the
+music player's word-timestamp call. Anything else is today's transformers Whisper, unchanged. The
+package has one precision, so no `[music]` key chooses it. The server is separate from the music
+server: its own card lease `whisper:<alias>:audio.cpp` (kind `transcription`), its own config, log
+(`logs/audiocpp-whisper-<alias>.log`), identity cache and temp folder, and a free port. It is
+stopped, not only unloaded, after `[local_transcription] idle_unload_s` without calls (0 = never),
+when it yields the card, and on cancel. The CPU twin runs the same server with `--backend cpu` and
+holds no lease. The file goes whole, with no voice-activity detection (Mike's call, team chat 942).
+The language is the provider's `language`; `auto` (the default) lets the model detect it, which only
+DPC's own audio.cpp build supports. A build that refuses `auto` gets an explanation naming the
+cause, and the call is never retried without a language, because that would turn other speech into
+an English translation; set a language on the provider (for example `ru`) to use such a build.
+Settings audio.cpp's Whisper has no key for send the call to the transformers Whisper with a
+WARNING naming the key (once): `task` = `translate`, `temperature` other than `0`, and
+`temperature_fallback`, `compression_ratio_threshold`, `logprob_threshold`, `no_speech_threshold`
+or `condition_on_prev_tokens` other than their defaults. This routing is the current behaviour;
+the owner may still change it.
+
 **Background model child (`[background_models]` and per-provider `local_whisper` timeouts):**
 `[background_models] model_child` defaults to `false` (keep the in-process
 path unless enabled in `config.ini` or Sidebar -> Background Models). When enabled,

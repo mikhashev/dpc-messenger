@@ -2,8 +2,8 @@
 DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE).
 
 audio.cpp (github.com/0xShug0/audio.cpp) is the one engine DPC's audio models move to. This module
-is its supervisor and its calls: one long-lived `audiocpp_server` child per backend, on loopback,
-under the card lease `music:audiocpp`, holding at most one model (`max_loaded_models` 1). Vocal
+is its supervisor and its calls: one long-lived `audiocpp_server` child for the music engines, on loopback,
+under the card lease `music:audiocpp` (a voice provider's `AudioCppTranscriber` runs a second, apart, under its own lease), holding at most one model (`max_loaded_models` 1). Vocal
 separation (`separate_vocals`) runs on it when the Mel-Band RoFormer package is in its models folder
 (`vocal_separation_problem`; the runner falls back to the Python venv otherwise), the `acemusic` song
 engine, ACE Music V1 Flash, when its package is (`ace_music_problem`), and YuE2 from text and from lyrics with

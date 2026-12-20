@@ -270,3 +270,14 @@ build serves everything, local Whisper included. This replaces decision 7's "DPC
 builds instead of building" for the meantime, and with it the question of new users: they get
 same style and the other moved capabilities from DPC's build. The changes still go upstream as
 pull requests (decision 3). The build's pin is DPC's own release asset (tag, sha256, size).
+
+## Amendment 2026-12-20 — Align and voice transcription hear on audio.cpp
+
+Mike's calls, team chat 926-942, 2026-12-20; conditions from the reviewers Anti and Zcode (team chat 938-939).
+
+1. **Align, Auto-align and same-style's section words and takes** hear on GigaAM v4 on audio.cpp when `[music] lyrics_transcriber = gigaam_asr`, for Russian and English lyrics only; another language, or a missing package, goes to Whisper as before. Qwen3-ASR never serves them (its word times need a forced aligner).
+2. **Voice messages and agent transcription** (the provider type `local_whisper`) hear on Whisper large-v3-turbo Q8_0 on audio.cpp when the binary, the pinned package (`amx-community/whisper-large-v3-turbo-GGUF`, MIT) and ffmpeg are here, the alias asks for that model, the device is not `mlx` and the call is not the music player's word-timestamp call. Otherwise the transformers Whisper stays, so nobody without DPC's build loses a voice message.
+3. **A separate light server** per alias (`AudioCppTranscriber`), apart from the music server: its own card lease `whisper:<alias>:audio.cpp` (kind `transcription`), config, log, identity cache, temp folder and port. A voice message therefore neither waits for a song nor unloads its model. It is stopped, not unloaded, on idle, on yield and on cancel, because of the CUDA context an unload leaves behind.
+4. **No VAD**: the file goes whole (team chat 942). **Language `auto`** by default, which only DPC's own build supports (branch `feat/whisper-language-detect`); a build that refuses it gets an explanation and is never asked again without a language.
+5. **The CPU twin** runs the same server with `--backend cpu` and holds no lease.
+6. Keys audio.cpp's Whisper lacks (`task=translate`, `temperature` other than 0, `temperature_fallback`, `compression_ratio_threshold`, `logprob_threshold`, `no_speech_threshold`, `condition_on_prev_tokens` other than their defaults) send that call to the transformers Whisper with a WARNING naming the key. This is the current behaviour, pending the owner's decision.
