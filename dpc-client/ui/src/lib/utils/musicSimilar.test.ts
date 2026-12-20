@@ -454,4 +454,23 @@ describe('a same-style song on another backbone (core generate_similar takes `ba
         expect(songSupport(c, sameStyle('rs-ftw-4.6b-v2')).reason).toBe('RS-FTW 4.6B v2 (audio.cpp): not installed');
         expect(songSupport(capsOf(null), sameStyle('rs-tw'))).toEqual({ ok: true, reason: 'stock door' });
     });
+
+    it('on an older core, an RS-FTW backbone needs audio.cpp\'s audio tokenizer package; RS-TW and stock do not (review 1031, P1-5)', () => {
+        const withTokenizer = (present: boolean | null) => {
+            const c = capsOf(null) as any;
+            c.audiocpp = { packages: present === null ? [] : [{ family: 'yue2_audio_tokenizer', present }] };
+            return c;
+        };
+        const missing = { ok: false, reason: "audio.cpp's YuE2 audio tokenizer package is not downloaded." };
+        expect(songSupport(withTokenizer(false), sameStyle('rs-ftw-4.6b-v2'))).toEqual(missing);
+        expect(songSupport(withTokenizer(null), sameStyle('rs-ftw-4.6b-v2'))).toEqual(missing);
+        expect(songSupport(withTokenizer(true), sameStyle('rs-ftw-4.6b-v2'))).toEqual({ ok: true, reason: '' });
+        // the neighbours: yue2.cpp's own backbones do not read the package
+        expect(songSupport(withTokenizer(false), sameStyle('rs-tw')).ok).toBe(true);
+        expect(songSupport(withTokenizer(false), sameStyle('stock')).ok).toBe(true);
+        // a core that reports the verdict keeps the last word, whatever the packages list
+        const verdict = capsOf({ 'rs-ftw-4.6b-v2': ['supported'] }) as any;
+        verdict.audiocpp = { packages: [] };
+        expect(songSupport(verdict, sameStyle('rs-ftw-4.6b-v2'))).toEqual({ ok: true, reason: '' });
+    });
 });

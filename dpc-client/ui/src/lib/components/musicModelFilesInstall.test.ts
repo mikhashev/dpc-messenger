@@ -34,14 +34,14 @@ describe('the Create panel\'s install line', () => {
         const [files, program] = block.split("{:else if installOffer?.kind === 'program_missing'}");
         expect(files).toContain('onclick={installModelFiles}');
         expect(files).toContain('Install model files');
-        expect(program).toContain("{programMissingText(engineChoice.label, selectedEngine === 'acemusic' ? 'audio.cpp server' : undefined)}");
+        expect(program).toContain("{programMissingText(engineLabel, selectedEngine === 'acemusic' ? 'audio.cpp server' : undefined)}");
         expect(program).not.toContain('<button');
         expect(create).toContain('let installOffer = $derived(engineInstallOffer(engine, caps?.engines?.[selectedEngine]));');
     });
 
     it('the press sends install_music_model_files; a completed music download reads the engines again', () => {
         expect(core).toContain("callMusic(sendCommand, 'install_music_model_files', { engine })");
-        expect(create).toContain('await installEngineModelFiles(selectedEngine)');
+        expect(create).toContain('await installEngineModelFiles(installKey)');
         expect(core).toMatch(/model_download_completed[\s\S]{0,400}isMusicModelDownload\(message\.payload\?\.model_name\)[\s\S]{0,200}noteMusicModelFilesInstalled\(\);/);
         expect(jobs).toMatch(/export function noteMusicModelFilesInstalled\(\): void \{\s*if \(get\(musicJobs\)\.status !== 'idle'\) void loadMusicJobs\(\);/);
     });
@@ -74,5 +74,17 @@ describe('the music settings\' audio.cpp packages', () => {
     it('a save reads the engines again, so the package line follows a precision chosen anew', () => {
         // the autosave sends through saveMusicSettingsForm; its saved handler reads the engines again
         expect(settings).toMatch(/save: saveMusicSettingsForm,[\s\S]{0,400}onSaved: \(keys, sent\) => \{[\s\S]{0,700}void loadMusicJobs\(\);/);
+    });
+});
+
+describe('the audio.cpp precision cell of a family the form does not know (review 1031, P2)', () => {
+    it('binds ACE Music\'s setting only for the ace_music family, and shows the chosen word for any other', () => {
+        expect(settings).toContain("{:else if pkg.family === 'ace_music'}");
+        expect(settings).toContain('data-audiocpp-unknown-family');
+        // the neighbours keep their own branches
+        expect(settings).toContain("{:else if pkg.family === 'ace_step'}");
+        // the draft reads it the same way: no other family falls through to ACE Music's key
+        expect(settings).toContain("if (pkg.family === 'ace_music') return settingsDraft.audiocpp_ace_music_precision ?? '';");
+        expect(settings).toContain("return '';   // a family this form does not know");
     });
 });

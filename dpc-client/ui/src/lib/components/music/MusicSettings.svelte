@@ -243,7 +243,8 @@
     if (pkg.family === 'qwen3_asr') return settingsDraft.audiocpp_qwen3_asr_precision ?? '';
     if (pkg.family === 'gigaam_asr') return settingsDraft.audiocpp_gigaam_asr_precision ?? '';
     if (pkg.family === 'ace_step') return settingsDraft.audiocpp_ace_step_precision ?? '';
-    return settingsDraft.audiocpp_ace_music_precision ?? '';
+    if (pkg.family === 'ace_music') return settingsDraft.audiocpp_ace_music_precision ?? '';
+    return '';   // a family this form does not know has no draft value to read
   }
 
   // The vocal separator's model files (its own install line, beside its fields).
@@ -477,11 +478,14 @@
                   {:else if !pkg.setting}
                     <!-- One precision, no `[music]` key: the word, no choice. -->
                     <span data-audiocpp-one-precision>{pkg.precision.toUpperCase()}</span>
-                  {:else}
+                  {:else if pkg.family === 'ace_music'}
                     <select id="ms-ac-precision-{pkg.install_key}" class="list-select" aria-label="{pkg.name} precision" bind:value={settingsDraft.audiocpp_ace_music_precision} onchange={() => commit('audiocpp_ace_music_precision')}>
                       {#each pkg.precisions as p (p.precision)}<option value={p.precision}>{precisionChoiceText(p)}</option>{/each}
                     </select>
                     {@render note('audiocpp_ace_music_precision')}
+                  {:else}
+                    <!-- A family with a `[music]` key this form does not know: the chosen word, never another family's setting. -->
+                    <span data-audiocpp-unknown-family>{pkg.precision.toUpperCase()}</span>
                   {/if}
                 </td>
               {/if}

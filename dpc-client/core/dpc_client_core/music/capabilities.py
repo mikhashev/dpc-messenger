@@ -561,6 +561,10 @@ class MusicCapabilities:
         if key == js.ENGINE_ACEMUSIC:
             package_info = getattr(self._engines.get(AUDIOCPP_KEY), "package_install_info", None)
             info = (lambda: package_info("ace_music")) if callable(package_info) else None
+        if key == js.ENGINE_ACESTEP:
+            offered = self._acestep_package_install()
+            if offered is not None:
+                return {"install": offered}
         if not callable(info):
             return {}
         try:
@@ -568,6 +572,24 @@ class MusicCapabilities:
         except Exception:
             logger.warning("music: reading the %s install info failed", key, exc_info=True)
             return {}
+
+    def _acestep_package_install(self) -> Optional[Dict[str, Any]]:
+        """ACE-Step's install line when audio.cpp is the engine to offer: acestep.cpp's program is not here and
+        audio.cpp's is, so the model files offered are audio.cpp's ACE-Step package (`install_key` `ace_step`, the word
+        `install_music_model_files` takes), not acestep.cpp's `acestep-models`. None leaves acestep.cpp's own line."""
+        from . import audiocpp as ac   # audiocpp imports this module
+        package_info = getattr(self._engines.get(AUDIOCPP_KEY), "package_install_info", None)
+        if not callable(package_info):
+            return None
+        own = getattr(self._engines.get(js.ENGINE_ACESTEP), "install_info", None)
+        try:
+            if callable(own) and dict(own()).get("binary_present"):
+                return None
+            package = dict(package_info(ac.ACE_STEP_FAMILY))
+        except Exception:
+            logger.warning("music: reading the ACE-Step install info failed", exc_info=True)
+            return None
+        return {**package, "install_key": ac.ACE_STEP_FAMILY} if package.get("binary_present") else None
 
     @staticmethod
     def _audiocpp_packages(engine: Any) -> Dict[str, Any]:
@@ -1213,6 +1235,15 @@ class MusicCapabilities:
         if key == js.ENGINE_ACESTEP:
             out.update({"dit_model": js.FROM_TEXT_DIT_MODEL, "dit_quant": js.FROM_TEXT_DIT_QUANT,
                         "inference_steps": js.FROM_TEXT_INFERENCE_STEPS, "synth_batch": "variants in one request"})
+            # A song from text that audio.cpp runs (`acestep_runs_on_by_job`) is run by that server at the package's
+            # chosen precision, one variant per request: the limits say what this node does, not acestep.cpp's.
+            chosen = getattr(self._engines.get(AUDIOCPP_KEY), "ace_step_precision", None)
+            if self._engines and callable(chosen) and self.acestep_audiocpp_problem(js.GENERATE_FROM_TEXT) is None:
+                try:
+                    out["dit_quant"] = chosen().precision.upper()
+                    out["synth_batch"] = "1 per variant, seed + variant index"
+                except Exception:
+                    logger.warning("music: reading audio.cpp's ACE-Step precision for the limits failed", exc_info=True)
         elif key == js.ENGINE_ACEMUSIC:
             from . import audiocpp as ac   # audiocpp imports this module
             chosen = getattr(self._engines.get(AUDIOCPP_KEY), "ace_music_precision", None)

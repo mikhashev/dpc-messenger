@@ -36,6 +36,7 @@
     DEFAULT_ENGINE_CHOICES,
     ENGINE_CHOICES,
     engineChoiceDetail,
+    engineChoiceLabel,
     VOCAL_LANGUAGES,
     VOCAL_LANGUAGE_AUTO,
     backbonePresent,
@@ -133,6 +134,7 @@
   let fallbackNotice = $derived(defaultEngineFallbackNotice(caps));
   let selectedEngine = $derived<EngineKey>($musicCreateDraft.engine ?? defaultEngineOf(caps));
   let engineChoice = $derived(ENGINE_CHOICES.find(e => e.key === selectedEngine) ?? ENGINE_CHOICES[0]);
+  let engineLabel = $derived(engineChoiceLabel(engineChoice, caps));
   // ACE Music and YuE2 with an RS-FTW backbone have no server of their own: their live state is audio.cpp's, which
   // Start and Stop act on (`liveEngineKeyOf`).
   let liveEngineKey = $derived<string>(liveEngineKeyOf(selectedEngine, $musicCreateDraft.backbone, caps, $musicCreateDraft.voice, $musicCreateDraft.instrumental));
@@ -145,6 +147,8 @@
   let limits = $derived(limitsFrom(caps, selectedEngine));
   // The install line: the model files' download, or a plain line for a missing program.
   let installOffer = $derived(engineInstallOffer(engine, caps?.engines?.[selectedEngine]));
+  // The word the install press sends: the engine's own, or the audio.cpp package the report offers in its place.
+  let installKey = $derived<string>((installOffer?.kind === 'model_files' && installOffer.installKey) || selectedEngine);
   // ADR-054 S2: the node whose engine runs the job (null: this node's own).
   let computeNode = $derived<string | null>($musicCreateDraft.computeNode ?? null);
   let support = $derived(computeNode ? remoteSupport(caps, computeNode, selectedEngine) : fromTextSupport(caps, selectedEngine));
@@ -215,7 +219,7 @@
     installBusy = true;
     engineError = '';
     try {
-      const a = await installEngineModelFiles(selectedEngine);
+      const a = await installEngineModelFiles(installKey);
       if (!a.ok) engineError = a.message;
     } finally {
       installBusy = false;
@@ -375,22 +379,22 @@
       <span class="engine-line" class:warn={engine?.state === 'not_installed' || engine?.state === 'error' || engine?.state === 'not_built'} role="status" aria-live="polite">
         {engineStatusText(engine)}
       </span>
-      <span class="muted tiny">{engineChoice.label}</span>
+      <span class="muted tiny">{engineLabel}</span>
       {#if engineCanStop(engine)}
-        <button type="button" class="small-btn" onclick={() => engineAction(false)} disabled={engineBusy} aria-label="Stop the {engineChoice.label} engine">{engineBusy ? 'Stopping…' : 'Stop'}</button>
+        <button type="button" class="small-btn" onclick={() => engineAction(false)} disabled={engineBusy} aria-label="Stop the {engineLabel} engine">{engineBusy ? 'Stopping…' : 'Stop'}</button>
       {:else}
-        <button type="button" class="small-btn" onclick={() => engineAction(true)} disabled={engineBusy || !engineCanStart(engine)} aria-label="Start the {engineChoice.label} engine">{engineBusy ? 'Starting…' : 'Start'}</button>
+        <button type="button" class="small-btn" onclick={() => engineAction(true)} disabled={engineBusy || !engineCanStart(engine)} aria-label="Start the {engineLabel} engine">{engineBusy ? 'Starting…' : 'Start'}</button>
       {/if}
     </div>
     {#if engineError}<p class="field-error" role="alert">{engineError}</p>{/if}
     {#if installOffer?.kind === 'model_files'}
       <div class="form-row" data-install-model-files>
         <button type="button" class="small-btn" onclick={installModelFiles} disabled={installBusy}
-          aria-label="Install the {engineChoice.label} model files">{installBusy ? 'Asking…' : 'Install model files'}</button>
-        <span class="muted tiny">downloads the {engineChoice.label} model files after you agree; the size, free space and licence are shown first{#if selectedEngine === 'yue2'}. This is enough for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
+          aria-label="Install the {engineLabel} model files">{installBusy ? 'Asking…' : 'Install model files'}</button>
+        <span class="muted tiny">downloads the {engineLabel} model files after you agree; the size, free space and licence are shown first{#if selectedEngine === 'yue2'}. This is enough for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
       </div>
     {:else if installOffer?.kind === 'program_missing'}
-      <p class="warn-text" role="status" data-engine-program-missing>{programMissingText(engineChoice.label, selectedEngine === 'acemusic' ? 'audio.cpp server' : undefined)}</p>
+      <p class="warn-text" role="status" data-engine-program-missing>{programMissingText(engineLabel, selectedEngine === 'acemusic' ? 'audio.cpp server' : undefined)}</p>
     {/if}
     <div class="form-row default-engine-row">
       <label class="field-label" for="mc-default-engine">Default engine</label>
@@ -403,7 +407,7 @@
         aria-describedby="mc-default-engine-licences mc-default-engine-error"
       >
         {#each DEFAULT_ENGINE_CHOICES as choice (choice.key)}
-          <option value={choice.key}>{choice.label} — {engineLicenceLabel(caps, choice.key)}</option>
+          <option value={choice.key}>{engineChoiceLabel(choice, caps)} — {engineLicenceLabel(caps, choice.key)}</option>
         {/each}
       </select>
       {#if defaultEngineBusy}<span class="muted tiny">Saving…</span>{/if}
@@ -437,7 +441,7 @@
         <select id="mc-engine" class="list-select" value={engineOptionValue(selectedEngine, computeNode)} onchange={(e) => pickEngine((e.currentTarget as HTMLSelectElement).value)}
           aria-invalid={!!errors.engine} aria-describedby="mc-engine-error">
           {#each ENGINE_CHOICES as choice (choice.key)}
-            <option value={choice.key}>{choice.label} — {engineLicenceLabel(caps, choice.key)}{choice.key === defaultEngineOf(caps) ? ' (default)' : ''}</option>
+            <option value={choice.key}>{engineChoiceLabel(choice, caps)} — {engineLicenceLabel(caps, choice.key)}{choice.key === defaultEngineOf(caps) ? ' (default)' : ''}</option>
           {/each}
           <!-- ADR-054: an engine another node shares; S2 runs YuE2 there, the rest is not built yet. -->
           {#each ENGINE_CHOICES as choice (choice.key)}

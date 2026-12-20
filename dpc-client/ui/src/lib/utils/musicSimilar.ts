@@ -10,7 +10,7 @@
 // capability report already says.
 
 import {
-    BACKBONE_CHOICES, backboneBlocked, coverVerdict, runsOnAudioCpp, sameStyleVerdict, sheetsage2Present, type MusicJob, type MusicRequest,
+    BACKBONE_CHOICES, audioTokenizerPresent, backboneBlocked, coverVerdict, runsOnAudioCpp, sameStyleVerdict, sheetsage2Present, type MusicJob, type MusicRequest,
 } from './musicCreate';
 
 export type SongMode = 'same_style' | 'cover';
@@ -283,6 +283,13 @@ export function songSupport(caps: any, form: SimilarForm): { ok: boolean; reason
             if (blocked) return { ok: false, reason: `${label}: ${blocked}` };
             const verdict = sameStyleVerdict(caps, backbone);
             if (verdict) return { ok: verdict.status === 'supported', reason: verdict.reason ?? '' };
+            // An older core (a peer) does not: an RS-FTW backbone runs on audio.cpp only, and a same-style song there
+            // needs audio.cpp's YuE2 audio tokenizer (the core's refusal has the last word), as the cover branch reads
+            // SheetSage2's package.
+            if (runsOnAudioCpp(backbone)) {
+                return audioTokenizerPresent(caps) ? { ok: true, reason: '' }
+                    : { ok: false, reason: "audio.cpp's YuE2 audio tokenizer package is not downloaded." };
+            }
         }
         return { ok: per.status === 'supported', reason: per.reason ?? '' };
     }

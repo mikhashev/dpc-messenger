@@ -199,6 +199,9 @@ export interface EngineInfo extends MusicEngine {
     install?: EngineInstall;
     /** The credit the engine's licence asks the player to show (ACE Music: its section 3). */
     attribution?: EngineAttribution;
+    /** ACE-Step only (core `acestep_runs_on_by_job`): where each job type runs now, `audio.cpp` or `acestep.cpp`.
+     *  An older core, and a peer's report, has none. */
+    runs_on_by_job?: Record<string, { engine: string; reason?: string }>;
 }
 
 export interface EngineAttribution {
@@ -210,13 +213,16 @@ export interface EngineInstall {
     binary_present: boolean;
     model_files_present: boolean;
     download_name: string;
+    /** The word `install_music_model_files` takes when it is not the engine's own key: ACE-Step's audio.cpp package
+     *  (`ace_step`) while acestep.cpp is not here and audio.cpp is. */
+    install_key?: string;
 }
 
 /** What the engine card offers for a not-installed engine: the model files' download when only
  *  they are missing, a plain line when the program itself is missing (DPC does not fetch it yet),
  *  else nothing. Read from the live state and the report's `install`. */
 export type EngineInstallOffer =
-    | { kind: 'model_files'; downloadName: string }
+    | { kind: 'model_files'; downloadName: string; installKey?: string }
     | { kind: 'program_missing' }
     | null;
 
@@ -225,7 +231,7 @@ export function engineInstallOffer(engine: MusicEngine | null | undefined,
     const install = info?.install;
     if (!engine || engine.state !== 'not_installed' || !install) return null;
     if (!install.binary_present) return { kind: 'program_missing' };
-    if (!install.model_files_present) return { kind: 'model_files', downloadName: install.download_name };
+    if (!install.model_files_present) return { kind: 'model_files', downloadName: install.download_name, installKey: install.install_key };
     return null;
 }
 
@@ -763,7 +769,15 @@ export function aceMusicPrecisionLabel(caps: MusicCapabilities | null | undefine
 /** The line beside the form's heading for an engine choice: ACE Music's names the chosen precision. */
 export function engineChoiceDetail(choice: { key: EngineKey; detail: string },
                                    caps: MusicCapabilities | null | undefined): string {
+    if (choice.key === 'acestep') return choice.detail.replace(/^acestep\.cpp/, acestepProgramOf(caps));
     return choice.key === 'acemusic' ? aceMusicDetail(aceMusicPrecisionLabel(caps)) : choice.detail;
+}
+
+/** An engine choice's name in the picker and on the buttons: ACE-Step names the program that runs a song from text
+ *  now (`runs_on_by_job`), the rest are as `ENGINE_CHOICES` has them. */
+export function engineChoiceLabel(choice: { key: EngineKey; label: string },
+                                  caps: MusicCapabilities | null | undefined): string {
+    return choice.key === 'acestep' ? choice.label.replace(/\(acestep\.cpp\)$/, `(${acestepProgramOf(caps)})`) : choice.label;
 }
 
 export function isEngineKey(value: unknown): value is EngineKey {
@@ -934,6 +948,20 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
     return "Runs on yue2.cpp: audio.cpp's YuE2 3B package is not downloaded.";
 }
 
+/** The job type the Create panel makes (a song from text), the one `acestepRunsOnAudioCpp` reads when none is named. */
+const TEXT_JOB_TYPE = 'generate_from_text';
+
+/** Whether the core's `runs_on_by_job` puts ACE-Step's `jobType` on audio.cpp (not acestep.cpp). A report without
+ *  the table (an older core) says acestep.cpp, the engine it always was. */
+export function acestepRunsOnAudioCpp(caps: MusicCapabilities | null | undefined, jobType?: string | null): boolean {
+    return caps?.engines?.acestep?.runs_on_by_job?.[jobType || TEXT_JOB_TYPE]?.engine === 'audio.cpp';
+}
+
+/** The engine program ACE-Step's `jobType` runs on, as a person reads it: `audio.cpp` or `acestep.cpp`. */
+export function acestepProgramOf(caps: MusicCapabilities | null | undefined, jobType?: string | null): string {
+    return acestepRunsOnAudioCpp(caps, jobType) ? 'audio.cpp' : 'acestep.cpp';
+}
+
 /** The engine whose live state the Create panel shows and whose Start and Stop it presses: audio.cpp's for ACE Music
  *  once it is available, for YuE2 with an RS-FTW backbone, and for stock with no voice while audio.cpp has its
  *  package; else the selected engine's own. */
@@ -941,6 +969,7 @@ export function liveEngineKeyOf(selected: string, backbone: string | null | unde
                                 caps: MusicCapabilities | null | undefined, voice?: string | null,
                                 instrumental?: boolean | null, jobType?: string | null): string {
     if (selected === 'acemusic' && caps?.engines?.acemusic?.available) return 'audiocpp';
+    if (selected === 'acestep' && acestepRunsOnAudioCpp(caps, jobType)) return 'audiocpp';
     if (selected === 'yue2' && (runsOnAudioCpp(backbone) || stockOnAudioCpp(caps, backbone, voice, instrumental, jobType))) return 'audiocpp';
     return selected;
 }
