@@ -587,7 +587,7 @@
             <option value={option.value}>{option.label}</option>
           {/each}
         </select>
-        <span class="muted tiny">what the player's Transcribe hears the words with, and with GigaAM v4 also Align, Auto-align and same style's section words (Russian and English lyrics; other languages go to Whisper; Qwen3-ASR serves Transcribe only); the audio.cpp models separate the vocals first and need audio.cpp and their packages (download them under Engines) — applies at once</span>
+        <span class="muted tiny">what the player's Transcribe hears the words with, and with GigaAM v4 also Align, Auto-align and same style's section words and takes (Russian and English lyrics; other languages go to Whisper; Qwen3-ASR serves Transcribe only); the audio.cpp models separate the vocals first and need audio.cpp and their packages (download them under Engines) — applies at once</span>
         {@render note('lyrics_transcriber')}
       </div>
     </div>

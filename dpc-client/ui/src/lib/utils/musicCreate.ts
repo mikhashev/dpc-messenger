@@ -849,8 +849,10 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
         return 'Runs on audio.cpp.';
     }
     if (backbone !== 'stock') {
-        // RS-TW sings on yue2.cpp only: the same door as the stock one (core `_cover_problem`).
+        // RS-TW sings on yue2.cpp only: the same door as the stock one (core `_cover_problem`). Not installed: the
+        // backbone picker says so, and the line stays silent as it does for RS-FTW.
         if (jobType === 'cover') {
+            if (backbonePresent(caps, backbone!) === false) return '';
             const door = caps?.features?.cover?.cover_engines?.yue2;
             if (door && door.status !== 'supported') return door.reason || 'A cover cannot run here.';
         }

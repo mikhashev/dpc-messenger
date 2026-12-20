@@ -96,4 +96,15 @@ describe('review #954 P1-2: a cover on RS-FTW or RS-TW says only what is true', 
         expect(cover(withBackbones(true, true, { status: 'supported' }), 'rs-tw')).toBe('Runs on yue2.cpp.');
         expect(cover(withBackbones(true, true), 'rs-tw')).toBe('Runs on yue2.cpp.');
     });
+    it('RS-TW cover that is not installed stays silent, the door open or shut; a song on it is unchanged (Anti #959)', () => {
+        const notHere = (door?: { status: string; reason?: string }) => {
+            const c = withBackbones(true, true, door) as any;
+            c.engines.yue2.backbones['rs-tw'] = { present: false };
+            return c as MusicCapabilities;
+        };
+        expect(cover(notHere({ status: 'supported' }), 'rs-tw')).toBe('');
+        expect(cover(notHere(), 'rs-tw')).toBe('');
+        expect(cover(notHere({ status: 'unsupported', reason: 'yue2.cpp is not here' }), 'rs-tw')).toBe('');
+        expect(runsOnText(notHere({ status: 'supported' }), 'rs-tw', null, null)).toBe('Runs on yue2.cpp.');
+    });
 });

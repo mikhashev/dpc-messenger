@@ -370,6 +370,61 @@ describe('flush on close', () => {
         await r.auto.flush();
         expect(r.sent).toEqual([]);
     });
+
+    /** A rig whose save of the port waits at a gate and then answers `answer`: the person types on while it runs. */
+    function slowPort(answer: () => MusicAnswer<Record<string, any>>) {
+        let release: () => void = () => {};
+        const gate = new Promise<void>(res => { release = res; });
+        const r = rig(async () => { await gate; return answer(); });
+        r.form.yue2_port = 70000;
+        const sending = r.auto.commit('yue2_port');
+        return { r, sending, release };
+    }
+
+    it('Close shows the refusal when the field is back, without a blur, at the value whose refusal came while it was changed (Anti #959)', async () => {
+        const { r, sending, release } = slowPort(() => refused('port out of range'));
+        r.form.yue2_port = 9998;           // typed over it while the save of 70000 runs; no blur
+        release();
+        await sending;
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual([]);   // the refusal belongs to 70000: nothing shown
+        r.form.yue2_port = 70000;          // and back, then Close
+        await r.auto.flush();
+        expect(r.sent.length).toBe(1);     // the refused value is still not sent again
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:yue2_port:port out of range']);
+    });
+
+    it('Close does not repeat a refusal that is on screen (the neighbour: the value stayed as sent)', async () => {
+        const { r, sending, release } = slowPort(() => refused('port out of range'));
+        release();
+        await sending;
+        await r.auto.flush();
+        await r.auto.flush();
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:yue2_port:port out of range']);
+    });
+
+    it('Close says nothing for a field that was refused and then really changed (the neighbour)', async () => {
+        const r = rig(() => refused('port out of range'));
+        r.form.yue2_port = 70000;
+        await r.auto.commit('yue2_port');
+        r.form.yue2_port = 9998;
+        r.log.length = 0;
+        await r.auto.flush();
+        expect(r.sent.length).toBe(2);     // the new value is sent
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:yue2_port:port out of range']);
+    });
+
+    it('Close says nothing for a key that was saved after a refusal (the neighbour)', async () => {
+        let refuse = true;
+        const r = rig(() => (refuse ? refused('no') : ok()));
+        r.form.yue2_port = 70000;
+        await r.auto.commit('yue2_port');
+        refuse = false;
+        r.form.yue2_port = 9000;
+        await r.auto.commit('yue2_port');
+        r.log.length = 0;
+        await r.auto.flush();
+        expect(r.log).toEqual([]);
+    });
 });
 
 describe('the Download waits for the saves', () => {

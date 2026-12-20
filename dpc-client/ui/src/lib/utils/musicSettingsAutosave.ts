@@ -226,6 +226,10 @@ export function createAutosave(deps: AutosaveDeps) {
     const inFlight = new Set<string>();
     /** The value each refused key had when it was refused: a flush does not send it again. */
     const refusedAt = new Map<string, unknown>();
+    /** What the core said about each refused key, to say it again when Close finds the field back at that value. */
+    const refusedWith = new Map<string, string>();
+    /** The refused keys whose message is on screen now (a new try clears it). */
+    const showing = new Set<string>();
     /** The value each key in flight is being saved with: a flush does not send it again while it runs. */
     const sentAt = new Map<string, unknown>();
     const asRecord = (x: MusicSettings) => x as unknown as Record<string, unknown>;
@@ -241,8 +245,9 @@ export function createAutosave(deps: AutosaveDeps) {
     function refuse(keys: string[], message: string, sent: MusicSettings) {
         const now = asRecord(deps.form());
         const was = asRecord(sent);
-        for (const k of keys) refusedAt.set(k, was[k]);
+        for (const k of keys) { refusedAt.set(k, was[k]); refusedWith.set(k, message); }
         const show = keys.filter(k => same(now[k], was[k]));
+        for (const k of show) showing.add(k);
         if (show.length) deps.onRefused(show, message);
     }
 
@@ -284,7 +289,7 @@ export function createAutosave(deps: AutosaveDeps) {
         dirty.clear();
         if (!keys.length) return;
         deps.onCleared(keys);
-        for (const k of keys) refusedAt.delete(k);
+        for (const k of keys) { refusedAt.delete(k); showing.delete(k); }
         deps.onSaving(true);
         try {
             await attempt(keys);
@@ -311,7 +316,15 @@ export function createAutosave(deps: AutosaveDeps) {
             const form = asRecord(deps.form());
             for (const k of Object.keys(form)) {
                 if (same(form[k], stored[k])) continue;
-                if (refusedAt.has(k) && same(refusedAt.get(k), form[k])) continue;
+                if (refusedAt.has(k) && same(refusedAt.get(k), form[k])) {
+                    // Not sent again. A refusal that came while the field was being changed showed nothing (it belongs
+                    // to the value sent); the field back at that value would let Close shut the card on it unsaid.
+                    if (!showing.has(k)) {
+                        showing.add(k);
+                        deps.onRefused([k], refusedWith.get(k) ?? '');
+                    }
+                    continue;
+                }
                 if (sentAt.has(k) && same(sentAt.get(k), form[k])) continue;
                 dirty.add(k);
             }
