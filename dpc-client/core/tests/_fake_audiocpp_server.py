@@ -300,6 +300,14 @@ def main():
         if "asr_by_length" in modes and registered[model]["task"] == "asr":
             return web.json_response({"text": phrase_text(audio), "language": request.get("language", "ru"),
                                       "timing": {"wall_ms": 1.0}})
+        if "gigaam_words" in modes and registered[model]["task"] == "asr" and registered[model]["family"] == "gigaam_asr":
+            # Mode `gigaam_words`: as GigaAM v4 answers `return_timestamps` (measured live): `words` with
+            # `start_sample`/`end_sample` at 16 kHz. "first line" at 1.0-2.4 s, "second line" at 3.0-4.4 s.
+            return web.json_response({"text": "first line second line", "words": [
+                {"word": w, "start_sample": a, "end_sample": b, "confidence": 0} for w, a, b in (
+                    ("first", 16000, 22400), ("line", 24000, 38400), ("second", 48000, 54400),
+                    ("line", 56000, 70400))],
+                "timing": {"wall_ms": 1.0, "audio_duration_ms": 10000.0}})
         if registered[model]["task"] == "asr" and registered[model]["family"] == "gigaam_asr":
             # As GigaAM v4 answers a long recording (measured live): `text` and `segments` with `start_sample` and
             # `end_sample` at 16 kHz (no `sample_rate` in the result), `confidence` 0, and `timing`. No language is

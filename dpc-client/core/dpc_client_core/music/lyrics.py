@@ -357,13 +357,9 @@ def _sample_rate_of(result: dict, rate: int) -> float:
         and math.isfinite(sample_rate) and sample_rate > 0 else rate
 
 
-def segments_from_audiocpp(result: Any, rate: int) -> List[dict]:
-    """`[{start, end, text}]` (seconds) from an audio.cpp `asr` result, at the result's `sample_rate` (else `rate`,
-    the rate the audio was sent at). With `words` (`{word, start_sample, end_sample}`: GigaAM v4 asked for
-    `return_timestamps`, docs/models/gigaam_asr.md) the lines are cut from the words (`lines_from_words`); else
-    from `segments` (`{start_sample, end_sample, text}`, several sung lines each). A result with neither (Qwen3-ASR
-    without its forced aligner answers the text alone) gives `[]`, and the lyrics become unsynced lines. A segment
-    or word without a whole-number start, or with no text, is left out."""
+def _timed_words(result: Any, rate: int) -> List[Tuple[str, float, float]]:
+    """`[(word, start_s, end_s)]` from an audio.cpp `asr` result's `words` (`{word, start_sample, end_sample}`), at the
+    result's `sample_rate` (else `rate`); a word without text or a whole-number start is left out."""
     if not isinstance(result, dict):
         return []
     sample_rate = _sample_rate_of(result, rate)
@@ -375,6 +371,27 @@ def segments_from_audiocpp(result: Any, rate: int) -> List[dict]:
         start, end = _finite(item.get("start_sample")), _finite(item.get("end_sample"))
         if text and start is not None:
             words.append((text, start / sample_rate, (end if end is not None and end >= start else start) / sample_rate))
+    return words
+
+
+def words_from_audiocpp(result: Any, rate: int) -> List[dict]:
+    """`[{word, start, end}]` (seconds): the shape of the words Whisper answers with (`lyrics_align`,
+    `similar.heard_words`), from an audio.cpp `asr` result's `words`. The one place that adapts the answer for Align,
+    Auto-align and same-style's section words; `[]` when the model gave no word times."""
+    return [{"word": w, "start": round(a, 3), "end": round(b, 3)} for w, a, b in _timed_words(result, rate)]
+
+
+def segments_from_audiocpp(result: Any, rate: int) -> List[dict]:
+    """`[{start, end, text}]` (seconds) from an audio.cpp `asr` result, at the result's `sample_rate` (else `rate`,
+    the rate the audio was sent at). With `words` (`{word, start_sample, end_sample}`: GigaAM v4 asked for
+    `return_timestamps`, docs/models/gigaam_asr.md) the lines are cut from the words (`lines_from_words`); else
+    from `segments` (`{start_sample, end_sample, text}`, several sung lines each). A result with neither (Qwen3-ASR
+    without its forced aligner answers the text alone) gives `[]`, and the lyrics become unsynced lines. A segment
+    or word without a whole-number start, or with no text, is left out."""
+    if not isinstance(result, dict):
+        return []
+    sample_rate = _sample_rate_of(result, rate)
+    words = _timed_words(result, rate)
     if words:
         return lines_from_words(words)
     if not isinstance(result.get("segments"), list):
