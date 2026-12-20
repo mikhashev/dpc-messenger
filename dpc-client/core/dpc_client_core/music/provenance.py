@@ -750,11 +750,13 @@ def build_ace_music_record(*, job_id: str, variant: int, created_at: str, params
                            device: Optional[Mapping[str, Any]] = None,
                            engine_choice: Optional[Mapping[str, Any]] = None,
                            requested_by: Optional[Mapping[str, Any]] = None,
-                           job_request: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """The record of one ACE Music V1 Flash take made on audio.cpp: the `/v1/tasks/run` body as sent (`sent`,
-    `{model, request}`), the build, the package by name and sha256 with its licence and the attribution it asks
-    for. The run returns no codes, so the take has no genome id: the request, the seed and the build are what
-    repeat it."""
+                           job_request: Optional[Mapping[str, Any]] = None,
+                           task_type: str = "text2music") -> Dict[str, Any]:
+    """The record of one ACE Music V1 Flash take, or an ACE-Step 1.5 take of `task_type` text2music or cover, made on
+    audio.cpp: the `/v1/tasks/run` body as sent (`sent`, `{model, request}`), the build, the package by name and sha256
+    with its licence and the attribution it asks for (ACE Music's; ACE-Step's MIT asks for none). The run returns no
+    codes, so the take has no genome id: the request, the seed and the build are what repeat it. A setting the body does
+    not send (ACE-Step's sampler) is `engine_default`: the engine's own."""
     rec = _base(engine="audio.cpp", job_id=job_id, variant=variant, created_at=created_at, identity=identity,
                 device=device, payloads=payloads)
     _add_engine_choice(rec, engine_choice)
@@ -763,9 +765,10 @@ def build_ace_music_record(*, job_id: str, variant: int, created_at: str, params
     req = sent.get("request") if isinstance(sent.get("request"), Mapping) else {}
     options = req.get("options") if isinstance(req.get("options"), Mapping) else {}
     rec.update({
-        "task_type": "text2music",
+        "task_type": task_type,
         "caption_sent": req.get("text"),
-        "bpm_sent": None, "keyscale_sent": None, "timesignature_sent": None,
+        "bpm_sent": options.get("bpm"), "keyscale_sent": options.get("keyscale"),
+        "timesignature_sent": options.get("timesignature"),
         "vocal_language_sent": req.get("language"),
         "lyrics": req.get("lyrics"),
         "instrumental": params.get("lyrics") is None,
@@ -774,7 +777,7 @@ def build_ace_music_record(*, job_id: str, variant: int, created_at: str, params
         "pronunciation": stress_marks(params.get("lyrics")),
         "seed": seed, "variant_seed": variant_seed,
         "inference_steps": req.get("num_inference_steps", NOT_STORED),
-        "solver": options.get("sampler_mode", NOT_STORED),
+        "solver": options.get("sampler_mode", ENGINE_DEFAULT),
         "synth_batch_size": 1, "synth_batch_index": 0,
         "duration_requested_s": params.get("duration_s"),
         "duration_received_s": duration_received_s,

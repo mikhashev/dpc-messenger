@@ -82,6 +82,7 @@ ENGINE_LICENCE_SUMMARIES: Dict[str, str] = {
     js.ENGINE_ACEMUSIC: "ACE Music v1 Flash Community License (commercial use conditional, credit required)",
 }
 ACE_MUSIC_ENGINE_NAME = "ACE Music V1 Flash (audio.cpp)"
+ACE_STEP_ENGINE_NAME = "ACE-Step 1.5 Turbo (audio.cpp)"
 
 
 def yue2_audiocpp_model_entry(backbone: str, precision: str, file: Optional[str] = None) -> Dict[str, Any]:
@@ -104,6 +105,17 @@ def ace_music_model_entry(file: Optional[str] = None, precision: Optional[str] =
             "source_url": ac.package_source_url(ac.ACE_MUSIC_FAMILY, chosen),
             "licence_url": ac.package_licence_url(ac.ACE_MUSIC_FAMILY), "licence": ac.ACE_MUSIC_LICENCE,
             "attribution": dict(ac.ACE_MUSIC_ATTRIBUTION)}
+
+
+def ace_step_model_entry(file: Optional[str] = None, precision: Optional[str] = None) -> Dict[str, Any]:
+    """ACE-Step 1.5 Turbo's weights on audio.cpp as a record's `models` entry: its name, the file, its source (the package
+    at `precision`, default the default one, in audio.cpp's GGUF repository at the pinned revision) and its licence (MIT,
+    which asks for no credit)."""
+    from . import audiocpp as ac   # audiocpp imports this module
+    chosen = precision or ac.ACE_STEP_DEFAULT_PRECISION
+    return {"name": ac.ACE_STEP_NAME, "file": file or ac.ACE_STEP_PRECISIONS[chosen].package.name,
+            "source_url": ac.package_source_url(ac.ACE_STEP_FAMILY, chosen),
+            "licence_url": ac.package_licence_url(ac.ACE_STEP_FAMILY), "licence": ac.ACE_STEP_LICENCE}
 
 
 # Vocal separation with `[music] vocal_separator_device = cpu` (Mike's call, 2026-12-17): never on audio.cpp,
@@ -173,6 +185,9 @@ _FIXED_EDIT_ACTIONS: Dict[str, Dict[str, str]] = {
 }
 _REPAINT_WORDS = ("acestep.cpp repaint (POST /synth, task_type repaint) of the region, spliced back into the track "
                   "with a crossfade, length kept; built, to be checked live on a real track (decision 28)")
+_REPAINT_WORDS_AUDIOCPP = ("ACE-Step 1.5 Turbo on audio.cpp, route repaint (POST /v1/tasks/run) of the region, spliced back "
+                           "into the track with a crossfade, length kept; built, to be checked live on a real track "
+                           "(decision 28)")
 _REMOVE_WORDS = "the region faded to silence in DPC, length kept (decision 23); no model, no card"
 
 # The song job types (music/similar.py): what each engine does for them, in the words the report gives.
@@ -200,6 +215,13 @@ SAME_STYLE_AUDIOCPP_WORDS = ("audio.cpp (the default same-style engine, YuE2 on 
                              "source's style tags when asked, the audio tokenizer turns a section of the source (cut "
                              "into its own WAV; the first 30 s by default) into codes, then YuE2 opens on them and "
                              "writes on in the style; the section is cut off each take")
+
+# What the same job says when the rule sends it to audio.cpp (`acestep_status_for`).
+SONG_WORDS_AUDIOCPP = {
+    ("cover", "acestep"): "ACE-Step 1.5 Turbo on audio.cpp, route cover (the FSQ cover tokenizer, no planner): the source's "
+                          "audio and the target caption in one run per variant, seed + variant index; the take is as long "
+                          "as the source",
+}
 # What a yue2 cover's refusal offers instead (Mike 2026-11-26: acestep.cpp cover is the fallback).
 _PATH_LIKE = re.compile(r"[A-Za-z]:[\\/]|(?:^|[\s(])/[\w.~-]+/")
 
@@ -417,6 +439,8 @@ class MusicCapabilities:
         key = key or self.default_engine
         if key == js.ENGINE_ACEMUSIC and self._engines:
             return self._ace_music_status()
+        if key == js.ENGINE_ACESTEP and self._engines:
+            return self.acestep_status_for(js.GENERATE_FROM_TEXT)
         if self._engines and key not in self._engines:
             return EngineStatus(state="not_built", reason=f"no {key} engine in this DPC", key=key)
         status = self._safe(self._probe_of(key), key)
@@ -452,6 +476,53 @@ class MusicCapabilities:
         return EngineStatus(state=st.state, key=js.ENGINE_YUE2, supervised=True, version=st.version, models=st.models,
                             card_wait=st.card_wait, engine_id="audio.cpp", name="YuE2 (audio.cpp)",
                             reason=f"backbone {', '.join(ready)} on audio.cpp; yue2.cpp: {cpp.reason}")
+
+    def acestep_cpp_status(self) -> EngineStatus:
+        """acestep.cpp's own status, whatever audio.cpp can run: what a job type that stays on it, and a peer's step,
+        run on."""
+        return self._safe(self._probe_of(js.ENGINE_ACESTEP), js.ENGINE_ACESTEP)
+
+    def acestep_audiocpp_problem(self, job_type: str) -> Optional[str]:
+        """Why ACE-Step jobs of `job_type` do not run on audio.cpp here, or None when they do: the one rule
+        (`audiocpp.ace_step_audiocpp_problem`) the runner asks too. Without audio.cpp among the engines (a single test
+        probe) nothing runs there."""
+        from . import audiocpp as ac   # audiocpp imports this module
+        if not self._engines:
+            return "audio.cpp is not set up in this DPC"
+        return ac.ace_step_audiocpp_problem(job_type, self._engines.get(AUDIOCPP_KEY))
+
+    def acestep_status_for(self, job_type: str) -> EngineStatus:
+        """ACE-Step's status for `job_type`, by the rule the runner follows (`acestep_audiocpp_problem`): audio.cpp's,
+        under ACE-Step's key, when the job runs there; else acestep.cpp's own, and when that is not available either,
+        with audio.cpp's reason beside it for the job types audio.cpp carries."""
+        cpp = self.acestep_cpp_status()
+        problem = self.acestep_audiocpp_problem(job_type)
+        engine = self._engines.get(AUDIOCPP_KEY)
+        if problem is not None:
+            from . import audiocpp as ac
+            if cpp.available or job_type not in ac.ACE_STEP_ON_AUDIOCPP_JOBS:
+                return cpp
+            return EngineStatus(state=cpp.state, reason=f"{cpp.reason}; audio.cpp: {problem}", engine_id=cpp.engine_id,
+                                name=cpp.name, supervised=cpp.supervised, version=cpp.version, models=cpp.models,
+                                key=js.ENGINE_ACESTEP, card_wait=cpp.card_wait)
+        st = self._safe(engine.status if hasattr(engine, "status") else engine, js.ENGINE_ACESTEP)
+        chosen = getattr(engine, "ace_step_precision", None)
+        label = chosen().label if callable(chosen) else ""
+        return EngineStatus(state=st.state, key=js.ENGINE_ACESTEP, supervised=True, version=st.version,
+                            models=st.models, card_wait=st.card_wait, engine_id="audio.cpp",
+                            name=ACE_STEP_ENGINE_NAME,
+                            reason=f"{ACE_STEP_ENGINE_NAME}{f' ({label})' if label else ''}; acestep.cpp: {cpp.reason}")
+
+    def acestep_runs_on(self) -> Dict[str, Dict[str, Any]]:
+        """Where each ACE-Step job type runs now, for the form's "runs on" words: `{job_type: {engine, reason}}`,
+        `engine` `audio.cpp` or `acestep.cpp`, `reason` what makes it so (the package is here, or what keeps the job on
+        acestep.cpp). Built from the one rule (`acestep_audiocpp_problem`), so the report, the runner and a refusal agree."""
+        out: Dict[str, Dict[str, Any]] = {}
+        for job_type in (js.GENERATE_FROM_TEXT, js.COVER, "edit", js.GENERATE_SIMILAR, js.GENERATE_FROM_LYRICS):
+            problem = self.acestep_audiocpp_problem(job_type)
+            out[job_type] = ({"engine": "audio.cpp", "reason": f"{ACE_STEP_ENGINE_NAME}: the server and the package are here"}
+                             if problem is None else {"engine": "acestep.cpp", "reason": _without_path(problem)})
+        return out
 
     def _ace_music_status(self) -> EngineStatus:
         """ACE Music's status: audio.cpp's, under ACE Music's name and key, or `not_installed` with the reason
@@ -567,14 +638,18 @@ class MusicCapabilities:
         out = copy.deepcopy(_FIXED_EDIT_ACTIONS)
         ffmpeg = self._ffmpeg()
         no_ffmpeg = "ffmpeg is not on PATH; an edit decodes the track with it (install ffmpeg)"
-        ace = acestep or self.engine_status(js.ENGINE_ACESTEP)
+        ace = acestep or (self.acestep_status_for("edit") if self._engines else self.engine_status(js.ENGINE_ACESTEP))
+        on_audiocpp = ace.engine_id == "audio.cpp"
         for action in re_.REPAINT_ACTIONS:
             if not ffmpeg:
                 out[action] = {"status": UNSUPPORTED, "reason": no_ffmpeg}
+            elif ace.available and on_audiocpp:
+                out[action] = {"status": SUPPORTED, "reason": _REPAINT_WORDS_AUDIOCPP}
             elif ace.available:
                 out[action] = {"status": SUPPORTED, "reason": _REPAINT_WORDS}
             else:
-                out[action] = {"status": UNSUPPORTED, "reason": f"needs acestep.cpp: {ace.reason}"}
+                out[action] = {"status": UNSUPPORTED, "reason": f"needs acestep.cpp or audio.cpp's ACE-Step: {ace.reason}"
+                               if self._engines else f"needs acestep.cpp: {ace.reason}"}
         out[re_.REMOVE_REGION] = ({"status": SUPPORTED, "reason": _REMOVE_WORDS} if ffmpeg
                                   else {"status": UNSUPPORTED, "reason": no_ffmpeg})
         return {a: out[a] for a in js.EDIT_ACTIONS}
@@ -771,7 +846,10 @@ class MusicCapabilities:
                            params: Optional[Mapping[str, Any]] = None) -> Dict[str, str]:
         """`{status, reason}` of one song job type on one engine (`job_schemas.SONG_ENGINES`); a YuE2 cover with
         `params` is judged for the backbone they name."""
-        engine = (statuses or {}).get(key) or self.engine_status(key)
+        if key == js.ENGINE_ACESTEP and self._engines:
+            engine = self.acestep_status_for(job_type)   # audio.cpp's or acestep.cpp's, by the runner's own rule
+        else:
+            engine = (statuses or {}).get(key) or self.engine_status(key)
         same_style_yue2 = job_type == js.GENERATE_SIMILAR and key == js.ENGINE_YUE2
         needs_audio = needs_audio or same_style_yue2       # it always reads the source's codes
         if not engine.available:
@@ -801,7 +879,9 @@ class MusicCapabilities:
                 backbone == js.YUE2_STOCK and self._same_style_on_audiocpp_problem(backbone) is None)
             words = SAME_STYLE_AUDIOCPP_WORDS if on_audiocpp else SONG_WORDS[(job_type, key)]
             return {"status": SUPPORTED, "reason": words + told + SAME_STYLE_UNVERIFIED_WORDS, "verified": False}
-        return {"status": SUPPORTED, "reason": SONG_WORDS[(job_type, key)]
+        words = (SONG_WORDS_AUDIOCPP.get((job_type, key)) if engine.engine_id == "audio.cpp" and key == js.ENGINE_ACESTEP
+                 else None) or SONG_WORDS[(job_type, key)]
+        return {"status": SUPPORTED, "reason": words
                 + (AUDIO_REFERENCE_WORDS if needs_audio and job_type != js.COVER else "")}
 
     def song_type_status(self, job_type: str, params: Optional[Mapping[str, Any]] = None,
@@ -1064,8 +1144,9 @@ class MusicCapabilities:
         key = STEP_ENGINES.get(step)
         if key is not None:
             st = statuses.get(key) or self.engine_status(key)
-            if key == js.ENGINE_YUE2 and st.engine_id == "audio.cpp":
-                # The peer steps run on yue2.cpp only: YuE2 on audio.cpp is not one of them yet.
+            if key in (js.ENGINE_YUE2, js.ENGINE_ACESTEP) and st.engine_id == "audio.cpp":
+                # The peer steps run on yue2.cpp and acestep.cpp only: YuE2 and ACE-Step on audio.cpp are not
+                # among them yet.
                 st = self._safe(self._probe_of(key), key)
             ok = st.available
             if ok and step == "yue2.transcribe":
@@ -1162,6 +1243,7 @@ class MusicCapabilities:
                 **_engine_licence_info(k),
                 **self._form_info(k),
                 **self._install_info(k),
+                **({"runs_on": self.acestep_runs_on()} if k == js.ENGINE_ACESTEP and self._engines else {}),
             }
         vocal_separator_entry: Optional[Dict[str, Any]] = None
         if self._vocal_separator is not None:
@@ -1191,7 +1273,7 @@ class MusicCapabilities:
                               "licence": {"key": "apache-2.0", "non_commercial": False},
                               **self._install_info(AUDIOCPP_KEY), **self._audiocpp_packages(audiocpp)}
         dmin, dmax, ddefault = js.DURATION_LIMITS[effective_default]
-        actions = self.action_statuses(statuses.get(js.ENGINE_ACESTEP))
+        actions = self.action_statuses(self.acestep_status_for("edit") if self._engines else statuses.get(js.ENGINE_ACESTEP))
         job_types = {t: dict(from_text) if t == js.GENERATE_FROM_TEXT
                      else self._edit_status(None, actions) if t == "edit"
                      else self.song_type_status(t, statuses=statuses) if t in js.SONG_TYPES else self.job_type_status(t)
