@@ -828,17 +828,21 @@ class SupervisedEngine:
         restart claimed it while the old child was stopping."""
         return self.busy or bool(self.card_lease._uses) or self.card_lease._starting
 
-    async def stop(self, why: str = "ui_stop", *, keep_the_card: bool = False) -> bool:
+    async def stop(self, why: str = "ui_stop", *, keep_the_card: bool = False,
+                   only_if_idle: bool = False) -> bool:
         """Ask the child to stop, then kill it after `STOP_GRACE_S`. True when a running
         child was stopped. `why` is the registry's stop word (`ui_stop`, `idle_unload`,
         `swap` when another client needs the card). The card is let go with the child
         (ADR-052 L8), unless `keep_the_card`: a restart for other boot options (yue2.cpp) is
-        one start, and the card stays with the engine across it."""
+        one start, and the card stays with the engine across it. `only_if_idle` makes any `why`
+        stand down as `idle_unload` does: checked under the lock, and again before the child is
+        signalled, a job that took the engine meanwhile keeps it and the card."""
         async with self._the_lock():
-            return await self._stop_locked(why, keep_the_card=keep_the_card)
+            return await self._stop_locked(why, keep_the_card=keep_the_card, only_if_idle=only_if_idle)
 
-    async def _stop_locked(self, why: str, *, keep_the_card: bool = False) -> bool:
-        if why == "idle_unload" and self._idle_stop_blocked():
+    async def _stop_locked(self, why: str, *, keep_the_card: bool = False, only_if_idle: bool = False) -> bool:
+        idle_like = only_if_idle or why == "idle_unload"
+        if idle_like and self._idle_stop_blocked():
             return False
         proc = self._proc
         if proc is None or proc.returncode is not None:
@@ -862,7 +866,7 @@ class SupervisedEngine:
         finally:
             self._stopping = False
             if not keep_the_card and not self.alive():
-                if why == "idle_unload" and self._keep_card_on_idle_stop():
+                if idle_like and self._keep_card_on_idle_stop():
                     logger.info("%s: a job took the engine during %s; keeping the card", self.DISPLAY, why)
                 else:
                     self._let_go_of_the_card(why)

@@ -39,6 +39,7 @@ def _hang_on_the_run(engine, monkeypatch):
     started = asyncio.Event()
 
     async def run_task(*a, **kw):
+        kw["on_sent"]()   # the request is at the server
         started.set()
         await asyncio.Event().wait()
     monkeypatch.setattr(engine, "run_task", run_task)

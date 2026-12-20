@@ -185,6 +185,7 @@ def _record_stops(engine, monkeypatch):
     monkeypatch.setattr(engine, "stop", stop)
 
     async def run_task(*a, **kw):
+        kw["on_sent"]()   # the request reached the server, and the cancel comes while it runs
         raise asyncio.CancelledError()
     monkeypatch.setattr(engine, "run_task", run_task)
     return why

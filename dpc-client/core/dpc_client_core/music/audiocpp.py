@@ -546,6 +546,19 @@ def _precision(s: SettingsReader, key: str, offered: Mapping[str, PackagePrecisi
 # -- input audio (ADR-058: WAV only, at the model's own rate) -----------------------
 
 
+_A_FOLDER_PATH = re.compile(r"(?<![\w.\-])(?:[A-Za-z]:)?[\\/](?:[^\s\\/:\"'|]+[\\/])+")
+
+
+def _without_paths(text: str, *paths: Path) -> str:
+    """`text` with the files `paths` (spelled with either slash), and any other path in it, cut down to the file's
+    name: an ffmpeg error quotes what it was given, and the message reaches a peer and the log."""
+    for path in paths:
+        full = str(path)
+        for spelled in {full, full.replace("\\", "/"), full.replace("/", "\\")}:
+            text = text.replace(spelled, Path(full).name)
+    return _A_FOLDER_PATH.sub("", text)
+
+
 def decode_to_wav(source: Path, dest: Path, *, rate: int, channels: int,
                   tools: Optional[MediaTools] = None) -> None:
     """Any audio ffmpeg reads into a 16-bit PCM WAV at `rate` Hz and `channels` channels, through the
@@ -572,7 +585,7 @@ def decode_to_wav(source: Path, dest: Path, *, rate: int, channels: int,
         raise MusicEngineError("decode_failed", f"ffmpeg could not be run to convert {Path(source).name} to WAV "
                                                 f"({exc.__class__.__name__})") from None
     if result.returncode != 0:
-        err = (result.stderr or b"").decode("utf-8", errors="replace").strip()[-400:]
+        err = _without_paths((result.stderr or b"").decode("utf-8", errors="replace"), source, dest).strip()[-400:]
         raise MusicEngineError("decode_failed", f"ffmpeg could not convert {Path(source).name} to WAV at "
                                                 f"{rate} Hz (rc {result.returncode}): {err}")
 
@@ -1107,8 +1120,8 @@ class AudioCppServer(SupervisedEngine):
         await self.stop("swap")
         return "could_not_let_go" if self.alive() else "let_go"
 
-    async def _stop_locked(self, why: str, *, keep_the_card: bool = False) -> bool:
-        if why == "idle_unload" and self._idle_stop_blocked():
+    async def _stop_locked(self, why: str, *, keep_the_card: bool = False, only_if_idle: bool = False) -> bool:
+        if (only_if_idle or why == "idle_unload") and self._idle_stop_blocked():
             return False
         # A cancel's run is still on the server, and the unload would wait for it: the stop alone frees the card.
         if why != CANCEL_STOP and self.alive() and self._state == "running" and self._loaded:
@@ -1116,7 +1129,8 @@ class AudioCppServer(SupervisedEngine):
                 await self.unload_all_models(timeout_s=min(UNLOAD_TIMEOUT_S, 10.0))
             except MusicEngineError as exc:
                 logger.info("audio.cpp: the unload before the stop (%s) failed: %s", why, exc.message)
-        stopped = await super()._stop_locked(why, keep_the_card=keep_the_card)
+        # The unload awaited: a use that came meanwhile is seen again by the base stop (`only_if_idle`).
+        stopped = await super()._stop_locked(why, keep_the_card=keep_the_card, only_if_idle=only_if_idle)
         if not self.alive():
             # The child no longer holds a dropped run's input open (Windows refuses its removal until then).
             await asyncio.to_thread(self.sweep_inputs, f"after the stop ({why})")
@@ -1562,6 +1576,7 @@ class AudioCppTranscriber(AudioCppServer):
                                 logger.info("%s: refused return_timestamps (%s); asking for the text alone",
                                             self.DISPLAY, exc.message)
                                 request.pop("return_timestamps")
+                                sent = False   # the first request was answered: the retry's own send decides
                                 result = await self.run_task(WHISPER_MODEL_ID, request, source=Path(source),
                                                              rate=WHISPER_INPUT_RATE, channels=1, timeout_s=timeout,
                                                              on_sent=request_goes_out)
@@ -1569,6 +1584,11 @@ class AudioCppTranscriber(AudioCppServer):
                             if AUTO_LANGUAGE_MARK in exc.message and lang == "auto":
                                 self._auto_refused = self._binary_key()
                                 raise MusicEngineError(AUTO_UNSUPPORTED_CODE, AUTO_UNSUPPORTED) from exc
+                            if sent and _timed_out(exc):
+                                # The request gave up waiting and the server runs it on: stop it, as a cancel does,
+                                # so the next call does not find a busy server. A call that timed out before its
+                                # request went out (the conversion) left nothing there.
+                                await self._stop_for_an_abandoned_run()
                             raise
                     except asyncio.CancelledError:
                         # audio.cpp has no cancel for a run: stop the server (as a music job's cancel does) so the card is
@@ -1576,9 +1596,8 @@ class AudioCppTranscriber(AudioCppServer):
                         # line, at the gate, in the conversion or in the start left nothing there, and the server may be
                         # hearing another call. The stop is awaited under the gate, so no call starts on the dying server.
                         if sent:
-                            self._cancel_stop = asyncio.ensure_future(self._stop_quietly(CANCEL_STOP))
                             try:
-                                await asyncio.shield(self._cancel_stop)
+                                await self._stop_for_an_abandoned_run()
                             except asyncio.CancelledError:
                                 pass   # cancelled again: the stop goes on, and the next call waits for it
                         raise
@@ -1591,6 +1610,14 @@ class AudioCppTranscriber(AudioCppServer):
         if self._run_gate is None:
             self._run_gate = asyncio.Lock()
         return self._run_gate
+
+    async def _stop_for_an_abandoned_run(self) -> None:
+        """Stop the server without the unload (`CANCEL_STOP`) and wait for it, under the gate; one already under way
+        (a call cancelled again, or a timeout's) is the one waited for. A cancel of the caller leaves it running."""
+        stop = self._cancel_stop
+        if stop is None or stop.done():
+            stop = self._cancel_stop = asyncio.ensure_future(self._stop_quietly(CANCEL_STOP))
+        await asyncio.shield(stop)
 
     async def _finish_cancel_stop(self) -> None:
         """A cancelled call's stop still running (it was cancelled again while it waited): the next call starts after it."""
@@ -1652,10 +1679,18 @@ class AudioCppTranscriber(AudioCppServer):
         timing = result.get("timing") if isinstance(result.get("timing"), dict) else {}
         ms = timing.get("audio_duration_ms")
         duration = (ms / 1000.0 if isinstance(ms, (int, float)) and not isinstance(ms, bool) and ms > 0
-                    else (float(audio_s) if isinstance(audio_s, (int, float)) and audio_s > 0
+                    else (float(audio_s) if isinstance(audio_s, (int, float)) and not isinstance(audio_s, bool)
+                          and audio_s > 0
                           else (words[-1][2] if words else 0.0)))
         return {"text": text, "language": language, "duration": duration, "provider": "local_whisper_audiocpp",
                 "segments": segments}
+
+
+def _timed_out(exc: MusicEngineError) -> bool:
+    """Whether `exc` is a request that gave up waiting for the answer (`_post_json` wraps httpx's timeout as
+    `engine_unreachable`): not a refusal, not a server that died, not the conversion's own timeout (`decode_failed`)."""
+    import httpx
+    return exc.code == "engine_unreachable" and isinstance(exc.__cause__, httpx.TimeoutException)
 
 
 def _stop_grace_s() -> float:

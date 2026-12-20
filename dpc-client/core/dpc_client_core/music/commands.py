@@ -667,7 +667,8 @@ class MusicCommandsMixin:
         """A live audio.cpp that nobody uses and that is warm only from hearing the words (separation and GigaAM,
         `[music] lyrics_transcriber` on `gigaam_asr`): what an earlier take of the same batch leaves behind. A
         generator someone may use next (ACE Music, YuE2's rescoring) or a server in the middle of a start, a stop or a
-        yield is not. The checks read one state with no `await` between them and the stop that follows."""
+        yield is not. The checks read one state with no `await` between them and the stop's take of the engine's
+        lock; the stop (`only_if_idle`) looks again under the lock and after the unload."""
         lease = engine.card_lease
         if self._music_lyrics_transcriber() != "gigaam_asr":
             return False
@@ -696,7 +697,8 @@ class MusicCommandsMixin:
         if not inside and not (wait_s == 0 and self._music_audiocpp_warm_for_asr_only(engine)):
             return
         try:
-            await engine.stop("swap", keep_the_card=inside)
+            # Outside the job's use the stop stands down if a use arrives while it waits or unloads.
+            await engine.stop("swap", keep_the_card=inside, only_if_idle=not inside)
         except Exception:
             logger.warning("music: stopping audio.cpp before Whisper failed", exc_info=True)
         if engine.alive():
@@ -770,6 +772,24 @@ class MusicCommandsMixin:
         uses = engine.card_lease._uses
         own_use = uses[0] if holder is engine.card_lease and len(uses) == 1 else None
         stop_why = "swap"
+        on_the_server = False   # a request of this call is being run by the server: only then does a cancel leave a run
+
+        async def run(model: str, request: Dict[str, Any], **kw: Any) -> Dict[str, Any]:
+            nonlocal on_the_server
+
+            def request_goes_out() -> None:
+                nonlocal on_the_server
+                on_the_server = True
+            try:
+                result = await engine.run_task(model, request, on_sent=request_goes_out, **kw)
+            except asyncio.CancelledError:
+                raise   # the run may still be there
+            except Exception:
+                on_the_server = False   # refused or failed: the server is not running it
+                raise
+            on_the_server = False
+            return result
+
         try:
             try:
                 async with engine.in_use(purpose, wait_s=wait_s, on_wait=on_wait, vram_mib=vram_mib):
@@ -779,7 +799,7 @@ class MusicCommandsMixin:
                         async with self._music_engine_set().exclusive(AUDIOCPP_KEY, wait=wait_s != 0):
                             await engine.start(models=models)
                     work_dir = await asyncio.to_thread(engine.work_dir)
-                    separated = await engine.run_task(
+                    separated = await run(
                         ac.MEL_BAND_ROFORMER_MODEL_ID, {}, source=path, rate=ac.MEL_BAND_ROFORMER_RATE,
                         channels=ac.MEL_BAND_ROFORMER_CHANNELS, named_dir=work_dir)
                     vocals = next((Path(item["audio_file"]) for item in separated.get("named_audio_outputs") or []
@@ -789,14 +809,14 @@ class MusicCommandsMixin:
                         raise MusicLibraryError("transcription_failed",
                                                 "audio.cpp's vocal separation answered no vocals to transcribe")
                     try:
-                        result = await engine.run_task(model_id, {"return_timestamps": True}, source=vocals,
-                                                       rate=ASR_RATE, channels=1)
+                        result = await run(model_id, {"return_timestamps": True}, source=vocals,
+                                           rate=ASR_RATE, channels=1)
                     except MusicEngineError as exc:
                         if exc.code != "engine_refused":
                             raise
                         logger.info("music: %s refused return_timestamps (%s); asking for the text alone", name,
                                     exc.message)
-                        result = await engine.run_task(model_id, {}, source=vocals, rate=ASR_RATE, channels=1)
+                        result = await run(model_id, {}, source=vocals, rate=ASR_RATE, channels=1)
             except LeaseRefusal as exc:
                 if wait_s != 0:
                     raise
@@ -817,10 +837,11 @@ class MusicCommandsMixin:
                     await engine.stop(stop_why)
                 except Exception:
                     logger.warning("music: stopping audio.cpp after %s failed", purpose, exc_info=True)
-            elif stop_why == ac.CANCEL_STOP and engine.alive() and not any(use is not own_use for use in uses):
-                # A cancelled run is still on the server and nothing else uses it (the job's own use does not count,
-                # open or already closed): no orphan inference on the card. The job's grant stays while its use is
-                # open; a grant this call opened goes with the stop.
+            elif (stop_why == ac.CANCEL_STOP and on_the_server and engine.alive()
+                  and not any(use is not own_use for use in uses)):
+                # A cancelled run is still on the server (this call's request reached it) and nothing else uses it
+                # (the job's own use does not count, open or already closed): no orphan inference on the card. The
+                # job's grant stays while its use is open; a grant this call opened goes with the stop.
                 try:
                     await engine.stop(stop_why, keep_the_card=own_use is not None and own_use in uses)
                 except Exception:
