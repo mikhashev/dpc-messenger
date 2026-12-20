@@ -61,10 +61,14 @@ def test_the_earlier_turn_is_written_into_the_instruction_and_the_schema_into_wo
 
 def test_the_whole_audio_limit_is_the_models_twenty_minutes_and_a_longer_source_is_heard_in_windows():
     assert ac.MUSIC_FLAMINGO_MAX_AUDIO_S == 1200.0
-    assert describe.AUDIOCPP_CONTEXT == 1200 * describe.AUDIO_TOKENS_PER_S + describe.PROMPT_RESERVE_TOKENS \
+    assert describe.AUDIOCPP_MARGIN_S >= 1.0
+    assert describe.AUDIOCPP_CONTEXT == 1199 * describe.AUDIO_TOKENS_PER_S + describe.PROMPT_RESERVE_TOKENS \
         + describe.DESCRIBE_FREE_MAX_TOKENS + describe.DESCRIBE_MAX_TOKENS
     assert describe.AUDIOCPP_CONTEXT < 32768                                     # the checkpoint's positions
-    assert describe.plan_windows(1200.0, describe.AUDIOCPP_CONTEXT) == [(0.0, 1200.0)]
+    assert describe.plan_windows(1199.0, describe.AUDIOCPP_CONTEXT) == [(0.0, 1199.0)]
+    # A source at the model's own limit (an MP3 decodes with padding past it) is heard in windows, not refused whole.
+    on_the_limit = describe.plan_windows(1200.0, describe.AUDIOCPP_CONTEXT)
+    assert len(on_the_limit) == 3 and all(end - start <= describe.WINDOW_S for start, end in on_the_limit)
     assert describe.plan_windows(600.0, describe.AUDIOCPP_CONTEXT) == [(0.0, 600.0)]
     longer = describe.plan_windows(1200.5, describe.AUDIOCPP_CONTEXT)
     assert len(longer) == 3 and all(end - start <= describe.WINDOW_S for start, end in longer)
@@ -296,7 +300,7 @@ async def test_a_source_longer_than_twenty_minutes_is_heard_in_windows_and_one_o
         assert len(_runs(record)) == 6 and len(_starts(record)) == 1           # both turns in each window, one start
     finally:
         await engine.shutdown()
-    whole, engine, record, ffmpeg, decoded = _setup(tmp_path / "whole", monkeypatch, duration=1200.0)
+    whole, engine, record, ffmpeg, decoded = _setup(tmp_path / "whole", monkeypatch, duration=1199.0)
     try:
         out = await whole.describe_music_track(track_id=TRACK)
         assert out["description"]["whole"] is True and decoded == [(None, None)] and len(_runs(record)) == 2
@@ -532,6 +536,59 @@ def test_an_answer_in_json_or_in_pythons_spelling_parses_to_the_same_description
 def test_an_answer_that_is_neither_json_nor_a_literal_object_is_still_refused(text):
     with pytest.raises(describe.DescribeError):
         describe.parse_describe_answer(text)
+
+
+@pytest.mark.parametrize("text", [
+    "```python\n" + repr(GOOD) + "\n```",              # a fence naming the language the answer is spelled in
+    "```py\n" + repr(GOOD) + "\n```",
+    "```JSON\n" + json.dumps(GOOD) + "\n```",
+])
+def test_a_fence_may_name_python_or_json_in_any_case(text):
+    assert describe.parse_describe_answer(text)["bpm"] == 136
+
+
+@pytest.mark.parametrize("text", [
+    "{[]: 1}",                                          # literal_eval: TypeError, an unhashable key
+    "{1: 'a', 'b': 2}",                                 # a number for a key: no mixed keys reach the sort
+    "{(1, 2): 'a', 'genre': 'x'}",
+    "{{}: 1}",
+])
+def test_an_answer_whose_keys_are_not_all_text_fails_as_a_description_error_not_a_crash(text):
+    with pytest.raises(describe.DescribeError):
+        describe.parse_describe_answer(text)
+
+
+def test_an_answer_longer_than_a_description_can_be_is_refused_before_it_is_read():
+    padded = describe.ANSWER_MAX_CHARS
+    with pytest.raises(describe.DescribeError) as err:
+        describe.parse_describe_answer(repr({**GOOD, "style": "x" * padded}))
+    assert "characters" in err.value.message
+    # the neighbour: a long but allowed answer still parses (its strings are cut to their bounds)
+    assert len(describe.parse_describe_answer(repr({**GOOD, "style": "x" * 5000}))["style"]) == describe.STYLE_MAX_CHARS
+
+
+@pytest.mark.asyncio
+async def test_an_engine_error_that_names_the_files_reaches_the_description_error_without_their_folders(tmp_path):
+    from dpc_client_core.music.engine_base import MusicEngineError
+    src = tmp_path / "Music" / "song.wav"
+    src.parent.mkdir()
+    src.write_bytes(b"RIFF")
+    work = tmp_path / "work"
+
+    class Failing:
+        def supports_audio(self):
+            return True
+
+        async def generate_with_audio(self, prompt, audio, **kw):
+            raise MusicEngineError("engine_refused", f"cannot read {audio} nor {src}")
+
+    def decode(a, dest, start, length):
+        Path(dest).write_bytes(b"RIFF")
+    with pytest.raises(describe.DescribeError) as err:
+        await describe.describe_audio(Failing(), "audiocpp", src, source_s=10, content_hash=None, work_dir=work,
+                                      decode=decode)
+    assert err.value.code == "failed" and "song.wav" in err.value.message
+    assert str(tmp_path) not in err.value.message and str(tmp_path).replace("\\", "/") not in err.value.message
 
 
 def test_the_instruction_for_a_model_without_a_grammar_names_every_key_and_the_vocals_list():

@@ -75,7 +75,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import job_schemas as js
-from .audiocpp import MUSIC_FLAMINGO_MAX_AUDIO_S
+from .audiocpp import MUSIC_FLAMINGO_MAX_AUDIO_S, _without_paths
 from .store import music_dir_of
 
 logger = logging.getLogger(__name__)
@@ -114,11 +114,17 @@ DECODE_RATE = 16000                # what the audio encoder hears (a Whisper-typ
 AUDIOCPP_ALIAS = "audiocpp"
 # What the package's file is called in a record's `model` (`audiocpp.MUSIC_FLAMINGO_PACKAGE`).
 AUDIOCPP_MODEL = "music-flamingo-2601-q8_0"
-# The model's audio limit is 20 minutes (`audiocpp.MUSIC_FLAMINGO_MAX_AUDIO_S`) and its text context 32768 positions
-# (the checkpoint's `max_position_embeddings`). `plan_windows` hears a source whole while its audio, the prompts and the
-# two answers fit the window it is told, so that is the 20 minutes' tokens plus the same reserves: 32524, inside 32768.
-AUDIOCPP_CONTEXT = (int(MUSIC_FLAMINGO_MAX_AUDIO_S * AUDIO_TOKENS_PER_S) + PROMPT_RESERVE_TOKENS
+# The model's audio limit is 20 minutes (`audiocpp.MUSIC_FLAMINGO_MAX_AUDIO_S`, 1200 * 16000 samples) and its text
+# context 32768 positions (the checkpoint's `max_position_embeddings`). `plan_windows` hears a source whole while its
+# audio, the prompts and the two answers fit the window it is told: the 20 minutes' tokens less `AUDIOCPP_MARGIN_S`
+# plus the same reserves, inside 32768. The margin keeps a source that sits on the limit (an MP3 whose decode carries
+# encoder padding past its probed length) in windows rather than refused by the server.
+AUDIOCPP_MARGIN_S = 1.0
+AUDIOCPP_CONTEXT = (int((MUSIC_FLAMINGO_MAX_AUDIO_S - AUDIOCPP_MARGIN_S) * AUDIO_TOKENS_PER_S) + PROMPT_RESERVE_TOKENS
                     + DESCRIBE_FREE_MAX_TOKENS + DESCRIBE_MAX_TOKENS)
+# The longest answer text parsed at all: every string and list of the schema is bounded (a few KiB at most), so more
+# than this is not an answer of the schema's, and `ast.literal_eval` is not asked to chew it.
+ANSWER_MAX_CHARS = 64 * 1024
 AUDIOCPP_RUN_TIMEOUT_S = 900.0     # one call's bound: the audio's prefill, the answer, and (first call) the load is added
 DECODE_TIMEOUT_S = 300.0
 
@@ -212,23 +218,30 @@ def _clean_list(value: Any) -> List[str]:
     return out[:TAGS_MAX]
 
 
+_FENCE = re.compile(r"```(?:(?:json|python|py)\b)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+
+
 def _whole_object(text: str) -> Any:
     inner = (text or "").strip()
-    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", inner, re.DOTALL)
+    fence = _FENCE.fullmatch(inner)
     if fence:
         inner = fence.group(1).strip()
     if not inner:
         raise DescribeError("failed", "the describer's answer is empty")
+    if len(inner) > ANSWER_MAX_CHARS:
+        raise DescribeError("failed", f"the describer's answer is {len(inner)} characters, more than the "
+                                      f"{ANSWER_MAX_CHARS} a description of the schema's size takes")
     try:
         return json.loads(inner)
     except json.JSONDecodeError as exc:
         # A model with no grammar (Music Flamingo on audio.cpp) may answer the object in Python's own spelling
-        # (single quotes): read as literals only, never evaluated as code.
+        # (single quotes): read as literals only, never evaluated as code. A literal that is no dict of text keys
+        # (`{[]: 1}` is a TypeError, `{1: 2}` has a number for a key) is no answer either.
         try:
             obj = ast.literal_eval(inner)
-        except (ValueError, SyntaxError, MemoryError, RecursionError):
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
             obj = None
-        if isinstance(obj, dict):
+        if isinstance(obj, dict) and all(isinstance(k, str) for k in obj):
             return obj
         raise DescribeError("failed", f"the describer's JSON does not parse: {exc.msg} at char {exc.pos}") from None
 
@@ -239,7 +252,7 @@ def parse_describe_answer(text: str) -> Dict[str, Any]:
     obj = _whole_object(text)
     want = set(describe_schema()["required"])
     if not isinstance(obj, dict) or set(obj) != want:
-        got = sorted(obj) if isinstance(obj, dict) else type(obj).__name__
+        got = sorted(map(str, obj)) if isinstance(obj, dict) else type(obj).__name__
         raise DescribeError("failed", f"the describer's answer has keys {got}, not {sorted(want)}")
     for k in ("genre", "key", "time_signature", "mood", "style"):
         if not isinstance(obj[k], str):
@@ -642,7 +655,7 @@ def ffmpeg_window_decoder(ffmpeg: Optional[str] = None) -> Decoder:
         except OSError as exc:
             raise DescribeError("decode_failed", f"ffmpeg could not be run: {exc}")
         if result.returncode != 0 or not dest.is_file():
-            err = (result.stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
+            err = _without_paths((result.stderr or b"").decode("utf-8", errors="replace").strip()[-300:], src, dest)
             raise DescribeError("decode_failed", f"ffmpeg could not decode the source (rc {result.returncode}): {err}")
     return decode
 
@@ -724,7 +737,8 @@ async def describe_audio(provider: Any, alias: str, source: Path, *, source_s: f
                 text = await generate(json_prompt, wav, max_tokens=DESCRIBE_MAX_TOKENS, temperature=0.0,
                                       response_format=describe_response_format(), **extra)
             except Exception as exc:
-                raise DescribeError("failed", f"{type(exc).__name__}: {exc}"[:500]) from exc
+                # The reason reaches a peer and the log: an engine's or ffmpeg's message may quote the files it was given.
+                raise DescribeError("failed", _without_paths(f"{type(exc).__name__}: {exc}", source, wav, work_dir)[:500]) from exc
         finally:
             try:
                 wav.unlink()
