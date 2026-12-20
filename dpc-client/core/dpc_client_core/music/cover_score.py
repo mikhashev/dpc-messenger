@@ -753,9 +753,8 @@ def match_sections(abc: str, lines: Sequence[str], rows: Sequence[Mapping[str, A
             state["unsure"], state["placed"] = True, False
         else:
             fill(section, False)
-            label = parts[section]["label"]
             own = block["tag"]
-            if own and match_kind(own) in (match_kind(label), match_kind(_tag_of_part(parts, section))):
+            if own and match_kind(own) in (_kind_of_part(parts, section), match_kind(_tag_of_part(parts, section))):
                 new_tag, status = own, "kept"
             else:
                 new_tag, status = written_tag(section), "renamed"

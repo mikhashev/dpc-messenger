@@ -947,8 +947,9 @@ class _LeaseWaiter:
         # `ask_beside`: the holder this request is the work of, whose place in the order it takes.
         host = None if self.for_a_peer else asked_beside()
         self.beside: Optional[CardLease] = None if host is lease else host
-        self.arrival = (next(_sup._CARD_ARRIVAL) if self.beside is None
-                        else min(use.arrival for use in self.beside._uses))
+        # The arrival is the host's even when the host is this very lease (a re-entrant use is its own work).
+        self.arrival = (next(_sup._CARD_ARRIVAL) if host is None
+                        else min(use.arrival for use in host._uses))
         self.expected_s = _positive(expected_s)
         if self.for_a_peer:
             # What is left of the trip once its own work is counted, or its door's bound when shorter.

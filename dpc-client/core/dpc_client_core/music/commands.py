@@ -133,9 +133,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import logging
 import math
 import os
+import re
 import wave
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -166,6 +168,7 @@ from .lyrics import (
 )
 from . import lyrics_align
 from . import lyrics_prep
+from . import vocal_language
 from . import provenance as mp_provenance
 from .peaks import PeaksError, get_peak_window, get_peaks
 from .spectrogram import check_window, get_spectrogram, grid_report, load_grid
@@ -180,6 +183,15 @@ LOCAL_WHISPER_TYPE = "local_whisper"
 ASR_RATE = 16000
 # The languages GigaAM v4 hears (Russian and English); another one goes to Whisper for Align and same-style.
 GIGAAM_LANGUAGES = frozenset({"ru", "en"})
+
+
+def _primary_language(language: Any) -> Optional[str]:
+    """A language as its lower-case primary code (`ru-RU` and `RU` -> `ru`, `rus` -> `ru`), or None when none is
+    named (not a string, empty or blank)."""
+    if not isinstance(language, str):
+        return None
+    code = vocal_language.code_of(language)
+    return code or re.split(r"[-_]", language.strip().lower(), maxsplit=1)[0] or None
 DEFAULT_LOCAL_TRANSCRIPTION_MAX_MB = 25
 
 
@@ -610,28 +622,42 @@ class MusicCommandsMixin:
                 return mismatch
         return None
 
-    def _music_audiocpp_for_words(self, language: Optional[str] = None) -> Optional[str]:
-        """`gigaam_asr` when it is chosen and Align, Auto-align and same-style's
-        section words are to use audio.cpp, else None (Whisper, as before): `[music] lyrics_transcriber` names it, the build
-        has audio.cpp, and the checks Transcribe makes pass. GigaAM v4 hears Russian and English only
-        (`GIGAAM_LANGUAGES`): a call that names another language gets None. Qwen3-ASR is never used here (its word times
-        need a forced aligner DPC does not register; Transcribe still uses it). Blocking."""
+    def _music_audiocpp_words_check(self, language: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+        """`(which, why_not)` for Align, Auto-align and same-style's section words: `which` is `gigaam_asr` when it is
+        chosen and they are to use audio.cpp, else None (Whisper, as before); `why_not` says why audio.cpp cannot hear
+        when `gigaam_asr` is chosen and it cannot (a missing package, a language), else None. `[music] lyrics_transcriber`
+        names it, the build has audio.cpp, and the checks Transcribe makes pass. GigaAM v4 hears Russian and English
+        only (`GIGAAM_LANGUAGES`): a call that names another language gets None. Qwen3-ASR is never used here (its word
+        times need a forced aligner DPC does not register; Transcribe still uses it). Blocking."""
         which = self._music_lyrics_transcriber()
         if which != "gigaam_asr":
-            return None   # whisper chosen; Qwen3-ASR's word times need a forced aligner DPC does not register
-        if language and language.strip().lower() not in GIGAAM_LANGUAGES:
-            return None
+            return None, None   # whisper chosen; Qwen3-ASR's word times need a forced aligner DPC does not register
+        spoken = _primary_language(language)
+        if spoken and spoken not in GIGAAM_LANGUAGES:
+            return None, f"GigaAM v4 hears Russian and English only, not {spoken}"
         try:
             engine = self._music_engine_set().find(AUDIOCPP_KEY)
         except Exception:
             engine = None
         if engine is None:
-            return None
+            return None, "audio.cpp is not available in this build"
         try:
-            return None if self._music_audiocpp_problem(which, engine) else which
+            problem = self._music_audiocpp_problem(which, engine)
         except Exception:
             logger.debug("music: checking audio.cpp for %s failed", which, exc_info=True)
-            return None
+            return None, "audio.cpp could not be checked"
+        return (None, problem) if problem else (which, None)
+
+    def _music_audiocpp_for_words(self, language: Optional[str] = None) -> Optional[str]:
+        """`gigaam_asr` when Align, Auto-align and same-style's section words are to use audio.cpp, else None
+        (`_music_audiocpp_words_check`). Blocking."""
+        return self._music_audiocpp_words_check(language)[0]
+
+    async def _music_audiocpp_refusal_tail(self, language: Optional[str] = None) -> str:
+        """What a refusal for want of a local Whisper adds when audio.cpp was the chosen transcriber and could not hear
+        either: its reason, else an empty string."""
+        why = (await asyncio.to_thread(self._music_audiocpp_words_check, language))[1]
+        return f"; audio.cpp could not hear it either: {why}" if why else ""
 
     async def _music_transcribe_on_audiocpp(self, which: str, path: Path, *, purpose: str = "music Transcribe",
                                             wait_s: Optional[float] = None, words: bool = False) -> Dict[str, Any]:
@@ -695,6 +721,7 @@ class MusicCommandsMixin:
         from ..managers.card_lease import LeaseRefusal
 
         holder = card_lease.asked_beside()   # the job whose use of the card this call is part of, if any
+        stop_why = "swap"
         try:
             try:
                 async with engine.in_use(purpose, wait_s=wait_s, on_wait=on_wait, vram_mib=vram_mib):
@@ -726,6 +753,9 @@ class MusicCommandsMixin:
                 if wait_s != 0:
                     raise
                 raise MusicLibraryError("card_busy", f"{label} skipped: {exc}") from exc
+            except asyncio.CancelledError:
+                stop_why = ac.CANCEL_STOP   # a cancel's run is still on the server: stop without waiting for the unload
+                raise
         except MusicEngineError as exc:
             if wait_s == 0 and exc.code in ("card_busy", "engine_busy"):
                 raise MusicLibraryError("card_busy", f"{label} skipped: {exc.message}") from exc
@@ -736,9 +766,13 @@ class MusicCommandsMixin:
             if holder is not None and holder is not engine.card_lease and engine.alive():
                 # Beside a job on another engine: the card goes back to that job, not to a warm audio.cpp.
                 try:
-                    await engine.stop("swap")
+                    await engine.stop(stop_why)
                 except Exception:
                     logger.warning("music: stopping audio.cpp after %s failed", purpose, exc_info=True)
+            # A grant this call opened that brought no server up (refused, or failed before the spawn) goes back; a
+            # running server keeps it for the idle stop, and the job's own open use keeps its grant.
+            engine.card_lease.release_when_empty("music: audio.cpp's run ended with no engine running",
+                                                 holds=engine.alive)
         segments = segments_from_audiocpp(result, ASR_RATE)
         text = str(result.get("text") or "").strip() or " ".join(seg["text"] for seg in segments)
         language = result.get("language")
@@ -941,25 +975,37 @@ class MusicCommandsMixin:
         if not decision["allowed"]:
             raise MusicLibraryError(decision["code"], decision["message"])
         result = await self._music_transcribe_on_audiocpp(which, path, purpose=purpose, wait_s=wait_s, words=True)
-        if not result.get("words") and not result.get("segments") and whisper_here:
-            logger.info("music: %s gave no word times for %s; Whisper is asked instead", which, purpose)
-            return None
-        return result
+        if result.get("words") or not whisper_here:
+            return result
+        if not (result.get("segments") or result.get("text")):
+            return result   # the model heard no speech: that is the answer (`no_speech`), Whisper is not loaded for it
+        logger.info("music: %s gave no word times for %s; Whisper is asked instead", which, purpose)
+        from ..managers import card_lease
 
-    async def _music_transcribe_for_align(self, path: Path) -> Dict[str, Any]:
+        holder = card_lease.asked_beside()
+        engine = self._music_engine_set().find(AUDIOCPP_KEY)
+        if engine is not None and holder is engine.card_lease and engine.alive():
+            # The job's own lease: its grant stays, but audio.cpp's memory goes off the card before Whisper loads.
+            await engine.stop("swap", keep_the_card=True)
+        return None
+
+    async def _music_transcribe_for_align(self, path: Path, language: Optional[str] = None) -> Dict[str, Any]:
         """Transcription with word times for manual `align_music_lyrics`: with `[music] lyrics_transcriber` on
         audio.cpp and runnable, the vocals are separated and heard there (`_music_words_on_audiocpp`); else
         local-Whisper-only, as before: never uploads to a
         remote or cloud provider, and bypasses the 25 MB cloud-API file size gate while still
-        enforcing an explicit positive `[local_transcription] max_duration_seconds`."""
+        enforcing an explicit positive `[local_transcription] max_duration_seconds`. `language` is the stored
+        lyrics' (`align_music_lyrics`), only to keep GigaAM off a language it does not hear."""
         whisper = self._music_pick_local_whisper()
-        heard = await self._music_words_on_audiocpp(path, purpose="music Align", whisper_here=whisper is not None)
+        heard = await self._music_words_on_audiocpp(path, purpose="music Align", language=language,
+                                                    whisper_here=whisper is not None)
         if heard is not None:
             return heard
         if whisper is None:
             raise MusicLibraryError(
                 "transcription_unavailable",
-                "alignment requires a local Whisper provider (remote or cloud providers are not used)",
+                "alignment requires a local Whisper provider (remote or cloud providers are not used)"
+                + await self._music_audiocpp_refusal_tail(language),
             )
         return await self._music_run_local_whisper(
             whisper,
@@ -985,7 +1031,8 @@ class MusicCommandsMixin:
             return heard
         if whisper is None:
             raise MusicLibraryError("transcription_unavailable",
-                                    "same style hears its section and takes with a local Whisper provider only")
+                                    "same style hears its section and takes with a local Whisper provider only"
+                                    + await self._music_audiocpp_refusal_tail(language))
         return await self._music_run_local_whisper(whisper, path, purpose="music Same style", bound_s=None,
                                                    trigger_download=True, respect_size_limit=False,
                                                    language=language)
@@ -1061,7 +1108,9 @@ class MusicCommandsMixin:
             if not lyrics_align.has_alignable_words(lines):
                 return
             whisper = self._music_pick_local_whisper()
-            on_audiocpp = await asyncio.to_thread(self._music_audiocpp_for_words) is not None
+            # GigaAM v4 hears Russian and English: the lyrics' own language keeps it off any other (none read: it stays)
+            language = vocal_language.of_text("\n".join(lines))
+            on_audiocpp = await asyncio.to_thread(self._music_audiocpp_for_words, language) is not None
             if whisper is None and not on_audiocpp:
                 logger.debug("music: auto-align skipped for %s (no local Whisper provider)", track_id)
                 return
@@ -1070,7 +1119,7 @@ class MusicCommandsMixin:
             async def _run_whisper(audio_path: Path) -> Dict[str, Any]:
                 # audio.cpp when chosen and runnable: no wait and no eviction (`wait_s=0`), as the Whisper call below
                 heard = await self._music_words_on_audiocpp(
-                    audio_path, purpose="music Auto-align", wait_s=0.0, declared_s=duration_s,
+                    audio_path, purpose="music Auto-align", language=language, wait_s=0.0, declared_s=duration_s,
                     whisper_here=whisper is not None)
                 if heard is not None:
                     return heard
@@ -2936,6 +2985,10 @@ class MusicCommandsMixin:
                 if getattr(lyrics.transcriber, "__func__", None) is MusicCommandsMixin._music_transcribe_audio
                 else lyrics.transcriber
             )
+            if use_transcriber == self._music_transcribe_for_align:
+                # the stored lyrics' language (none read: GigaAM stays), so a language it does not hear goes to Whisper
+                language = vocal_language.of_record(await lyrics.load_stored(track_id))
+                use_transcriber = functools.partial(self._music_transcribe_for_align, language=language)
             answer = await lyrics.align(
                 track_id,
                 overwrite_manual=overwrite_manual is True,

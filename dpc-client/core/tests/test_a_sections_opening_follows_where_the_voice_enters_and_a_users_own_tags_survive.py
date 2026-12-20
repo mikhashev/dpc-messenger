@@ -148,3 +148,18 @@ def test_a_repeated_chorus_opening_is_compared_without_accents_and_a_hyphen_is_a
         "\u0415\u0449\u0435 \u0440\u0430\u0437 \u0435\u0449\u0435")
     assert cs._opening_key("Hey-ho let's go") == cs._opening_key("hey ho let's")
     assert cs._opening_key("Hey-ho") != cs._opening_key("Heyho")
+
+
+def test_a_users_intro_landing_in_a_late_silence_is_renamed_to_the_outro_and_a_real_outro_is_kept():
+    # a late "silence" with notes is the Outro by its place, so a user's [Intro] block that lands there is not kept
+    rows = [{"text": "line one", "start": 1.0}, {"text": "la la", "start": 9.0}]
+    abc = _score(("% verse", [S] * 4), ("% silence", [S] * 4))
+    for tag, new_tag, status in (("Intro", "Outro", "renamed"), ("Outro", "Outro", "kept")):
+        out = cs.match_sections(abc, ["[Verse]", "line one", "", f"[{tag}]", "la la"], rows)
+        assert out["lyrics"] == f"[Verse]\nline one\n\n[{new_tag}]\nla la"
+        assert (out["blocks"][1]["new_tag"], out["blocks"][1]["status"]) == (new_tag, status)
+    # the neighbour: a leading silence is the Intro, and a user's [Intro] in it is kept
+    abc = _score(("% silence", [S] * 4), ("% verse", [S] * 4))
+    out = cs.match_sections(abc, ["[Intro]", "la la", "", "[Verse]", "line one"],
+                            [{"text": "la la", "start": 1.0}, {"text": "line one", "start": 9.0}])
+    assert out["blocks"][0]["status"] == "kept" and out["blocks"][0]["new_tag"] == "Intro"

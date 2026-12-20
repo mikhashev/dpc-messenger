@@ -563,9 +563,15 @@ async def _source_language(runner: Any, library: Any, track_id: str, params: Map
     """The source track's language for new lyrics the LM writes (`lyrics_mode` new, no lines, none chosen), else
     None: what its stored lyrics show or record (the runner's lyrics hook; nothing is transcribed for this), else
     the `vocal_language` the track's own DPC record says was sent."""
-    from .runner import _base_record
     if params["lyrics_mode"] != "new" or params.get("lyrics") or params.get("vocal_language"):
         return None
+    return await _track_language(runner, library, track_id)
+
+
+async def _track_language(runner: Any, library: Any, track_id: str) -> Optional[str]:
+    """What a track's stored lyrics show or record as their language, else the `vocal_language` its own DPC record
+    says was sent, else None."""
+    from .runner import _base_record
     record = None
     if runner._lyrics_get is not None:
         try:
@@ -1866,7 +1872,13 @@ async def _hear_section(runner: Any, job_id: str, params: Mapping[str, Any], pre
     try:
         await asyncio.to_thread(_write_mono, prepared.source_wav, 0, None,
                                 [(p, start_s + a, start_s + b) for p, (a, b) in zip(paths, windows)])
-        results = await runner._transcribe_in_the_jobs_use(job_id, engine, paths)
+        # The source track's language, so a language GigaAM v4 does not hear is not sent to it (none known: it stays).
+        try:
+            language = await _track_language(runner, await runner._library(), (await runner._get(job_id))["track_id"])
+        except Exception:
+            logger.debug("music: the language of job %s's source could not be read", job_id, exc_info=True)
+            language = None
+        results = await runner._transcribe_in_the_jobs_use(job_id, engine, paths, language)
     except (OSError, ValueError) as exc:
         return {"status": "failed", "lines": [], "reason": f"the section could not be written for Whisper: {exc}"[:300]}
     finally:

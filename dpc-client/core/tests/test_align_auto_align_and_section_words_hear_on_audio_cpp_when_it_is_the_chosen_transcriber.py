@@ -6,12 +6,14 @@ missing, or with a language GigaAM v4 does not hear, they ask Whisper exactly as
 """
 
 import asyncio
+import contextlib
 from pathlib import Path
 
 import pytest
 
 from dpc_client_core.managers import card_lease
 from dpc_client_core.music import audiocpp as ac
+from dpc_client_core.music.engine_base import MusicEngineError
 from dpc_client_core.music.library import MusicLibraryError
 from dpc_client_core.music.lyrics_align import extract_whisper_words
 
@@ -369,3 +371,294 @@ async def test_a_job_already_on_audio_cpp_opens_one_more_use_of_its_own_lease(tm
         await asyncio.wait_for(holder, BOUND)
         await engine.shutdown()
     await nothing_left()
+
+
+# -- review fixes (Anti #938, Zcode #939, 2026-12-20) ------------------------------------------------------
+
+RU = "Я иду по улице\nИ вижу как ты смотришь на меня\nЭто всё что было с нами"
+UK = "Я йду по вулиці\nІ бачу як ти дивишся на мене\nЦе все що було з нами їхнє"
+EN = "I walk down the street and I see you\nYou look at me and I know that the night is long\nThis is all we had"
+DE = ("Ich gehe durch die Straße und ich sehe dich\nDu schaust mich an und ich weiß nicht was das ist\n"
+      "Das ist alles was wir hatten")
+NOTHING = "la la la\nla la"
+
+
+def _spy_whisper(svc, engine, monkeypatch):
+    """Whisper's stand-in also records whether audio.cpp was still running when it was reached."""
+    alive_at = []
+    real = svc._music_run_local_whisper
+
+    async def spy(provider, path, **kwargs):
+        alive_at.append(engine.alive())
+        return await real(provider, path, **kwargs)
+    monkeypatch.setattr(svc, "_music_run_local_whisper", spy)
+    return alive_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("whisper", [True, False])
+async def test_an_empty_gigaam_answer_is_no_speech_and_never_loads_whisper(tmp_path, monkeypatch, whisper):
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr",
+                                             modes="separation,gigaam_empty", whisper=whisper)
+    try:
+        lyrics = await svc._music_lyrics()
+        with pytest.raises(MusicLibraryError) as err:
+            await lyrics.align(tid, lyrics_text=LYRICS, transcriber=svc._music_transcribe_for_align)
+        assert err.value.code == "no_speech" and svc.whisper_runs == []
+        assert _models(record) == ["mel_band_roformer", "gigaam_asr"]
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_an_empty_gigaam_answer_in_same_style_hears_nothing_and_asks_no_whisper(tmp_path, monkeypatch):
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr",
+                                             modes="separation,gigaam_empty")
+    try:
+        result = await svc._music_transcribe_for_same_style(await _track_path(svc, tid), "ru")
+        assert result["words"] == [] and result["segments"] == [] and result["text"] == ""
+        assert svc.whisper_runs == []
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fast")
+@pytest.mark.parametrize("modes", ["separation,gigaam_text_only", "separation"])
+async def test_a_gigaam_answer_with_text_but_no_word_times_goes_to_whisper_with_audio_cpp_stopped_first(
+        tmp_path, monkeypatch, modes):
+    # `separation` alone: the fake answers segments and no words (the neighbour: times of lines, not of words)
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr", modes=modes)
+    alive_at = _spy_whisper(svc, engine, monkeypatch)
+    done = asyncio.Event()
+    holder = asyncio.create_task(hold_open(engine.card_lease, "music job J", done))
+    try:
+        await until(lambda: engine.card_lease._uses)
+        with card_lease.ask_beside(engine.card_lease):
+            result = await asyncio.wait_for(svc._music_transcribe_for_align(await _track_path(svc, tid)), BOUND * 4)
+        assert result["text"] == "from whisper" and alive_at == [False], "audio.cpp is off the card before Whisper"
+        assert engine.card_lease.granted and engine.card_lease._uses, "the job's grant and use are kept"
+    finally:
+        done.set()
+        await asyncio.wait_for(holder, BOUND)
+        await engine.shutdown()
+    await nothing_left()
+
+
+@pytest.mark.asyncio
+async def test_a_gigaam_answer_with_no_word_times_and_no_whisper_is_returned_for_the_lines_it_has(tmp_path, monkeypatch):
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr",
+                                             modes="separation,gigaam_text_only", whisper=False)
+    try:
+        result = await svc._music_transcribe_for_same_style(await _track_path(svc, tid), "ru")
+        assert result["words"] == [] and result["text"] == "first line second line" and svc.whisper_runs == []
+    finally:
+        await engine.shutdown()
+
+
+# -- P1-3: a grant that opened a use and brought no engine up is let go --------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_s, code", [(None, "transcription_failed"), (0.0, "card_busy")])
+async def test_a_run_refused_before_the_engine_started_leaves_no_grant_on_the_card(tmp_path, monkeypatch, wait_s, code):
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr", modes=WORDS)
+    engines = svc._music_engine_set()
+
+    @contextlib.asynccontextmanager
+    async def busy(key, wait=True):
+        raise MusicEngineError("engine_busy", "another engine is starting")
+        yield
+    monkeypatch.setattr(engines, "exclusive", busy)
+    try:
+        with pytest.raises(MusicLibraryError) as err:
+            await svc._music_transcribe_on_audiocpp("gigaam_asr", await _track_path(svc, tid), wait_s=wait_s, words=True)
+        assert err.value.code == code
+        await until(lambda: not engine.card_lease.granted)
+        assert not engine.alive()
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_started_the_engine_keeps_the_warm_grant_for_the_idle_stop(tmp_path, monkeypatch):
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr", modes=WORDS)
+    try:
+        await svc._music_transcribe_on_audiocpp("gigaam_asr", await _track_path(svc, tid), words=True)
+        await asyncio.sleep(0.05)
+        assert engine.alive() and engine.card_lease.granted and not engine.card_lease._uses
+    finally:
+        await engine.shutdown()
+
+
+# -- P2: a cancel stops without the unload ----------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fast")
+@pytest.mark.parametrize("fail", [asyncio.CancelledError, MusicLibraryError])
+async def test_a_cancel_beside_a_job_stops_audio_cpp_without_waiting_for_the_unload(tmp_path, monkeypatch, fail):
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr", modes=WORDS, whisper=False)
+    job = music("yue2")
+    done = asyncio.Event()
+    holder = asyncio.create_task(hold_open(job.lease, "music job J", done))
+    why = []
+    real_stop = engine.stop
+
+    async def stop(reason="ui_stop", **kw):
+        why.append(reason)
+        return await real_stop(reason, **kw)
+    monkeypatch.setattr(engine, "stop", stop)
+
+    async def run_task(*a, **kw):
+        raise MusicLibraryError("transcription_failed", "stand-in") if fail is MusicLibraryError else fail()
+    monkeypatch.setattr(engine, "run_task", run_task)
+    try:
+        await until(lambda: job.lease._uses)
+        with card_lease.ask_beside(job.lease):
+            with pytest.raises((asyncio.CancelledError, MusicLibraryError)):
+                await asyncio.wait_for(svc._music_transcribe_for_align(await _track_path(svc, tid)), BOUND * 4)
+        # a cancel stops at once (`CANCEL_STOP`); an ordinary failure keeps the stop that unloads first
+        assert why == [ac.CANCEL_STOP if fail is asyncio.CancelledError else "swap"]
+    finally:
+        done.set()
+        await asyncio.wait_for(holder, BOUND)
+        await engine.shutdown()
+    await nothing_left()
+
+
+# -- P2: the refusal names audio.cpp's reason when it was the chosen transcriber ---------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["align", "same_style"])
+async def test_without_whisper_the_refusal_names_why_audio_cpp_could_not_hear_it_either(tmp_path, monkeypatch, call):
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr", modes=WORDS,
+                                             packages=(SEP, QWEN), whisper=False)
+    try:
+        path = await _track_path(svc, tid)
+        with pytest.raises(MusicLibraryError) as err:
+            await (svc._music_transcribe_for_align(path) if call == "align"
+                   else svc._music_transcribe_for_same_style(path, "ru"))
+        reason = svc._music_audiocpp_problem("gigaam_asr", engine)
+        assert err.value.code == "transcription_unavailable" and reason and reason in err.value.message
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_without_whisper_a_language_gigaam_does_not_hear_is_said_in_the_refusal(tmp_path, monkeypatch):
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr", modes=WORDS, whisper=False)
+    try:
+        with pytest.raises(MusicLibraryError) as err:
+            await svc._music_transcribe_for_same_style(await _track_path(svc, tid), "de")
+        assert err.value.code == "transcription_unavailable" and "Russian and English" in err.value.message
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", ["whisper", "qwen3_asr"])
+async def test_without_whisper_and_another_transcriber_chosen_the_refusal_is_as_before(tmp_path, monkeypatch, setting):
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber=setting, modes=WORDS,
+                                             packages=(SEP, QWEN), whisper=False)
+    try:
+        with pytest.raises(MusicLibraryError) as err:
+            await svc._music_transcribe_for_align(await _track_path(svc, tid))
+        assert "audio.cpp" not in err.value.message
+    finally:
+        await engine.shutdown()
+
+
+# -- P2: the language is normalised before it is compared ----------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language, hears", [("ru-RU", True), ("EN", True), ("en_US", True), ("  ru  ", True),
+                                             ("   ", True), (None, True), ("", True),
+                                             ("de", False), ("uk-UA", False), ("nl", False)])
+async def test_the_language_gigaam_is_asked_for_is_normalised(tmp_path, monkeypatch, language, hears):
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr", modes=WORDS)
+    try:
+        assert (svc._music_audiocpp_for_words(language) == "gigaam_asr") is hears
+    finally:
+        await engine.shutdown()
+
+
+# -- P1-4: the language of Auto-align's lyrics and of the stored lyrics of a manual Align ------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, on_audiocpp", [(RU, True), (EN, True), (UK, False), (DE, False), (NOTHING, True)])
+async def test_auto_align_hears_only_a_russian_or_english_text_on_gigaam(tmp_path, monkeypatch, text, on_audiocpp):
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr", modes=WORDS)
+    try:
+        await svc._music_auto_align_take(track_id=tid, path=await _track_path(svc, tid), lyrics=text, duration_s=10.0)
+        assert bool(_runs(record)) is on_audiocpp and len(svc.whisper_runs) == (0 if on_audiocpp else 1)
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_auto_align_of_a_foreign_text_without_whisper_is_skipped_and_starts_no_engine(tmp_path, monkeypatch):
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr", modes=WORDS, whisper=False)
+    try:
+        assert await svc._music_auto_align_take(track_id=tid, path=await _track_path(svc, tid), lyrics=UK) is None
+        assert not (record / "starts.jsonl").exists() and svc.whisper_runs == []
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, on_audiocpp", [(RU, True), (EN, True), (UK, False), (DE, False), (NOTHING, True)])
+async def test_a_manual_align_takes_the_language_from_the_stored_lyrics(tmp_path, monkeypatch, text, on_audiocpp):
+    svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr", modes=WORDS)
+    try:
+        lyrics = await svc._music_lyrics()
+        await lyrics.save_manual(tid, "\n".join(f"[00:{i:02d}.00]{line}" for i, line in enumerate(text.splitlines())))
+        try:
+            await svc.align_music_lyrics(track_id=tid, overwrite_manual=True)
+        except Exception:
+            pass
+        assert bool(_runs(record)) is on_audiocpp and len(svc.whisper_runs) == (0 if on_audiocpp else 1)
+    finally:
+        await engine.shutdown()
+
+
+# -- P1-4: the section of a same-style job is heard in the source track's language ---------------------------------
+
+class _SectionRunner:
+    _transcribe = object()   # a runner with a Whisper
+
+    def __init__(self, tmp_path, record):
+        self.generated_root, self.record, self.languages = tmp_path, record, []
+
+    async def _lyrics_get(self, track_id):
+        return self.record
+
+    async def _library(self):
+        return type("Lib", (), {"get_track_path": staticmethod(lambda track_id: None)})()
+
+    async def _get(self, job_id):
+        return {"track_id": "t1"}
+
+    async def _transcribe_in_the_jobs_use(self, job_id, engine, paths, language=None):
+        self.languages.append(language)
+        return [{"text": "x", "words": [], "segments": []} for _ in paths]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, expected", [(RU, "ru"), (EN, "en"), (UK, "uk"), (DE, "de"), (NOTHING, None)])
+async def test_a_same_style_section_is_heard_with_the_source_tracks_language(tmp_path, monkeypatch, text, expected):
+    from dpc_client_core.music import similar
+    monkeypatch.setattr(similar, "_write_mono", lambda *a, **k: [1.0])
+    runner = _SectionRunner(tmp_path, {"lines": [{"text": line} for line in text.splitlines()]})
+    prepared = similar._Prepared(seed=1, dress=None, files=[], source_wav=tmp_path / "s.wav")
+    params = {"source_section": {"start_s": 0.0, "end_s": 10.0}}
+    await similar._hear_section(runner, "j1", params, prepared, None)
+    assert runner.languages == [expected]
+
+
+@pytest.mark.asyncio
+async def test_a_same_style_section_of_a_track_with_no_stored_lyrics_is_heard_with_no_language(tmp_path, monkeypatch):
+    from dpc_client_core.music import similar
+    monkeypatch.setattr(similar, "_write_mono", lambda *a, **k: [1.0])
+    runner = _SectionRunner(tmp_path, None)
+    prepared = similar._Prepared(seed=1, dress=None, files=[], source_wav=tmp_path / "s.wav")
+    await similar._hear_section(runner, "j1", {"source_section": {"start_s": 0.0, "end_s": 10.0}}, prepared, None)
+    assert runner.languages == [None]

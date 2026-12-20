@@ -27,7 +27,7 @@ config says),
 `fail_run` (400 `invalid_request_error`), `ace_music` (above), `sheetsage2` (a run of a `midi` model of family `sheetsage2`
 answers a Base64 ABC `score` artifact and an `events` one; it needs audio input), `yue2` (above), `busy_run` (503 `server_busy`), `unload_fails` (500),
 `separation` (above), `asr_by_length` (a run of an `asr` model answers `phrase <ms>` from its input's length; exactly one second answers
-`\u2026`; a `gigaam_vad` run answers five spans whatever the mode; a `rosvot` run answers `ROSVOT_NOTES` as JSON whatever the mode), `qwen_segments` and `qwen_refuses_timestamps` (a run of a `qwen3_asr` model, below), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
+`\u2026`; a `gigaam_vad` run answers five spans whatever the mode; a `rosvot` run answers `ROSVOT_NOTES` as JSON whatever the mode), `qwen_segments` and `qwen_refuses_timestamps` (a run of a `qwen3_asr` model, below), `gigaam_empty` and `gigaam_text_only` (a run of a `gigaam_asr` model answers no speech, or a text with no times), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
 other requests meanwhile).
 `FAKE_AUDIOCPP_RECORD`, when set, is a folder where the start (`000-start.json`: argv and the config of the
 latest start; every start is one more line of `starts.jsonl`) and each POST body (`<n>-<route>.json`,
@@ -300,6 +300,15 @@ def main():
         if "asr_by_length" in modes and registered[model]["task"] == "asr":
             return web.json_response({"text": phrase_text(audio), "language": request.get("language", "ru"),
                                       "timing": {"wall_ms": 1.0}})
+        if registered[model]["task"] == "asr" and registered[model]["family"] == "gigaam_asr":
+            # Mode `gigaam_empty`: silence, as GigaAM answers an instrumental (no text, no words, no segments).
+            # Mode `gigaam_text_only`: a text and no times at all (no words, no segments).
+            if "gigaam_empty" in modes:
+                return web.json_response({"text": "", "words": [], "segments": [],
+                                          "timing": {"wall_ms": 1.0, "audio_duration_ms": 10000.0}})
+            if "gigaam_text_only" in modes:
+                return web.json_response({"text": "first line second line",
+                                          "timing": {"wall_ms": 1.0, "audio_duration_ms": 10000.0}})
         if "gigaam_words" in modes and registered[model]["task"] == "asr" and registered[model]["family"] == "gigaam_asr":
             # Mode `gigaam_words`: as GigaAM v4 answers `return_timestamps` (measured live): `words` with
             # `start_sample`/`end_sample` at 16 kHz. "first line" at 1.0-2.4 s, "second line" at 3.0-4.4 s.
