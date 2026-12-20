@@ -28,6 +28,13 @@ read: a registration or a load only checks that the path exists.
 A run whose `request.audio` names a file has `_input_wav` in its recorded body: the rate and channels
 read from that file's WAV header (null when it is not a WAV).
 
+A run of a model of family `audio_flamingo` (task `asr`) answers as Music Flamingo 2601 does (src/models/audio_flamingo/
+session.cpp, frontend.cpp): refused (500) without audio, with audio over 1200 s and with a `max_tokens` that is not a
+positive integer (400); else only `text` (and `timing`): the JSON of `FAKE_FLAMINGO_JSON` (a style description, a default
+one when unset) when `options.instruct` asks for a JSON object, else a free description that carries the marker
+`FREE-DESCRIPTION` (with the window's seconds when the audio is not a whole song). Modes `flamingo_fenced` (the JSON in a
+```json fence), `flamingo_prose` (a sentence, no JSON) and `flamingo_blank_free` (the free description is empty).
+
 `FAKE_AUDIOCPP_MODE` (comma-separated): `exit_at_start`, `ui_management_on` (`/health` says true whatever the
 config says),
 `fail_run` (400 `invalid_request_error`), `ace_music` (above), `sheetsage2` (a run of a `midi` model of family `sheetsage2`
@@ -375,6 +382,30 @@ def main():
                     {"word": "second", "start_sample": 48000, "end_sample": 56000},
                     {"word": "part", "start_sample": 56000, "end_sample": 64000}]
             return web.json_response(answer)
+        if registered[model]["family"] == "audio_flamingo":
+            options = request.get("options") or {}
+            if registered[model]["task"] != "asr":
+                return error(500, "Audio Flamingo requires the asr task", "server_error")
+            if audio is None:
+                return error(500, "Audio Flamingo requires audio input", "server_error")
+            frames = wav_frames(audio)
+            if frames is not None and frames > 1200 * 16000:
+                return error(500, "Audio Flamingo input exceeds the processor's maximum audio duration", "server_error")
+            max_tokens = options.get("max_tokens", 2048)
+            if not str(max_tokens).isdigit() or int(max_tokens) < 1:
+                return error(400, "max_tokens must be a positive integer", "invalid_request_error")
+            instruct = str(options.get("instruct") or "Transcribe the input speech.")
+            if "JSON object" in instruct:
+                doc = os.environ.get("FAKE_FLAMINGO_JSON") or json.dumps({
+                    "genre": "folk", "tags": ["acoustic", "ballad"], "instruments": ["guitar", "voice"],
+                    "vocals": "female", "bpm": 92, "key": "A minor", "time_signature": "4/4", "mood": "calm",
+                    "style": "folk ballad, acoustic guitar, female vocals, calm, 92 BPM"})
+                text = ("```json\n" + doc + "\n```" if "flamingo_fenced" in modes
+                        else "This is a song about the sea." if "flamingo_prose" in modes else doc)
+            else:
+                text = "" if "flamingo_blank_free" in modes else (
+                    f"FREE-DESCRIPTION ({(frames or 0) / 16000:.1f} s): a slow folk ballad, a woman sings over a guitar.")
+            return web.json_response({"text": text, "timing": {"wall_ms": 1.0}})
         if "asr_by_length" in modes and registered[model]["task"] == "asr":
             return web.json_response({"text": phrase_text(audio), "language": request.get("language", "ru"),
                                       "timing": {"wall_ms": 1.0}})

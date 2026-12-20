@@ -750,16 +750,21 @@ class MusicCapabilities:
             return f"checking the audio tokenizer failed: {exc}"
 
     def describer_status(self) -> Dict[str, Any]:
-        """`{status, alias, reason}` of the describer (`describe.py`): `supported` when an audio alias is set up. It
-        is advice, so a same-style song runs without it, from what the person types."""
+        """`{status, alias, runs_on, reason}` of the describer (`describe.py`): `supported` when an audio alias is set
+        up or audio.cpp's Music Flamingo is chosen and here; `runs_on` says where it runs (`llama-server` or
+        `audio.cpp`, None when it does not). It is advice, so a same-style song runs without it, from what the person
+        types."""
         if self._describer_probe is None:
-            return {"status": UNSUPPORTED, "alias": None, "reason": "no describer is set up in this DPC"}
+            return {"status": UNSUPPORTED, "alias": None, "runs_on": None, "reason": "no describer is set up in this DPC"}
         try:
             st = dict(self._describer_probe())
         except Exception as exc:
-            return {"status": UNSUPPORTED, "alias": None, "reason": f"checking the describer failed: {exc}"}
+            return {"status": UNSUPPORTED, "alias": None, "runs_on": None,
+                    "reason": f"checking the describer failed: {exc}"}
+        runs_on = st.get("runs_on")
         return {"status": st.get("status") if st.get("status") in (SUPPORTED, UNSUPPORTED) else UNSUPPORTED,
-                "alias": st.get("alias"), "reason": str(st.get("reason") or "")}
+                "alias": st.get("alias"), "runs_on": runs_on if isinstance(runs_on, str) and runs_on else None,
+                "reason": str(st.get("reason") or "")}
 
     def song_engine_status(self, job_type: str, key: str, *, needs_audio: bool,
                            statuses: Optional[Mapping[str, EngineStatus]] = None,
@@ -789,7 +794,8 @@ class MusicCapabilities:
             if problem:
                 return {"status": UNSUPPORTED, "reason": f"yue2.cpp same style: {problem}; {SAME_STYLE_FALLBACK_WORDS}"}
             d = self.describer_status()
-            told = (f"; describer {d['alias']}" if d["status"] == SUPPORTED else
+            told = (f"; describer {d['alias']}" + (f" on {d['runs_on']}" if d["runs_on"] else "")
+                    if d["status"] == SUPPORTED else
                     f"; no describer ({d['reason']}): the style comes from what is typed")
             on_audiocpp = backbone in js.YUE2_AUDIOCPP_BACKBONES or (
                 backbone == js.YUE2_STOCK and self._same_style_on_audiocpp_problem(backbone) is None)

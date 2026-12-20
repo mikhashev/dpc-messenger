@@ -9,8 +9,9 @@ separation (`separate_vocals`) runs on it when the Mel-Band RoFormer package is 
 engine, ACE Music V1 Flash, when its package is (`ace_music_problem`), and YuE2 from text and from lyrics with
 an RS-FTW 4.6B backbone (`yue2_problem`, one package per backbone), and with the 3B backbone (`stock`) when its
 package is here and the job needs nothing yue2.cpp alone has yet (`runner.yue2_on_audiocpp`: from text, from lyrics, a
-cover with SheetSage2's package, same style with the YuE2 audio tokenizer's, `audio_tokenizer_problem`); later slices
-move the adapters and speech to text here.
+cover with SheetSage2's package, same style with the YuE2 audio tokenizer's, `audio_tokenizer_problem`), and the describer, Music
+Flamingo 2601, when `[music] describe_alias` is `audiocpp` (`music_flamingo_problem`); later slices move the adapters and
+speech to text here.
 
 **What is shared.** The child, its log file, the process registry, the stop (CTRL_BREAK_EVENT on
 Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` and the card lease are
@@ -351,6 +352,32 @@ WHISPER_PRECISIONS: Dict[str, PackagePrecision] = {
 WHISPER_PACKAGE = WHISPER_PRECISIONS[WHISPER_PRECISION].package
 WHISPER_LICENCE = "mit"
 
+# Music Flamingo 2601 Q8_0 (audio.cpp family `audio_flamingo`, task `asr`, offline: docs/models/audio_flamingo.md,
+# model_specs/audio_flamingo.json, package `music_flamingo_2601_q8_0`), the describer's audio model when `[music]
+# describe_alias` is `audiocpp` (`music/describe.py`, `MusicCommandsMixin._music_describe_on_audiocpp`). A run takes a
+# 16 kHz mono WAV and `options.instruct` (the question) and answers `text`; its audio limit is 20 minutes
+# (`processor_config.json` `max_audio_len` 1200, enforced at src/models/audio_flamingo/frontend.cpp:47). audio.cpp
+# publishes this checkpoint at Q8_0 only, so no `[music]` key chooses a precision. `MUSIC_FLAMINGO_PACKAGE_KEY` is the
+# package's word for `precisions_of`, `package_name` and the fetcher (the family audio.cpp is told is `audio_flamingo`,
+# which Audio Flamingo 3 and Next share). VRAM: nobody has measured it here, so it is None and the dialog says
+# "unmeasured" (the file is 8.67 GiB; the weights alone are about that, plus the audio context). Licence: the NVIDIA
+# OneWay Noncommercial License, non-commercial research use only (audio.cpp docs/model_licenses.md, the
+# `audio_flamingo` row; the model card), which the consent dialog says.
+MUSIC_FLAMINGO_PACKAGE_KEY = "music_flamingo_2601"
+MUSIC_FLAMINGO_MODEL_ID = "music_flamingo_2601"
+MUSIC_FLAMINGO_FAMILY = "audio_flamingo"
+MUSIC_FLAMINGO_TASK = "asr"
+MUSIC_FLAMINGO_NAME = "Music Flamingo 2601"
+MUSIC_FLAMINGO_INPUT_RATE = 16000
+MUSIC_FLAMINGO_MAX_AUDIO_S = 1200.0
+MUSIC_FLAMINGO_PRECISION = "q8_0"
+MUSIC_FLAMINGO_PRECISIONS: Dict[str, PackagePrecision] = {
+    MUSIC_FLAMINGO_PRECISION: PackagePrecision(
+        MUSIC_FLAMINGO_PRECISION, Path("Audio-Flamingo-GGUF") / "music-flamingo-2601-q8_0.gguf"),   # VRAM unmeasured
+}
+MUSIC_FLAMINGO_PACKAGE = MUSIC_FLAMINGO_PRECISIONS[MUSIC_FLAMINGO_PRECISION].package
+MUSIC_FLAMINGO_LICENCE = "nvidia-oneway-noncommercial"
+
 # YuE2 on audio.cpp (audio.cpp docs/models/yue2.md: family `yue2`, task `gen`, lyrics and a style in, 48 kHz stereo
 # out, the ABC score and, with `export_semantic`, the semantic codes as artifacts). This slice runs the RS-FTW 4.6B
 # backbones (goldhub's finetunes of YuE2 3B with 38 layers instead of 28), each one GGUF file that holds the
@@ -468,6 +495,8 @@ def precisions_of(family: str, backbone: Optional[str] = None) -> Dict[str, Pack
         return WHISPER_PRECISIONS
     if family == YUE2_AUDIO_TOKENIZER_FAMILY:
         return YUE2_AUDIO_TOKENIZER_PRECISIONS
+    if family == MUSIC_FLAMINGO_PACKAGE_KEY:
+        return MUSIC_FLAMINGO_PRECISIONS
     if family == YUE2_FAMILY and backbone in YUE2_PRECISIONS:
         return YUE2_PRECISIONS[str(backbone)]
     raise KeyError(f"{family} {backbone or ''}".strip())
@@ -493,6 +522,8 @@ def package_name(family: str, backbone: Optional[str] = None) -> str:
         return WHISPER_NAME
     if family == YUE2_AUDIO_TOKENIZER_FAMILY:
         return YUE2_AUDIO_TOKENIZER_NAME
+    if family == MUSIC_FLAMINGO_PACKAGE_KEY:
+        return MUSIC_FLAMINGO_NAME
     return YUE2_NAMES[str(backbone)]
 
 
@@ -716,7 +747,8 @@ class AudioCppServer(SupervisedEngine):
                    (self.qwen3_asr_registration(), self.qwen3_asr_precision()),
                    (self.gigaam_asr_registration(), self.gigaam_asr_precision()),
                    (self.gigaam_vad_registration(), GIGAAM_VAD_PRECISIONS[GIGAAM_VAD_PRECISION]),
-                   (self.rosvot_registration(), ROSVOT_PRECISIONS[ROSVOT_PRECISION])]
+                   (self.rosvot_registration(), ROSVOT_PRECISIONS[ROSVOT_PRECISION]),
+                   (self.music_flamingo_registration(), MUSIC_FLAMINGO_PRECISIONS[MUSIC_FLAMINGO_PRECISION])]
         for backbone in YUE2_PRECISIONS:
             chosen = self.yue2_precision(backbone)
             if chosen is not None:
@@ -991,6 +1023,17 @@ class AudioCppServer(SupervisedEngine):
         """ROSVOT's registration: its one package."""
         return ModelRegistration(ROSVOT_MODEL_ID, self.package_path(ROSVOT_PACKAGE), ROSVOT_FAMILY, ROSVOT_TASK)
 
+    def music_flamingo_registration(self) -> ModelRegistration:
+        """Music Flamingo 2601's registration: its one package, family `audio_flamingo`, task `asr`."""
+        return ModelRegistration(MUSIC_FLAMINGO_MODEL_ID, self.package_path(MUSIC_FLAMINGO_PACKAGE),
+                                 MUSIC_FLAMINGO_FAMILY, MUSIC_FLAMINGO_TASK)
+
+    def music_flamingo_problem(self) -> Optional[str]:
+        """Why Music Flamingo 2601 cannot run on audio.cpp here, without paths, or None when it can: the server binary
+        and the package are both here. `[music] describe_alias audiocpp` asks it (the capability report too)."""
+        return self._package_problem(lambda: MUSIC_FLAMINGO_PRECISIONS[MUSIC_FLAMINGO_PRECISION],
+                                     MUSIC_FLAMINGO_NAME)
+
     def whisper_registration(self) -> ModelRegistration:
         """Whisper large-v3-turbo's registration: its one package, family `crisperwhisper`, task `asr`."""
         return ModelRegistration(WHISPER_MODEL_ID, self.package_path(WHISPER_PACKAGE), WHISPER_FAMILY, WHISPER_TASK)
@@ -1129,11 +1172,13 @@ class AudioCppServer(SupervisedEngine):
             return WHISPER_PRECISIONS[WHISPER_PRECISION]
         if family == YUE2_AUDIO_TOKENIZER_FAMILY:
             return YUE2_AUDIO_TOKENIZER_PRECISIONS[YUE2_AUDIO_TOKENIZER_PRECISION]
+        if family == MUSIC_FLAMINGO_PACKAGE_KEY:
+            return MUSIC_FLAMINGO_PRECISIONS[MUSIC_FLAMINGO_PRECISION]
         return self.yue2_precision(str(backbone))
 
     def package_install_info(self, family: str, backbone: Optional[str] = None) -> Dict[str, Any]:
         """`{binary_present, model_files_present, download_name}` for one package (`mel_band_roformer`, `ace_music`,
-        `sheetsage2`, `qwen3_asr`, `gigaam_asr`, `gigaam_vad`, `rosvot`, or `yue2` with its `backbone`): what the Create panel's install line and the engine settings' Download
+        `sheetsage2`, `qwen3_asr`, `gigaam_asr`, `gigaam_vad`, `rosvot`, `whisper_large_v3_turbo`, `music_flamingo_2601`, or `yue2` with its `backbone`): what the Create panel's install line and the engine settings' Download
         button read."""
         from ..managers import music_model_fetcher as mmf   # the fetcher reads this module's catalogue
         models = mmf.for_package(family, backbone)
@@ -1163,7 +1208,8 @@ class AudioCppServer(SupervisedEngine):
                 (GIGAAM_VAD_FAMILY, None, None, GIGAAM_VAD_PRECISION),
                 (ROSVOT_FAMILY, None, None, ROSVOT_PRECISION),
                 (WHISPER_PACKAGE_KEY, None, None, WHISPER_PRECISION),
-                (YUE2_AUDIO_TOKENIZER_FAMILY, None, None, YUE2_AUDIO_TOKENIZER_PRECISION)]
+                (YUE2_AUDIO_TOKENIZER_FAMILY, None, None, YUE2_AUDIO_TOKENIZER_PRECISION),
+                (MUSIC_FLAMINGO_PACKAGE_KEY, None, None, MUSIC_FLAMINGO_PRECISION)]
         rows += [(YUE2_FAMILY, backbone, YUE2_PRECISION_SETTING, word) for backbone in YUE2_PRECISIONS]
         folder = {"models_dir": str(self._settings_now().models_dir)}
         for family, backbone, setting, chosen in rows:

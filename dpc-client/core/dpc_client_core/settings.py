@@ -778,7 +778,7 @@ class Settings:
             'audiocpp_yue2_precision': 'q8_0',  # The precision of the YuE2 packages audio.cpp makes songs with (backbones rs-ftw-4.6b-v2 and rs-ftw-4.6b): q8_0 (5.60 GB, peak VRAM 6.3 GiB for 60 s with v2) or bf16 (9.54 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
             'agent_queue_max': '2',  # An agent's music jobs queued or running at once, read at every propose
             'turn_jobs_max': '1',  # An agent's music jobs per turn, read at every propose
-            'describe_alias': 'auto',  # The provider that describes a same-style song's source (auto = music_flamingo when loaded; none = off)
+            'describe_alias': 'auto',  # The provider that describes a same-style song's source (auto = music_flamingo when loaded; none = off; audiocpp = Music Flamingo 2601 on audio.cpp, when its server and package are here)
             'export_dir': '',  # The MP3/Opus export root. Empty = <DPC home>/exports/music; an absolute path, never a filesystem root
             'vocal_separator_python': '',  # The Python executable inside the isolated vocal-separator venv. Empty = <DPC home>/engines/vocal-separator/.venv/(Scripts/python.exe|bin/python)
             'vocal_separator_models_dir': '',  # The Mel-Band RoFormer checkpoint folder. Empty = <DPC home>/models/music/vocal-separator
@@ -2246,7 +2246,7 @@ class Settings:
                 values[key] = str(given)
         if describe_alias is not None:
             if not isinstance(describe_alias, str) or not describe_alias.strip():
-                raise ValueError("music.describe_alias must be 'auto', 'none', or a provider alias.")
+                raise ValueError("music.describe_alias must be 'auto', 'none', 'audiocpp', or a provider alias.")
             values['describe_alias'] = describe_alias.strip()
         for key, given in (('auto_align_lyrics', auto_align_lyrics), ('lrclib_enabled', lrclib_enabled),
                            ('stream_ranges_linux', stream_ranges_linux)):

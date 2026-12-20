@@ -1,0 +1,404 @@
+"""The describer on audio.cpp (ADR-058; card THE-MUSIC-DESCRIBER-RUNS-ON-A-SEPARATE-LLAMA-SERVER-WHERE-AUDIO-CPP-RUNS-
+MUSIC-FLAMINGO-2601): `[music] describe_alias audiocpp` runs Describe source and same style on Music Flamingo 2601, the
+audio.cpp package `music_flamingo_2601`, through `POST /v1/tasks/run` with a 16 kHz mono WAV and `options.instruct` and
+`options.max_tokens` (src/models/audio_flamingo/session.cpp); the answer is `text` only. Every other value keeps the
+llama-server alias as it was; audio.cpp is never a silent fallback and the alias is never one for a missing package.
+
+The server is `_fake_audiocpp_server.py`, a real child process answering as Music Flamingo does; ffmpeg is a recorded
+stand-in; no model is read.
+"""
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from dpc_client_core.music import audiocpp as ac
+from dpc_client_core.music import describe
+from dpc_client_core.music.commands import MusicCommandsMixin
+from dpc_client_core.music.engines import MusicEngines
+from dpc_client_core.music.identity import MediaTools
+from tests._fake_audiocpp_server import wav16, wav_frames
+from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_when_it_lets_go_of_the_card import (
+    a_package, fake_env, install_binary, make_engine, pin_stand_in,
+)
+
+FLAMINGO = (ac.MUSIC_FLAMINGO_PACKAGE, ac.MUSIC_FLAMINGO_PACKAGE_KEY, ac.MUSIC_FLAMINGO_PRECISION)
+HASH = "md5:" + "d" * 32
+TRACK = "trk_0123456789abcdef"
+ANSWER = {"genre": "folk", "tags": ["acoustic", "ballad"], "instruments": ["guitar", "voice"], "vocals": "female",
+          "bpm": 92, "key": "A minor", "time_signature": "4/4", "mood": "calm",
+          "style": "folk ballad, acoustic guitar, female vocals, calm, 92 BPM"}
+
+
+# -- the request, as the C++ code reads it ----------------------------------------------------------------------
+
+
+def test_a_request_is_the_instruction_and_the_ceiling_as_options_and_decodes_greedily():
+    assert describe.audiocpp_request("Describe it.", max_tokens=512) == {
+        "options": {"instruct": "Describe it.", "max_tokens": 512}}
+    # a temperature of 0 is the greedy default (`do_sample` false): nothing about sampling is sent
+    assert "do_sample" not in describe.audiocpp_request("Q", max_tokens=8, temperature=0.0)["options"]
+    # the neighbour: above 0 it samples at that temperature
+    sampled = describe.audiocpp_request("Q", max_tokens=8, temperature=0.7)["options"]
+    assert sampled["do_sample"] is True and sampled["temperature"] == 0.7
+    assert describe.audiocpp_request("Q", max_tokens=512.0)["options"]["max_tokens"] == 512        # a whole number
+
+
+def test_the_earlier_turn_is_written_into_the_instruction_and_the_schema_into_words():
+    earlier = {"prompt": describe.describe_free_prompt(), "answer": "  A slow ballad.  "}
+    text = describe.audiocpp_instruction("Give the JSON.", response_format=describe.describe_response_format(),
+                                         earlier_turn=earlier)
+    assert "A slow ballad." in text and describe.describe_free_prompt() in text and "Give the JSON." in text
+    assert text.index("A slow ballad.") < text.index("Give the JSON.")           # the earlier turn comes first
+    assert text.endswith("no text before or after it.") and "JSON object only" in text
+    # the neighbours: no response format, no JSON words; a blank earlier answer is no earlier turn
+    assert "JSON object only" not in describe.audiocpp_instruction("Give it.", earlier_turn=earlier)
+    for blank in ("", "   \n"):
+        assert describe.audiocpp_instruction("Give it.", earlier_turn={"prompt": "p", "answer": blank}) == "Give it."
+
+
+def test_the_whole_audio_limit_is_the_models_twenty_minutes_and_a_longer_source_is_heard_in_windows():
+    assert ac.MUSIC_FLAMINGO_MAX_AUDIO_S == 1200.0
+    assert describe.AUDIOCPP_CONTEXT == 1200 * describe.AUDIO_TOKENS_PER_S + describe.PROMPT_RESERVE_TOKENS \
+        + describe.DESCRIBE_FREE_MAX_TOKENS + describe.DESCRIBE_MAX_TOKENS
+    assert describe.AUDIOCPP_CONTEXT < 32768                                     # the checkpoint's positions
+    assert describe.plan_windows(1200.0, describe.AUDIOCPP_CONTEXT) == [(0.0, 1200.0)]
+    assert describe.plan_windows(600.0, describe.AUDIOCPP_CONTEXT) == [(0.0, 600.0)]
+    longer = describe.plan_windows(1200.5, describe.AUDIOCPP_CONTEXT)
+    assert len(longer) == 3 and all(end - start <= describe.WINDOW_S for start, end in longer)
+
+
+@pytest.mark.asyncio
+async def test_the_adapter_answers_the_text_notes_the_time_and_refuses_an_answer_without_text():
+    seen = []
+
+    async def ask(wav, request):
+        seen.append((wav, request))
+        return {"text": "hello", "timing": {"wall_ms": 2500.0}}
+    model = describe.AudioCppDescriber(ask)
+    assert model.supports_audio() is True and model.server_window() == describe.AUDIOCPP_CONTEXT
+    assert await model.generate_with_audio("Q", Path("a.wav"), max_tokens=64) == "hello"
+    assert model.get_last_usage() == {"elapsed_s": 2.5} and seen[0][1]["options"]["max_tokens"] == 64
+
+    async def no_timing(_wav, _request):
+        return {"text": ""}
+    quiet = describe.AudioCppDescriber(no_timing)
+    assert await quiet.generate_with_audio("Q", Path("a.wav")) == "" and quiet.get_last_usage() == {}
+
+    async def no_text(_wav, _request):
+        return {"timing": {"wall_ms": 1.0}}
+    with pytest.raises(ValueError, match="no text"):
+        await describe.AudioCppDescriber(no_text).generate_with_audio("Q", Path("a.wav"))
+
+
+# -- the service ----------------------------------------------------------------------------------------------
+
+
+class _Settings:
+    def __init__(self, home, values):
+        self.dpc_home_dir = home
+        self.values = values
+
+    def get(self, section, key, fallback=None):
+        if section != "music":
+            return fallback
+        return "0.05" if key == "poll_interval_s" else self.values.get(key, fallback)
+
+
+class _Library:
+    def __init__(self, path, entry):
+        self.path, self.entry = path, entry
+
+    def get_entry(self, tid):
+        return self.entry
+
+    def get_track_path(self, tid):
+        return self.path
+
+
+class _Llama:
+    """A llama-server alias as the describer reads it; it only counts its asks."""
+
+    def __init__(self):
+        self.calls = []
+
+    def supports_audio(self):
+        return True
+
+    def server_window(self):
+        return 16384
+
+    def get_last_usage(self):
+        return {}
+
+    async def generate_with_audio(self, prompt, audio, **kwargs):
+        self.calls.append(prompt)
+        return json.dumps(ANSWER) if kwargs.get("response_format") else "a free description"
+
+
+class _Service(MusicCommandsMixin):
+    def __init__(self, home, values, providers, library, engine):
+        self.settings = _Settings(home, values)
+        self.llm_manager = type("M", (), {"providers": providers})()
+        self._lib = library
+        self._music_engines_instance = MusicEngines({ac.KEY: engine}, default=ac.KEY)
+
+    async def _music(self):
+        return self._lib
+
+
+class _Ffmpeg:
+    """ffmpeg's stand-in: a WAV at the `-ar` and `-ac` it was given and the length of its input when that is a WAV."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, cmd, *, timeout):
+        self.calls.append(list(cmd))
+        source, dest = Path(cmd[cmd.index("-i") + 1]), Path(cmd[-1])
+        rate, channels = int(cmd[cmd.index("-ar") + 1]), int(cmd[cmd.index("-ac") + 1])
+        frames = wav_frames(source) or rate
+        dest.write_bytes(wav16(n=frames, rate=rate, channels=channels, sample=3))
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+
+def _a_decoder(decoded):
+    """`describe.ffmpeg_window_decoder`'s stand-in: a 16 kHz mono WAV as long as the window, one second of it per
+    audio second, so the fake server can tell a window from the whole."""
+    def decode(src, dest, start, length):
+        decoded.append((start, length))
+        seconds = 2.0 if length is None else length
+        Path(dest).write_bytes(wav16(n=int(16000 * seconds), rate=16000, channels=1, sample=5))
+    return decode
+
+
+def _setup(tmp_path, monkeypatch, *, values=None, modes="", packages=(FLAMINGO,), binary=True, pin=True,
+           providers=None, duration=237.4):
+    home = tmp_path / "dpc"
+    record = tmp_path / "record"
+    fake_env(monkeypatch, record, modes)
+    ffmpeg = _Ffmpeg()
+    monkeypatch.setattr(ac.MediaTools, "discover", staticmethod(lambda: MediaTools(ffmpeg="ffmpeg", runner=ffmpeg)))
+    decoded = []
+    monkeypatch.setattr(describe, "ffmpeg_window_decoder", lambda *a, **k: _a_decoder(decoded))
+    if binary:
+        install_binary(home)
+    for package, family, precision in packages:
+        path = a_package(home, package, data=f"stand-in {family}".encode())
+        if pin:
+            pin_stand_in(monkeypatch, path, family, precision)
+    engine = make_engine(home)
+    src = tmp_path / "Two Strings.wav"
+    src.write_bytes(wav16(n=1600))
+    entry = {"id": TRACK, "content_hash": HASH, "duration_s": duration, "title": "Two Strings"}
+    service = _Service(home, {"describe_alias": "audiocpp", **(values or {})}, providers or {}, _Library(src, entry),
+                       engine)
+    return service, engine, record, ffmpeg, decoded
+
+
+def _runs(record: Path):
+    return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(record.glob("[0-9][0-9][0-9]-tasks-run.json"))]
+
+
+def _starts(record: Path):
+    log = record / "starts.jsonl"
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.is_file() else []
+
+
+# -- audiocpp chosen and here ---------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_describe_on_audio_cpp_asks_twice_on_one_start_and_the_answer_is_the_schemas(tmp_path, monkeypatch):
+    service, engine, record, ffmpeg, decoded = _setup(tmp_path, monkeypatch)
+    try:
+        assert service._music_describe_alias()[0] == "audiocpp"
+        status = service._music_describer_status()
+        assert status["status"] == "supported" and status["alias"] == "audiocpp" and status["runs_on"] == "audio.cpp"
+        assert "Music Flamingo 2601 on audio.cpp" in status["reason"]
+        out = await service.describe_music_track(track_id=TRACK)
+        assert out["status"] == "ok", out
+        assert out["suggestion"]["caption"] == ANSWER["style"]
+        assert out["suggestion"]["keep"]["bpm"] == 92 and out["suggestion"]["keep"]["vocals"] == "vocals"
+        doc = out["description"]
+        assert doc["alias"] == "audiocpp" and doc["model"] == "music-flamingo-2601-q8_0"
+        assert doc["whole"] is True and doc["answer"] == ANSWER and doc["cached"] is False
+        assert doc["usage"][0]["free"] == {"elapsed_s": 0.001} and doc["usage"][0]["json"] == {"elapsed_s": 0.001}
+
+        free, asked = _runs(record)
+        for body in (free, asked):
+            assert body["model"] == "music_flamingo_2601"
+            assert body["_input_wav"] == {"rate": 16000, "channels": 1}      # the model's own rate, mono
+            assert body["request"].keys() == {"audio", "options"}
+            assert body["request"]["options"].keys() == {"instruct", "max_tokens"}        # greedy: nothing sampled
+        assert free["request"]["options"]["instruct"] == describe.describe_free_prompt()
+        assert free["request"]["options"]["max_tokens"] == describe.DESCRIBE_FREE_MAX_TOKENS
+        instruct = asked["request"]["options"]["instruct"]
+        assert "FREE-DESCRIPTION" in instruct                                # the free answer, written into the second ask
+        assert describe.describe_prompt(None) in instruct and "JSON object only" in instruct
+        assert asked["request"]["options"]["max_tokens"] == describe.DESCRIBE_MAX_TOKENS
+        assert Path(free["request"]["audio"]) != Path(asked["request"]["audio"])   # each run has its own input, removed after
+        # one start, with the package registered lazily under its own id and nothing else asked of the server
+        [start] = _starts(record)
+        models = {m["id"]: m for m in start["config"]["models"]}
+        assert models["music_flamingo_2601"]["family"] == "audio_flamingo" and models["music_flamingo_2601"]["task"] == "asr"
+        assert decoded == [(None, None)]                                      # the whole source, once
+        assert not list((tmp_path / "dpc" / "temp" / "audio-cpp").glob(ac.INPUT_GLOB))
+        # the answer is kept by the audio hash: the second describe asks nothing
+        again = await service.describe_music_track(track_id=TRACK)
+        assert again["description"]["cached"] is True and len(_runs(record)) == 2
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_code_fence_around_the_json_is_stripped_and_prose_is_a_failed_description(tmp_path, monkeypatch):
+    # the neighbour inputs of the answer: fenced JSON parses, a sentence does not and says why
+    service, engine, record, *_ = _setup(tmp_path, monkeypatch, modes="flamingo_fenced")
+    try:
+        out = await service.describe_music_track(track_id=TRACK)
+        assert out["status"] == "ok" and out["description"]["answer"] == ANSWER
+    finally:
+        await engine.shutdown()
+    service, engine, record, *_ = _setup(tmp_path / "prose", monkeypatch, modes="flamingo_prose")
+    try:
+        out = await service.describe_music_track(track_id=TRACK)
+        assert out["status"] == "error" and out["code"] == "failed" and "does not parse" in out["message"]
+        assert not list((tmp_path / "prose" / "dpc" / "music" / "describe").glob("*.json"))    # nothing kept
+        record = await service._music_describe_for_job(Path(service._lib.path), HASH, 237.4, tmp_path / "w")
+        assert record["status"] == "failed" and record["alias"] == "audiocpp"
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_blank_free_answer_asks_the_json_alone_and_the_description_is_not_kept(tmp_path, monkeypatch):
+    service, engine, record, *_ = _setup(tmp_path, monkeypatch, modes="flamingo_blank_free")
+    try:
+        out = await service.describe_music_track(track_id=TRACK)
+        assert out["status"] == "ok" and out["description"]["free_answer_blank"] is True
+        free, asked = _runs(record)
+        assert "FREE-DESCRIPTION" not in asked["request"]["options"]["instruct"]     # no earlier turn to write in
+        assert not list((tmp_path / "dpc" / "music" / "describe").glob("*.json"))
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_source_longer_than_twenty_minutes_is_heard_in_windows_and_one_of_twenty_is_heard_whole(tmp_path, monkeypatch):
+    service, engine, record, ffmpeg, decoded = _setup(tmp_path, monkeypatch, duration=1300.0)
+    try:
+        out = await service.describe_music_track(track_id=TRACK)
+        assert out["status"] == "ok" and out["description"]["whole"] is False
+        assert [(s, l) for s, l in decoded] == [(0.0, 120.0), (590.0, 120.0), (1180.0, 120.0)]
+        assert len(_runs(record)) == 6 and len(_starts(record)) == 1           # both turns in each window, one start
+    finally:
+        await engine.shutdown()
+    whole, engine, record, ffmpeg, decoded = _setup(tmp_path / "whole", monkeypatch, duration=1200.0)
+    try:
+        out = await whole.describe_music_track(track_id=TRACK)
+        assert out["description"]["whole"] is True and decoded == [(None, None)] and len(_runs(record)) == 2
+    finally:
+        await engine.shutdown()
+
+
+# -- audiocpp chosen and not here: said, never another engine --------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_without_the_package_the_describer_is_off_and_says_what_is_missing_even_with_a_llama_alias(tmp_path, monkeypatch):
+    llama = _Llama()
+    service, engine, record, *_ = _setup(tmp_path, monkeypatch, packages=(), providers={"music_flamingo": llama})
+    try:
+        alias, why = service._music_describe_alias()
+        assert alias is None and "no Music Flamingo 2601 package" in why and "audio.cpp" in why
+        assert str(tmp_path) not in why                                       # no path
+        status = service._music_describer_status()
+        assert status["status"] == "unsupported" and status["alias"] is None and status["runs_on"] is None
+        out = await service.describe_music_track(track_id=TRACK)
+        assert out["status"] == "error" and out["code"] == "no_describer" and "Music Flamingo 2601" in out["message"]
+        assert llama.calls == []                                              # never the alias behind the person's back
+        job = await service._music_describe_for_job(Path(service._lib.path), HASH, 237.4, tmp_path / "w")
+        assert job["status"] == "skipped" and "Music Flamingo 2601" in job["reason"]
+        assert not record.exists() or _runs(record) == []
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_without_the_server_binary_it_is_off_and_the_reason_is_the_servers(tmp_path, monkeypatch):
+    service, engine, record, *_ = _setup(tmp_path, monkeypatch, binary=False)
+    try:
+        alias, why = service._music_describe_alias()
+        assert alias is None and "audio.cpp is not installed" in why
+        out = await service.describe_music_track(track_id=TRACK)
+        assert out["code"] == "no_describer"
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_package_that_is_not_the_pinned_file_is_refused_at_the_run_with_the_file_to_delete(tmp_path, monkeypatch):
+    service, engine, record, *_ = _setup(tmp_path, monkeypatch, pin=False)
+    try:
+        # present by name and routed to (the status only looks), refused at the run when its hash is not the pin's
+        assert service._music_describer_status()["status"] == "supported"
+        out = await service.describe_music_track(track_id=TRACK)
+        assert out["status"] == "error" and out["code"] == "no_describer"
+        assert "differs from the one DPC pins" in out["message"] and "music-flamingo-2601-q8_0.gguf" in out["message"]
+        assert not record.exists() or _runs(record) == []
+    finally:
+        await engine.shutdown()
+
+
+# -- the other values keep the alias ----------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("word", ["auto", "music_flamingo"])
+async def test_auto_and_an_alias_keep_the_llama_server_alias_even_when_audio_cpp_is_ready(tmp_path, monkeypatch, word):
+    llama = _Llama()
+    service, engine, record, *_ = _setup(tmp_path, monkeypatch, values={"describe_alias": word},
+                                         providers={"music_flamingo": llama})
+    try:
+        assert engine.music_flamingo_problem() is None                       # audio.cpp is ready, and not chosen
+        status = service._music_describer_status()
+        assert status["alias"] == "music_flamingo" and status["runs_on"] == "llama-server"
+        out = await service.describe_music_track(track_id=TRACK)
+        assert out["status"] == "ok" and out["description"]["alias"] == "music_flamingo"
+        assert len(llama.calls) == 2 and not record.exists()                 # audio.cpp was never started
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_the_word_is_read_in_any_case_and_none_turns_the_describer_off(tmp_path, monkeypatch):
+    service, engine, record, *_ = _setup(tmp_path, monkeypatch, values={"describe_alias": " AudioCpp "})
+    try:
+        assert service._music_describe_alias()[0] == "audiocpp"
+        off = _Service(tmp_path / "dpc", {"describe_alias": "none"}, {}, service._lib, engine)
+        assert off._music_describe_alias()[0] is None and "turned off" in off._music_describe_alias()[1]
+    finally:
+        await engine.shutdown()
+
+
+def test_the_settings_form_accepts_audiocpp_and_still_refuses_a_ghost():
+    host = _Service(Path("C:/Users/<user>/dpc"), {}, {"music_flamingo": object()}, None, None)
+    host._music_settings_check_describe_alias({"describe_alias": "audiocpp"})
+    host._music_settings_check_describe_alias({"describe_alias": "AUDIOCPP"})
+    host._music_settings_check_describe_alias({"describe_alias": "music_flamingo"})
+    with pytest.raises(Exception, match="auto, none or audiocpp"):
+        host._music_settings_check_describe_alias({"describe_alias": "ghost"})
+
+
+def test_a_report_without_a_where_it_runs_says_none_and_a_llama_alias_says_llama_server():
+    from dpc_client_core.music.capabilities import MusicCapabilities
+    caps = MusicCapabilities.__new__(MusicCapabilities)
+    caps._describer_probe = lambda: {"status": "supported", "alias": "music_flamingo", "reason": "x"}
+    assert caps.describer_status() == {"status": "supported", "alias": "music_flamingo", "runs_on": None, "reason": "x"}
+    caps._describer_probe = lambda: {"status": "supported", "alias": "audiocpp", "runs_on": "audio.cpp", "reason": "y"}
+    assert caps.describer_status()["runs_on"] == "audio.cpp"
+    caps._describer_probe = lambda: {"status": "supported", "alias": "a", "runs_on": 7, "reason": "z"}
+    assert caps.describer_status()["runs_on"] is None                       # only a word counts

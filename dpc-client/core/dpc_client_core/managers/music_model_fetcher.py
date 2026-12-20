@@ -8,6 +8,7 @@ runs (ADR-058): `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`
 `audiocpp-qwen3-asr-models`, `audiocpp-gigaam-asr-models`, `audiocpp-gigaam-vad-models`, `audiocpp-rosvot-models`,
 `audiocpp-whisper-large-v3-turbo-models`, `audiocpp-yue2-audio-tokenizer-models` (the tokenizer head and the MERT
 file it reads, `AudioCppPackageSet.COMPANIONS`, for a same-style song on audio.cpp),
+`audiocpp-music-flamingo-2601-models`,
 `audiocpp-yue2-rs-ftw-4.6b-v2-models`, `audiocpp-yue2-rs-ftw-4.6b-models` and `audiocpp-yue2-stock-models`
 (the YuE2 3B main GGUF with its VAE and sidecars, `AudioCppPackageSet.COMPANIONS`). Each file is
 pinned by its repository, the revision commit, its sha256 and its size, all read from the
@@ -360,6 +361,22 @@ YUE2_AUDIO_TOKENIZER_COMPANION_FILES: Tuple[PinnedFile, ...] = (
                "YuE2-Audio-Tokenizer-GGUF/MERT-v2-FullSong-Q8_0.gguf", 902283712,
                "35a6032ec7e8123c02becdefc7bfe10a3adb33faa8a1951dc0af864b4494b8ef", "mert"),
 )
+
+# Music Flamingo 2601 Q8_0 (audio.cpp family `audio_flamingo`, task `asr`: docs/models/audio_flamingo.md, model_specs/
+# audio_flamingo.json package `music_flamingo_2601_q8_0`), read 2026-12-20 from the Hugging Face API (the repository's
+# head commit and the tree of that commit; the sha256 is the file's LFS oid). One self-contained GGUF: weights,
+# tokenizer, configuration and audio.cpp's model spec. audio.cpp publishes this checkpoint at Q8_0 only. The folder is
+# the spec's `target_directory`. The weights are NVIDIA's (nvidia/music-flamingo-2601-hf, read at the revision the GGUF
+# repository's card names), under the NVIDIA OneWay Noncommercial License.
+MUSIC_FLAMINGO_REPO = "audio-cpp/Audio-Flamingo-GGUF"
+MUSIC_FLAMINGO_REVISION = "66729357574c7bbe27667620ce23dc17b0397035"
+MUSIC_FLAMINGO_CARD_REPO = "nvidia/music-flamingo-2601-hf"
+MUSIC_FLAMINGO_CARD_REVISION = "6b5be086d52f65a1e204cb0faf70bf54e2741ecd"
+MUSIC_FLAMINGO_2601_FILES: Dict[str, PinnedFile] = {
+    "q8_0": PinnedFile(MUSIC_FLAMINGO_REPO, MUSIC_FLAMINGO_REVISION, "music-flamingo-2601-q8_0.gguf",
+                       "Audio-Flamingo-GGUF/music-flamingo-2601-q8_0.gguf", 9312778080,
+                       "a0ed853b8dee8c932d17976f345a3161a887042e4b246f3a542d6bb86c5e2e34", "q8_0"),
+}
 
 YUE2_RS_FTW_V2_FILES: Dict[str, PinnedFile] = {
     "q8_0": PinnedFile(YUE2_GGUF_REPO, YUE2_GGUF_REVISION, "rs-ftw-4.6b-v2/yue2-rs-ftw-4.6b-v2-q8_0.gguf",
@@ -1001,6 +1018,25 @@ AUDIOCPP_YUE2_AUDIO_TOKENIZER_MODELS = AudioCppPackageSet(
                       "m-a-p/MERT-v2-FullSong, in yue2.cpp's GGUF conversion)")},
 )
 
+AUDIOCPP_MUSIC_FLAMINGO_2601_MODELS = AudioCppPackageSet(
+    engine="music_flamingo_2601",
+    family="music_flamingo_2601",
+    setting="",
+    default_precision="q8_0",
+    precisions=MUSIC_FLAMINGO_2601_FILES,
+    download_name="audiocpp-music-flamingo-2601-models",
+    purpose=("Describing a track's style, instruments, tempo and mood with Music Flamingo 2601 on audio.cpp, for Describe "
+             "source and same style"),
+    consequence=("Describe source and same style keep describing with the llama-server alias, where one is set up, "
+                 "until its package is downloaded."),
+    licence={"key": "nvidia-oneway-noncommercial",
+             "url": (f"https://huggingface.co/{MUSIC_FLAMINGO_CARD_REPO}/blob/{MUSIC_FLAMINGO_CARD_REVISION}/"
+                     "README.md"),
+             "note": ("NVIDIA OneWay Noncommercial License (the original weights, nvidia/music-flamingo-2601-hf): "
+                      "non-commercial research use only; the model card adds that parts of its dataset generation "
+                      "are subject to the Qwen Research License and OpenAI's Terms of Use")},
+)
+
 AUDIOCPP_YUE2_RS_FTW_V2_MODELS = AudioCppPackageSet(
     engine="yue2-rs-ftw-4.6b-v2",
     family="yue2",
@@ -1060,6 +1096,7 @@ SETS: Dict[str, MusicModelSet] = {
     "rosvot": AUDIOCPP_ROSVOT_MODELS,
     "whisper_large_v3_turbo": AUDIOCPP_WHISPER_LARGE_V3_TURBO_MODELS,
     "yue2_audio_tokenizer": AUDIOCPP_YUE2_AUDIO_TOKENIZER_MODELS,
+    "music_flamingo_2601": AUDIOCPP_MUSIC_FLAMINGO_2601_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
     "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,
@@ -1076,6 +1113,7 @@ AUDIOCPP_PACKAGE_SETS: Dict[str, AudioCppPackageSet] = {
     "rosvot": AUDIOCPP_ROSVOT_MODELS,
     "whisper_large_v3_turbo": AUDIOCPP_WHISPER_LARGE_V3_TURBO_MODELS,
     "yue2_audio_tokenizer": AUDIOCPP_YUE2_AUDIO_TOKENIZER_MODELS,
+    "music_flamingo_2601": AUDIOCPP_MUSIC_FLAMINGO_2601_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
     "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,

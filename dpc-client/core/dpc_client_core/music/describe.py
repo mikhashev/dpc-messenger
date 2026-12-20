@@ -12,6 +12,15 @@ is empty, and each Keep box checked with no value (`params.keep_from_source`). A
 audio-capable llama-server alias (`supports_audio`, `generate_with_audio`), the judge's engine (`qc.py`); its first
 call starts the child through the card lease like any local engine, so it waits for a card a running engine holds.
 
+**On audio.cpp** (`[music] describe_alias audiocpp`, ADR-058): the describer is Music Flamingo 2601, the audio.cpp
+package `music_flamingo_2601` (`audiocpp.py`), asked through `POST /v1/tasks/run` with a 16 kHz mono WAV and
+`options.instruct` (the question) and `options.max_tokens`; it answers `text`. `AudioCppDescriber` quacks as the
+provider `describe_audio` reads, so the windows, the two turns, the parse and the cache are the same. What audio.cpp
+lacks is a conversation and a grammar: the earlier turn goes into the instruction as text (`audiocpp_instruction`),
+and the JSON is asked for in words, held only by `parse_describe_answer` (a code fence is stripped there, the
+answer that is not the schema's fails with the reason). Whether the folded turn keeps the 9 of 9 the real earlier turn
+had is not measured. The source is heard whole up to the model's 20 minutes (`AUDIOCPP_CONTEXT`), else in windows.
+
 **Two turns, held to a schema.** The first turn is the model card's own free description (`describe_free_prompt`),
 the second the fixed prompt (no text of the person's or of the track's goes into either) with `response_format`
 holding `describe_schema()`, which llama-server turns into a grammar (the judge's machinery: b12110
@@ -63,6 +72,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import job_schemas as js
+from .audiocpp import MUSIC_FLAMINGO_MAX_AUDIO_S
 from .store import music_dir_of
 
 logger = logging.getLogger(__name__)
@@ -97,6 +107,16 @@ DEFAULT_CONTEXT = 16384
 WINDOW_S = 120.0
 MAX_WINDOWS = 3
 DECODE_RATE = 16000                # what the audio encoder hears (a Whisper-type encoder at 16 kHz mono)
+# The describer on audio.cpp (module docstring). `describe_alias` names it by this word, and a record's `alias` says it.
+AUDIOCPP_ALIAS = "audiocpp"
+# What the package's file is called in a record's `model` (`audiocpp.MUSIC_FLAMINGO_PACKAGE`).
+AUDIOCPP_MODEL = "music-flamingo-2601-q8_0"
+# The model's audio limit is 20 minutes (`audiocpp.MUSIC_FLAMINGO_MAX_AUDIO_S`) and its text context 32768 positions
+# (the checkpoint's `max_position_embeddings`). `plan_windows` hears a source whole while its audio, the prompts and the
+# two answers fit the window it is told, so that is the 20 minutes' tokens plus the same reserves: 32524, inside 32768.
+AUDIOCPP_CONTEXT = (int(MUSIC_FLAMINGO_MAX_AUDIO_S * AUDIO_TOKENS_PER_S) + PROMPT_RESERVE_TOKENS
+                    + DESCRIBE_FREE_MAX_TOKENS + DESCRIBE_MAX_TOKENS)
+AUDIOCPP_RUN_TIMEOUT_S = 900.0     # one call's bound: the audio's prefill, the answer, and (first call) the load is added
 DECODE_TIMEOUT_S = 300.0
 
 _SAFE_HASH = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -712,6 +732,78 @@ async def describe_audio(provider: Any, alias: str, source: Path, *, source_s: f
     if free_answer_blank:
         record["free_answer_blank"] = True
     return record
+
+
+# -- the describer on audio.cpp -------------------------------------------------------------------
+
+
+def audiocpp_instruction(prompt: str, *, response_format: Optional[Mapping[str, Any]] = None,
+                         earlier_turn: Optional[Mapping[str, Any]] = None) -> str:
+    """The one instruction audio.cpp's Music Flamingo takes (`options.instruct`) for what the llama-server provider
+    takes as a conversation: the earlier turn (the free description and the question it answered) is written into the
+    instruction, and a `response_format` becomes words, for audio.cpp has no grammar (module docstring). Nothing here
+    comes from the person or the track but the model's own earlier answer."""
+    text = prompt
+    if earlier_turn and str(earlier_turn.get("answer") or "").strip():
+        text = (f"Earlier you were asked: {earlier_turn.get('prompt') or ''}\nYou described this recording like "
+                f"this:\n{str(earlier_turn['answer']).strip()}\n\nNow, about the same recording. {prompt}")
+    if response_format:
+        text += " Answer with the JSON object only: no code fence, and no text before or after it."
+    return text
+
+
+def audiocpp_request(prompt: str, *, max_tokens: int, temperature: float = 0.0,
+                     response_format: Optional[Mapping[str, Any]] = None,
+                     earlier_turn: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """The `request` of `POST /v1/tasks/run` (app/cli/request.cpp `build_request_from_json`) for one call: the
+    instruction and the answer's ceiling as `options` (audio.cpp's `instruct` and `max_tokens`,
+    src/models/audio_flamingo/session.cpp). Greedy decoding is the model's default (`do_sample` false), so a
+    temperature of 0 sends none; above 0 it samples at that temperature (audio.cpp refuses one it cannot use)."""
+    options: Dict[str, Any] = {"instruct": audiocpp_instruction(prompt, response_format=response_format,
+                                                                earlier_turn=earlier_turn),
+                               "max_tokens": int(max_tokens)}
+    if temperature and temperature > 0:
+        options["do_sample"] = True
+        options["temperature"] = float(temperature)
+    return {"options": options}
+
+
+class AudioCppDescriber:
+    """Music Flamingo 2601 on audio.cpp, as `describe_audio` reads a provider (`supports_audio`,
+    `generate_with_audio`, `server_window`, `get_last_usage`, `model`). `ask(wav, request)` runs one request on the
+    server, already started and under the card (`MusicCommandsMixin._music_describe_on_audiocpp` holds both for the
+    whole description), and answers the server's result."""
+
+    def __init__(self, ask: Callable[[Path, Dict[str, Any]], Awaitable[Mapping[str, Any]]],
+                 model: str = AUDIOCPP_MODEL):
+        self._ask = ask
+        self.model = model
+        self._usage: Dict[str, Any] = {}
+
+    def supports_audio(self) -> bool:
+        return True
+
+    def server_window(self) -> int:
+        return AUDIOCPP_CONTEXT
+
+    def get_last_usage(self) -> Dict[str, Any]:
+        return dict(self._usage)
+
+    async def generate_with_audio(self, prompt: str, audio: Path, *, max_tokens: int = DESCRIBE_MAX_TOKENS,
+                                  temperature: float = 0.0, response_format: Optional[Mapping[str, Any]] = None,
+                                  earlier_turn: Optional[Mapping[str, Any]] = None) -> str:
+        self._usage = {}
+        result = await self._ask(Path(audio), audiocpp_request(
+            prompt, max_tokens=max_tokens, temperature=temperature, response_format=response_format,
+            earlier_turn=earlier_turn))
+        text = result.get("text")
+        if not isinstance(text, str):
+            raise ValueError("audio.cpp's answer has no text")
+        timing = result.get("timing")
+        wall = timing.get("wall_ms") if isinstance(timing, Mapping) else None
+        if isinstance(wall, (int, float)) and not isinstance(wall, bool) and wall >= 0:
+            self._usage = {"elapsed_s": round(wall / 1000.0, 3)}     # the server counts no tokens
+        return text
 
 
 def skipped(reason: str, content_hash: Optional[str] = None) -> Dict[str, Any]:

@@ -601,7 +601,7 @@
       <div class="field">
         <label class="field-label" for="ms-describe-alias">Describe provider</label>
         <input id="ms-describe-alias" class="text-input" type="text" placeholder="auto" bind:value={settingsDraft.describe_alias} onchange={() => commit('describe_alias')} />
-        <span class="muted tiny">the alias that describes a same-style song's source: auto, none, or a loaded provider</span>
+        <span class="muted tiny">the alias that describes a same-style song's source: auto, none, audiocpp (Music Flamingo 2601 on audio.cpp), or a loaded provider</span>
         {@render note('describe_alias')}
       </div>
     </div>
