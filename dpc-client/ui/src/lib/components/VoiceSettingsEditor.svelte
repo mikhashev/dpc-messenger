@@ -65,6 +65,8 @@
           cache_transcriptions: vt.cache_enabled !== false,
           fallback_to_openai: vt.fallback_to_openai !== false,
         };
+      } else if (vt?.status === 'error') {
+        audiocppFallbacks = [];   // a get that failed knows nothing of the notes: none are better than a stale one
       }
       if (lt?.status === 'success') {
         ltDraft = {
@@ -97,6 +99,7 @@
       vtSaved = ltSaved = vmSaved = false;
       vtError = ltError = vmError = '';
     } catch (error) {
+      audiocppFallbacks = [];
       loadError = `Error: ${error}`;
     } finally {
       loading = false;

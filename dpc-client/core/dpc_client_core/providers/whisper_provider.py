@@ -623,11 +623,13 @@ _AUDIOCPP_NO_FALLBACK = ("card_busy", "backend_stopping")
 class _AudioCppFailed(RuntimeError):
     """audio.cpp failed at a call (the server did not start, timed out, answered an error or something malformed) and its
     server is stopped: `LocalWhisperProvider.transcribe` hears the call on the transformers Whisper instead. `message` is
-    audio.cpp's own; the text is what the person reads if the transformers Whisper cannot run either."""
+    audio.cpp's own; the text is what the person reads if the transformers Whisper cannot run either. `note` is what the
+    voice settings say of the alias once the transformers Whisper has heard the call (None: nothing to say)."""
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, note: Optional[str] = None):
         super().__init__(f"Local Whisper transcription failed: {message}")
         self.message = message
+        self.note = note
 
 
 class _AudioCppSlot:
@@ -642,6 +644,12 @@ class _AudioCppSlot:
         # hears and stops it, and whether that task is past the wait and stopping the server.
         self.retiring: Optional["asyncio.Task[None]"] = None
         self.stopping = False
+        # The calls on their way to this server or on it, counted from before the first await of the call path
+        # (`_audiocpp_engine`) to its end: the engine counts a call as busy only once it holds the card lease, so a call
+        # that is checking the package, choosing a route or queued for the lease is seen by this count alone.
+        self.pending = 0
+        # The calls this server has heard to the end: a note of a failure that a later call outran is not written.
+        self.heard = 0
 
 
 def set_audiocpp_source(source: Optional[Callable[[], Any]], dpc_home: Any = None) -> None:
@@ -695,12 +703,14 @@ def audiocpp_fallbacks(providers: Mapping[str, Any]) -> List[Dict[str, str]]:
             if here is None:
                 here = _audiocpp_whisper_is_here()
             if here:
-                why = declined[0]
+                why = f"audio.cpp's Whisper has no `{audiocpp_unsupported_key(provider, None)}`, which this alias sets"
         why = why or _AUDIOCPP_FALLBACKS.get(alias)
         if why:
             out.append({"alias": alias, "engine": "transformers", "why": why})
+    listed = {note["alias"] for note in out}   # one note per alias: the settings list is keyed by it
     for alias, why in list(_AUDIOCPP_FALLBACKS.items()):
-        if alias.endswith(CPU_TWIN_SUFFIX) and _base_alias(alias) in providers:
+        if alias.endswith(CPU_TWIN_SUFFIX) and _base_alias(alias) in providers and alias not in listed:
+            listed.add(alias)
             out.append({"alias": alias, "engine": "transformers", "why": why})
     return out
 
@@ -724,6 +734,7 @@ async def shutdown_audiocpp_transcribers() -> None:
     until they stop): the wait for their call is cut short, one already stopping is waited for. Never raises."""
     slots = list(_AUDIOCPP_SLOTS.values())
     _AUDIOCPP_SLOTS.clear()
+    _AUDIOCPP_FALLBACKS.clear()
     for slot in slots:
         task, slot.retiring = slot.retiring, None
         if task is not None:
@@ -742,12 +753,13 @@ async def shutdown_audiocpp_transcribers() -> None:
 def _retire_slot(key: Tuple[str, bool], slot: "_AudioCppSlot") -> None:
     """Start retiring `slot`: it stays in the slots (listed as a loaded model, stopped by the shutdown, found again by a
     call of its key) until its call has ended and the server has stopped; then `_slot_retired` drops it. A server that is
-    not running is dropped at once. Without a running loop (a reload outside the service) nothing can be stopped from
-    here: the server's own idle stop or the shutdown does it."""
+    not running, with no call on its way to it, is dropped at once. Without a running loop (a reload outside the
+    service) nothing can be stopped from here: the server's own idle stop or the shutdown does it."""
     if slot.retiring is not None:
         return
     engine = slot.engine
-    if engine is None or not (engine.alive() or engine.busy):   # busy and not up: a call is starting it
+    # busy and not up: a call is starting it; pending: a call that has not reached the engine's lease yet
+    if engine is None or not (engine.alive() or engine.busy or slot.pending):
         if _AUDIOCPP_SLOTS.get(key) is slot:
             del _AUDIOCPP_SLOTS[key]
         return
@@ -818,8 +830,8 @@ def retire_audiocpp_slots(providers: Any) -> None:
         wants = getattr(provider, "_audiocpp_wants", None)
         if callable(wants):
             wanted.update(wants())
-    routed = {_base_alias(key[0]) for key in wanted}
-    for alias in [alias for alias in _AUDIOCPP_FALLBACKS if _base_alias(alias) not in routed]:
+    routed = {key[0] for key in wanted}   # a CPU twin's `<alias>@cpu` is routed only while its GPU alias wants it
+    for alias in [alias for alias in _AUDIOCPP_FALLBACKS if alias not in routed]:
         del _AUDIOCPP_FALLBACKS[alias]   # an alias that no longer sends its calls to audio.cpp has nothing to say of it
     for key, slot in list(_AUDIOCPP_SLOTS.items()):
         if key not in wanted:
@@ -840,7 +852,7 @@ def retire_audiocpp_slots(providers: Any) -> None:
 async def _stop_a_retired_server(alias: str, slot: "_AudioCppSlot") -> None:
     engine = slot.engine
     deadline = time.monotonic() + _RETIRE_WAIT_S
-    while engine.busy and time.monotonic() < deadline:
+    while (engine.busy or slot.pending) and time.monotonic() < deadline:
         await asyncio.sleep(0.5)
     slot.stopping = True
     try:
@@ -1945,21 +1957,27 @@ class LocalWhisperProvider(AIProvider):
         """A server of this alias's key that a reload is retiring: taken back when it is the one this call wants, else
         waited for until it has stopped, so that no second server (and no second lease of the same name, or a second
         start on the same config and input files) is built beside a dying one. A server up on another backend than the
-        alias asks now is retired and waited for likewise."""
-        cpu, backend = self._audiocpp_target()
-        key = (self.alias, cpu)
-        slot = _AUDIOCPP_SLOTS.get(key)
-        if slot is None:
-            return
-        if slot.retiring is None:
-            if _runs_on(slot, backend):
+        alias asks now is retired and waited for likewise. The wait is a loop: what the slot is, and whose it is, is read
+        again when it ends (a second reload may have taken the server back, or replaced this object)."""
+        while True:
+            cpu, backend = self._audiocpp_target()
+            key = (self.alias, cpu)
+            slot = _AUDIOCPP_SLOTS.get(key)
+            if slot is None:
                 return
-            _retire_slot(key, slot)
-        elif _runs_on(slot, backend) and _take_back(slot):
-            return
-        task = slot.retiring
-        if task is not None:
+            if slot.retiring is None:
+                if _runs_on(slot, backend):
+                    return
+                _retire_slot(key, slot)
+            elif _runs_on(slot, backend) and _take_back(slot):
+                return
+            task = slot.retiring
+            if task is None:
+                return
             await asyncio.wait([task])   # a cancel of this call leaves the stop going on
+            self._refuse_if_retired()
+            if self._current_owner() is not self:
+                return   # replaced meanwhile: this object's backend is no longer the alias's (`transcribe` forwards)
 
     @staticmethod
     def _audiocpp_state_listener(alias: str) -> Callable[[Any], None]:
@@ -1979,22 +1997,32 @@ class LocalWhisperProvider(AIProvider):
 
         return on_change
 
-    async def _audiocpp_engine(self, task: Optional[str], with_detail: bool) -> Optional[Any]:
-        """The audio.cpp server that hears this call, or None when the call goes to the transformers Whisper (the reason
-        is logged: once, at WARNING when the person set a key audio.cpp lacks). Asks the binary, the package, its pin and
-        ffmpeg in a thread."""
+    async def _audiocpp_engine(self, task: Optional[str], with_detail: bool) -> Optional["_AudioCppSlot"]:
+        """The slot of the audio.cpp server that hears this call, or None when the call goes to the transformers Whisper
+        (the reason is logged: once, at WARNING when the person set a key audio.cpp lacks), or when a reload replaced this
+        object while the call waited (`transcribe` hands it to the replacement). Asks the binary, the package, its pin and
+        ffmpeg in a thread. A slot comes back with one more call pending on it: the caller lowers it when its call ends
+        (`transcribe`), so that no reload or stop takes the server from a call on its way to it."""
         declined = self._audiocpp_declines(task, with_detail)
         if declined is not None:
             reason, loud = declined
             self._note_audiocpp_decline(reason, loud)
             return None
         await self._audiocpp_settle()
+        if self._current_owner() is not self:
+            return None
         slot = self._audiocpp_slot()
-        problem = await asyncio.to_thread(slot.engine.problem)
+        slot.pending += 1   # before the first await after the slot is found: `problem` is one
+        try:
+            problem = await asyncio.to_thread(slot.engine.problem)
+        except BaseException:
+            slot.pending -= 1
+            raise
         if problem:
+            slot.pending -= 1
             self._note_audiocpp_decline(f"audio.cpp cannot hear it here: {problem}", False)
             return None
-        return slot.engine
+        return slot
 
     def _note_audiocpp_decline(self, reason: str, loud: bool) -> None:
         noted = self.__dict__.setdefault("_audiocpp_noted", set())
@@ -2003,7 +2031,7 @@ class LocalWhisperProvider(AIProvider):
         noted.add(reason)
         (logger.warning if loud else logger.debug)("Whisper '%s': %s", self.alias, reason)
 
-    async def _transcribe_on_audiocpp(self, engine: Any, audio_path: str, release_if_loaded_here: bool,
+    async def _transcribe_on_audiocpp(self, slot: "_AudioCppSlot", audio_path: str, release_if_loaded_here: bool,
                                       language: Optional[str], *, purpose: Optional[str], wait_s: Optional[float],
                                       expected_s: Optional[float], on_wait: Optional[Callable[[Dict[str, Any]], None]],
                                       check: Optional[Callable[[], Awaitable[None]]], audio_s: Optional[float],
@@ -2014,6 +2042,7 @@ class LocalWhisperProvider(AIProvider):
         before any audio is `TwinDidNotLoad` for a CPU twin (its caller goes to the card's line), as the transformers
         twin's load failure is."""
         from ..music.audiocpp import AUTO_UNSUPPORTED_CODE, MusicEngineError, TranscriberDidNotStart, WHISPER_VRAM_MIB
+        engine = slot.engine
         what = purpose or "transcription"
         if not engine.cpu and cpu_route:
             routed = await self._choose_route(engine.card_lease, what, expected_s, audio_s, WHISPER_VRAM_MIB)
@@ -2036,6 +2065,7 @@ class LocalWhisperProvider(AIProvider):
             answer = await engine.transcribe(Path(audio_path), language=asked, audio_s=length, purpose=what,
                                              wait_s=wait_s, expected_s=expected_s, on_wait=on_wait, check=check)
             _AUDIOCPP_FALLBACKS.pop(self.alias, None)
+            slot.heard += 1
             return answer
         except TranscriberDidNotStart as exc:
             if self.is_cpu_twin:
@@ -2057,9 +2087,11 @@ class LocalWhisperProvider(AIProvider):
                 owner._audiocpp_in_flight -= 1
             if owner._active_transcriptions == 0:
                 owner._drained.set()
-            if release_if_loaded_here and not was_alive and engine.alive():
+            if release_if_loaded_here and not was_alive and engine.alive() and slot.pending <= 1:
+                # only when no other call is on the server: it is theirs to release, and a stop that is not idle-like
+                # would let go of the card under a call at the gate
                 try:
-                    await engine.stop("swap")
+                    await engine.stop("swap", only_if_idle=True)
                 except Exception:
                     logger.warning("Whisper '%s': releasing audio.cpp after the run failed", self.alias, exc_info=True)
         # Only a failure of audio.cpp itself is left here (a cancel, a refusal of the lease's line, the explained refusal
@@ -2071,18 +2103,24 @@ class LocalWhisperProvider(AIProvider):
             # lease asks it to yield if the transformers Whisper needs the card) and no note blames audio.cpp.
             logger.info("Whisper '%s': %s; this call is heard by the transformers Whisper", self.alias, message)
             raise _AudioCppFailed(message)
-        await self._stop_a_failed_server(engine)
-        _AUDIOCPP_FALLBACKS[self.alias] = (f"audio.cpp failed on the last call ({message}): it was heard by the "
-                                           "transformers Whisper")
+        await self._stop_a_failed_server(slot)
         logger.warning("Whisper '%s': audio.cpp failed (%s); this call is heard by the transformers Whisper",
                        self.alias, message)
-        raise _AudioCppFailed(message)
+        # The settings say so once the transformers Whisper has heard the call (`transcribe`), not before.
+        raise _AudioCppFailed(message, f"audio.cpp failed on the last call: {message}")
 
-    async def _stop_a_failed_server(self, engine: Any) -> None:
+    async def _stop_a_failed_server(self, slot: "_AudioCppSlot") -> None:
+        """Stop the server this call failed on, so that the transformers Whisper does not load on top of it, unless
+        another call is on it (the one still pending or in the lease): the last call out stops it, and on a GPU alias the
+        transformers Whisper's lease waits behind that call's use of the card until the server has let go."""
+        engine = slot.engine
         try:
+            if slot.pending > 1:   # this call is one of them
+                logger.info("Whisper '%s': the failed audio.cpp server is left to the call still on it", self.alias)
+                return
             if engine.alive():
-                await engine.stop("swap")
-            if engine.alive():
+                await engine.stop("swap", only_if_idle=True)
+            if engine.alive() and slot.pending <= 1 and not engine.busy:
                 await engine.shutdown()
         except Exception:
             logger.warning("Whisper '%s': stopping the audio.cpp server that failed did not finish", self.alias,
@@ -2096,7 +2134,7 @@ class LocalWhisperProvider(AIProvider):
             engine = slot.engine
             if alias != self.alias or engine is None or not engine.alive():
                 continue
-            if engine.busy and not force:
+            if (engine.busy or slot.pending) and not force:
                 logger.info("Whisper '%s': audio.cpp is hearing a file; its stop (%s) is left to the idle stop",
                             self.alias, why)
                 continue
@@ -3272,25 +3310,50 @@ class LocalWhisperProvider(AIProvider):
                                             on_wait=on_wait, check=check, audio_s=audio_s,
                                             cpu_route=cpu_route, with_detail=with_detail)
         self._refuse_if_retired()
+        started = time.monotonic()
         # audio.cpp's Whisper, when it is here and the call is one it can hear (`_audiocpp_engine`): its own server,
         # its own card lease; the transformers Whisper below is every other call, as it always was.
-        engine = await self._audiocpp_engine(task, with_detail)
+        slot = await self._audiocpp_engine(task, with_detail)
+        current = self._current_owner()
+        if current is not self:   # replaced while it waited for a retiring server: the replacement's call
+            if slot is not None:
+                slot.pending -= 1
+            return await current.transcribe(audio_path, release_if_loaded_here,
+                                            language=language, task=task, purpose=purpose,
+                                            wait_s=wait_s, expected_s=expected_s,
+                                            on_wait=on_wait, check=check, audio_s=audio_s,
+                                            cpu_route=cpu_route, with_detail=with_detail)
         everything = dict(purpose=purpose, wait_s=wait_s, expected_s=expected_s, on_wait=on_wait, check=check,
                           audio_s=audio_s, cpu_route=cpu_route)
-        if engine is not None:
+        if slot is not None:
             try:
-                return await self._transcribe_on_audiocpp(engine, audio_path, release_if_loaded_here, language,
-                                                          **everything)
-            except _AudioCppFailed as failed:
-                # audio.cpp failed at this call and its server is stopped (`_transcribe_on_audiocpp`): the transformers
-                # Whisper hears it. Where that cannot run, the person gets audio.cpp's error and that fact, not the
-                # transformers' own.
                 try:
-                    return await self._transcribe_on_transformers(
-                        audio_path, release_if_loaded_here, language, task, with_detail=with_detail, **everything)
-                except (ImportError, ModelNotCachedError) as cannot:
-                    raise RuntimeError(f"{failed} (the transformers Whisper could not take over: "
-                                       f"{str(cannot) or type(cannot).__name__})") from cannot
+                    return await self._transcribe_on_audiocpp(slot, audio_path, release_if_loaded_here, language,
+                                                              **everything)
+                finally:
+                    slot.pending -= 1
+            except _AudioCppFailed as failed:
+                heard = slot.heard
+                # audio.cpp failed at this call and its server is stopped (`_transcribe_on_audiocpp`): the transformers
+                # Whisper hears it, with what is left of the bound the call had and with no second look at L12: a
+                # CPU twin of this alias would ask the same audio.cpp again. Where it cannot run, the person gets
+                # audio.cpp's error and that fact, not the transformers' own; the settings name the fallback only
+                # when it has heard the call.
+                left = None if wait_s is None else max(0.0, float(wait_s) - (time.monotonic() - started))
+                try:
+                    answer = await self._transcribe_on_transformers(
+                        audio_path, release_if_loaded_here, language, task, with_detail=with_detail,
+                        **{**everything, "wait_s": left, "cpu_route": False})
+                except BaseException as cannot:
+                    if failed.note is not None:
+                        _AUDIOCPP_FALLBACKS.pop(self.alias, None)
+                    if isinstance(cannot, (ImportError, ModelNotCachedError)):
+                        raise RuntimeError(f"{failed} (the transformers Whisper could not take over: "
+                                           f"{str(cannot) or type(cannot).__name__})") from cannot
+                    raise
+                if failed.note is not None and slot.heard == heard:   # no later call has been heard by audio.cpp
+                    _AUDIOCPP_FALLBACKS[self.alias] = failed.note
+                return answer
         return await self._transcribe_on_transformers(audio_path, release_if_loaded_here, language, task,
                                                       with_detail=with_detail, **everything)
 
@@ -3408,6 +3471,8 @@ class LocalWhisperProvider(AIProvider):
                                  "use counted; the counter is kept at 0", owner.alias, id(owner), id(self))
                 if owner._active_transcriptions == 0:
                     owner._drained.set()
+                # An audio.cpp call in flight does not use this model: it keeps neither the release nor the idle timer.
+                if owner._transformers_in_use() == 0:
                     try:
                         if release_if_loaded_here and loaded_here:
                             try:

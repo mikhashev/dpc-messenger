@@ -158,4 +158,18 @@ describe('the voice section says why a voice message is heard by the transformer
   it('a get without the field leaves the list empty (an older backend)', () => {
     expect(editor).toContain(': [];');
   });
+
+  it('a reload whose get fails, or throws, drops the notes of the earlier one', () => {
+    const load = editor.slice(editor.indexOf('async function loadAll()'), editor.indexOf('function close()'));
+    // the error branch of the voice transcription get, before the local transcription one is read
+    const failed = load.indexOf("} else if (vt?.status === 'error') {");
+    expect(failed).toBeGreaterThan(load.indexOf("if (vt?.status === 'success')"));
+    expect(failed).toBeLessThan(load.indexOf("if (lt?.status === 'success')"));
+    expect(load.slice(failed, load.indexOf("if (lt?.status === 'success')"))).toContain('audiocppFallbacks = [];');
+    // the neighbour: a thrown reload
+    const caught = load.indexOf('} catch (error) {');
+    expect(load.slice(caught, load.indexOf('} finally {'))).toContain('audiocppFallbacks = [];');
+    // and the success branch still sets them from the answer
+    expect(load.slice(0, failed)).toContain('audiocppFallbacks = Array.isArray(vt.audiocpp_fallbacks)');
+  });
 });

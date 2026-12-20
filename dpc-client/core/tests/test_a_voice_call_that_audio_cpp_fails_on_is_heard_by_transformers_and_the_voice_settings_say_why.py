@@ -90,7 +90,8 @@ async def test_a_server_that_did_not_start_or_answered_an_error_is_stopped_and_t
         # the voice settings say so, for this alias and with the reason
         [note] = wp.audiocpp_fallbacks({"turbo": p})
         assert note["alias"] == "turbo" and note["engine"] == "transformers" and words in note["why"]
-        assert "transformers Whisper" in note["why"]
+        assert note["why"].startswith("audio.cpp failed on the last call: ")
+        assert "transformers" not in note["why"]                        # the settings line already says the engine
     finally:
         await stop_all()
 
@@ -317,7 +318,7 @@ async def test_a_key_audio_cpp_lacks_keeps_the_call_on_transformers_with_the_war
         assert any("`no_speech_threshold`" in r.getMessage() and r.levelno == logging.WARNING for r in caplog.records)
         [note] = wp.audiocpp_fallbacks({"tuned": p})
         assert note == {"alias": "tuned", "engine": "transformers", "why": note["why"]}
-        assert "`no_speech_threshold`" in note["why"] and "transformers Whisper" in note["why"]
+        assert note["why"] == "audio.cpp's Whisper has no `no_speech_threshold`, which this alias sets"
         # the setting goes: the note goes with it, with no call between
         p.no_speech_threshold = 0.6
         assert wp.audiocpp_fallbacks({"tuned": p}) == []
