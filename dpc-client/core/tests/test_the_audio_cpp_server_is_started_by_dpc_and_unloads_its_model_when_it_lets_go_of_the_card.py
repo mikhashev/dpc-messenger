@@ -278,7 +278,8 @@ async def test_a_server_starts_whatever_its_health_says_of_model_management(tmp_
         assert (await engine.health())["ui_management"] is says
         assert any("ui_management is on" in r.getMessage() for r in caplog.records) is says
         # Under the config DPC writes, a load by path is refused.
-        async with httpx.AsyncClient(trust_env=False) as client:
+        # (with the server's API key, as DPC's own calls carry it: without one this would be a 401)
+        async with httpx.AsyncClient(trust_env=False, headers={"Authorization": f"Bearer {engine._api_key}"}) as client:
             resp = await client.post(engine.base_url + "/v1/models/load",
                                      json={"id": "x", "path": str(a_model(tmp_path)), "family": "f", "task": "asr"})
         assert resp.status_code == 403

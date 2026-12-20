@@ -86,6 +86,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -780,6 +781,13 @@ class AudioCppServer(SupervisedEngine):
         self._binary_problem_logged: Optional[tuple] = None
         # The input WAVs a `run_task` of this backend holds now: a sweep leaves them alone.
         self._inputs_in_use: set = set()
+        # The API key of the running child (`build_command` makes a fresh one at every start; `server_config` writes it
+        # as `api_key`, never on the command line, which is logged and registered), and whether that child enforces it
+        # (`_probe_api_key`: True 401, False it answered without a key, None not asked or no answer). Neither is ever
+        # logged, put in an error, an identity or a record.
+        self._api_key: Optional[str] = None
+        self._api_key_enforced: Optional[bool] = None
+        self._unenforced_logged: Optional[tuple] = None
 
     # -- what a supervisor supplies --------------------------------------------------
 
@@ -787,18 +795,28 @@ class AudioCppServer(SupervisedEngine):
     def server_config_path(self) -> Path:
         return music_dir_of(self.dpc_home) / SERVER_CONFIG_NAME
 
-    def server_config(self, port: int, models: Sequence[ModelRegistration] = ()) -> Dict[str, Any]:
+    def server_config(self, port: int, models: Sequence[ModelRegistration] = (),
+                      api_key: Optional[str] = None) -> Dict[str, Any]:
         """The config the server starts from: `models` registered lazily, one resident model, no idle unload of
         its own, no UI and no model management, so no `/v1/ui/...` route and no `/v1/models/load` answers
-        (app/server/README.md "Loading and memory", "Choose a server mode")."""
-        return {"host": LOOPBACK, "port": port, "lazy_load": True, "max_loaded_models": MAX_LOADED_MODELS,
-                "idle_unload_ms": 0, "ui": False, "ui_management": False, "log_request_body": False,
-                "models": [m.as_config() for m in models]}
+        (app/server/README.md "Loading and memory", "Choose a server mode"), and `api_key` when there is one: every
+        route but `GET /health` then needs `Authorization: Bearer <api_key>` (README "API key"). The key goes in the
+        config file only (the command line is logged and in the process registry)."""
+        config = {"host": LOOPBACK, "port": port, "lazy_load": True, "max_loaded_models": MAX_LOADED_MODELS,
+                  "idle_unload_ms": 0, "ui": False, "ui_management": False, "log_request_body": False,
+                  "models": [m.as_config() for m in models]}
+        if api_key:
+            config["api_key"] = api_key
+        return config
 
     def build_command(self, port: int) -> List[str]:
         self._log_override_once()
         models = self._models_for_start()
-        atomic_write_text(self.server_config_path, json.dumps(self.server_config(port, models), indent=1))
+        # A fresh key for every start: a restart never reuses the last child's.
+        self._api_key = secrets.token_urlsafe(32)
+        self._api_key_enforced = None
+        atomic_write_text(self.server_config_path,
+                          json.dumps(self.server_config(port, models, self._api_key), indent=1))
         self._registered = {m.id: m for m in models}
         backend = ["--backend", self.config.backend] if getattr(self.config, "backend", None) else []
         return [str(self.config.binary), "--config", str(self.server_config_path), "--host", LOOPBACK,
@@ -892,6 +910,50 @@ class AudioCppServer(SupervisedEngine):
         # No run of this backend is in flight (it would hold its input): what is there was left by a crash.
         await asyncio.to_thread(self.sweep_inputs, "at the start")
         await super()._start_locked(previous_unloaded=previous_unloaded)
+        await self._probe_api_key()
+
+    # -- the API key (app/server/README.md "API key", request_guard.h) -------------------
+
+    def _client(self, timeout: float):
+        """The shared HTTP client of every call: the key on each request as `Authorization: Bearer <key>` (`/health` needs
+        none, and the readiness probes of the start send none)."""
+        import httpx
+        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
+        return httpx.AsyncClient(timeout=timeout, trust_env=False, headers=headers)
+
+    async def _probe_api_key(self) -> None:
+        """Once the server is up: `GET /v1/models` with no key must answer 401. A 200 is a build that ignores the field
+        (it predates the key): one WARNING per binary, the start carries on and every call still sends the key. Nothing
+        else the probe could say fails the start, and `_api_key_enforced` is True, False or None (not known)."""
+        if not self._api_key:
+            return
+        import httpx
+        try:
+            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+                status = (await client.get(f"{self.base_url}/v1/models")).status_code
+        except Exception as exc:
+            self._api_key_enforced = None
+            logger.info("%s: asking whether the server enforces its API key failed: %s", self.DISPLAY,
+                        type(exc).__name__)
+            return
+        self._api_key_enforced = True if status == 401 else False if status == 200 else None
+        if self._api_key_enforced is False:
+            stamp = self._binary_key()
+            if self._unenforced_logged != stamp:
+                self._unenforced_logged = stamp
+                logger.warning("%s: this audio.cpp build does not enforce the API key (GET /v1/models answered without "
+                               "one); its routes answer any local request, as before the key existed", self.DISPLAY)
+        elif self._api_key_enforced is None:
+            logger.info("%s: GET /v1/models without a key answered %s, neither 401 nor 200; whether the API key is "
+                        "enforced is not known", self.DISPLAY, status)
+
+    def _binary_key(self) -> tuple:
+        binary = self.config.binary
+        try:
+            st = binary.stat()
+            return (str(binary), st.st_size, st.st_mtime_ns)
+        except OSError:
+            return (str(binary), None, None)
 
     def _log_override_once(self) -> None:
         default = self.config.default_binary
@@ -951,6 +1013,14 @@ class AudioCppServer(SupervisedEngine):
 
     def server_args(self) -> Dict[str, Any]:
         return {"max_loaded_models": MAX_LOADED_MODELS, "lazy_load": True, "idle_unload_ms": 0}
+
+    def details(self) -> Dict[str, Any]:
+        """`get_music_engine_status`'s answer, with `server_args.api_key_enforced` (True: the server answered 401 to a
+        request with no key; False: a build that ignores the key; None: no server up or no answer): the status of the
+        key, never the key. Not in `server_args()` itself, which the records take."""
+        out = super().details()
+        out["server_args"] = {**(out.get("server_args") or {}), "api_key_enforced": self._api_key_enforced}
+        return out
 
     def identity(self, *, model_sha256: bool = True,
                  packages: Optional[Mapping[str, Path]] = None) -> Dict[str, Any]:
@@ -1322,6 +1392,8 @@ class AudioCppServer(SupervisedEngine):
         super()._end_child(proc)
         self._loaded.clear()
         self._registered.clear()
+        self._api_key = None            # the next start makes its own
+        self._api_key_enforced = None
 
     # -- letting go of the card -------------------------------------------------------
 
@@ -1732,14 +1804,6 @@ class AudioCppTranscriber(AudioCppServer):
             return ("ffmpeg is not on PATH; audio.cpp takes WAV only at the model's own rate, and DPC converts its "
                     "input with ffmpeg")
         return None
-
-    def _binary_key(self) -> tuple:
-        binary = self.config.binary
-        try:
-            st = binary.stat()
-            return (str(binary), st.st_size, st.st_mtime_ns)
-        except OSError:
-            return (str(binary), None, None)
 
     # -- one call ------------------------------------------------------------------
 

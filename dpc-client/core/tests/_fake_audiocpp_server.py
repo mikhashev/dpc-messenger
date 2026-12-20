@@ -43,7 +43,13 @@ one when unset) when `options.instruct` asks for a JSON object, else a free desc
 `FREE-DESCRIPTION` (with the window's seconds when the audio is not a whole song). Modes `flamingo_fenced` (the JSON in a
 ```json fence), `flamingo_prose` (a sentence, no JSON) and `flamingo_blank_free` (the free description is empty).
 
-`FAKE_AUDIOCPP_MODE` (comma-separated): `exit_at_start`, `ui_management_on` (`/health` says true whatever the
+A server config with an `api_key` is guarded as the real one is (app/server/README.md "API key", request_guard.h): every
+route but `GET /health` (and `OPTIONS`) needs `Authorization: Bearer <key>` (401 with `WWW-Authenticate: Bearer`
+otherwise; a request with an `Origin` header is refused first, 403; a POST with a body and no JSON content type, 415).
+`GET /v1/models` lists the registered ids. The mode `ignore_api_key` is a build that predates the field: it answers
+everything without one.
+
+`FAKE_AUDIOCPP_MODE` (comma-separated): `exit_at_start`, `ignore_api_key`, `ui_management_on` (`/health` says true whatever the
 config says),
 `fail_run` (400 `invalid_request_error`), `ace_music` (above), `ace_step` (above), `sheetsage2` (a run of a `midi` model of family `sheetsage2`
 answers a Base64 ABC `score` artifact and an `events` one; it needs audio input), `yue2` (above), `busy_run` (503 `server_busy`), `unload_fails` (500),
@@ -63,6 +69,7 @@ import io
 import json
 import os
 import signal
+import hmac
 import struct
 import sys
 
@@ -522,9 +529,34 @@ def main():
         loaded.clear()
         return web.json_response({"unloaded": gone})
 
+    async def list_models(_req):
+        return web.json_response({"object": "list", "data": [{"id": m, "object": "model"} for m in registered]})
+
+    api_key = config.get("api_key") if isinstance(config.get("api_key"), str) and config.get("api_key") else None
+    if "ignore_api_key" in modes:
+        api_key = None
+
+    @web.middleware
+    async def guard(req, handler):
+        """request_guard.h: with a key, everything but GET /health and OPTIONS is Origin-, key- and content-checked."""
+        if api_key is None or req.method == "OPTIONS" or (req.method == "GET" and req.path == "/health"):
+            return await handler(req)
+        if req.headers.get("Origin"):
+            return error(403, "requests that carry an Origin header (web pages) are refused while api_key is set",
+                         "forbidden")
+        parts = req.headers.get("Authorization", "").strip().split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not hmac.compare_digest(
+                parts[1].strip().encode("utf-8"), api_key.encode("utf-8")):
+            resp = error(401, "missing or invalid API key; send Authorization: Bearer <api_key>", "authentication_error")
+            resp.headers["WWW-Authenticate"] = "Bearer"
+            return resp
+        if req.method == "POST" and req.can_read_body and "json" not in req.headers.get("Content-Type", "").lower():
+            return error(415, "Content-Type must be application/json", "invalid_request_error")
+        return await handler(req)
+
     async def serve():
-        app = web.Application(client_max_size=64 * 1024 * 1024)
-        app.add_routes([web.get("/health", health), web.post("/v1/models/load", load),
+        app = web.Application(client_max_size=64 * 1024 * 1024, middlewares=[guard])
+        app.add_routes([web.get("/health", health), web.get("/v1/models", list_models), web.post("/v1/models/load", load),
                         web.post("/v1/tasks/run", run), web.post("/v1/tasks/unload_all_models", unload_all)])
         runner = web.AppRunner(app)
         await runner.setup()

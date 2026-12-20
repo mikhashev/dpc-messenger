@@ -1174,6 +1174,8 @@ the lease may still ask the idle server to yield to the transformers model). The
 settings say which alias is on the transformers Whisper and why (`audiocpp_fallbacks`). Mike's call, team
 chat 975.
 
+**The audio.cpp server's API key (ADR-058):** every `audiocpp_server` DPC starts, the music server and each Whisper server of an alias, runs with a fresh `secrets.token_urlsafe(32)` key made at that start and written as the top-level `api_key` of the JSON config DPC writes for it (never on the command line, which is logged and shown in the process list); every call DPC makes sends `Authorization: Bearer <key>` (`GET /health` needs none). So another local process, or a web page open in a browser (a request with an `Origin` header is refused), cannot use the server. After the start DPC asks `GET /v1/models` with no key once: 401 is the answer of a build that enforces the key (the fork branch `feat/server-api-key`); a 200 is an older build that ignores the field, which gets one WARNING in the log, and the server runs as before. `get_music_engine_status` says which in `server_args.api_key_enforced` (true, false, or null when there is no server up or no answer); the key is in no log, error, record or status.
+
 **Background model child (`[background_models]` and per-provider `local_whisper` timeouts):**
 `[background_models] model_child` defaults to `false` (keep the in-process
 path unless enabled in `config.ini` or Sidebar -> Background Models). When enabled,

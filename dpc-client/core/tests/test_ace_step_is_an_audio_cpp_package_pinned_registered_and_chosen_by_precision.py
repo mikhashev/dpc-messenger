@@ -261,7 +261,8 @@ async def _serve(tmp_path, monkeypatch, modes="ace_step"):
 
 
 async def _post(engine, body):
-    async with httpx.AsyncClient(timeout=10) as client:
+    # The server DPC starts has an API key (`AudioCppServer._api_key`): a direct call carries it as DPC's own do.
+    async with httpx.AsyncClient(timeout=10, headers={"Authorization": f"Bearer {engine._api_key}"}) as client:
         return await client.post(engine.base_url + "/v1/tasks/run", json=body)
 
 
