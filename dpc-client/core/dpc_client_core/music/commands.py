@@ -663,13 +663,27 @@ class MusicCommandsMixin:
         either: its reason (`_music_audiocpp_words_check`'s second item), else an empty string."""
         return f"; audio.cpp could not hear it either: {why}" if why else ""
 
+    def _music_audiocpp_warm_for_asr_only(self, engine: Any) -> bool:
+        """A live audio.cpp that nobody uses and that is warm only from hearing the words (separation and GigaAM,
+        `[music] lyrics_transcriber` on `gigaam_asr`): what an earlier take of the same batch leaves behind. A
+        generator someone may use next (ACE Music, YuE2's rescoring) or a server in the middle of a start, a stop or a
+        yield is not. The checks read one state with no `await` between them and the stop that follows."""
+        lease = engine.card_lease
+        if self._music_lyrics_transcriber() != "gigaam_asr":
+            return False
+        loaded = set(engine.status_models())
+        if not loaded or not loaded <= {ac.GIGAAM_ASR_MODEL_ID, ac.MEL_BAND_ROFORMER_MODEL_ID}:
+            return False
+        return not (engine.busy or lease._uses or lease._starting or lease._draining or engine._the_lock().locked())
+
     async def _music_audiocpp_off_the_card_for_whisper(self, wait_s: Optional[float] = None) -> None:
         """Before a take goes to Whisper after others were heard on audio.cpp: a live audio.cpp is off the card, so
-        Whisper does not load on top of it. Inside the job's own use of audio.cpp's lease (`card_lease.ask_beside`) its
-        grant stays; outside any lease only a server nobody uses is stopped, and only for a call that never waits or
-        evicts (`wait_s == 0`, Auto-align: a warm engine would make Whisper's check answer `card_busy` and end the
-        batch); a waiting call leaves it to the lease, which asks the idle engine to yield. Beside a job on another
-        engine the run's own stop has already taken audio.cpp off the card."""
+        Whisper does not load on top of it, or this raises `engine_busy` (`card_busy` for a call that never waits)
+        when it will not stop. Inside the job's own use of audio.cpp's lease (`card_lease.ask_beside`) its grant
+        stays. Anywhere else only a call that never waits or evicts (`wait_s == 0`, Auto-align: a warm engine
+        would make Whisper's check answer `card_busy` and end the batch) stops it, and only a server that is warm
+        for the words alone (`_music_audiocpp_warm_for_asr_only`), also beside a job on another engine whose own
+        stop did not take it off; a waiting call leaves it to the lease, which asks the idle engine to yield."""
         from ..managers import card_lease
 
         try:
@@ -678,14 +692,16 @@ class MusicCommandsMixin:
             return
         if engine is None or not engine.alive():
             return
-        lease, holder = engine.card_lease, card_lease.asked_beside()
+        inside = card_lease.asked_beside() is engine.card_lease
+        if not inside and not (wait_s == 0 and self._music_audiocpp_warm_for_asr_only(engine)):
+            return
         try:
-            if holder is lease:
-                await engine.stop("swap", keep_the_card=True)
-            elif holder is None and wait_s == 0 and not lease._uses and not lease._starting:
-                await engine.stop("swap")
+            await engine.stop("swap", keep_the_card=inside)
         except Exception:
             logger.warning("music: stopping audio.cpp before Whisper failed", exc_info=True)
+        if engine.alive():
+            raise MusicLibraryError("card_busy" if wait_s == 0 else "engine_busy",
+                                    "audio.cpp did not stop, so Whisper is not loaded on top of it")
 
     async def _music_transcribe_on_audiocpp(self, which: str, path: Path, *, purpose: str = "music Transcribe",
                                             wait_s: Optional[float] = None, words: bool = False) -> Dict[str, Any]:
@@ -749,6 +765,10 @@ class MusicCommandsMixin:
         from ..managers.card_lease import LeaseRefusal
 
         holder = card_lease.asked_beside()   # the job whose use of the card this call is part of, if any
+        # The job's own use, when it is the only one open now: a cancel unwinds the job's `in_use` before this
+        # call's `finally` runs, so a count of uses cannot tell whether it is still among them.
+        uses = engine.card_lease._uses
+        own_use = uses[0] if holder is engine.card_lease and len(uses) == 1 else None
         stop_why = "swap"
         try:
             try:
@@ -797,12 +817,12 @@ class MusicCommandsMixin:
                     await engine.stop(stop_why)
                 except Exception:
                     logger.warning("music: stopping audio.cpp after %s failed", purpose, exc_info=True)
-            elif stop_why == ac.CANCEL_STOP and engine.alive() and not (
-                    len(engine.card_lease._uses) - (1 if holder is engine.card_lease else 0)):
-                # A cancelled run is still on the server and nothing else uses it (the job's own use does not count):
-                # no orphan inference on the card. The job's own grant stays; a grant this call opened goes with it.
+            elif stop_why == ac.CANCEL_STOP and engine.alive() and not any(use is not own_use for use in uses):
+                # A cancelled run is still on the server and nothing else uses it (the job's own use does not count,
+                # open or already closed): no orphan inference on the card. The job's grant stays while its use is
+                # open; a grant this call opened goes with the stop.
                 try:
-                    await engine.stop(stop_why, keep_the_card=holder is engine.card_lease)
+                    await engine.stop(stop_why, keep_the_card=own_use is not None and own_use in uses)
                 except Exception:
                     logger.warning("music: stopping audio.cpp after a cancelled %s failed", purpose, exc_info=True)
             # A grant this call opened that brought no server up (refused, or failed before the spawn) goes back; a
@@ -3028,7 +3048,9 @@ class MusicCommandsMixin:
             )
             if use_transcriber == self._music_transcribe_for_align:
                 # the stored lyrics' language (none read: GigaAM stays), so a language it does not hear goes to Whisper
-                language = vocal_language.of_record(await self._music_lyrics_align_will_use(lyrics, track_id))
+                # (only GigaAM reads it: another transcriber needs no read of the lyrics here)
+                language = (vocal_language.of_record(await self._music_lyrics_align_will_use(lyrics, track_id))
+                            if self._music_lyrics_transcriber() == "gigaam_asr" else None)
                 use_transcriber = functools.partial(self._music_transcribe_for_align, language=language)
             answer = await lyrics.align(
                 track_id,

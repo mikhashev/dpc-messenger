@@ -10,6 +10,7 @@ import pytest
 from dpc_client_core.managers import card_lease
 from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import commands as mc
+from dpc_client_core.music.engine_base import MusicEngineError
 from dpc_client_core.music.library import MusicLibraryError
 
 from tests._card_lease_helpers import BOUND, fast, hold_open, nothing_left, until  # noqa: F401
@@ -205,19 +206,32 @@ async def test_a_cancelled_plain_transcribe_stops_the_server_it_started_without_
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("fast")
-async def test_a_failed_plain_transcribe_keeps_the_server_warm_for_the_idle_stop(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", [
+    lambda: MusicLibraryError("transcription_failed", "stand-in"),   # the call's own error
+    lambda: MusicEngineError("engine_refused", "stand-in"),          # the server's, made `transcription_failed`
+    lambda: RuntimeError("stand-in"),                                # anything else
+])
+async def test_a_failed_plain_transcribe_keeps_the_server_warm_for_the_idle_stop(tmp_path, monkeypatch, failure):
     svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber="gigaam_asr", modes=WORDS, whisper=False)
     why = []
+    real = engine.stop
+
+    async def stop(reason="ui_stop", **kw):
+        why.append((reason, kw.get("keep_the_card", False)))
+        return await real(reason, **kw)
+    monkeypatch.setattr(engine, "stop", stop)
 
     async def run_task(*a, **kw):
-        raise MusicLibraryError("transcription_failed", "stand-in")
+        raise failure()
     monkeypatch.setattr(engine, "run_task", run_task)
     try:
-        with pytest.raises(MusicLibraryError):
+        with pytest.raises(Exception):
             await svc._music_transcribe_on_audiocpp("gigaam_asr", await _track_path(svc, tid), words=True)
-        assert why == []
+        assert why == [], "no stop of ours: the idle stop frees the card in time"
+        assert engine.alive() and engine.card_lease.granted and not engine.card_lease._uses
     finally:
         await engine.shutdown()
+    await nothing_left()
 
 
 @pytest.mark.asyncio
