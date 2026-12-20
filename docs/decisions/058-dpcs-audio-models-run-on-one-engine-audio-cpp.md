@@ -263,6 +263,23 @@ figure is unknown until the tokenizer's peak is measured. Not measured: a live r
 GPU). Still on yue2.cpp: the adapters (audio.cpp takes one AR and one NAR adapter per session, and the 3B adapters need
 their layers remapped for RS-FTW's 38) and another node's call.
 
+ACE-Step 1.5 (ACE-STEP-RUNS-ON-ACESTEP-CPP-AND-ITS-AUDIO-CPP-ROUTES-ARE-UNCHECKED; built, not yet run on audio.cpp's
+real server): the engine word `acestep` runs on audio.cpp, family `ace_step`, task `gen`, when the server and the chosen
+ACE-Step 1.5 Turbo package are both here, else on acestep.cpp as before. One rule (`music/audiocpp.py`
+`ace_step_audiocpp_problem`) decides for the runner (once per run), the door and the capability report, which names the
+engine in the status reason and in `runs_on` per job type. Three job types move: a new song from text (route `text2music`),
+a cover (`cover`, no planner) and the region edits `regenerate_region` and `fix_seam` (`repaint`; `remove_region` needs no
+engine); same style and a song from a track's lyrics stay on acestep.cpp, because their lyrics may be left to the
+planner to write, which audio.cpp's planner does not do, and their reference audio is not wired. The request carries
+acestep.cpp's own caption, lyrics (`[Instrumental]` and `unknown` for none), language, duration, 8 turbo steps and
+seed, one run per variant at `seed + i` as acestep.cpp's batch gives them, so one seed can be compared; the planner's
+sampling and the sampler are each engine's own. The package is one self-contained GGUF pinned at BF16 (10.09 GB, audio.cpp's
+default) and Q8_0 (6.19 GB; audio.cpp's own matrix grades its Q8_0 planner "sampling can fail") by commit, sha256 and size
+from the Hugging Face listing of the pinned commit, `[music] audiocpp_ace_step_precision`, download
+`audiocpp-ace-step-models`; acestep.cpp's four GGUFs are another layout and cannot serve it. audio.cpp returns no audio
+codes, so these takes have no genome id. Not done: a live A/B of the two engines on one seed and region, and a control for
+the precision in the engine settings.
+
 Cards under the epic, in order: THE-DECISION-THAT-AUDIO-CPP-IS-DPCS-ONE-AUDIO-ENGINE-IS-NOT-WRITTEN-AS-AN-ADR
 (this ADR), DPC-CANNOT-INSTALL-START-OR-STOP-AUDIO-CPP-AS-AN-ENGINE,
 VOCAL-SEPARATION-RUNS-IN-A-PYTHON-VENV-WITH-TORCH-THAT-AUDIO-CPP-MAKES-UNNECESSARY,
