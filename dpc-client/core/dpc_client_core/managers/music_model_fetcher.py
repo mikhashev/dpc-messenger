@@ -5,7 +5,7 @@ Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): `y
 (yue2.cpp's YuE2 3B Q8 backbone and its VAE), `acestep-models` (acestep.cpp's four GGUF files),
 `vocal-separator-models` (the Python separator's checkpoint), and one per audio.cpp package DPC
 runs (ADR-058): `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
-`audiocpp-qwen3-asr-models`, `audiocpp-gigaam-asr-models`, `audiocpp-gigaam-vad-models`,
+`audiocpp-qwen3-asr-models`, `audiocpp-gigaam-asr-models`, `audiocpp-gigaam-vad-models`, `audiocpp-rosvot-models`,
 `audiocpp-yue2-rs-ftw-4.6b-v2-models`, `audiocpp-yue2-rs-ftw-4.6b-models` and `audiocpp-yue2-stock-models`
 (the YuE2 3B main GGUF with its VAE and sidecars, `AudioCppPackageSet.COMPANIONS`). Each file is
 pinned by its repository, the revision commit, its sha256 and its size, all read from the
@@ -311,6 +311,16 @@ GIGAAM_VAD_FILES: Dict[str, PinnedFile] = {
     "f32": PinnedFile(GIGAAM_ASR_REPO, GIGAAM_ASR_REVISION, "gigaam-vad-f32.gguf",
                       "GigaAM-VAD-GGUF/gigaam-vad-f32.gguf", 5387648,
                       "e520dc4193fc5f9f15f2a995db6341690368569b97c52b277fd3b8762bfd4cef", "f32"),
+}
+
+# ROSVOT (family rosvot), read 2026-12-19 from the Hugging Face API (tree of ROSVOT-GGUF and the repository's head
+# commit): audio.cpp's standalone SoulX-Singer repository holds the one F32 package docs/models/rosvot.md names.
+ROSVOT_REPO = "audio-cpp/SoulX-Singer-GGUF"
+ROSVOT_REVISION = "ded36295f789661e590e4bf6ad49a25470cf830d"
+ROSVOT_FILES: Dict[str, PinnedFile] = {
+    "f32": PinnedFile(ROSVOT_REPO, ROSVOT_REVISION, "ROSVOT-GGUF/rosvot-f32.gguf",
+                      "ROSVOT-GGUF/rosvot-f32.gguf", 456486848,
+                      "2b034b15126b21bd3f8ba7008f35aca51500f0443e5c36bdc85eba957c02ee38", "f32"),
 }
 
 YUE2_RS_FTW_V2_FILES: Dict[str, PinnedFile] = {
@@ -905,6 +915,22 @@ AUDIOCPP_GIGAAM_VAD_MODELS = AudioCppPackageSet(
              "note": "MIT (the original weights, ai-sage/GigaAM-v4): commercial use allowed"},
 )
 
+AUDIOCPP_ROSVOT_MODELS = AudioCppPackageSet(
+    engine="rosvot",
+    family="rosvot",
+    setting="",
+    default_precision="f32",
+    precisions=ROSVOT_FILES,
+    download_name="audiocpp-rosvot-models",
+    purpose="Reading the sung notes of a vocal line with ROSVOT on audio.cpp, for a cover's melody",
+    consequence="ROSVOT stays not installed on audio.cpp until its package is downloaded.",
+    licence={"key": "apache-2.0+mit",
+             "url": f"https://huggingface.co/{ROSVOT_REPO}/blob/{ROSVOT_REVISION}/README.md",
+             "note": ("Apache-2.0 for the distributed checkpoints (the repository declares it), MIT for the ROSVOT and "
+                      "RWBD code (Copyright (c) 2024 Ruiqi Li); the package embeds RMVPE weights under Apache-2.0 "
+                      "(audio.cpp docs/model_licenses.md, tests/rosvot/NOTICE): commercial use allowed, keep the notices")},
+)
+
 AUDIOCPP_YUE2_RS_FTW_V2_MODELS = AudioCppPackageSet(
     engine="yue2-rs-ftw-4.6b-v2",
     family="yue2",
@@ -961,6 +987,7 @@ SETS: Dict[str, MusicModelSet] = {
     "qwen3_asr": AUDIOCPP_QWEN3_ASR_MODELS,
     "gigaam_asr": AUDIOCPP_GIGAAM_ASR_MODELS,
     "gigaam_vad": AUDIOCPP_GIGAAM_VAD_MODELS,
+    "rosvot": AUDIOCPP_ROSVOT_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
     "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,
@@ -974,6 +1001,7 @@ AUDIOCPP_PACKAGE_SETS: Dict[str, AudioCppPackageSet] = {
     "qwen3_asr": AUDIOCPP_QWEN3_ASR_MODELS,
     "gigaam_asr": AUDIOCPP_GIGAAM_ASR_MODELS,
     "gigaam_vad": AUDIOCPP_GIGAAM_VAD_MODELS,
+    "rosvot": AUDIOCPP_ROSVOT_MODELS,
     "yue2-rs-ftw-4.6b-v2": AUDIOCPP_YUE2_RS_FTW_V2_MODELS,
     "yue2-rs-ftw-4.6b": AUDIOCPP_YUE2_RS_FTW_V1_MODELS,
     "yue2-stock": AUDIOCPP_YUE2_STOCK_MODELS,

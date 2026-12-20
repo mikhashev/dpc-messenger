@@ -100,6 +100,7 @@ from . import job_schemas as js
 from . import lyrics_filter
 from . import provenance as prov
 from . import qc as qc_
+from . import rosvot_score as rs
 from . import vocal_language
 from . import web_sources
 from .acestep import MODEL_FILES
@@ -111,6 +112,7 @@ logger = logging.getLogger(__name__)
 SONG_PAYLOAD = "song.request.json"
 SONG_SCHEMA = "dpc.song-job/1"
 TRANSCRIBE_PAYLOAD = "transcribe.result.json"
+ROSVOT_PAYLOAD = "rosvot.notes.json"
 TOKENIZE_PAYLOAD = "tokenize.result.json"
 TOKENS_DIR_NAME = "tokens"
 # The cut of a same-style take's opening section: a short fade-in at the cut, so the take does not start mid-wave.
@@ -448,10 +450,12 @@ def sweep_temp_parts(generated_root: Path, active: Optional[set] = None) -> List
     return removed
 
 
-def cover_lease_vram(song_mib: Optional[int], score_mib: Optional[int]) -> Optional[int]:
-    """The MiB a cover on audio.cpp asks of the card: the larger of its two models' figures when both are measured,
-    else None (unknown), since an unmeasured model is not a model that needs nothing."""
-    return max(song_mib, score_mib) if song_mib is not None and score_mib is not None else None
+def cover_lease_vram(song_mib: Optional[int], score_mib: Optional[int], *more_mib: Optional[int]) -> Optional[int]:
+    """The MiB a cover on audio.cpp asks of the card: the largest of its models' figures when every one is measured
+    (SheetSage2 and YuE2; with ROSVOT's notes also Mel-Band RoFormer and ROSVOT), else None (unknown), since an
+    unmeasured model is not a model that needs nothing."""
+    figures = (song_mib, score_mib, *more_mib)
+    return max(figures) if all(f is not None for f in figures) else None
 
 
 def on_audiocpp(runner: Any, job: Mapping[str, Any]) -> bool:
@@ -497,7 +501,23 @@ async def run_song_job(runner: Any, job: dict) -> None:
                     await runner._refuse(job_id, f"a cover on YuE2 backbone {backbone} runs on audio.cpp, which needs "
                                                  f"SheetSage2 for the score: {problem}")
                     return
-                vram_mib = cover_lease_vram(vram_mib, ac.SHEETSAGE2_PRECISIONS[ac.SHEETSAGE2_PRECISION].vram_mib)
+                sheet_mib = ac.SHEETSAGE2_PRECISIONS[ac.SHEETSAGE2_PRECISION].vram_mib
+                if params.get(js.VOCAL_NOTES_PARAM) == js.VOCAL_NOTES_ROSVOT:
+                    # The same rule as the door (`capabilities._cover_problem`): the vocal is separated first and
+                    # ROSVOT reads it, all under this one lease.
+                    problem = None
+                    for needed in ("vocal_separation_problem", "rosvot_problem"):
+                        ask_more = getattr(engine, needed, None)
+                        problem = problem or (await asyncio.to_thread(ask_more) if callable(ask_more)
+                                              else f"audio.cpp does not report {needed}")
+                    if problem:
+                        await runner._refuse(job_id, f"a cover with vocal notes from ROSVOT runs on audio.cpp, which "
+                                                     f"needs Mel-Band RoFormer and ROSVOT: {problem}")
+                        return
+                    vram_mib = cover_lease_vram(vram_mib, sheet_mib, engine.mel_band_roformer_precision().vram_mib,
+                                                ac.ROSVOT_PRECISIONS[ac.ROSVOT_PRECISION].vram_mib)
+                else:
+                    vram_mib = cover_lease_vram(vram_mib, sheet_mib)
         try:
             prepared = await _prepare(runner, job, out_dir, source_wav)
         except (_JobFailure, MusicJobError, MusicEngineError) as exc:
@@ -681,7 +701,7 @@ async def _prepare(runner: Any, job: dict, out_dir: Path, source_wav: Path) -> _
             "lyrics_mode": params["lyrics_mode"], "reference": params["reference"],
             "reference_uri": params.get("reference_uri"), "caption": params["caption"],
             "caption_basis": params.get("caption_basis"), "source_audio": audio}
-    for k in ("kept", "melody_source", "cover_strength", "cot", "vocal_only", "lyrics_source"):
+    for k in ("kept", "melody_source", "cover_strength", "cot", "vocal_only", "lyrics_source", js.VOCAL_NOTES_PARAM):
         if k in params:
             song[k] = params[k]
     if job_type != js.COVER and params["reference"] == "audio" and key == js.ENGINE_ACESTEP:
@@ -1138,6 +1158,72 @@ async def _score_on_audiocpp(runner: Any, job_id: str, engine: Any, heard: Path,
     return json.dumps({"abc": abc, "engine": ac.ENGINE_ID}, ensure_ascii=False).encode("utf-8")
 
 
+async def _rosvot_on_audiocpp(runner: Any, job_id: str, engine: Any, source: Path, source_s: float,
+                              separator_precision: Any = None) -> bytes:
+    """ROSVOT's notes of the source's vocal, on audio.cpp under the job's lease: Mel-Band RoFormer separates the vocal
+    stem (`runner._separate_on_audiocpp`), the stem is cut into requests of at most `rosvot_score.CHUNK_MAX_S` (one
+    when it is shorter), each is run with `output_format=json`, and the notes are put back at their place in the stem.
+    The bytes of `{"engine", "stem_s", "chunks": [{start_s, end_s, notes}], "notes": [[pitch, start_s, end_s]]}`, the
+    payload `rosvot.notes.json`. `separator_precision` is the one pinned at registration (None: read now).
+    `_JobFailure` when ROSVOT's answer holds no notes list."""
+    from . import audiocpp as ac
+    from . import region_edit as re_
+    from .runner import _JobFailure
+    work = await asyncio.to_thread(engine.work_dir)
+    try:
+        vocals, _instrumental, identity = await runner._separate_on_audiocpp(
+            job_id, engine, source, work, separator_precision)
+        # the package's hash comes from the identity's cache (`package_pin_problem` hashed it before the run)
+        mine = await asyncio.to_thread(engine.identity, packages={"rosvot": engine.rosvot_registration().path})
+        rosvot_sha = mine.get("models", {}).get("rosvot", {}).get("sha256")
+        pcm = await asyncio.to_thread(re_.read_pcm, vocals)
+        mono = pcm.data.mean(axis=1)
+        silent = await asyncio.to_thread(rs.silent_frames, mono, pcm.rate)
+        plan = rs.plan_chunks(silent, rs.SILENCE_HOP_S, pcm.frames / pcm.rate)
+        chunks: List[Dict[str, Any]] = []
+        notes: List[rs.Note] = []
+        for number, (start_s, end_s) in enumerate(plan):
+            await runner._check(job_id)
+            first = int(round(start_s * pcm.rate))
+            last = pcm.frames if number == len(plan) - 1 else int(round(end_s * pcm.rate))
+            path = vocals
+            if len(plan) > 1:
+                path = work / f"rosvot-{number}.wav"
+                await asyncio.to_thread(re_.write_wav_s24, path, [mono[first:last, None]], rate=pcm.rate, channels=1)
+            result = await runner._engine_call(job_id, engine, engine.run_task(
+                ac.ROSVOT_MODEL_ID, {"options": {"output_format": "json"}}, source=path, rate=ac.ROSVOT_INPUT_RATE,
+                channels=1, timeout_s=transcribe_timeout_s(runner.engine_job_timeout_s, (last - first) / pcm.rate)))
+            try:
+                heard = rs.notes_of(result)
+            except rs.RosvotScoreError as exc:
+                raise _JobFailure(f"ROSVOT on audio.cpp: {exc}")
+            notes += rs.shift(heard, first / pcm.rate)
+            chunks.append({"start_s": round(first / pcm.rate, 3), "end_s": round(last / pcm.rate, 3),
+                           "notes": len(heard)})
+    finally:
+        await asyncio.to_thread(engine.release_work_dir, work)
+    body = {"engine": ac.ENGINE_ID, "stem_s": round(pcm.frames / pcm.rate, 3), "chunks": chunks,
+            "separator": {k: identity.get("models", {}).get("separator", {}).get(k) for k in ("name", "sha256")},
+            "rosvot": {"name": ac.ROSVOT_NAME, "sha256": rosvot_sha},
+            "notes": [[p, round(s, 4), round(e, 4)] for p, s, e in notes]}
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+def _score_with_rosvot(abc: str, raw: bytes) -> Tuple[str, Dict[str, Any]]:
+    """`(score, record)`: SheetSage2's `abc` with its Vocal voice written from a stored `rosvot.notes.json`
+    (`rosvot_score.replace_vocal`); the record is what the take's `song.vocal_notes_from` says. `_JobFailure` when the
+    payload or the score cannot be used."""
+    from .runner import _JobFailure
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+        notes = [(int(p), float(s), float(e)) for p, s, e in doc["notes"]]
+        score, report = rs.replace_vocal(abc, notes)
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError) as exc:
+        raise _JobFailure(f"the vocal notes from ROSVOT cannot be written into the score: {exc}")
+    return score, {"model": "ROSVOT", "payload": ROSVOT_PAYLOAD, "chunks": doc.get("chunks"),
+                   "stem_s": doc.get("stem_s"), "separator": doc.get("separator"), "rosvot": doc.get("rosvot"), **report}
+
+
 def yue2_cover_tokens(source_s: float) -> Tuple[int, int]:
     """`(semantic_min_tokens, semantic_max_tokens)` of a cover on audio.cpp: the floor is the source's own frame count
     (`yue2_cover_length`), the cap the budget yue2.cpp's request gives (`job_schemas.yue2_semantic_budget`: the
@@ -1159,15 +1245,22 @@ async def _cover_on_audiocpp(runner: Any, job: dict, prepared: _Prepared, engine
     await runner._progress(job_id, 0.02)
     precision = runner._song_precision.get(job_id) or engine.yue2_precision(backbone)
     sheet_precision = ac.SHEETSAGE2_PRECISIONS[ac.SHEETSAGE2_PRECISION]
-    # Both packages are checked against their pins before the score run, so a bad YuE2 package fails first.
-    for family, chosen, which in ((ac.YUE2_FAMILY, precision, backbone), (ac.SHEETSAGE2_FAMILY, sheet_precision, None)):
+    use_rosvot = params.get(js.VOCAL_NOTES_PARAM) == js.VOCAL_NOTES_ROSVOT
+    # Every package is checked against its pin before the score run, so a bad YuE2 package fails first.
+    checked = [(ac.YUE2_FAMILY, precision, backbone), (ac.SHEETSAGE2_FAMILY, sheet_precision, None)]
+    registered = [engine.sheetsage2_registration(), engine.yue2_registration(backbone, precision)]
+    if use_rosvot:
+        mel = engine.mel_band_roformer_precision()
+        checked += [(ac.MEL_BAND_ROFORMER_FAMILY, mel, None),
+                    (ac.ROSVOT_FAMILY, ac.ROSVOT_PRECISIONS[ac.ROSVOT_PRECISION], None)]
+        registered += [engine.mel_band_roformer_registration(mel), engine.rosvot_registration()]
+    for family, chosen, which in checked:
         mismatch = await asyncio.to_thread(engine.package_pin_problem, family, chosen, *([which] if which else []))
         if mismatch:
             raise MusicEngineError("not_installed", mismatch)
-    # One start registers both: the server holds one model at a time and loads each at its first run, so the score
-    # and the song need no restart between them (`AudioCppServer._serves`).
-    await runner._start_engine(job_id, ac.KEY, engine,
-                               models=[engine.sheetsage2_registration(), engine.yue2_registration(backbone, precision)])
+    # One start registers all of them: the server holds one model at a time and loads each at its first run, so the
+    # separation, the notes and the song need no restart between them (`AudioCppServer._serves`).
+    await runner._start_engine(job_id, ac.KEY, engine, models=registered)
     have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
     source_s = prepared.dress.qa_override["requested_s"] if prepared.dress.qa_override else float(params["duration_s"])
     heard, level = await _level_for_transcriber(runner, prepared.source_wav, out_dir)
@@ -1177,7 +1270,17 @@ async def _cover_on_audiocpp(runner: Any, job: dict, prepared: _Prepared, engine
         raw = await _score_on_audiocpp(runner, job_id, engine, heard, source_s)
         await runner._call(runner.store.write_payload, job_id, TRANSCRIBE_PAYLOAD, raw, endpoint="/v1/tasks/run")
     abc = _score_of(raw, "audio.cpp")
-    score = cs.keep_vocal_voice(abc) if params.get("vocal_only") else abc
+    notes_record: Optional[Dict[str, Any]] = None
+    sent = abc                       # SheetSage2's score, with its Vocal voice from ROSVOT when the job asks
+    if use_rosvot:
+        if ROSVOT_PAYLOAD in have:
+            raw_notes = await runner._call(runner.store.read_payload, job_id, ROSVOT_PAYLOAD)
+        else:
+            raw_notes = await _rosvot_on_audiocpp(runner, job_id, engine, prepared.source_wav, source_s, mel)
+            await runner._call(runner.store.write_payload, job_id, ROSVOT_PAYLOAD, raw_notes,
+                               endpoint="/v1/tasks/run")
+        sent, notes_record = _score_with_rosvot(abc, raw_notes)
+    score = cs.keep_vocal_voice(sent) if params.get("vocal_only") else sent
     style, style_changes = cs.agree_style(caption_sent(params), score)
     lyrics, matched = _lyrics_against_score(params, score)
     lyrics, matched = _fit_without_copies(params, source_s, style, score, lyrics, matched)
@@ -1200,6 +1303,11 @@ async def _cover_on_audiocpp(runner: Any, job: dict, prepared: _Prepared, engine
     song["score_abc_sha256"] = prov.text_sha256(abc)
     if score != abc:
         song["score_sent_sha256"] = prov.text_sha256(score)
+    if notes_record is not None:
+        song["vocal_notes_from"] = notes_record
+        notes_sha = next((p["sha256"] for p in (now or {}).get("payloads") or [] if p["name"] == ROSVOT_PAYLOAD), None)
+        if notes_sha:
+            prepared.dress.extra_payloads[ROSVOT_PAYLOAD] = notes_sha
     song["transcribe_level"] = level
     song["style_sent"] = style
     song["style_changes"] = style_changes

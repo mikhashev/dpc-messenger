@@ -27,7 +27,7 @@ config says),
 `fail_run` (400 `invalid_request_error`), `ace_music` (above), `sheetsage2` (a run of a `midi` model of family `sheetsage2`
 answers a Base64 ABC `score` artifact and an `events` one; it needs audio input), `yue2` (above), `busy_run` (503 `server_busy`), `unload_fails` (500),
 `separation` (above), `asr_by_length` (a run of an `asr` model answers `phrase <ms>` from its input's length; exactly one second answers
-`\u2026`; a `gigaam_vad` run answers five spans whatever the mode), `qwen_segments` and `qwen_refuses_timestamps` (a run of a `qwen3_asr` model, below), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
+`\u2026`; a `gigaam_vad` run answers five spans whatever the mode; a `rosvot` run answers `ROSVOT_NOTES` as JSON whatever the mode), `qwen_segments` and `qwen_refuses_timestamps` (a run of a `qwen3_asr` model, below), `slow_run` (a run answers after `FAKE_AUDIOCPP_SLOW_S` seconds, default 5, the server still answering
 other requests meanwhile).
 `FAKE_AUDIOCPP_RECORD`, when set, is a folder where the start (`000-start.json`: argv and the config of the
 latest start; every start is one more line of `starts.jsonl`) and each POST body (`<n>-<route>.json`,
@@ -55,6 +55,16 @@ SHEETSAGE2_ABC = "\n".join([
     "K:C", "% intro", "V: Vocal", 'Z|', "V: Ins", "c4d4e4f4|",
     "% verse", "V: Vocal", '"C"C4D4E4F4|"G"G4A4B4c4|', "V: Ins", "Z2|",
     "% chorus", "V: Vocal", '"F"c4B4A4G4|"C"F4E4D4C4|', "V: Ins", "e4d4c4B4|Z|", ""])
+
+
+# What ROSVOT answers for any vocal, in the shape of audio.cpp's own (docs/models/rosvot.md, src/models/rosvot/session.cpp):
+# pitch 0 is a rest, start and end are seconds, word_index is one-based. Against SHEETSAGE2_ABC (a bar is 2 s, the intro
+# bar is silent) the first note opens the verse, a rest follows it and the last note crosses the verse's barline.
+ROSVOT_NOTES = [
+    {"pitch": 60, "start": 2.0, "end": 2.5, "word_index": 1},
+    {"pitch": 0, "start": 2.5, "end": 3.0, "word_index": 0},
+    {"pitch": 64, "start": 3.0, "end": 4.5, "word_index": 2},
+]
 
 
 def log(msg):
@@ -263,6 +273,23 @@ def main():
             return web.json_response({"audio": base64.b64encode(song).decode("ascii"), "sample_rate": 48000,
                                       "channels": 2, "artifacts": artifacts,
                                       "timing": {"wall_ms": 1.0, "audio_duration_ms": frames * 40.0}})
+        if registered[model]["family"] == "rosvot":
+            # As ROSVOT answers with `output_format=json` (src/models/rosvot/session.cpp, app/server/server_protocol.cpp):
+            # the notes as `text`, as `custom_schema_output` and as the Base64 `result` artifact. Any other format
+            # would be a MIDI file, which this stand-in does not make.
+            if registered[model]["task"] != "midi":
+                return error(500, "ROSVOT requires the midi task", "server_error")
+            if audio is None:
+                return error(400, "ROSVOT requires audio input", "invalid_request_error")
+            if (request.get("options") or {}).get("output_format") != "json":
+                return error(400, "this stand-in answers output_format=json only", "invalid_request_error")
+            doc = {"notes": ROSVOT_NOTES}
+            text = json.dumps(doc)
+            return web.json_response({
+                "text": text, "custom_schema_output": {"schema": "rosvot-notes-v1", "data": doc},
+                "artifacts": [{"id": "result", "kind": "custom", "payload": base64.b64encode(text.encode("utf-8")).decode("ascii"),
+                               "meta": {"mime": "application/json", "extension": "json", "format": "rosvot-notes-v1"}}],
+                "timing": {"wall_ms": 1.0}})
         if registered[model]["task"] == "vad" and registered[model]["family"] == "gigaam_vad":
             # As GigaAM VAD answers (measured live): `segments` in samples at the input's 16 kHz, `confidence`, and
             # `timing`. Five spans of a 10 s stem; a run of any other length is not asked.

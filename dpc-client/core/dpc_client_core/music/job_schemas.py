@@ -874,6 +874,13 @@ COVER_STRENGTH_DEFAULT = 1.0     # acestep.cpp's `audio_cover_strength` default 
 COVER_COT_MODES = ("full", "melody")
 # CC, after Ruach's choice of default (reimplemented, no code copied): the lead melody by default.
 COVER_COT_DEFAULT = "melody"
+# Where a YuE2 cover's vocal line comes from (the owner compares the two, 2026-12-19): SheetSage2's own score, or that
+# score with its Vocal voice written from ROSVOT's notes (`music/rosvot_score.py`). Mike's word, team chat 904, 2026-12-20.
+VOCAL_NOTES_PARAM = "vocal_notes"
+VOCAL_NOTES_SHEETSAGE2 = "sheetsage2"
+VOCAL_NOTES_ROSVOT = "rosvot"
+VOCAL_NOTES_WORDS = (VOCAL_NOTES_SHEETSAGE2, VOCAL_NOTES_ROSVOT)
+VOCAL_NOTES_DEFAULT = VOCAL_NOTES_SHEETSAGE2
 # A cover is as long as its source; each engine's real floor and ceiling, read in its source (ADR-051 B5):
 # acestep.cpp 973517b src/pipeline-synth-ops.cpp:152,316 (1920-sample latent frames at 48 kHz); yue2.cpp
 # e646d52 src/sheetsage.h:1094 (1025 samples at 24 kHz), src/prompt.h:29 and src/generate.h:80 (the context
@@ -1010,7 +1017,7 @@ _SONG_KEYS = ("source_track_id", "source_kind", "source_title", "source_content_
               "keep", "caption", "caption_basis", "source_caption", "lyrics_mode", "lyrics", "lyrics_source",
               "lyrics_theme",
               "reference", "reference_uri", "variants", "duration_s", "engine", "seed", "vocal_language")
-_SONG_COVER_KEYS = ("kept", "melody_source", "cover_strength", "vocal_only", "lyrics_times")
+_SONG_COVER_KEYS = ("kept", "melody_source", "cover_strength", "vocal_only", "lyrics_times", VOCAL_NOTES_PARAM)
 # Same style on yue2.cpp (Mike 2026-11-26, option 3 "both"): Music Flamingo describes the source and a section of the
 # source's own semantic codes opens the song (yue2.cpp `source_tokens`, `source_start`, `source_end`; e646d52
 # src/pipeline.h:352-411). `source_section` `{start_s, end_s}` is that section, on whole frames (25 a second, the
@@ -1244,7 +1251,7 @@ def _song_cover(engine: str, mode: str, params: Mapping[str, Any]) -> Dict[str, 
 
 
 def _cover_score_choice(params: Mapping[str, Any]) -> Dict[str, Any]:
-    """A yue2 cover's `vocal_only` (the score's Vocal voice alone; with `cot` melody) and `lyrics_times` (each
+    """A yue2 cover's `vocal_notes` (where the Vocal voice comes from: `VOCAL_NOTES_WORDS`, default SheetSage2), `vocal_only` (the score's Vocal voice alone; with `cot` melody) and `lyrics_times` (each
     lyrics line's start in the source, seconds or null, from the track's synced lyrics; the cover matches the
     lyrics' blocks to the score's sections with them, music/cover_score.py)."""
     vocal_only = params.get("vocal_only", False)
@@ -1259,7 +1266,10 @@ def _cover_score_choice(params: Mapping[str, Any]) -> Dict[str, Any]:
                 t is None or (_is_number(t) and t >= 0) for t in times):
             raise ParamsError("lyrics_times", "lyrics_times must be one start time in seconds (or null) per lyrics "
                                               "line, or null")
-    return {"vocal_only": vocal_only, "lyrics_times": times}
+    notes = params.get(VOCAL_NOTES_PARAM, VOCAL_NOTES_DEFAULT)
+    if notes not in VOCAL_NOTES_WORDS:
+        raise ParamsError(VOCAL_NOTES_PARAM, f"{VOCAL_NOTES_PARAM} must be one of {', '.join(VOCAL_NOTES_WORDS)}")
+    return {"vocal_only": vocal_only, "lyrics_times": times, VOCAL_NOTES_PARAM: notes}
 
 
 def check_audiocpp_backbone(backbone: str, *, job_type: str = GENERATE_FROM_TEXT, adapters: Any = ()) -> None:
@@ -1469,7 +1479,8 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
         out.update(_song_cover(engine, out["lyrics_mode"], params))
     for k in _SONG_COVER_KEYS:
         if k not in out and k in params:
-            where = {"cover_strength": " on acestep", "vocal_only": " on yue2", "lyrics_times": " on yue2"}.get(k, "")
+            where = {"cover_strength": " on acestep", "vocal_only": " on yue2", "lyrics_times": " on yue2",
+                     VOCAL_NOTES_PARAM: " on yue2"}.get(k, "")
             raise ParamsError(k, f"{k} is a cover param{where}")
     if not similar_yue2:
         given = [k for k in _SONG_SIMILAR_YUE2_KEYS if k in params]
@@ -1543,6 +1554,8 @@ def check_params_song(job_type: str, params: Any, *, check_context: bool = True)
         return exc.message
     if isinstance(params, Mapping) and SECTION_WORDS_FIRST not in params:
         normalized.pop(SECTION_WORDS_FIRST, None)     # a same-style record written before the switch (2026-12-17)
+    if isinstance(params, Mapping) and VOCAL_NOTES_PARAM not in params:
+        normalized.pop(VOCAL_NOTES_PARAM, None)       # a cover stored before the param (2026-12-20)
     return None if normalized == dict(params) else f"params of {job_type} must carry every key, normalized"
 
 

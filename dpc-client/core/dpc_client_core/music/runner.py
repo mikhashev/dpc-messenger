@@ -421,14 +421,16 @@ def build_ace_music_body(params: Mapping[str, Any], seed: int) -> bytes:
 
 def yue2_on_audiocpp(job_type: str, params: Mapping[str, Any], engine: Any) -> bool:
     """Whether a YuE2 job runs on audio.cpp (`engine`, the audio.cpp server or None): always for a backbone only
-    audio.cpp runs; for `stock` when the job is from text, from lyrics or a cover (which also needs SheetSage2's
-    package: `sheetsage2_problem`), names no adapter (yue2.cpp alone loads them) and audio.cpp can run the 3B
-    package now (`yue2_problem`). Blocking (a few `stat`s)."""
+    audio.cpp runs and for a cover with `vocal_notes` ROSVOT (yue2.cpp has no ROSVOT; a missing package is
+    refused); for `stock` when the job is from text, from lyrics or a cover (which also needs SheetSage2's package:
+    `sheetsage2_problem`), names no adapter (yue2.cpp alone loads them) and audio.cpp can run the 3B package now (`yue2_problem`). Blocking (a few `stat`s)."""
     if js.engine_of(params) != js.ENGINE_YUE2:
         return False
     backbone = params.get("backbone", js.YUE2_BACKBONE_DEFAULT)
     if backbone in js.YUE2_AUDIOCPP_BACKBONES:
         return True
+    if job_type == js.COVER and params.get(js.VOCAL_NOTES_PARAM) == js.VOCAL_NOTES_ROSVOT:
+        return True       # ROSVOT runs on audio.cpp alone: a missing package is refused there, never sung without it
     if backbone != ac.YUE2_STOCK or params.get("adapters"):
         return False
     ask = getattr(engine, "yue2_problem", None)

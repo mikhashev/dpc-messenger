@@ -602,9 +602,11 @@ class MusicCapabilities:
         except Exception as exc:
             return f"checking the SheetSage2 transcriber failed: {exc}"
 
-    def _cover_on_audiocpp_problem(self, backbone: str, adapters: bool = False) -> Optional[str]:
+    def _cover_on_audiocpp_problem(self, backbone: str, adapters: bool = False,
+                                   vocal_notes: str = js.VOCAL_NOTES_DEFAULT) -> Optional[str]:
         """Why a YuE2 cover with `backbone` cannot run on audio.cpp (`runner.yue2_on_audiocpp`: the server, SheetSage2's
-        package for the score, that backbone's package, and no adapter), or None. No path: the report reaches peers."""
+        package for the score, that backbone's package, and no adapter; with `vocal_notes` ROSVOT also the Mel-Band
+        RoFormer package that separates the vocal and ROSVOT's own), or None. No path: the report reaches peers."""
         engine = self._engines.get(AUDIOCPP_KEY)
         if engine is None:
             return "audio.cpp is not set up in this DPC"
@@ -618,6 +620,18 @@ class MusicCapabilities:
             return "asking audio.cpp whether SheetSage2 is here failed"
         if problem:
             return f"a cover on audio.cpp needs SheetSage2 for the score: {problem}"
+        if vocal_notes == js.VOCAL_NOTES_ROSVOT:
+            for needed, why in (("vocal_separation_problem", "separating the vocal"), ("rosvot_problem", "the vocal notes")):
+                ask = getattr(engine, needed, None)
+                if not callable(ask):
+                    return f"audio.cpp does not report its package for {why}"
+                try:
+                    problem = ask()
+                except Exception:
+                    logger.warning("music: asking audio.cpp about %s failed", needed, exc_info=True)
+                    return f"asking audio.cpp whether it can run {why} failed"
+                if problem:
+                    return f"vocal notes from ROSVOT need audio.cpp for {why}: {problem}"
         if adapters:
             return "audio.cpp takes no adapter"
         info = self._yue2_audiocpp_backbones(backbone).get(backbone)
@@ -625,10 +639,14 @@ class MusicCapabilities:
             return str((info or {}).get("reason") or f"audio.cpp has no YuE2 package for backbone {backbone}")
         return None
 
-    def _cover_problem(self, backbone: str = js.YUE2_STOCK, adapters: bool = False) -> Optional[str]:
+    def _cover_problem(self, backbone: str = js.YUE2_STOCK, adapters: bool = False,
+                       vocal_notes: str = js.VOCAL_NOTES_DEFAULT) -> Optional[str]:
         """The one rule for a YuE2 cover with `backbone`, or None when it is supported: audio.cpp runs it
         (`_cover_on_audiocpp_problem`), or it is `stock` and yue2.cpp can (its binary and its transcriber). Else what
-        is missing; the door, `check_params` and the form all say it from here."""
+        is missing; the door, `check_params` and the form all say it from here. Vocal notes from ROSVOT run on audio.cpp
+        alone, so yue2.cpp never stands in for it."""
+        if vocal_notes == js.VOCAL_NOTES_ROSVOT:
+            return self._cover_on_audiocpp_problem(backbone, adapters, vocal_notes)
         if backbone in js.YUE2_AUDIOCPP_BACKBONES:
             return self._cover_on_audiocpp_problem(backbone, adapters)   # only audio.cpp runs an RS-FTW backbone
         cpp = self._yue2_transcriber_problem()
@@ -681,7 +699,8 @@ class MusicCapabilities:
         if job_type == js.COVER and key == js.ENGINE_YUE2:
             # The form sends the stock backbone, so a report without params judges that one.
             problem = self._cover_problem((params or {}).get("backbone") or js.YUE2_STOCK,
-                                          bool((params or {}).get("adapters")))
+                                          bool((params or {}).get("adapters")),
+                                          (params or {}).get(js.VOCAL_NOTES_PARAM) or js.VOCAL_NOTES_DEFAULT)
             if problem:
                 return {"status": UNSUPPORTED, "reason": f"yue2.cpp cover: {problem}; {COVER_FALLBACK_WORDS}"}
         if same_style_yue2:
@@ -899,7 +918,8 @@ class MusicCapabilities:
         installed, nothing is checked."""
         if job_type == js.COVER and js.engine_of(params) == js.ENGINE_YUE2:
             # A cover names the backbone it sings on; the same rule as the door (`_cover_problem`).
-            problem = self._cover_problem(params.get("backbone") or js.YUE2_STOCK, bool(params.get("adapters")))
+            problem = self._cover_problem(params.get("backbone") or js.YUE2_STOCK, bool(params.get("adapters")),
+                                          params.get(js.VOCAL_NOTES_PARAM) or js.VOCAL_NOTES_DEFAULT)
             if problem:
                 raise js.ParamsError("backbone", f"a cover on backbone {params.get('backbone') or js.YUE2_STOCK!r} "
                                                  f"cannot run here: {problem}")

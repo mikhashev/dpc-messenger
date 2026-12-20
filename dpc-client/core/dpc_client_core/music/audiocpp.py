@@ -298,6 +298,26 @@ GIGAAM_VAD_PRECISIONS: Dict[str, PackagePrecision] = {
     GIGAAM_VAD_PRECISION: PackagePrecision(GIGAAM_VAD_PRECISION, Path("GigaAM-VAD-GGUF") / "gigaam-vad-f32.gguf"),
 }
 GIGAAM_VAD_PACKAGE = GIGAAM_VAD_PRECISIONS[GIGAAM_VAD_PRECISION].package
+
+# ROSVOT (audio.cpp model_specs/rosvot.json: family `rosvot`, task `midi`, singing in, notes out; docs/models/rosvot.md), the
+# vocal line of a cover in notes: pitch (MIDI, 0 a rest), start and end in seconds, a word index. One package in F32
+# (`ROSVOT-GGUF/rosvot-f32.gguf` in audio-cpp/SoulX-Singer-GGUF), so no `[music]` precision setting. A request is limited to
+# about 160 s and wants a clean vocal, so a cover cuts the separated stem into chunks (`rosvot_score.py`). The run takes
+# `output_format=json`; the notes come back in `custom_schema_output` (`rosvot-notes-v1`) and as the `result` artifact.
+# VRAM unmeasured. Licence (audio.cpp docs/model_licenses.md): Apache-2.0 for the distributed checkpoints, MIT for the ROSVOT and RWBD
+# code (tests/rosvot/NOTICE), Apache-2.0 for the RMVPE weights it embeds (tests/rosvot/LICENSE.rmvpe).
+ROSVOT_MODEL_ID = "rosvot"
+ROSVOT_FAMILY = "rosvot"
+ROSVOT_TASK = "midi"
+ROSVOT_NAME = "ROSVOT"
+ROSVOT_INPUT_RATE = 24000        # audio.cpp mixes to mono and resamples to 24 kHz itself; the file is sent at it
+ROSVOT_MAX_REQUEST_S = 150.0     # the model takes about 160 s; a chunk stays under it
+ROSVOT_PRECISION = "f32"
+ROSVOT_PRECISIONS: Dict[str, PackagePrecision] = {
+    ROSVOT_PRECISION: PackagePrecision(ROSVOT_PRECISION, Path("ROSVOT-GGUF") / "rosvot-f32.gguf"),
+}
+ROSVOT_PACKAGE = ROSVOT_PRECISIONS[ROSVOT_PRECISION].package
+ROSVOT_LICENCE = "apache-2.0+mit"
 GIGAAM_ASR_LICENCE = "mit"
 
 # YuE2 on audio.cpp (audio.cpp docs/models/yue2.md: family `yue2`, task `gen`, lyrics and a style in, 48 kHz stereo
@@ -391,6 +411,8 @@ def precisions_of(family: str, backbone: Optional[str] = None) -> Dict[str, Pack
         return GIGAAM_ASR_PRECISIONS
     if family == GIGAAM_VAD_FAMILY:
         return GIGAAM_VAD_PRECISIONS
+    if family == ROSVOT_FAMILY:
+        return ROSVOT_PRECISIONS
     if family == YUE2_FAMILY and backbone in YUE2_PRECISIONS:
         return YUE2_PRECISIONS[str(backbone)]
     raise KeyError(f"{family} {backbone or ''}".strip())
@@ -410,6 +432,8 @@ def package_name(family: str, backbone: Optional[str] = None) -> str:
         return GIGAAM_ASR_NAME
     if family == GIGAAM_VAD_FAMILY:
         return GIGAAM_VAD_NAME
+    if family == ROSVOT_FAMILY:
+        return ROSVOT_NAME
     return YUE2_NAMES[str(backbone)]
 
 
@@ -574,7 +598,8 @@ class AudioCppServer(SupervisedEngine):
                    (self.sheetsage2_registration(), SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION]),
                    (self.qwen3_asr_registration(), self.qwen3_asr_precision()),
                    (self.gigaam_asr_registration(), self.gigaam_asr_precision()),
-                   (self.gigaam_vad_registration(), GIGAAM_VAD_PRECISIONS[GIGAAM_VAD_PRECISION])]
+                   (self.gigaam_vad_registration(), GIGAAM_VAD_PRECISIONS[GIGAAM_VAD_PRECISION]),
+                   (self.rosvot_registration(), ROSVOT_PRECISIONS[ROSVOT_PRECISION])]
         for backbone in YUE2_PRECISIONS:
             chosen = self.yue2_precision(backbone)
             if chosen is not None:
@@ -831,6 +856,10 @@ class AudioCppServer(SupervisedEngine):
         return ModelRegistration(GIGAAM_VAD_MODEL_ID, self.package_path(GIGAAM_VAD_PACKAGE), GIGAAM_VAD_FAMILY,
                                  GIGAAM_VAD_TASK)
 
+    def rosvot_registration(self) -> ModelRegistration:
+        """ROSVOT's registration: its one package."""
+        return ModelRegistration(ROSVOT_MODEL_ID, self.package_path(ROSVOT_PACKAGE), ROSVOT_FAMILY, ROSVOT_TASK)
+
     def vocal_separation_problem(self) -> Optional[str]:
         """Why vocal separation cannot run on audio.cpp, without paths (the capability report reaches
         peers), or None when it can: the server binary and the chosen Mel-Band RoFormer package are both
@@ -862,6 +891,11 @@ class AudioCppServer(SupervisedEngine):
         """Why GigaAM VAD cannot run here, without paths, or None when it can: the server binary and the package are
         both here. No job is routed to it yet."""
         return self._package_problem(lambda: GIGAAM_VAD_PRECISIONS[GIGAAM_VAD_PRECISION], GIGAAM_VAD_NAME)
+
+    def rosvot_problem(self) -> Optional[str]:
+        """Why ROSVOT cannot run here, without paths, or None when it can: the server binary and the package are both
+        here. A cover that takes its vocal notes from it asks this (`capabilities._cover_problem`)."""
+        return self._package_problem(lambda: ROSVOT_PRECISIONS[ROSVOT_PRECISION], ROSVOT_NAME)
 
     def yue2_problem(self, backbone: str) -> Optional[str]:
         """Why YuE2 with `backbone` cannot run on audio.cpp, without paths (the capability report reaches peers), or
@@ -942,11 +976,13 @@ class AudioCppServer(SupervisedEngine):
             return self.gigaam_asr_precision()
         if family == GIGAAM_VAD_FAMILY:
             return GIGAAM_VAD_PRECISIONS[GIGAAM_VAD_PRECISION]
+        if family == ROSVOT_FAMILY:
+            return ROSVOT_PRECISIONS[ROSVOT_PRECISION]
         return self.yue2_precision(str(backbone))
 
     def package_install_info(self, family: str, backbone: Optional[str] = None) -> Dict[str, Any]:
         """`{binary_present, model_files_present, download_name}` for one package (`mel_band_roformer`, `ace_music`,
-        `sheetsage2`, `qwen3_asr`, `gigaam_asr`, `gigaam_vad`, or `yue2` with its `backbone`): what the Create panel's install line and the engine settings' Download
+        `sheetsage2`, `qwen3_asr`, `gigaam_asr`, `gigaam_vad`, `rosvot`, or `yue2` with its `backbone`): what the Create panel's install line and the engine settings' Download
         button read."""
         from ..managers import music_model_fetcher as mmf   # the fetcher reads this module's catalogue
         models = mmf.for_package(family, backbone)
@@ -973,7 +1009,8 @@ class AudioCppServer(SupervisedEngine):
                 (SHEETSAGE2_FAMILY, None, None, SHEETSAGE2_PRECISION),
                 (QWEN3_ASR_FAMILY, None, QWEN3_ASR_PRECISION_SETTING, self.qwen3_asr_precision().precision),
                 (GIGAAM_ASR_FAMILY, None, GIGAAM_ASR_PRECISION_SETTING, self.gigaam_asr_precision().precision),
-                (GIGAAM_VAD_FAMILY, None, None, GIGAAM_VAD_PRECISION)]
+                (GIGAAM_VAD_FAMILY, None, None, GIGAAM_VAD_PRECISION),
+                (ROSVOT_FAMILY, None, None, ROSVOT_PRECISION)]
         rows += [(YUE2_FAMILY, backbone, YUE2_PRECISION_SETTING, word) for backbone in YUE2_PRECISIONS]
         folder = {"models_dir": str(self._settings_now().models_dir)}
         for family, backbone, setting, chosen in rows:

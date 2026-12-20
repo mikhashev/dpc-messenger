@@ -73,7 +73,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **U** — [unbacked claim](#unbacked-claim) · [unit](#unit) · [unpriceable](#unpriceable) · [unpriced](#unpriced) · [unrated](#unrated) · [untariffed](#untariffed) · [usage row](#usage-row)
 
-**V** — [variant](#variant) · [vendor account](#vendor-account) · [vendor_request_quotas](#vendor_request_quotas) · [verdict (verified / unverified / legacy / own)](#verdict-verified--unverified--legacy--own) · [verdict block](#verdict-block) · [`vocal-separator-models`](#vocal-separator-models) · [voice-memory](#voice-memory) · [`vram_free_mib`, `vram_total_mib`](#vram_free_mib-vram_total_mib)
+**V** — [variant](#variant) · [vendor account](#vendor-account) · [vendor_request_quotas](#vendor_request_quotas) · [verdict (verified / unverified / legacy / own)](#verdict-verified--unverified--legacy--own) · [verdict block](#verdict-block) · [`vocal-separator-models`](#vocal-separator-models) · [`vocal_notes`](#vocal_notes) · [voice-memory](#voice-memory) · [`vram_free_mib`, `vram_total_mib`](#vram_free_mib-vram_total_mib)
 
 **W** — [wait_reason](#wait_reason) · [waiting](#waiting) · [web_source_pending_integration](#web_source_pending_integration) · [where](#where) · [`whisper` / `qwen3_asr` / `gigaam_asr`](#whisper--qwen3_asr--gigaam_asr) · [written call](#written-call)
 
@@ -479,6 +479,12 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Met in:** code, rules
 - **Meaning:** A parameter of a same-style **song job** on yue2.cpp, on by default (the form's "Put the section's own words first"): DPC's local Whisper hears the source's opening section and the lines it heard go first in the lyrics sent, under a `[verse]` tag, so the take sings the section's own words there and then the job's lines; off, or no words heard, the lyrics are sent as they are. A job written before the parameter has no key and runs with it off. Mike's call, DPC Project team chat 410, 2026-12-17; the word is CC's.
 - **Defined in:** [music/similar.py — `_section_words`](../dpc-client/core/dpc_client_core/music/similar.py), [music/job_schemas.py — `_SONG_SIMILAR_YUE2_KEYS`](../dpc-client/core/dpc_client_core/music/job_schemas.py)
+
+### `vocal_notes`
+
+- **Met in:** code, rules
+- **Meaning:** A parameter of a YuE2 cover (**song job** `cover`): where the Vocal voice of the score sent to YuE2 comes from. `sheetsage2`, the default, sends SheetSage2's score as it is; `rosvot` keeps that score's sections, bars and chords and writes its Vocal voice from ROSVOT's notes of the source's separated vocal (Mel-Band RoFormer, then ROSVOT on audio.cpp in chunks of about 150 s at most). `rosvot` runs on audio.cpp alone, whatever the backbone, and is refused when either package is missing; yue2.cpp never stands in. The notes are stored as the job's `rosvot.notes.json` payload and the take's `song.vocal_notes_from` names the chunks and both models' sha256. A cover written before the parameter has no key and reads as `sheetsage2`. Mike's call, DPC Project team chat 888 (compare the two) and 904 (the word), 2026-12-19..20; the word is CC's.
+- **Defined in:** [music/job_schemas.py — `VOCAL_NOTES_PARAM`](../dpc-client/core/dpc_client_core/music/job_schemas.py), [music/rosvot_score.py](../dpc-client/core/dpc_client_core/music/rosvot_score.py)
 
 ### Match sections
 
